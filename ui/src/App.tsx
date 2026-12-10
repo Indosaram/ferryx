@@ -3873,6 +3873,18 @@ function WorkspaceApp({
     [activateTab, ensureTabForWorktree, reportRuntimeError, recordContinuityIntent],
   );
 
+  useEffect(() => {
+    let live = true;
+    let unlisten: (() => void) | undefined;
+    void listenForNativeQaTabActivation(activateTab).then(stop => {
+      if (live) unlisten = stop; else stop();
+    });
+    return () => {
+      live = false;
+      unlisten?.();
+    };
+  }, [activateTab]);
+
   const activateRemoteEntry = useCallback(
     (entryId: string) => {
       const { tabId, leafId } = parseRemotePaneId(entryId);

@@ -203,6 +203,9 @@ export function parseGateArgs(argv, env = process.env, platform = process.platfo
     sampleMs: 1000,
     samplerTimeoutMs: 3000,
     guiRestoreTimeoutS: 120,
+    guiCycleTabs: false,
+    guiHiddenSettleS: 75,
+    guiPrefillLines: 0,
     guiServeDist: null,
     binGitSha: env.FERRYX_PERF_BIN_GIT_SHA ?? null,
     binSourceDir: env.FERRYX_PERF_BIN_SOURCE_DIR ?? null,
@@ -243,6 +246,9 @@ export function parseGateArgs(argv, env = process.env, platform = process.platfo
       case '--gui-serve-dist': options.guiServeDist = path.resolve(take(++i, flag)); break;
       case '--bin-git-sha': options.binGitSha = take(++i, flag); break;
       case '--bin-source-dir': options.binSourceDir = take(++i, flag); break;
+      case '--gui-cycle-tabs': options.guiCycleTabs = true; break;
+      case '--gui-hidden-settle-s': options.guiHiddenSettleS = number(take(++i, flag), flag, { min: 0 }); break;
+      case '--gui-prefill-lines': options.guiPrefillLines = number(take(++i, flag), flag, { integer: true, min: 0 }); break;
       case '--gui-restore-timeout-s': options.guiRestoreTimeoutS = number(take(++i, flag), flag, { min: 1 }); break;
       case '--help': case '-h': options.help = true; break;
       default:
@@ -670,7 +676,7 @@ function serveDist(dir) {
  * serializer never writes, so a re-save without it (and with every backend id) proves the GUI
  * restored this workspace.
  */
-export function guiSessionState({ workspaceId, repoRoot, backendIds, daemonEpoch, seed, now }) {
+export function guiSessionState({ workspaceId, repoRoot, backendIds, daemonEpoch, seed, now, split = false }) {
   const panes = backendIds.map((backendSessionId, index) => ({ localSessionId: `perf-pane-${index}`, backendSessionId }));
   const tabs = panes.map((pane, index) => ({ id: `perf-tab-${index}`, label: 'shell', sessionId: pane.localSessionId }));
   const terminalSessions = Object.fromEntries(panes.map((pane) => [pane.localSessionId, {
@@ -695,12 +701,44 @@ export function guiSessionState({ workspaceId, repoRoot, backendIds, daemonEpoch
         target: { kind: 'local' },
         worktrees: [{ path: repoRoot, branch: '', head: '', isMain: true, isLocked: false }],
         activeWorktreePath: repoRoot,
-        layout: { tabs, activeTabId: tabs[0]?.id ?? null, splitMode: 'none', primaryTabId: tabs[0]?.id ?? null, secondaryTabId: null },
+        layout: split && tabs.length > 1
+          // Two tabs side by side stay visible; every other tab is hidden behind them.
+          ? { tabs, activeTabId: tabs[0].id, splitMode: 'horizontal', primaryTabId: tabs[0].id, secondaryTabId: tabs[1].id }
+          : { tabs, activeTabId: tabs[0]?.id ?? null, splitMode: 'none', primaryTabId: tabs[0]?.id ?? null, secondaryTabId: null },
         terminalSessions,
         perfGateSeed: seed,
       },
     },
   };
+}
+
+/**
+ * Activates every seeded tab in turn through the QA `activate-tab` control and waits for the
+ * product's receipt that the tab's pane attached a native surface, then returns to the split of
+ * tabs 0 and 1. Returns the number of tabs shown and then hidden again (all but the two visible).
+ */
+export async function cycleGuiTabs({ dir, runId, sessionIds, guiEntry, timeoutMs = 30_000 }) {
+  const receipts = path.join(dir, 'activate-tab.receipt.jsonl');
+  const order = [...sessionIds.keys(), 0, 1];
+  for (const [step, index] of order.entries()) {
+    const operationId = `${runId}-activate-${step}`;
+    writeFileSync(path.join(dir, 'activate-tab.request.json'), JSON.stringify({
+      runId, operationId, tabId: `perf-tab-${index}`, backendSessionId: sessionIds[index],
+    }));
+    const deadline = Date.now() + timeoutMs;
+    let receipt = null;
+    while (!receipt && Date.now() < deadline) {
+      if (guiEntry.exited) throw new ProcessGoneError(`gui exited while cycling tabs (${guiEntry.exitCode})`);
+      let text = '';
+      try { text = readFileSync(receipts, 'utf8'); } catch { /* not written yet */ }
+      receipt = text.split('\n').filter(Boolean).map((line) => JSON.parse(line)).find((line) => line.operationId === operationId) ?? null;
+      if (!receipt) await sleep(100);
+    }
+    if (!receipt?.attached) {
+      throw new UnverifiedError('GUI_TAB_NOT_ATTACHED', `tab perf-tab-${index} did not attach: ${JSON.stringify(receipt)}`);
+    }
+  }
+  return Math.max(0, sessionIds.length - 2);
 }
 
 /** True once the GUI has re-saved the seeded workspace: marker gone, every backend id present. */
@@ -822,6 +860,13 @@ async function main(argv = process.argv.slice(2)) {
     FERRYX_KEEPER_OWNERSHIP: options.keeper === 'on' ? 'enabled' : 'disabled',
     FERRYX_QA_ISOLATED: '1',
   }, 'perfgate');
+  // --gui-cycle-tabs drives the GUI through the private QA channel (local-split-qa builds only).
+  const qaBarrierDir = options.guiCycleTabs ? path.join(root, 'qa-barrier') : null;
+  if (qaBarrierDir) {
+    mkdirSync(qaBarrierDir, { recursive: true });
+    childEnv.FERRYX_QA_BARRIER_DIR = qaBarrierDir;
+    childEnv.FERRYX_QA_RUN_ID = runId;
+  }
   for (const key of ['FERRYX_RUNTIME_DIR', 'FERRYX_DATA_DIR', 'FERRYX_SESSION_DIR', 'HOME', 'TMPDIR']) {
     if (!isInside(childEnv[key], root)) throw new GuardError(`${key} escaped the temp root`);
   }
@@ -1136,6 +1181,14 @@ async function main(argv = process.argv.slice(2)) {
           clientRequestId: `${runId}-spawn-${index}`, workspaceId: WORKSPACE_ID, cwd: layout.project, label: `${index + 1}/${options.sessions}`,
         }));
       }
+      if (options.guiPrefillLines > 0) {
+        // Each shell prints a numbered history first, so every pane holds real scrollback.
+        const command = `seq -f 'perf-gate prefill line %06g ${'x'.repeat(40)}' 1 ${options.guiPrefillLines}\r`;
+        for (const sessionId of sessionIds) {
+          await data.call({ type: 'write', sessionId, data: Buffer.from(command).toString('base64') });
+        }
+        result.params.guiPrefillLines = options.guiPrefillLines;
+      }
       const live = liveSessionCount(await data.call({ type: 'describeLiveSessions' }), sessionIds, sessionPidProbe);
       result.params.liveSessions = live;
       if (live !== options.sessions) {
@@ -1174,6 +1227,7 @@ async function main(argv = process.argv.slice(2)) {
         guiSessionFile = sessionFile;
         writeFileSync(sessionFile, JSON.stringify(guiSessionState({
           workspaceId: WORKSPACE_ID, repoRoot: layout.project, backendIds: sessionIds, daemonEpoch: connected.handshake.epoch, seed, now: Date.now(),
+          split: options.guiCycleTabs,
         })));
         if (options.guiServeDist) {
           try {
@@ -1197,6 +1251,12 @@ async function main(argv = process.argv.slice(2)) {
           throw new UnverifiedError('GUI_PANES_UNVERIFIED', `the GUI did not re-save session_state.json with all ${sessionIds.length} seeded panes within ${options.guiRestoreTimeoutS} s`);
         }
         result.params.guiPanesRestored = sessionIds.length;
+        if (qaBarrierDir) {
+          result.params.guiShownThenHidden = await cycleGuiTabs({ dir: qaBarrierDir, runId, sessionIds, guiEntry });
+          // Past HIDDEN_PANE_RELEASE_DELAY (60 s), so hidden panes have released before sampling.
+          await sleep(options.guiHiddenSettleS * 1000);
+          result.params.guiHiddenSettleS = options.guiHiddenSettleS;
+        }
         roles.set('gui', { pid: guiEntry.child.pid, name: path.basename(options.guiBin, EXE), entry: guiEntry });
       }
     }

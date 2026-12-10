@@ -2007,6 +2007,7 @@ pub fn start_gui_boot_channel<R: tauri::Runtime>(
             Vec::new()
         }
     };
+    spawn_activate_tab_watcher(Arc::clone(&boot.channel), app.clone());
     let channel = Arc::clone(&boot.channel);
     {
         let fixture_channel = Arc::clone(&channel);
@@ -2056,6 +2057,56 @@ pub fn start_gui_boot_channel<R: tauri::Runtime>(
         });
     if let Err(error) = watch {
         eprintln!("FERRYX_QA_STALE_BINDING_WATCH_UNSTARTED: thread: {error}");
+    }
+}
+
+/// Runner->product control that activates one workspace tab
+/// (`activate-tab.request.json {runId, operationId, tabId, backendSessionId}`). The product asks
+/// the UI to activate the tab, then appends `activate-tab.receipt.jsonl` once that tab's pane
+/// owns a native surface for `backendSessionId` (its attach settled) or the deadline passed.
+/// Each operationId is serviced once.
+const ACTIVATE_TAB_COMMAND: &str = "activate-tab";
+pub const ACTIVATE_TAB_EVENT: &str = "native_qa_activate_tab_request";
+const ACTIVATE_TAB_ATTACH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
+
+fn spawn_activate_tab_watcher<R: tauri::Runtime>(channel: Arc<QaBarrierChannel>, app: tauri::AppHandle<R>) {
+    use tauri::{Emitter, Manager};
+    let spawned = std::thread::Builder::new().name("ferryx-qa-activate-tab".to_string()).spawn(move || {
+        let mut serviced: Option<String> = None;
+        let request_path = channel.dir.join(format!("{ACTIVATE_TAB_COMMAND}.request.json"));
+        let receipt_path = channel.dir.join(format!("{ACTIVATE_TAB_COMMAND}.receipt.jsonl"));
+        while channel.dir.exists() {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let Some(request) = std::fs::read(&request_path).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) else { continue };
+            let operation = request["operationId"].as_str().unwrap_or_default().to_string();
+            if request["runId"].as_str() != Some(channel.run_id()) || operation.is_empty() || serviced.as_deref() == Some(operation.as_str()) {
+                continue;
+            }
+            serviced = Some(operation.clone());
+            let tab_id = request["tabId"].as_str().unwrap_or_default().to_string();
+            let backend = request["backendSessionId"].as_str().unwrap_or_default().to_string();
+            let emitted = app.emit(ACTIVATE_TAB_EVENT, serde_json::json!({ "tabId": tab_id, "operationId": operation })).is_ok();
+            let started = std::time::Instant::now();
+            let state = app.state::<crate::native_terminal::surface_host::NativeTerminalSurfaceHostState>();
+            let attached = loop {
+                if state.has_session_host(&backend) { break true; }
+                if !emitted || started.elapsed() >= ACTIVATE_TAB_ATTACH_DEADLINE { break false; }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            };
+            let line = serde_json::json!({
+                "runId": channel.run_id(), "operationId": operation, "tabId": tab_id,
+                "backendSessionId": backend, "emitted": emitted, "attached": attached,
+                "elapsedMs": started.elapsed().as_millis() as u64,
+            });
+            let appended = std::fs::OpenOptions::new().create(true).append(true).open(&receipt_path)
+                .and_then(|mut file| std::io::Write::write_all(&mut file, format!("{line}\n").as_bytes()));
+            if let Err(error) = appended {
+                eprintln!("FERRYX_QA_ACTIVATE_TAB_RECEIPT_FAILED: {error}");
+            }
+        }
+    });
+    if let Err(error) = spawned {
+        eprintln!("FERRYX_QA_ACTIVATE_TAB_WATCH_UNSTARTED: thread: {error}");
     }
 }
 
