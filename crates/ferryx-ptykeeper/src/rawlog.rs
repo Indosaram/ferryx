@@ -12,8 +12,12 @@
 //!   through its fd, which can be sent over `SCM_RIGHTS` ([`RawLog::shm_fd`]) and mapped
 //!   `MAP_SHARED` by the receiver. Fixed at [`SHM_CAPACITY`] by convention: a macOS shm object
 //!   cannot be resized after its first `ftruncate`, so it is sized once at creation.
-//! - **Heap** ([`RawLog::heap`]): a zeroed in-process allocation, used on Windows and for sessions
-//!   no keeper owns. [`HEAP_CAPACITY`] is the size the daemon's 512 KiB recovery ring rounds to.
+//! - **Heap** ([`RawLog::heap`]): an in-process allocation, used on Windows and for sessions no
+//!   keeper owns. Only the header is initialised; the data area is left uninitialised (no zero
+//!   fill), so it becomes resident only as records are written. Its capacity need not be a power
+//!   of two (all ring math is modular): [`heap_capacity_for_payload`] sizes it to a payload budget
+//!   plus one worst-case record overhead, so a single record of exactly the budget still fits.
+//!   [`HEAP_CAPACITY`] is that size for the daemon's 512 KiB recovery ring.
 //!
 //! The data area holds framed **records**, never raw bytes: `{seq u64, len u32, flags u32}`
 //! (little endian, [`RECORD_HEADER_LEN`] bytes), then the metadata the flags announce
@@ -38,12 +42,16 @@
 //!    (store, then a release fence), setting `lost_since_checkpoint` when the tail passes
 //!    `checkpoint_floor`;
 //! 2. copies the record into `data[off % capacity ..]`;
-//! 3. stores `next_seq`, then publishes `write_offset = off + n` (release).
+//! 3. advances `next_seq` (`fetch_max`), then publishes `write_offset = off + n` with a
+//!    compare-and-swap from the offset the record was reserved at, so a fenced writer can never
+//!    move `write_offset` backwards over its successor's records.
 //!
 //! The writer never blocks on readers: old records are simply overwritten. A writer that dies
 //! between 2 and 3 published nothing (readers never look past `write_offset`), so a crashed daemon
-//! leaves readers consistent; the record it was writing is lost, and `next_seq` was not advanced,
-//! so the next writer reuses that sequence instead of leaving a hole.
+//! leaves readers consistent; the record it was writing is lost. A writer killed after step 2 but
+//! before the `next_seq` update leaves no hole; one killed between the `next_seq` update and the
+//! publish leaves a sequence with no record, the same kind of hole a resize marker leaves, which
+//! clients already tolerate.
 //!
 //! # Reader protocol (seqlock-style)
 //!
@@ -96,8 +104,29 @@ pub const RECORD_ALIGN: usize = 16;
 pub const MIN_CAPACITY: usize = 4096;
 /// Capacity of a keeper-owned shared-memory log.
 pub const SHM_CAPACITY: usize = 4 * 1024 * 1024;
+/// Ring bytes one record can take beyond its payload: header, the largest metadata and the
+/// alignment padding.
+pub const MAX_RECORD_OVERHEAD: usize = RECORD_HEADER_LEN + 24 + RECORD_ALIGN;
+/// Largest payload budget a heap log is sized for; larger requests are clamped (the capacity is
+/// stored as a `u32`).
+pub const MAX_HEAP_PAYLOAD: usize = 1 << 30;
 /// Capacity of a heap log backing the daemon's default 512 KiB recovery ring.
-pub const HEAP_CAPACITY: usize = 1024 * 1024;
+pub const HEAP_CAPACITY: usize = heap_capacity_for_payload(512 * 1024);
+
+/// Heap capacity for a payload budget: the budget (at least [`MIN_CAPACITY`], at most
+/// [`MAX_HEAP_PAYLOAD`]) plus [`MAX_RECORD_OVERHEAD`], rounded up to [`RECORD_ALIGN`]. A single
+/// record of exactly the budget fits. With many small records the per-record overhead means the
+/// ring, not the budget, bounds how many payload bytes stay retained.
+pub const fn heap_capacity_for_payload(budget: usize) -> usize {
+    let budget = if budget < MIN_CAPACITY {
+        MIN_CAPACITY
+    } else if budget > MAX_HEAP_PAYLOAD {
+        MAX_HEAP_PAYLOAD
+    } else {
+        budget
+    };
+    (budget + MAX_RECORD_OVERHEAD).div_ceil(RECORD_ALIGN) * RECORD_ALIGN
+}
 
 /// Filler that keeps the next record from straddling the wrap point. Carries no sequence.
 pub const RECORD_PADDING: u32 = 1;
@@ -234,7 +263,7 @@ pub fn record_size(meta_and_payload_len: usize) -> usize {
     (RECORD_HEADER_LEN + meta_and_payload_len).div_ceil(RECORD_ALIGN) * RECORD_ALIGN
 }
 
-/// The smallest valid capacity holding `min_bytes`.
+/// The smallest valid shared-memory capacity (a power of two) holding `min_bytes`.
 pub fn capacity_for(min_bytes: usize) -> usize {
     min_bytes.max(MIN_CAPACITY).next_power_of_two()
 }
@@ -299,8 +328,8 @@ impl RawHeader {
 }
 
 enum Backing {
-    /// `words` `u64`s from `Box::into_raw`, so the base is 8-byte aligned.
-    Heap { words: usize },
+    /// `std::alloc::alloc` with this layout; only the header is initialised.
+    Heap { layout: std::alloc::Layout },
     #[cfg(unix)]
     Shm { fd: OwnedFd },
 }
@@ -322,14 +351,9 @@ unsafe impl Sync for Region {}
 impl Drop for Region {
     fn drop(&mut self) {
         match &self.backing {
-            Backing::Heap { words } => {
-                // SAFETY: `base`/`words` came from `Box::<[u64]>::into_raw` in `Region::heap`.
-                unsafe {
-                    drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
-                        self.base.as_ptr().cast::<u64>(),
-                        *words,
-                    )));
-                }
+            Backing::Heap { layout } => {
+                // SAFETY: `base` came from `std::alloc::alloc(*layout)` in `Region::heap`.
+                unsafe { std::alloc::dealloc(self.base.as_ptr(), *layout) }
             }
             #[cfg(unix)]
             Backing::Shm { .. } => {
@@ -344,16 +368,21 @@ impl Drop for Region {
 
 impl Region {
     fn heap(capacity: usize) -> Self {
-        let words = (HEADER_LEN + capacity) / 8;
-        // Zeroed allocation: large blocks come straight from the OS as untouched zero pages, so
-        // the ring only becomes resident as output is written into it.
-        let raw = Box::into_raw(vec![0u64; words].into_boxed_slice());
-        let base = NonNull::new(raw.cast::<u8>()).expect("Box pointers are non-null");
+        let layout = std::alloc::Layout::from_size_align(HEADER_LEN + capacity, HEADER_LEN)
+            .expect("a heap raw log capacity fits a layout");
+        // Uninitialised on purpose: a zeroed allocation (calloc) touches every page of reused
+        // memory. Readers never look above `write_offset`, and every byte below it was written.
+        // SAFETY: the layout has a non-zero size.
+        let raw = unsafe { std::alloc::alloc(layout) };
+        let base = NonNull::new(raw).unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
+        // SAFETY: the header is the first 64 bytes of the fresh block; zero it before any atomic
+        // in it is touched.
+        unsafe { std::ptr::write_bytes(base.as_ptr(), 0, HEADER_LEN) };
         Self {
             base,
             len: HEADER_LEN + capacity,
             capacity,
-            backing: Backing::Heap { words },
+            backing: Backing::Heap { layout },
         }
     }
 
@@ -391,6 +420,13 @@ impl Region {
             std::ptr::copy_nonoverlapping(self.data().add(phys), out.as_mut_ptr(), first);
             std::ptr::copy_nonoverlapping(self.data(), out.as_mut_ptr().add(first), out.len() - first);
         }
+    }
+
+    /// Zeroes `len` bytes at physical position `phys`; the caller guarantees no wrap.
+    fn zero_at(&self, phys: usize, len: usize) {
+        debug_assert!(phys + len <= self.capacity);
+        // SAFETY: in bounds by the caller's guarantee; only the writer calls this.
+        unsafe { std::ptr::write_bytes(self.data().add(phys), 0, len) }
     }
 
     /// Writes `bytes` at physical position `phys`; the caller guarantees no wrap.
@@ -695,10 +731,15 @@ impl std::fmt::Debug for RawLog {
 }
 
 impl RawLog {
-    /// An in-process log of at least `min_capacity` bytes (rounded up to a valid capacity), owned
-    /// and written by this process as [`WriterRole::Daemon`].
+    /// An in-process log of at least `min_capacity` ring bytes (at least [`MIN_CAPACITY`],
+    /// rounded up to [`RECORD_ALIGN`], clamped like [`heap_capacity_for_payload`]), owned and
+    /// written by this process as [`WriterRole::Daemon`]. Size it for a payload budget with
+    /// [`heap_capacity_for_payload`].
     pub fn heap(min_capacity: usize) -> Self {
-        let capacity = capacity_for(min_capacity);
+        let capacity = min_capacity
+            .clamp(MIN_CAPACITY, MAX_HEAP_PAYLOAD + MAX_RECORD_OVERHEAD)
+            .div_ceil(RECORD_ALIGN)
+            * RECORD_ALIGN;
         let region = Region::heap(capacity);
         region.init_header(capacity);
         let mut log = Self {
@@ -987,6 +1028,8 @@ impl RawLog {
                 flags: RECORD_PADDING,
             };
             self.shared.region.write_at(phys, &padding.encode());
+            // Readers copy whole windows, padding included: leave no uninitialised byte in one.
+            self.shared.region.zero_at(phys + RECORD_HEADER_LEN, padding.len);
             (records, bytes, start)
         } else {
             // Padding plus the record would overlap themselves: drop everything and restart at the
@@ -1000,6 +1043,7 @@ impl RawLog {
             (records, bytes, start)
         };
         Ok(RecordSlot {
+            reserved_at: self.h().write_offset.load(Ordering::Relaxed),
             log: self,
             seq,
             flags: meta.flags(),
@@ -1027,6 +1071,8 @@ impl RawLog {
 /// A reserved, unpublished record ([`RawLog::begin_record`]).
 pub struct RecordSlot<'a> {
     log: &'a mut RawLog,
+    /// `write_offset` when the slot was reserved: the publish CAS expects it unchanged.
+    reserved_at: u64,
     seq: u64,
     flags: u32,
     meta_bytes: [u8; 24],
@@ -1068,11 +1114,24 @@ impl RecordSlot<'_> {
         let region = &log.shared.region;
         region.write_at(phys, &header.encode());
         region.write_at(phys + RECORD_HEADER_LEN, &self.meta_bytes[..self.meta_len]);
-        let end = self.start + record_size(self.meta_len + len) as u64;
+        let used = RECORD_HEADER_LEN + self.meta_len + len;
+        let size = record_size(self.meta_len + len);
+        region.zero_at(phys + used, size - used);
+        let end = self.start + size as u64;
         log.check()?;
         let h = region.header();
-        h.next_seq.store(self.seq + 1, Ordering::Release);
-        h.write_offset.store(end, Ordering::Release);
+        h.next_seq.fetch_max(self.seq + 1, Ordering::AcqRel);
+        if h
+            .write_offset
+            .compare_exchange(self.reserved_at, end, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            // Someone else published since the reservation: only a successor that fenced us can.
+            return Err(RawLogError::Fenced {
+                granted: log.grant.map_or(0, |grant| grant.epoch),
+                current: log.writer_epoch(),
+            });
+        }
         Ok(Appended {
             seq: self.seq,
             offset: self.start,
@@ -1261,7 +1320,27 @@ mod tests {
 
     #[test]
     fn rawlog_wraparound_writes_straddling_records_whole_after_padding() {
-        let mut log = RawLog::heap(MIN_CAPACITY);
+        wraparound_at(MIN_CAPACITY);
+    }
+
+    #[test]
+    fn rawlog_heap_sized_for_a_budget_wraps_with_a_non_power_of_two_capacity() {
+        let capacity = heap_capacity_for_payload(5000);
+        assert!(!capacity.is_power_of_two());
+        assert_eq!(capacity % RECORD_ALIGN, 0);
+        wraparound_at(capacity);
+        // A single record of exactly the budget still fits.
+        let mut log = RawLog::heap(heap_capacity_for_payload(512 * 1024));
+        assert_eq!(log.capacity(), HEAP_CAPACITY);
+        let meta = RecordMeta { read_timestamp: Some(1), replay_gap: Some(SeqGap { requested_after: 1, available_from: 2 }), seq: None };
+        log.append(&plain(), b"x").unwrap();
+        log.append(&meta, &payload(2, 512 * 1024)).unwrap();
+        assert_eq!(log.records().unwrap().last().unwrap().bytes, payload(2, 512 * 1024));
+        assert_eq!(heap_capacity_for_payload(usize::MAX), heap_capacity_for_payload(MAX_HEAP_PAYLOAD));
+    }
+
+    fn wraparound_at(min_capacity: usize) {
+        let mut log = RawLog::heap(min_capacity);
         let capacity = log.capacity() as u64;
         let mut padded = 0;
         let mut cursor = 0;
@@ -1274,6 +1353,7 @@ mod tests {
                 padded += 1;
                 assert_eq!(appended.offset % capacity, 0, "a padded record starts at the ring start");
             }
+            assert_eq!(log.write_offset(), appended.end);
             assert!(
                 appended.offset % capacity + record_size(len) as u64 <= capacity,
                 "record {} straddles the wrap point",
@@ -1497,6 +1577,18 @@ mod tests {
         let second = keeper.claim_writer(WriterRole::Keeper).unwrap();
         assert!(second > first);
         keeper.append(&plain(), b"keeper").unwrap();
+
+        // A writer fenced while holding a reserved slot publishes nothing.
+        let mut stale = RawLog::open_shm(keeper.shm_fd().unwrap().as_fd().try_clone_to_owned().unwrap()).unwrap();
+        stale.take_over_writer(WriterRole::Keeper, WriterRole::Keeper).unwrap();
+        let before = stale.write_offset();
+        {
+            let mut slot = stale.begin_record(&plain(), 4).unwrap();
+            slot.payload_mut().copy_from_slice(b"late");
+            keeper.take_over_writer(WriterRole::Keeper, WriterRole::Keeper).unwrap();
+            assert!(matches!(slot.commit(4), Err(RawLogError::Fenced { .. })));
+        }
+        assert_eq!(keeper.write_offset(), before);
 
         // A takeover (proved-dead writer) fences the old handle.
         let third = daemon.take_over_writer(WriterRole::Keeper, WriterRole::Daemon).unwrap();
