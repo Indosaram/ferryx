@@ -1,9 +1,9 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // Phase 1 footprint soak (plan rev 5, Test B): 71 local panes producing scripted output for 60
 // minutes, sampled every 30 s. Daemon and PTY keeper are measured TOGETHER, because an allocation
 // that moves from one to the other must not leave the total looking healthier than it is.
 //
-//   node scripts/soak-pty-footprint.mjs --daemon-bin <path> --keeper-bin <path> [options]
+//   bun scripts/soak-pty-footprint.mjs --daemon-bin <path> --keeper-bin <path> [options]
 //
 // Acceptance (`.omo/plans/local-pty-crash-survival-20261116.md`, "Test B"):
 //   * every sample of the last 20 minutes is within +/-5 % of the sample at t=40 min (the numeric
@@ -49,7 +49,6 @@
 //   4 unverified - a sample, a route or an owned process could not be established (fail closed)
 
 import { spawn, spawnSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
 import {
   copyFileSync,
   createWriteStream,
@@ -60,12 +59,47 @@ import {
   writeFileSync,
   appendFileSync,
 } from 'node:fs';
-import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { keeperPayloadDirFor, stageAppBundle } from './lib/keeper-bundle.mjs';
+import {
+  GuardError,
+  PS_ENV_PIN,
+  ProcessGoneError,
+  UnverifiedError,
+  assertIsolated,
+  connectDaemon,
+  connectKeeper,
+  controlInventory,
+  daemonArgv,
+  ensureLayout,
+  identityMatches,
+  isInside,
+  isolatedChildEnv,
+  keeperArgv,
+  keeperHello,
+  keeperOwnership,
+  makeLayout,
+  measureFootprintBytes,
+  outputCommand,
+  probeProcess,
+  registerWorkspace,
+  processIdentity,
+  productionRuntimeDir,
+  requestKeeperShutdown,
+  sleep,
+  sleepUntil,
+  spawnSession,
+  stageSoakDaemon,
+  stopRecorded,
+  writeOutputCommand,
+} from './lib/perf-fixture.mjs';
+
+// The isolated-root fixture (layout, child env, process identity, daemon and keeper wire, teardown)
+// lives in scripts/lib/perf-fixture.mjs, shared with scripts/perf/perf-gate.mjs. Re-exported so this
+// file's public surface, and the tests that pin it, are unchanged by the extraction.
+export * from './lib/perf-fixture.mjs';
 
 const MIB = 1024 * 1024;
 /** The acceptance target: daemon + keeper resident together must stay under 2.5 GiB. */
@@ -83,12 +117,6 @@ export const PLAN_INTERVAL_MS = 30_000;
 export const TREND_FROM_MS = 40 * 60_000;
 export const TREND_TOLERANCE = 0.05;
 
-const KEEPER_SOCKET_NAME = 'keeper.sock';
-const DAEMON_SOCKET_NAME = 'daemon.sock';
-const CONTROL_SOCKET_NAME = 'control.sock'; // daemon::control::CONTROL_SOCKET_FILE
-const DAEMON_READY_MARKER = 'FERRYX_DAEMON_READY';
-/** macOS caps `sun_path` at 104 bytes including the NUL; both sockets must fit. */
-const MAX_SOCKET_PATH_BYTES = 103;
 /** The daemon's per-session OUTPUT ring: `DEFAULT_BUFFER_CAPACITY` in
  *  src-tauri/src/terminal/output_hub.rs:11 (`512 * 1024`). The keeper's checkpoint is a
  *  serialization of this same ring (`TerminalOutputHub::checkpoint_bytes`), so filling it bounds
@@ -150,31 +178,6 @@ const DEFAULT_BYTES_PER_TICK = 12288;
  *  (src-tauri/src/terminal/session.rs:1600): the point of the budget is that the soak can never
  *  again measure its own tty write cost instead of the product's footprint. */
 export const MAX_INPUT_BYTES_PER_TICK = 256;
-
-/** Keeper framing constants (crates/ferryx-ptykeeper/src/protocol.rs). Pinned, never renumbered. */
-const KEEPER_HEADER_BYTES = 60;
-const KEEPER_MAGIC = Buffer.from('FXKP', 'ascii');
-const KEEPER_FRAMING_VERSION = 1;
-const KEEPER_KIND = Object.freeze({
-  hello: 0x0001,
-  helloAck: 0x0002,
-  ownershipQuery: 0x0070,
-  ownershipList: 0x0071,
-  shutdown: 0x00f1,
-  error: 0x00f0,
-});
-
-/** A usage or guard error: the run cannot start safely. */
-export class GuardError extends Error {}
-/** The run cannot establish something the acceptance depends on. Fail closed, never pass. */
-export class UnverifiedError extends Error {
-  constructor(code, message) {
-    super(`${code}: ${message}`);
-    this.code = code;
-  }
-}
-/** A recorded process left while the run was in progress. */
-export class ProcessGoneError extends Error {}
 
 // ---------------------------------------------------------------------------------------------
 // arguments and layout (pure)
@@ -410,114 +413,6 @@ export function isFullSpec(options) {
 }
 
 /**
- * Child argv for each binary. `spawn(file, args)` puts `args` at argv[1..], so the executable path
- * must NOT be repeated in the array: the keeper parses its own argv strictly and would reject its
- * own path as `unknown argument`, exiting 2 before it binds a socket (crates/ferryx-ptykeeper/src/
- * main.rs). Kept as exported functions so the mistake stays provable by a test.
- */
-export function keeperArgv(socketPath) {
-  return ['--socket', socketPath];
-}
-
-export function daemonArgv() {
-  return ['--daemon']; // parse_launch_mode scans every arg, so argv[1] is enough
-}
-
-/** Where the user's real daemon lives. Computed only so a run can refuse to equal it. */
-export function productionRuntimeDir(env = process.env, platform = process.platform) {
-  if (platform === 'win32') {
-    const base = env.LOCALAPPDATA || env.TEMP || 'C:\\ProgramData';
-    return path.join(base, 'Ferryx', 'runtime');
-  }
-  if (typeof process.getuid !== 'function') return null;
-  return path.join('/tmp', `ferryx-${process.getuid()}`);
-}
-
-export function isInside(child, parent) {
-  const sep = path.sep;
-  const normalise = (value) => (value.endsWith(sep) ? value : value + sep);
-  return child === parent || child.startsWith(normalise(parent));
-}
-
-/**
- * Stages `daemonBin` into a minimal app bundle inside `layout.root`, and returns the executable to run.
- *
- * `keeper_startup::ensure_keeper` -> `bundle_keeper_dir(current_exe())` reads the executable's own
- * path: the parent must be named `MacOS` and `../Resources/keeper/ferryx-ptykeeper` must exist, with
- * no environment override. A daemon started straight from `target/debug/ferryx` therefore answers
- * `PayloadAbsent`, `start_production` aborts, the new-session routing flag is never written, and
- * every pane in this soak stays daemon-owned -- which is exactly the `KEEPER_ROUTING_UNVERIFIED`
- * outcome this run used to report. Staging the real bytes into the shipped layout is what lets the
- * soak measure a keeper-owned footprint at all.
- *
- * Linux has no keeper to install (`daemon/mod.rs` gates the module to macOS), so the daemon is run as
- * given there; the argv and environment the soak passes are unchanged on both platforms.
- */
-export function stageSoakDaemon(layout, daemonBin, keeperBin, platform = process.platform) {
-  if (platform !== 'darwin') return daemonBin;
-  if (keeperPayloadDirFor(daemonBin) !== null) return daemonBin;
-  const staged = stageAppBundle({
-    appPath: path.join(layout.root, 'Ferryx.app'),
-    daemonBinary: daemonBin,
-    keeperBinary: keeperBin,
-    triples: [],
-  });
-  return staged.daemon;
-}
-
-/** Every path the run will use. Pure: building the layout creates nothing. */
-export function makeLayout(root) {
-  return {
-    root,
-    runtime: path.join(root, 'run'),
-    legacyRuntime: path.join(root, 'legacy-runtime'),
-    data: path.join(root, 'data'),
-    sessions: path.join(root, 'sessions'),
-    home: path.join(root, 'home'),
-    tmp: path.join(root, 'tmp'),
-    logs: path.join(root, 'logs'),
-    keeper: path.join(root, 'keeper'),
-    project: path.join(root, 'project'),
-    daemonSocket: path.join(root, 'run', DAEMON_SOCKET_NAME),
-    controlSocket: path.join(root, 'run', CONTROL_SOCKET_NAME),
-    keeperSocket: path.join(root, 'run', KEEPER_SOCKET_NAME),
-  };
-}
-
-/** Refuses a layout that could point a process at the user's real daemon, or at a bad UDS path. */
-export function assertIsolated(layout, env = process.env) {
-  const production = productionRuntimeDir(env);
-  for (const key of ['runtime', 'legacyRuntime', 'data', 'sessions', 'home', 'tmp', 'logs', 'project']) {
-    if (!layout[key]) throw new GuardError(`layout.${key} is unset`);
-    if (!isInside(layout[key], layout.root)) {
-      throw new GuardError(`layout.${key}=${layout[key]} is outside the run root ${layout.root}`);
-    }
-  }
-  if (production && (layout.root === production || layout.runtime === production)) {
-    throw new GuardError(`run root ${layout.root} would reach the production runtime ${production}`);
-  }
-  for (const key of ['daemonSocket', 'controlSocket', 'keeperSocket']) {
-    const length = Buffer.byteLength(layout[key], 'utf8');
-    if (length > MAX_SOCKET_PATH_BYTES) {
-      throw new GuardError(
-        `${key} ${layout[key]} is ${length} bytes, longer than the ${MAX_SOCKET_PATH_BYTES} byte unix socket limit`,
-      );
-    }
-  }
-  return layout;
-}
-
-export function ensureLayout(layout) {
-  for (const dir of [
-    layout.runtime, layout.legacyRuntime, layout.data, layout.sessions,
-    layout.home, layout.tmp, layout.logs, layout.keeper, layout.project,
-  ]) {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-  }
-  return layout;
-}
-
-/**
  * The retained-scrollback pair the daemon reads at startup, as environment strings.
  *
  * `FERRYX_SCROLLBACK_BUDGET_BYTES` / `FERRYX_MIN_SESSION_HISTORY_BYTES`
@@ -539,511 +434,9 @@ export function scrollbackEnv(sessions = PLAN_SESSIONS) {
   };
 }
 
-/**
- * The child env: every location key the daemon and keeper read points inside `layout`. The set is
- * the one scripts/qa/unified-supervisor/harness.mjs uses for the same reason - it is what makes
- * supervisor_windows.rs and launchd.rs refuse to install anything.
- */
+/** The soak's child env: the fixture's isolated locations plus this run's retained-scrollback pair. */
 export function isolatedEnv(layout, runId, base = process.env, sessions = PLAN_SESSIONS) {
-  return {
-    ...base,
-    ...scrollbackEnv(sessions),
-    HOME: layout.home,
-    USERPROFILE: layout.home,
-    XDG_CONFIG_HOME: path.join(layout.home, 'config'),
-    XDG_DATA_HOME: path.join(layout.home, 'data'),
-    XDG_CACHE_HOME: path.join(layout.home, 'cache'),
-    XDG_STATE_HOME: path.join(layout.home, 'state'),
-    TMPDIR: layout.tmp,
-    FERRYX_RUNTIME_DIR: layout.runtime,
-    FERRYX_LEGACY_RUNTIME_DIR: layout.legacyRuntime,
-    FERRYX_DATA_DIR: layout.data,
-    FERRYX_SESSION_DIR: layout.sessions,
-    FERRYX_ACCOUNT_DATA_DIR: path.join(layout.data, 'account'),
-    FERRYX_RELAY_DATA_DIR: path.join(layout.data, 'relay'),
-    FERRYX_KEEPER_DIR: layout.keeper,
-    FERRYX_PTY_KEEPER_PLIST_PATH: path.join(layout.home, 'com.ferryx.ptykeeper.plist'),
-    // A QA supervisor name is what makes the supervisor refuse to install a real OS job.
-    FERRYX_DAEMON_SUPERVISOR_NAME: `ferryx-soak-${runId}`,
-    FERRYX_QA_RUN_ID: runId,
-  };
-}
-
-// ---------------------------------------------------------------------------------------------
-// process identity: recorded at spawn, re-checked before every use
-// ---------------------------------------------------------------------------------------------
-
-/**
- * One `ps` row for `pid`: pid, ppid, resident bytes, the OS start stamp and the executable path.
- * `lstart` is the OS identity that survives pid reuse; `comm` (not `args`) is the executable, so a
- * reused pid running a different program can never look like ours. macOS and Linux both report rss
- * in KiB. Returns null when the process does not exist or ps failed.
- */
-export function processIdentity(pid, run = spawnSync) {
-  const probe = probeProcess(pid, run);
-  return probe.state === 'alive' ? probe.identity : null;
-}
-
-/**
- * Liveness of one pid, in three states rather than two.
- *
- * `processIdentity` collapses "there is no such process" and "I could not read the process table" into
- * the same `null`. That is fine for teardown, where an unreadable process is simply not signalled, but
- * it is unsafe for the post-shutdown census: there, `null` was being read as proof that a pane had been
- * reaped, so a failed `ps` (missing binary, EAGAIN, an unparseable localised row, a permissions error)
- * fabricated "gone" for a shell that was still running, and the run then deleted the root underneath
- * it. This distinguishes the two:
- *
- *   - `alive`   - `ps` printed a row for the pid that parsed. `identity` is that row.
- *   - `gone`    - `ps` completed and printed nothing at all for the pid, with nothing on stderr. The
- *                 kernel had no matching process, which is the only real evidence of absence.
- *   - `unknown` - anything else: a non-empty stderr, a status that is neither 0 nor the no-match
- *                 status, non-string stdout, or output that did not parse. Not evidence of absence.
- *
- * The distinction rests on `ps`'s own behaviour: a missing pid yields exit 1 with empty stdout and
- * empty stderr, so silence is the signature of "no such process", while any diagnostic text means the
- * read itself failed. Guessing in the other direction here is what caused the defect.
- */
-export function probeProcess(pid, run = spawnSync) {
-  if (!Number.isInteger(pid) || pid <= 0) {
-    return { state: 'unknown', reason: 'pid-not-a-positive-integer' };
-  }
-  let result;
-  try {
-    result = run('ps', ['-p', String(pid), '-o', 'pid=,ppid=,rss=,lstart=,comm='], {
-      encoding: 'utf8',
-      env: { ...process.env, ...PS_ENV_PIN },
-    });
-  } catch (error) {
-    return { state: 'unknown', reason: `ps-threw: ${String(error?.message ?? error)}` };
-  }
-  if (!result || typeof result.stdout !== 'string') {
-    return { state: 'unknown', reason: 'ps-returned-no-stdout-string' };
-  }
-  const stderr = typeof result.stderr === 'string' ? result.stderr.trim() : '';
-  const stdout = result.stdout.trim();
-  if (stdout) {
-    const identity = parsePsRow(stdout);
-    if (!identity) return { state: 'unknown', reason: 'ps-row-unparseable' };
-    return { state: 'alive', identity };
-  }
-  // Empty stdout. Silence is the only acceptable evidence of absence: any stderr text, or a status
-  // that is not a clean success or the documented no-match code, means the read failed rather than
-  // the process being missing.
-  if (stderr) return { state: 'unknown', reason: `ps-stderr: ${stderr.split('\n')[0]}` };
-  if (result.status !== 0 && result.status !== 1) {
-    return { state: 'unknown', reason: `ps-status-${String(result.status)}` };
-  }
-  if (result.error) return { state: 'unknown', reason: `ps-error: ${String(result.error?.message ?? result.error)}` };
-  return { state: 'gone' };
-}
-
-/**
- * `lstart` and `comm` are localised: under a UTF-8 German or Japanese locale `ps` prints a translated
- * weekday/month and the parser below finds nothing, which turns every identity read into null and
- * disables teardown for the whole run. The child process owns its own locale, so the read is pinned
- * to C regardless of the operator's session. Without this the Darwin lane cannot pass on a
- * localised host - not a safety bug, but an unpassable run.
- */
-export const PS_ENV_PIN = Object.freeze({ LC_ALL: 'C', LANG: 'C', LC_TIME: 'C' });
-
-const PS_LSTART = /^(\d+)\s+(\d+)\s+(\d+)\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.*)$/;
-
-export function parsePsRow(stdout) {
-  const line = String(stdout ?? '').trim();
-  if (!line) return null;
-  const match = PS_LSTART.exec(line);
-  if (!match) return null;
-  const args = match[5].trim();
-  return {
-    pid: Number(match[1]),
-    ppid: Number(match[2]),
-    rssBytes: Number(match[3]) * 1024,
-    startStamp: match[4].replace(/\s+/g, ' ').trim(),
-    executable: args,
-  };
-}
-
-/**
- * `footprint -p <pid>` header: "ferryx [123]: 64-bit    Footprint: 1616 KB (...)".
- *
- * This, not resident size, is the quantity the plan states its acceptance in: the "Measured facts"
- * row that motivated the 2.5 GiB target is a `footprint -p` reading, and phys_footprint is what the
- * process is actually charged for. `ps -o rss` counts shared clean file-backed pages and whatever
- * happens to be resident at that instant, which is why a footprint acceptance judged on RSS was
- * reading a different (and much noisier) number than the one the band was written against.
- */
-export function parseMacFootprint(stdout) {
-  const match = /Footprint:\s*([\d.]+)\s*(B|KB|MB|GB)\b/.exec(String(stdout ?? ''));
-  if (!match) return null;
-  const unit = { B: 1, KB: 1024, MB: 1024 ** 2, GB: 1024 ** 3 }[match[2]];
-  const bytes = Math.round(Number(match[1]) * unit);
-  return Number.isFinite(bytes) && bytes > 0 ? bytes : null;
-}
-
-/**
- * Bytes the process is charged for, on the plan's own basis. macOS answers with phys_footprint from
- * `/usr/bin/footprint`; every other platform keeps the resident size already read for identity, so
- * the Linux lane is unchanged. Returns null (never a fabricated number) when the tool is missing or
- * its output does not parse, and the caller then falls back to the resident sum and says so.
- */
-export function measureFootprintBytes(pid, run = spawnSync, platform = process.platform) {
-  if (platform !== 'darwin' || !Number.isInteger(pid) || pid <= 0) return null;
-  let result;
-  try {
-    result = run('/usr/bin/footprint', ['-p', String(pid)], {
-      encoding: 'utf8',
-      maxBuffer: 8 * 1024 * 1024,
-      env: { ...process.env, ...PS_ENV_PIN },
-    });
-  } catch {
-    return null;
-  }
-  if (!result || typeof result.stdout !== 'string') return null;
-  return parseMacFootprint(result.stdout);
-}
-
-/** True while `pid` is still the exact process that was recorded. */
-export function identityMatches(recorded, current) {
-  if (!recorded || !current) return false;
-  return (
-    current.pid === recorded.pid &&
-    current.startStamp === recorded.startStamp &&
-    current.executable === recorded.executable
-  );
-}
-
-// ---------------------------------------------------------------------------------------------
-// daemon wire: JSON lines on a unix socket (data protocol and the frozen control-v1 channel)
-// ---------------------------------------------------------------------------------------------
-
-export function connectJsonLines(socketPath, timeoutMs = 15_000, callTimeoutMs = 30_000) {
-  return new Promise((resolve, reject) => {
-    const socket = net.connect({ path: socketPath });
-    let buffer = '';
-    let settled = false;
-    const pending = [];
-    socket.setNoDelay(true);
-
-    const failAll = (error) => {
-      while (pending.length > 0) pending.shift().reject(error);
-    };
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      socket.destroy();
-      reject(new Error(`timed out connecting to ${socketPath}`));
-    }, timeoutMs);
-
-    socket.on('data', (chunk) => {
-      buffer += chunk.toString('utf8');
-      let index = buffer.indexOf('\n');
-      while (index !== -1) {
-        const line = buffer.slice(0, index).trim();
-        buffer = buffer.slice(index + 1);
-        index = buffer.indexOf('\n');
-        if (!line) continue;
-        let value;
-        try {
-          value = JSON.parse(line);
-        } catch {
-          continue; // a partial or non-frame line is never a reply
-        }
-        // Streamed pane output is pushed, not answered; nothing here ever attaches, so these can
-        // only be ignored. Every other frame is a reply and resolves the oldest outstanding call.
-        if (value && (value.type === 'output' || value.type === 'replayChunk')) continue;
-        const waiter = pending.shift();
-        if (waiter) {
-          clearTimeout(waiter.watchdog);
-          waiter.resolve(value);
-        }
-      }
-    });
-    socket.on('error', (error) => {
-      if (!settled) {
-        settled = true;
-        clearTimeout(timer);
-        reject(error);
-        return;
-      }
-      failAll(error);
-    });
-    socket.on('close', () => {
-      failAll(new Error(`connection to ${socketPath} closed`));
-    });
-    socket.once('connect', () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve({
-        call: (request) => new Promise((resolveCall, rejectCall) => {
-          if (socket.destroyed) {
-            rejectCall(new Error(`connection to ${socketPath} is closed`));
-            return;
-          }
-          // A daemon that stops answering must fail the run, not hang it: every call has a bound.
-          const watchdog = setTimeout(() => {
-            const index = pending.findIndex((entry) => entry.watchdog === watchdog);
-            if (index !== -1) pending.splice(index, 1);
-            rejectCall(new Error(`no reply to ${request?.type} within ${callTimeoutMs} ms`));
-          }, callTimeoutMs);
-          pending.push({ resolve: resolveCall, reject: rejectCall, watchdog });
-          socket.write(`${JSON.stringify(request)}\n`);
-        }),
-        close: () => socket.destroy(),
-      });
-    });
-  });
-}
-
-/** The data protocol version this build speaks. Learned, never assumed: see handshakeWith. */
-export async function handshakeWith(connection, pid) {
-  let version = 6; // src-tauri/src/daemon/protocol.rs DAEMON_PROTOCOL_VERSION
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    const reply = await connection.call({ type: 'handshake', version });
-    if (reply?.type === 'handshakeOk') {
-      if (reply.pid !== pid) {
-        throw new UnverifiedError(
-          'DAEMON_NOT_ISOLATED',
-          `data socket answered as pid ${reply.pid}, expected the daemon we started (${pid})`,
-        );
-      }
-      return reply;
-    }
-    if (reply?.type === 'protocolMismatch' && Number.isInteger(reply.expectedVersion)) {
-      version = reply.expectedVersion;
-      continue;
-    }
-    throw new UnverifiedError('DAEMON_HANDSHAKE_FAILED', `handshake reply ${JSON.stringify(reply)}`);
-  }
-  throw new UnverifiedError('DAEMON_HANDSHAKE_FAILED', 'no handshakeOk after adopting expectedVersion');
-}
-
-/** control-v1 Hello. `pid` is the isolation proof: it must be the daemon we started. */
-export async function controlHello(control, pid) {
-  const reply = await control.call({ control: 1, op: 'Hello' });
-  if (!reply || reply.ok !== true) {
-    throw new UnverifiedError('DAEMON_CONTROL_UNAVAILABLE', `control Hello refused: ${JSON.stringify(reply)}`);
-  }
-  if (reply.pid !== pid) {
-    throw new UnverifiedError(
-      'DAEMON_NOT_ISOLATED',
-      `control socket answered as pid ${reply.pid}, expected the daemon we started (${pid})`,
-    );
-  }
-  return reply;
-}
-
-export async function controlInventory(control) {
-  const reply = await control.call({ control: 1, op: 'Inventory' });
-  if (!reply || reply.ok !== true) {
-    throw new UnverifiedError('DAEMON_CONTROL_UNAVAILABLE', `control Inventory refused: ${JSON.stringify(reply)}`);
-  }
-  return { liveLocal: reply.live_local, liveRemote: reply.live_remote, livePaired: reply.live_paired };
-}
-
-// ---------------------------------------------------------------------------------------------
-// keeper wire: 60-byte big-endian header + JSON payload (crates/ferryx-ptykeeper/src/protocol.rs)
-// ---------------------------------------------------------------------------------------------
-
-export function encodeKeeperFrame(kind, requestId, sequence, payload) {
-  const id = Buffer.from(requestId, 'ascii');
-  if (id.length !== 36) throw new GuardError(`keeper request id must be 36 bytes, got ${id.length}`);
-  const body = Buffer.from(JSON.stringify(payload ?? {}), 'utf8');
-  const header = Buffer.alloc(KEEPER_HEADER_BYTES);
-  KEEPER_MAGIC.copy(header, 0);
-  header.writeUInt16BE(KEEPER_FRAMING_VERSION, 4);
-  header.writeUInt16BE(kind, 6);
-  header.writeUInt32BE(body.length, 8);
-  id.copy(header, 12);
-  header.writeBigUInt64BE(BigInt(sequence), 48);
-  header.writeUInt16BE(0, 56); // no attached descriptors
-  header.writeUInt16BE(0, 58); // reserved flags must be 0
-  return Buffer.concat([header, body]);
-}
-
-/** Decodes one frame from the front of `buffer`; returns null while more bytes are needed. */
-export function decodeKeeperFrame(buffer) {
-  if (buffer.length < KEEPER_HEADER_BYTES) return null;
-  if (!buffer.subarray(0, 4).equals(KEEPER_MAGIC)) throw new Error('keeper frame magic is not FXKP');
-  const framing = buffer.readUInt16BE(4);
-  if (framing !== KEEPER_FRAMING_VERSION) throw new Error(`keeper framing version ${framing}`);
-  const kind = buffer.readUInt16BE(6);
-  const payloadLength = buffer.readUInt32BE(8);
-  if (buffer.length < KEEPER_HEADER_BYTES + payloadLength) return null;
-  const requestId = buffer.toString('ascii', 12, 48);
-  const frameSequence = Number(buffer.readBigUInt64BE(48));
-  const fdCount = buffer.readUInt16BE(56);
-  if (fdCount !== 0) throw new Error(`keeper frame carried ${fdCount} descriptors; none expected`);
-  const body = buffer.subarray(KEEPER_HEADER_BYTES, KEEPER_HEADER_BYTES + payloadLength).toString('utf8');
-  let payload;
-  try {
-    payload = JSON.parse(body);
-  } catch {
-    payload = null;
-  }
-  return {
-    frame: { kind, requestId, frameSequence, payload },
-    rest: buffer.subarray(KEEPER_HEADER_BYTES + payloadLength),
-  };
-}
-
-/**
- * One request/response against the keeper. Replies are correlated on `request_id`, never on "the
- * next frame": the keeper originates OUTPUT frames with a padding id, so position would be wrong.
- */
-export function connectKeeper(socketPath, timeoutMs = 15_000) {
-  return new Promise((resolve, reject) => {
-    const socket = net.connect({ path: socketPath });
-    let buffer = Buffer.alloc(0);
-    let settled = false;
-    const pending = new Map();
-    socket.setNoDelay(true);
-
-    const failAll = (error) => {
-      for (const waiter of pending.values()) waiter.reject(error);
-      pending.clear();
-    };
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      socket.destroy();
-      reject(new Error(`timed out connecting to the keeper at ${socketPath}`));
-    }, timeoutMs);
-
-    socket.on('data', (chunk) => {
-      buffer = Buffer.concat([buffer, chunk]);
-      for (;;) {
-        const decoded = decodeKeeperFrame(buffer);
-        if (!decoded) break;
-        buffer = decoded.rest;
-        const waiter = pending.get(decoded.frame.requestId);
-        if (!waiter) continue; // a keeper-originated frame (padded id) is nobody's reply
-        pending.delete(decoded.frame.requestId);
-        waiter.resolve(decoded.frame);
-      }
-    });
-    socket.on('error', (error) => {
-      if (!settled) {
-        settled = true;
-        clearTimeout(timer);
-        reject(error);
-        return;
-      }
-      failAll(error);
-    });
-    socket.on('close', () => failAll(new Error(`keeper connection to ${socketPath} closed`)));
-    socket.once('connect', () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      let sequence = 0;
-      resolve({
-        call: (kind, payload, deadlineMs = 15_000) => new Promise((resolveCall, rejectCall) => {
-          if (socket.destroyed) {
-            rejectCall(new Error(`keeper connection to ${socketPath} is closed`));
-            return;
-          }
-          const requestId = randomUUID();
-          sequence += 1;
-          const watchdog = setTimeout(() => {
-            pending.delete(requestId);
-            rejectCall(new Error(`keeper request ${kind} timed out after ${deadlineMs}ms`));
-          }, deadlineMs);
-          pending.set(requestId, {
-            resolve: (frame) => { clearTimeout(watchdog); resolveCall(frame); },
-            reject: (error) => { clearTimeout(watchdog); rejectCall(error); },
-          });
-          socket.write(encodeKeeperFrame(kind, requestId, sequence, payload));
-        }),
-        close: () => socket.destroy(),
-      });
-    });
-  });
-}
-
-/** HELLO_ACK.pid is the keeper's own statement of identity; it must equal the pid we spawned. */
-export async function keeperHello(keeper, pid) {
-  const frame = await keeper.call(KEEPER_KIND.hello, { protocolMajor: 1 });
-  if (frame.kind === KEEPER_KIND.error) {
-    throw new UnverifiedError('KEEPER_HANDSHAKE_FAILED', `keeper Error ${JSON.stringify(frame.payload)}`);
-  }
-  if (frame.kind !== KEEPER_KIND.helloAck) {
-    throw new UnverifiedError('KEEPER_HANDSHAKE_FAILED', `unexpected keeper frame kind ${frame.kind}`);
-  }
-  if (frame.payload?.pid !== pid) {
-    throw new UnverifiedError(
-      'KEEPER_IDENTITY_UNVERIFIED',
-      `keeper socket answered as pid ${frame.payload?.pid}, expected the keeper we started (${pid})`,
-    );
-  }
-  return frame.payload;
-}
-
-export async function keeperOwnership(keeper) {
-  const frame = await keeper.call(KEEPER_KIND.ownershipQuery, {});
-  if (frame.kind === KEEPER_KIND.error) {
-    throw new UnverifiedError('KEEPER_OWNERSHIP_FAILED', `keeper Error ${JSON.stringify(frame.payload)}`);
-  }
-  if (frame.kind !== KEEPER_KIND.ownershipList) {
-    throw new UnverifiedError('KEEPER_OWNERSHIP_FAILED', `unexpected keeper frame kind ${frame.kind}`);
-  }
-  const sessions = Array.isArray(frame.payload?.sessions) ? frame.payload.sessions : [];
-  return sessions;
-}
-
-/**
- * Decides whether a Shutdown may be sent at all. `Kind::Shutdown` retires every session the keeper
- * owns, so sending it to the wrong keeper would be destructive to somebody else's terminals. The
- * keeper wire has no bearer token to present, so the proof is structural and is checked here:
- *
- * 1. `proof` exists, i.e. HELLO completed. No proof, no request.
- * 2. The pid in that HELLO reply is the pid this run spawned. A keeper that answers as a different
- *    process is not ours, even if it is listening on our socket path.
- * 3. The socket the request travels over is inside this run's private root. That is what rules out
- *    the production keeper and any other daemon's keeper: their sockets are elsewhere.
- * 4. That socket is not inside the production runtime dir, checked a second time so a mis-built
- *    layout cannot pass merely because `root` was also mis-built.
- *
- * Anything not proven is refused. Refusal is recorded in the summary and keeps the root; it is never
- * an exception, because this runs inside teardown.
- */
-export function keeperShutdownGate({ proof, layout, env = process.env } = {}) {
-  if (!proof) return { allowed: false, reason: 'keeper-identity-never-verified' };
-  if (!Number.isInteger(proof.pid) || proof.pid !== proof.spawnedPid) {
-    return { allowed: false, reason: 'keeper-hello-pid-does-not-match-the-pid-this-run-spawned' };
-  }
-  if (!proof.socketPath || !layout?.root || !isInside(proof.socketPath, layout.root)) {
-    return { allowed: false, reason: 'keeper-socket-is-outside-the-run-root' };
-  }
-  const production = productionRuntimeDir(env);
-  if (production && (proof.socketPath === production || isInside(proof.socketPath, production))) {
-    return { allowed: false, reason: 'keeper-socket-is-inside-the-production-runtime' };
-  }
-  return { allowed: true };
-}
-
-/**
- * Asks the keeper to retire everything it owns, but only through `keeperShutdownGate`: the only
- * per-session shutdown seam that exists (`crates/ferryx-ptykeeper/src/server.rs`,
- * `Kind::Shutdown = 0x00f1` refuses later spawns and retires owned sessions). It does NOT replace
- * `stopRecorded` for the two children this run spawned - those are stopped by recorded identity - and
- * it never signals a pane pid: the 71 panes are keeper-owned, so the keeper is what releases them.
- */
-export async function requestKeeperShutdown(keeperConnection, { proof, layout, env } = {}) {
-  const gate = keeperShutdownGate({ proof, layout, env });
-  if (!gate.allowed) return { requested: false, refused: true, reason: gate.reason };
-  if (!keeperConnection) return { requested: false, reason: 'no-keeper-connection' };
-  try {
-    const frame = await keeperConnection.call(KEEPER_KIND.shutdown, {});
-    if (frame?.kind === KEEPER_KIND.shutdown) return { requested: true, acknowledged: true };
-    if (frame?.kind === KEEPER_KIND.error) {
-      return { requested: true, acknowledged: false, reason: JSON.stringify(frame.payload ?? {}) };
-    }
-    return { requested: true, acknowledged: false, reason: `unexpected frame kind ${frame?.kind}` };
-  } catch (error) {
-    return { requested: true, acknowledged: false, reason: String(error?.message ?? error) };
-  }
+  return isolatedChildEnv(layout, runId, base, scrollbackEnv(sessions), 'soak');
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1258,71 +651,6 @@ export function evaluateSoak({ samples, options, fullSpec }) {
 // ---------------------------------------------------------------------------------------------
 // runtime helpers
 // ---------------------------------------------------------------------------------------------
-
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-/**
- * Sleeps toward an absolute deadline in short steps, so a process that dies mid-run is noticed
- * within `stepMs` instead of after the whole interval. `onTick` may throw (e.g. ProcessGoneError).
- */
-async function sleepUntil(deadline, stepMs = 250, onTick = null) {
-  while (Date.now() < deadline) {
-    const remaining = deadline - Date.now();
-    await sleep(Math.min(stepMs, remaining));
-    if (onTick) onTick();
-  }
-}
-
-/**
- * Signals `pid` only while it is still exactly the recorded process. Never a name match, and never
- * on a bare pid: a falsy `recorded` means the spawn-time identity was never captured, which is a
- * refusal rather than a licence to signal whatever now holds that pid.
- *
- * `identity` is an identity *reader* (`(pid) => identity | null`), the same seam
- * `survivedTeardown` takes, so both teardown predicates are injectable one way and a test cannot
- * accidentally hand a reader where a `spawnSync` result was expected. Production default is
- * `processIdentity`, which is the `ps` read; `stopRecorded` binds its own `run` into that reader.
- */
-export function signalRecorded(recorded, signal, identity = processIdentity, kill = process.kill.bind(process)) {
-  if (!recorded) return false;
-  const current = identity(recorded.pid);
-  if (!identityMatches(recorded, current)) return false;
-  try {
-    kill(recorded.pid, signal);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Graceful stop of recorded processes: SIGTERM, a bounded wait for the recorded identities to go,
- * then SIGKILL on whatever still matches. Nothing else is ever signalled, and nothing is signalled
- * twice: the SIGKILL pass re-checks identity, so a pid reused during the wait is left alone.
- *
- * Every side effect is injectable, because the escalation is the part of this file that must not be
- * taken on faith: `waitMs` bounds the wait, `now` and `sleep` make that bound testable without
- * spending five real seconds, and `run`/`kill` keep `ps` and the signal out of the test.
- */
-export async function stopRecorded(
-  recorded,
-  { waitMs = 5_000, run = spawnSync, kill = process.kill.bind(process), sleep: nap = sleep, now = Date.now } = {},
-) {
-  const identityOf = (pid) => processIdentity(pid, run);
-  const signalled = (recorded ?? []).filter((entry) => signalRecorded(entry, 'SIGTERM', identityOf, kill));
-  if (signalled.length === 0) return { signalled: [], escalated: [] };
-  const deadline = now() + waitMs;
-  while (now() < deadline) {
-    if (signalled.every((entry) => !identityMatches(entry, processIdentity(entry.pid, run)))) {
-      return { signalled, escalated: [] };
-    }
-    await nap(100);
-  }
-  const escalated = signalled.filter((entry) => signalRecorded(entry, 'SIGKILL', identityOf, kill));
-  return { signalled, escalated };
-}
 
 /**
  * Describes a spawned child whose identity could not be read, for the operator to clear up by hand.
@@ -1698,25 +1026,6 @@ export function createSpawnGate({ spawnFn, clock = () => Date.now() } = {}) {
   };
 }
 
-/**
- * The command this tick types into one pane: a line that makes the *child* print `bytes` bytes.
- *
- * Why not send the bytes themselves: run14d typed 12 KiB per pane per tick straight at the tty and
- * the line discipline made the harness pay for it twice - a canonical line is capped at MAX_CANON
- * (1024 B on macOS) and the tty echoes every byte back - so tick cost went from ~15 s to 139-366 s,
- * every 30 s sample was missed and the run could not be verified. Here the harness types ~38 B and
- * the child produces the volume, which is exactly what the OUTPUT ring, the keeper's replay log and
- * the checkpoint hold, so the footprint being measured is the product's.
- *
- * `tr` maps NUL to `x` and emits no newline, so ONLCR cannot turn one byte into two and the produced
- * count is exactly the number asked for; `head -c` is both BSD and GNU. Returns null for a zero
- * budget, where the caller writes nothing at all.
- */
-export function outputCommand(bytes) {
-  if (!(bytes > 0)) return null;
-  return `head -c ${bytes} /dev/zero | tr '\\000' x`;
-}
-
 /** Bytes the workload types into one pane in one tick, including the line's terminating CR. */
 export function workloadInputBytes(bytesPerTick) {
   const command = outputCommand(bytesPerTick);
@@ -1793,7 +1102,7 @@ async function main(argv = process.argv.slice(2), env = process.env, deps = {}) 
   const options = parseArgs(argv, env);
   if (options.help) {
     console.log(
-      'usage: node scripts/soak-pty-footprint.mjs --daemon-bin <path> --keeper-bin <path>\n' +
+      'usage: bun scripts/soak-pty-footprint.mjs --daemon-bin <path> --keeper-bin <path>\n' +
         '         [--sessions 71] [--duration-min 60] [--interval-ms 30000]\n' +
         '         [--bytes-per-tick 12288] [--out <dir>] [--keep-root]\n\n' +
         'Runs the plan rev-5 footprint soak in a private root. Pass requires exactly\n' +
@@ -2275,25 +1584,13 @@ async function main(argv = process.argv.slice(2), env = process.env, deps = {}) 
   let data = null;
   let dataHandshake = null;
   try {
-    const readyDeadline = Date.now() + 30_000;
-    while (Date.now() < readyDeadline) {
-      if (daemonGone) throw new ProcessGoneError('the daemon exited before announcing readiness');
-      if (daemonTail.includes(DAEMON_READY_MARKER) && existsSync(layout.daemonSocket)) break;
-      await sleep(100);
-    }
-    if (!daemonTail.includes(DAEMON_READY_MARKER)) {
-      throw new UnverifiedError(
-        'DAEMON_NOT_READY',
-        `no ${DAEMON_READY_MARKER} on stdout within 30 s (tail: ${daemonTail.slice(-800).trim()})`,
-      );
-    }
-    control = await connectJsonLines(layout.controlSocket);
-    await controlHello(control, daemonPid);
-    data = await connectJsonLines(layout.daemonSocket);
-    dataHandshake = await handshakeWith(data, daemonPid);
+    ({ control, data, handshake: dataHandshake } = await connectDaemon({
+      layout,
+      pid: daemonPid,
+      readStdout: () => daemonTail,
+      isGone: () => daemonGone,
+    }));
   } catch (error) {
-    if (control) control.close();
-    if (data) data.close();
     return finish('unverified', error instanceof ProcessGoneError ? 3 : 4, 'daemon-unreachable', {
       reasons: [String(error?.message ?? error)],
     });
@@ -2303,30 +1600,14 @@ async function main(argv = process.argv.slice(2), env = process.env, deps = {}) 
   const spawnedIds = [];
   let routing = null;
   try {
-    const registered = await data.call({
-      type: 'registerWorkspace',
-      workspaceId: 'soak-workspace',
-      repoRoot: layout.project,
-    });
-    if (registered?.type !== 'registerWorkspaceOk') {
-      throw new UnverifiedError('DAEMON_WORKLOAD_FAILED', `registerWorkspace: ${JSON.stringify(registered)}`);
-    }
+    await registerWorkspace(data, 'soak-workspace', layout.project);
     for (let index = 0; index < options.sessions; index += 1) {
-      const reply = await data.call({
-        type: 'spawn',
+      spawnedIds.push(await spawnSession(data, {
         clientRequestId: `${runId}-spawn-${index}`,
         workspaceId: 'soak-workspace',
         cwd: layout.project,
-        cols: 120,
-        rows: 40,
-      });
-      if (reply?.type !== 'spawnOk') {
-        throw new UnverifiedError(
-          'DAEMON_WORKLOAD_FAILED',
-          `spawn ${index + 1}/${options.sessions}: ${JSON.stringify(reply)}`,
-        );
-      }
-      spawnedIds.push(reply.sessionId);
+        label: `${index + 1}/${options.sessions}`,
+      }));
     }
     routing = await readRouting({ control, data, keeperConnection, spawnedIds, sessions: options.sessions });
     if (!routing.reconciliation.ok) throw routingError(routing.reconciliation, options.sessions);
@@ -2397,12 +1678,9 @@ async function main(argv = process.argv.slice(2), env = process.env, deps = {}) 
       // MAX_CANON) never sees the payload it is being measured on. run14d typed the 12 KiB itself and
       // paid 139-366 s per tick for it, which is what made it unverifiable.
       let writeFailures = 0;
-      const command = outputCommand(options.bytesPerTick);
-      if (command !== null) {
-        const encoded = Buffer.from(`${command}\r`, 'utf8').toString('base64');
-        for (let index = 0; index < spawnedIds.length; index += 1) {
-          const reply = await data.call({ type: 'write', sessionId: spawnedIds[index], data: encoded });
-          if (reply?.type !== 'writeOk') writeFailures += 1;
+      if (outputCommand(options.bytesPerTick) !== null) {
+        for (const sessionId of spawnedIds) {
+          if (!(await writeOutputCommand(data, sessionId, options.bytesPerTick))) writeFailures += 1;
         }
         ticksWritten += 1;
       }
