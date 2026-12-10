@@ -225,6 +225,35 @@ impl ResourceSampler {
     }
 }
 
+/// What a supervisor lane launch checks before it opens a pane: free space on one volume and
+/// the host's memory. `None` is a reading this host could not take; nothing is guessed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AdmissionReading {
+    pub disk_free_bytes: Option<u64>,
+    pub memory_total_bytes: Option<u64>,
+    pub memory_available_bytes: Option<u64>,
+}
+
+/// [`AdmissionReading`] for `disk_path`'s volume. Reads only memory and disk, never the CPU
+/// interval or the process table a full [`ResourceSampler::sample`] takes. Blocking: call it
+/// from a blocking task.
+pub fn admission_reading(disk_path: &Path) -> AdmissionReading {
+    let (memory, (_, disk_free_bytes)) = platform::admission(disk_path);
+    admission_from(memory, disk_free_bytes)
+}
+
+fn admission_from(memory: MemoryReading, disk_free_bytes: Option<u64>) -> AdmissionReading {
+    let memory_available_bytes = match (memory.total_bytes, memory.used_bytes) {
+        (Some(total), Some(used)) if used <= total => Some(total - used),
+        _ => None,
+    };
+    AdmissionReading {
+        disk_free_bytes,
+        memory_total_bytes: memory.total_bytes.filter(|_| memory_available_bytes.is_some()),
+        memory_available_bytes,
+    }
+}
+
 fn wall_time_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -619,6 +648,10 @@ mod platform {
         }
     }
 
+    pub(super) fn admission(disk_path: &Path) -> (MemoryReading, (Option<u64>, Option<u64>)) {
+        (memory(), disk_usage(disk_path))
+    }
+
     fn cpu_counters() -> Option<CpuCounters> {
         #[cfg(target_os = "linux")]
         {
@@ -803,11 +836,21 @@ mod platform {
             process_cpu: false,
         }
     }
+
+    /// One PowerShell launch answers memory and disk together; the rest of it is unused.
+    pub(super) fn admission(disk_path: &Path) -> (MemoryReading, (Option<u64>, Option<u64>)) {
+        let reading = read(disk_path);
+        (reading.memory, reading.disk)
+    }
 }
 
 #[cfg(not(any(unix, windows)))]
 mod platform {
     use super::*;
+
+    pub(super) fn admission(_: &Path) -> (MemoryReading, (Option<u64>, Option<u64>)) {
+        (MemoryReading::default(), (None, None))
+    }
 
     pub(super) fn read(_: &Path) -> PlatformReading {
         PlatformReading {
@@ -840,6 +883,41 @@ mod tests {
                 worktree_path: None,
             },
         ]
+    }
+
+    #[test]
+    fn admission_reading_reports_available_memory_only_when_it_adds_up() {
+        let memory = |total, used| MemoryReading {
+            total_bytes: total,
+            used_bytes: used,
+            ..MemoryReading::default()
+        };
+        assert_eq!(
+            admission_from(memory(Some(100), Some(30)), Some(7)),
+            AdmissionReading {
+                disk_free_bytes: Some(7),
+                memory_total_bytes: Some(100),
+                memory_available_bytes: Some(70),
+            }
+        );
+        for (total, used) in [(Some(100), None), (None, Some(30)), (Some(10), Some(30))] {
+            assert_eq!(
+                admission_from(memory(total, used), None),
+                AdmissionReading::default(),
+                "{total:?}/{used:?}"
+            );
+        }
+    }
+
+    // Whatever this host can read, a real reading never reports more free memory than it has.
+    #[test]
+    fn admission_reading_of_this_host_is_consistent() {
+        let reading = admission_reading(&std::env::temp_dir());
+        if let (Some(total), Some(available)) =
+            (reading.memory_total_bytes, reading.memory_available_bytes)
+        {
+            assert!(available <= total);
+        }
     }
 
     #[test]

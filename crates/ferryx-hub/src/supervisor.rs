@@ -4106,6 +4106,8 @@ pub mod dispatcher;
 pub mod fence_gate;
 pub mod handover;
 pub mod hold;
+pub mod lane_admission;
+pub mod lane_launch;
 pub mod ownership;
 pub mod goal_report;
 pub mod health;

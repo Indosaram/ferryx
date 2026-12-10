@@ -509,7 +509,8 @@ impl AgentControl for RecordingControl {
             request_id: send.request_id.clone(),
         };
         if let Err(error) = self.execute(send.host_id.as_deref(), op).await {
-            return Delivery::from_error_code(error.to_string().split_whitespace().next());
+            let text = error.to_string();
+            return Delivery::from_error(text.split_whitespace().next(), Some(text.as_str()));
         }
         match script {
             ReceiptScript::Echo => {
@@ -542,7 +543,39 @@ pub const AGENT_LAUNCH_UNAVAILABLE: &str = "AGENT_LAUNCH_UNAVAILABLE";
 pub struct LaunchedAgent {
     pub agent: String,
     pub session_id: String,
+    /// Set when the pane exists but must not be sent the brief (its trust dialog could not be
+    /// answered, or its model was not read back as the pinned one). The dispatcher binds the
+    /// pane, so it is not launched again, and holds the goal for the owner with this reason.
+    pub hold: Option<String>,
 }
+
+/// A lane launch the hub held after the pane opened ([`LaunchedAgent::hold`]).
+pub const LANE_LAUNCH_HELD: &str = "LANE_LAUNCH_HELD";
+
+/// A worktree the hub itself created for a lane (`lane_owned_worktrees`, registered, on its
+/// `lane/<key>` branch): its canonical path and the source repository's top level.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedWorktree {
+    pub path: String,
+    pub repo: String,
+}
+
+/// What the dispatcher knows about the lane a worker pane opens for, read from the hub's own
+/// store, so a launcher can act on facts it did not have to guess from the path.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LaneLaunch {
+    /// The hub-created worktree the pane opens in, when its cwd is one.
+    pub owned_worktree: Option<OwnedWorktree>,
+    /// The goal's supervisor project is mapped on this host to that worktree's source
+    /// repository: the owner registered it for supervised work.
+    pub registered_project: bool,
+    /// The owner's pinned lane model (`FERRYX_HUB_LANE_MODEL`). `None` pins nothing.
+    pub model: Option<String>,
+}
+
+/// A pinned lane model this launcher cannot start an agent with, or could not read back from
+/// the agent before its start window closed.
+pub const LANE_MODEL_UNVERIFIED: &str = "LANE_MODEL_UNVERIFIED";
 
 /// Launches a pane and returns its daemon session id. The lane runner uses this
 /// instead of the gateway's SSH/tmux runner.
@@ -561,6 +594,20 @@ pub trait TaskLauncher: Send + Sync {
         Err(HubError::message(format!(
             "{AGENT_LAUNCH_UNAVAILABLE}: this launcher cannot start a coding agent in a pane"
         )))
+    }
+
+    /// [`TaskLauncher::launch_agent_pane`] for a supervisor lane, with what the hub knows about
+    /// it ([`LaneLaunch`]): the daemon bridge answers a hub-created worktree's trust dialog and
+    /// pins the lane model. This default can do neither: without a pinned model it opens the
+    /// pane as before, and with one it refuses ([`LANE_MODEL_UNVERIFIED`]) rather than start a
+    /// worker on an unverified model.
+    async fn launch_lane_agent_pane(&self, cwd: &str, lane: &LaneLaunch) -> Result<LaunchedAgent> {
+        if let Some(model) = &lane.model {
+            return Err(HubError::message(format!(
+                "{LANE_MODEL_UNVERIFIED}: this launcher cannot pin the lane model {model}"
+            )));
+        }
+        self.launch_agent_pane(cwd).await
     }
 
     /// Paired hosts that can take a lane now (machine grant, paired, online).
@@ -591,6 +638,10 @@ pub struct FixedLauncher {
     /// When set, [`TaskLauncher::launch_agent_pane`] fails with this text instead of opening
     /// an agent pane (a host with no installed agent).
     pub agent_refusal: Mutex<Option<String>>,
+    /// The lane context of every lane launch.
+    pub lanes: Mutex<Vec<LaneLaunch>>,
+    /// When set, a lane launch opens its pane and reports this hold reason.
+    pub hold: Mutex<Option<String>>,
 }
 
 impl FixedLauncher {
@@ -600,6 +651,8 @@ impl FixedLauncher {
             launched: Mutex::new(Vec::new()),
             agents: Mutex::new(Vec::new()),
             agent_refusal: Mutex::new(None),
+            lanes: Mutex::new(Vec::new()),
+            hold: Mutex::new(None),
         }
     }
 
@@ -629,7 +682,15 @@ impl TaskLauncher for FixedLauncher {
         Ok(LaunchedAgent {
             agent: "fixed".to_owned(),
             session_id: self.session_id.lock().expect("session").clone(),
+            hold: None,
         })
+    }
+
+    async fn launch_lane_agent_pane(&self, cwd: &str, lane: &LaneLaunch) -> Result<LaunchedAgent> {
+        self.lanes.lock().expect("lanes").push(lane.clone());
+        let mut launched = self.launch_agent_pane(cwd).await?;
+        launched.hold = self.hold.lock().expect("hold").clone();
+        Ok(launched)
     }
 }
 
@@ -813,6 +874,50 @@ mod tests {
                 "{code} may follow a write"
             );
         }
+    }
+
+    /// A launcher that only knows how to open an agent pane.
+    struct PlainLauncher;
+
+    #[async_trait]
+    impl TaskLauncher for PlainLauncher {
+        async fn launch_pane(&self, _cwd: &str, _command: &[String]) -> Result<String> {
+            Ok("shell".into())
+        }
+
+        async fn launch_agent_pane(&self, _cwd: &str) -> Result<LaunchedAgent> {
+            Ok(LaunchedAgent {
+                agent: "claude".into(),
+                session_id: "pane".into(),
+                hold: None,
+            })
+        }
+    }
+
+    // A launcher that cannot pin a model opens the lane pane as before when none is pinned, and
+    // refuses (opening nothing) when one is.
+    #[tokio::test]
+    async fn a_launcher_that_cannot_pin_refuses_a_pinned_lane_model() {
+        let plain = LaneLaunch::default();
+        assert_eq!(
+            PlainLauncher
+                .launch_lane_agent_pane("/repo", &plain)
+                .await
+                .unwrap()
+                .session_id,
+            "pane"
+        );
+        let pinned = LaneLaunch {
+            model: Some("claude-opus-5-5".into()),
+            ..LaneLaunch::default()
+        };
+        let error = PlainLauncher
+            .launch_lane_agent_pane("/repo", &pinned)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(LANE_MODEL_UNVERIFIED), "{error}");
+        assert!(error.contains("claude-opus-5-5"), "{error}");
     }
 
     // A refusal keeps the target's own words beside its code; the code alone still decides.

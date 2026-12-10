@@ -356,7 +356,7 @@ impl WorkerTransport for MhcWorker {
                         code.map(|code| format!("MHC_{}", code.to_ascii_uppercase()))
                             .unwrap_or_else(|| MHC_PROMPT_REFUSED.to_owned()),
                     )
-                    .with_message(Some(&error)),
+                    .with_message(Some(error.as_str())),
                 }
             }
             Err(RequestError::Timeout) => {
