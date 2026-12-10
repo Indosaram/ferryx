@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Filter, X } from "lucide-react";
+import { useTranslation } from "react-i18next";
 
 export interface SearchFilters {
   from?: string;
@@ -17,6 +18,7 @@ interface AdvancedSearchProps {
 }
 
 export function AdvancedSearchPanel({ filters, onChange }: AdvancedSearchProps) {
+  const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const activeCount = Object.values(filters).filter(Boolean).length;
 
@@ -38,7 +40,8 @@ export function AdvancedSearchPanel({ filters, onChange }: AdvancedSearchProps) 
             ? "text-primary hover:bg-primary/80/10"
             : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
         }`}
-        title="Search filters"
+        title={t("search.filters.title")}
+        aria-label={t("search.filters.title")}
       >
         <Filter size={14} />
         {activeCount > 0 && (
@@ -51,28 +54,28 @@ export function AdvancedSearchPanel({ filters, onChange }: AdvancedSearchProps) 
       {open && (
         <div className="absolute left-0 right-0 top-full z-40 border-b border-border bg-background p-3 shadow-lg">
           <div className="mb-2 flex items-center justify-between">
-            <span className="text-xs font-medium text-muted-foreground">Filters</span>
+            <span className="text-xs font-medium text-muted-foreground">{t("search.filters.heading")}</span>
             {activeCount > 0 && (
               <button
                 type="button"
                 onClick={clearAll}
                 className="flex items-center gap-1 text-xs text-muted-foreground hover:text-muted-foreground"
               >
-                <X size={10} /> Clear all
+                <X size={10} /> {t("search.filters.clearAll")}
               </button>
             )}
           </div>
           <div className="grid grid-cols-2 gap-2">
             <input
               type="text"
-              placeholder="From..."
+              placeholder={t("search.filters.fromPlaceholder")}
               value={filters.from ?? ""}
               onChange={(e) => updateFilter("from", e.target.value)}
               className="rounded border border-border bg-card px-2 py-1.5 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none"
             />
             <input
               type="text"
-              placeholder="To..."
+              placeholder={t("search.filters.toPlaceholder")}
               value={filters.to ?? ""}
               onChange={(e) => updateFilter("to", e.target.value)}
               className="rounded border border-border bg-card px-2 py-1.5 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none"
@@ -82,14 +85,16 @@ export function AdvancedSearchPanel({ filters, onChange }: AdvancedSearchProps) 
               value={filters.dateFrom ?? ""}
               onChange={(e) => updateFilter("dateFrom", e.target.value)}
               className="rounded border border-border bg-card px-2 py-1.5 text-xs text-foreground focus:border-ring focus:outline-none"
-              title="From date"
+              title={t("search.filters.fromDate")}
+              aria-label={t("search.filters.fromDate")}
             />
             <input
               type="date"
               value={filters.dateTo ?? ""}
               onChange={(e) => updateFilter("dateTo", e.target.value)}
               className="rounded border border-border bg-card px-2 py-1.5 text-xs text-foreground focus:border-ring focus:outline-none"
-              title="To date"
+              title={t("search.filters.toDate")}
+              aria-label={t("search.filters.toDate")}
             />
           </div>
           <div className="mt-2 flex flex-wrap gap-3">
@@ -100,7 +105,7 @@ export function AdvancedSearchPanel({ filters, onChange }: AdvancedSearchProps) 
                 onChange={(e) => updateFilter("hasAttachment", e.target.checked || undefined)}
                 className="rounded border-input bg-card text-primary focus:ring-ring"
               />
-              Has attachment
+              {t("search.filters.hasAttachment")}
             </label>
             <label className="flex items-center gap-1.5 text-xs text-muted-foreground pointer-coarse:min-h-11">
               <input
@@ -109,7 +114,7 @@ export function AdvancedSearchPanel({ filters, onChange }: AdvancedSearchProps) 
                 onChange={(e) => updateFilter("isUnread", e.target.checked || undefined)}
                 className="rounded border-input bg-card text-primary focus:ring-ring"
               />
-              Unread only
+              {t("search.filters.unreadOnly")}
             </label>
             <label className="flex items-center gap-1.5 text-xs text-muted-foreground pointer-coarse:min-h-11">
               <input
@@ -118,7 +123,7 @@ export function AdvancedSearchPanel({ filters, onChange }: AdvancedSearchProps) 
                 onChange={(e) => updateFilter("isStarred", e.target.checked || undefined)}
                 className="rounded border-input bg-card text-primary focus:ring-ring"
               />
-              Starred only
+              {t("search.filters.starredOnly")}
             </label>
           </div>
         </div>

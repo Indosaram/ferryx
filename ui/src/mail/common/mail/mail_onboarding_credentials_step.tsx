@@ -180,12 +180,12 @@ function MailServerAdvancedSettings({state, actions, copy}: MailServerAdvancedSe
             <Label htmlFor="imap-encryption" className="text-[10px]">{copy('account.encryption', 'Encryption')}</Label>
             <Select value={state.imapEncryption} onValueChange={(value) => { if (isMailServerEncryption(value)) actions.onImapEncryptionChange(value); }} disabled={state.busy}>
               <SelectTrigger id="imap-encryption" className="h-8 bg-background text-xs">
-                <SelectValue placeholder="Select" />
+                <SelectValue placeholder={copy('account.encryptionSelect', 'Select')} />
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="Tls">TLS</SelectItem>
                 <SelectItem value="StartTls">STARTTLS</SelectItem>
-                <SelectItem value="None">None</SelectItem>
+                <SelectItem value="None">{copy('account.encryptionNone', 'None')}</SelectItem>
               </SelectContent>
             </Select>
           </div>
@@ -207,12 +207,12 @@ function MailServerAdvancedSettings({state, actions, copy}: MailServerAdvancedSe
             <Label htmlFor="smtp-encryption" className="text-[10px]">{copy('account.encryption', 'Encryption')}</Label>
             <Select value={state.smtpEncryption} onValueChange={(value) => { if (isMailServerEncryption(value)) actions.onSmtpEncryptionChange(value); }} disabled={state.busy}>
               <SelectTrigger id="smtp-encryption" className="h-8 bg-background text-xs">
-                <SelectValue placeholder="Select" />
+                <SelectValue placeholder={copy('account.encryptionSelect', 'Select')} />
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="Tls">TLS</SelectItem>
                 <SelectItem value="StartTls">STARTTLS</SelectItem>
-                <SelectItem value="None">None</SelectItem>
+                <SelectItem value="None">{copy('account.encryptionNone', 'None')}</SelectItem>
               </SelectContent>
             </Select>
           </div>

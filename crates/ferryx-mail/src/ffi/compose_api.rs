@@ -49,6 +49,8 @@ pub struct ReplyContext {
 
 #[derive(Clone)]
 pub(crate) struct SmtpCredentials {
+    /// The sending account; names where a copy of the sent message is filed.
+    pub(crate) account_id: String,
     pub(crate) email: String,
     pub(crate) smtp_host: String,
     pub(crate) smtp_port: u16,
@@ -94,46 +96,51 @@ fn map_outbox_item(row: &rusqlite::Row) -> rusqlite::Result<OutboxItem> {
     })
 }
 
-pub(crate) fn get_smtp_credentials(
-    conn: &rusqlite::Connection,
-    credential_key: &[u8; 32],
-    account_id: &str,
-) -> Result<SmtpCredentials> {
-    let (email, smtp_host, smtp_port, smtp_enc_str, username): (
-        String,
-        String,
-        u16,
-        String,
-        String,
-    ) = conn
-        .query_row(
-            "SELECT email, smtp_host, smtp_port, smtp_encryption, username FROM accounts WHERE id = ?1",
-            [account_id],
-            |row| {
-                let port: i64 = row.get("smtp_port")?;
-                Ok((
-                    row.get::<_, String>("email")?,
-                    row.get::<_, String>("smtp_host")?,
-                    port as u16,
-                    row.get::<_, String>("smtp_encryption")?,
-                    row.get::<_, String>("username")?,
-                ))
-            },
-        )
-        .map_err(|_| MailFfiError::AccountNotFound(account_id.to_string()))?;
+type SmtpAccountFields = (String, String, u16, String, String);
 
-    let auth = resolve_account_auth(conn, credential_key, account_id)?;
+fn smtp_account_fields(conn: &rusqlite::Connection, account_id: &str) -> Result<SmtpAccountFields> {
+    conn.query_row(
+        "SELECT email, smtp_host, smtp_port, smtp_encryption, username FROM accounts WHERE id = ?1",
+        [account_id],
+        |row| {
+            let port: i64 = row.get("smtp_port")?;
+            Ok((
+                row.get::<_, String>("email")?,
+                row.get::<_, String>("smtp_host")?,
+                port as u16,
+                row.get::<_, String>("smtp_encryption")?,
+                row.get::<_, String>("username")?,
+            ))
+        },
+    )
+    .map_err(|_| MailFfiError::AccountNotFound(account_id.to_string()))
+}
 
-    Ok(SmtpCredentials {
+fn smtp_credentials_from(account_id: &str, fields: SmtpAccountFields, auth: ImapAuth) -> SmtpCredentials {
+    let (email, smtp_host, smtp_port, smtp_enc_str, username) = fields;
+    SmtpCredentials {
+        account_id: account_id.to_string(),
         email,
         smtp_host,
         smtp_port,
         smtp_encryption: ferryx_mail_core::models::account::Encryption::from_str_lossy(&smtp_enc_str),
         username,
-        auth: auth.auth,
-    })
+        auth,
+    }
 }
 
+pub(crate) fn get_smtp_credentials(
+    conn: &rusqlite::Connection,
+    credential_key: &[u8; 32],
+    account_id: &str,
+) -> Result<SmtpCredentials> {
+    let fields = smtp_account_fields(conn, account_id)?;
+    let auth = resolve_account_auth(conn, credential_key, account_id)?;
+    Ok(smtp_credentials_from(account_id, fields, auth.auth))
+}
+
+/// [`get_smtp_credentials`] for async callers: the account row is read in a
+/// short lease and an OAuth2 refresh runs with no lease held (B6).
 pub(crate) async fn smtp_credentials_async(
     ctx: &crate::state::AppCtx,
     account_id: &str,
@@ -142,8 +149,12 @@ pub(crate) async fn smtp_credentials_async(
     let key = ctx.credential_key;
     let account_id = account_id.to_owned();
     tokio::task::spawn_blocking(move || {
-        let conn = pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
-        get_smtp_credentials(&conn, &key, &account_id)
+        let fields = {
+            let conn = pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
+            smtp_account_fields(&conn, &account_id)?
+        };
+        let auth = crate::account::resolve_account_auth_pooled(&pool, &key, &account_id)?;
+        Ok(smtp_credentials_from(&account_id, fields, auth.auth))
     }).await.map_err(|e| MailFfiError::Internal(format!("SMTP credential task: {e}")))?
 }
 
@@ -164,13 +175,16 @@ pub(crate) async fn send_smtp_message(
     attachments: Vec<ferryx_mail_core::smtp_client::ComposeAttachment>,
     calendar_alternative: Option<ferryx_mail_core::smtp_client::CalendarAlternativePart>,
 ) -> Result<()> {
-    tokio::task::spawn_blocking(move || {
+    let account_id = creds.account_id.clone();
+    // iTIP replies are protocol traffic, not correspondence: they are not filed.
+    let file_in_sent = calendar_alternative.is_none();
+    let message = tokio::task::spawn_blocking(move || {
         let secret = match &creds.auth {
             ImapAuth::Password(password) => password.as_str(),
             ImapAuth::OAuth2 { access_token } if use_xoauth2 => access_token.as_str(),
             ImapAuth::OAuth2 { .. } => "",
         };
-        ferryx_mail_core::smtp_client::send_email(
+        ferryx_mail_core::smtp_client::send_email_returning_message(
             &creds.smtp_host,
             creds.smtp_port,
             &creds.smtp_encryption,
@@ -193,7 +207,102 @@ pub(crate) async fn send_smtp_message(
     })
     .await
     .map_err(|e| MailFfiError::Internal(e.to_string()))?
-    .map_err(MailFfiError::Core)
+    .map_err(MailFfiError::Core)?;
+    if file_in_sent {
+        file_sent_copy(account_id, message);
+    }
+    Ok(())
+}
+
+/// Providers whose SMTP submission already files a copy in Sent (Gmail,
+/// Microsoft 365 / Outlook.com). APPENDing there would duplicate the message.
+pub(crate) fn provider_files_sent_mail(auth_type: &str, imap_host: &str, smtp_host: &str) -> bool {
+    let auth_type = auth_type.to_ascii_lowercase();
+    if ["gmail", "google", "microsoft", "outlook", "office"]
+        .iter()
+        .any(|provider| auth_type.contains(provider))
+    {
+        return true;
+    }
+    [imap_host, smtp_host].iter().any(|host| {
+        let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        [
+            "gmail.com",
+            "googlemail.com",
+            "office365.com",
+            "outlook.com",
+            "hotmail.com",
+            "live.com",
+        ]
+        .iter()
+        .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
+    })
+}
+
+/// Files `message` (the bytes the SMTP server accepted) in the account's Sent
+/// folder when the provider does not do so itself (B9), then refreshes the
+/// account so the local Sent row comes from the normal sync. Runs detached:
+/// the message is already sent, so a failure here is logged and never turns
+/// the send into an error. Every database step is a short lease; the IMAP
+/// APPEND runs with none held.
+fn file_sent_copy(account_id: String, message: Vec<u8>) {
+    let Ok(ctx) = crate::state::ctx() else { return };
+    let Some(runtime) = crate::runtime::runtime() else { return };
+    runtime.spawn(async move {
+        let append_ctx = std::sync::Arc::clone(&ctx);
+        let append_account = account_id.clone();
+        let filed = tokio::task::spawn_blocking(move || append_to_sent(&append_ctx, &append_account, &message))
+            .await
+            .map_err(|e| MailFfiError::Internal(format!("Sent APPEND task: {e}")))
+            .and_then(|result| result);
+        if let Err(error) = filed {
+            log::warn!("[mail-ffi] could not file sent message for {account_id} in Sent: {error}");
+        }
+        if cfg!(test) {
+            return;
+        }
+        if let Err(error) = crate::sync::sync_account_once(ctx, &account_id).await {
+            log::info!("[mail-ffi] post-send sync for {account_id} failed: {error}");
+        }
+    });
+}
+
+/// Returns whether a copy was APPENDed.
+pub(crate) fn append_to_sent(ctx: &crate::state::AppCtx, account_id: &str, message: &[u8]) -> Result<bool> {
+    let sent_path = {
+        let conn = ctx.pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
+        let (auth_type, imap_host, smtp_host): (String, String, String) = conn.query_row(
+            "SELECT auth_type, imap_host, smtp_host FROM accounts WHERE id = ?1",
+            [account_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        if provider_files_sent_mail(&auth_type, &imap_host, &smtp_host) {
+            return Ok(false);
+        }
+        let sent: Option<String> = conn
+            .query_row(
+                "SELECT path FROM folders WHERE account_id = ?1 AND folder_type = 'sent' ORDER BY path LIMIT 1",
+                [account_id],
+                |row| row.get(0),
+            )
+            .map(Some)
+            .or_else(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })?;
+        match sent {
+            Some(path) => path,
+            None => {
+                log::info!("[mail-ffi] {account_id} has no Sent folder; the sent message is not filed");
+                return Ok(false);
+            }
+        }
+    };
+    let mut resolved = crate::account::resolve_account_auth_pooled(&ctx.pool, &ctx.credential_key, account_id)?;
+    let mut client = crate::account::connect_imap_with_retry_pooled(&ctx.pool, &ctx.credential_key, &mut resolved)?;
+    let appended = client.append_seen(&sent_path, message).map_err(MailFfiError::Core);
+    crate::account::safe_logout(client);
+    appended.map(|()| true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1849,5 +1958,43 @@ mod ulw_t6_tests {
     fn preserves_plain_uuid() {
         let id = "a54a1eb5-d624-4437-9ea7-914eb56a6f01";
         assert_eq!(sanitize_cache_component(id), id);
+    }
+}
+
+#[cfg(test)]
+mod sent_filing_tests {
+    use super::*;
+
+    #[test]
+    fn gmail_and_microsoft_file_sent_mail_themselves() {
+        assert!(provider_files_sent_mail("oauth2_gmail", "imap.gmail.com", "smtp.gmail.com"));
+        assert!(provider_files_sent_mail("password", "imap.gmail.com", "smtp.gmail.com"));
+        assert!(provider_files_sent_mail("oauth2_microsoft", "outlook.office365.com", "smtp.office365.com"));
+        assert!(provider_files_sent_mail("password", "outlook.office365.com", "smtp-mail.outlook.com"));
+        assert!(provider_files_sent_mail("password", "imap-mail.outlook.com", "smtp-mail.outlook.com"));
+    }
+
+    #[test]
+    fn other_providers_need_an_append() {
+        assert!(!provider_files_sent_mail("password", "imap.fastmail.com", "smtp.fastmail.com"));
+        assert!(!provider_files_sent_mail("password", "imap.example.com", "smtp.example.com"));
+        // A look-alike domain is not Gmail.
+        assert!(!provider_files_sent_mail("password", "imap.notgmail.com", "smtp.notgmail.com"));
+    }
+
+    #[test]
+    fn append_is_skipped_without_a_sent_folder_and_for_auto_filing_providers() {
+        let ctx = crate::test_support::ctx(crate::test_support::pool_with_seeded_data());
+        {
+            let conn = ctx.pool.get().unwrap();
+            conn.execute("UPDATE accounts SET imap_host='imap.gmail.com' WHERE id='acc1'", []).unwrap();
+        }
+        assert!(!append_to_sent(&ctx, "acc1", b"Subject: x\r\n\r\nbody").unwrap());
+        {
+            let conn = ctx.pool.get().unwrap();
+            conn.execute("UPDATE accounts SET imap_host='imap.example.com' WHERE id='acc1'", []).unwrap();
+            conn.execute("UPDATE folders SET folder_type='custom' WHERE account_id='acc1' AND folder_type='sent'", []).unwrap();
+        }
+        assert!(!append_to_sent(&ctx, "acc1", b"Subject: x\r\n\r\nbody").unwrap(), "no Sent folder: nothing to file into");
     }
 }

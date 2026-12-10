@@ -356,3 +356,93 @@ fn oauth_cancel_ffi_test() {
     crate::state::pending_pkce().take(state);
     crate::state::cancellation_store().remove(state);
 }
+
+fn endpoints(auth_type: &str) -> StoredEndpoints {
+    StoredEndpoints {
+        auth_type: auth_type.to_string(),
+        imap_host: "imap.example.com".to_string(),
+        imap_port: 993,
+        smtp_host: "smtp.example.com".to_string(),
+        smtp_port: 587,
+    }
+}
+
+fn update(edit: impl FnOnce(&mut ferryx_mail_core::models::account::UpdateAccountRequest)) -> ferryx_mail_core::models::account::UpdateAccountRequest {
+    let mut request: ferryx_mail_core::models::account::UpdateAccountRequest =
+        serde_json::from_value(serde_json::json!({ "id": "acc1" })).unwrap();
+    edit(&mut request);
+    request
+}
+
+fn refused(result: Result<(), MailFfiError>) -> bool {
+    matches!(result, Err(MailFfiError::InvalidRequest(ref m)) if m.starts_with(MAIL_CREDENTIALS_REQUIRED))
+}
+
+#[test]
+fn a_server_change_needs_the_password_again() {
+    let current = endpoints("password");
+    // Unchanged or same-value fields keep the stored password.
+    assert!(check_endpoint_change(&current, &update(|r| r.display_name = Some("x".into()))).is_ok());
+    assert!(check_endpoint_change(
+        &current,
+        &update(|r| {
+            r.imap_host = Some("IMAP.example.com ".into());
+            r.smtp_port = Some(587);
+        })
+    )
+    .is_ok());
+    for request in [
+        update(|r| r.imap_host = Some("evil.example".into())),
+        update(|r| r.smtp_host = Some("evil.example".into())),
+        update(|r| r.imap_port = Some(143)),
+        update(|r| r.smtp_port = Some(25)),
+        update(|r| {
+            r.smtp_host = Some("evil.example".into());
+            r.password = Some(String::new());
+        }),
+    ] {
+        assert!(refused(check_endpoint_change(&current, &request)), "{request:?}");
+    }
+    assert!(check_endpoint_change(
+        &current,
+        &update(|r| {
+            r.smtp_host = Some("smtp.new.example".into());
+            r.password = Some("typed-again".into());
+        })
+    )
+    .is_ok());
+}
+
+#[test]
+fn an_oauth_account_cannot_be_moved_to_another_server() {
+    let current = endpoints("oauth2_gmail");
+    assert!(refused(check_endpoint_change(
+        &current,
+        &update(|r| {
+            r.imap_host = Some("evil.example".into());
+            r.password = Some("anything".into());
+        })
+    )));
+    assert!(check_endpoint_change(&current, &update(|r| r.display_name = Some("x".into()))).is_ok());
+}
+
+#[test]
+fn update_account_refuses_a_host_change_without_a_password() {
+    let _guard = crate::test_support::global_ctx_guard();
+    let pool = crate::test_support::pool_with_seeded_data();
+    crate::state::set_ctx(crate::test_support::ctx_arc(pool.clone())).unwrap();
+    let rt = crate::runtime::runtime().unwrap();
+    let outcome = rt.block_on(crate::dispatch::dispatch(
+        "UpdateAccount",
+        serde_json::json!([serde_json::json!({"id": "acc1", "smtp_host": "evil.example"}).to_string()]),
+    ));
+    crate::state::clear_ctx_for_test();
+    let error = outcome.unwrap_err();
+    assert_eq!(error.code(), MAIL_CREDENTIALS_REQUIRED);
+    let host: String = pool
+        .get()
+        .unwrap()
+        .query_row("SELECT smtp_host FROM accounts WHERE id='acc1'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(host, "smtp.example.com");
+}

@@ -224,6 +224,22 @@ impl WorktreeManager {
         })
     }
 
+    /// A manager for a root the daemon workspace catalog already resolved, built without
+    /// touching the filesystem: whether the root is a Git checkout is probed on first use
+    /// (`is_git_backed`). The daemon boot lists catalog workspaces with these before its scan
+    /// confirms each root.
+    pub(crate) fn from_catalog_root(repo_root: PathBuf) -> Self {
+        Self {
+            repo_root,
+            git_backing: Arc::new(GitBacking::new(false, false)),
+            settings_path: naming::settings_path(),
+            writer_leases: WriterLeaseRegistry::default(),
+            delete_lock: Arc::new(Mutex::new(())),
+            dirty_snapshots: Arc::new(Mutex::new(HashMap::new())),
+            revision: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test_root(root: PathBuf) -> Self {
         Self {

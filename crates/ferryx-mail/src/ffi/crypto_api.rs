@@ -91,12 +91,61 @@ pub struct SmimeIdentity {
     pub created_at: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+/// Outcome of an S/MIME signature check.
+///
+/// - `valid`: the signature matches the content.
+/// - `trusted`: the signer's certificate chains to a root the OS trusts (with the message's own
+///   certificates as intermediates; an unreachable revocation server does not count against it).
+/// - `signer_matches_from`: one of the signer certificate's addresses (rfc822 SANs, subject
+///   emailAddress) equals the message's From address, case-insensitively. `false` when no From
+///   was given.
+///
+/// The UI shows a "signed by" trust badge only when all three hold: a trusted certificate for
+/// someone other than the sender proves nothing about the sender (B11).
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct SmimeVerifyResult {
     pub valid: bool,
     pub trusted: bool,
     pub signer_email: Option<String>,
     pub signer_subject: Option<String>,
+    #[serde(default)]
+    pub signer_matches_from: bool,
+    /// Every address the signer certificate names; compared with From, never serialized.
+    #[serde(skip)]
+    pub signer_addresses: Vec<String>,
+}
+
+/// The bare address of a From value: `Name <a@b.example>` or `a@b.example`, lowercased.
+pub(crate) fn bare_address(from: &str) -> Option<String> {
+    let from = from.trim();
+    let inner = match (from.rfind('<'), from.rfind('>')) {
+        (Some(open), Some(close)) if open < close => &from[open + 1..close],
+        _ => from,
+    };
+    let inner = inner.trim().trim_start_matches("mailto:").trim();
+    (inner.contains('@') && !inner.contains(char::is_whitespace))
+        .then(|| inner.to_ascii_lowercase())
+}
+
+/// Whether the signer named by `result` is the From address.
+pub(crate) fn signer_matches_from(result: &SmimeVerifyResult, from: &str) -> bool {
+    let Some(from) = bare_address(from) else {
+        return false;
+    };
+    result
+        .signer_addresses
+        .iter()
+        .map(String::as_str)
+        .chain(result.signer_email.as_deref())
+        .filter_map(bare_address)
+        .any(|address| address == from)
+}
+
+/// Verifies `signed_body` and checks the signer against `from_address` (may be empty).
+pub(crate) fn verify_smime_from(signed_body: &str, from_address: &str) -> SmimeVerifyResult {
+    let mut result = smime::backend().verify(signed_body);
+    result.signer_matches_from = result.valid && signer_matches_from(&result, from_address);
+    result
 }
 
 // Private key credential store helpers
@@ -1576,6 +1625,7 @@ pub extern "C" fn MahoMailDecryptEmailSmime(
     })
 }
 
+/// `VerifyEmailSmime(signed_body)`: no From to compare, so `signer_matches_from` is false.
 #[no_mangle]
 pub extern "C" fn MahoMailVerifyEmailSmime(
     signed_body: *const c_char,
@@ -1587,7 +1637,34 @@ pub extern "C" fn MahoMailVerifyEmailSmime(
             return false;
         };
         accept_read(callback, user_data, move |_ctx| {
-            blocking_json(move || Ok(smime::backend().verify(&signed_body)))
+            blocking_json(move || Ok(verify_smime_from(&signed_body, "")))
+        })
+    })
+}
+
+/// `VerifyEmailSmime(signed_body, from_address)`: as above, plus `signer_matches_from`
+/// against the message's From (`Name <a@b>` or `a@b`).
+#[no_mangle]
+pub extern "C" fn MahoMailVerifyEmailSmimeFrom(
+    signed_body: *const c_char,
+    from_address: *const c_char,
+    callback: MahoMailReadCallback,
+    user_data: *mut c_void,
+) -> bool {
+    accept_read_call(move || {
+        let Ok(signed_body) = non_empty(signed_body, "signed_body") else {
+            return false;
+        };
+        let from_address = if from_address.is_null() {
+            String::new()
+        } else {
+            // SAFETY: the caller passes a NUL-terminated string valid for this call.
+            unsafe { std::ffi::CStr::from_ptr(from_address) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        accept_read(callback, user_data, move |_ctx| {
+            blocking_json(move || Ok(verify_smime_from(&signed_body, &from_address)))
         })
     })
 }
@@ -1770,5 +1847,45 @@ mod tests {
         for c in fingerprint.chars() {
             assert!(c.is_ascii_hexdigit() || c == ':');
         }
+    }
+
+    #[test]
+    fn from_addresses_reduce_to_the_bare_lowercase_address() {
+        assert_eq!(bare_address("Alice <Alice@Example.COM>").as_deref(), Some("alice@example.com"));
+        assert_eq!(bare_address(" bob@example.com ").as_deref(), Some("bob@example.com"));
+        assert_eq!(bare_address("mailto:c@example.com").as_deref(), Some("c@example.com"));
+        assert_eq!(bare_address(""), None);
+        assert_eq!(bare_address("Undisclosed"), None);
+    }
+
+    #[test]
+    fn the_signer_must_be_the_from_address() {
+        let result = SmimeVerifyResult {
+            valid: true,
+            trusted: true,
+            signer_email: Some("alice@example.com".into()),
+            signer_addresses: vec!["alice@example.com".into(), "a.smith@corp.example".into()],
+            ..Default::default()
+        };
+        assert!(signer_matches_from(&result, "Alice <ALICE@example.com>"));
+        assert!(signer_matches_from(&result, "a.smith@corp.example"));
+        assert!(!signer_matches_from(&result, "mallory@example.com"));
+        assert!(!signer_matches_from(&result, ""));
+        let subject_only = SmimeVerifyResult {
+            signer_email: Some("Alice Smith".into()),
+            ..Default::default()
+        };
+        assert!(!signer_matches_from(&subject_only, "alice@example.com"));
+    }
+
+    #[test]
+    fn verify_reports_whether_the_signer_is_the_sender() {
+        // An unparsable body is never a match, whatever From says.
+        let result = verify_smime_from("not cms", "alice@example.com");
+        assert!(!result.valid);
+        assert!(!result.signer_matches_from);
+        let json = serde_json::to_value(&result).unwrap();
+        assert_eq!(json["signer_matches_from"], false);
+        assert!(json.get("signer_addresses").is_none());
     }
 }

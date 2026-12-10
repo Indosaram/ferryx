@@ -18,7 +18,7 @@ const mockTranslateLocal = vi.mocked(api.translateLocal);
 
 function setConfig(provider: string) {
   localStorage.setItem(
-    "maho-translation-config",
+    "ferryx.mail.translationConfig",
     JSON.stringify({ provider, defaultTargetLang: "ko", alwaysTranslateFrom: [] }),
   );
 }
@@ -132,7 +132,7 @@ describe("useTranslation", () => {
 
   it("initial target comes from the saved config", () => {
     localStorage.setItem(
-      "maho-translation-config",
+      "ferryx.mail.translationConfig",
       JSON.stringify({ provider: "byok", defaultTargetLang: "ja", alwaysTranslateFrom: [] }),
     );
     const { result } = renderHook(() => useTranslation());
@@ -151,7 +151,7 @@ describe("useTranslation", () => {
     setConfig("local");
     saveTranslationTargetLang("de");
     expect(getTranslationTargetLang()).toBe("de");
-    const saved = JSON.parse(localStorage.getItem("maho-translation-config") ?? "{}");
+    const saved = JSON.parse(localStorage.getItem("ferryx.mail.translationConfig") ?? "{}");
     expect(saved).toMatchObject({ provider: "local", defaultTargetLang: "de" });
   });
 });

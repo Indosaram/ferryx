@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 
 interface UndoSendToastProps {
   delaySeconds: number;
@@ -8,6 +9,7 @@ interface UndoSendToastProps {
 }
 
 export function UndoSendToast({ delaySeconds, onUndo, onComplete, offsetIndex = 0 }: UndoSendToastProps) {
+  const { t } = useTranslation();
   const [remaining, setRemaining] = useState(delaySeconds);
   const [cancelled, setCancelled] = useState(false);
   const cancelledRef = useRef(false);
@@ -45,12 +47,17 @@ export function UndoSendToast({ delaySeconds, onUndo, onComplete, offsetIndex = 
   const progress = ((delaySeconds - remaining) / delaySeconds) * 100;
 
   return (
+    // Fixed inside the mail pane, which is its containing block: centered on the pane, not the
+    // window. A polite status region announces "Sending…" once; the per-second count is hidden.
     <div
       className="fixed left-1/2 z-50 -translate-x-1/2"
       style={{ bottom: `${24 + offsetIndex * 60}px` }}
+      role="status"
+      aria-live="polite"
+      aria-atomic="false"
     >
       <div className="toast-enter flex items-center gap-3 rounded-2xl border border-border bg-popover/95 px-4 py-3 shadow-xl backdrop-blur-md">
-        <div className="relative h-8 w-8">
+        <div className="relative h-8 w-8" aria-hidden="true">
           <svg className="h-8 w-8 -rotate-90" viewBox="0 0 32 32">
             <circle
               cx="16"
@@ -77,13 +84,13 @@ export function UndoSendToast({ delaySeconds, onUndo, onComplete, offsetIndex = 
             {remaining}
           </span>
         </div>
-        <span className="text-sm text-foreground">Sending email…</span>
+        <span className="text-sm text-foreground">{t("compose.undoSendSending")}</span>
         <button
           type="button"
           onClick={handleUndo}
           className="mail-pressable flex h-8 items-center rounded-lg bg-primary px-3.5 text-xs font-semibold text-primary-foreground hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 pointer-coarse:h-11"
         >
-          Undo
+          {t("common.undo")}
         </button>
       </div>
     </div>

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { getMailItem, MAIL_FOLDER_TREE_EXPANDED_STORAGE_KEY } from "@/lib/storageKeys";
 import {
   AlertCircle,
   Archive,
@@ -450,7 +451,7 @@ export function Sidebar({
 }: SidebarProps) {
   const [expandedParents, setExpandedParents] = useState<Set<string>>(() => {
     try {
-      const stored = localStorage.getItem("maho-folder-tree-expanded");
+      const stored = getMailItem(MAIL_FOLDER_TREE_EXPANDED_STORAGE_KEY);
       if (stored) return new Set(JSON.parse(stored) as string[]);
     } catch { /* ignore */ }
     return new Set(["parent-Inbox"]);
@@ -536,6 +537,8 @@ export function Sidebar({
     "Recents": t("sidebar.recents"),
     "Saved Searches": t("sidebar.savedSearches"),
     "Clear": t("sidebar.clear"),
+    "Calendar": t("calendar.title"),
+    "Views": t("sidebar.views"),
 
   } as Record<string, string>), [t]);
 
@@ -543,7 +546,7 @@ export function Sidebar({
 
   useEffect(() => {
     const arr = Array.from(expandedParents);
-    localStorage.setItem("maho-folder-tree-expanded", JSON.stringify(arr));
+    localStorage.setItem(MAIL_FOLDER_TREE_EXPANDED_STORAGE_KEY, JSON.stringify(arr));
   }, [expandedParents]);
 
   useEffect(() => {
@@ -806,7 +809,7 @@ export function Sidebar({
             type="button"
             onClick={onToggle}
             className={`${LEADING_SLOT_CLASSNAME} rounded-md text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring`}
-            aria-label={`${isExpanded ? "Collapse" : "Expand"} ${label}`}
+            aria-label={isExpanded ? t("sidebar.collapseItem", { name: label }) : t("sidebar.expandItem", { name: label })}
             aria-expanded={isExpanded}
           >
             {hasChildren ? <ChevronRight size={12} className={cn("mail-disclosure", isExpanded && "rotate-90")} /> : null}
@@ -939,7 +942,7 @@ export function Sidebar({
             type="button"
             onClick={() => node.hasChildren && toggleParent(node.id)}
             className={`${LEADING_SLOT_CLASSNAME} rounded-md text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring`}
-            aria-label={node.hasChildren ? `${node.isExpanded ? "Collapse" : "Expand"} ${node.name}` : undefined}
+            aria-label={node.hasChildren ? (node.isExpanded ? t("sidebar.collapseItem", { name: node.name }) : t("sidebar.expandItem", { name: node.name })) : undefined}
           >
             {node.hasChildren ? <ChevronRight size={12} className={cn("mail-disclosure", node.isExpanded && "rotate-90")} /> : null}
           </button>
@@ -1179,7 +1182,7 @@ export function Sidebar({
               type="button"
               onClick={() => toggleParent(node.id)}
               className={`${LEADING_SLOT_CLASSNAME} rounded-md text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring`}
-              aria-label={`${node.isExpanded ? "Collapse" : "Expand"} ${sidebarLabel(node.label)} section`}
+              aria-label={node.isExpanded ? t("sidebar.collapseSection", { name: sidebarLabel(node.label) }) : t("sidebar.expandSection", { name: sidebarLabel(node.label) })}
               aria-expanded={node.isExpanded}
             >
               <ChevronRight size={12} className={cn("mail-disclosure", node.isExpanded && "rotate-90")} />
@@ -1217,22 +1220,36 @@ export function Sidebar({
     if (node.type === "parent") {
       const Icon = FOLDER_TYPE_ICONS[node.folderType] ?? FolderIcon;
       const isSelected = selectedFolderType === node.folderType && selectedSyntheticId == null;
+      // The collapsed rail keeps the unread count: as a badge on the icon and in the name.
+      const unread = node.totalUnread;
+      const collapsedLabel = unread > 0
+        ? t("sidebar.labelWithUnread", { label: sidebarLabel(node.name), count: unread })
+        : sidebarLabel(node.name);
 
       return (
         <button
           key={node.id}
           type="button"
           onClick={() => handleAggregateSelect(node.folderType)}
-          className={`flex h-10 w-10 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-2xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+          className={`relative flex h-10 w-10 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-2xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
             isSelected
               ? "mail-nav-current bg-primary/12 text-foreground"
               : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
           }`}
-          aria-label={sidebarLabel(node.name)}
+          aria-label={collapsedLabel}
           aria-current={isSelected ? "page" : undefined}
-          title={sidebarLabel(node.name)}
+          title={collapsedLabel}
         >
           <Icon size={18} />
+          {unread > 0 && (
+            <span
+              aria-hidden="true"
+              data-collapsed-unread
+              className="absolute -right-0.5 -top-0.5 min-w-4 rounded-full bg-primary px-1 text-center text-[9px] font-semibold leading-4 text-primary-foreground tabular-nums"
+            >
+              {unread > 99 ? "99+" : unread}
+            </span>
+          )}
         </button>
       );
     }

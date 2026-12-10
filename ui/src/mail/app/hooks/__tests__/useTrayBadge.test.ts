@@ -14,6 +14,16 @@ describe("useTrayBadge", () => {
     expect(badge.result.current).toBe(0);
   });
 
+  it("clears the badge when the last mail surface unmounts, not before", () => {
+    const badge = renderHook(() => useMailUnreadCount());
+    const first = renderHook(() => useTrayBadge(4));
+    const second = renderHook(() => useTrayBadge(4));
+    first.unmount();
+    expect(badge.result.current).toBe(4);
+    second.unmount();
+    expect(badge.result.current).toBe(0);
+  });
+
   it("ignores counts that are not positive integers", () => {
     const badge = renderHook(() => useMailUnreadCount());
     renderHook(() => useTrayBadge(Number.NaN));

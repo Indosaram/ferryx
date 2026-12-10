@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { getMailItem, MAIL_TRANSLATION_CONFIG_STORAGE_KEY } from "@/lib/storageKeys";
 import { Key, SkipForward } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import * as api from '../../../api';
@@ -14,7 +15,7 @@ interface TranslationSetupStepProps {
   onSkip: () => void;
 }
 
-const STORAGE_KEY = 'maho-translation-config';
+const STORAGE_KEY = MAIL_TRANSLATION_CONFIG_STORAGE_KEY;
 
 type TranslationChoice = TranslationConfig['provider'] | null;
 
@@ -33,7 +34,7 @@ function buildConfig(provider: TranslationConfig['provider']): TranslationConfig
 
 function loadConfig(): TranslationConfig | null {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = getMailItem(STORAGE_KEY);
     return raw ? JSON.parse(raw) as TranslationConfig : null;
   } catch {
     return null;

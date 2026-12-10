@@ -118,6 +118,7 @@ vi.mock("./components/TerminalSplitView", () => ({ TerminalSplitView: ({ onAddTa
 import { App } from "./App";
 import { ACTIVE_PROJECT_STORAGE_KEY, PROJECTS_STORAGE_KEY, SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY } from "./lib/storageKeys";
 import { resetWorkspaceRestore } from "./state/workspaceRestore";
+import { saveGeneralSettings } from "./lib/generalSettings";
 import { remoteHostStore } from "./state/remoteHostStore";
 import { clearWorkspaceSnapshot } from "./state/workspaceSnapshotCache";
 import { clearHmrWorkspaceState } from "./state/hmrWorkspaceState";
@@ -1064,6 +1065,8 @@ describe("App SSH project lifecycle", () => {
     try {
       native.isTauriRuntime.mockReturnValue(true);
       seed([remote]);
+      // The startup feature tip is a dialog too; keep it out so "no dialog" means no close confirmation.
+      saveGeneralSettings({ featureTipsEnabled: false });
       const connectedStatus = {
         type: "remoteSessionDetailsOk" as const,
         legacyDirectSsh: false,

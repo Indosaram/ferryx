@@ -331,7 +331,7 @@ export function EmailActionsToolbar(props: EmailActionsToolbarProps) {
                     <button
                       type="button"
                       onClick={() => hideAction(id)}
-                      aria-label={`Hide ${resolveLabel(ACTION_BY_ID[id])}`}
+                      aria-label={t("email.actions.hideNamed", { action: resolveLabel(ACTION_BY_ID[id]) })}
                       className="absolute -right-1.5 -top-1.5 flex h-5 w-5 items-center justify-center rounded-full border border-destructive/60 bg-background text-destructive transition-colors hover:bg-destructive hover:text-destructive-foreground"
                     >
                       <X size={10} />
@@ -392,7 +392,7 @@ export function EmailActionsToolbar(props: EmailActionsToolbarProps) {
         <div
           ref={contextMenuRef}
           role="menu"
-          aria-label="Action options"
+          aria-label={t("email.actions.optionsMenu")}
           className="fixed z-[60] min-w-[200px] rounded-lg border border-border bg-card py-1 shadow-xl"
           style={(() => {
             const clamped = clampContextMenuPosition(contextMenu.x, contextMenu.y);
@@ -408,7 +408,7 @@ export function EmailActionsToolbar(props: EmailActionsToolbarProps) {
             }}
             className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm text-foreground hover:bg-surface-hover"
           >
-            Hide
+            {t("email.actions.hideAction")}
           </button>
           {contextMenu.zone === "primary" ? (
             <button
@@ -420,7 +420,7 @@ export function EmailActionsToolbar(props: EmailActionsToolbarProps) {
               }}
               className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm text-foreground hover:bg-surface-hover"
             >
-              Move to More menu
+              {t("email.actions.moveToMore")}
             </button>
           ) : (
             <button
@@ -432,7 +432,7 @@ export function EmailActionsToolbar(props: EmailActionsToolbarProps) {
               }}
               className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm text-foreground hover:bg-surface-hover"
             >
-              Move to Visible
+              {t("email.actions.moveToVisible")}
             </button>
           )}
           <div className="my-1 h-px bg-border" />

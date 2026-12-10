@@ -2560,6 +2560,7 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
                 | "cmd_rd_download_file"
                 | "cmd_rd_set_audio_muted"
                 | "cmd_rd_request_keyframe"
+                | "cmd_rd_set_display_mode"
                 | "cmd_rd_disconnect"
                 | "cmd_rd_host_state"
                 | "cmd_rd_host_set"
@@ -2588,6 +2589,7 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
                 crate::ipc::remote_desktop::commands::cmd_rd_download_file,
                 crate::ipc::remote_desktop::commands::cmd_rd_set_audio_muted,
                 crate::ipc::remote_desktop::commands::cmd_rd_request_keyframe,
+                crate::ipc::remote_desktop::commands::cmd_rd_set_display_mode,
                 crate::ipc::remote_desktop::commands::cmd_rd_disconnect,
                 crate::ipc::remote_desktop::commands::cmd_rd_stats,
                 crate::ipc::remote_desktop::commands::cmd_rd_display_refresh,
