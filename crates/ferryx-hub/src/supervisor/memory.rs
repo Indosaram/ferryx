@@ -641,9 +641,8 @@ pub async fn queue_owner_text(
     if matches!(state.as_deref(), Some("ingested") | Some(super::owner_memory::QUEUED)) {
         return json!({"state": state, "sourceId": source_id, "duplicate": true, "taskOnlyLines": once.len()});
     }
-    if let Err(failure) = settle(pool, &source_id, None, super::owner_memory::QUEUED, None).await {
-        return json!({"state": "failed", "sourceId": source_id, "code": failure.code});
-    }
+    // The preference is stored before the log row is queued, so a queued row means its
+    // preference (if any) is already owner memory.
     let mut preference = false;
     if super::owner_memory::is_preference(&learnable) {
         let item = super::owner_memory::NewMemory {
@@ -657,6 +656,9 @@ pub async fn queue_owner_text(
             Ok(_) => preference = true,
             Err(error) => tracing::warn!(%error, "an owner preference was not stored"),
         }
+    }
+    if let Err(failure) = settle(pool, &source_id, None, super::owner_memory::QUEUED, None).await {
+        return json!({"state": "failed", "sourceId": source_id, "code": failure.code});
     }
     json!({"state": super::owner_memory::QUEUED, "sourceId": source_id, "duplicate": false,
         "preference": preference, "taskOnlyLines": once.len()})
