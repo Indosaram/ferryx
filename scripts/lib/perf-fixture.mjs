@@ -348,8 +348,8 @@ const PUSH_TYPES = new Set(['output', 'replayChunk', 'replayGap', 'gap', 'agentS
 
 /**
  * Where the daemon's data or control endpoint is reached. Unix: its socket in the run dir. Windows
- * has no unix sockets: the daemon binds 127.0.0.1:0 and publishes the port (data: in the
- * `daemon.sock` file itself; control: `control.port`) next to a per-boot token (`daemon.token`,
+ * has no unix sockets: the daemon binds 127.0.0.1:0 and publishes the port (`daemon.port`,
+ * `control.port`, as found in a maho-win run dir) next to a per-boot token (`daemon.token`,
  * `control.token`) that the first frame of every connection must carry
  * (src-tauri/src/daemon/server.rs publish_transport_rendezvous, daemon/control.rs connect).
  * Returns `{ path }` or `{ host, port, token }`, or null while the Windows files are not all there.
@@ -359,7 +359,7 @@ export function daemonEndpoint(layout, which, platform = process.platform) {
   if (platform !== 'win32') return { path: which === 'data' ? layout.daemonSocket : layout.controlSocket };
   const dir = path.dirname(layout.daemonSocket);
   const [portFile, tokenFile] = which === 'data'
-    ? [layout.daemonSocket, path.join(dir, 'daemon.token')]
+    ? [path.join(dir, 'daemon.port'), path.join(dir, 'daemon.token')]
     : [path.join(dir, 'control.port'), path.join(dir, 'control.token')];
   let port;
   let token;

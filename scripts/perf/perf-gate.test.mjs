@@ -227,11 +227,11 @@ describe('stageSoakDaemon', () => {
       writeFileSync(path.join(src, 'crates', 'ferryx-ptykeeper', 'src', 'lib.rs'), 'pub const PROTOCOL_MAJOR: u16 = 3;\npub const PROTOCOL_MINOR: u16 = 1;\n');
       const bins = fakeBins();
       const layout = makeLayout(path.join(root, 'run'));
-      const staged = stageSoakDaemon(layout, path.join(bins, 'ferryx'), path.join(bins, 'ferryx-ptykeeper'), 'darwin', src);
+      const staged = stageSoakDaemon(layout, path.join(bins, `ferryx${EXE}`), path.join(bins, `ferryx-ptykeeper${EXE}`), 'darwin', src);
       expect(staged).toBe(path.join(layout.root, 'Ferryx.app', 'Contents', 'MacOS', 'ferryx'));
       const manifest = JSON.parse(readFileSync(path.join(layout.root, 'Ferryx.app', 'Contents', 'Resources', 'keeper', 'keeper.json'), 'utf8'));
       expect(manifest).toMatchObject({ version: '2026.1208.1', crateVersion: '0.1.0', protocolMajor: 3, protocolMinor: 1 });
-      expect(stageSoakDaemon(layout, path.join(bins, 'ferryx'), path.join(bins, 'ferryx-ptykeeper'), 'linux', src)).toBe(path.join(bins, 'ferryx'));
+      expect(stageSoakDaemon(layout, path.join(bins, `ferryx${EXE}`), path.join(bins, `ferryx-ptykeeper${EXE}`), 'linux', src)).toBe(path.join(bins, `ferryx${EXE}`));
       rmSync(bins, { recursive: true, force: true });
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -248,14 +248,14 @@ describe('daemon endpoints', () => {
       expect(daemonEndpoint(layout, 'control', 'darwin')).toEqual({ path: layout.controlSocket });
       mkdirSync(layout.runtime, { recursive: true });
       expect(daemonEndpoint(layout, 'data', 'win32')).toBeNull();
-      writeFileSync(layout.daemonSocket, '51234');
+      writeFileSync(path.join(layout.runtime, 'daemon.port'), '51234');
       writeFileSync(path.join(layout.runtime, 'daemon.token'), 'data-token\n');
       writeFileSync(path.join(layout.runtime, 'control.port'), '51235\n');
       expect(daemonEndpoint(layout, 'control', 'win32')).toBeNull();
       writeFileSync(path.join(layout.runtime, 'control.token'), 'control-token');
       expect(daemonEndpoint(layout, 'data', 'win32')).toEqual({ host: '127.0.0.1', port: 51234, token: 'data-token' });
       expect(daemonEndpoint(layout, 'control', 'win32')).toEqual({ host: '127.0.0.1', port: 51235, token: 'control-token' });
-      writeFileSync(layout.daemonSocket, 'not a port');
+      writeFileSync(path.join(layout.runtime, 'daemon.port'), 'not a port');
       expect(daemonEndpoint(layout, 'data', 'win32')).toBeNull();
     } finally {
       rmSync(root, { recursive: true, force: true });
