@@ -1185,6 +1185,15 @@ fn cleanup(
     })
 }
 
+/// The `provider/model` id of a role's route, as the availability breaker keys it.
+fn route_id(provider: &str, model: &str) -> String {
+    if provider.trim().is_empty() {
+        model.trim().to_owned()
+    } else {
+        format!("{}/{}", provider.trim(), model.trim())
+    }
+}
+
 /// mhc runs a prompt that starts with `/` as a slash command (`/model` would switch the
 /// supervisor's model) instead of a turn; a leading space keeps such text an ordinary turn.
 /// A prompt that trims to a bare `.` is mhc's manual-continue shortcut ("resume the most
@@ -2188,6 +2197,22 @@ impl Inner {
         // drain too: the engine's stdin is never closed under a turn being drained.
         let awake = Awake::enter(self.clone());
         let spec = self.profile.role_spec(&role);
+        // Taken here: the turn's task does not inherit a test's scoped registry.
+        let health = crate::model_health::handle();
+        let model_id = spec.model.as_ref().map(|(provider, model)| route_id(provider, model));
+        // A background role whose model's pool reported exhaustion is not sent at all until the
+        // window ends; the owner's conversation still reaches the engine (it has no fallback
+        // here, and the owner gets the provider's own answer).
+        if !matches!(role, SessionRole::Conversation(_)) {
+            if let Some(unavailable) = health
+                .as_ref()
+                .zip(model_id.as_deref())
+                .and_then(|(health, model)| health.unavailable(model))
+            {
+                tracing::debug!(role = spec.role, model = %unavailable.model, "supervisor engine call skipped: model is marked unavailable");
+                return Err(SupervisorFault::model_unavailable(&unavailable));
+            }
+        }
         let pending = match &role {
             SessionRole::Conversation(scope) => match pending::PendingTurn::create(self.profile.state_dir(), scope, &message).await {
                 Ok(pending) => Some(pending),
@@ -2243,6 +2268,9 @@ impl Inner {
                 if let Some(engine) = current {
                     self.engine_gone(&engine).await;
                 }
+            }
+            if let (Some(health), Err(fault)) = (&health, &outcome) {
+                health.record_failure(model_id.as_deref(), &fault.to_string());
             }
             call.ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             call.outcome = match &outcome {

@@ -289,27 +289,30 @@ pub fn is_model_switch_rejection(result: &Result<TurnOutcome>) -> bool {
     })
 }
 
-fn configured_fallback_models() -> Vec<String> {
-    crate::hub_env::var("OMON_OMO_FALLBACK_MODEL")
-        .ok()
-        .map(|raw| {
-            raw.split(',')
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
+fn same_model(a: &str, b: &str) -> bool {
+    a.trim().eq_ignore_ascii_case(b.trim())
 }
 
+/// The fallback chain of `primary`, before availability is applied. `default` (the owner's
+/// `OMON_DEFAULT_MODEL`) joins the end of the chain when `primary` is the background model, so
+/// a background-model turn always has a model on another pool when one is configured. Never
+/// includes `primary`; never names a model twice.
 fn build_fallback_models(
     primary: &str,
     background: Option<String>,
     configured: Vec<String>,
+    default: Option<String>,
 ) -> Vec<String> {
+    let primary_is_background = background
+        .as_deref()
+        .is_some_and(|background| !primary.trim().is_empty() && same_model(primary, background));
     let mut chain: Vec<String> = Vec::new();
     let mut push_unique = |candidate: String| {
-        if !candidate.is_empty() && candidate != primary && !chain.iter().any(|m| m == &candidate) {
+        let candidate = candidate.trim().to_owned();
+        if !candidate.is_empty()
+            && !same_model(&candidate, primary)
+            && !chain.iter().any(|m| same_model(m, &candidate))
+        {
             chain.push(candidate);
         }
     };
@@ -329,28 +332,57 @@ fn build_fallback_models(
         }
         push_unique(DEFAULT_QUOTA_FALLBACK_MODEL.to_owned());
     }
+    if primary_is_background {
+        if let Some(default) = default {
+            push_unique(default);
+        }
+    }
     chain
 }
 
 /// The models a failed turn on `primary` is retried on, in order: astra, gemini-4-neon-xhigh, then
 /// argon for opus 5.5; the hub's background/configured fallback models and then
-/// [`DEFAULT_QUOTA_FALLBACK_MODEL`] (`mahoquot/gemini-4-neon-xhigh`) for every other model.
-/// Never includes `primary` itself.
+/// [`DEFAULT_QUOTA_FALLBACK_MODEL`] (`mahoquot/gemini-4-neon-xhigh`) for every other model, and
+/// the owner's default model last when `primary` is the background model. Never includes
+/// `primary` itself, and skips every model the availability breaker
+/// ([`crate::model_health`]) has marked unavailable.
 pub fn fallback_models(primary: &str) -> Vec<String> {
     build_fallback_models(
         primary,
         crate::model_policy::background_model(),
-        configured_fallback_models(),
+        crate::model_policy::configured_fallback_models(),
+        crate::model_policy::default_model(),
     )
+    .into_iter()
+    .filter(|model| crate::model_health::is_available(model))
+    .collect()
 }
 
-/// Preferred single fallback model for retrying a failed turn on `primary`, avoiding repeating
-/// `primary` when it matches the background model.
+/// Preferred single fallback model for retrying a failed turn on `primary`: the first available
+/// model of its chain, else the background model when it is neither `primary` nor unavailable.
 pub fn fallback_model_for(primary: Option<&str>) -> Option<String> {
-    fallback_models(primary.unwrap_or(""))
-        .into_iter()
-        .next()
-        .or_else(fallback_model)
+    let primary = primary.unwrap_or("");
+    fallback_models(primary).into_iter().next().or_else(|| {
+        fallback_model().filter(|model| {
+            !same_model(model, primary) && crate::model_health::is_available(model)
+        })
+    })
+}
+
+/// The typed error of a turn whose model is marked unavailable, or `None` when it may run. A
+/// background turn (`pin_model`) gets a plain `MODEL_UNAVAILABLE` error, which no fallback chain
+/// takes up; an owner turn's error is fallback eligible, so its chain moves on at once. Either
+/// way no request is sent.
+fn unavailable_model_error(request: &TurnRequest) -> Option<HubError> {
+    let model = request.model.as_deref().map(str::trim).filter(|m| !m.is_empty())?;
+    let unavailable = crate::model_health::unavailable(model)?;
+    let message = unavailable.message();
+    tracing::debug!(model, background = request.pin_model, "turn skipped: model is marked unavailable");
+    Some(HubError::message(if request.pin_model {
+        message
+    } else {
+        format!("mhc fallback eligible: {message}")
+    }))
 }
 
 /// How a failed turn is retried on a fallback model.
@@ -498,9 +530,18 @@ fn owner_failure_reason(error: &str) -> &'static str {
         locale.pick("모델이 응답하지 않았어요", "the model did not respond")
     } else if lower.contains("timed out waiting for the turn to finish") {
         locale.pick("작업이 턴 시간 제한을 넘겨 중단됐어요", "the work hit the turn time limit")
-    } else if ["quota", "429", "rate limit", "rate-limit", "retry delay"]
-        .iter()
-        .any(|needle| lower.contains(needle))
+    } else if [
+        "quota",
+        "429",
+        "rate limit",
+        "rate-limit",
+        "retry delay",
+        "model_unavailable",
+        "daily-exhausted",
+        "no available accounts",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
     {
         locale.pick("모델 사용량 한도에 걸렸어요", "the model usage limit was reached")
     } else {
@@ -841,6 +882,7 @@ fn failure(error: String, side_effects: bool) -> HubError {
         "429",
         "quota",
         "no available accounts",
+        "daily-exhausted",
         "rate limit",
         "rate-limit",
         "retry delay",
@@ -1000,6 +1042,21 @@ async fn spawn_engine(config: &OmoClientConfig, request: &TurnRequest) -> Result
 }
 
 pub async fn run_turn(
+    config: &OmoClientConfig,
+    request: &TurnRequest,
+    progress: Option<UnboundedSender<String>>,
+) -> Result<TurnOutcome> {
+    if let Some(error) = unavailable_model_error(request) {
+        return Err(error);
+    }
+    let result = run_turn_on_engine(config, request, progress).await;
+    if let Err(error) = &result {
+        crate::model_health::record_failure(request.model.as_deref(), &error.to_string());
+    }
+    result
+}
+
+async fn run_turn_on_engine(
     config: &OmoClientConfig,
     request: &TurnRequest,
     progress: Option<UnboundedSender<String>>,
@@ -2511,7 +2568,7 @@ for line in sys.stdin:
     #[test]
     fn opus_and_background_models_fall_back_to_gemini_4_neon_xhigh() {
         assert_eq!(
-            build_fallback_models("mahoquot/claude-opus-5-5", Some("mahoquot/gpt-6-luna".into()), vec![]),
+            build_fallback_models("mahoquot/claude-opus-5-5", Some("mahoquot/gpt-6-luna".into()), vec![], None),
             vec![
                 "mahoquot/gpt-6-astra",
                 "mahoquot/gemini-4-neon-xhigh",
@@ -2525,19 +2582,142 @@ for line in sys.stdin:
                 "mahoquot/gpt-6-luna",
                 Some("mahoquot/gpt-6-luna".into()),
                 vec!["mahoquot/gpt-6-luna".into()],
+                None,
             ),
             vec!["mahoquot/gemini-4-neon-xhigh"]
         );
         assert_eq!(
-            build_fallback_models("mahoquot/gpt-6-astra", Some("mahoquot/gpt-6-luna".into()), vec![]),
+            build_fallback_models("mahoquot/gpt-6-astra", Some("mahoquot/gpt-6-luna".into()), vec![], None),
             vec!["mahoquot/gpt-6-luna", "mahoquot/gemini-4-neon-xhigh"]
         );
         assert_eq!(
-            build_fallback_models("mahoquot/gemini-4-neon-xhigh", Some("mahoquot/gpt-6-luna".into()), vec![]),
+            build_fallback_models("mahoquot/gemini-4-neon-xhigh", Some("mahoquot/gpt-6-luna".into()), vec![], None),
             vec!["mahoquot/gpt-6-luna"]
         );
-        assert!(build_fallback_models("mahoquot/gemini-4-neon-xhigh", None, vec![]).is_empty());
+        assert!(build_fallback_models("mahoquot/gemini-4-neon-xhigh", None, vec![], None).is_empty());
     }
+
+    #[test]
+    fn a_background_model_turn_falls_back_to_the_default_model_and_never_repeats_one() {
+        // The live env: primary is the background model, the configured fallback is that same
+        // model, and the owner's default model is opus.
+        let live = |primary: &str| {
+            build_fallback_models(
+                primary,
+                Some("mahoquot/gpt-6-luna".into()),
+                vec!["mahoquot/gpt-6-luna".into(), " MAHOQUOT/gpt-6-luna ".into()],
+                Some("mahoquot/claude-opus-5-5".into()),
+            )
+        };
+        assert_eq!(
+            live("mahoquot/gpt-6-luna"),
+            vec!["mahoquot/gemini-4-neon-xhigh", "mahoquot/claude-opus-5-5"]
+        );
+        // An owner turn on its default model does not add itself.
+        assert_eq!(
+            live("mahoquot/claude-opus-5-5"),
+            vec![
+                "mahoquot/gpt-6-astra",
+                "mahoquot/gemini-4-neon-xhigh",
+                "mahoquot/gemini-4-argon-high",
+                "mahoquot/gpt-6-luna",
+            ]
+        );
+        // The default model joins only a background-model primary.
+        assert_eq!(
+            build_fallback_models(
+                "mahoquot/gpt-6-astra",
+                Some("mahoquot/gpt-6-luna".into()),
+                vec![],
+                Some("mahoquot/claude-opus-5-5".into()),
+            ),
+            vec!["mahoquot/gpt-6-luna", "mahoquot/gemini-4-neon-xhigh"]
+        );
+        // A default model that is the fallback already is not listed twice.
+        assert_eq!(
+            build_fallback_models(
+                "mahoquot/gpt-6-luna",
+                Some("mahoquot/gpt-6-luna".into()),
+                vec![],
+                Some("mahoquot/gemini-4-neon-xhigh".into()),
+            ),
+            vec!["mahoquot/gemini-4-neon-xhigh"]
+        );
+        for chain in [live("mahoquot/gpt-6-luna"), live("mahoquot/claude-opus-5-5")] {
+            let mut seen = std::collections::HashSet::new();
+            assert!(chain.iter().all(|model| seen.insert(model.to_ascii_lowercase())), "{chain:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_chain_and_the_single_retry_skip_an_unavailable_model() {
+        let (registry, clock) = crate::model_health::testing::ManualClock::registry(0);
+        crate::model_health::TEST_REGISTRY
+            .scope(registry.clone(), async {
+                registry.mark(DEFAULT_QUOTA_FALLBACK_MODEL, Duration::from_secs(600), "test");
+                let chain = fallback_models("mahoquot/claude-opus-5-5");
+                assert!(!chain.iter().any(|m| m == DEFAULT_QUOTA_FALLBACK_MODEL), "{chain:?}");
+                assert_eq!(chain.first().map(String::as_str), Some("mahoquot/gpt-6-astra"));
+                registry.mark("mahoquot/gpt-6-astra", Duration::from_secs(600), "test");
+                assert_eq!(
+                    fallback_model_for(Some("mahoquot/claude-opus-5-5")).as_deref(),
+                    Some("mahoquot/gemini-4-argon-high")
+                );
+                clock.advance(Duration::from_secs(600));
+                assert_eq!(
+                    fallback_model_for(Some("mahoquot/claude-opus-5-5")).as_deref(),
+                    Some("mahoquot/gpt-6-astra")
+                );
+            })
+            .await;
+    }
+
+    fn prompt_count(script: &Script) -> usize {
+        if !script.dir.join("commands.jsonl").exists() {
+            return 0;
+        }
+        script.commands().iter().filter(|c| c["type"] == "prompt").count()
+    }
+
+    #[tokio::test]
+    async fn an_exhausted_model_is_skipped_without_a_request_until_its_window_ends() {
+        let (registry, clock) = crate::model_health::testing::ManualClock::registry(0);
+        crate::model_health::TEST_REGISTRY
+            .scope(registry.clone(), async {
+                let script = Script::new();
+                // 165s requested against a 60s client maximum: the pool is exhausted.
+                let first = script.run("ratelimit-after-tools", None, None).await;
+                assert!(first.is_err());
+                assert!(!registry.is_available("test/model-a"));
+                let sent = prompt_count(&script);
+
+                let background = TurnRequest {
+                    text: "normal".into(),
+                    model: Some("test/model-a".into()),
+                    pin_model: true,
+                    ..Default::default()
+                };
+                let skipped = run_turn(&script.config, &background, None).await;
+                let error = skipped.as_ref().unwrap_err().to_string();
+                assert!(error.starts_with("MODEL_UNAVAILABLE: model 'test/model-a'"), "{error}");
+                assert_eq!(fallback_retry(&skipped), None);
+                assert!(owner_failure_text(&error).contains("모델 사용량 한도")
+                    || owner_failure_text(&error).contains("usage limit"));
+
+                // An owner turn's skip is fallback eligible: its chain moves on at once.
+                let owner = TurnRequest { pin_model: false, ..background.clone() };
+                let skipped = run_turn(&script.config, &owner, None).await;
+                assert_eq!(fallback_retry(&skipped), Some(FallbackRetry::Resend));
+                assert!(skipped.unwrap_err().to_string().contains("MODEL_UNAVAILABLE"));
+                assert_eq!(prompt_count(&script), sent, "a skipped model sends no prompt");
+
+                clock.advance(Duration::from_secs(165));
+                assert_eq!(run_turn(&script.config, &background, None).await.unwrap().text, "final");
+                assert_eq!(prompt_count(&script), sent + 1);
+            })
+            .await;
+    }
+
     #[tokio::test]
     async fn buffered_success_survives_immediate_process_exit() {
         let script = Script::new();
