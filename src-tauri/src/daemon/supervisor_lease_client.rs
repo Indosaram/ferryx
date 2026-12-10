@@ -1,12 +1,12 @@
 //! Daemon-side supervisor lease client (plan todo 3, part B: relay I/O and wiring).
 //!
 //! Drives the pure [`RoleMachine`] of [`crate::daemon::supervisor_lease_role`]: it turns relay
-//! session changes, one-second ticks and acquire/release commands into machine events, then
-//! executes the returned [`Action`]s in order: start/stop the hub through a [`HubSwitch`], send
-//! acquire/renew/release over the relay control channel (a [`LeaseTransport`]; the send time of
-//! each request is passed back with its ack), and persist the snapshot to
-//! `supervisor-lease.json` (0600, atomic write, on the blocking pool). It never touches PTYs and
-//! never restarts the daemon.
+//! session changes, ticks at the machine's own next deadline and acquire/release commands into
+//! machine events, then executes the returned [`Action`]s in order: start/stop the hub through
+//! a [`HubSwitch`], send acquire/renew/release over the relay control channel (a
+//! [`LeaseTransport`]; the send time of each request is passed back with its ack), and persist
+//! the snapshot to `supervisor-lease.json` (0600, atomic write, on the blocking pool). It never
+//! touches PTYs and never restarts the daemon.
 //!
 //! [`SupervisorLeaseState`] is the cheap, cloneable view side-effect gates call before acting;
 //! its [`SupervisorLeaseState::is_holder_now`] re-checks the deadline on both clocks at the
@@ -45,8 +45,14 @@ pub const RESET_CAPABILITY_MARKER: &str = "supervisor-lease.reset-capability";
 pub const LEASE_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the first relay session may take before boot counts as relay-unreachable.
 pub const BOOT_UNREACHABLE_AFTER: Duration = Duration::from_secs(10);
-/// Tick cadence the machine expects ("about once a second").
+/// Longest sleep between ticks while the relay refuses the lease (Unleased): the
+/// `ferryx hub lease reset-capability` marker is picked up this soon.
 const TICK: Duration = Duration::from_secs(1);
+/// Longest sleep between ticks while this machine holds a leased grant: its wall-clock
+/// deadline and a wall-clock jump (a system sleep) have no monotonic timer to wake on.
+const WALL_CHECK: Duration = Duration::from_secs(5);
+/// Longest sleep between ticks otherwise; the reset-capability marker is checked this often.
+const IDLE_CHECK: Duration = Duration::from_secs(20);
 /// Requests one burst of actions may send before the client waits for the next event.
 const MAX_SENDS_PER_EVENT: usize = 4;
 /// Margin past the previous holder's lease deadline before a new holder opens Slack.
@@ -701,9 +707,11 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
         tokio::pin!(boot_deadline);
         let mut boot_pending = !session_seen;
         let mut capability_open = true;
-        let mut ticker = tokio::time::interval(TICK);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let tick = tokio::time::sleep(TICK);
+        tokio::pin!(tick);
         loop {
+            // Every event can move the machine's next deadline, so the sleep is set again.
+            tick.as_mut().reset(self.next_tick());
             tokio::select! {
                 // Session changes first, so a command or tick never runs against a stale session.
                 biased;
@@ -749,7 +757,7 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
                         let _ = reply.send(self.state.role());
                     }
                 }
-                _ = ticker.tick() => {
+                () = &mut tick => {
                     if self.consume_reset_marker().await {
                         self.feed(Event::CapabilityReset).await;
                     }
@@ -757,6 +765,22 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
                 }
             }
         }
+    }
+
+    /// When the next tick is due: the machine's own next deadline ([`RoleMachine::next_tick_at`]),
+    /// bounded by [`TICK`], [`WALL_CHECK`] or [`IDLE_CHECK`] for the current role.
+    fn next_tick(&self) -> tokio::time::Instant {
+        let (due, role) = {
+            let machine = self.state.inner.machine.lock();
+            (machine.next_tick_at(), machine.role().clone())
+        };
+        let cap = match role {
+            Role::Unleased { .. } => TICK,
+            Role::Holder { fence } if fence > 0 => WALL_CHECK,
+            _ => IDLE_CHECK,
+        };
+        let latest = tokio::time::Instant::now() + cap;
+        due.map_or(latest, |due| tokio::time::Instant::from_std(due).min(latest))
     }
 
     /// `Some(capable)` = a control session is up, `None` = it closed.
@@ -1424,6 +1448,39 @@ mod tests {
         assert!(handle.is_holder_now());
         tokio::time::sleep_until(sent + VALID_FOR).await;
         assert!(!handle.is_holder_now(), "deadline is send + TTL - margin, not ack + TTL - margin");
+        task.abort();
+    }
+
+    /// The driver sleeps until the machine's next deadline instead of ticking every second, and
+    /// the holder's renewals still go out on cadence, each before the grant would lapse.
+    #[tokio::test(start_paused = true)]
+    async fn a_holder_renews_before_its_deadline_without_a_one_second_tick() {
+        let relay = FakeRelay::new(Some(true));
+        let hub = Arc::new(FakeHub::default());
+        let (clock, _) = test_clock();
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted: LeaseClock = {
+            let reads = Arc::clone(&reads);
+            Arc::new(move || {
+                reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                clock()
+            })
+        };
+        let (handle, task) =
+            spawn_supervisor_lease_client(config(counted, Some("acct"), None), Arc::clone(&relay), Arc::clone(&hub)).await;
+        wait_role(&handle, |r| *r == Role::Holder { fence: 7 }).await;
+        let first = relay.first_send();
+        let before = reads.load(std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep_until(first + VALID_FOR - Duration::from_secs(1)).await;
+        let woke = reads.load(std::sync::atomic::Ordering::SeqCst) - before;
+        assert!(handle.is_holder_now(), "renewed before the grant lapsed");
+        let sends: Vec<Instant> = relay.sent.lock().iter().map(|(at, _)| *at).collect();
+        for pair in sends.windows(2) {
+            assert_eq!(pair[1] - pair[0], Duration::from_secs(lease::RENEW_SECS), "one request per renew cadence");
+        }
+        assert_eq!(relay.renews() as u64, (VALID_FOR.as_secs() - 1) / lease::RENEW_SECS);
+        // A one-second tick would read the clock at least 104 times in this window.
+        assert!(woke < 60, "the client woke {woke} times");
         task.abort();
     }
 
