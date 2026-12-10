@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SCENARIO_IDS, newSummary, selectScenarios, assertion, settle, block, applyQ00Gate, computeExitCode, validateSummary } from './lib/summary.mjs';
 import { readFileSync } from 'node:fs';
-import { RUNNERS, assertRunnersComplete, parseArgs, artifactPaths, windowsArtifactCopyCommand, helperAssetsCopyCommand, selfTestExitCode, SELF_TEST_PATCH, teardownRun, runWithTeardown, prepareSelfTestWorktree, teardownExtras, releaseOwnerFile, releaseContinuity, prepareBaselineDist, recoverAfterScenarioException } from './run.mjs';
+import { RUNNERS, assertRunnersComplete, parseArgs, artifactPaths, windowsArtifactCopyCommand, helperAssetsCopyCommand, windowsFirewallQuietCommand, windowsFirewallRemoveCommand, selfTestExitCode, SELF_TEST_PATCH, teardownRun, runWithTeardown, prepareSelfTestWorktree, teardownExtras, releaseOwnerFile, releaseContinuity, prepareBaselineDist, recoverAfterScenarioException } from './run.mjs';
 import { hostFor } from './lib/hosts.mjs';
 import { confirmOwner, ownerStartMatches, ownerIdentity, parseStarting, awaitPendingStart, retireOwner, freshOwner, invalidateOwnerState, setAsideHeadCatalog, workspaceCatalogFile, recoverOwnerAfterException, STARTING_WINDOW_MS, seedLocalSession, seedShell, counterCommand, SHELL_READY_TIMEOUT_MS, COUNTER_TIMEOUT_MS, SEED_TEXT_TAIL } from './scenarios/common.mjs';
 import { outputMatches, createOutputRoute } from './lib/agent.mjs';
@@ -261,6 +261,16 @@ test('artifact paths per platform layout', () => {
   assert.deepEqual(helperAssetsCopyCommand('linux', '/wt', '/run/artifacts/A'), { command: 'cp', args: ['-R', '/wt/src-tauri/resources/helpers', '/run/artifacts/A/helpers'] });
 });
 
+test('Windows QA executables get one inbound block rule each under the run group, removed by that group (run 20261210t054608z Q11)', () => {
+  const quiet = windowsFirewallQuietCommand('r1', ["C:\\run\\artifacts\\A\\ferryx.exe", "C:\\run\\data\\daemon-runtime\\k\\ferryx-daemon.exe", "C:\\run\\artifacts\\A\\ferryx.exe", "C:\\o'q\\x.exe"]);
+  assert.equal(quiet.command, 'powershell.exe');
+  const script = quiet.args[2];
+  assert.equal(script.match(/New-NetFirewallRule/g).length, 3, 'a duplicate program gets one rule');
+  assert.match(script, /-Group 'ferryx-qa-r1' -Direction Inbound -Action Block -Profile Any -Program 'C:\\run\\data\\daemon-runtime\\k\\ferryx-daemon.exe'/);
+  assert.match(script, /-Program 'C:\\o''q\\x.exe'/);
+  assert.match(windowsFirewallRemoveCommand('r1').args[2], /Get-NetFirewallRule -Group 'ferryx-qa-r1' .*\| Remove-NetFirewallRule$/);
+});
+
 /**
  * In-memory host for the owner-state helpers: owner.json, starting.json, live pids and the
  * owner change a waitOwnerChange observes are plain fields; no clock, sleep or real process.
@@ -450,9 +460,11 @@ test('freshOwner with expectKey reads the generation from owner.json while contr
   await assert.rejects(freshOwner(unbound(null).ctx, { name: 'A' }, { expectKey: 'KEY_A' }), (e) => e.code === 'OWNER_WRONG_GENERATION' && e.detail.actual === null);
 });
 
-test('Q07 removes the B generation job it installed, by its recorded name only', async () => {
+test('Q07 removes the B generation job it installed, by its recorded name only, after the B GUI finished registering it (run 20261210t054608z)', async () => {
   const removed = [];
-  const units = new Set(['ferryx-qa-x.service', 'ferryx-qa-x-KEY_A.service', 'ferryx-qa-x-KEY_B.service']);
+  // The B GUI registers its job on a blocking task; it exists only once the GUI logged the armed line.
+  const units = new Set(['ferryx-qa-x.service', 'ferryx-qa-x-KEY_A.service']);
+  const armedLine = async () => { units.add('ferryx-qa-x-KEY_B.service'); return { matched: 'Daemon supervisor armed' }; };
   const jobs = {
     jobName: (key) => `ferryx-qa-x-${key}`,
     inspect: async () => ({ state: 'inactive' }),
@@ -468,14 +480,15 @@ test('Q07 removes the B generation job it installed, by its recorded name only',
     if (method === 'waitOutput') return { count: 1, text: params.marker };
     if (method === 'probe') return { executable: '/qa/4', startTime: '1' };
     if (method === 'readFile') return null;
+    if (method === 'waitLog') return armedLine();
     if (method === 'exists') return true;
     return true;
   };
   const ctx = {
     agent: { call }, platform: 'linux', runId: RUN, keys: { A: 'KEY_A', B: 'KEY_B' }, stagedRoot: '/s', jobs,
-    layout: { runtime: '/r/run', barriers: '/r/barriers' }, evidenceDir: '/e', writeEvidence: async () => {},
+    layout: { runtime: '/r/run', barriers: '/r/barriers', logs: '/r/logs' }, evidenceDir: '/e', writeEvidence: async () => {},
     artifacts: { A: { name: 'A' }, B: { name: 'B' } }, replaceAppOnDisk: async (_from, to) => ({ artifact: to }),
-    gui: { quit: async () => ({}), launch: async () => ({ pid: 3 }) }, state: { conn, gui: { pid: 2 }, localA: 'L1' },
+    gui: { quit: async () => ({}), launch: async () => ({ pid: 3, tag: 'g2' }) }, state: { conn, gui: { pid: 2 }, localA: 'L1' },
   };
   ctx.agent.call = async (method, params) => (method === 'dataOpen' ? { handle: 'd', handshake: { type: 'handshakeOk' } } : call(method, params));
   const result = { id: 'Q07', assertions: [], evidence: [] };
@@ -483,6 +496,7 @@ test('Q07 removes the B generation job it installed, by its recorded name only',
   assert.deepEqual(removed, ['ferryx-qa-x-KEY_B']);
   assert.ok(units.has('ferryx-qa-x-KEY_A.service') && units.has('ferryx-qa-x.service'), 'only the B unit is removed');
   assert.ok(result.assertions.some((a) => a.name === 'B generation job removed by its recorded name after the replacement check' && a.ok));
+  assert.ok(result.assertions.some((a) => a.name === 'B GUI finished its supervisor registration before the job check' && a.ok));
 });
 
 test('freshOwner throws a structured OWNER_GONE instead of dereferencing a dead owner', async () => {

@@ -427,6 +427,31 @@ export function helperAssetsCopyCommand(platform, worktree, destRoot) {
 }
 
 /**
+ * Windows Defender Firewall asks "allow this app on public and private networks?" the first time
+ * an executable it has no rule for listens beyond loopback, and the QA daemon does (the paired-host
+ * direct socket binds 0.0.0.0, paired_host/direct/bind.rs). Every run stages its daemon under a new
+ * path, so every run raised a new topmost "Windows Security" prompt that took the foreground, ate
+ * the Q11 pane click and every typed key (run 20261210t054608z Q11 screenshot; the prompt from run
+ * 20261210t010626z was still up). A rule for the program suppresses the prompt, so the run blocks
+ * inbound traffic for its own executables (the QA lanes talk over loopback only, which the firewall
+ * does not filter) under one group, removed by group at teardown.
+ */
+export function windowsFirewallGroup(runId) {
+  return `ferryx-qa-${runId}`;
+}
+
+export function windowsFirewallQuietCommand(runId, programs) {
+  const literal = (s) => `'${s.replaceAll("'", "''")}'`;
+  const group = literal(windowsFirewallGroup(runId));
+  const rules = [...new Set(programs)].map((p) => `New-NetFirewallRule -DisplayName ${group} -Group ${group} -Direction Inbound -Action Block -Profile Any -Program ${literal(p)} | Out-Null`);
+  return { command: 'powershell.exe', args: ['-NoProfile', '-Command', `$ErrorActionPreference='Stop'; ${rules.join('; ')}`] };
+}
+
+export function windowsFirewallRemoveCommand(runId) {
+  return { command: 'powershell.exe', args: ['-NoProfile', '-Command', `Get-NetFirewallRule -Group '${windowsFirewallGroup(runId)}' -ErrorAction SilentlyContinue | Remove-NetFirewallRule`] };
+}
+
+/**
  * The owner record a release daemon writes: server.rs get_runtime_dir() of a release build
  * (/tmp/ferryx-<uid>, or %LOCALAPPDATA%\Ferryx\runtime with the product's TEMP fallback) + owner.json.
  */
@@ -598,6 +623,10 @@ export async function teardownRun({ summary, agent, jobs, host, layout, runDirs,
   // Windows: end and delete the QA tasks first. A task's watchdog respawns a killed daemon, and
   // that child was never recorded (only-q11 leftover pid 27232).
   if (host.platform === 'windows') await step('remove-jobs', removeJobs);
+  if (host.platform === 'windows') await step('remove-firewall-rules', async () => {
+    const r = await agent.call('exec', windowsFirewallRemoveCommand(summary.runId));
+    if (r.status !== 0) throw new Error(`Remove-NetFirewallRule exited ${r.status}: ${r.stderr || r.stdout}`);
+  });
   await step('kill-recorded', async () => {
     const t = await agent.call('teardownRecorded');
     summary.teardown.killed = t.killed.map((e) => ({ pid: e.pid, role: e.role }));
@@ -963,6 +992,13 @@ async function main() {
       : (host.gui.kind === 'mac-local' ? createMacLocalInput({ exec: run }) : null);
     const gui = createGuiDriver({ host, agent, runId, layout, allowedRoots, forbidden, mahord, guiEnv: { ...(host.guiEnv ?? {}), ...env } });
     if (host.platform === 'windows') {
+      // Before any QA executable can listen: no firewall prompt may steal the desktop's input.
+      const stagedDaemons = Object.values(keys).map((key) => joinFor(host.platform, layout.data, 'daemon-runtime', key, 'ferryx-daemon.exe'));
+      const programs = [...Object.values(artifacts).flatMap((a) => [a.guiExecutable, a.cliExecutable]).filter(Boolean), ...stagedDaemons];
+      const quiet = await agent.call('exec', windowsFirewallQuietCommand(runId, programs));
+      summary.firewall = { group: windowsFirewallGroup(runId), programs, status: quiet.status, stderr: quiet.stderr || null };
+      if (quiet.status !== 0) throw new Error(`firewall rules for the QA executables were not created: ${quiet.stderr || quiet.stdout}`);
+      writeSummary();
       const launcher = await import('node:fs').then((fs) => fs.readFileSync(path.join(HERE, 'fixtures', 'windows-gui-launcher.ps1'), 'utf8'));
       await agent.call('writeFile', { file: joinFor(host.platform, runDir, 'launcher.ps1'), content: launcher });
       // Preflight before the first Win+R: leftover explorer Run dialogs / error boxes would hold the
