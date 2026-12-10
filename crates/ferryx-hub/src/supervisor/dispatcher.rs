@@ -69,7 +69,6 @@ use crate::agent_control::{
 };
 use crate::error::HubError;
 use crate::goals::types::{GoalMode, SendOutcome};
-use crate::lanes::state::LaneStatus;
 use crate::storage::WriteTx;
 
 /// How often the dispatcher rereads durable ready intents when nothing wakes it: the path by
@@ -1447,9 +1446,9 @@ impl Dispatcher {
         }
     }
 
-    /// A causal start: accepted, started with the target's run id and session, and the goal's
-    /// move to running, in one transaction ([`record_start`]). Then the lane is projected
-    /// working and the dispatch turn is recorded once. `Err` wrote no start.
+    /// A causal start: accepted, started with the target's run id and session, the goal's move
+    /// to running and the lane's move to working, in one transaction ([`record_start`]). Then
+    /// the dispatch turn is recorded once. `Err` wrote no start.
     async fn record_started(
         &self,
         goal: &SupervisorGoal,
@@ -1472,16 +1471,7 @@ impl Dispatcher {
         {
             tracing::debug!(%error, goal_id = %sent.goal_id, "the busy-pane refusal record was not cleared");
         }
-        if let Err(error) = crate::lanes::state::transition(
-            &self.pool,
-            &goal.lane_key,
-            LaneStatus::Working,
-            Some("supervisor dispatch"),
-        )
-        .await
-        {
-            tracing::debug!(%error, lane = %goal.lane_key, "lane status was not projected to working");
-        }
+        // The lane's move to working committed with the start ([`record_start`]).
         if let Some(origin) = crate::goals::turns::origin_for_request_id(Some(&sent.request_id)) {
             if let Err(error) = crate::goals::turns::record_turn(
                 &self.pool,

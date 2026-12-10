@@ -258,8 +258,9 @@ async fn worker_lane_cwd(pool: &SqlitePool, reporter: &Reporter, lane_key: &str)
     let bound: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM supervisor_execution_bindings b
            JOIN supervisor_goals g ON g.goal_id = b.goal_id
+           JOIN lanes l ON l.key = g.lane_key
           WHERE g.lane_key = ? AND b.host_id = ? AND b.provider_session_id = ?
-            AND g.run_state NOT IN ('completed','cancelled'))",
+            AND l.status NOT IN ('verified_done','closed','failed'))",
     )
     .bind(lane_key).bind(&reporter.host_id).bind(&reporter.session_id)
     .fetch_one(pool)

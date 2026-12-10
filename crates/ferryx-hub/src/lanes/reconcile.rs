@@ -415,7 +415,8 @@ pub async fn build_lead_recovery_summary(pool: &SqlitePool) -> Result<String> {
     let requests: Vec<(String, String, String, String, String)> = sqlx::query_as(
         "SELECT r.source_adapter, r.source_message_id, substr(r.body, 1, 160), g.lane_key, g.run_state
            FROM supervisor_requests r JOIN supervisor_goals g ON g.goal_id = r.goal_id
-          WHERE g.run_state NOT IN ('completed','cancelled')
+           JOIN lanes l ON l.key = g.lane_key
+          WHERE l.status NOT IN ('verified_done','closed','failed')
           ORDER BY r.id DESC LIMIT ?",
     )
     .bind(SUMMARY_ROWS_LIMIT)
@@ -523,6 +524,8 @@ async fn damaged_records(pool: &SqlitePool) -> Result<Vec<String>> {
     for key in cwdless {
         damaged.push(format!("lane {key}: open lane has no cwd"));
     }
+    // A goal with no lane row has no lifecycle authority to read: its own terminal run state
+    // is all that says whether it is still open.
     let orphans: Vec<String> = sqlx::query_scalar(
         "SELECT g.goal_id FROM supervisor_goals g LEFT JOIN lanes l ON l.key = g.lane_key
           WHERE l.key IS NULL AND g.run_state NOT IN ('completed','cancelled')

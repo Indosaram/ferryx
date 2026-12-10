@@ -1013,7 +1013,7 @@ async fn s12_no_reply_posts_nothing_on_slack_app_and_telegram() {
 async fn s13_a_blocked_worker_waits_for_the_owner_with_one_question() {
     use super::completion::{
         admit, completion_scheduler, dispatcher, epoch, goal_state, idle_control, owner_pool,
-        reports_of, settle, show_screen, use_clean_repo, ScriptedModel, ASSESS_COMPLETE, CONVERGED,
+        reports_of, settle, use_clean_repo, worker_asks, ScriptedModel, ASSESS_COMPLETE, CONVERGED,
         PANE,
     };
     use crate::supervisor::completion::WORKER_BLOCKED;
@@ -1022,10 +1022,8 @@ async fn s13_a_blocked_worker_waits_for_the_owner_with_one_question() {
     let control = idle_control();
     dispatcher(&pool, control.clone(), PANE).drain().await;
     let _repo = use_clean_repo(&pool, &lane, "READY").await;
-    show_screen(
-        &control,
-        "$ sh verify.sh\nverify.sh: needs a staging token\n\n⏺ BLOCKED: Which staging token should the verifier use?\n\n",
-    );
+    // The worker asks through the typed lane_ask tool; screen text never asks.
+    worker_asks(&pool, &lane, "Which staging token should the verifier use?").await;
     settle(&pool, PANE, 1_000).await;
     let model = ScriptedModel::new(&[ASSESS_COMPLETE, CONVERGED]);
     let scheduler = completion_scheduler(&pool, model.clone(), control);

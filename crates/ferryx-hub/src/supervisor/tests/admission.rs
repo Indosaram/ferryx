@@ -687,7 +687,8 @@ async fn the_first_instruction_carries_the_worker_contract_once() {
             .await
             .unwrap();
     assert_eq!(instruction.matches(WORKER_CONTRACT).count(), 1, "{instruction}");
-    assert_eq!(instruction.matches("BLOCKED:").count(), 1, "{instruction}");
+    assert_eq!(instruction.matches("lane_ask").count(), 1, "{instruction}");
+    assert!(!instruction.contains("BLOCKED:"), "a screen question is never read: {instruction}");
     let done_when = instruction.find("Done when:").expect("a Done when list");
     let contract = instruction.find(WORKER_CONTRACT).unwrap();
     assert!(done_when < contract, "{instruction}");
@@ -698,7 +699,7 @@ async fn the_first_instruction_carries_the_worker_contract_once() {
     for part in [
         "at most three sentences",
         "exact commands you ran with their results",
-        "one line starting with `BLOCKED:` followed by the question, then stop",
+        "call the hub tool lane_ask with your lane key and the question, then stop",
         "stay idle: do not poll or start other work",
     ] {
         assert!(WORKER_CONTRACT.contains(part), "{part}");
@@ -1814,7 +1815,6 @@ async fn an_adoption_during_a_legacy_launch_wins_and_the_legacy_drive_sends_noth
         pool: pool.clone(),
         control: control.clone(),
         launcher: launcher.clone(),
-        judge: crate::judge::Judge::fallback_yes(),
         load: HostLoad {
             load: 0.1,
             mem_free_pct: 50,
