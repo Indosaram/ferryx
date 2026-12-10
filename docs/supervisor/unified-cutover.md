@@ -135,12 +135,16 @@ The engine runs one model per role family. Each pair is read from the hub env fi
 | Variable | Role | Fallback |
 | --- | --- | --- |
 | `FERRYX_HUB_MHC_PROVIDER` + `FERRYX_HUB_MHC_MODEL` | conversation: the owner's chat turns and the panel | `OMON_DEFAULT_MODEL` |
-| `FERRYX_HUB_MHC_BACKGROUND_PROVIDER` + `FERRYX_HUB_MHC_BACKGROUND_MODEL` | background: owner ingest, prompt decisions, convergence | `OMON_BACKGROUND_MODEL` |
+| `FERRYX_HUB_MHC_BACKGROUND_PROVIDER` + `FERRYX_HUB_MHC_BACKGROUND_MODEL` | background: owner ingest, prompt decisions, convergence | the conversation model |
 | `FERRYX_HUB_MHC_THINKING` | thinking level of every role | the engine default |
 | `FERRYX_HUB_MHC_EFFECT_TOOLS` | extra comma-separated effect tool names, added to the defaults | none |
 
+Every supervisor role runs on the conversation model unless the background pair is set
+explicitly (owner decision 2026-12-10: the small `OMON_BACKGROUND_MODEL` failed every decision turn
+on 2026-12-09 while the conversation model worked). `OMON_BACKGROUND_MODEL` and `OMON_MODEL_SMALL`
+never choose a supervisor role's model; they keep governing cron and other hub-started turns.
 Each provider/model pair is both or neither: a half-set pair is ignored with a warning and the
-`OMON_*` model applies. With neither set, the role runs on the engine default.
+fallback applies. With no model at all, every role runs on the engine default.
 `FERRYX_HUB_MHC_BIN` names the engine binary, and `FERRYX_HUB_MHC_SUPERVISOR` turns the engine on
 from the shared env file only; a process value can switch it off but never on.
 

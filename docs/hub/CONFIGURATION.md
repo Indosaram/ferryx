@@ -62,7 +62,7 @@ environment nor the env file sets them. Edit a setting and restart the daemon to
 
 | Setting | Default | When unset |
 |---|---|---|
-| `OMON_BACKGROUND_MODEL` | none | `provider/model` for every turn the hub starts by itself: cron agent jobs, lane events outside the owner DM, judge fallback and kibitzer turns, and the retry after a failed turn. Unset (or blank) means those turns run on the session's or engine's default model. No model is built in. |
+| `OMON_BACKGROUND_MODEL` | none | `provider/model` for every turn the hub starts by itself: cron agent jobs, lane events outside the owner DM, judge fallback and kibitzer turns, and the retry after a failed turn. Unset (or blank) means those turns run on the session's or engine's default model. No model is built in. It never picks the model of a supervisor engine role: those run on the conversation model unless `FERRYX_HUB_MHC_BACKGROUND_PROVIDER` + `FERRYX_HUB_MHC_BACKGROUND_MODEL` are set ([unified cutover](../supervisor/unified-cutover.md#per-role-models-and-the-nudge-threshold)). |
 | `FERRYX_HUB_MHC_DAILY_TURN_BUDGET` | none | An optional positive daily budget for supervisor engine turns. Unset means no budget. |
 
 ## Judge (typesafe-judge / jev)
