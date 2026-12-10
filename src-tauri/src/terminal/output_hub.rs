@@ -1024,6 +1024,16 @@ pub struct TerminalOutputHub {
     /// or reconciled: the true reservation count is then unknown, so admitting would mean guessing
     /// it, and a guess is what the hard limit exists to prevent.
     admission_refusal: Arc<parking_lot::Mutex<Option<super::admission_store::StoreError>>>,
+    /// Sessions that produced output or received input since the foreground observer last
+    /// looked, so it can sleep while every pane is idle.
+    activity: Arc<SessionActivity>,
+}
+
+/// The set of sessions touched since the last [`TerminalOutputHub::take_activity`], and a
+/// signal raised when a session joins it. Nothing is recorded while no one subscribes.
+struct SessionActivity {
+    touched: parking_lot::Mutex<std::collections::HashSet<String>>,
+    signal: tokio::sync::watch::Sender<()>,
 }
 
 impl Default for TerminalOutputHub {
@@ -1103,7 +1113,36 @@ impl TerminalOutputHub {
             program_status_publisher: Arc::new(RwLock::new(None)),
             admission: Arc::new(parking_lot::Mutex::new(None)),
             admission_refusal: Arc::new(parking_lot::Mutex::new(None)),
+            activity: Arc::new(SessionActivity {
+                touched: parking_lot::Mutex::new(std::collections::HashSet::new()),
+                signal: tokio::sync::watch::channel(()).0,
+            }),
         }
+    }
+
+    /// Records that `session_id` produced output or received input. Only a session newly added
+    /// to the set raises the signal, so a burst of output costs one wake-up.
+    pub(crate) fn touch_activity(&self, session_id: &str) {
+        if self.activity.signal.receiver_count() == 0 {
+            return;
+        }
+        let added = {
+            let mut touched = self.activity.touched.lock();
+            !touched.contains(session_id) && touched.insert(session_id.to_string())
+        };
+        if added {
+            self.activity.signal.send_replace(());
+        }
+    }
+
+    /// A receiver that changes whenever a session is touched; closed when the hub is dropped.
+    pub(crate) fn subscribe_activity(&self) -> tokio::sync::watch::Receiver<()> {
+        self.activity.signal.subscribe()
+    }
+
+    /// The sessions touched since the previous call.
+    pub(crate) fn take_activity(&self) -> std::collections::HashSet<String> {
+        std::mem::take(&mut *self.activity.touched.lock())
     }
 
     /// The retention budget that gives a session `ceiling` bytes of retained history.
@@ -1791,6 +1830,7 @@ impl TerminalOutputHub {
         );
         // Charged after every lock is released: the budget may trim this or another session.
         self.account_retained_history(session_id, retained);
+        self.touch_activity(session_id);
 
         Some((chunk, ingest.replies))
     }
