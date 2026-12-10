@@ -63,6 +63,7 @@ use crate::meta::mhc_supervisor::{
 };
 use crate::supervisor::admission::SubmitOutcome;
 use crate::supervisor::app_work::{AppTurnGuard, AppWorkTools, OwnerChannel, QuestionAnswer};
+use crate::supervisor::obligations;
 use crate::supervisor::ChannelProvider;
 
 pub const PLATFORM: &str = "telegram";
@@ -324,7 +325,8 @@ fn channel_of_scope(scope: &ConversationScope) -> Option<OwnerChannel> {
     (scope.project_id.is_none() && numeric).then(|| owner_channel(chat))
 }
 
-/// The typed work tools of Telegram conversations. A request of a `telegram:<chat id>` scope is
+/// The typed work tools of Telegram and Discord owner conversations. A request of a
+/// `telegram:<chat id>` or `discord:<channel id>` scope is
 /// answered by the app's handler on that chat's channel ([`AppWorkTools`]): the same
 /// scope-to-actor path as the app and the hub's own events, acting only for the live Telegram
 /// turn the request carries. Every other scope goes to the fallback.
@@ -359,7 +361,11 @@ impl TelegramWorkTools {
 #[async_trait]
 impl WorkToolHandler for TelegramWorkTools {
     async fn handle(&self, request: WorkToolRequest) -> std::result::Result<Value, WorkToolRejection> {
-        let Some(channel) = channel_of_scope(&request.scope) else {
+        // A Discord owner channel (`discord:<channel id>`) takes the same path: the owner chats
+        // share one scope-to-actor handler, so the hub's work-tool chain needs no Discord link.
+        let Some(channel) = channel_of_scope(&request.scope)
+            .or_else(|| super::discord_supervisor::channel_of_scope(&request.scope))
+        else {
             return match &self.fallback {
                 Some(other) => other.handle(request).await,
                 None => Err(WorkToolRejection::new(
@@ -770,7 +776,7 @@ pub enum Engine {
 }
 
 impl Engine {
-    fn resolve(&self) -> Option<Arc<dyn Conversation>> {
+    pub(crate) fn resolve(&self) -> Option<Arc<dyn Conversation>> {
         match self {
             Self::Fixed(conversation) => Some(conversation.clone()),
             Self::Installed => crate::meta::mhc_supervisor::installed()
@@ -971,8 +977,32 @@ impl Telegram {
         }
     }
 
+    /// Posts an answer to the owner's request `source` and settles its obligation: posted now
+    /// answers it; a reply left queued for the outbox drain may still reach him, so it stays
+    /// open as an uncertain delivery.
+    async fn answer(&self, chat: &str, source: &str, text: &str) -> Result<bool> {
+        let posted = self.say(chat, text).await?;
+        if posted {
+            obligations::note_answered(&self.pool, PLATFORM, source).await;
+        } else if let Err(error) = obligations::mark_delivery_uncertain(
+            &self.pool,
+            PLATFORM,
+            source,
+            "the reply is queued for the Telegram outbox retry",
+        )
+        .await
+        {
+            tracing::error!(%error, "uncertain Telegram owner answer was not recorded");
+        }
+        Ok(posted)
+    }
+
     /// One turn for the owner's message `text`. `owner_authored` is false for a forwarded
     /// message (`text` is then already quoted): the turn reads and reports status only.
+    ///
+    /// The owner gets the same reply obligation as on Slack: a read receipt at once, an
+    /// obligation whose holding lines go into this chat, a failure reply when the turn fails,
+    /// and one continuation of the lead when a turn settled with requests still unanswered.
     async fn converse(
         &self,
         chat: &str,
@@ -980,20 +1010,39 @@ impl Telegram {
         text: &str,
         owner_authored: bool,
     ) -> Result<Handled> {
+        let conversation = format!("{CHANNEL_PREFIX}{chat}");
+        // The admission source id of this message ([`OwnerChannel::actor`]), so the obligation
+        // finds the goal the message admitted.
+        let source = format!("{conversation}:{message_id}");
+        acknowledge_receipt(chat, message_id).await;
+        obligations::open_and_arm(
+            &self.pool,
+            &obligations::OwnerRequest {
+                adapter: PLATFORM,
+                conversation_id: &conversation,
+                source_message_id: &source,
+                channel_id: Some(chat),
+                thread_id: None,
+                text,
+            },
+            Arc::new(obligations::OwnerChatNotifier(self.pool.clone())),
+        )
+        .await;
         let Some(engine) = self.engine.resolve() else {
-            self.say(chat, ENGINE_UNAVAILABLE_NOTICE).await?;
+            self.answer(chat, &source, ENGINE_UNAVAILABLE_NOTICE).await?;
             return Ok(Handled::Unavailable);
         };
         let owner = match crate::supervisor::admission::installation_owner(&self.pool).await {
             Ok(owner) => owner,
             Err(error) => {
                 tracing::warn!(%error, "a Telegram owner message has no supervisor owner to act for");
-                self.say(chat, NO_OWNER_NOTICE).await?;
+                self.answer(chat, &source, NO_OWNER_NOTICE).await?;
                 return Ok(Handled::Unavailable);
             }
         };
         let binding = self.binding(chat, &owner).await;
         let _turn = turn_lock().lock().await;
+        obligations::note_status(&self.pool, PLATFORM, &source, "running").await;
         let storage_key = Self::session(chat).storage_key();
         if let Err(error) = super::transcript::record(&self.pool, &storage_key, "user", text).await {
             tracing::warn!(%error, "telegram owner message was not stored");
@@ -1023,24 +1072,91 @@ impl Telegram {
             crate::usage::with_cause(cause, engine.converse(&scope, guard.token(), text)).await;
         let outcomes = guard.outcomes();
         drop(guard);
-        let reply = match reply {
+        let (reply, silent) = match reply {
             // An explicit silence drops only the model's own words: what admission did (a
             // receipt, a question to answer) is still the owner's to read.
+            Ok(reply) if super::reply::is_explicit_silence(&reply) => (render_reply("", &outcomes), true),
+            Ok(reply) => (render_reply(&reply, &outcomes), false),
+            Err(error) => {
+                tracing::warn!(%error, "telegram supervisor turn failed");
+                (failure_text(&error), false)
+            }
+        };
+        let handled = if reply.trim().is_empty() {
+            if silent {
+                // The supervisor chose silence: that answered the owner.
+                obligations::note_answered(&self.pool, PLATFORM, &source).await;
+            }
+            Handled::Silent
+        } else {
+            if let Err(error) = super::transcript::record(&self.pool, &storage_key, "assistant", &reply).await {
+                tracing::warn!(%error, "telegram supervisor reply was not stored");
+            }
+            let posted = self.answer(chat, &source, &reply).await?;
+            Handled::Conversed { posted }
+        };
+        // A turn that ended without answering leaves its request open; the lead continues once.
+        obligations::settle_turn(&self.pool, PLATFORM, &source).await;
+        self.continue_open_requests(engine.as_ref(), chat, &conversation, message_id)
+            .await;
+        Ok(handled)
+    }
+
+    /// Cataly's stop gate for this chat: when the lead turn settled and requests here are still
+    /// unanswered, it continues once with the notice listing them, and a delivered answer
+    /// answers all of them. The notice is the hub's text, not the owner's: the continuation runs
+    /// as a quoted turn, which reads and reports status but starts nothing.
+    async fn continue_open_requests(
+        &self,
+        engine: &dyn Conversation,
+        chat: &str,
+        conversation: &str,
+        message_id: i64,
+    ) {
+        let continuation = match obligations::take_continuation(
+            &self.pool,
+            PLATFORM,
+            conversation,
+            None,
+            chrono::Utc::now(),
+        )
+        .await
+        {
+            Ok(Some(continuation)) => continuation,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(%error, "open Telegram owner requests were not read");
+                return;
+            }
+        };
+        let channel = quoted_channel(chat);
+        let scope = channel.scope();
+        let guard = AppTurnGuard::begin_on(channel, &format!("{message_id}:continue"), &continuation.notice);
+        let cause = crate::usage::CallCause::new("owner_continuation:telegram")
+            .events([format!("telegram:{chat}/{message_id}")]);
+        let reply = crate::usage::with_cause(
+            cause,
+            engine.converse(&scope, guard.token(), &continuation.notice),
+        )
+        .await;
+        let outcomes = guard.outcomes();
+        drop(guard);
+        let text = match reply {
             Ok(reply) if super::reply::is_explicit_silence(&reply) => render_reply("", &outcomes),
             Ok(reply) => render_reply(&reply, &outcomes),
             Err(error) => {
-                tracing::warn!(%error, "telegram supervisor turn failed");
-                failure_text(&error)
+                tracing::warn!(%error, "telegram lead continuation failed");
+                return;
             }
         };
-        if reply.trim().is_empty() {
-            return Ok(Handled::Silent);
+        if text.trim().is_empty() {
+            return;
         }
-        if let Err(error) = super::transcript::record(&self.pool, &storage_key, "assistant", &reply).await {
-            tracing::warn!(%error, "telegram supervisor reply was not stored");
+        match self.say(chat, &text).await {
+            Ok(true) => obligations::answer_continuation(&self.pool, &continuation).await,
+            Ok(false) => {}
+            Err(error) => tracing::warn!(%error, "telegram lead continuation was not posted"),
         }
-        let posted = self.say(chat, &reply).await?;
-        Ok(Handled::Conversed { posted })
     }
 
     async fn answer_click(&self, callback_id: &str, data: &str) -> Result<Handled> {
@@ -1311,6 +1427,39 @@ async fn acknowledge(callback_id: &str, text: &str) {
         let _ = (callback_id, text);
     }
 }
+
+/// The read receipt of an owner message: an "eyes" reaction, or, where the chat or the Bot API
+/// does not take reactions, the typing action. Best effort; nothing waits for it.
+async fn acknowledge_receipt(chat: &str, message_id: i64) {
+    #[cfg(feature = "hub-telegram")]
+    {
+        if !crate::holder::is_holder_now() {
+            return;
+        }
+        let Some(api) = Api::current() else {
+            return;
+        };
+        let reaction = json!({
+            "chat_id": chat,
+            "message_id": message_id,
+            "reaction": [{ "type": "emoji", "emoji": READ_RECEIPT_EMOJI }],
+        });
+        if let Err(error) = api.call("setMessageReaction", &reaction, SEND_TIMEOUT).await {
+            tracing::debug!(%error, "telegram read receipt reaction failed; sending the typing action");
+            let typing = json!({ "chat_id": chat, "action": "typing" });
+            if let Err(error) = api.call("sendChatAction", &typing, SEND_TIMEOUT).await {
+                tracing::debug!(%error, "telegram typing action failed");
+            }
+        }
+    }
+    #[cfg(not(feature = "hub-telegram"))]
+    {
+        let _ = (chat, message_id);
+    }
+}
+
+/// The read receipt reaction: Telegram's "eyes".
+pub const READ_RECEIPT_EMOJI: &str = "\u{1F440}";
 
 #[cfg(feature = "hub-telegram")]
 const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);

@@ -52,6 +52,38 @@ pub async fn chat_reply(
     Ok(id)
 }
 
+/// Queues `text` for `session` and posts it now through the claimed path, so a post that fails
+/// stays queued for the outbox retry and is never sent twice. Returns where it landed when it
+/// was posted now; `None` when it waits for the retry (no transport, a standby, a refusal).
+pub async fn queue_and_post(
+    pool: &SqlitePool,
+    session: &SessionKey,
+    text: &str,
+) -> Result<Option<PostedMessage>> {
+    let key = session.storage_key();
+    let id = sqlx::query(
+        "INSERT INTO chat_outbox(session_key, platform, text, created_at) VALUES(?, ?, ?, ?)",
+    )
+    .bind(&key)
+    .bind(&session.platform)
+    .bind(text)
+    .bind(now_rfc3339())
+    .execute(pool)
+    .await?
+    .last_insert_rowid();
+    match deliver_stored_posted(pool, id, &key, text).await {
+        Ok(Some(posted)) => {
+            crate::report_feedback::posted_from_outbox(pool, id, &posted).await?;
+            Ok(Some(posted))
+        }
+        Ok(None) => Ok(None),
+        Err(error) => {
+            tracing::warn!(%error, outbox_id = id, platform = %session.platform, "chat reply was not posted; the outbox retry sends it");
+            Ok(None)
+        }
+    }
+}
+
 /// Posts a stored Telegram row through the claimed, part-by-part path, so a part that fails
 /// is resumed by the Telegram outbox drain instead of the whole text being sent again. A
 /// failure leaves the row queued.

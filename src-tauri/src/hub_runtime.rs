@@ -5672,38 +5672,11 @@ fn spawn_supervisor_obligation_recovery(launch: &HubLaunch) -> tokio::task::Join
 async fn rearm_owner_obligations(
     pool: &ferryx_hub::goals::SqlitePool,
 ) -> ferryx_hub::error::Result<tokio::task::JoinSet<()>> {
+    // Every surface's holding and progress lines go back where the request came from: a Slack
+    // thread, a Discord channel, a Telegram chat, or the shared app transcript.
     let notifier: std::sync::Arc<dyn ferryx_hub::supervisor::obligations::ObligationNotifier> =
-        std::sync::Arc::new(RecoveredObligationNotifier { pool: pool.clone() });
+        std::sync::Arc::new(ferryx_hub::supervisor::obligations::OwnerChatNotifier(pool.clone()));
     ferryx_hub::supervisor::obligations::reconstruct_pending_obligations(pool, notifier).await
-}
-
-/// The notifier a restart re-arms recovered obligations with: a Slack row posts its holding
-/// line back into its own channel and thread, every panel surface (desktop app, CLI, MCP, a
-/// paired phone) writes into the shared app transcript.
-struct RecoveredObligationNotifier {
-    pool: ferryx_hub::goals::SqlitePool,
-}
-
-#[async_trait]
-impl ferryx_hub::supervisor::obligations::ObligationNotifier for RecoveredObligationNotifier {
-    async fn send_holding(
-        &self,
-        obligation: &ferryx_hub::supervisor::obligations::Obligation,
-        text: &str,
-    ) -> ferryx_hub::error::Result<bool> {
-        #[cfg(feature = "hub-slack")]
-        if obligation.adapter == "slack" {
-            return <ferryx_hub::chat::slack_supervisor::SlackObligationNotifier as ferryx_hub::supervisor::obligations::ObligationNotifier>::send_holding(
-                &ferryx_hub::chat::slack_supervisor::SlackObligationNotifier,
-                obligation,
-                text,
-            )
-            .await;
-        }
-        ferryx_hub::supervisor::obligations::AppTranscriptNotifier(self.pool.clone())
-            .send_holding(obligation, text)
-            .await
-    }
 }
 
 /// The supervisor's recovery scheduler for this hub generation: it watches the fleet for
