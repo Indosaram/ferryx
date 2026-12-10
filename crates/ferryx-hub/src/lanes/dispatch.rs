@@ -539,6 +539,9 @@ async fn receipt(pool: &SqlitePool, ids: &[i64], stamp: &str, reason: &str) -> R
         .execute(pool)
         .await?;
     }
+    // Delivery to the lead (or the goal's wake) is the handling of the action-loop items the
+    // events carry; without this they stayed `enqueued` and were re-listed every 30 min.
+    crate::autonomy::close_delivered(pool, ids, reason, stamp).await?;
     Ok(())
 }
 
