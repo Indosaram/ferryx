@@ -1005,6 +1005,42 @@ async fn a_lane_with_no_installed_agent_is_held_and_types_nothing() {
 /// A transport that refuses every send with one pre-write code. Nothing is typed.
 struct RefusingWith(&'static str);
 
+/// A target that refuses with a code and its own reason.
+struct RefusingWithReason(&'static str, &'static str);
+
+#[async_trait]
+impl AgentControl for RefusingWithReason {
+    async fn execute(&self, _host_id: Option<&str>, _op: AgentOp) -> crate::error::Result<Value> {
+        Ok(json!({}))
+    }
+
+    async fn deliver(&self, _send: &WorkerSend) -> Delivery {
+        Delivery::Refused {
+            code: crate::agent_control::RefusalCode::new(self.0).with_message(Some(self.1)),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_hold_names_the_target_reason() {
+    let pool = owner_pool().await;
+    admitted(submit_work(&pool, &actor("m-1", BODY), &work()).await.unwrap());
+    let refusing = dispatcher(
+        &pool,
+        Arc::new(RefusingWithReason("INVALID_REQUEST", "blocked prompt: trust dialog")),
+        Arc::new(FixedLauncher::new(PANE)),
+    );
+    let results = refusing.drain().await;
+    assert!(
+        matches!(
+            &results[..],
+            [DispatchResult::Held { state: RunState::AwaitingOwner, detail, .. }]
+                if detail.starts_with(&format!("{SEND_REFUSED}: INVALID_REQUEST: blocked prompt: trust dialog;"))
+        ),
+        "{results:?}"
+    );
+}
+
 #[async_trait]
 impl AgentControl for RefusingWith {
     async fn execute(&self, _host_id: Option<&str>, _op: AgentOp) -> crate::error::Result<Value> {

@@ -1404,8 +1404,12 @@ impl Dispatcher {
                     let record = refused_retry_of(&mut conn, &sent.goal_id).await?;
                     refusals_at(record.as_ref(), sent.goal_revision) + 1
                 };
+                // The target's own reason rides with the code, so the hold says why the pane
+                // refused (a bare CONTROL_CONFLICT never did).
+                let reason = code.describe();
+                tracing::warn!(request_id = %sent.request_id, goal_id = %sent.goal_id, %reason, "the target refused the dispatch");
                 let detail = format!(
-                    "{SEND_REFUSED}: {code}; nothing was typed for {} (refusal {refusals} at revision {}), the owner decides whether to send it again",
+                    "{SEND_REFUSED}: {reason}; nothing was typed for {} (refusal {refusals} at revision {}), the owner decides whether to send it again",
                     sent.request_id, sent.goal_revision
                 );
                 self.hold_claimed(sent, RunState::AwaitingOwner, detail).await
