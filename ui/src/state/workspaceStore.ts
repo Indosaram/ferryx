@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { flushSync } from "react-dom";
 import { initialGridFields, measureInitialGeometry, type InitialGeometryTarget, type InitialPtyGrid } from "../lib/initialPtyGeometry";
 
@@ -12,7 +12,7 @@ import {
 } from "../lib/activity";
 import { resolveAgentLogo } from "../lib/agentIcon";
 import { attentionBySessionIdOf, backendSessionIdOf, withAttention, type AttentionBySessionId } from "../lib/attentionGroup";
-import { effectiveSessionAttentionGroup, useSessionStatusSnapshot } from "../lib/sessionStatusStore";
+import { effectiveSessionAttentionGroup, getSessionStatusSnapshot, startSessionStatusStore, subscribeSessionStatusStore, type SessionStatusSnapshot } from "../lib/sessionStatusStore";
 import { agentDisplayNameForType, classifyTerminalTitleActivity, formatTabLabelFromTitle, isBareAgentTitle, normalizeTerminalTitle, parseAgentTitle } from "../lib/agentTitle";
 import { workspaceName } from "../lib/branchFilter";
 import { browserTabIdForBrowserId, closeBrowser, createBrowser, createPopupBrowser, navigateBrowser, onBrowserStateChanged, reloadBrowser, type BrowserReloadOptions, type BrowserSessionCreatedPayload } from "../lib/browserTauri";
@@ -840,6 +840,7 @@ export {
 
 import { getHmrWorkspaceState, setHmrWorkspaceState } from "./hmrWorkspaceState";
 import { getWorkspaceSnapshot, listWorkspaceSnapshots, setWorkspaceSnapshot, subscribeWorkspaceSnapshots } from "./workspaceSnapshotCache";
+import { createWorkspaceStateStore, useExternalSelector, type WorkspaceStateStore } from "./workspaceStateStore";
 import { getWorkspaceRestoreStatus } from "./workspaceRestore";
 
 export type WorkspaceAction =
@@ -1027,6 +1028,13 @@ type UseWorkspaceStoreOptions = {
   services?: WorkspaceServices;
   registeredProjects?: readonly RegisteredProject[];
   inactiveProjectWorktrees?: Readonly<Record<string, readonly Worktree[]>>;
+  /**
+   * What the caller re-renders on. "all" (the default) renders on every change and returns the
+   * activity views. "structure" renders only when the workspace's structure changes; the caller
+   * reads volatile data through `useWorkspaceActivity(store.activity, selector)` in the components
+   * that draw it, so a title or agent-state report never re-renders the caller.
+   */
+  subscription?: "all" | "structure";
 };
 
 const EMPTY_REGISTERED_PROJECTS: readonly RegisteredProject[] = [];
@@ -1069,19 +1077,288 @@ const defaultServices: WorkspaceServices = {
   measureInitialGeometry,
 };
 
-export function useWorkspaceStore({
+type WorkspaceActivityInputs = {
+  workspaceId: string;
+  registeredProjects: readonly RegisteredProject[];
+  inactiveProjectWorktrees: Readonly<Record<string, readonly Worktree[]>>;
+};
+
+type WorktreeActivityViews = ReturnType<typeof mergeUnmountedDaemonWorktreeActivities>;
+
+/** Everything a title, activity or agent-state report changes, derived once per change. */
+export type WorkspaceActivityViews = {
+  /** The mounted workspace's live state, volatile fields included. */
+  state: WorkspaceState;
+  /** The parked workspaces' snapshots; the mounted workspace's own entry may be among them. */
+  parkedSnapshots: ReadonlyArray<readonly [string, WorkspaceState]>;
+  sessionStatus: SessionStatusSnapshot;
+  attentionBySessionId: AttentionBySessionId;
+  agents: ActiveAgent[];
+  tabActivity: ReturnType<typeof selectTabActivitySummaries>;
+  worktreeActivity: WorktreeActivityViews["worktreeActivity"];
+  worktreeActivityByKey: WorktreeActivityViews["worktreeActivityByKey"];
+  unreadBadgeCount: number;
+  activityNotificationTargets: ActivityNotificationTarget[];
+  paneActivityBySessionId: Record<string, TerminalActivity> | undefined;
+};
+
+/**
+ * The volatile slice of one `useWorkspaceStore` instance: its live state, the parked snapshots and
+ * the daemon's session status, with the views derived from them. Views are recomputed lazily and
+ * keep their identity while their inputs do, so every subscriber shares one derivation.
+ */
+export type WorkspaceActivitySource = {
+  getState: () => WorkspaceState;
+  getViews: () => WorkspaceActivityViews;
+  subscribe: (listener: () => void) => () => void;
+  /** Takes the hook's props during render; `publishInputs` announces them once committed. */
+  setInputs: (inputs: WorkspaceActivityInputs) => void;
+  publishInputs: () => void;
+};
+
+function createMemo<R>(): (deps: readonly unknown[], compute: () => R) => R {
+  let last: { deps: readonly unknown[]; value: R } | null = null;
+  return (deps, compute) => {
+    const previous = last;
+    if (previous && previous.deps.length === deps.length && deps.every((dep, index) => Object.is(dep, previous.deps[index]))) {
+      return previous.value;
+    }
+    const value = compute();
+    last = { deps, value };
+    return value;
+  };
+}
+
+function attentionBySessionIdFor(
+  sessionStatus: SessionStatusSnapshot,
+  registeredProjects: readonly RegisteredProject[],
+): AttentionBySessionId {
+  const entries = { ...attentionBySessionIdOf(sessionStatus.sessions) };
+  // Keep backend-id entries for callers, but all workspace selectors use scoped entries.
+  for (const session of sessionStatus.sessions) {
+    const backendId = backendSessionIdOf(session.sessionRef);
+    const entry = attentionBySessionIdOf([session])[backendId];
+    if (!entry) continue;
+    const effectiveEntry = { ...entry, group: effectiveSessionAttentionGroup(session) };
+    entries[backendId] = effectiveEntry;
+    entries[`${session.hostId}\0${backendId}`] = effectiveEntry;
+  }
+  for (const project of registeredProjects) {
+    const hostId = workspaceHostId(project.workspaceId, registeredProjects);
+    for (const session of sessionStatus.sessions) {
+      if (session.hostId !== hostId) continue;
+      const backendId = backendSessionIdOf(session.sessionRef);
+      const entry = entries[`${hostId}\0${backendId}`];
+      if (entry) entries[`${project.workspaceId}\0${backendId}`] = entry;
+    }
+  }
+  return entries;
+}
+
+/** Plain-data equality for caller-supplied inputs (projects, worktree lists). */
+function sameData(a: unknown, b: unknown): boolean {
+  return a === b || JSON.stringify(a) === JSON.stringify(b);
+}
+
+export function createWorkspaceActivitySource(
+  store: Pick<WorkspaceStateStore, "getState" | "subscribe">,
+): WorkspaceActivitySource {
+  let inputs: WorkspaceActivityInputs = {
+    workspaceId: DEFAULT_WORKSPACE_ID,
+    registeredProjects: EMPTY_REGISTERED_PROJECTS,
+    inactiveProjectWorktrees: EMPTY_INACTIVE_WORKTREES,
+  };
+  let parked: ReadonlyArray<readonly [string, WorkspaceState]> = [];
+  const parkedEntries = () => {
+    const next = listWorkspaceSnapshots();
+    const same = next.length === parked.length
+      && next.every(([id, snapshot], index) => id === parked[index][0] && snapshot === parked[index][1]);
+    if (!same) parked = next;
+    return parked;
+  };
+  const attentionMemo = createMemo<AttentionBySessionId>();
+  const agentsMemo = createMemo<ActiveAgent[]>();
+  const tabActivityMemo = createMemo<WorkspaceActivityViews["tabActivity"]>();
+  const mountedSummariesMemo = createMemo<WorkspaceActivityViews["worktreeActivity"]>();
+  const scopedSummariesMemo = createMemo<WorkspaceActivityViews["worktreeActivity"]>();
+  const worktreeActivityMemo = createMemo<WorktreeActivityViews>();
+  const targetsMemo = createMemo<ActivityNotificationTarget[]>();
+  const badgeMemo = createMemo<number>();
+  const paneActivityMemo = createMemo<WorkspaceActivityViews["paneActivityBySessionId"]>();
+  const listeners = new Set<() => void>();
+  const notify = () => {
+    for (const listener of [...listeners]) listener();
+  };
+  // The daemon attention feed syncs from the session status store in a listener of its own, which
+  // may run after ours: views read from the feed are recomputed once it announces its change.
+  let daemonAttentionVersion = 0;
+  let stopDaemonAttention: (() => void) | null = null;
+  let views: WorkspaceActivityViews | null = null;
+  let viewsKey: readonly unknown[] = [];
+
+  const getViews = (): WorkspaceActivityViews => {
+    const state = store.getState();
+    const sessionStatus = getSessionStatusSnapshot();
+    const parkedSnapshots = parkedEntries();
+    const key = [state, sessionStatus, parkedSnapshots, inputs, daemonAttentionVersion];
+    if (views && key.every((entry, index) => Object.is(entry, viewsKey[index]))) return views;
+    viewsKey = key;
+    const { registeredProjects, inactiveProjectWorktrees } = inputs;
+    const workspaceId = inputs.workspaceId;
+    const mountedId = state.workspaceId ?? workspaceId;
+    const attention = attentionMemo([sessionStatus, registeredProjects], () => attentionBySessionIdFor(sessionStatus, registeredProjects));
+    const summaryDeps = [state.layout, state.worktreeLayouts, state.sessions, state.worktrees, state.activityBySessionId,
+      state.unreadTabIds, state.unreadWorktreePaths, state.workspaceId, workspaceId, parkedSnapshots, attention];
+    const mountedSummaries = mountedSummariesMemo(summaryDeps, () => ({
+      ...selectWorktreeActivitySummariesAcrossWorkspaces(mountedId, attention),
+      ...selectWorktreeActivitySummaries(state, attention),
+    }));
+    const scopedSummaries = scopedSummariesMemo(summaryDeps, () => ({
+      ...selectScopedWorktreeActivitySummariesAcrossWorkspaces(mountedId, attention),
+      ...selectScopedWorktreeActivitySummaries(state, attention, mountedId),
+    }));
+    const { worktreeActivity, worktreeActivityByKey } = worktreeActivityMemo(
+      [state, workspaceId, mountedSummaries, scopedSummaries, sessionStatus, registeredProjects, inactiveProjectWorktrees, parkedSnapshots],
+      () => {
+        const boundBackendKeys = new Set<string>();
+        for (const [ownerId, snapshot] of [[mountedId, state] as const, ...parkedSnapshots]) {
+          if (ownerId === mountedId && snapshot !== state) continue;
+          const hostId = workspaceHostId(ownerId, registeredProjects);
+          for (const tab of getAllTabs(snapshot)) {
+            for (const sessionId of getTabSessionIds(snapshot, tab.id)) {
+              const backendId = snapshot.sessions[sessionId]?.backendSessionId;
+              if (backendId) boundBackendKeys.add(`${hostId}\0${backendId}`);
+            }
+          }
+        }
+        return mergeUnmountedDaemonWorktreeActivities({ mountedSummaries, scopedSummaries,
+          daemonSessions: sessionStatus.sessions, registeredProjects, inactiveProjectWorktrees, boundBackendKeys });
+      },
+    );
+    let previousPaneActivity = views?.paneActivityBySessionId;
+    views = {
+      state,
+      parkedSnapshots,
+      sessionStatus,
+      attentionBySessionId: attention,
+      agents: agentsMemo([state.layout, state.worktreeLayouts, state.sessions, state.worktrees, state.activityBySessionId],
+        () => selectAgents(state)),
+      tabActivity: tabActivityMemo([state.layout, state.sessions, state.activityBySessionId, state.unreadTabIds, attention],
+        () => selectTabActivitySummaries(state, attention)),
+      worktreeActivity,
+      worktreeActivityByKey,
+      unreadBadgeCount: badgeMemo([state, workspaceId, parkedSnapshots, sessionStatus, daemonAttentionVersion],
+        () => selectGlobalUnreadBadgeCount(state, workspaceId)),
+      activityNotificationTargets: targetsMemo(
+        [state.layout, state.worktreeLayouts, state.worktrees, state.activityBySessionId, state.sessions],
+        () => selectActivityNotificationTargets(state),
+      ),
+      paneActivityBySessionId: paneActivityMemo([state.sessions, state.activityBySessionId, attention], () => {
+        const next = selectPaneActivityBySessionId(state, attention, previousPaneActivity);
+        previousPaneActivity = next;
+        return next;
+      }),
+    };
+    return views;
+  };
+
+  return {
+    getState: store.getState,
+    getViews,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      stopDaemonAttention ??= subscribeDaemonAttention(() => {
+        daemonAttentionVersion += 1;
+        notify();
+      });
+      const unsubscribers = [store.subscribe(listener), subscribeWorkspaceSnapshots(listener), subscribeSessionStatusStore(listener)];
+      return () => {
+        listeners.delete(listener);
+        for (const unsubscribe of unsubscribers) unsubscribe();
+        if (listeners.size === 0) {
+          stopDaemonAttention?.();
+          stopDaemonAttention = null;
+        }
+      };
+    },
+    setInputs: (next) => {
+      // Callers may pass these as fresh literals each render; only a changed value may change the
+      // views, or useSyncExternalStore would see a new snapshot on every render and never settle.
+      if (next.workspaceId === inputs.workspaceId && sameData(next.registeredProjects, inputs.registeredProjects)
+        && sameData(next.inactiveProjectWorktrees, inputs.inactiveProjectWorktrees)) return;
+      inputs = next;
+    },
+    publishInputs: notify,
+  };
+}
+
+/**
+ * Subscribes a component to one selection of a workspace's volatile slice. It renders only when
+ * the selection changes under `isEqual`, so a title report re-renders the tab that shows it and
+ * nothing that merely sits beside it.
+ */
+export function useWorkspaceActivity<T>(
+  source: WorkspaceActivitySource,
+  selector: (views: WorkspaceActivityViews) => T,
+  isEqual?: (a: T, b: T) => boolean,
+): T {
+  return useExternalSelector(source.subscribe, source.getViews, selector, isEqual);
+}
+
+const subscribeNothing = () => () => undefined;
+const getNoViews = () => null;
+
+function useWorkspaceStoreCore({
   workspaceId = DEFAULT_WORKSPACE_ID,
   initialWorktrees = [],
   services = defaultServices,
   registeredProjects = EMPTY_REGISTERED_PROJECTS,
   inactiveProjectWorktrees = EMPTY_INACTIVE_WORKTREES,
-}: UseWorkspaceStoreOptions = {}) {
+  subscription = "all",
+}: UseWorkspaceStoreOptions) {
   const initialRef = useRef<{ state: WorkspaceState; recoveredFromHmr: boolean } | null>(null);
   if (!initialRef.current) {
     initialRef.current = initWorkspaceState({ workspaceId, initialWorktrees });
   }
-  const [state, reactDispatch] = useReducer(workspaceReducer, initialRef.current.state);
-  const stateRef = useRef(state);
+  const storeRef = useRef<WorkspaceStateStore | null>(null);
+  if (!storeRef.current) {
+    storeRef.current = createWorkspaceStateStore(initialRef.current.state);
+  }
+  const workspaceStateStore = storeRef.current;
+  const fullSubscription = subscription === "all";
+  const state = useSyncExternalStore(
+    workspaceStateStore.subscribe,
+    fullSubscription ? workspaceStateStore.getState : workspaceStateStore.getStructure,
+  );
+  const stateRef = useRef(workspaceStateStore.getState());
+  const activitySourceRef = useRef<WorkspaceActivitySource | null>(null);
+  if (!activitySourceRef.current) {
+    activitySourceRef.current = createWorkspaceActivitySource(workspaceStateStore);
+  }
+  const activitySource = activitySourceRef.current;
+  activitySource.setInputs({ workspaceId, registeredProjects, inactiveProjectWorktrees });
+  useLayoutEffect(() => activitySource.publishInputs(), [activitySource, workspaceId, registeredProjects, inactiveProjectWorktrees]);
+  // A structure subscriber reads the views through `useWorkspaceActivity` where it draws them.
+  const views = useSyncExternalStore<WorkspaceActivityViews | null>(
+    fullSubscription ? activitySource.subscribe : subscribeNothing,
+    fullSubscription ? activitySource.getViews : getNoViews,
+  );
+  useEffect(() => { void startSessionStatusStore(); }, []);
+  // Dispatch nesting depth: the seen diff below runs once a dispatch has fully published.
+  const dispatchDepthRef = useRef(0);
+  const seenDiffPendingRef = useRef(false);
+  const runSeenDiffRef = useRef<() => void>(() => undefined);
+  /**
+   * The incoming workspace of a project switch, rendered before the store holds it. It is cached
+   * per (outgoing state, workspace) so a repeated or StrictMode render shows the same object, and
+   * the switch's layout effect publishes exactly the object that was rendered.
+   */
+  const swapRef = useRef<{
+    outgoing: WorkspaceState;
+    workspaceId: string;
+    state: WorkspaceState;
+    recoveredFromHmr: boolean;
+  } | null>(null);
   const spawningSessionIdsRef = useRef(new Set<string>());
   /**
    * Bell subscribers keyed by nothing: the native bell event is global, so App registers one
@@ -1101,36 +1378,6 @@ export function useWorkspaceStore({
     workspaceId: string;
     unseenByWorkspaceId: Map<string, Set<string>>;
   } | null>(null);
-  // Snapshots of parked workspaces live outside React state, so a change there has to be announced
-  // for the sidebar's cross-workspace activity to recompute.
-  const [parkedActivityVersion, setParkedActivityVersion] = useState(0);
-  const bumpParkedActivity = useCallback(() => setParkedActivityVersion((value) => value + 1), []);
-  // The daemon's attention group per backend session (supervisor panel snapshot + panel.session
-  // frames). Tabs and sidebar rows draw it through groupOf; a pane it has no entry for keeps the
-  // old-peer mapping of its local activity.
-  const sessionStatus = useSessionStatusSnapshot();
-  const attentionBySessionId = useMemo(() => {
-    const entries = { ...attentionBySessionIdOf(sessionStatus.sessions) };
-    // Keep backend-id entries for callers, but all workspace selectors use scoped entries.
-    for (const session of sessionStatus.sessions) {
-      const backendId = backendSessionIdOf(session.sessionRef);
-      const entry = attentionBySessionIdOf([session])[backendId];
-      if (!entry) continue;
-      const effectiveEntry = { ...entry, group: effectiveSessionAttentionGroup(session) };
-      entries[backendId] = effectiveEntry;
-      entries[`${session.hostId}\0${backendId}`] = effectiveEntry;
-    }
-    for (const project of registeredProjects) {
-      const hostId = workspaceHostId(project.workspaceId, registeredProjects);
-      for (const session of sessionStatus.sessions) {
-        if (session.hostId !== hostId) continue;
-        const backendId = backendSessionIdOf(session.sessionRef);
-        const entry = entries[`${hostId}\0${backendId}`];
-        if (entry) entries[`${project.workspaceId}\0${backendId}`] = entry;
-      }
-    }
-    return entries;
-  }, [sessionStatus, registeredProjects]);
   // Provenance belongs to the workspace currently mounted; keeping the first
   // one would make restore pick the wrong HMR-vs-disk path after a switch. It is
   // state (not a ref) so the swap below can set it during render without mutating
@@ -1144,42 +1391,52 @@ export function useWorkspaceStore({
   let recoveredFromHmr = provenance.recoveredFromHmr;
 
   if (state.workspaceId !== workspaceId) {
-    const previousWorkspaceId = state.workspaceId ?? mountedWorkspaceIdRef.current;
-    const swapped = initWorkspaceState({ workspaceId, initialWorktrees });
-    switchDebug("workspace.store.swap", {
-      fromWorkspaceId: previousWorkspaceId,
-      toWorkspaceId: workspaceId,
-      outgoingTabCount: state.layout.tabs.length,
-      outgoingSessionCount: Object.keys(state.sessions).length,
-      incomingStateWorkspaceId: swapped.state.workspaceId ?? null,
-      incomingActiveWorktreePath: swapped.state.activeWorktreePath,
-      incomingWorktreeCount: swapped.state.worktrees.length,
-      incomingTabCount: swapped.state.layout.tabs.length,
-      incomingSessionCount: Object.keys(swapped.state.sessions).length,
-      recoveredFromHmr: swapped.recoveredFromHmr,
-    });
-    renderedState = swapped.state;
-    recoveredFromHmr = swapped.recoveredFromHmr;
-    if (provenance.workspaceId !== workspaceId || provenance.recoveredFromHmr !== swapped.recoveredFromHmr) {
-      setProvenance({ workspaceId, recoveredFromHmr: swapped.recoveredFromHmr });
+    let swap = swapRef.current;
+    if (!swap || swap.outgoing !== state || swap.workspaceId !== workspaceId) {
+      const previousWorkspaceId = state.workspaceId ?? mountedWorkspaceIdRef.current;
+      const swapped = initWorkspaceState({ workspaceId, initialWorktrees });
+      switchDebug("workspace.store.swap", {
+        fromWorkspaceId: previousWorkspaceId,
+        toWorkspaceId: workspaceId,
+        outgoingTabCount: state.layout.tabs.length,
+        outgoingSessionCount: Object.keys(state.sessions).length,
+        incomingStateWorkspaceId: swapped.state.workspaceId ?? null,
+        incomingActiveWorktreePath: swapped.state.activeWorktreePath,
+        incomingWorktreeCount: swapped.state.worktrees.length,
+        incomingTabCount: swapped.state.layout.tabs.length,
+        incomingSessionCount: Object.keys(swapped.state.sessions).length,
+        recoveredFromHmr: swapped.recoveredFromHmr,
+      });
+      swap = {
+        outgoing: state,
+        workspaceId,
+        state: workspaceReducer(state, { type: "RESTORE_WORKSPACE", state: swapped.state }),
+        recoveredFromHmr: swapped.recoveredFromHmr,
+      };
+      swapRef.current = swap;
     }
-    reactDispatch({ type: "RESTORE_WORKSPACE", state: swapped.state });
+    renderedState = swap.state;
+    recoveredFromHmr = swap.recoveredFromHmr;
+    if (provenance.workspaceId !== workspaceId || provenance.recoveredFromHmr !== swap.recoveredFromHmr) {
+      setProvenance({ workspaceId, recoveredFromHmr: swap.recoveredFromHmr });
+    }
   }
 
-  // The reducer mints ids, so stateRef must track React's committed reduction rather than
-  // dispatch()'s private one; outside a switch it re-syncs every render as before. Across a
-  // workspace switch the refs and the outgoing snapshot move only once the swapped render
-  // commits, so a discarded or StrictMode double render cannot repoint them.
+  // Outside a switch stateRef re-syncs to the store every render. Across a workspace switch the
+  // refs, the outgoing snapshot and the store move only once the swapped render commits, so a
+  // discarded or StrictMode double render cannot repoint them.
   if (mountedWorkspaceIdRef.current === workspaceId && state.workspaceId === workspaceId) {
-    stateRef.current = renderedState;
+    stateRef.current = workspaceStateStore.getState();
   }
   useLayoutEffect(() => {
     const previousWorkspaceId = mountedWorkspaceIdRef.current;
     if (previousWorkspaceId === workspaceId) return;
     const outgoing = stateRef.current;
     setWorkspaceSnapshot(outgoing.workspaceId ?? previousWorkspaceId, outgoing);
-    stateRef.current = state;
+    stateRef.current = renderedState;
     mountedWorkspaceIdRef.current = workspaceId;
+    swapRef.current = null;
+    workspaceStateStore.setState(renderedState);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on the switch only; dispatch owns later updates
   }, [workspaceId]);
 
@@ -1230,49 +1487,55 @@ export function useWorkspaceStore({
 
   const dispatch = useCallback(
     (action: WorkspaceAction) => {
-      const previous = stateRef.current;
-      // A frontmost window with nobody at it is not watching, so the pane keeps its frame.
-      const contextualAction = action.type === "SESSION_TITLE_ACTIVITY" || action.type === "SESSION_SCREEN_ACTIVITY" || action.type === "MARK_TAB_UNREAD"
-        ? { ...action, observed: action.observed ?? ((getNativeWindowFocused() ?? isWindowForegroundFocused()) && hasRecentObservationInteraction()) }
-        : action;
-      // One mint, two reductions: the synchronous pre-reduce below and React's commit reduction
-      // (twice under StrictMode) must produce the same tree, or the leaf/group id a follow-up
-      // action reads from `stateRef` would not exist in React's state.
-      const preparedAction = withPreMintedActionIds(contextualAction);
-      const nextState = workspaceReducer(previous, preparedAction);
-      // A no-op reduction has nothing to publish; React still reduces the action (id minting).
-      const changed = nextState !== previous;
-      stateRef.current = nextState;
-      const owningWorkspaceId = nextState.workspaceId ?? mountedWorkspaceIdRef.current;
-      if (changed) {
-        setHmrWorkspaceState(owningWorkspaceId, nextState);
-        setWorkspaceSnapshot(owningWorkspaceId, nextState);
-      }
-      reactDispatch(preparedAction);
-      if (changed && (action.type === "SESSION_TITLE_ACTIVITY" || action.type === "SESSION_SCREEN_ACTIVITY")) {
-        emitActivityChanges(previous, nextState);
-      }
+      dispatchDepthRef.current += 1;
+      try {
+        const previous = stateRef.current;
+        // A frontmost window with nobody at it is not watching, so the pane keeps its frame.
+        const contextualAction = action.type === "SESSION_TITLE_ACTIVITY" || action.type === "SESSION_SCREEN_ACTIVITY" || action.type === "MARK_TAB_UNREAD"
+          ? { ...action, observed: action.observed ?? ((getNativeWindowFocused() ?? isWindowForegroundFocused()) && hasRecentObservationInteraction()) }
+          : action;
+        // Ids are minted on the action, so the one reduction below is a pure function of the state
+        // and the action, and the leaf/group id a follow-up action reads from `stateRef` is the one
+        // every reader of the store sees.
+        const preparedAction = withPreMintedActionIds(contextualAction);
+        const nextState = workspaceReducer(previous, preparedAction);
+        // A no-op reduction has nothing to publish and renders nothing.
+        const changed = nextState !== previous;
+        stateRef.current = nextState;
+        const owningWorkspaceId = nextState.workspaceId ?? mountedWorkspaceIdRef.current;
+        if (changed) {
+          setHmrWorkspaceState(owningWorkspaceId, nextState);
+          setWorkspaceSnapshot(owningWorkspaceId, nextState);
+          workspaceStateStore.setState(nextState);
+        }
+        if (changed && (action.type === "SESSION_TITLE_ACTIVITY" || action.type === "SESSION_SCREEN_ACTIVITY")) {
+          emitActivityChanges(previous, nextState);
+        }
 
-      // Explicit user navigation boundary: acknowledge notifications for the newly active session
-      // directly and synchronously, independent of agent classifier activity.
-      if (action.type === "ACTIVATE_TAB" || action.type === "FOCUS_PANE" || action.type === "SELECT_WORKTREE") {
-        const activeTabId = nextState.layout.activeTabId;
-        const activeTab = activeTabId ? nextState.layout.tabs.find((t) => t.id === activeTabId) : undefined;
-        if (activeTab && isTerminalTab(activeTab)) {
-          const tabLayout = nextState.layout.layoutsByTabId?.[activeTab.id];
-          const activeLeafId = tabLayout?.activeLeafId;
-          const activeSessionId = activeLeafId ? tabLayout?.sessionIdsByLeafId?.[activeLeafId] : activeTab.sessionId;
-          if (activeSessionId) {
-            window.dispatchEvent(
-              new CustomEvent("ferryx:session-interacted", {
-                detail: { sessionId: activeSessionId },
-              }),
-            );
+        // Explicit user navigation boundary: acknowledge notifications for the newly active session
+        // directly and synchronously, independent of agent classifier activity.
+        if (action.type === "ACTIVATE_TAB" || action.type === "FOCUS_PANE" || action.type === "SELECT_WORKTREE") {
+          const activeTabId = nextState.layout.activeTabId;
+          const activeTab = activeTabId ? nextState.layout.tabs.find((t) => t.id === activeTabId) : undefined;
+          if (activeTab && isTerminalTab(activeTab)) {
+            const tabLayout = nextState.layout.layoutsByTabId?.[activeTab.id];
+            const activeLeafId = tabLayout?.activeLeafId;
+            const activeSessionId = activeLeafId ? tabLayout?.sessionIdsByLeafId?.[activeLeafId] : activeTab.sessionId;
+            if (activeSessionId) {
+              window.dispatchEvent(
+                new CustomEvent("ferryx:session-interacted", {
+                  detail: { sessionId: activeSessionId },
+                }),
+              );
+            }
           }
         }
+      } finally {
+        dispatchDepthRef.current -= 1;
+        if (dispatchDepthRef.current === 0 && seenDiffPendingRef.current) runSeenDiffRef.current();
       }
     },
-    [],
+    [workspaceStateStore],
   );
 
   const dispatchToOwner = useCallback((action: WorkspaceAction, owner?: string) => {
@@ -1282,53 +1545,79 @@ export function useWorkspaceStore({
     const next = workspaceReducer(snapshot, action.type === "MARK_TAB_UNREAD" ? { ...action, observed: false } : action);
     setWorkspaceSnapshot(owner, next);
     setHmrWorkspaceState(owner, next);
-    bumpParkedActivity();
-  }, [dispatch, bumpParkedActivity]);
+  }, [dispatch]);
 
   // A release is the one attention edge the daemon cannot report: only the user's own read can
   // tell a delivered banner that it is stale. Diffing the unseen set per workspace covers every
   // path that clears attention -- MARK_SESSION_ACTIVITY_SEEN (pane interaction and native focus),
   // acknowledgeTabCompletions (tab activation and pane focus) and RESET_AGENT_STATE -- without
   // teaching the reducer a second responsibility it would have to keep in sync forever.
-  const mountedActivityBySessionId = renderedState.activityBySessionId;
-  const mountedActivityWorkspaceId = renderedState.workspaceId ?? workspaceId;
+  // The diff runs on every change of the mounted state, a parked snapshot or the session status,
+  // not on a render: a structure subscriber does not re-render for activity. A run requested
+  // while a dispatch is still publishing waits until it returns, and a run that re-enters through
+  // a listener's own dispatch repeats instead of nesting.
   useEffect(() => {
-    const unseenByWorkspaceId = new Map<string, Set<string>>();
-    const collectUnseen = (ownerWorkspaceId: string, activityBySessionId: WorkspaceState["activityBySessionId"]) => {
-      const unseen = new Set<string>();
-      for (const [sessionId, activity] of Object.entries(activityBySessionId ?? {})) {
-        const isAttention =
-          activity.state === "waiting" || activity.state === "done" || activity.failed === true || activity.outcome === "error";
-        const unacked =
-          !activity.seen ||
-          (activity.completedAtMs != null && (activity.lastSeenAtMs == null || activity.lastSeenAtMs < activity.completedAtMs));
-        if (isAttention && unacked) unseen.add(sessionId);
+    let running = false;
+    const diff = () => {
+      const mounted = stateRef.current;
+      const mountedActivityWorkspaceId = mounted.workspaceId ?? mountedWorkspaceIdRef.current;
+      const unseenByWorkspaceId = new Map<string, Set<string>>();
+      const collectUnseen = (ownerWorkspaceId: string, activityBySessionId: WorkspaceState["activityBySessionId"]) => {
+        const unseen = new Set<string>();
+        for (const [sessionId, activity] of Object.entries(activityBySessionId ?? {})) {
+          const isAttention =
+            activity.state === "waiting" || activity.state === "done" || activity.failed === true || activity.outcome === "error";
+          const unacked =
+            !activity.seen ||
+            (activity.completedAtMs != null && (activity.lastSeenAtMs == null || activity.lastSeenAtMs < activity.completedAtMs));
+          if (isAttention && unacked) unseen.add(sessionId);
+        }
+        unseenByWorkspaceId.set(ownerWorkspaceId, unseen);
+      };
+      collectUnseen(mountedActivityWorkspaceId, mounted.activityBySessionId);
+      for (const [ownerWorkspaceId, snapshot] of listWorkspaceSnapshots()) {
+        if (ownerWorkspaceId !== mountedActivityWorkspaceId) collectUnseen(ownerWorkspaceId, snapshot.activityBySessionId);
       }
-      unseenByWorkspaceId.set(ownerWorkspaceId, unseen);
-    };
-    collectUnseen(mountedActivityWorkspaceId, mountedActivityBySessionId);
-    for (const [ownerWorkspaceId, snapshot] of listWorkspaceSnapshots()) {
-      if (ownerWorkspaceId !== mountedActivityWorkspaceId) collectUnseen(ownerWorkspaceId, snapshot.activityBySessionId);
-    }
 
-    const previous = sessionSeenBaselineRef.current;
-    sessionSeenBaselineRef.current = { workspaceId: mountedActivityWorkspaceId, unseenByWorkspaceId };
-    // A project switch moves a snapshot between the mounted state and the parked cache; that is
-    // navigation, not a read, so the first run after it only re-establishes the baseline.
-    if (!previous || previous.workspaceId !== mountedActivityWorkspaceId) return;
+      const previous = sessionSeenBaselineRef.current;
+      sessionSeenBaselineRef.current = { workspaceId: mountedActivityWorkspaceId, unseenByWorkspaceId };
+      // A project switch moves a snapshot between the mounted state and the parked cache; that is
+      // navigation, not a read, so the first run after it only re-establishes the baseline.
+      if (!previous || previous.workspaceId !== mountedActivityWorkspaceId) return;
 
-    for (const [ownerWorkspaceId, previouslyUnseen] of previous.unseenByWorkspaceId) {
-      const stillUnseen = unseenByWorkspaceId.get(ownerWorkspaceId);
-      // A workspace that vanished from view (closed project) released nothing the user read.
-      if (!stillUnseen) continue;
-      for (const sessionId of previouslyUnseen) {
-        if (stillUnseen.has(sessionId)) continue;
-        for (const listener of [...sessionSeenListenersRef.current]) {
-          listener({ workspaceId: ownerWorkspaceId, sessionId });
+      for (const [ownerWorkspaceId, previouslyUnseen] of previous.unseenByWorkspaceId) {
+        const stillUnseen = unseenByWorkspaceId.get(ownerWorkspaceId);
+        // A workspace that vanished from view (closed project) released nothing the user read.
+        if (!stillUnseen) continue;
+        for (const sessionId of previouslyUnseen) {
+          if (stillUnseen.has(sessionId)) continue;
+          for (const listener of [...sessionSeenListenersRef.current]) {
+            listener({ workspaceId: ownerWorkspaceId, sessionId });
+          }
         }
       }
-    }
-  }, [mountedActivityBySessionId, mountedActivityWorkspaceId, parkedActivityVersion]);
+    };
+    const run = () => {
+      seenDiffPendingRef.current = true;
+      if (running || dispatchDepthRef.current > 0) return;
+      running = true;
+      try {
+        while (seenDiffPendingRef.current && dispatchDepthRef.current === 0) {
+          seenDiffPendingRef.current = false;
+          diff();
+        }
+      } finally {
+        running = false;
+      }
+    };
+    runSeenDiffRef.current = run;
+    run();
+    const unsubscribe = activitySource.subscribe(run);
+    return () => {
+      unsubscribe();
+      runSeenDiffRef.current = () => undefined;
+    };
+  }, [activitySource]);
 
   useLayoutEffect(() => {
     localRecoveryAdmissions.set(workspaceId, dispatch);
@@ -1339,8 +1628,10 @@ export function useWorkspaceStore({
   }, [workspaceId, dispatch]);
 
   useEffect(() => {
-    const owningWorkspaceId = renderedState.workspaceId ?? workspaceId;
-    setHmrWorkspaceState(owningWorkspaceId, renderedState);
+    // The live state, not the rendered one: a structure subscriber renders a snapshot whose
+    // volatile fields are stale, and stashing that would roll the HMR copy back.
+    const live = stateRef.current;
+    setHmrWorkspaceState(live.workspaceId ?? workspaceId, live);
   }, [renderedState, workspaceId]);
 
   useEffect(() => {
@@ -1383,7 +1674,6 @@ export function useWorkspaceStore({
         if (nextState === snapshot) return true;
         setWorkspaceSnapshot(snapshotWorkspaceId, nextState);
         setHmrWorkspaceState(snapshotWorkspaceId, nextState);
-        bumpParkedActivity();
         // Lifecycle-driven settling is bookkeeping about a dead PTY, not an agent reporting a
         // result, so it must stay as silent in a parked project as it is in the mounted one.
         if (isActivityAction) emitActivityChanges(snapshot, nextState);
@@ -3549,74 +3839,49 @@ export function useWorkspaceStore({
     [createBrowserTab],
   );
 
-  const agents = useMemo(
-    () => selectAgents(renderedState),
-    [renderedState.layout, renderedState.worktreeLayouts, renderedState.sessions, renderedState.worktrees, renderedState.activityBySessionId],
-  );
-  const tabActivity = useMemo(
-    () => selectTabActivitySummaries(renderedState, attentionBySessionId),
-    [renderedState.layout, renderedState.sessions, renderedState.activityBySessionId, renderedState.unreadTabIds, attentionBySessionId],
-  );
-  // Rows for other projects come from their snapshots and are overlaid by the live workspace, so a
-  // worktree the user switched away from keeps reporting its agent instead of going blank.
-  const mountedSummaries = useMemo(
-    () => ({
-      ...selectWorktreeActivitySummariesAcrossWorkspaces(renderedState.workspaceId ?? workspaceId, attentionBySessionId),
-      ...selectWorktreeActivitySummaries(renderedState, attentionBySessionId),
-    }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- parkedActivityVersion is the change
-    // signal for the snapshot cache, which useMemo cannot observe directly.
-    [renderedState.layout, renderedState.worktreeLayouts, renderedState.sessions, renderedState.worktrees, renderedState.activityBySessionId, renderedState.unreadTabIds, renderedState.unreadWorktreePaths, renderedState.workspaceId, workspaceId, parkedActivityVersion, attentionBySessionId],
-  );
-  // Workspace-scoped worktree activity (`<workspaceId>\0<path>`) prevents path collisions across
-  // local, SSH, and paired machines and lets paired (`daemon:`) rows light up with their own state.
-  const scopedSummaries = useMemo(
-    () => ({
-      ...selectScopedWorktreeActivitySummariesAcrossWorkspaces(renderedState.workspaceId ?? workspaceId, attentionBySessionId),
-      ...selectScopedWorktreeActivitySummaries(renderedState, attentionBySessionId, renderedState.workspaceId ?? workspaceId),
-    }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- parkedActivityVersion is the change
-    // signal for the snapshot cache, which useMemo cannot observe directly.
-    [renderedState.layout, renderedState.worktreeLayouts, renderedState.sessions, renderedState.worktrees, renderedState.activityBySessionId, renderedState.unreadTabIds, renderedState.unreadWorktreePaths, renderedState.workspaceId, workspaceId, parkedActivityVersion, attentionBySessionId],
-  );
-  const { worktreeActivity, worktreeActivityByKey } = useMemo(() => {
-    const boundBackendKeys = new Set<string>();
-    const mountedId = renderedState.workspaceId ?? workspaceId;
-    for (const [ownerId, snapshot] of [[mountedId, renderedState] as const, ...listWorkspaceSnapshots()]) {
-      if (ownerId === mountedId && snapshot !== renderedState) continue;
-      const hostId = workspaceHostId(ownerId, registeredProjects);
-      for (const tab of getAllTabs(snapshot)) {
-        for (const sessionId of getTabSessionIds(snapshot, tab.id)) {
-          const backendId = snapshot.sessions[sessionId]?.backendSessionId;
-          if (backendId) boundBackendKeys.add(`${hostId}\0${backendId}`);
-        }
-      }
-    }
-    return mergeUnmountedDaemonWorktreeActivities({ mountedSummaries, scopedSummaries,
-      daemonSessions: sessionStatus.sessions, registeredProjects, inactiveProjectWorktrees, boundBackendKeys });
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- parked cache changes are announced by parkedActivityVersion
-  }, [renderedState, workspaceId, mountedSummaries, scopedSummaries, sessionStatus, registeredProjects, inactiveProjectWorktrees, parkedActivityVersion]);
-  const activityNotificationTargets = useMemo(
-    () => selectActivityNotificationTargets(renderedState),
-    [renderedState.layout, renderedState.worktreeLayouts, renderedState.worktrees, renderedState.activityBySessionId, renderedState.sessions],
-  );
-  const unreadBadgeCount = useMemo(
-    () => selectGlobalUnreadBadgeCount(renderedState, workspaceId),
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- parkedActivityVersion and
-    // sessionStatus are external change signals useMemo cannot observe from renderedState.
-    [renderedState, workspaceId, parkedActivityVersion, sessionStatus],
-  );
+
+  // Stable identities: panes and tab menus receive these, and a fresh closure per render would
+  // re-render every memoized pane on each activity report.
+  const resetAgentState = useCallback(async (sessionId: string) => {
+    const session = stateRef.current.sessions[sessionId];
+    const backendId = session?.backendSessionId || sessionId;
+    await tauriIpc.resetAgentState(backendId);
+    dispatch({ type: "RESET_AGENT_STATE", sessionId });
+  }, [dispatch]);
+  const markBackendSessionUnavailable = useCallback((
+    sessionId: string,
+    backendSessionId: string,
+    reason: string,
+    bindingKey?: string | null,
+    attemptKey?: string | null,
+    attemptToken?: number | null,
+    outcome?: "retryable" | "blocked",
+  ) => {
+    // A local loss is fenced by the session's current recovery owner context. Apply it once
+    // through dispatch so the hook state, its ref and the snapshot cache stay identical; a
+    // snapshot-only write is overwritten by the hook's own (rejected, still running) state.
+    const current = stateRef.current.sessions[sessionId];
+    const local = current?.backendSessionId === backendSessionId &&
+      !isPairedWorkspaceId(workspaceId) && !isRemoteWorkspaceId(workspaceId);
+    dispatch({
+      type: "SESSION_BACKEND_UNAVAILABLE",
+      sessionId,
+      backendSessionId,
+      bindingKey,
+      attemptKey: attemptKey ?? (local ? current.recoveryKey : undefined),
+      attemptToken: attemptToken ?? (local ? current.recoveryToken : undefined),
+      outcome,
+      reason,
+    });
+    if (local) wakeLocalSessionRecovery(workspaceId, sessionId);
+  }, [dispatch, workspaceId]);
 
   return {
     state: renderedState,
     recoveredFromHmr,
-    agents,
-    tabActivity,
-    worktreeActivity,
-    worktreeActivityByKey,
-    attentionBySessionId,
-    unreadBadgeCount,
-    activityNotificationTargets,
+    views,
+    /** The volatile slice; read it through `useWorkspaceActivity` in the component that draws it. */
+    activity: activitySource,
     openTab,
     createBrowserTab,
     openFilePreviewTab,
@@ -3662,12 +3927,7 @@ export function useWorkspaceStore({
     swapPanes,
     syncWorktrees,
     restoreWorkspace,
-    resetAgentState: async (sessionId: string) => {
-      const session = stateRef.current.sessions[sessionId];
-      const backendId = session?.backendSessionId || sessionId;
-      await tauriIpc.resetAgentState(backendId);
-      dispatch({ type: "RESET_AGENT_STATE", sessionId });
-    },
+    resetAgentState,
     resetWorktreeAgentState: async (worktreePath: string) => {
       const sessions = Object.values(stateRef.current.sessions).filter(
         (s) => sessionWorktreePath(s) === worktreePath,
@@ -3684,33 +3944,7 @@ export function useWorkspaceStore({
         });
       }
     },
-    markBackendSessionUnavailable: (
-      sessionId: string,
-      backendSessionId: string,
-      reason: string,
-      bindingKey?: string | null,
-      attemptKey?: string | null,
-      attemptToken?: number | null,
-      outcome?: "retryable" | "blocked",
-    ) => {
-      // A local loss is fenced by the session's current recovery owner context. Apply it once
-      // through dispatch so the hook state, its ref and the snapshot cache stay identical; a
-      // snapshot-only write is overwritten by the hook's own (rejected, still running) state.
-      const current = stateRef.current.sessions[sessionId];
-      const local = current?.backendSessionId === backendSessionId &&
-        !isPairedWorkspaceId(workspaceId) && !isRemoteWorkspaceId(workspaceId);
-      dispatch({
-        type: "SESSION_BACKEND_UNAVAILABLE",
-        sessionId,
-        backendSessionId,
-        bindingKey,
-        attemptKey: attemptKey ?? (local ? current.recoveryKey : undefined),
-        attemptToken: attemptToken ?? (local ? current.recoveryToken : undefined),
-        outcome,
-        reason,
-      });
-      if (local) wakeLocalSessionRecovery(workspaceId, sessionId);
-    },
+    markBackendSessionUnavailable,
     markSessionAffirmativeExit: (
       sessionId: string,
       backendSessionId: string,
@@ -3735,7 +3969,6 @@ export function useWorkspaceStore({
     subscribeTerminalBell,
     subscribeActivityNotification,
     subscribeSessionActivitySeen,
-    parkedActivityVersion,
     markTabUnread: (tabId: string, owner?: string) => dispatchToOwner({ type: "MARK_TAB_UNREAD", tabId }, owner),
     markTabAgentUnread: (tabId: string, owner?: string) => dispatchToOwner({ type: "MARK_TAB_UNREAD", tabId, bell: false }, owner),
     clearTabUnread: (tabId: string) => dispatch({ type: "CLEAR_TAB_UNREAD", tabId }),
@@ -3744,6 +3977,33 @@ export function useWorkspaceStore({
     /** Acknowledges one session's pane attention in whichever workspace owns it (mounted or parked). */
     markSessionActivitySeen: (sessionId: string, owner?: string) =>
       dispatchToOwner({ type: "MARK_SESSION_ACTIVITY_SEEN", sessionId }, owner),
+  };
+}
+
+export type WorkspaceStructureStore = Omit<ReturnType<typeof useWorkspaceStoreCore>, "views">;
+export type WorkspaceActivityFields = Pick<WorkspaceActivityViews,
+  "agents" | "tabActivity" | "worktreeActivity" | "worktreeActivityByKey" | "attentionBySessionId" | "unreadBadgeCount"
+  | "activityNotificationTargets">;
+
+/**
+ * The mounted workspace's store. By default the caller re-renders on every change and also gets
+ * the activity views. With `subscription: "structure"` it re-renders only on structural changes
+ * and must draw volatile data from `activity` through `useWorkspaceActivity`.
+ */
+export function useWorkspaceStore(options: UseWorkspaceStoreOptions & { subscription: "structure" }): WorkspaceStructureStore;
+export function useWorkspaceStore(options?: UseWorkspaceStoreOptions): WorkspaceStructureStore & WorkspaceActivityFields;
+export function useWorkspaceStore(options: UseWorkspaceStoreOptions = {}): WorkspaceStructureStore | (WorkspaceStructureStore & WorkspaceActivityFields) {
+  const { views, ...store } = useWorkspaceStoreCore(options);
+  if (!views) return store;
+  return {
+    ...store,
+    agents: views.agents,
+    tabActivity: views.tabActivity,
+    worktreeActivity: views.worktreeActivity,
+    worktreeActivityByKey: views.worktreeActivityByKey,
+    attentionBySessionId: views.attentionBySessionId,
+    unreadBadgeCount: views.unreadBadgeCount,
+    activityNotificationTargets: views.activityNotificationTargets,
   };
 }
 
@@ -3929,6 +4189,42 @@ export function selectSessionActivity(
     state.activityBySessionId?.[sessionId],
     backendSessionId ? workspaceSessionAttention(attentionBySessionId, state.workspaceId ?? state.sessions[sessionId]?.workspaceId, backendSessionId) : undefined,
   );
+}
+
+/**
+ * Every pane's activity with the daemon's attention laid over it, as the pane frames and tab dots
+ * draw it. Laying attention over an entry builds a new object, so an entry whose content did not
+ * change keeps the object `previous` held: a report for one pane then leaves every sibling's
+ * activity prop identical and their memoized pane subtrees skip the render.
+ */
+export function selectPaneActivityBySessionId(
+  state: WorkspaceState,
+  attentionBySessionId: AttentionBySessionId,
+  previous: Readonly<Record<string, TerminalActivity>> | undefined,
+): Record<string, TerminalActivity> | undefined {
+  if (Object.keys(attentionBySessionId).length === 0) return state.activityBySessionId;
+  const next: Record<string, TerminalActivity> = {};
+  for (const sessionId of Object.keys(state.sessions)) {
+    const activity = selectSessionActivity(state, sessionId, attentionBySessionId);
+    if (!activity) continue;
+    const kept = previous?.[sessionId];
+    next[sessionId] = kept && sameFields(kept, activity, "attention") ? kept : activity;
+  }
+  return next;
+}
+
+/** Shallow field equality; `nested` is compared one level deeper (a value rebuilt per read). */
+function sameFields<T extends object>(a: T, b: T, nested?: keyof T): boolean {
+  if (a === b) return true;
+  const keys = Object.keys(a) as Array<keyof T>;
+  if (keys.length !== Object.keys(b).length) return false;
+  return keys.every((key) => {
+    if (Object.is(a[key], b[key])) return true;
+    const left = a[key];
+    const right = b[key];
+    return key === nested && typeof left === "object" && left !== null && typeof right === "object" && right !== null
+      && sameFields(left as object, right as object);
+  });
 }
 
 export function selectTabActivitySummaries(
@@ -6726,12 +7022,10 @@ function createId(prefix: string) {
 /**
  * Stamps the ids a reducer would otherwise mint on the action itself.
  *
- * `dispatch` reduces every action twice: once synchronously so the caller can read the new
- * leaf/session from `stateRef`, and once inside React (twice more under `<React.StrictMode>`).
- * Any id minted inside a reducer therefore differs between the two trees, and a same-tick
- * `FOCUS_PANE` naming the leaf `stateRef` saw would miss React's state. Minting here, before both
- * reductions, keeps every surface -- `stateRef`, React's committed state, the workspace snapshot
- * and the HMR stash -- on one set of ids.
+ * `dispatch` reduces every action once and publishes that tree to `stateRef`, the store, the
+ * workspace snapshot and the HMR stash. Stamping the ids on the action keeps that reduction a pure
+ * function of (state, action): reducing the same stamped action again -- a test, a replay -- yields
+ * the same leaf/group ids instead of minting new ones.
  *
  * Direct `workspaceReducer` / `layoutReducer` calls (unit tests, parked-snapshot writes) get an
  * action without these fields and keep minting their own ids.

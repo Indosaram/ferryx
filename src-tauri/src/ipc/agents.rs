@@ -1205,9 +1205,10 @@ pub fn detect_agents(names: &[String]) -> Vec<AgentDetection> {
         .collect()
 }
 
+static SEARCH_PATHS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+
 pub(crate) fn search_paths() -> &'static [PathBuf] {
-    static PATHS: OnceLock<Vec<PathBuf>> = OnceLock::new();
-    PATHS
+    SEARCH_PATHS
         .get_or_init(|| {
             let mut dirs: Vec<PathBuf> = Vec::new();
             let mut push_all = |value: OsString| {
@@ -1228,6 +1229,29 @@ pub(crate) fn search_paths() -> &'static [PathBuf] {
             dirs
         })
         .as_slice()
+}
+
+/// Resolves `search_paths()` on a blocking worker, so the login shell it runs never blocks a
+/// tokio worker. Called once at daemon boot.
+pub(crate) fn prewarm_search_paths() {
+    tokio::spawn(async {
+        if let Err(error) = crate::ipc::run_blocking(|| Ok(search_paths().len())).await {
+            tracing::warn!(%error, "Login PATH prewarm failed");
+        }
+    });
+}
+
+/// Waits at most `budget` for `search_paths()` to be resolved, resolving it on a blocking worker
+/// when nothing has yet. Past the budget the caller proceeds; its own blocking worker then waits
+/// for the same one-time resolution, which the login shell bounds.
+pub(crate) async fn await_search_paths(budget: Duration) {
+    if SEARCH_PATHS.get().is_some() {
+        return;
+    }
+    let resolve = crate::ipc::run_blocking(|| Ok(search_paths().len()));
+    if tokio::time::timeout(budget, resolve).await.is_err() {
+        tracing::debug!("Login PATH still resolving; spawning without waiting for it");
+    }
 }
 
 /// Appends app-bundle bin directories to `dirs` when the probe binary inside them is executable.
@@ -1286,10 +1310,9 @@ fn platform_bundle_fallback_candidates() -> Vec<(&'static Path, &'static str)> {
 // and `None` keeps meaning "could not resolve", so callers fall back to the
 // process PATH that `search_paths()` already collected.
 //
-// Reachable from async code: `search_paths()` initializes its OnceLock inline
-// on the first caller, which can be `SessionService::spawn_owned` (async
-// session creation), so this blocking wait runs on a Tokio worker thread for up
-// to the bound below. Reported here; call sites deliberately not restructured.
+// The daemon resolves it at boot through `prewarm_search_paths`, and a spawn waits for that
+// value at most 2 s through `await_search_paths`; both run it on a blocking worker, so a spawn
+// never makes a tokio worker wait on the login shell.
 fn login_shell_path() -> Option<OsString> {
     // 2 s: a healthy login shell resolves PATH in the tens-to-hundreds of ms
     // range (the measured pathological case was 60 s, 30x this bound), this

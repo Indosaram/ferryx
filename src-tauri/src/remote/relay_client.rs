@@ -1099,6 +1099,8 @@ impl RelayClient {
         // reset instead of holding every host on the relay for up to the full retry cap.
         if reconnected {
             crate::paired_host::direct_route::GLOBAL_DIRECT_ROUTES.clear_backoff_all();
+            // Paired hosts on the new network may answer differently; refresh their reachability.
+            crate::paired_host::client::request_probe();
         }
         let _lease_capability = LeaseCapabilityPublication::publish(
             &self.lease.capability,

@@ -28,6 +28,7 @@ fn details(workspace_id: Option<&str>, cwd: Option<&str>) -> DaemonSessionDetail
         recovery_authority: None,
         is_paired_proxy: None,
         generation: None,
+        stream_attachments: None,
     }
 }
 
