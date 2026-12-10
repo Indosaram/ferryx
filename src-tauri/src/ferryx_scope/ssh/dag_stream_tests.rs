@@ -636,7 +636,10 @@ fn dag_stream_projects_large_raw_checkpoint_with_padding_definition() {
     assert_eq!(nodes.len(), 2);
     assert_eq!(nodes[0]["prompt"], "Analyze repository and produce plan");
     assert_eq!(nodes[0]["runStats"]["totalTokens"], 15000);
-    assert_eq!(nodes[1]["prompt"], "Execute verification and regression tests");
+    assert_eq!(
+        nodes[1]["prompt"],
+        "Execute verification and regression tests"
+    );
 
     // Frame serialized size must be compact (<300KiB) and well within 512KiB frame budget
     let frame_bytes = serde_json::to_vec(&frame).unwrap().len();
@@ -954,7 +957,11 @@ fn dag_checkpoint_write_reaches_every_subscriber_within_300ms() {
         .collect();
 
     let written = std::time::Instant::now();
-    write_checkpoint(&dir, "run.json", &canonical_checkpoint("fast-run", "running"));
+    write_checkpoint(
+        &dir,
+        "run.json",
+        &canonical_checkpoint("fast-run", "running"),
+    );
     for receiver in pending {
         let frame = receiver
             .recv_timeout(BOUND)
@@ -1016,7 +1023,11 @@ fn dag_recreated_runs_dir_resyncs_subscribers_and_keeps_streaming() {
         .iter()
         .map(|id| park_next(&runtime, "tok-recreate", id, 10_000))
         .collect();
-    write_checkpoint(&dir, "next.json", &canonical_checkpoint("next-run", "running"));
+    write_checkpoint(
+        &dir,
+        "next.json",
+        &canonical_checkpoint("next-run", "running"),
+    );
     for receiver in pending {
         let frame = receiver
             .recv_timeout(BOUND)

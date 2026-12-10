@@ -409,9 +409,8 @@ impl DagStreams {
                 .subscriptions
                 .lock()
                 .map_err(|e| e.to_string())?;
-            subscriptions.retain(|key, s| {
-                key == id || !s.state.lock().map(|st| st.closed).unwrap_or(true)
-            });
+            subscriptions
+                .retain(|key, s| key == id || !s.state.lock().map(|st| st.closed).unwrap_or(true));
             subscriptions.remove(id)
         };
         let subscription = removed.ok_or_else(|| "NOT_FOUND".to_string())?;
@@ -1237,7 +1236,8 @@ mod budget_and_ttl_tests {
             );
         }
         for i in 0..3 {
-            let drop = json!({ "file": format!("bad-{i}.json"), "error": "INVALID_CHECKPOINT_JSON" });
+            let drop =
+                json!({ "file": format!("bad-{i}.json"), "error": "INVALID_CHECKPOINT_JSON" });
             tracked += incremental_addition(json_byte_len(&drop), dropped.len());
             dropped.push(drop);
             assert_eq!(
