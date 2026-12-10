@@ -209,6 +209,11 @@ pub fn profile_instructions(advertised: &[String]) -> String {
         1,
     )
 }
+/// Everything the profile's instructions file holds for an engine advertising `advertised`:
+/// [`profile_instructions`] plus the secretary section that engine's tools allow.
+pub fn engine_contract(advertised: &[String]) -> String {
+    profile_instructions(advertised) + crate::secretary::instructions::section(advertised)
+}
 /// Bare executable name, looked up on the hub child PATH when neither `FERRYX_HUB_MHC_BIN` nor
 /// a bundled mhc is found ([`MhcProfileConfig::from_env_in`] defaults to the bundled one).
 pub const DEFAULT_MHC_BIN: &str = "mhc";
@@ -776,11 +781,11 @@ impl MhcProfile {
         self.write_instructions(&[])
     }
 
-    /// Writes the contract for an engine advertising `advertised` ([`profile_instructions`]).
+    /// Writes the contract for an engine advertising `advertised` ([`engine_contract`]).
     /// Rewritten whenever it changes, so a hub upgrade or a different engine reaches sessions
     /// opened out of this profile directory afterwards.
     pub fn write_instructions(&self, advertised: &[String]) -> Result<()> {
-        let wanted = profile_instructions(advertised) + crate::secretary::instructions::section(advertised);
+        let wanted = engine_contract(advertised);
         let instructions = self.instructions_path();
         if std::fs::read_to_string(&instructions).ok().as_deref() != Some(wanted.as_str()) {
             std::fs::write(&instructions, wanted)?;
@@ -1530,9 +1535,9 @@ mod tests {
         let mut correcting = pinned();
         correcting.push(WORK_CORRECT_CAPABILITY.to_owned());
         profile.write_instructions(&correcting).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), profile_instructions(&correcting));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), engine_contract(&correcting));
         profile.write_instructions(&pinned()).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), PROFILE_INSTRUCTIONS);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), engine_contract(&pinned()));
     }
 
     fn pinned() -> Vec<String> {
