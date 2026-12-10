@@ -203,45 +203,12 @@ async fn action_loop_undelivered(
 
 /// `MODEL_FALLBACK_SAME_AS_PRIMARY` from the hub environment.
 fn model_fallback_issue() -> Option<LivenessIssue> {
-    // TODO(merge): use model_policy::fallback_is_degenerate
-    let read = |key: &str| crate::hub_env::var(key).ok();
-    let fallbacks = read("OMON_OMO_FALLBACK_MODEL").unwrap_or_default();
-    let count = fallback_models(&fallbacks).len() as i64;
-    fallback_is_degenerate_from(
-        read("OMON_DEFAULT_MODEL").as_deref(),
-        read("OMON_BACKGROUND_MODEL").as_deref(),
-        &fallbacks,
-    )
-    .then(|| LivenessIssue {
+    crate::model_policy::fallback_is_degenerate().then(|| LivenessIssue {
         code: MODEL_FALLBACK_SAME_AS_PRIMARY,
-        count,
+        count: crate::model_policy::configured_fallback_models().len() as i64,
         detail: "every OMON_OMO_FALLBACK_MODEL entry equals the primary or background model"
             .to_owned(),
     })
-}
-
-fn fallback_models(raw: &str) -> Vec<&str> {
-    raw.split(',')
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .collect()
-}
-
-/// True when fallbacks are configured and every one of them is the primary
-/// (`OMON_DEFAULT_MODEL`) or the background model, so a fallback never reaches another model.
-fn fallback_is_degenerate_from(
-    primary: Option<&str>,
-    background: Option<&str>,
-    fallbacks: &str,
-) -> bool {
-    let known: Vec<&str> = [primary, background]
-        .into_iter()
-        .flatten()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .collect();
-    let configured = fallback_models(fallbacks);
-    !configured.is_empty() && configured.iter().all(|model| known.contains(model))
 }
 
 #[cfg(test)]
@@ -389,19 +356,6 @@ mod tests {
         let issues = pipeline_issues(&pool, now).await;
         assert_eq!(codes(&issues), vec![ACTION_LOOP_UNDELIVERED]);
         assert_eq!(issues[0].count, 2);
-    }
-
-    #[test]
-    fn a_fallback_that_only_repeats_the_primary_or_background_is_degenerate() {
-        let primary = Some("p/main");
-        let background = Some("p/small");
-        assert!(fallback_is_degenerate_from(primary, background, "p/small"));
-        assert!(fallback_is_degenerate_from(primary, background, " p/main , p/small "));
-        assert!(!fallback_is_degenerate_from(primary, background, "p/small, other/model"));
-        assert!(!fallback_is_degenerate_from(primary, background, ""));
-        assert!(!fallback_is_degenerate_from(primary, background, " , "));
-        assert!(!fallback_is_degenerate_from(None, None, "other/model"));
-        assert!(fallback_is_degenerate_from(Some(" p/main "), None, "p/main"));
     }
 
     #[test]
