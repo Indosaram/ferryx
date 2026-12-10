@@ -19,7 +19,8 @@ import "./settings-runtime.css";
 document.documentElement.classList.toggle("platform-macos", isMacShortcutPlatform());
 installSettingsRuntimeBridge();
 applyCachedTerminalBackground();
-import.meta.hot?.dispose(installPageHiddenAttribute());
+const stopPageHiddenAttribute = installPageHiddenAttribute();
+import.meta.hot?.dispose(stopPageHiddenAttribute);
 
 if (import.meta.env.DEV && import.meta.env.VITE_DISABLE_REACT_DEVTOOLS !== "1") {
   void import("react-grab");

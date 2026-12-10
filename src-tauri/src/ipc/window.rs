@@ -339,7 +339,7 @@ fn sync_minimized_webview_visibility<R: Runtime>(window: &Window<R>) {
         return;
     };
     let outcome = if visible {
-        webview.show()
+        webview.show().and_then(|()| webview.set_focus())
     } else {
         webview.hide()
     };
