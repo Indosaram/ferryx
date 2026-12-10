@@ -1357,7 +1357,15 @@ pub async fn status(State(state): State<HttpState>) -> Json<Value> {
         }
         _ => None,
     };
-    let status = if pressure == "ok" { "ok" } else { "degraded" };
+    let disk_status = if pressure == "ok" { "ok" } else { "degraded" };
+    // Pipelines that take work in and never complete it degrade the hub too, with a code and
+    // the evidence count per check.
+    let liveness = crate::readiness::liveness(&state.pool, chrono::Utc::now()).await;
+    let status = if disk_status == "ok" && liveness.is_empty() {
+        "ok"
+    } else {
+        "degraded"
+    };
     Json(json!({
         "ok": true,
         "sessions": sessions,
@@ -1373,12 +1381,13 @@ pub async fn status(State(state): State<HttpState>) -> Json<Value> {
             "memories": memories, "pool_size": state.pool.size(), "pool_idle": state.pool.num_idle(),
         },
         "disk": {
-            "status": status, "total_bytes": total, "available_bytes": free,
+            "status": disk_status, "total_bytes": total, "available_bytes": free,
             "workspace_total_bytes": total, "workspace_available_bytes": free,
             "total_mb": total.map(|t| t / (1024 * 1024)), "available_mb": free.map(|f| f / (1024 * 1024)),
             "free_mb": free.map(|f| f / (1024 * 1024)), "used_percent": used_percent, "pressure": pressure,
         },
         "pending_approvals": pending,
+        "liveness": liveness,
         "time": now_rfc3339(),
     }))
 }
@@ -1960,6 +1969,28 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let (status, _) = call(&app, "GET", "/api/bots/B1", None, &[]).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_failing_cron_job_degrades_status_with_its_code() {
+        let (app, pool) = app().await;
+        sqlx::query(
+            "INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, consecutive_failures)
+             VALUES('broken', 'every 2h', '{}', 1, 4)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (_, status) = call(&app, "GET", "/api/status", None, &[]).await;
+        assert_eq!(status["status"], "degraded");
+        let liveness = status["liveness"].as_array().expect("liveness list");
+        let failing = liveness
+            .iter()
+            .find(|issue| issue["code"] == crate::readiness::CRON_JOB_FAILING)
+            .expect("CRON_JOB_FAILING reported");
+        assert_eq!(failing["count"], 1);
+        let (_, ready) = call(&app, "GET", "/api/ready", None, &[]).await;
+        assert_eq!(ready["status"], "degraded");
     }
 
     #[tokio::test]
