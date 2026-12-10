@@ -373,10 +373,12 @@ async fn admit_goal(pool: &SqlitePool, source_message_id: &str, run_state: &str)
     };
     let work = crate::supervisor::app_work::submit_from_call(
         "Fix the release build",
-        &["the release build passes".to_owned()],
+        &[r#"the release build passes | check: command ["cargo","build","--release"]"#.to_owned()],
+        &[],
         crate::meta::mhc_supervisor::WorkerPreference::Any,
         &actor,
-    );
+    )
+    .unwrap();
     let outcome = crate::supervisor::admission::handle_message(pool, &actor, Some(&work), false).await.unwrap();
     let goal_id = match outcome {
         crate::supervisor::admission::SubmitOutcome::Admitted(work) | crate::supervisor::admission::SubmitOutcome::AwaitingOwner(work) => work.receipt.goal_id,

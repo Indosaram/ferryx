@@ -3852,7 +3852,7 @@ mod tests {
             choices: OwnerChoices::default(),
         };
         let draft = QuestionDraft {
-            work: crate::supervisor::app_work::submit_from_call("t", &[], WorkerPreference::Any, &actor),
+            work: crate::supervisor::app_work::submit_from_call("t", &[], &[], WorkerPreference::Any, &actor).unwrap(),
             supervisor_id,
             owner_principal: OWNER.into(),
             adapter: ChannelProvider::Slack,
