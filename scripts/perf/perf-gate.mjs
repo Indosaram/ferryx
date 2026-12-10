@@ -736,6 +736,17 @@ export function liveSessionCount(described, ids, isAlive = () => true) {
     && (session.localChildPid === null || session.localChildPid === undefined || isAlive(session.localChildPid))).length;
 }
 
+/**
+ * PTYs of `targets` that the helper's `pty.list` still reports as running. A target is a TargetRef
+ * object (`{hostId, ownerId, ...}`), so it is matched by value: a fresh reply never holds the same
+ * object the spawn reply did.
+ */
+export function helperPtysHeld(listed, targets) {
+  const key = (target) => JSON.stringify(Object.entries(target ?? {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+  const wanted = new Set(targets.map(key));
+  return (Array.isArray(listed) ? listed : []).filter((pty) => wanted.has(key(pty?.target)) && pty.exited !== true).length;
+}
+
 /** Backend ids of `ids` that a GUI session_state.json still holds as panes. */
 export function guiPanesHeld(text, ids) {
   return typeof text === 'string' ? ids.filter((id) => text.includes(id)).length : 0;
@@ -850,12 +861,16 @@ async function main(argv = process.argv.slice(2)) {
     const stdout = createWriteStream(path.join(layout.logs, `${role}.stdout.log`), { flags: 'a' });
     const stderr = createWriteStream(path.join(layout.logs, `${role}.stderr.log`), { flags: 'a' });
     const child = spawn(file, args, { env: childEnv, cwd: layout.root, stdio: ['ignore', 'pipe', 'pipe'] });
-    const entry = { role, child, exitCode: null, exited: false, tail: '', stdout, stderr };
+    const entry = { role, child, exitCode: null, exited: false, tail: '', errTail: '', stdout, stderr };
     child.stdout.on('data', (chunk) => {
       if (captureStdout) entry.tail = (entry.tail + chunk.toString('utf8')).slice(-16_384);
       stdout.write(chunk);
     });
-    child.stderr.on('data', (chunk) => stderr.write(chunk));
+    child.stderr.on('data', (chunk) => {
+      // Kept because the root (and its logs) is removed at teardown: a role that dies must say why.
+      entry.errTail = (entry.errTail + chunk.toString('utf8')).slice(-4_096);
+      stderr.write(chunk);
+    });
     child.once('exit', (code, signal) => { entry.exited = true; entry.exitCode = code ?? signal; });
     child.once('error', (error) => { entry.exited = true; entry.exitCode = String(error?.message ?? error); });
     spawned.push(entry);
@@ -1244,7 +1259,7 @@ async function main(argv = process.argv.slice(2)) {
     if (helper) {
       expected.helperPtys = helper.targets.length;
       const listed = await helperCall(helper.control, helper.token, 'pty.list');
-      atEnd.helperPtys = (Array.isArray(listed) ? listed : []).filter((pty) => helper.targets.includes(pty.target) && pty.exited !== true).length;
+      atEnd.helperPtys = helperPtysHeld(listed, helper.targets);
     } else {
       expected.liveSessions = options.sessions;
       atEnd.liveSessions = liveSessionCount(await data.call({ type: 'describeLiveSessions' }), sessionIds, sessionPidProbe);
@@ -1325,6 +1340,11 @@ async function main(argv = process.argv.slice(2)) {
   } catch (error) {
     if (stopping) return finishing ?? 0; // an interrupt already owns teardown and the exit code
     result.errors.push(String(error?.message ?? error));
+    if (error instanceof ProcessGoneError) {
+      for (const entry of spawned) {
+        if (entry.exited && entry.errTail.trim()) result.errors.push(`${entry.role} stderr tail:\n${entry.errTail.trim().split('\n').slice(-25).join('\n')}`);
+      }
+    }
     const code = error instanceof ProcessGoneError ? EXIT.processExited : EXIT.unverified;
     const exit = await finish(code, code === EXIT.processExited ? 'process-exited' : 'unverified');
     console.log(`${code === EXIT.processExited ? 'PROCESS-EXITED' : 'UNVERIFIED'}: ${error?.message ?? error}`);

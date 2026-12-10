@@ -128,7 +128,7 @@ type MatrixScenario = {
   readonly expectedKeys: readonly string[];
 };
 
-function projectAppGlobalAttention(scenario: MatrixScenario) {
+function projectAppGlobalAttention(scenario: Omit<MatrixScenario, "expectedKeys">) {
   const { nowMs, snapshot, workspaces, peerWindows = [] } = scenario;
   for (const peer of peerWindows) {
     const peerLocalItems = selectUnifiedInboxItems({
@@ -709,6 +709,7 @@ describe("UI single-source attention projection architectural invariants", () =>
         worktreesBadge: 0,
         dockBadge: 0,
         supervisorDecisionCount: 0,
+        supervisorNeedsYouCount: 0,
       });
     }
   });
@@ -773,6 +774,7 @@ describe("UI single-source attention projection architectural invariants", () =>
       worktreesBadge: 0,
       dockBadge: 0,
       supervisorDecisionCount: 0,
+        supervisorNeedsYouCount: 0,
     });
 
     // Stale in-flight snapshot resolves -> must NOT resurrect either acknowledged item.
@@ -906,6 +908,7 @@ describe("UI single-source attention projection architectural invariants", () =>
         worktreesBadge: 0,
         dockBadge: 0,
         supervisorDecisionCount: 0,
+        supervisorNeedsYouCount: 0,
       });
     }
 

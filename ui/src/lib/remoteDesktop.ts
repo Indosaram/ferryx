@@ -51,6 +51,25 @@ export type RdDisplayInfo = {
   primary: boolean;
 };
 
+/** One host display mode; `width`/`height` are backing pixels, logical differs for HiDPI modes. */
+export type RdDisplayMode = {
+  width: number;
+  height: number;
+  logicalWidth: number;
+  logicalHeight: number;
+  refreshMillihertz: number;
+};
+
+/** Modes a host display can switch to; only hosts that can change display modes send these. */
+export type RdDisplayModes = {
+  displayIndex: number;
+  customAllowed: boolean;
+  /** A remote client changed this display and the host still holds its original mode. */
+  changed: boolean;
+  current: RdDisplayMode;
+  modes: RdDisplayMode[];
+};
+
 export type RdSessionMeta = {
   route: string;
   hostName: string;
@@ -70,6 +89,9 @@ export type RdSessionMeta = {
   clipboardAllowed: boolean;
   audioAvailable: boolean;
   audioMuted: boolean;
+  displayModes: RdDisplayModes[];
+  /** The host's refusal of the latest display mode request. */
+  displayModeError: string | null;
 };
 
 export type RdStreamOptions = {
@@ -291,6 +313,84 @@ function toBytes(frame: ArrayBuffer | Uint8Array | number[]): Uint8Array {
 }
 
 /** Decodes one `frames` Channel message (little endian, see the integration contract). */
+function parseDisplayMode(raw: unknown): RdDisplayMode | null {
+  if (!raw || typeof raw !== "object") return null;
+  const m = raw as Record<string, unknown>;
+  const num = (value: unknown) => (typeof value === "number" && Number.isFinite(value) ? value : 0);
+  const mode = {
+    width: num(m.width),
+    height: num(m.height),
+    logicalWidth: num(m.logicalWidth),
+    logicalHeight: num(m.logicalHeight),
+    refreshMillihertz: num(m.refreshMillihertz),
+  };
+  return mode.width > 0 && mode.height > 0 ? mode : null;
+}
+
+function parseDisplayModes(raw: unknown): RdDisplayModes[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((entry) => {
+    if (!entry || typeof entry !== "object") return [];
+    const e = entry as Record<string, unknown>;
+    const current = parseDisplayMode(e.current);
+    if (typeof e.displayIndex !== "number" || !current) return [];
+    const modes = Array.isArray(e.modes)
+      ? e.modes.map(parseDisplayMode).filter((mode): mode is RdDisplayMode => mode !== null)
+      : [];
+    return [{ displayIndex: e.displayIndex, customAllowed: e.customAllowed === true, changed: e.changed === true, current, modes }];
+  });
+}
+
+/** Custom size bounds the host enforces (`ferryx-rd-host` display_mode.rs). */
+const RD_CUSTOM_MODE_MIN = { width: 640, height: 360 };
+const RD_CUSTOM_MODE_MAX = { width: 7680, height: 4320 };
+
+/**
+ * The host mode closest to a viewer window of `viewportWidth`x`viewportHeight` physical pixels:
+ * the exact size where the host takes custom sizes, else the largest listed mode that fits the
+ * window (at the current refresh rate when one is listed), else the smallest listed mode.
+ */
+export function rdModeForViewport(
+  modes: RdDisplayModes,
+  viewportWidth: number,
+  viewportHeight: number,
+): RdDisplayMode | null {
+  if (modes.customAllowed) {
+    const even = (value: number, min: number, max: number) => Math.min(max, Math.max(min, Math.floor(value / 2) * 2));
+    const width = even(viewportWidth, RD_CUSTOM_MODE_MIN.width, RD_CUSTOM_MODE_MAX.width);
+    const height = even(viewportHeight, RD_CUSTOM_MODE_MIN.height, RD_CUSTOM_MODE_MAX.height);
+    const listed = modes.modes.find((mode) => mode.width === width && mode.height === height);
+    return listed ?? { width, height, logicalWidth: width, logicalHeight: height, refreshMillihertz: modes.current.refreshMillihertz };
+  }
+  if (modes.modes.length === 0) return null;
+  const area = (mode: RdDisplayMode) => mode.width * mode.height;
+  const sameRefresh = (mode: RdDisplayMode) => mode.refreshMillihertz === modes.current.refreshMillihertz;
+  // Prefer native (1:1 logical) modes, so a HiDPI host is not switched to a scaled look-alike.
+  const rank = (mode: RdDisplayMode) =>
+    area(mode) * 4 + (sameRefresh(mode) ? 2 : 0) + (mode.logicalWidth === mode.width ? 1 : 0);
+  const fitting = modes.modes.filter((mode) => mode.width <= viewportWidth && mode.height <= viewportHeight);
+  if (fitting.length > 0) return fitting.reduce((best, mode) => (rank(mode) > rank(best) ? mode : best));
+  return modes.modes.reduce((best, mode) => (area(mode) < area(best) ? mode : best));
+}
+
+/** `2560×1440 @ 60 Hz`, with the logical size for scaled (HiDPI) modes. */
+export function formatRdDisplayMode(mode: RdDisplayMode): string {
+  const size = `${mode.width}×${mode.height}`;
+  const scaled = mode.logicalWidth > 0 && mode.logicalWidth !== mode.width ? ` (looks like ${mode.logicalWidth}×${mode.logicalHeight})` : "";
+  const hz = mode.refreshMillihertz > 0 ? ` @ ${Math.round(mode.refreshMillihertz / 100) / 10} Hz` : "";
+  return size + hz + scaled;
+}
+
+export function rdDisplayModesEqual(a: RdDisplayMode, b: RdDisplayMode): boolean {
+  return (
+    a.width === b.width &&
+    a.height === b.height &&
+    a.logicalWidth === b.logicalWidth &&
+    a.logicalHeight === b.logicalHeight &&
+    a.refreshMillihertz === b.refreshMillihertz
+  );
+}
+
 export function parseRdFrameMessage(frame: ArrayBuffer | Uint8Array | number[]): RdFrameMessage {
   const bytes = toBytes(frame);
   if (bytes.byteLength < 1) throw new Error("remote desktop frame is empty");
@@ -392,6 +492,8 @@ export function parseRdFrameMessage(frame: ArrayBuffer | Uint8Array | number[]):
         clipboardAllowed: r.clipboardAllowed === true,
         audioAvailable: r.audioAvailable === true,
         audioMuted: r.audioMuted === true,
+        displayModes: parseDisplayModes(r.displayModes),
+        displayModeError: typeof r.displayModeError === "string" ? r.displayModeError : null,
       },
     };
   }
@@ -621,6 +723,15 @@ export function rdDownloadFile(
 
 export function rdSetAudioMuted(rdSessionId: string, muted: boolean): Promise<boolean> {
   return rdInvoke<boolean>("cmd_rd_set_audio_muted", { rdSessionId, muted });
+}
+
+/** Switches a host display to `mode`; `null` restores the mode it had before this host changed it. */
+export function rdSetDisplayMode(
+  rdSessionId: string,
+  displayIndex: number,
+  mode: RdDisplayMode | null,
+): Promise<void> {
+  return rdInvoke<void>("cmd_rd_set_display_mode", { rdSessionId, displayIndex, mode });
 }
 
 export function rdRequestKeyframe(rdSessionId: string): Promise<void> {

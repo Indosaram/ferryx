@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
-
 import { cn } from '../../lib/cn';
+import { SUPERVISOR_COPY } from './copy';
+import { OverflowMenu, StopControl } from './controls';
 import { StatusGlyph } from './StatusGlyph';
-import type { HandlingRowProps, SessionGoalProps, SessionRowProps } from './types';
+import type { HandlingRowProps, SessionRowProps } from './types';
 
 const ROW_BASE =
   'flex min-w-0 flex-1 items-start gap-2.5 rounded-lg px-2 py-1.5 text-left text-[13px] transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring';
@@ -13,63 +13,6 @@ function RowText({ title, detail }: { title: string; detail: string }) {
       <span className="block truncate font-medium text-foreground">{title}</span>
       <span className="block truncate text-xs text-muted-foreground">{detail}</span>
     </span>
-  );
-}
-
-/**
- * The row menu. It is rendered in place (no portal) so no overlay sits above the native
- * terminal surfaces; one item: pause or resume the session's supervisor goal.
- */
-function GoalMenu({ title, goal, touch }: { title: string; goal: SessionGoalProps; touch?: boolean }) {
-  const [open, setOpen] = useState(false);
-  const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const close = (event: Event) => {
-      if (event instanceof KeyboardEvent ? event.key === 'Escape' : !ref.current?.contains(event.target as Node)) setOpen(false);
-    };
-    document.addEventListener('pointerdown', close);
-    document.addEventListener('keydown', close);
-    return () => {
-      document.removeEventListener('pointerdown', close);
-      document.removeEventListener('keydown', close);
-    };
-  }, [open]);
-  return (
-    <div ref={ref} className="relative shrink-0">
-      <button
-        type="button"
-        aria-label={`Actions for ${title}`}
-        aria-haspopup="menu"
-        aria-expanded={open}
-        onClick={() => setOpen((value) => !value)}
-        className={cn(
-          'grid place-items-center rounded-md px-2 text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
-          touch ? 'min-h-11 min-w-11 text-base' : 'min-h-8 min-w-8 text-sm',
-        )}
-      >
-        <span aria-hidden="true">⋯</span>
-      </button>
-      {open ? (
-        <div role="menu" className="absolute right-0 top-full z-20 mt-1 min-w-[9rem] rounded-md border border-border bg-popover p-1 shadow-md">
-          <button
-            type="button"
-            role="menuitem"
-            disabled={goal.pending}
-            onClick={() => {
-              setOpen(false);
-              goal.onTogglePaused();
-            }}
-            className={cn(
-              'flex w-full items-center rounded-sm px-2 text-left text-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50',
-              touch ? 'min-h-11 text-sm' : 'min-h-8 text-xs',
-            )}
-          >
-            {goal.paused ? 'Resume supervisor' : 'Pause supervisor'}
-          </button>
-        </div>
-      ) : null}
-    </div>
   );
 }
 
@@ -101,12 +44,24 @@ export function SessionRow({ title, detail, computer, state, selected, touch, on
   return (
     <div className="flex items-start gap-1">
       {button}
-      <GoalMenu title={title} goal={goal} touch={touch} />
+      <OverflowMenu
+        label={`Actions for ${title}`}
+        touch={touch}
+        trigger={<span aria-hidden="true">⋯</span>}
+        triggerClassName={cn('rounded-md px-2', touch ? 'min-h-11 min-w-11 text-base' : 'min-h-8 min-w-8 text-sm')}
+        items={[
+          {
+            label: goal.paused ? SUPERVISOR_COPY.resume : SUPERVISOR_COPY.pause,
+            disabled: goal.pending,
+            onSelect: goal.onTogglePaused,
+          },
+        ]}
+      />
     </div>
   );
 }
 
-export function HandlingRow({ title, detail, computer, touch, onOpen, onStop }: HandlingRowProps) {
+export function HandlingRow({ title, detail, computer, touch, onOpen, onStop, feedback }: HandlingRowProps) {
   return (
     <div className="flex items-start gap-1" data-testid="handling-row">
       <button type="button" onClick={onOpen} className={cn(ROW_BASE, touch && 'min-h-11 py-2 text-sm')}>
@@ -114,19 +69,7 @@ export function HandlingRow({ title, detail, computer, touch, onOpen, onStop }: 
         <RowText title={title} detail={detail} />
         {computer ? <span className="mt-0.5 shrink-0 text-xs text-muted-foreground">{computer}</span> : null}
       </button>
-      {onStop ? (
-        <button
-          type="button"
-          onClick={onStop}
-          aria-label={`Stop ${title}`}
-          className={cn(
-            'shrink-0 rounded-md px-2 text-xs text-muted-foreground underline underline-offset-2 transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
-            touch ? 'min-h-11 min-w-11 text-sm' : 'min-h-8',
-          )}
-        >
-          Stop
-        </button>
-      ) : null}
+      {onStop ? <StopControl title={title} onStop={onStop} feedback={feedback} touch={touch} /> : null}
     </div>
   );
 }

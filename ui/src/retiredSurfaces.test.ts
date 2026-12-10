@@ -100,10 +100,10 @@ describe("retired supervisor surfaces", () => {
     expect(sources["./lib/storageKeys.ts"]).toMatch(/RETIRED_STORAGE_KEYS[^\n]*=\s*\[\s*"ferryx\.notifications\.history:v1"/);
   });
 
-  it("counts the collapsed sidebar's badge from unifiedCounts.supervisorDecisionCount", () => {
+  it("counts the collapsed sidebar's badge from unifiedCounts.supervisorNeedsYouCount", () => {
     const app = sources["./App.tsx"];
     expect(app).not.toMatch(/\busePanelDecisionCount\b/);
-    expect(app).toMatch(/collapsed-attention-badge[\s\S]{0,400}unifiedCounts\.supervisorDecisionCount/);
+    expect(app).toMatch(/collapsed-attention-badge[\s\S]{0,400}unifiedCounts\.supervisorNeedsYouCount/);
   });
 
   it("computes Inbox, Worktrees, and Dock badges exclusively through selectUnifiedAttentionCounts", () => {

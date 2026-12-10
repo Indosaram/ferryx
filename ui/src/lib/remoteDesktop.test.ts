@@ -23,6 +23,8 @@ import {
   forwardCapturedRemoteDesktopShortcut,
   mapClientPointToFrame,
   parseRdFrameMessage,
+  rdModeForViewport,
+  rdSetDisplayMode,
   onRdDisplayRefreshChanged,
   rdClipboardSend,
   rdConnect,
@@ -197,6 +199,66 @@ describe("parseRdFrameMessage", () => {
     clipBytes[0] = 0x05;
     clipBytes.set(clipPayload, 1);
     expect(parseRdFrameMessage(clipBytes)).toEqual({ kind: "clipboard", text: "copied text" });
+  });
+
+  it("parses display modes, dropping malformed entries, and defaults them for older backends", () => {
+    const encode = (body: unknown) => {
+      const payload = new TextEncoder().encode(JSON.stringify(body));
+      const bytes = new Uint8Array(1 + payload.length);
+      bytes[0] = 0x03;
+      bytes.set(payload, 1);
+      return bytes;
+    };
+    const mode = { width: 1920, height: 1080, logicalWidth: 1920, logicalHeight: 1080, refreshMillihertz: 60000 };
+    const parsed = parseRdFrameMessage(encode({
+      displayModes: [
+        { displayIndex: 0, customAllowed: true, changed: true, current: mode, modes: [mode, { width: 0 }, null] },
+        { displayIndex: "x", current: mode },
+      ],
+      displayModeError: "nope",
+    }));
+    expect(parsed).toEqual({
+      kind: "meta",
+      meta: expect.objectContaining({
+        displayModes: [{ displayIndex: 0, customAllowed: true, changed: true, current: mode, modes: [mode] }],
+        displayModeError: "nope",
+      }),
+    });
+    expect(parseRdFrameMessage(encode({}))).toEqual({
+      kind: "meta",
+      meta: expect.objectContaining({ displayModes: [], displayModeError: null }),
+    });
+  });
+
+  it("picks the host mode that fits the viewer window", () => {
+    const mode = (width: number, height: number, refreshMillihertz = 60000, logicalWidth = width) => ({
+      width,
+      height,
+      logicalWidth,
+      logicalHeight: height,
+      refreshMillihertz,
+    });
+    const listed = {
+      displayIndex: 0,
+      customAllowed: false,
+      changed: false,
+      current: mode(2560, 1440),
+      modes: [mode(2560, 1440), mode(1920, 1080, 30000), mode(1920, 1080), mode(1920, 1080, 60000, 960), mode(1280, 720)],
+    };
+    expect(rdModeForViewport(listed, 2000, 1200)).toEqual(mode(1920, 1080));
+    expect(rdModeForViewport(listed, 800, 600)).toEqual(mode(1280, 720));
+    expect(rdModeForViewport({ ...listed, modes: [] }, 800, 600)).toBeNull();
+    expect(rdModeForViewport({ ...listed, customAllowed: true }, 1501, 99999)).toEqual(mode(1500, 4320));
+    expect(rdModeForViewport({ ...listed, customAllowed: true }, 100, 100)).toEqual(mode(640, 360));
+  });
+
+  it("sends a display mode change, or null to restore", async () => {
+    invoke.mockResolvedValue(undefined);
+    const mode = { width: 1280, height: 720, logicalWidth: 1280, logicalHeight: 720, refreshMillihertz: 60000 };
+    await rdSetDisplayMode("rd-1", 1, mode);
+    await rdSetDisplayMode("rd-1", 1, null);
+    expect(invoke).toHaveBeenCalledWith("cmd_rd_set_display_mode", { rdSessionId: "rd-1", displayIndex: 1, mode });
+    expect(invoke).toHaveBeenCalledWith("cmd_rd_set_display_mode", { rdSessionId: "rd-1", displayIndex: 1, mode: null });
   });
 
   it("rejects malformed frames", () => {

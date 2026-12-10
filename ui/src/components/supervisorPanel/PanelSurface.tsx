@@ -24,6 +24,10 @@ import { StatusLine } from './StatusLine';
 import { TranscriptSection } from './TranscriptSection';
 import type { TranscriptSource } from '../../lib/supervisorPanel/useTranscript';
 import { toComposerResult } from './composerResult';
+import { SUPERVISOR_COPY, undoneNotice } from './copy';
+import { FeedbackLine, useSupervisorControls } from './controls';
+import { clockTime } from '../../lib/supervisorPanel/timeFormat';
+import { needsYouCount as countNeedsYou } from '../../lib/supervisorPanel/model';
 import type { ActionLogLine, GlyphState, MentionOption } from './types';
 
 export type PanelSurfaceProps = {
@@ -65,11 +69,8 @@ const SESSION_GLYPH: Record<SessionGlyph, GlyphState> = {
   idle: 'idle',
 };
 
-/** Local wall-clock time, never UTC. */
-export function localTimeLabel(ms: number): string {
-  const date = new Date(ms);
-  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
-}
+/** Local wall-clock time in the owner's locale, never UTC. */
+export const localTimeLabel = clockTime;
 
 function logLine(entry: ActionView): ActionLogLine {
   return {
@@ -99,23 +100,14 @@ function SectionHeading({ title, count, touch }: { title: string; count: number;
 }
 
 function SetupSection({ actions, touch, computerLabel }: Pick<PanelSurfaceProps, 'actions' | 'touch' | 'computerLabel'>) {
-  const [pending, setPending] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const turnOn = async () => {
-    if (pending) return;
-    setPending(true);
-    setError(null);
-    const result = await actions.turnOn();
-    setPending(false);
-    if (!result.ok) setError(result.message);
-  };
+  const { turnOn, setupPending, setupError } = useSupervisorControls(actions, false);
   return (
     <SetupCard
       touch={touch}
       computer={computerLabel ?? 'this computer'}
       onTurnOn={() => void turnOn()}
-      pending={pending}
-      error={error}
+      pending={setupPending}
+      error={setupError}
     />
   );
 }
@@ -131,8 +123,8 @@ export function PanelSurface({ snapshot, actions, touch, nowMs, health, goals, c
     () => (prLane ? buildPrLaneView(prLane, worktrees ?? []) : null),
     [prLane, worktrees],
   );
-  const [actionError, setActionError] = useState<string | null>(null);
-  const [pausing, setPausing] = useState(false);
+  const controls = useSupervisorControls(actions, view.paused);
+  const { feedback } = controls;
   const [pausingLanes, setPausingLanes] = useState<ReadonlySet<string>>(() => new Set());
   const [seed, setSeed] = useState<{ text: string; nonce: number } | null>(null);
   const titleOf = useMemo(() => new Map(snapshot.sessions.map((s) => [s.sessionRef, s])), [snapshot.sessions]);
@@ -145,16 +137,7 @@ export function PanelSurface({ snapshot, actions, touch, nowMs, health, goals, c
     return <SetupSection actions={actions} touch={touch} computerLabel={computerLabel} />;
   }
 
-  const report = async (call: Promise<PanelActionResult>) => {
-    const result = await call;
-    setActionError(result.ok ? null : result.message);
-  };
-  const togglePause = async () => {
-    if (pausing) return;
-    setPausing(true);
-    await report(actions.setPaused(!view.paused));
-    setPausing(false);
-  };
+  const report = (call: Promise<PanelActionResult>, notice?: string) => feedback.report(call, notice);
   const { headline, detail } = splitStatus(view.statusLine);
   const toggleLane = async (goal: LegacyGoal) => {
     if (pausingLanes.has(goal.laneKey)) return;
@@ -170,7 +153,10 @@ export function PanelSurface({ snapshot, actions, touch, nowMs, health, goals, c
   // not among the running sessions where the headline's count could not be traced to a row.
   const waitingRows = view.sessions.filter((row) => row.glyph === 'needsYou' || row.glyph === 'failed');
   const otherRows = view.sessions.filter((row) => row.glyph !== 'needsYou' && row.glyph !== 'failed');
-  const needsYouCount = view.decisions.length + waitingRows.length;
+  const needsYouCount = countNeedsYou(view);
+  // Failed, decision and waiting sessions are already listed under Needs you; the summary on top
+  // only adds what no section shows: a working session whose screen went silent.
+  const silentBlockers = view.blockers.filter((line) => line.kind === 'stalled');
   const sessionRow = (row: (typeof view.sessions)[number]) => {
     const goal = goals?.get(row.sessionRef);
     return (
@@ -207,17 +193,14 @@ export function PanelSurface({ snapshot, actions, touch, nowMs, health, goals, c
         // A blocked row the hub has not escalated still needs the owner: never an all-clear.
         clear={view.decisions.length === 0 && view.waitingCount === 0}
         paused={view.paused}
-        onTogglePause={() => void togglePause()}
+        pausing={controls.pausing}
+        onTogglePause={() => void controls.togglePause()}
       />
-      <BlockerSummary blockers={view.blockers} onOpen={actions.openSession} touch={touch} />
-      {actionError ? (
-        <p role="alert" data-testid="supervisor-panel-error" className={cn('text-status-warning', touch ? 'text-sm' : 'text-xs')}>
-          {actionError}
-        </p>
-      ) : null}
+      <BlockerSummary blockers={silentBlockers} onOpen={actions.openSession} touch={touch} />
+      <FeedbackLine feedback={feedback} touch={touch} />
       {needsYouCount > 0 ? (
         <section aria-label="Needs you" className="flex flex-col gap-3">
-          <SectionHeading title="Needs you" count={needsYouCount} touch={touch} />
+          <SectionHeading title={SUPERVISOR_COPY.needsYou} count={needsYouCount} touch={touch} />
           {view.decisions.map((decision) => (
             <LiveDecision key={decision.sessionRef} decision={decision} actions={actions} touch={touch} />
           ))}
@@ -225,8 +208,8 @@ export function PanelSurface({ snapshot, actions, touch, nowMs, health, goals, c
         </section>
       ) : null}
       {view.handling.length > 0 ? (
-        <section aria-label="Handling" className="flex flex-col gap-1">
-          <SectionHeading title="The supervisor is on it" count={view.handling.length} touch={touch} />
+        <section aria-label={SUPERVISOR_COPY.inProgress} className="flex flex-col gap-1">
+          <SectionHeading title={SUPERVISOR_COPY.inProgress} count={view.handling.length} touch={touch} />
           {view.handling.map((entry) => {
             const ref = entry.sessionRef;
             const session = ref ? titleOf.get(ref) : undefined;
@@ -240,7 +223,8 @@ export function PanelSurface({ snapshot, actions, touch, nowMs, health, goals, c
                 onOpen={() => {
                   if (ref) actions.openSession(ref);
                 }}
-                onStop={ref ? () => void report(actions.stop(ref)) : undefined}
+                onStop={ref ? () => actions.stop(ref) : undefined}
+                feedback={feedback}
               />
             );
           })}
@@ -257,7 +241,10 @@ export function PanelSurface({ snapshot, actions, touch, nowMs, health, goals, c
         <ActionLog
           touch={touch}
           entries={view.log.all.map(logLine)}
-          onUndo={(id) => void report(actions.undo(id))}
+          onUndo={(id) => {
+            const entry = view.log.all.find((line) => line.id === id);
+            void report(actions.undo(id), entry ? undoneNotice(entry.summary) : undefined);
+          }}
         />
       ) : null}
       {transcript && transcript.messages.length > 0 ? (
