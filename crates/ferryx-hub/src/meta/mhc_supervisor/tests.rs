@@ -2955,7 +2955,7 @@ fn a_recommend_option_call_is_parsed_and_validated() {
 #[tokio::test]
 async fn the_handshake_writes_the_contract_the_engine_can_follow() {
     use crate::meta::mhc_profile::{
-        profile_instructions, PINNED_ENGINE_CAPABILITIES, WORK_CORRECT_CAPABILITY,
+        engine_contract, PINNED_ENGINE_CAPABILITIES, WORK_CORRECT_CAPABILITY,
     };
     for corrects in [false, true] {
         let mut capabilities: Vec<String> = PINNED_ENGINE_CAPABILITIES
@@ -2970,10 +2970,7 @@ async fn the_handshake_writes_the_contract_the_engine_can_follow() {
         supervisor.profile().prepare().unwrap();
         assert_eq!(supervisor.decide("question").await.unwrap(), "answer:question");
         let written = std::fs::read_to_string(supervisor.profile().instructions_path()).unwrap();
-        assert_eq!(
-            written,
-            profile_instructions(&capabilities) + crate::secretary::instructions::section(&capabilities)
-        );
+        assert_eq!(written, engine_contract(&capabilities));
         assert_eq!(written.contains("### Follow-ups to running work"), corrects);
     }
 }
