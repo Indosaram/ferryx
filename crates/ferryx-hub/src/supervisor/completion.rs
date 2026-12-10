@@ -354,26 +354,29 @@ impl CompletionDriver {
             .filter(|requirement| !confirms.iter().any(|(id, _)| id == &requirement.id))
             .map(|requirement| requirement.id.as_str())
             .collect();
+        // A run on a paired host is checked on that host; one that cannot run checks (an old
+        // host, or no paired-host transport here) holds the run with its reason, never graded
+        // from this hub's checkout.
         if let (Some(host), false) = (host, checked.is_empty()) {
-            let detail = format!(
-                "{REMOTE_CHECK_UNAVAILABLE}: the run is on host {host}; Ferryx cannot run the checks of {} from this hub",
-                checked.join(", ")
-            );
-            return self.hold(&goal, RunState::AwaitingOwner, detail).await;
-        }
-        // A verifier script runs as it was at admission; one that cannot be (no admitted
-        // revision, or the script is not in it) is held, never run as the worker left it.
-        if host.is_none() {
-            let unpinned =
-                evidence::unpinned_verifiers(&self.pool, &goal.lane_key, &contract.requirements)
-                    .await?;
-            if !unpinned.is_empty() {
+            if let Err(refusal) = crate::paired_lane::current().check_capability(host).await {
                 let detail = format!(
-                    "{}; the owner waives the requirement or commits its verifier",
-                    unpinned.join("; ")
+                    "{REMOTE_CHECK_UNAVAILABLE}: the run is on host {host}, which cannot run the checks of {} ({refusal})",
+                    checked.join(", ")
                 );
                 return self.hold(&goal, RunState::AwaitingOwner, detail).await;
             }
+        }
+        // A verifier script runs as it was at admission; one that cannot be (no admitted
+        // revision, or the script is not in it) is held, never run as the worker left it.
+        let unpinned =
+            evidence::unpinned_verifiers(&self.pool, &goal.lane_key, host, &contract.requirements)
+                .await?;
+        if !unpinned.is_empty() {
+            let detail = format!(
+                "{}; the owner waives the requirement or commits its verifier",
+                unpinned.join("; ")
+            );
+            return self.hold(&goal, RunState::AwaitingOwner, detail).await;
         }
         // An early settle (a quiet-timer idle) is not graded: the pane must read idle now.
         if let Some(read) = &pane {

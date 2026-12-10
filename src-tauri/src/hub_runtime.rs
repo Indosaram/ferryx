@@ -101,6 +101,7 @@ fn lines_of(turns: &[ReferenceTurn]) -> Vec<String> {
 }
 
 pub(crate) mod lane_launch;
+mod paired_lane;
 pub(crate) mod panel_autonomy;
 
 #[cfg(all(test, unix))]
@@ -5896,6 +5897,8 @@ fn spawn_supervisor_dispatcher(
     .with_resource_probe(Arc::new(lane_launch::DaemonResourceProbe {
         gateway: launch.bridge.gateway.clone(),
     }));
+    // Lanes on a paired host are launched, checked and overseen through that host.
+    ferryx_hub::paired_lane::install(Arc::new(paired_lane::PairedLanes(launch.bridge.clone())));
     tokio::spawn(dispatcher.run(ferryx_hub::supervisor::dispatcher::dispatch_wake()))
 }
 

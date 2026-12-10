@@ -60,7 +60,7 @@ pub enum Backend {
     Claude,
     /// A local Ferryx pane running Codex.
     Codex,
-    /// A pane on a paired host.
+    /// A coding agent pane (mhc, Claude Code or Codex) on a paired host.
     PairedHost,
     /// The mhc engine's native goal (supervisor `mhc` binding).
     MhcEngine,
@@ -82,9 +82,11 @@ pub struct Capabilities {
 }
 
 impl Backend {
-    /// The capability matrix. Local panes are held by the hub-loop fence (`lane_pauses`), which
-    /// only fences this machine's panes; a paired host pane and the mhc engine's native goal have
-    /// no confirmed hold today (`hold::confirm` reports `HOLD_UNCONFIRMED` for the latter).
+    /// The capability matrix. Panes are held by the hub-loop fence (`lane_pauses`: no hub
+    /// instruction reaches a held lane) plus a stop of the running turn on the pane's host; the
+    /// mhc engine's native goal has no confirmed hold (`hold::confirm` reports
+    /// `HOLD_UNCONFIRMED`). A paired host pane's state is the host's typed provider events the
+    /// fleet listing forwards (`stateSource: provider` with an event sequence), never its screen.
     pub const fn capabilities(self) -> Capabilities {
         match self {
             // Local panes are typed-event sources: mhc RPC events, and the existing Ferryx
@@ -96,11 +98,13 @@ impl Backend {
                 hold: true,
                 typed_events: true,
             },
+            // Its worker reports reach the hub as forwarded typed observations, not as hub
+            // tool calls from its own connection.
             Self::PairedHost => Capabilities {
                 hub_tools: false,
                 idle_working: true,
-                hold: false,
-                typed_events: false,
+                hold: true,
+                typed_events: true,
             },
             Self::MhcEngine | Self::Unknown => Capabilities {
                 hub_tools: false,
@@ -123,16 +127,19 @@ impl Backend {
         self.capabilities().typed_events
     }
 
-    /// The backend of a pane from its fleet `agent` and host.
+    /// The backend of a pane from its fleet `agent` and host. A paired host pane running no
+    /// known coding agent is [`Self::Unknown`], as a local one is.
     pub fn of_pane(agent: &str, local: bool) -> Self {
-        if !local {
-            return Self::PairedHost;
-        }
-        match agent.trim().to_ascii_lowercase().as_str() {
+        let backend = match agent.trim().to_ascii_lowercase().as_str() {
             "mhc" | "maho" | "omp" => Self::MhcPane,
             "claude" => Self::Claude,
             "codex" => Self::Codex,
-            _ => Self::Unknown,
+            _ => return Self::Unknown,
+        };
+        if local {
+            backend
+        } else {
+            Self::PairedHost
         }
     }
 

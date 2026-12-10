@@ -11,7 +11,8 @@
 //! 1. the pane's cwd is a worktree the hub itself created for this lane: a registered
 //!    `lane_owned_worktrees` row on a branch, at exactly that path;
 //! 2. that path is the hub's auto worktree layout, `<parent>/<repo>-lanes/<key>`, beside its
-//!    source repository `<parent>/<repo>`;
+//!    source repository `<parent>/<repo>`; on a paired host, the path that host itself reported
+//!    creating for this lane (its managed worktree layout is the host's to name);
 //! 3. the owner already trusts the source repository: the agent's own trust store marks it (or
 //!    a directory above it) trusted, or the goal's supervisor project is mapped on this host to
 //!    exactly that repository (the owner registered it for supervised work).
@@ -50,16 +51,18 @@ pub async fn context(
     host_id: &str,
     cwd: &str,
 ) -> Result<LaneLaunch, SupervisorError> {
-    let owned: Option<(String, String)> = sqlx::query_as(
-        "SELECT path, repo FROM lane_owned_worktrees
+    let owned: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT path, repo, host_id FROM lane_owned_worktrees
          WHERE lane_key = ? AND path = ? AND state = 'registered' AND branch IS NOT NULL
-         LIMIT 1",
+           AND (host_id IS NULL OR host_id = ?)
+         ORDER BY host_id IS NULL LIMIT 1",
     )
     .bind(&goal.lane_key)
     .bind(cwd)
+    .bind(host_id)
     .fetch_optional(pool)
     .await?;
-    let owned_worktree = owned.map(|(path, repo)| OwnedWorktree { path, repo });
+    let owned_worktree = owned.map(|(path, repo, host_id)| OwnedWorktree { path, repo, host_id });
     let registered_project = match &owned_worktree {
         Some(tree) => {
             let common: Option<String> = sqlx::query_scalar(
@@ -128,7 +131,7 @@ pub fn auto_trust<'a>(
             tree.path
         ));
     }
-    if !is_auto_worktree_of(&tree.path, &tree.repo) {
+    if tree.host_id.is_none() && !is_auto_worktree_of(&tree.path, &tree.repo) {
         return Err(format!(
             "{} is not under {}-lanes beside its repository",
             tree.path, tree.repo
@@ -207,6 +210,7 @@ mod tests {
             owned_worktree: Some(OwnedWorktree {
                 path: path.into(),
                 repo: repo.into(),
+                host_id: None,
             }),
             registered_project: registered,
             model: None,
@@ -243,6 +247,28 @@ mod tests {
                 "{odd}"
             );
         }
+    }
+
+    #[test]
+    fn a_paired_hosts_own_worktree_is_trusted_only_for_a_project_registered_on_that_host() {
+        let path = "/srv/app/.ferryx-worktrees/ws/lane-7";
+        let remote = |registered: bool| LaneLaunch {
+            owned_worktree: Some(OwnedWorktree {
+                path: path.into(),
+                repo: "/srv/app".into(),
+                host_id: Some("far".into()),
+            }),
+            registered_project: registered,
+            model: None,
+        };
+        // The host named the tree when it created it: its layout is not the local one.
+        assert!(auto_trust(&remote(true), path, false).is_ok());
+        assert!(auto_trust(&remote(false), path, false)
+            .unwrap_err()
+            .contains("has not trusted /srv/app"));
+        assert!(auto_trust(&remote(true), "/srv/app", false)
+            .unwrap_err()
+            .contains("not in the hub's worktree"));
     }
 
     #[test]

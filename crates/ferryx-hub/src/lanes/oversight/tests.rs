@@ -255,7 +255,7 @@ async fn a_quota_blocked_lane_is_silent_and_gets_exactly_one_lead_notice() {
 
 #[tokio::test]
 async fn an_observe_only_backend_gets_no_reminders() {
-    for backend in [Backend::PairedHost, Backend::MhcEngine, Backend::Unknown] {
+    for backend in [Backend::MhcEngine, Backend::Unknown] {
         let rig = rig(backend, AgentState::Idle).await;
         rig.minutes(0, 300).await;
         assert!(rig.reminders().is_empty(), "{backend:?}");
@@ -337,7 +337,7 @@ fn a_sequence_gap_marks_supervision_unknown_until_a_snapshot() {
 
 #[tokio::test]
 async fn an_observe_only_backend_never_auto_answers_or_holds() {
-    for backend in [Backend::PairedHost, Backend::MhcEngine, Backend::Unknown] {
+    for backend in [Backend::MhcEngine, Backend::Unknown] {
         assert!(!backend.typed_events(), "{backend:?}");
         let rig = rig(backend, AgentState::Idle).await;
         rig.minutes(0, 300).await;
@@ -451,4 +451,56 @@ fn overdue_oversight_deadline_clamps_to_retry_floor_instead_of_minute_poll() {
         super::tick::next_oversight_wait(None, T0),
         Duration::from_secs(60)
     );
+}
+
+/// A paired-host lane is overseen like a local one, from the typed provider state its host
+/// forwards: reminders while idle, one stall alert, and the ceiling hold with a stop on that host.
+#[tokio::test]
+async fn a_paired_host_lane_gets_reminders_alerts_and_holds_from_typed_state() {
+    let idle = rig(Backend::PairedHost, AgentState::Idle).await;
+    idle.minutes(0, 45).await;
+    assert_eq!(idle.reminders(), vec![reminder_text("ledger", 10), reminder_text("ledger", 20)]);
+    assert_eq!(idle.events(STALL_EVENT).await.len(), 1);
+    let shown = status(&idle.pool, "ledger", T0 + 45 * MINUTE_MS).await.unwrap().unwrap();
+    assert_eq!((shown.backend, shown.mode), (Backend::PairedHost, "active"));
+
+    let held = rig(Backend::PairedHost, AgentState::Working).await;
+    start_run(&held.pool, "ledger", Ceilings { wall_minutes: Some(30), tokens: None, cost_micros: None }, T0).await.unwrap();
+    held.minutes(0, 30).await;
+    assert!(crate::supervisor::hold::lane_held(&held.pool, "ledger").await.unwrap());
+    assert_eq!(*held.effects.interrupts.lock().unwrap(), vec!["ledger".to_owned()]);
+}
+
+/// Only a paired host pane's typed provider state is acted on; its screen never is, and a pane
+/// running no coding agent is not a paired lane backend.
+#[test]
+fn a_paired_host_pane_is_typed_only_from_provider_events() {
+    let typed = serde_json::json!({"agent": "claude", "state": "idle", "stateSource": "provider", "eventSequence": 4});
+    let reading = super::tick::reading_of(&typed, "far", "pane-9");
+    assert_eq!((reading.backend, reading.source), (Backend::PairedHost, StateSource::TypedEvent));
+    let screen = serde_json::json!({"agent": "claude", "state": "idle", "stateSource": "screen"});
+    assert_eq!(super::tick::reading_of(&screen, "far", "pane-9").source, StateSource::Screen);
+    let shell = serde_json::json!({"agent": "bash", "state": "idle", "stateSource": "provider", "eventSequence": 1});
+    assert_eq!(super::tick::reading_of(&shell, "far", "pane-9").backend, Backend::Unknown);
+    let mut tracker = SupervisionTracker::new();
+    assert!(!tracker.apply(Backend::PairedHost, "pane-9", AgentEvent::state(1, AgentState::Idle, StateSource::Screen, true)));
+    assert!(tracker.apply(Backend::PairedHost, "pane-9", AgentEvent::state(1, AgentState::Idle, StateSource::TypedEvent, true)));
+    assert_eq!(tracker.state("pane-9").trusted_state(), AgentState::Idle);
+}
+
+/// The stuck rule's fingerprint of a paired-host worktree is read with git on that host; an
+/// unreachable host gives none, which is never stuck.
+#[tokio::test]
+async fn a_paired_host_worktree_fingerprint_is_read_on_its_host() {
+    use crate::paired_lane::{fake::FakeHost, scoped};
+    let host = Arc::new(FakeHost::default());
+    host.answer("git rev-parse HEAD", 0, "abc\n");
+    host.answer("git status --porcelain=v1 -z --untracked-files=all", 0, "");
+    let first = scoped(host.clone(), super::tick::remote_fingerprint("far", "/srv/tree")).await;
+    assert!(first.is_some());
+    host.answer("git status --porcelain=v1 -z --untracked-files=all", 0, " M a.rs\0");
+    let changed = scoped(host.clone(), super::tick::remote_fingerprint("far", "/srv/tree")).await;
+    assert!(changed.is_some() && changed != first);
+    host.set_offline("far", Some("relay down"));
+    assert_eq!(scoped(host, super::tick::remote_fingerprint("far", "/srv/tree")).await, None);
 }
