@@ -1585,70 +1585,34 @@ fn helper_dag_poll_suppresses_unchanged_known_snapshot() {
 // SSH Input Isolation Regression Tests (TDD - Writer Lock Contention)
 // ---------------------------------------------------------------------------
 
-struct ControlledBlockingWriter {
-    inner: Box<dyn Write + Send>,
-    started_tx: std::sync::mpsc::SyncSender<()>,
-    release_rx: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
-    released: Arc<std::sync::atomic::AtomicBool>,
+/// Holds a session's input back, as a child that stopped reading would; dropping it (or
+/// `release`) lets the input through.
+struct HeldInput<'a> {
+    runtime: &'a Runtime,
+    io: Arc<PtyIo>,
+    released: bool,
 }
 
-impl Write for ControlledBlockingWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let _ = self.started_tx.try_send(());
-        if !self.released.load(std::sync::atomic::Ordering::SeqCst) {
-            if let Ok(rx) = self.release_rx.lock() {
-                if !self.released.load(std::sync::atomic::Ordering::SeqCst) {
-                    let _ = rx.recv();
-                    self.released.store(true, std::sync::atomic::Ordering::SeqCst);
-                }
-            }
-        }
-        self.inner.write(buf)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
-}
-
-struct ReleaseOnDrop {
-    tx: Option<std::sync::mpsc::SyncSender<()>>,
-    released: Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl ReleaseOnDrop {
-    fn new(tx: std::sync::mpsc::SyncSender<()>, released: Arc<std::sync::atomic::AtomicBool>) -> Self {
-        Self { tx: Some(tx), released }
-    }
-
+impl HeldInput<'_> {
     fn release(&mut self) {
-        self.released.store(true, std::sync::atomic::Ordering::SeqCst);
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.send(());
+        if !self.released {
+            self.released = true;
+            self.runtime.release_input_for_test(&self.io);
         }
+    }
+
+    fn wait_pending(&self) {
+        assert!(
+            self.io.wait_input_pending(Duration::from_secs(5)),
+            "Session A write must be pending behind its held input"
+        );
     }
 }
 
-impl Drop for ReleaseOnDrop {
+impl Drop for HeldInput<'_> {
     fn drop(&mut self) {
         self.release();
     }
-}
-
-fn swap_session_writer(
-    runtime: &Runtime,
-    backend_session_id: &str,
-    new_writer: Box<dyn Write + Send>,
-) -> Box<dyn Write + Send> {
-    let session = {
-        let sessions = runtime.sessions.lock().unwrap();
-        sessions
-            .get(backend_session_id)
-            .cloned()
-            .expect("session must exist to swap writer")
-    };
-    let mut writer_guard = session.writer.lock().unwrap();
-    std::mem::replace(&mut *writer_guard, new_writer)
 }
 
 fn setup_session(runtime: &Runtime, token: &str, project_id: &str) -> (Value, String) {
@@ -1670,29 +1634,12 @@ fn setup_session(runtime: &Runtime, token: &str, project_id: &str) -> (Value, St
     (target, session_id)
 }
 
-fn attach_blocked_writer(
-    runtime: &Runtime,
-    session_id: &str,
-) -> (
-    Box<dyn Write + Send>,
-    std::sync::mpsc::Receiver<()>,
-    std::sync::mpsc::SyncSender<()>,
-    Arc<std::sync::atomic::AtomicBool>,
-) {
-    let (started_tx, started_rx) = std::sync::mpsc::sync_channel::<()>(1);
-    let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
-    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let orig_writer = swap_session_writer(
+fn hold_input<'a>(runtime: &'a Runtime, session_id: &str) -> HeldInput<'a> {
+    HeldInput {
         runtime,
-        session_id,
-        Box::new(ControlledBlockingWriter {
-            inner: Box::new(std::io::sink()),
-            started_tx,
-            release_rx: Arc::new(Mutex::new(release_rx)),
-            released: released.clone(),
-        }),
-    );
-    (orig_writer, started_rx, release_tx, released)
+        io: runtime.hold_input_for_test(session_id),
+        released: false,
+    }
 }
 
 #[test]
@@ -1705,12 +1652,9 @@ fn ssh_input_isolation_blocked_writer_does_not_stall_unrelated_session() {
     let (target_a, session_id_a) = setup_session(&runtime, "tok-iso-unrel", "p-iso");
     let (target_b, _) = setup_session(&runtime, "tok-iso-unrel", "p-iso");
 
-    let (orig_writer_a, started_rx, release_tx, released) =
-        attach_blocked_writer(&runtime, &session_id_a);
+    let mut held = hold_input(&runtime, &session_id_a);
 
     std::thread::scope(|s| {
-        let mut release_guard = ReleaseOnDrop::new(release_tx, released);
-
         let rt = &runtime;
         let target_a_writer = target_a.clone();
         let writer_thread = s.spawn(move || {
@@ -1722,9 +1666,7 @@ fn ssh_input_isolation_blocked_writer_does_not_stall_unrelated_session() {
             })
         });
 
-        started_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("Session A writer must enter write()");
+        held.wait_pending();
 
         // Verify describe, read, and write on unrelated Session B complete without stalling
         let (describe_tx, describe_rx) = std::sync::mpsc::sync_channel(1);
@@ -1775,11 +1717,11 @@ fn ssh_input_isolation_blocked_writer_does_not_stall_unrelated_session() {
             .expect("Unrelated Session B write must not stall while Session A writer is blocked")
             .is_ok());
 
-        release_guard.release();
+        held.release();
         assert!(writer_thread.join().unwrap().is_ok());
     });
 
-    swap_session_writer(&runtime, &session_id_a, orig_writer_a);
+    drop(held);
     let _ = runtime.handle(Request {
         protocol: 1,
         token: "tok-iso-unrel".to_string(),
@@ -1802,12 +1744,9 @@ fn ssh_input_isolation_blocked_writer_does_not_stall_same_session_describe_or_re
     register_project(&runtime, "tok-iso-same", "p-same", project_dir.path()).unwrap();
 
     let (target_a, session_id_a) = setup_session(&runtime, "tok-iso-same", "p-same");
-    let (orig_writer_a, started_rx, release_tx, released) =
-        attach_blocked_writer(&runtime, &session_id_a);
+    let mut held = hold_input(&runtime, &session_id_a);
 
     std::thread::scope(|s| {
-        let mut release_guard = ReleaseOnDrop::new(release_tx, released);
-
         let rt = &runtime;
         let target_a_writer = target_a.clone();
         let writer_thread = s.spawn(move || {
@@ -1819,9 +1758,7 @@ fn ssh_input_isolation_blocked_writer_does_not_stall_same_session_describe_or_re
             })
         });
 
-        started_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("Session A writer must enter write()");
+        held.wait_pending();
 
         // Verify same-session describe and read complete without stalling
         let (describe_tx, describe_rx) = std::sync::mpsc::sync_channel(1);
@@ -1856,11 +1793,11 @@ fn ssh_input_isolation_blocked_writer_does_not_stall_same_session_describe_or_re
             .expect("Same session read must not stall while writer is blocked")
             .is_ok());
 
-        release_guard.release();
+        held.release();
         assert!(writer_thread.join().unwrap().is_ok());
     });
 
-    swap_session_writer(&runtime, &session_id_a, orig_writer_a);
+    drop(held);
     let _ = runtime.handle(Request {
         protocol: 1,
         token: "tok-iso-same".to_string(),
@@ -1877,12 +1814,9 @@ fn ssh_input_isolation_blocked_writer_does_not_stall_same_session_resize() {
     register_project(&runtime, "tok-iso-resize", "p-resize", project_dir.path()).unwrap();
 
     let (target_a, session_id_a) = setup_session(&runtime, "tok-iso-resize", "p-resize");
-    let (orig_writer_a, started_rx, release_tx, released) =
-        attach_blocked_writer(&runtime, &session_id_a);
+    let mut held = hold_input(&runtime, &session_id_a);
 
     std::thread::scope(|s| {
-        let mut release_guard = ReleaseOnDrop::new(release_tx, released);
-
         let rt = &runtime;
         let target_a_writer = target_a.clone();
         let writer_thread = s.spawn(move || {
@@ -1894,9 +1828,7 @@ fn ssh_input_isolation_blocked_writer_does_not_stall_same_session_resize() {
             })
         });
 
-        started_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("Session A writer must enter write()");
+        held.wait_pending();
 
         // Verify same-session resize completes without stalling
         let (resize_tx, resize_rx) = std::sync::mpsc::sync_channel(1);
@@ -1919,11 +1851,11 @@ fn ssh_input_isolation_blocked_writer_does_not_stall_same_session_resize() {
         assert_eq!(resize_val["cols"], 100);
         assert_eq!(resize_val["rows"], 30);
 
-        release_guard.release();
+        held.release();
         assert!(writer_thread.join().unwrap().is_ok());
     });
 
-    swap_session_writer(&runtime, &session_id_a, orig_writer_a);
+    drop(held);
     let _ = runtime.handle(Request {
         protocol: 1,
         token: "tok-iso-resize".to_string(),
@@ -2611,29 +2543,33 @@ fn ssh_agent_state_revoked_on_stop_and_rollback_on_failed_spawn() {
 
 #[test]
 fn ssh_agent_state_shutdown_is_allocation_independent() {
-    // The accept loop must stop on its own signal: no wake connection is created (an
-    // fd-exhausted process cannot create one), so nothing here ever connects to the port.
-    let server = agent_state::AgentStateServer::bind().expect("bind agent state server");
+    // The report listener lives on the runtime's event loop. Stopping it must not depend on a
+    // wake connection (an fd-exhausted process cannot create one), and dropping the runtime must
+    // never wait for the loop.
+    let runtime_dir = tempfile::tempdir().unwrap();
+    let runtime = make_runtime(&runtime_dir, "tok-agent-stop");
+    let reactor = runtime.reactor_for_test().clone();
+    let port = runtime.agent_state_server().map(|server| server.port());
 
-    server.request_stop_for_test();
-    assert!(
-        server.wait_for_accept_exit_for_test(Duration::from_secs(5)),
-        "accept loop must exit on the allocation-free stop signal"
-    );
-    drop(server);
-
-    // Same contract through `Drop`: a server that was never connected to must still tear
-    // down, instead of leaving `accept()` blocked (the fd-exhaustion hang).
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let worker = std::thread::spawn(move || {
-        let silent = agent_state::AgentStateServer::bind().expect("bind silent agent state server");
-        drop(silent);
+        drop(runtime);
         let _ = done_tx.send(());
     });
     done_rx
         .recv_timeout(Duration::from_secs(5))
-        .expect("agent state shutdown must complete with no wake connection available");
+        .expect("dropping the runtime must not wait on its event loop");
     worker.join().expect("shutdown worker must join");
+    assert!(
+        reactor.wait_exited_for_test(Duration::from_secs(5)),
+        "the event loop must exit on the allocation-free stop signal"
+    );
+    if let Some(port) = port {
+        assert!(
+            std::net::TcpListener::bind(("127.0.0.1", port)).is_ok(),
+            "the report listener must be closed once the loop exits"
+        );
+    }
 }
 
 /// Spawns a shell with the given `agentIntegration` request value and returns the token the

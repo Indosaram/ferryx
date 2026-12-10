@@ -162,6 +162,8 @@ age = { version = "0.11", default-features = false, features = ["armor", "cli-co
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 bytes = "1.12"
 libc = "0.2"
+# The remote helper's event loop (ferryx_scope/ssh/reactor.rs), compiled into this crate too.
+polling = "3.11"
 # kimi keys its session folders by md5(cwd); the history reader re-derives it to recover the cwd.
 md-5 = "0.10"
 anyhow = "1.0"
