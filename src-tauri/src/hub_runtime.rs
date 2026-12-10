@@ -1251,19 +1251,59 @@ fn hub_parked() -> bool {
     supervisor_view().is_none() && slot_get(&HUB_INPUTS).is_some() && !HUB_TASKS.is_retired()
 }
 
-/// Opens a parked hub the way a daemon start opens it (still stopped), for `hub start` or a
-/// supervisor surface. A no-op when the hub is open, was handed over, or `start` never ran.
+/// How long a parked hub whose open failed is left alone before a supervisor surface (a GUI
+/// poll) tries to open it again. An explicit `hub start` retries at once.
+const OPEN_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+
+hub_slot! {
+    /// When the last attempt to open the hub failed; cleared by an open that succeeded.
+    OPEN_FAILED_AT: tokio::time::Instant
+}
+
+/// Opens a parked hub the way a daemon start opens it (still stopped), for a supervisor
+/// surface. A no-op when the hub is open, was handed over, or `start` never ran, and within
+/// [`OPEN_RETRY_AFTER`] of a failed open.
 async fn ensure_open() {
+    ensure_open_with(false, open_hub).await;
+}
+
+/// [`ensure_open`] for `hub start`: a failed open is retried at once.
+#[cfg(unix)]
+async fn ensure_open_now() {
+    ensure_open_with(true, open_hub).await;
+}
+
+/// [`ensure_open`] through `open`. The parked check is repeated under [`HUB_TRANSITION`], so a
+/// caller that waited behind the boot decision or another open finds the hub open and opens
+/// nothing.
+async fn ensure_open_with<O, F>(retry_now: bool, open: O)
+where
+    O: FnOnce(Arc<DaemonServer>, HubConfig) -> F,
+    F: std::future::Future<Output = Result<(), String>>,
+{
     if !hub_parked() {
+        return;
+    }
+    if !retry_now && slot_get(&OPEN_FAILED_AT).is_some_and(|at| at.elapsed() < OPEN_RETRY_AFTER) {
         return;
     }
     let _transition = HUB_TRANSITION.lock().await;
     let Some(inputs) = slot_get(&HUB_INPUTS).filter(|_| hub_parked()) else {
         return;
     };
-    if let Err(error) = open_hub(inputs.server, inputs.config).await {
-        tracing::warn!(%error, "the parked hub did not open");
+    let _ = note_open(open(inputs.server, inputs.config).await);
+}
+
+/// Records how an open of the hub ended (see [`OPEN_FAILED_AT`]) and passes the result on.
+fn note_open(opened: Result<(), String>) -> Result<(), String> {
+    match &opened {
+        Ok(()) => slot_set(&OPEN_FAILED_AT, None),
+        Err(error) => {
+            tracing::warn!(%error, "the hub did not open; it stays parked");
+            slot_set(&OPEN_FAILED_AT, Some(tokio::time::Instant::now()));
+        }
     }
+    opened
 }
 
 /// Parks the hub after `hub stop`: the lease client, its followers and the checkpoint
@@ -5032,17 +5072,37 @@ pub async fn start(server: Arc<DaemonServer>) -> Result<(), String> {
     {
         restore_running(&database).await;
     }
-    slot_set(&HUB_INPUTS, Some(HubInputs { server: Arc::clone(&server), config: config.clone() }));
+    // A checkpoint import staged a database that replaces this one: its stop flag is read once
+    // the open swapped it in, so such a boot opens the hub.
+    let staged = match staged_database(&database) {
+        Some(incoming) => tokio::fs::try_exists(&incoming).await.unwrap_or(false),
+        None => false,
+    };
+    boot(HubInputs { server, config }, persisted_stop && !staged, boot_lease_facts, open_hub).await
+}
+
+/// The boot decision of [`start`]: park the hub (only the control listener) or open it through
+/// `open`. Everything from publishing [`HUB_INPUTS`] to the end of the open runs under
+/// [`HUB_TRANSITION`]: a supervisor surface that sees the hub parked meanwhile waits behind it
+/// and then finds it open, so the hub is never opened twice (two publishers, two lease clients).
+async fn boot<FF, FFut, O, OF>(inputs: HubInputs, stopped: bool, facts: FF, open: O) -> Result<(), String>
+where
+    FF: FnOnce() -> FFut,
+    FFut: std::future::Future<Output = BootLeaseFacts>,
+    O: FnOnce(Arc<DaemonServer>, HubConfig) -> OF,
+    OF: std::future::Future<Output = Result<(), String>>,
+{
+    let _transition = HUB_TRANSITION.lock().await;
+    slot_set(&HUB_INPUTS, Some(inputs.clone()));
     let forced_on = std::env::var("FERRYX_HUB").ok().as_deref() == Some("on");
-    if !forced_on && persisted_stop && !follows_holder(&boot_lease_facts().await) {
+    if !forced_on && stopped && !follows_holder(&facts().await) {
         // Only machines whose owner has not stopped the hub take part in auto-promotion.
         crate::supervisor_checkpoint::shared().set_hub_stopped(true);
         serve_control();
         tracing::info!("ferryx hub is parked until hub start (or FERRYX_HUB=on)");
         return Ok(());
     }
-    let _transition = HUB_TRANSITION.lock().await;
-    open_hub(server, config).await
+    note_open(open(inputs.server, inputs.config).await)
 }
 
 /// Opens the hub: the hub children's login PATH, the database, the checkpoint publisher, the
@@ -6147,7 +6207,7 @@ async fn control_reply(
         match &parsed {
             Ok(ferryx_hub::control::ControlOp::Stop) => return "{\"status\":\"ok\",\"op\":\"stop\"}\n".to_owned(),
             Ok(ferryx_hub::control::ControlOp::Status) => return format!("{}\n", parked_status().await),
-            Ok(_) => ensure_open().await,
+            Ok(_) => ensure_open_now().await,
             Err(_) => return CONTROL_USAGE.to_owned(),
         }
     }
@@ -7909,6 +7969,88 @@ mod tests {
         assert!(!follows_holder(&BootLeaseFacts { enrolled: true, persisted: Some(alone) }));
         assert!(follows_holder(&BootLeaseFacts { enrolled: true, persisted: Some(shared) }));
         assert!(follows_holder(&BootLeaseFacts { enrolled: true, persisted: None }), "unknown account size");
+    }
+
+    /// An opener that counts its calls and publishes `launch` as the open hub.
+    fn counting_open(
+        launch: &HubLaunch,
+        opens: &Arc<std::sync::atomic::AtomicUsize>,
+        result: Result<(), String>,
+    ) -> impl FnOnce(Arc<DaemonServer>, HubConfig) -> std::future::Ready<Result<(), String>> {
+        let (launch, opens) = (launch.clone(), Arc::clone(opens));
+        move |_server, _config| {
+            opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if result.is_ok() {
+                publish_hub(&launch, &Arc::new(tokio::sync::Mutex::new(None)));
+            }
+            std::future::ready(result)
+        }
+    }
+
+    fn inputs_of(launch: &HubLaunch) -> HubInputs {
+        HubInputs { server: Arc::clone(&launch.server), config: launch.config.clone() }
+    }
+
+    /// The boot race: a supervisor surface that arrives while the boot still reads its lease
+    /// facts sees the hub parked, but waits behind the boot decision and finds the hub open, so
+    /// the hub (its publisher and lease client) is opened exactly once.
+    #[tokio::test]
+    async fn a_surface_during_the_boot_decision_never_opens_the_hub_a_second_time() {
+        let pool = ferryx_hub::storage::memory().await.unwrap();
+        let effects = CountingEffects::new();
+        let (launch, _control) = test_launch(pool, HubConfig::default(), &effects);
+        let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reading = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        // A stopped hub on an enrolled machine that may share its account opens at boot.
+        let facts = {
+            let (reading, release) = (Arc::clone(&reading), Arc::clone(&release));
+            move || async move {
+                reading.notify_one();
+                release.notified().await;
+                BootLeaseFacts { enrolled: true, persisted: None }
+            }
+        };
+        let booting = tokio::spawn(boot(inputs_of(&launch), true, facts, counting_open(&launch, &opens, Ok(()))));
+        reading.notified().await;
+        assert!(hub_parked(), "the window: the inputs are published and no hub is open yet");
+        let surface = tokio::spawn(ensure_open_with(false, counting_open(&launch, &opens, Ok(()))));
+        // One turn of this (current-thread) runtime lets the surface reach the transition lock.
+        tokio::task::yield_now().await;
+        assert!(!surface.is_finished(), "the surface waits for the boot decision");
+        release.notify_one();
+        booting.await.unwrap().unwrap();
+        surface.await.unwrap();
+        assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 1, "the hub was opened once");
+        assert!(supervisor_view().is_some() && !hub_parked());
+        slot_set(&SUPERVISOR_VIEW, None);
+        slot_set(&SUPERVISOR_LAUNCH, None);
+        slot_set(&HUB_INPUTS, None);
+    }
+
+    /// A parked hub whose open failed is not reopened by every GUI poll: surfaces wait out
+    /// [`OPEN_RETRY_AFTER`], while `hub start` retries at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_open_is_retried_by_surfaces_only_after_the_backoff() {
+        let pool = ferryx_hub::storage::memory().await.unwrap();
+        let effects = CountingEffects::new();
+        let (launch, _control) = test_launch(pool, HubConfig::default(), &effects);
+        let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        slot_set(&HUB_INPUTS, Some(inputs_of(&launch)));
+        let count = || opens.load(std::sync::atomic::Ordering::SeqCst);
+        ensure_open_with(false, counting_open(&launch, &opens, Err("broken".into()))).await;
+        assert_eq!(count(), 1);
+        ensure_open_with(false, counting_open(&launch, &opens, Err("broken".into()))).await;
+        assert_eq!(count(), 1, "a poll right after the failure does not open again");
+        ensure_open_with(true, counting_open(&launch, &opens, Err("broken".into()))).await;
+        assert_eq!(count(), 2, "hub start retries at once");
+        tokio::time::advance(OPEN_RETRY_AFTER).await;
+        ensure_open_with(false, counting_open(&launch, &opens, Ok(()))).await;
+        assert_eq!(count(), 3, "after the backoff a surface opens it");
+        assert!(slot_get(&OPEN_FAILED_AT).is_none() && !hub_parked());
+        slot_set(&SUPERVISOR_VIEW, None);
+        slot_set(&SUPERVISOR_LAUNCH, None);
+        slot_set(&HUB_INPUTS, None);
     }
 
     /// Without a `start`, nothing is parked: the surfaces answer as before (no hub here).
