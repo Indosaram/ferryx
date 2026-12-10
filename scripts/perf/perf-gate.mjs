@@ -861,12 +861,16 @@ async function main(argv = process.argv.slice(2)) {
     const stdout = createWriteStream(path.join(layout.logs, `${role}.stdout.log`), { flags: 'a' });
     const stderr = createWriteStream(path.join(layout.logs, `${role}.stderr.log`), { flags: 'a' });
     const child = spawn(file, args, { env: childEnv, cwd: layout.root, stdio: ['ignore', 'pipe', 'pipe'] });
-    const entry = { role, child, exitCode: null, exited: false, tail: '', stdout, stderr };
+    const entry = { role, child, exitCode: null, exited: false, tail: '', errTail: '', stdout, stderr };
     child.stdout.on('data', (chunk) => {
       if (captureStdout) entry.tail = (entry.tail + chunk.toString('utf8')).slice(-16_384);
       stdout.write(chunk);
     });
-    child.stderr.on('data', (chunk) => stderr.write(chunk));
+    child.stderr.on('data', (chunk) => {
+      // Kept because the root (and its logs) is removed at teardown: a role that dies must say why.
+      entry.errTail = (entry.errTail + chunk.toString('utf8')).slice(-4_096);
+      stderr.write(chunk);
+    });
     child.once('exit', (code, signal) => { entry.exited = true; entry.exitCode = code ?? signal; });
     child.once('error', (error) => { entry.exited = true; entry.exitCode = String(error?.message ?? error); });
     spawned.push(entry);
@@ -1335,6 +1339,11 @@ async function main(argv = process.argv.slice(2)) {
   } catch (error) {
     if (stopping) return finishing ?? 0; // an interrupt already owns teardown and the exit code
     result.errors.push(String(error?.message ?? error));
+    if (error instanceof ProcessGoneError) {
+      for (const entry of spawned) {
+        if (entry.exited && entry.errTail.trim()) result.errors.push(`${entry.role} stderr tail:\n${entry.errTail.trim().split('\n').slice(-25).join('\n')}`);
+      }
+    }
     const code = error instanceof ProcessGoneError ? EXIT.processExited : EXIT.unverified;
     const exit = await finish(code, code === EXIT.processExited ? 'process-exited' : 'unverified');
     console.log(`${code === EXIT.processExited ? 'PROCESS-EXITED' : 'UNVERIFIED'}: ${error?.message ?? error}`);
