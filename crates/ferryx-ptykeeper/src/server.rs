@@ -1732,6 +1732,10 @@ impl Drop for PtyHandoffs<'_> {
                 Ok(_) => {}
                 // Retired while the daemon held it: nothing is left to take back.
                 Err(error) if error.code == KeeperErrorCode::UnknownSession => {}
+                // A newer attach already took it back from this connection.
+                Err(error)
+                    if error.code == KeeperErrorCode::PtyHandoffRefused
+                        && self.keeper.pty_holder(&session_id) != Some(self.holder) => {}
                 Err(error) => eprintln!(
                     "ferryx-ptykeeper: session {session_id}: PTY not taken back after its holder left: {error}"
                 ),
@@ -2746,14 +2750,18 @@ mod tests {
         // `epoch-fenced-checkpoint-v1` is the daemon's licence to stop sending the unfenced
         // `REPLAY`/`HEAD` verbs: seeing it, the client's `refuse_unfenced` turns an epoch-less read
         // into a hard error. `.omo/evidence/keeper-concurrency/REPLY-daemon-fenced-reads.md` records
-        // the audit that no such call site remains, so the flag is advertised - and it is the exact
-        // list, one element, so a stray second capability is a failure rather than a detail.
+        // the audit that no such call site remains, so the flag is advertised. `fd-handoff-v1` is
+        // the PTY handoff (`ACQUIRE_PTY`/`RELEASE_PTY`). It is the exact list, so a stray extra
+        // capability is a failure rather than a detail.
         let reply = only(&state(), &frame(Kind::Hello, 1, serde_json::json!({})));
         assert_eq!(reply.kind, Kind::HelloAck);
         assert_eq!(
             reply.payload["capabilities"],
-            serde_json::json!([crate::CAPABILITY_EPOCH_FENCED_CHECKPOINT]),
-            "the handshake advertises exactly the one capability the daemon audit covers: {:?}",
+            serde_json::json!([
+                crate::CAPABILITY_EPOCH_FENCED_CHECKPOINT,
+                crate::CAPABILITY_FD_HANDOFF
+            ]),
+            "the handshake advertises exactly the capabilities this keeper serves: {:?}",
             reply.payload
         );
     }

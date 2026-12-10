@@ -1499,8 +1499,10 @@ impl Keeper {
         let pump = match spawn_pump(
             request.session_id.clone(),
             reader,
-            Arc::clone(&replay),
-            Arc::clone(&pump_control),
+            PumpLog {
+                replay: Arc::clone(&replay),
+                control: Arc::clone(&pump_control),
+            },
             Arc::clone(&output_wakers),
             Arc::clone(&reaper),
             pump_master_fd,
@@ -1713,6 +1715,13 @@ impl Keeper {
             head: log.head(),
             writer_epoch: log.raw().writer_epoch(),
         })
+    }
+
+    /// The connection holding the session's PTY, if a daemon holds it.
+    pub fn pty_holder(&self, session_id: &str) -> Option<u64> {
+        let session = self.session(session_id).ok()?;
+        let holder = lock(&session.pty_holder);
+        *holder
     }
 
     /// Takes the PTY back from `holder` and resumes the keeper's reader (`RELEASE_PTY`, or the
@@ -2521,16 +2530,22 @@ fn set_cloexec_fd(fd: std::os::fd::RawFd) -> std::io::Result<()> {
 /// instead of being blocked behind a read that never returns, and an idle session issues no wakeup
 /// at all. That is what makes `join_pump` terminate even when a descendant still holds the slave
 /// open. A reader that exposes no descriptor keeps the bounded-poll fallback.
+/// The session's output log and the control that parks the pump writing into it.
+struct PumpLog {
+    replay: Arc<Mutex<ByteLog>>,
+    control: Arc<PumpControl>,
+}
+
 fn spawn_pump(
     session_id: String,
     mut reader: Box<dyn std::io::Read + Send>,
-    replay: Arc<Mutex<ByteLog>>,
-    control: Arc<PumpControl>,
+    log: PumpLog,
     output_wakers: Arc<OutputWakers>,
     reaper: Arc<ChildReaper>,
     master_fd: Option<i32>,
     wake: Arc<PumpWake>,
 ) -> std::io::Result<JoinHandle<()>> {
+    let PumpLog { replay, control } = log;
     #[cfg(unix)]
     if let Some(fd) = master_fd {
         set_nonblocking(fd)?;

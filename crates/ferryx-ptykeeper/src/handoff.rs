@@ -232,13 +232,15 @@ impl DirectPty {
         ];
         let millis = timeout.as_millis().min(i32::MAX as u128) as i32;
         let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, millis) };
-        if ready <= 0 {
-            return Ok(DirectRead::Idle);
-        }
-        if fds[1].revents != 0 {
+        if ready > 0 && fds[1].revents != 0 {
             return Ok(DirectRead::Stopped);
         }
-        if fds[0].revents == 0 {
+        // A keeper that took the PTY back also reads it, so this reader may never see the master
+        // readable again: the writer epoch, not a read, is what tells it that it was fenced.
+        if self.log.raw().writer_epoch() != self.writer_epoch {
+            return Ok(DirectRead::Fenced);
+        }
+        if ready <= 0 || fds[0].revents == 0 {
             return Ok(DirectRead::Idle);
         }
         let head = self.log.head();

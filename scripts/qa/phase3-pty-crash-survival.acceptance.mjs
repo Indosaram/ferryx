@@ -201,6 +201,9 @@ const KIND = Object.freeze({
   CheckpointFetchChunk: 0x0086,
   CheckpointFetchEnd: 0x0087,
   Detach: 0x0090,
+  AcquirePty: 0x00a0,
+  AcquirePtyAck: 0x00a1,
+  ReleasePty: 0x00a2,
   Error: 0x00f0,
   Shutdown: 0x00f1,
 });
