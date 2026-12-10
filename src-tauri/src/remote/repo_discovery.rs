@@ -165,7 +165,7 @@ fn canonical_text(path: &Path) -> Option<String> {
 }
 
 /// Reads a small regular file. Never opens FIFOs or devices that could block.
-fn read_marker(path: &Path) -> Option<String> {
+pub(super) fn read_marker(path: &Path) -> Option<String> {
     if !std::fs::symlink_metadata(path).ok()?.is_file() {
         return None;
     }
@@ -190,7 +190,7 @@ pub(super) fn parse_branch(head: &str) -> Option<String> {
     (!branch.is_empty() && !branch.chars().any(char::is_control)).then(|| branch.to_owned())
 }
 
-fn parse_gitdir(dir: &Path, marker: &str) -> Option<PathBuf> {
+pub(super) fn parse_gitdir(dir: &Path, marker: &str) -> Option<PathBuf> {
     let target = marker.lines().next()?.trim().strip_prefix("gitdir:")?.trim();
     if target.is_empty() || target.chars().any(char::is_control) {
         return None;
