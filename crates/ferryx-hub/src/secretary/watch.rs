@@ -362,7 +362,8 @@ pub async fn evaluate(
         },
         WatchCondition::Mail { from } => {
             let needle = format!("%{}%", from.to_lowercase());
-            let rows: Result<Vec<(Option<String>, Option<String>)>, sqlx::Error> = sqlx::query_as(
+            type Row = (Option<String>, Option<String>);
+            let rows: Result<Vec<Row>, sqlx::Error> = sqlx::query_as(
                 "SELECT author, title FROM inbox_items
                   WHERE source = 'mail' AND collected_at > ? AND LOWER(COALESCE(author,'')) LIKE ?
                   ORDER BY received_at LIMIT 5",

@@ -436,14 +436,14 @@ mod tests {
 
     #[tokio::test]
     async fn the_model_phraser_falls_back_to_the_assembled_text() {
-        struct Model(Result<String, String>);
+        struct Model(std::result::Result<String, String>);
         #[async_trait]
         impl crate::lanes::kibitzer::ModelTurn for Model {
             async fn complete(&self, _prompt: &str) -> Result<String> {
                 self.0.clone().map_err(crate::error::HubError::message)
             }
         }
-        let phrase = |answer: Result<String, String>| async move {
+        let phrase = |answer: std::result::Result<String, String>| async move {
             ModelPhraser(std::sync::Arc::new(Model(answer))).phrase("Today: nothing").await
         };
         assert_eq!(phrase(Ok(" A quiet day. ".into())).await.as_deref(), Some("A quiet day."));
