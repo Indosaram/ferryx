@@ -82,9 +82,11 @@ pub async fn hand_to_supervisor(
 }
 
 /// The contract of a handed-over goal: one requirement, the owner's instruction, built the way
-/// the app chat builds the requirements of a `submit`. Admission refuses a contract with no
-/// requirement (`GoalError::EmptyContract`), so a handover with nothing to grade is refused here
-/// instead of being admitted empty.
+/// the app chat builds the requirements of a `submit`. Its check is the one the owner states
+/// inline (`<text> | check: <spec>`), or else an explicit owner confirmation; never a prose
+/// verifier nothing runs. Admission refuses a contract with no requirement
+/// (`GoalError::EmptyContract`), so a handover with nothing to grade is refused here instead of
+/// being admitted empty.
 pub(crate) fn handover_requirements(
     instruction: &str,
 ) -> Result<Vec<ferryx_hub::goals::contract::RequirementSpec>, ferryx_hub::supervisor::admission::AdmissionError>
@@ -96,10 +98,13 @@ pub(crate) fn handover_requirements(
             message: "a handover needs the owner's instruction: it is the requirement the goal is graded against".into(),
         });
     }
-    Ok(vec![ferryx_hub::supervisor::app_work::requirement_spec(
-        0,
-        instruction,
-    )])
+    let requirement = ferryx_hub::supervisor::app_work::handover_requirement(instruction).map_err(
+        |rejection| AdmissionError::Refused {
+            code: ferryx_hub::supervisor::app_work::SUPERVISOR_CHECK_INVALID,
+            message: rejection.message,
+        },
+    )?;
+    Ok(vec![requirement])
 }
 
 async fn hand_over(
@@ -1079,7 +1084,6 @@ pub(crate) mod tests {
         let stalled = |n: u32| {
             let mut s = outage_session();
             s.session_ref = SessionRef::new("mac-2", &format!("card{n}"));
-            s.state_source = "provider".into();
             s.state_since_ms = Some(START_MS - 600_000);
             s.screen_changed_at_ms = Some(START_MS - 600_000);
             s
@@ -1091,10 +1095,18 @@ pub(crate) mod tests {
             Arc::new(FixedFleet { sessions: (1..=4).map(stalled).collect() }),
             clock.clone(),
         );
+        // The typed clock starts at first sight: the quiet stream stalls after the threshold, is
+        // restarted once, stays quiet and stalls again, which opens the card.
         scheduler.tick().await;
-        clock.advance(400_000);
-        scheduler.tick().await;
-        let cards = autonomy.escalation_source().pending().await.unwrap();
+        let mut cards = Vec::new();
+        for _ in 0..60 {
+            clock.advance(30_000);
+            scheduler.tick().await;
+            cards = autonomy.escalation_source().pending().await.unwrap();
+            if cards.len() == 4 {
+                break;
+            }
+        }
         assert_eq!(cards.len(), 4, "{cards:?}");
         let hub = ferryx_hub::Hub::with_policy(
             pool,
@@ -1197,10 +1209,14 @@ pub(crate) mod tests {
         let requirement = &contract.requirements[0];
         assert_eq!(requirement.id, "r1");
         assert_eq!(requirement.text, instruction.trim());
+        // Nothing in the instruction is a check Ferryx runs: the owner confirms it, explicitly.
         assert_eq!(
-            requirement.verifier,
-            format!("independent verification that: {}", instruction.trim())
+            ferryx_hub::lanes::checks::stored_check(&requirement.verifier),
+            Some(ferryx_hub::lanes::signals::DoneSignal::OwnerConfirms {
+                question: format!("Is this done: {}?", instruction.trim()),
+            })
         );
+        assert!(!requirement.verifier.contains("independent verification"));
         // The pane is observed, not typed into: no dispatch is left to send.
         let ready = ferryx_hub::supervisor::dispatches_of(&pool, &admission.receipt.goal_id)
             .await
@@ -1276,14 +1292,9 @@ pub(crate) mod tests {
     struct ScriptedControl {
         stops: std::sync::Mutex<Vec<String>>,
         sends: std::sync::Mutex<Vec<(String, String)>>,
-        fresh: std::sync::Mutex<String>,
     }
 
     impl ScriptedControl {
-        fn outage(&self) {
-            self.fresh.lock().unwrap().push_str("API Error: 502 Bad Gateway\n");
-        }
-
         fn stops(&self) -> Vec<String> {
             self.stops.lock().unwrap().clone()
         }
@@ -1307,7 +1318,7 @@ pub(crate) mod tests {
             Ok(None)
         }
         async fn read_tail(&self, _: &SessionRef, _: usize) -> ferryx_hub::error::Result<String> {
-            Ok(format!("working on the relay\n{}", self.fresh.lock().unwrap()))
+            Err(ferryx_hub::error::HubError::message("recovery never reads a screen tail"))
         }
     }
 
@@ -1323,7 +1334,30 @@ pub(crate) mod tests {
         }
     }
 
-    /// A Claude Code session on another computer that is working through a proxy outage.
+    /// A fleet whose sessions report typed agent events: each `report` is one new typed event
+    /// carrying the agent's own fault report (`health`).
+    struct TypedFleet {
+        sessions: std::sync::Mutex<Vec<FleetSession>>,
+    }
+
+    impl TypedFleet {
+        fn report(&self, health: Option<ferryx_hub::supervisor::panel_contract::HealthKind>) {
+            for session in self.sessions.lock().unwrap().iter_mut() {
+                session.event_sequence = session.event_sequence.map(|seq| seq + 1);
+                session.health = health.clone();
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ferryx_hub::meta::mhc_supervisor::FleetSource for TypedFleet {
+        async fn list(&self) -> ferryx_hub::error::Result<Vec<FleetSession>> {
+            Ok(self.sessions.lock().unwrap().clone())
+        }
+    }
+
+    /// A Claude Code session on another computer, working, with a typed agent-event stream
+    /// (recovery acts only on typed sessions).
     fn outage_session() -> FleetSession {
         FleetSession {
             session_ref: SessionRef::new("mac-2", "s9"),
@@ -1333,10 +1367,10 @@ pub(crate) mod tests {
             cwd: "/nonexistent/recovery-test".into(),
             agent: "claude".into(),
             state: "working".into(),
-            state_source: "screen".into(),
+            state_source: "provider".into(),
             screen_readable: true,
-            event_sequence: None,
-            event_is_snapshot: false,
+            event_sequence: Some(1),
+            event_is_snapshot: true,
             state_since_ms: Some(START_MS),
             screen_changed_at_ms: Some(START_MS),
             pending_prompt: None,
@@ -1371,14 +1405,13 @@ pub(crate) mod tests {
         let autonomy = Autonomy::open(pool, Arc::new(NoControl), Arc::new(Silent)).await.unwrap();
         let control = Arc::new(ScriptedControl::default());
         let clock = Arc::new(FakeClock::new(START_MS));
-        let scheduler = build_recovery(
-            &autonomy,
-            control.clone(),
-            Arc::new(FixedFleet { sessions: vec![outage_session()] }),
-            clock.clone(),
-        );
+        let fleet = Arc::new(TypedFleet { sessions: std::sync::Mutex::new(vec![outage_session()]) });
+        let scheduler = build_recovery(&autonomy, control.clone(), fleet.clone(), clock.clone());
         scheduler.tick().await;
-        control.outage();
+        // The agent's own typed report of the proxy outage.
+        fleet.report(Some(ferryx_hub::supervisor::panel_contract::HealthKind::UpstreamError {
+            status: Some(502),
+        }));
         RecoveryFixture { autonomy, scheduler, control, clock }
     }
 
