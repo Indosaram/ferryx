@@ -158,11 +158,13 @@ impl TerminalOutputHub {
             status: status_tx,
             budget: Arc::clone(&budget),
         });
+        // One slice for the range walk; resizes keep their O(1) ring eviction.
+        hub.resize_ledger.make_contiguous();
         let build = || {
             let controls = charge(&budget, MACHINE_CONTROL_BYTES)?;
             let (history, history_ranges, history_start_sequence, history_end_sequence, gap) = hub
                 .buffer
-                .snapshot_after_ranges(after_sequence, &hub.resize_ledger);
+                .snapshot_after_ranges(after_sequence, hub.resize_ledger.as_slices().0);
             let gap = gap.or_else(|| {
                 hub.replay_gap.clone().filter(|gap| {
                     after_sequence.is_none_or(|after| after < gap.available_from_sequence - 1)

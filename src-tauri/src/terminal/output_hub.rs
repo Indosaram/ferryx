@@ -861,7 +861,9 @@ pub struct SessionHub {
     pub(crate) buffer: BoundedBuffer,
     pub(crate) sender: broadcast::Sender<OutputChunk>,
     pub(crate) raw_sender: broadcast::Sender<Vec<u8>>,
-    pub(crate) resize_ledger: Vec<ResizePoint>,
+    /// Ring of resize boundaries: at capacity the oldest point is popped off the front in O(1)
+    /// instead of shifting the whole ledger on every resize.
+    pub(crate) resize_ledger: VecDeque<ResizePoint>,
     /// The first size this session was ever seen at. Unlike `resize_ledger`, which evicts its
     /// oldest boundary at capacity, this survives for the session's lifetime, so desktop
     /// restoration still has a baseline after thousands of phone resizes.
@@ -888,7 +890,7 @@ impl SessionHub {
             chunks: self.buffer.chunks.iter().cloned().collect(),
             next_sequence: self.buffer.next_sequence,
             bracketed_paste_enabled: self.buffer.bracketed_paste_enabled,
-            resize_ledger: self.resize_ledger.clone(),
+            resize_ledger: self.resize_ledger.iter().cloned().collect(),
             initial_size: self.initial_size,
             replay_gap: self.replay_gap.clone(),
             gap_floor: self.buffer.gap_floor,
@@ -941,7 +943,7 @@ impl SessionHub {
         &self.buffer
     }
 
-    pub fn resize_ledger(&self) -> &[ResizePoint] {
+    pub fn resize_ledger(&self) -> &VecDeque<ResizePoint> {
         &self.resize_ledger
     }
 
@@ -1685,7 +1687,7 @@ impl TerminalOutputHub {
             buffer: BoundedBuffer::with_retention(self.capacity, retention),
             sender: tx,
             raw_sender: raw_tx,
-            resize_ledger: Vec::new(),
+            resize_ledger: VecDeque::new(),
             initial_size: None,
             replay_gap: None,
             history_incomplete: false,
@@ -1851,7 +1853,7 @@ impl TerminalOutputHub {
             hub.initial_size = Some((cols, rows));
         }
         if hub.resize_ledger.is_empty() {
-            hub.resize_ledger.push(ResizePoint {
+            hub.resize_ledger.push_back(ResizePoint {
                 sequence: 0,
                 cols,
                 rows,
@@ -1884,9 +1886,9 @@ impl TerminalOutputHub {
         let sequence = hub.buffer.allocate_sequence();
         hub.buffer.retained.seal();
         if hub.resize_ledger.len() >= RESIZE_LEDGER_CAPACITY {
-            hub.resize_ledger.remove(0);
+            hub.resize_ledger.pop_front();
         }
-        hub.resize_ledger.push(ResizePoint {
+        hub.resize_ledger.push_back(ResizePoint {
             sequence,
             cols,
             rows,
@@ -1986,10 +1988,12 @@ impl TerminalOutputHub {
         // 1. Subscribe FIRST in the critical section
         let rx = hub.sender.subscribe();
         hub.subscribed = true;
-        // 2. Snapshot within the same critical section
+        // 2. Snapshot within the same critical section. The ledger is rotated into one slice
+        // here, on attach, so resizes keep their O(1) ring eviction.
+        hub.resize_ledger.make_contiguous();
         let (history, history_segments, history_start_sequence, history_end_sequence, gap) = hub
             .buffer
-            .snapshot_after_ranges(after_sequence, &hub.resize_ledger);
+            .snapshot_after_ranges(after_sequence, hub.resize_ledger.as_slices().0);
         let gap = gap.or_else(|| {
             hub.replay_gap.clone().filter(|gap| {
                 after_sequence.is_some_and(|after| after < gap.available_from_sequence - 1)
@@ -2246,7 +2250,7 @@ impl TerminalOutputHub {
             buffer,
             sender: tx,
             raw_sender: raw_tx,
-            resize_ledger: snapshot.resize_ledger,
+            resize_ledger: snapshot.resize_ledger.into(),
             initial_size,
             history_incomplete: snapshot.history_incomplete,
             replay_gap,
@@ -2958,6 +2962,33 @@ mod tests {
             Some((132, 43)),
             "a successor must inherit the baseline, not the evicted ledger head"
         );
+    }
+
+    /// At capacity the ledger is a wrapped ring; an attach must still walk it oldest-first, so the
+    /// snapshot it exports and the ranges it serves stay in sequence order.
+    #[tokio::test]
+    async fn wrapped_resize_ledger_stays_ordered_for_attach_and_export() {
+        let hub = TerminalOutputHub::new(24);
+        let session_id = "wrapped-resize-ledger";
+        let _rx = hub.register_session(session_id);
+        hub.record_initial_size(session_id, 80, 24);
+        let mut last = 0;
+        for step in 0..RESIZE_LEDGER_CAPACITY + 7 {
+            last = hub.record_resize(session_id, 81 + (step % 5) as u16, 25).unwrap();
+            hub.publish(session_id, b"x".to_vec());
+        }
+        let (attachment, ranges) = hub
+            .subscribe_with_sequence_ranges(session_id, None)
+            .expect("attach");
+        drop(attachment);
+        assert!(ranges.windows(2).all(|pair| pair[0].end <= pair[1].start));
+        let snapshot = hub.export_session_state(session_id).expect("snapshot");
+        assert_eq!(snapshot.resize_ledger.len(), RESIZE_LEDGER_CAPACITY);
+        assert_eq!(snapshot.resize_ledger.last().map(|point| point.sequence), Some(last));
+        assert!(snapshot
+            .resize_ledger
+            .windows(2)
+            .all(|pair| pair[0].sequence < pair[1].sequence));
     }
 
     #[tokio::test]

@@ -1956,6 +1956,10 @@ pub fn get_transport_token_path() -> PathBuf {
 /// Length of every generated transport token.
 #[cfg(not(unix))]
 const TRANSPORT_TOKEN_LEN: usize = 48;
+/// Capacity a connection keeps in its request line and response buffers between requests. One
+/// large frame (a paste, a big snapshot) must not pin its peak allocation for the connection's
+/// whole life; ordinary frames still reuse the buffers without reallocating.
+const CONNECTION_BUFFER_RETAIN: usize = 64 * 1024;
 
 /// One per-boot bearer token, drawn from the crate's CSPRNG.
 #[cfg(not(unix))]
@@ -4712,7 +4716,7 @@ impl DaemonServer {
             spawn_lock: Arc::new(tokio::sync::Mutex::new(())),
             spawn_claims: SpawnClaims::new(),
             spawn_prune_pending: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            split_admission: Mutex::new(HashMap::new()),
+            split_admission: Default::default(),
             machine_controllers: tokio::sync::Mutex::new(HashMap::new()),
             machine_lifecycles: Arc::new(Mutex::new(HashMap::new())),
             remote_persistence_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -8048,6 +8052,7 @@ impl DaemonServer {
         let (read_half, mut write_half) = tokio::io::split(stream);
         let mut reader = BufReader::new(read_half);
         let mut line = String::new();
+        let mut response_buf = Vec::new();
         let mut abort_rx = self.handover_manager.subscribe_client_abort();
         // Set once the connection has presented this boot's transport token. Unix inherits the
         // socket's ownership boundary and never needs the check.
@@ -8091,6 +8096,7 @@ impl DaemonServer {
                         transport_authenticated = true;
                     }
                     line.clear();
+                    line.shrink_to(CONNECTION_BUFFER_RETAIN);
                     let should_check_retirement = matches!(
                         req.as_ref(),
                         Ok(DaemonRequest::Close { .. }) | Ok(DaemonRequest::Hibernate { .. }) | Ok(DaemonRequest::CommitHandover { .. })
@@ -10907,9 +10913,12 @@ impl DaemonServer {
                 Err(e) => daemon_error(format!("Malformed request: {e}"),),
             };
 
-            let mut resp_json = serde_json::to_string(&resp).unwrap();
-            resp_json.push('\n');
-            if write_half.write_all(resp_json.as_bytes()).await.is_err() {
+            response_buf.clear();
+            serde_json::to_writer(&mut response_buf, &resp).unwrap();
+            response_buf.push(b'\n');
+            let written = write_half.write_all(&response_buf).await;
+            response_buf.shrink_to(CONNECTION_BUFFER_RETAIN);
+            if written.is_err() {
                 break;
             }
             let _ = write_half.flush().await;

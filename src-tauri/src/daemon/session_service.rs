@@ -836,6 +836,76 @@ impl Drop for MachineSocketLease {
     }
 }
 
+/// Per-workspace admission gates, taken by local splits and local spawns before their worktree
+/// gate. An entry lives only while a create or spawn holds or waits on its gate: the last
+/// [`SplitGate`] to drop removes it, so a daemon that spawns in many workspaces does not keep one
+/// mutex per workspace it has ever seen.
+#[derive(Default)]
+pub(crate) struct SplitAdmission {
+    gates: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+}
+
+impl SplitAdmission {
+    pub(crate) fn gate(&self, workspace: &str) -> SplitGate {
+        let gate = Arc::clone(
+            self.gates
+                .lock()
+                .entry(workspace.into())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        );
+        SplitGate { gates: Arc::clone(&self.gates), workspace: workspace.into(), gate }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.gates.lock().len()
+    }
+}
+
+/// One create's or spawn's handle on its workspace gate, whether it holds the lock, waits for it
+/// or gave up.
+pub(crate) struct SplitGate {
+    gates: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    workspace: String,
+    gate: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// A held workspace gate that can move into a blocking spawn worker. The lock guard is declared
+/// first so it drops (and gives up its clone of the gate) before the handle checks for eviction.
+pub(crate) struct OwnedSplitGuard {
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    _gate: SplitGate,
+}
+
+impl SplitGate {
+    pub(crate) async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.gate.lock().await
+    }
+
+    /// Waits for the gate untimed, like the global spawn lock it replaces.
+    pub(crate) async fn lock_owned(self) -> OwnedSplitGuard {
+        let guard = Arc::clone(&self.gate).lock_owned().await;
+        OwnedSplitGuard { _guard: guard, _gate: self }
+    }
+}
+
+impl Drop for SplitGate {
+    fn drop(&mut self) {
+        let mut gates = self.gates.lock();
+        // Every handle is cloned under this map lock; the only other clone, an owned lock guard's,
+        // is dropped before its handle. So two means the map and this handle, and no other create
+        // or spawn holds or waits on the gate; a guard still alive only delays the removal to the
+        // last handle.
+        if Arc::strong_count(&self.gate) == 2
+            && gates
+                .get(&self.workspace)
+                .is_some_and(|gate| Arc::ptr_eq(gate, &self.gate))
+        {
+            gates.remove(&self.workspace);
+        }
+    }
+}
+
 /// Headless session authority; owns metadata, claims and spawn idempotency.
 /// Holds no server/gateway or AppHandle. Handover is weak to avoid a callback cycle.
 pub struct DaemonSessionService {
@@ -848,7 +918,7 @@ pub struct DaemonSessionService {
     pub(super) handover_manager: Weak<super::handover::HandoverManager>,
     pub(super) remote_event_tx: broadcast::Sender<DaemonRemoteEvent>,
     pub(super) spawn_idempotency_cache: Arc<Mutex<HashMap<String, SpawnCacheEntry>>>,
-    pub(super) split_admission: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub(super) split_admission: SplitAdmission,
     /// Held by machine and SSH spawns for their whole life and by every other spawn only for
     /// its idempotency replay and claim (`docs/perf/spawn-lock.md`).
     pub(super) spawn_lock: Arc<tokio::sync::Mutex<()>>,
@@ -1186,16 +1256,6 @@ impl DaemonSessionService {
         self.split_root().join(format!("{:x}", Sha256::digest(workspace.as_bytes())))
     }
 
-    /// The admission gate a workspace's local spawns and splits take, in that order before its
-    /// worktree gate.
-    fn workspace_admission(&self, workspace: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.split_admission
-            .lock()
-            .entry(workspace.into())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
-    }
-
     pub(crate) async fn create_split(
         &self, request_id: &str, workspace: &str, options: SpawnOptions,
         envelope: crate::daemon::protocol::LocalSplitEnvelope, current_epoch: u64,
@@ -1208,10 +1268,10 @@ impl DaemonSessionService {
         if crate::ssh::projects::is_remote(workspace) {
             return Err(crate::ipc::IpcError::internal("Local split cannot target an SSH workspace"));
         }
-        let gate = self.workspace_admission(workspace);
+        let gate = self.split_admission.gate(workspace);
         let deadline = tokio::time::Instant::now() + Duration::from_millis(
             envelope.remaining_ms.min(crate::daemon::protocol::STAGE_CREATE_OR_STATUS_MAX_MS));
-        let _guard = tokio::time::timeout_at(deadline, gate.lock_owned()).await
+        let _guard = tokio::time::timeout_at(deadline, gate.lock()).await
             .map_err(|_| crate::ipc::IpcError::internal("Local split admission budget exhausted"))?;
         let fingerprint = serde_json::to_string(&(workspace, &worktree, &cwd, cols, rows, &shell))
             .map_err(crate::ipc::IpcError::internal)?;
@@ -3605,7 +3665,7 @@ impl DaemonSessionService {
         // the global lock it replaces; the spawn's own budgets start once it is admitted. A local
         // split already holds this gate for its whole create.
         let admission = if machine.is_none() && remote.is_none() && !local_split {
-            Some(self.workspace_admission(workspace_id).lock_owned().await)
+            Some(self.split_admission.gate(workspace_id).lock_owned().await)
         } else {
             None
         };
@@ -5277,6 +5337,37 @@ fn keeper_describe_ok(
 mod tests {
     use super::*;
 
+    /// Held, contended, timed-out and abandoned gates all leave the map empty once their creates
+    /// are done; a gate another create still waits on survives the holder's release.
+    #[tokio::test]
+    async fn split_admission_evicts_each_gate_after_its_last_create() {
+        let admission = SplitAdmission::default();
+        for cycle in 0..1_000 {
+            let workspace = format!("ws-{}", cycle % 3);
+            let holder = admission.gate(&workspace);
+            let waiter = admission.gate(&workspace);
+            let held = holder.lock().await;
+            assert!(
+                tokio::time::timeout(Duration::ZERO, waiter.lock()).await.is_err(),
+                "the gate admits one create at a time"
+            );
+            if cycle % 2 == 0 {
+                drop(waiter);
+                drop(held);
+                drop(holder);
+            } else {
+                drop(held);
+                drop(holder);
+                assert_eq!(admission.len(), 1, "a waiting create keeps its gate");
+                drop(waiter.lock().await);
+                drop(waiter);
+            }
+            assert_eq!(admission.len(), 0);
+        }
+        drop(admission.gate("never-locked"));
+        assert_eq!(admission.len(), 0);
+    }
+
     #[test]
     fn remote_snapshot_lock_creates_missing_parents_and_names_failed_paths() {
         let dir = tempfile::tempdir().unwrap();
@@ -5393,6 +5484,7 @@ mod tests {
             .expect_err("a reused request identity with different parameters must be rejected");
 
         assert_eq!(error.code, crate::ipc::error::IpcErrorCode::SpawnRequestConflict);
+        assert_eq!(service.split_admission.len(), 0, "a finished create must release its gate");
     }
 
     /// The paired describe branch must report the proxy actor's own incarnation, because the
