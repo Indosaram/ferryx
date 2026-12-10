@@ -3598,7 +3598,18 @@ impl DaemonSessionService {
                 probe("sessionBeforeSpawnGate");
             }
         }
-        let _spawn_guard = if LOCAL_SPLIT_SPAWN.try_with(|_| ()).is_ok() {
+        let local_split = LOCAL_SPLIT_SPAWN.try_with(|_| ()).is_ok();
+        // A local spawn is admitted per workspace before it touches the global lock or a claim,
+        // in the same order a local split takes (split_admission -> spawn_lock -> claim): a claim
+        // holder then never waits for admission, so no claim wait can close a cycle. Untimed, like
+        // the global lock it replaces; the spawn's own budgets start once it is admitted. A local
+        // split already holds this gate for its whole create.
+        let admission = if machine.is_none() && remote.is_none() && !local_split {
+            Some(self.workspace_admission(workspace_id).lock_owned().await)
+        } else {
+            None
+        };
+        let _spawn_guard = if local_split {
             None
         } else if let Some(machine) = &machine {
             Some(tokio::time::timeout_at(
@@ -3671,13 +3682,17 @@ impl DaemonSessionService {
         // its session (or fail) and replays again, so one request never yields two sessions.
         let claim_keys =
             SpawnClaimKeys::new(client_request_id, requested_session_id.clone(), startup.as_ref());
-        let claim_deadline = tokio::time::Instant::from_std(
-            LOCAL_SPLIT_SPAWN
-                .try_with(|deadline| (*deadline).into_std())
-                .ok()
-                .or_else(|| machine.as_ref().map(|machine| machine.deadline))
-                .unwrap_or_else(|| now + LOCAL_SPAWN_GATE_BUDGET),
-        );
+        // Splits and machine spawns wait within their own deadline. Every other spawn waits as
+        // long as the claim holder runs, which its own budgets bound, exactly as it used to wait
+        // on the global lock.
+        let claim_deadline = LOCAL_SPLIT_SPAWN
+            .try_with(|deadline| *deadline)
+            .ok()
+            .or_else(|| {
+                machine
+                    .as_ref()
+                    .map(|machine| tokio::time::Instant::from_std(machine.deadline))
+            });
         let request_claim = loop {
             let mut released = {
                 let mut inflight = self.spawn_claims.inflight.lock();
@@ -3729,9 +3744,16 @@ impl DaemonSessionService {
             // A local spawn does not keep the global lock while it waits for another spawn.
             let relock = machine.is_none() && remote.is_none() && _spawn_guard.take().is_some();
             // The sender lives as long as `self`, so `changed` only ends on a release.
-            let _ = tokio::time::timeout_at(claim_deadline, released.changed())
-                .await
-                .map_err(|_| SpawnError::Other("TIMEOUT".into()))?;
+            match claim_deadline {
+                Some(deadline) => {
+                    let _ = tokio::time::timeout_at(deadline, released.changed())
+                        .await
+                        .map_err(|_| SpawnError::Other("TIMEOUT".into()))?;
+                }
+                None => {
+                    let _ = released.changed().await;
+                }
+            }
             if relock {
                 _spawn_guard = Some(Arc::clone(&self.spawn_lock).lock_owned().await);
             }
@@ -3814,19 +3836,6 @@ impl DaemonSessionService {
         // The PTY is spawned with the login-shell PATH, which the daemon resolves at boot; wait
         // for it here rather than on a blocking worker that holds the workspace gate.
         crate::ipc::agents::await_search_paths(SEARCH_PATHS_WAIT).await;
-        let admission = if machine.is_none() && LOCAL_SPLIT_SPAWN.try_with(|_| ()).is_err() {
-            // A local split already holds this gate for its whole create.
-            Some(
-                tokio::time::timeout(
-                    LOCAL_SPAWN_GATE_BUDGET,
-                    self.workspace_admission(workspace_id).lock_owned(),
-                )
-                .await
-                .map_err(|_| SpawnError::Other("TIMEOUT".into()))?,
-            )
-        } else {
-            None
-        };
         let workspace_service = Arc::clone(&self.workspace_service);
         let terminal_service = Arc::clone(&self.terminal_service);
         let vault = Arc::clone(&self.vault);
@@ -5658,6 +5667,161 @@ mod tests {
         assert!(failed.load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(server.terminal_service.list_sessions(), vec![retried.clone()]);
         close_all(&server, &[retried]).await;
+    }
+
+    /// Counts forks and makes each one take `delay`.
+    #[cfg(unix)]
+    fn counting_hook(delay: Duration) -> (LocalSpawnHook, Arc<std::sync::atomic::AtomicUsize>) {
+        let forks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&forks);
+        let hook: LocalSpawnHook = Arc::new(move |_: &str| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(delay);
+            Ok(())
+        });
+        (hook, forks)
+    }
+
+    // A restore into one workspace queues on its admission gate for as long as the queue takes;
+    // 48 forks of 250 ms are 12 s, past every per-spawn budget, and none of them may time out.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_long_restore_into_one_workspace_queues_without_timing_out() {
+        let (hook, forks) = counting_hook(Duration::from_millis(250));
+        let (server, _repos) = spawn_admission_server(1, hook).await;
+        let spawns: Vec<_> = (0..48)
+            .map(|index| {
+                let server = Arc::clone(&server);
+                tokio::spawn(async move {
+                    server
+                        .handle_spawn(&format!("restore-{index}"), "admission-0", shell_options(), None, None)
+                        .await
+                })
+            })
+            .collect();
+        let (mut sessions, mut errors) = (Vec::new(), Vec::new());
+        for spawn in spawns {
+            match spawn.await.unwrap() {
+                Ok(session_id) => sessions.push(session_id),
+                Err(error) => errors.push(error.to_string()),
+            }
+        }
+        close_all(&server, &sessions).await;
+        assert!(errors.is_empty(), "{} of 48 spawns failed: {:?}", errors.len(), errors.first());
+        assert_eq!(forks.load(std::sync::atomic::Ordering::SeqCst), 48);
+        assert_eq!(server.spawn_claims.in_flight(), 0);
+    }
+
+    // The same request id sent into four workspaces at once: the claim makes the three late ones
+    // wait for the first to publish, so they are refused as a reused id instead of forking.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_request_in_flight_in_another_workspace_is_never_forked_twice() {
+        let (hook, forks) = counting_hook(Duration::from_millis(200));
+        let (server, _repos) = spawn_admission_server(4, hook).await;
+        let spawns: Vec<_> = (0..4)
+            .map(|index| {
+                let server = Arc::clone(&server);
+                tokio::spawn(async move {
+                    server
+                        .handle_spawn("cross-workspace", &format!("admission-{index}"), shell_options(), None, None)
+                        .await
+                })
+            })
+            .collect();
+        let (mut sessions, mut errors) = (Vec::new(), Vec::new());
+        for spawn in spawns {
+            match spawn.await.unwrap() {
+                Ok(session_id) => sessions.push(session_id),
+                Err(error) => errors.push(error.to_string()),
+            }
+        }
+        close_all(&server, &sessions).await;
+        assert_eq!(sessions.len(), 1, "exactly one workspace gets the request: {errors:?}");
+        assert_eq!(errors.len(), 3);
+        assert!(errors.iter().all(|error| error.contains(SPAWN_REQUEST_REUSED)), "{errors:?}");
+        assert_eq!(forks.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(server.spawn_claims.in_flight(), 0);
+    }
+
+    // Different requests asking for one session id, in four workspaces at once: one owns it, the
+    // others wait for its claim and are then refused, and only one PTY is forked.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_requested_session_id_in_flight_is_owned_by_one_spawn() {
+        let (hook, forks) = counting_hook(Duration::from_millis(200));
+        let (server, _repos) = spawn_admission_server(4, hook).await;
+        let requested = uuid::Uuid::new_v4().to_string();
+        let spawns: Vec<_> = (0..8)
+            .map(|index| {
+                let server = Arc::clone(&server);
+                let requested = requested.clone();
+                tokio::spawn(async move {
+                    server
+                        .handle_spawn_requested(
+                            &format!("requested-{index}"),
+                            &format!("admission-{}", index % 4),
+                            shell_options(),
+                            None,
+                            Some(requested),
+                            None,
+                        )
+                        .await
+                })
+            })
+            .collect();
+        let (mut sessions, mut errors) = (Vec::new(), Vec::new());
+        for spawn in spawns {
+            match spawn.await.unwrap() {
+                Ok(session_id) => sessions.push(session_id),
+                Err(error) => errors.push(error),
+            }
+        }
+        close_all(&server, &sessions).await;
+        assert_eq!(sessions, vec![requested.clone()]);
+        assert_eq!(errors.len(), 7);
+        assert!(
+            errors.iter().all(|error| matches!(
+                error,
+                SpawnError::Structured(error) if error.code == crate::ipc::IpcErrorCode::SessionIdConflict
+            )),
+            "{errors:?}"
+        );
+        assert_eq!(forks.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(server.spawn_claims.in_flight(), 0);
+    }
+
+    #[test]
+    fn spawn_claims_collide_on_request_requested_id_and_conversation() {
+        let conversation = |agent: &str, id: &str, mode: Option<crate::daemon::protocol::ContinueMode>| {
+            let provider_session = crate::daemon::protocol::AgentProviderSession {
+                launcher: None,
+                key: AgentProviderSessionKey::SessionId,
+                id: id.into(),
+                transcript_path: None,
+            };
+            match mode {
+                None => TerminalStartup::AgentResume { agent_type: agent.into(), provider_session },
+                Some(mode) => TerminalStartup::AgentContinue { agent_type: agent.into(), provider_session, mode },
+            }
+        };
+        let keys = |request: &str, requested: Option<&str>, startup: Option<TerminalStartup>| {
+            SpawnClaimKeys::new(request, requested.map(str::to_string), startup.as_ref())
+        };
+        let plain = keys("r1", None, None);
+        assert!(plain.collides(&keys("r1", None, None)));
+        assert!(!plain.collides(&keys("r2", None, None)), "no requested id or conversation in common");
+        assert!(keys("r1", Some("s"), None).collides(&keys("r2", Some("s"), None)));
+        assert!(!keys("r1", Some("s"), None).collides(&keys("r2", Some("t"), None)));
+        let resume = keys("r1", None, Some(conversation("Claude", " c1 ", None)));
+        // A resume and a continue of one conversation reserve the same conversation.
+        assert!(resume.collides(&keys(
+            "r2",
+            None,
+            Some(conversation("claude", "c1", Some(crate::daemon::protocol::ContinueMode::Fork)))
+        )));
+        assert!(!resume.collides(&keys("r2", None, Some(conversation("claude", "c2", None)))));
+        assert!(!resume.collides(&keys("r2", None, Some(conversation("codex", "c1", None)))));
     }
 
     #[test]

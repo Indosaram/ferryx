@@ -16,7 +16,14 @@ other. Restoring a window full of panes paid the sum of all forks.
 
 ## What holds them now
 
-- **Spawn claims (`SpawnClaims`).** Under `spawn_lock` (or, for a local split, the claim table's
+- **Per-workspace admission.** A local spawn first takes the workspace's `split_admission` gate,
+  the same one a local split holds for its whole create, and keeps it until its session is
+  published or the spawn failed. The wait is untimed, as the global lock's was; the spawn's own
+  budgets (worktree gate, catalog gate) start only once it is admitted, so a long restore into one
+  workspace queues instead of timing out. Inside the worker it takes the workspace's worktree gate;
+  the catalog `mutation_gate` is held only while the spawn resolves its target, not across the fork.
+  Spawns into different workspaces fork in parallel; spawns into one workspace stay ordered.
+- **Spawn claims (`SpawnClaims`).** Then, under `spawn_lock` (or, for a local split, the claim table's
   own mutex alone) a spawn replays the idempotency cache and the `client_request_id` index of
   `session_metadata`, and otherwise inserts a claim naming its request id, its requested session
   id and its agent conversation. A spawn whose keys collide with a claim in flight waits for that
@@ -24,18 +31,21 @@ other. Restoring a window full of panes paid the sum of all forks.
   session. The claim moves into the blocking spawn worker and is dropped only after the session's
   cache entry and metadata are published, or after the spawn failed. A failed spawn therefore
   releases its claim and a retry starts clean.
-- **Per-workspace admission.** A local spawn then takes the workspace's `split_admission` gate
-  (the same one a local split holds) and, inside the worker, the workspace's worktree gate. The
-  catalog `mutation_gate` is held only while the spawn resolves its target, not across the fork.
-  Spawns into different workspaces fork in parallel; spawns into one workspace stay ordered.
 - **Global lock, unchanged.** Machine spawns and SSH spawns keep `spawn_lock` for their whole
   life, so machine capacity, `reconcile -> begin -> commit_spawn` and the `journal -> inner` lock
   order are exactly what they were. `close_machine` and `handle_unregister_workspace` still take
   it; unregister also waits for in-flight local spawns through the worktree gate, which every
   workspace mutation takes first.
 
-Lock order: `split_admission` -> worktree gate -> `mutation_gate`; `spawn_lock` -> claim table.
-A local spawn never holds `spawn_lock` while it waits for a workspace gate.
+Lock order, for every spawn: `split_admission` -> `spawn_lock` -> claim table, then in the worker
+worktree gate -> `mutation_gate`. A local split holds `split_admission` across its claim wait, and a
+local spawn holds it across its claim wait too; machine and SSH spawns take no admission gate. A
+claim holder never waits for `split_admission` (it took it before claiming, or needs none), so a
+claim wait cannot close a cycle. A local spawn gives up `spawn_lock` while it waits for a claim and
+takes it back afterwards; it holds no claim at that point.
+
+Claim waits: a split or machine spawn waits within its own deadline. Any other spawn waits until
+the claim holder releases, which the holder's own budgets bound.
 
 ## Ownership pruning
 
