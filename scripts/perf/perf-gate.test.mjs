@@ -5,7 +5,7 @@ import path from 'node:path';
 
 import net from 'node:net';
 
-import { GuardError, connectJsonLines, daemonEndpoint, makeLayout, stageSoakDaemon } from '../lib/perf-fixture.mjs';
+import { CURSOR_POSITION_QUERY, GuardError, connectJsonLines, cursorQueryScanner, daemonEndpoint, makeLayout, stageSoakDaemon } from '../lib/perf-fixture.mjs';
 import {
   defaultBin,
   guiPanesHeld,
@@ -286,5 +286,17 @@ describe('daemon endpoints', () => {
     } finally {
       server.close();
     }
+  });
+});
+
+describe('cursor position queries', () => {
+  test('a query is counted once, also when it is split across chunks', () => {
+    const scan = cursorQueryScanner();
+    // The only bytes a maho-win ConPTY pane produced before it was answered.
+    expect(scan(Buffer.from('G1s2bg==', 'base64'))).toBe(1);
+    expect(scan(Buffer.from('prompt> \x1b['))).toBe(0);
+    expect(scan(Buffer.from('6nxx'))).toBe(1);
+    expect(scan(Buffer.from(`${CURSOR_POSITION_QUERY}a${CURSOR_POSITION_QUERY}`))).toBe(2);
+    expect(scan(Buffer.from('x'.repeat(4096)))).toBe(0);
   });
 });

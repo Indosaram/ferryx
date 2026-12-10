@@ -807,6 +807,31 @@ export function outputCommand(bytes, platform = process.platform) {
   return `head -c ${count} /dev/zero | tr '\\000' x`;
 }
 
+/**
+ * A pane's cursor position query (DSR 6, `ESC [ 6 n`) and the report a terminal answers it with.
+ * On Windows portable-pty starts `conhost --headless --inheritcursor`, which sends the query once
+ * and prints nothing more until it is answered - a GUI pane's terminal answers, a harness that only
+ * counts bytes never did. maho-win probe (base 229fbc47a, pwsh.exe panes from both the daemon and the
+ * remote helper): the only bytes a pane produced in 19 s and three typed commands were `ESC[6n`.
+ */
+export const CURSOR_POSITION_QUERY = '\x1b[6n';
+export const CURSOR_POSITION_REPORT = '\x1b[1;1R';
+
+/**
+ * Counts cursor position queries in one pane's output stream, chunk by chunk; a query split across
+ * two chunks is counted once, when it completes.
+ */
+export function cursorQueryScanner() {
+  let tail = '';
+  return (bytes) => {
+    const text = tail + Buffer.from(bytes).toString('latin1');
+    let count = 0;
+    for (let at = text.indexOf(CURSOR_POSITION_QUERY); at !== -1; at = text.indexOf(CURSOR_POSITION_QUERY, at + CURSOR_POSITION_QUERY.length)) count += 1;
+    tail = text.slice(-(CURSOR_POSITION_QUERY.length - 1));
+    return count;
+  };
+}
+
 // ---------------------------------------------------------------------------------------------
 // daemon startup and workload helpers shared by the harnesses
 // ---------------------------------------------------------------------------------------------

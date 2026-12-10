@@ -50,6 +50,9 @@
 //              return from the helper - never write acks. Fewer than 90% of the requested bytes is
 //              unverified (exit 4). Windows panes are PowerShell, so the workload is
 //              `[Console]::Out.Write('x' * B)` there and `head -c B /dev/zero | tr` elsewhere.
+//              Outside the gui scenario the reader answers a pane's cursor position query
+//              (ESC[6n) as a terminal would: a Windows ConPTY pane prints nothing until it is
+//              answered. output.cursorReports counts the answers.
 //   tunnelSidecarWrites  changes of <data>/ssh_tunnel_runtimes.json (mtime, inode or size) per tick.
 // Every sampler subprocess has a deadline (--sampler-timeout-ms, 3000): a hung `ps`/`footprint`
 // yields a null observation and is counted in `samplerTimeouts`, it never stalls the run.
@@ -134,6 +137,8 @@ import {
   stageSoakDaemon,
   writeOutputCommand,
   outputCommand,
+  CURSOR_POSITION_REPORT,
+  cursorQueryScanner,
 } from '../lib/perf-fixture.mjs';
 import {
   DEFAULT_MAX_REGRESS_PCT,
@@ -1023,7 +1028,10 @@ async function main(argv = process.argv.slice(2)) {
   // Output the workload really produced, counted where a GUI would see it: bytes of every
   // `output` frame a daemon subscriber receives, or of every chunk the helper's `pty.read`
   // returns. Write acknowledgements prove only that a command was typed.
-  const observed = { bytes: 0, gaps: 0, readerErrors: 0 };
+  const observed = { bytes: 0, gaps: 0, readerErrors: 0, cursorReports: 0 };
+  // The GUI is the terminal in the gui scenario and answers its panes itself.
+  const answersCursor = options.scenario !== 'gui';
+  const cursorReport = Buffer.from(CURSOR_POSITION_REPORT, 'utf8').toString('base64');
   try {
     // ---- processes -------------------------------------------------------------------------
     if (options.scenario === 'helper') {
@@ -1074,6 +1082,7 @@ async function main(argv = process.argv.slice(2)) {
         for (const target of targets) {
           const reader = await connectFramed(endpoint.address);
           connections.push(reader);
+          const cursorQueries = cursorQueryScanner();
           (async () => {
             let cursor = '0';
             while (!stopping) {
@@ -1084,7 +1093,18 @@ async function main(argv = process.argv.slice(2)) {
                 if (!stopping) observed.readerErrors += 1;
                 return;
               }
-              for (const chunk of page?.chunks ?? []) observed.bytes += Buffer.from(chunk.data ?? '', 'base64').length;
+              for (const chunk of page?.chunks ?? []) {
+                const bytes = Buffer.from(chunk.data ?? '', 'base64');
+                observed.bytes += bytes.length;
+                for (let query = cursorQueries(bytes); answersCursor && query > 0; query -= 1) {
+                  try {
+                    await helperCall(control, endpoint.token, 'pty.write', { target, data: cursorReport });
+                    observed.cursorReports += 1;
+                  } catch {
+                    if (!stopping) observed.readerErrors += 1;
+                  }
+                }
+              }
               if (page?.gap) observed.gaps += 1;
               cursor = String(page?.cursor ?? cursor);
             }
@@ -1153,10 +1173,22 @@ async function main(argv = process.argv.slice(2)) {
         // An attach turns its connection into that one session's output stream (server.rs
         // pump_session_stream), so each session gets its own subscriber, as each GUI pane does.
         for (const sessionId of sessionIds) {
+          const cursorQueries = cursorQueryScanner();
+          const answerQueries = (bytes) => {
+            for (let query = cursorQueries(bytes); answersCursor && query > 0; query -= 1) {
+              data.call({ type: 'write', sessionId, data: cursorReport }).then(
+                (reply) => { if (reply?.type === 'writeOk') observed.cursorReports += 1; else observed.readerErrors += 1; },
+                () => { if (!stopping) observed.readerErrors += 1; },
+              );
+            }
+          };
           const subscriber = await connectJsonLines(daemonEndpoint(layout, 'data', platform), 15_000, 30_000, (frame) => {
             if (frame.sessionId !== undefined && frame.sessionId !== sessionId) return;
-            if (frame.type === 'output') observed.bytes += Buffer.from(frame.data ?? '', 'base64').length;
-            else if (frame.type === 'replayGap' || frame.type === 'gap') observed.gaps += 1;
+            if (frame.type === 'output') {
+              const bytes = Buffer.from(frame.data ?? '', 'base64');
+              observed.bytes += bytes.length;
+              answerQueries(bytes);
+            } else if (frame.type === 'replayGap' || frame.type === 'gap') observed.gaps += 1;
           });
           connections.push(subscriber);
           await handshakeWith(subscriber, daemonEntry.child.pid);
@@ -1164,6 +1196,8 @@ async function main(argv = process.argv.slice(2)) {
           if (attached?.type !== 'attachOk') {
             throw new UnverifiedError('OUTPUT_SUBSCRIBE_FAILED', `attach ${sessionId}: ${JSON.stringify(attached).slice(0, 300)}`);
           }
+          // A query the pane sent before this attach is in the replayed history.
+          answerQueries(Buffer.from(attached.history ?? '', 'base64'));
         }
       }
 
@@ -1299,6 +1333,7 @@ async function main(argv = process.argv.slice(2)) {
       observedBytes: result.outBytes,
       gaps: windowEnd.gaps - windowStart.gaps,
       readerErrors: observed.readerErrors,
+      cursorReports: observed.cursorReports,
     };
     result.childWatch = {};
     for (const [role, state] of roles) {
