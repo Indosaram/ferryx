@@ -1129,12 +1129,13 @@ async function main(argv = process.argv.slice(2)) {
         for (const sessionId of sessionIds) {
           const subscriber = await connectJsonLines(layout.daemonSocket, 15_000, 30_000, (frame) => {
             if (frame.sessionId !== undefined && frame.sessionId !== sessionId) return;
-            if (frame.type === 'output') observed.bytes += Buffer.from(frame.data ?? '', 'base64').length;
+            if (frame.type === 'output') observed.bytes += frame.byteLength ?? Buffer.from(frame.data ?? '', 'base64').length;
             else if (frame.type === 'replayGap' || frame.type === 'gap') observed.gaps += 1;
           });
           connections.push(subscriber);
           await handshakeWith(subscriber, daemonEntry.child.pid);
-          const attached = await subscriber.call({ type: 'attach', sessionId, afterSequence: 0 });
+          // As the GUI does: ask for binary frames; a daemon without binaryStreamV1 answers JSON.
+          const attached = await subscriber.call({ type: 'attach', sessionId, afterSequence: 0, binaryOutput: true });
           if (attached?.type !== 'attachOk') {
             throw new UnverifiedError('OUTPUT_SUBSCRIBE_FAILED', `attach ${sessionId}: ${JSON.stringify(attached).slice(0, 300)}`);
           }
