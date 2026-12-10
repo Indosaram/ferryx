@@ -2,7 +2,7 @@ import { Bot, FolderGit2 } from "lucide-react";
 import type { ReactNode } from "react";
 
 import { cn } from "../../lib/cn";
-import { buildPanelView } from "../../lib/supervisorPanel/model";
+import { buildPanelView, needsYouCount } from "../../lib/supervisorPanel/model";
 import { PhoneSupervisorHome, type PhoneSupervisorHomeProps } from "../supervisorPanel/PhoneSupervisorHome";
 import type { PhoneDestination } from "./usePhoneNavigation";
 import { PullToRefreshContext } from "./usePullToRefresh";
@@ -19,7 +19,7 @@ export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, onRe
   const refresh = onRefresh ? () => onRefresh(destination) : undefined;
   const badgeCount =
     panel.state.kind === "ready" && !panel.state.snapshot.setupRequired
-      ? buildPanelView(panel.state.snapshot, { nowMs: panel.now }).decisions.length
+      ? needsYouCount(buildPanelView(panel.state.snapshot, { nowMs: panel.now }))
       : 0;
 
   return (

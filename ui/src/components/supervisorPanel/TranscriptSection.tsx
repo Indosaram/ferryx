@@ -19,6 +19,10 @@ const LINK =
 export interface TranscriptSectionProps extends TouchProps {
   messages: readonly TranscriptMessage[];
   onExport: () => Promise<ExportResult>;
+  /** The screen already names the conversation (the phone's own Conversation screen). */
+  hideHeading?: boolean;
+  /** Rows shown; a whole screen shows more than the panel's few. */
+  limit?: number;
 }
 
 function Row({ message, touch, onOpenReport }: { message: TranscriptMessage; touch?: boolean; onOpenReport: () => void }) {
@@ -53,11 +57,11 @@ function Row({ message, touch, onOpenReport }: { message: TranscriptMessage; tou
  * The stored owner/supervisor conversation, newest rows last: your prompts, the supervisor's
  * Reply rows and its long reports (opened in the Viewer). "Export transcript" saves every stored row.
  */
-export function TranscriptSection({ messages, touch, onExport }: TranscriptSectionProps) {
+export function TranscriptSection({ messages, touch, onExport, hideHeading, limit = TRANSCRIPT_ROWS_SHOWN }: TranscriptSectionProps) {
   const [viewing, setViewing] = useState<TranscriptMessage | null>(null);
   const [exporting, setExporting] = useState(false);
   const [status, setStatus] = useState<{ ok: boolean; text: string } | null>(null);
-  const shown = messages.slice(-TRANSCRIPT_ROWS_SHOWN);
+  const shown = messages.slice(-limit);
 
   const exportNow = async () => {
     if (exporting) return;
@@ -70,7 +74,8 @@ export function TranscriptSection({ messages, touch, onExport }: TranscriptSecti
   return (
     <section aria-label="Conversation" data-testid="supervisor-transcript" className={cn('flex flex-col gap-2', touch ? 'text-sm' : 'text-xs')}>
       <div className="flex items-center gap-1.5">
-        <h2 className="flex-1 font-medium text-muted-foreground">Conversation</h2>
+        <h2 className={cn('flex-1 font-medium text-muted-foreground', hideHeading && 'sr-only')}>Conversation</h2>
+        {hideHeading ? <span className="flex-1" /> : null}
         <button
           type="button"
           disabled={exporting}

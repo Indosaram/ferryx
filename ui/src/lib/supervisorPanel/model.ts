@@ -3,6 +3,7 @@
 // `buildPanelView` derives the sections the panel renders. No I/O, no clocks:
 // callers pass `nowMs`.
 import { groupOf, type AttentionGroup } from "../attentionGroup";
+import { elapsedLabel } from "./timeFormat";
 import type {
   ActionEntry,
   ActionKind,
@@ -18,7 +19,6 @@ import type {
   StandingRule,
 } from "./contract";
 
-const MINUTE_MS = 60_000;
 const DEFAULT_STALL_THRESHOLD_SECS = 300;
 const LOG_COLLAPSED_COUNT = 2;
 
@@ -250,6 +250,14 @@ export function applyPanelEvent(
 // ---------------------------------------------------------------------------
 // Selectors
 
+/**
+ * The one "needs you" number every surface shows (headers, tab and rail badges, section
+ * counts): decision cards plus waiting or failed sessions no card covers.
+ */
+export function needsYouCount(view: Pick<PanelView, "decisions" | "waitingCount">): number {
+  return view.decisions.length + view.waitingCount;
+}
+
 export function formatStatusLine(decisionCount: number, waitingCount = 0, judging = 0): string {
   if (decisionCount > 0) {
     const noun = decisionCount === 1 ? "decision" : "decisions";
@@ -265,10 +273,7 @@ export function formatStatusLine(decisionCount: number, waitingCount = 0, judgin
   return "Nothing needs you.";
 }
 
-function formatMinutes(ms: number): string {
-  const minutes = Math.max(1, Math.floor(ms / MINUTE_MS));
-  return minutes < 120 ? `${minutes} min` : `${Math.floor(minutes / 60)} h`;
-}
+const formatMinutes = elapsedLabel;
 
 export function validateEscalation(escalation: Escalation): string | null {
   const index: unknown = escalation.recommendedIndex;
