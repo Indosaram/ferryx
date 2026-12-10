@@ -3074,6 +3074,7 @@ dependencies = [
  "ferryx-browser-import",
  "ferryx-hub",
  "ferryx-mail",
+ "ferryx-ptykeeper",
  "ferryx-rd-app",
  "ferryx-rd-decode",
  "ferryx-rd-host",
@@ -3296,6 +3297,18 @@ dependencies = [
  "thiserror 2.0.20",
  "tokio",
  "urlencoding",
+ "uuid",
+]
+
+[[package]]
+name = "ferryx-ptykeeper"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "portable-pty",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
  "uuid",
 ]
 
