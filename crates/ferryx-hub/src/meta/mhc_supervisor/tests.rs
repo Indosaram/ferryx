@@ -2919,6 +2919,32 @@ fn a_correct_call_is_parsed_and_its_payload_is_closed() {
     }
 }
 
+/// The model's recommendation for an owner question is a typed work action: a question id, a
+/// 1-based option and its reason; a zero option or a missing id is refused.
+#[test]
+fn a_recommend_option_call_is_parsed_and_validated() {
+    assert_eq!(
+        parse_work_call(&json!({"action": "recommend_option", "payload": {
+            "questionId": " q-1 ", "optionIndex": 2, "reason": "it has the failing test"}}))
+        .unwrap(),
+        WorkToolCall::RecommendOption {
+            question_id: "q-1".into(),
+            option_index: 2,
+            reason: "it has the failing test".into()
+        }
+    );
+    for payload in [
+        json!({"questionId": "q-1", "optionIndex": 0, "reason": "x"}),
+        json!({"questionId": " ", "optionIndex": 1, "reason": "x"}),
+        json!({"optionIndex": 1, "reason": "x"}),
+        json!({"questionId": "q-1", "optionIndex": 1, "reason": "x", "extra": true}),
+    ] {
+        let rejection =
+            parse_work_call(&json!({"action": "recommend_option", "payload": payload})).unwrap_err();
+        assert_eq!(rejection.code, "SUPERVISOR_WORK_INVALID", "{payload}");
+    }
+}
+
 /// Plan todo 15 review: the contract the sessions read matches what the launched engine can do.
 /// The pinned engine's capabilities leave the follow-up rule out (it has no tool that sends
 /// `correct`); an engine advertising the capability gets the rule at its handshake, before the

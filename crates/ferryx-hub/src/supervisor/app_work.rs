@@ -1540,6 +1540,29 @@ impl WorkToolHandler for AppWorkTools {
                     WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string())
                 })
             }
+            WorkToolCall::RecommendOption {
+                question_id,
+                option_index,
+                reason,
+            } => {
+                // Only the owner's own live turn recommends: a hub event never asks him.
+                turn_actor(&self.channel, &owner, turn).ok_or_else(no_turn)?;
+                let (shown, now) = super::questions::recommend(
+                    &self.pool,
+                    &owner,
+                    &question_id,
+                    option_index,
+                    &reason,
+                )
+                .await
+                .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?;
+                if let Some(generation) = turn {
+                    if let Some(live) = registry().live.get_mut(&generation) {
+                        super::questions::show_recommendation(&mut live.outcomes, &shown, &now);
+                    }
+                }
+                Ok(json!({ "questionId": question_id, "recommended": option_index, "question": now }))
+            }
             WorkToolCall::Correct { goal_id, text } => {
                 // Only the owner's own live turn corrects: a hub event or a forwarded message
                 // was refused above.

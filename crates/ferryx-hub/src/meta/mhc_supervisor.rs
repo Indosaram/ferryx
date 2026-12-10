@@ -445,6 +445,15 @@ pub enum WorkToolCall {
     StopSession {
         session_ref: SessionRef,
     },
+    /// The model's recommendation for an owner question this conversation asked (a submit that
+    /// needed a project or host choice): `option_index` is the 1-based option as the owner reads
+    /// the list and `reason` one line saying why. The hub validates both; without this call a
+    /// question recommends nothing.
+    RecommendOption {
+        question_id: String,
+        option_index: usize,
+        reason: String,
+    },
 }
 
 /// A work-tool call with the scope the hub resolved for the calling conversation. Actor,
@@ -561,6 +570,14 @@ struct StopPayload {
     session_ref: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RecommendPayload {
+    question_id: String,
+    option_index: usize,
+    reason: String,
+}
+
 pub(crate) fn parse_work_call(data: &Value) -> Result<WorkToolCall, WorkToolRejection> {
     let payload = data.get("payload").cloned().unwrap_or(Value::Null);
     let invalid = |error: serde_json::Error| {
@@ -624,6 +641,20 @@ pub(crate) fn parse_work_call(data: &Value) -> Result<WorkToolCall, WorkToolReje
             let payload: StopPayload = serde_json::from_value(payload).map_err(invalid)?;
             Ok(WorkToolCall::StopSession {
                 session_ref: session_ref(&payload.session_ref)?,
+            })
+        }
+        Some("recommend_option") => {
+            let payload: RecommendPayload = serde_json::from_value(payload).map_err(invalid)?;
+            if payload.question_id.trim().is_empty() || payload.option_index == 0 {
+                return Err(WorkToolRejection::new(
+                    "SUPERVISOR_WORK_INVALID",
+                    "recommend_option needs a questionId and a 1-based optionIndex",
+                ));
+            }
+            Ok(WorkToolCall::RecommendOption {
+                question_id: payload.question_id.trim().to_owned(),
+                option_index: payload.option_index,
+                reason: payload.reason,
             })
         }
         _ => Err(WorkToolRejection::new(
@@ -767,7 +798,8 @@ impl SessionTools {
             }
             WorkToolCall::Submit { .. }
             | WorkToolCall::Status { .. }
-            | WorkToolCall::Correct { .. } => Err(
+            | WorkToolCall::Correct { .. }
+            | WorkToolCall::RecommendOption { .. } => Err(
                 WorkToolRejection::new("SUPERVISOR_WORK_INVALID", "not a session tool"),
             ),
         }

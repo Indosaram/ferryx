@@ -419,6 +419,7 @@ pub async fn apply_dispatch(
     profiles: &super::router::ProfileRouter,
     control: &dyn crate::agent_control::AgentControl,
 ) -> Result<DiscordDispatch> {
+    super::discord_supervisor::observe_ready(frame);
     let parsed = handle_dispatch(frame)?;
     match &parsed {
         DiscordDispatch::Inbound(inbound) => {
@@ -436,6 +437,29 @@ pub async fn apply_dispatch(
                     )
                     .await
                 {
+                    return Ok(parsed);
+                }
+            }
+            // The owner's message is the supervisor's once the unified intake is open: his DM,
+            // a bound channel or thread, a mention of the bot, or (with an answer and an
+            // obligation) a message a profile addresses to a lane pane. Everything else, and
+            // every other author, keeps the routing below.
+            if !owner_id.trim().is_empty() && inbound.user_id == owner_id {
+                let message = super::discord_supervisor::OwnerMessage {
+                    inbound,
+                    facts: super::discord_supervisor::MessageFacts::of(frame),
+                    profiles,
+                    meta_session_id,
+                    control,
+                };
+                let handled = super::discord_supervisor::handle(
+                    pool,
+                    message,
+                    &super::telegram::Engine::Installed,
+                    true,
+                )
+                .await;
+                if handled != super::discord_supervisor::Handled::Legacy {
                     return Ok(parsed);
                 }
             }
@@ -862,6 +886,44 @@ pub async fn publish_posted(
     {
         let _ = (session, text);
         Ok(None)
+    }
+}
+
+/// Adds (or removes) the bot's `emoji` reaction on `message_id` in `channel`: the read receipt
+/// of an owner message and its done mark. Best effort; nothing waits for it.
+pub async fn react(channel: &str, message_id: &str, emoji: &str, add: bool) {
+    #[cfg(feature = "hub-discord")]
+    {
+        if !crate::holder::is_holder_now() {
+            return;
+        }
+        let Some(token) = bot_token() else {
+            return;
+        };
+        let encoded: String = emoji
+            .bytes()
+            .map(|byte| format!("%{byte:02X}"))
+            .collect();
+        let url = format!(
+            "https://discord.com/api/v10/channels/{channel}/messages/{message_id}/reactions/{encoded}/@me"
+        );
+        let client = reqwest::Client::new();
+        let request = if add { client.put(url) } else { client.delete(url) };
+        match request
+            .header("Authorization", format!("Bot {token}"))
+            .header("Content-Length", "0")
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .await
+        {
+            Ok(response) if response.status().is_success() => {}
+            Ok(response) => tracing::debug!(status = %response.status(), "discord reaction was refused"),
+            Err(error) => tracing::debug!(error = %error.without_url(), "discord reaction failed"),
+        }
+    }
+    #[cfg(not(feature = "hub-discord"))]
+    {
+        let _ = (channel, message_id, emoji, add);
     }
 }
 
