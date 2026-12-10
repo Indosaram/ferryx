@@ -75,6 +75,7 @@ const {
   PROJECTS_STORAGE_KEY,
   SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY,
   SIDEBAR_OPEN_STORAGE_KEY,
+  SIDEBAR_WORKTREE_ORDER_STORAGE_KEY,
 } = await import("./lib/storageKeys");
 
 const native = {
@@ -550,6 +551,17 @@ vi.mock("./components/ui/sonner", async (importOriginal) => ({
 }));
 
 const defaultStoreState = JSON.parse(JSON.stringify(workspace.storeState));
+
+/** The fixture's worktrees in the order the store lists them. */
+const FIXTURE_ROW_ORDER = ["/repo/main", "/repo/feature", "/repo/bugfix", "/repo/docs"];
+
+/**
+ * Cmd+1..9 number rows in the sidebar's rendered order, and undragged rows render in path order.
+ * Tests that address worktrees by their store index pin the sidebar order to the listed order.
+ */
+function pinSidebarRowOrder(order: Record<string, readonly string[]>) {
+  localStorage.setItem(SIDEBAR_WORKTREE_ORDER_STORAGE_KEY, JSON.stringify(order));
+}
 
 function seedSidebarBrowserTab(workspaceId: string) {
   setWorkspaceSnapshot(workspaceId, {
@@ -1097,6 +1109,7 @@ describe("App project workspace flow", () => {
   });
 
   it("selects a tabless workspace row through Cmd+digit", async () => {
+    pinSidebarRowOrder({ default: FIXTURE_ROW_ORDER });
     localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([{ workspaceId: "default", repoRoot: "/repo", gitRoot: "/repo" }]));
     localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, "default");
     localStorage.setItem(SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY, JSON.stringify([]));
@@ -1110,6 +1123,7 @@ describe("App project workspace flow", () => {
   });
 
   it("keeps Cmd+N indices stable for tabless background worktrees", async () => {
+    pinSidebarRowOrder({ default: FIXTURE_ROW_ORDER });
     localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([{ workspaceId: "default", repoRoot: "/repo", gitRoot: "/repo" }]));
     localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, "default");
     localStorage.setItem(SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY, JSON.stringify([]));
@@ -2877,6 +2891,7 @@ describe("App project workspace flow", () => {
     const betaFeature = { path: "/repo/beta-feature", branch: "refs/heads/orca/beta/feature" };
     const betaDocs = { path: "/repo/beta-docs", branch: "refs/heads/orca/beta/docs" };
     workspace.storeState.worktrees.push(betaFeature, betaDocs);
+    pinSidebarRowOrder({ alpha: FIXTURE_ROW_ORDER, beta: [betaFeature.path, betaDocs.path] });
     workspace.storeState.worktreeLayouts = {
       "/repo/feature": createLayoutState([{ id: "tab-feature", label: "feature", sessionId: "sess-2" }]),
       "/repo/bugfix": createLayoutState([{ id: "tab-bugfix", label: "bugfix", sessionId: "sess-3" }]),
@@ -2937,6 +2952,7 @@ describe("App project workspace flow", () => {
     // attributes it to beta. Branch-only logic hands it to the active project.
     const betaRoot = { path: "/repos/beta/nested", branch: null };
     workspace.storeState.worktrees.push(betaRoot);
+    pinSidebarRowOrder({ alpha: FIXTURE_ROW_ORDER });
 
     try {
       render(<App />);
@@ -2965,6 +2981,7 @@ describe("App project workspace flow", () => {
   });
 
   it("selects a worktree when macOS forwards Cmd+N through the native key monitor", async () => {
+    pinSidebarRowOrder({ "orca-lite": FIXTURE_ROW_ORDER });
     localStorage.setItem(
       PROJECTS_STORAGE_KEY,
       JSON.stringify([{ workspaceId: "orca-lite", repoRoot: "/repo", gitRoot: "/repo" }]),
@@ -3175,6 +3192,7 @@ describe("App project workspace flow", () => {
   });
 
   it("navigates workspaces with Cmd+1..4 and terminal tabs with Ctrl+1..4 ignoring out-of-range keys", async () => {
+    pinSidebarRowOrder({ default: FIXTURE_ROW_ORDER });
     native.registerProject.mockResolvedValue({ workspaceId: "default", repoRoot: "." });
     workspace.storeState.worktreeLayouts = {
       "/repo/feature": createLayoutState([{ id: "tab-feature", label: "feature", sessionId: "sess-2" }]),

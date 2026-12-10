@@ -128,7 +128,7 @@ type MatrixScenario = {
   readonly expectedKeys: readonly string[];
 };
 
-function projectAppGlobalAttention(scenario: MatrixScenario) {
+function projectAppGlobalAttention(scenario: Omit<MatrixScenario, "expectedKeys">) {
   const { nowMs, snapshot, workspaces, peerWindows = [] } = scenario;
   for (const peer of peerWindows) {
     const peerLocalItems = selectUnifiedInboxItems({
