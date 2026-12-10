@@ -1810,6 +1810,20 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
                 }
                 _ => {}
             }
+            // The GUI watchdog paces its heartbeat by window visibility and focus.
+            if window_registry::is_app_window_label(window.label())
+                && matches!(
+                    event,
+                    tauri::WindowEvent::Focused(_)
+                        | tauri::WindowEvent::Moved(_)
+                        | tauri::WindowEvent::Resized(_)
+                        | tauri::WindowEvent::Destroyed
+                )
+            {
+                if let Some(watchdog) = window.try_state::<crate::watchdog::WatchdogHandle>() {
+                    watchdog.observe_windows(window.app_handle());
+                }
+            }
             // A move, resize or scale change may land the window on another monitor.
             if matches!(
                 event,
