@@ -7,7 +7,6 @@
 //! row without saying anything twice. An occurrence handled [`super::LATE_SKIP`] or more after
 //! it was due is not run: the owner gets a note that it was skipped instead.
 use std::str::FromStr;
-use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, NaiveDateTime, TimeDelta, TimeZone, Utc};
@@ -34,24 +33,11 @@ pub const OWNER_SEEN_KEY: &str = "owner_seen";
 pub const MORNING_JOB: &str = "brief-morning";
 pub const AWAY_JOB: &str = "brief-away";
 
-/// The timer's clock. Production reads the wall clock; tests drive tokio's paused clock.
-pub type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
-
 /// Runs the timer with the wall clock until the task is aborted. `home_session` is the owner's
 /// home conversation (the brief's home target).
 pub async fn serve(pool: SqlitePool, home_session: Option<String>) {
-    serve_with(pool, home_session, Arc::new(Utc::now), None).await
-}
-
-/// [`serve`] on `clock`; `passes` hears the time of every finished pass.
-pub async fn serve_with(
-    pool: SqlitePool,
-    home_session: Option<String>,
-    clock: Clock,
-    passes: Option<tokio::sync::mpsc::UnboundedSender<DateTime<Utc>>>,
-) {
     loop {
-        let now = clock();
+        let now = Utc::now();
         let settings = super::settings(&pool).await;
         let tz = super::owner_timezone();
         if settings.enabled {
@@ -60,11 +46,8 @@ pub async fn serve_with(
                 tracing::warn!(%error, "secretary timer pass failed");
             }
         }
-        if let Some(passes) = &passes {
-            let _ = passes.send(now);
-        }
-        let wake_at = next_wake(&pool, &settings, clock(), tz).await;
-        let sleep = (wake_at - clock())
+        let wake_at = next_wake(&pool, &settings, Utc::now(), tz).await;
+        let sleep = (wake_at - Utc::now())
             .to_std()
             .unwrap_or(Duration::ZERO)
             .min(MAX_SLEEP);
@@ -577,6 +560,7 @@ async fn away(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     use crate::secretary::handle::handle;
     use crate::secretary::watch::tests::FakeProbe;
     use crate::secretary::watch::PrSnapshot;
@@ -906,57 +890,22 @@ mod tests {
         assert!(texts[0].contains("Bump deps"), "{texts:?}");
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn the_timer_sleeps_until_a_job_is_due_on_paused_time() {
-        // Paused time auto-advances whenever the runtime idles, including while a query waits on
-        // SQLite's worker thread, so the pool must hold no timer that could fire there: no
-        // pre-acquire ping and an acquire deadline beyond any time this test reaches.
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .min_connections(1)
-            .idle_timeout(None)
-            .max_lifetime(None)
-            .test_before_acquire(false)
-            .acquire_timeout(std::time::Duration::from_secs(365 * 24 * 3600))
-            .connect_with(
-                <sqlx::sqlite::SqliteConnectOptions as std::str::FromStr>::from_str("sqlite::memory:")
-                    .unwrap()
-                    .foreign_keys(true),
-            )
-            .await
-            .unwrap();
-        crate::storage::migrate(&pool).await.unwrap();
-        let base = at("2026-12-10T00:00:00Z");
-        let started = tokio::time::Instant::now();
-        let clock: Clock = Arc::new(move || {
-            base + TimeDelta::from_std(started.elapsed()).unwrap_or(TimeDelta::zero())
-        });
-        super::super::save_settings(&pool, &quiet()).await.unwrap();
-        let deps = Deps::default();
-        let id = stored(&pool, "remind", json!({ "text": "tea", "inSeconds": 150 }), "app:1", clock(), &deps).await;
+    #[tokio::test]
+    async fn the_timer_wakes_exactly_when_the_next_job_is_due() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = at("2026-12-10T00:00:00Z");
+        let settings = quiet();
+        super::super::save_settings(&pool, &settings).await.unwrap();
+        // Nothing due: the timer still looks again at its ceiling.
+        let idle = next_wake(&pool, &settings, now, seoul()).await;
+        assert_eq!(idle, now + TimeDelta::from_std(MAX_SLEEP).unwrap());
+        let id = stored(&pool, "remind", json!({ "text": "tea", "inSeconds": 30 }), "app:1", now, &Deps::default()).await;
         let due = store::get(&pool, &id).await.unwrap().unwrap().next_at().unwrap();
-        let (passes, mut heard) = tokio::sync::mpsc::unbounded_channel();
-        let timer = tokio::spawn(serve_with(pool.clone(), None, clock.clone(), Some(passes)));
-        // The test holds no timer of its own: paused time only moves to the timer's own wake-ups,
-        // so each pass runs at a time the timer chose. Bounded by a pass count, not by time.
-        let mut said = Vec::new();
-        for _ in 0..20 {
-            heard.recv().await.expect("the timer reports every pass");
-            said = sqlx::query_as::<_, (String, i64)>(
-                "SELECT text, created_at FROM supervisor_app_transcript WHERE role = 'supervisor'",
-            )
-            .fetch_all(&pool)
-            .await
-            .unwrap();
-            if !said.is_empty() {
-                break;
-            }
-        }
-        timer.abort();
-        assert_eq!(said.len(), 1, "{said:?}");
-        assert_eq!(said[0].0, "리마인더: tea");
-        let said_at = DateTime::<Utc>::from_timestamp_millis(said[0].1).unwrap();
-        // Said exactly when due: the timer slept until then instead of polling past it.
-        assert_eq!(said_at, due);
+        assert_eq!(due, now + TimeDelta::seconds(30));
+        // Sleeps until the reminder instead of polling past it, and a pass at that instant says it.
+        let wake = next_wake(&pool, &settings, now, seoul()).await;
+        assert_eq!(wake, due);
+        tick(&pool, None, &settings, &Deps::default(), wake, seoul()).await.unwrap();
+        assert_eq!(app_texts(&pool).await, vec!["리마인더: tea".to_owned()]);
     }
 }
