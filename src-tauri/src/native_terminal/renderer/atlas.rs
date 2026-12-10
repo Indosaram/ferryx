@@ -3,13 +3,48 @@
 use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::font_manager::FontManager;
 use super::rasterizer::{rasterize_glyph_with_scale, RasterizedGlyph};
 use super::types::{GlyphAtlasStats, RendererConfig};
 use crate::native_terminal::error::NativeTerminalError;
 use crate::native_terminal::snapshot::CellText;
 
 const BASE_DIMENSION: u32 = 1024;
+/// Mask texel (R8) plus color texel (RGBA8).
+const BYTES_PER_ATLAS_TEXEL: usize = 1 + 4;
+
+/// Generations are unique across every atlas in the process, so a row cache that moves to a
+/// different shared atlas can never mistake that atlas's UVs for the ones it cached.
+fn next_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Everything a rasterized glyph depends on besides its [`GlyphKey`]. Renderers whose keys
+/// are equal produce byte-identical rasters, so they share one atlas.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct GlyphAtlasKey {
+    font_family: String,
+    font_size_bits: u32,
+    cell_width_px: u32,
+    cell_height_px: u32,
+    scale_factor_bits: u32,
+}
+
+impl GlyphAtlasKey {
+    pub fn for_config(config: &RendererConfig) -> Self {
+        let fonts = FontManager::global();
+        Self {
+            font_family: fonts.font_family().to_owned(),
+            font_size_bits: fonts.font_size().to_bits(),
+            cell_width_px: config.cell_width_px,
+            cell_height_px: config.cell_height_px,
+            scale_factor_bits: config.device_scale_factor.to_bits(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct GlyphKey {
@@ -189,12 +224,10 @@ pub struct GlyphAtlas {
     pub fail_after_insertions: Option<usize>,
 }
 
-fn expand_alpha_to_rgba(alpha: &[u8], scratch: &mut Vec<u8>) {
+/// The glyph shader reads only mask coverage, which a subpixel raster keeps in its alpha byte.
+fn subpixel_coverage_to_r8(rgba: &[u8], scratch: &mut Vec<u8>) {
     scratch.clear();
-    scratch.reserve(alpha.len() * 4);
-    for &a in alpha {
-        scratch.extend_from_slice(&[a, a, a, a]);
-    }
+    scratch.extend(rgba.chunks_exact(4).map(|texel| texel[3]));
 }
 
 impl GlyphAtlas {
@@ -216,7 +249,7 @@ impl GlyphAtlas {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format: wgpu::TextureFormat::R8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         };
@@ -224,6 +257,7 @@ impl GlyphAtlas {
         let mask_view = mask_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let color_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Ferryx Glyph Atlas Color Texture"),
+            format: wgpu::TextureFormat::Rgba8Unorm,
             ..descriptor
         });
         let color_view = color_texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -241,7 +275,7 @@ impl GlyphAtlas {
             color_texture,
             color_view,
             sampler,
-            generation: 0,
+            generation: next_generation(),
             entries: HashMap::new(),
             shelf: Shelf::default(),
             dimension,
@@ -324,13 +358,13 @@ impl GlyphAtlas {
             .place(width, height, self.dimension)
             .ok_or(NativeTerminalError::LimitExceeded)?;
         let is_color = rasterized.is_color();
-        let (texture, bytes) = match rasterized {
-            RasterizedGlyph::Alpha(alpha) => {
-                expand_alpha_to_rgba(alpha, &mut self.upload_scratch);
-                (&self.mask_texture, self.upload_scratch.as_slice())
+        let (texture, bytes, bytes_per_texel) = match rasterized {
+            RasterizedGlyph::Alpha(alpha) => (&self.mask_texture, alpha.as_slice(), 1),
+            RasterizedGlyph::Subpixel(bytes) => {
+                subpixel_coverage_to_r8(bytes, &mut self.upload_scratch);
+                (&self.mask_texture, self.upload_scratch.as_slice(), 1)
             }
-            RasterizedGlyph::Subpixel(bytes) => (&self.mask_texture, bytes.as_slice()),
-            RasterizedGlyph::Color(bytes) => (&self.color_texture, bytes.as_slice()),
+            RasterizedGlyph::Color(bytes) => (&self.color_texture, bytes.as_slice(), 4),
         };
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
@@ -342,7 +376,7 @@ impl GlyphAtlas {
             bytes,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(width * 4),
+                bytes_per_row: Some(width * bytes_per_texel),
                 rows_per_image: Some(height),
             },
             wgpu::Extent3d {
@@ -371,7 +405,7 @@ impl GlyphAtlas {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.shelf = Shelf::default();
-        self.generation = self.generation.wrapping_add(1);
+        self.generation = next_generation();
     }
 
     pub fn stats(&self, config: &RendererConfig) -> GlyphAtlasStats {
@@ -384,13 +418,68 @@ impl GlyphAtlas {
             .saturating_mul(maximum.saturating_add(1) / (config.cell_width_px as usize + 1));
         GlyphAtlasStats {
             entry_count: self.entries.len(),
-            allocated_bytes: dimension * dimension * 8 + self.entries.len() * pair_bytes,
+            allocated_bytes: dimension * dimension * BYTES_PER_ATLAS_TEXEL
+                + self.entries.len() * pair_bytes,
             max_capacity_bytes: maximum
                 .saturating_mul(maximum)
-                .saturating_mul(8)
+                .saturating_mul(BYTES_PER_ATLAS_TEXEL)
                 .saturating_add(max_entries.saturating_mul(pair_bytes)),
         }
     }
+}
+
+/// One atlas shared by every renderer with the same [`GlyphAtlasKey`] on one GPU device, plus
+/// the bind group that samples it. Whoever recreates the textures rebuilds the bind group under
+/// the same lock, so every holder always encodes against the current textures.
+pub struct SharedGlyphAtlas {
+    pub atlas: GlyphAtlas,
+    pub bind_group: wgpu::BindGroup,
+}
+
+impl SharedGlyphAtlas {
+    pub fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> Self {
+        let atlas = GlyphAtlas::new(device);
+        let bind_group = atlas_bind_group(device, layout, &atlas);
+        Self { atlas, bind_group }
+    }
+
+    pub fn reset_for_rebuild(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        dimension: u32,
+    ) {
+        let grew = dimension != self.atlas.dimension;
+        self.atlas.reset_for_rebuild(device, dimension);
+        if grew {
+            self.bind_group = atlas_bind_group(device, layout, &self.atlas);
+        }
+    }
+}
+
+fn atlas_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    atlas: &GlyphAtlas,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("Atlas Bind Group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&atlas.mask_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&atlas.color_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(&atlas.sampler),
+            },
+        ],
+    })
 }
 
 #[cfg(test)]
@@ -536,18 +625,18 @@ mod tests {
     }
 
     #[test]
-    fn expand_alpha_to_rgba_reuses_scratch_buffer_without_reallocation() {
+    fn subpixel_coverage_to_r8_keeps_alpha_and_reuses_scratch_buffer() {
         let mut scratch = Vec::new();
-        expand_alpha_to_rgba(&[0, 64, 128, 255], &mut scratch);
-        assert_eq!(
-            scratch,
-            vec![0, 0, 0, 0, 64, 64, 64, 64, 128, 128, 128, 128, 255, 255, 255, 255]
+        subpixel_coverage_to_r8(
+            &[1, 2, 3, 0, 9, 9, 9, 64, 0, 0, 0, 128, 7, 7, 7, 255],
+            &mut scratch,
         );
+        assert_eq!(scratch, vec![0, 64, 128, 255]);
         let ptr_after_first = scratch.as_ptr();
         let cap_after_first = scratch.capacity();
 
-        expand_alpha_to_rgba(&[10, 20], &mut scratch);
-        assert_eq!(scratch, vec![10, 10, 10, 10, 20, 20, 20, 20]);
+        subpixel_coverage_to_r8(&[5, 5, 5, 10, 6, 6, 6, 20], &mut scratch);
+        assert_eq!(scratch, vec![10, 20]);
         assert_eq!(
             scratch.as_ptr(),
             ptr_after_first,
