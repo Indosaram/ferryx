@@ -5810,6 +5810,15 @@ pub fn run_rd_bridge_cli() -> i32 {
     }
 }
 
+/// Stack of every daemon runtime thread (async workers and the blocking pool). Tokio's 2 MiB
+/// default overflowed on Windows in an unoptimized build: a GUI's SupervisorRead polled on a
+/// client connection runs `handle_client_on_transport` (a 1,413,464-byte poll frame there) and
+/// then the supervisor panel's fleet observation down to the session snapshot, about 2.05 MiB in
+/// all, so the daemon died with STATUS_STACK_OVERFLOW and took every PTY with it (survival gate
+/// run 20261210t010626z, three crash dumps with the same chain). The reservation is virtual; only
+/// touched pages are committed.
+const DAEMON_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
+
 /// Blocking-pool ceiling of the daemon runtime (tokio's default is 512). Mostly short disk, git
 /// and keeper calls. The cap is shared with `block_in_place`, which hands its worker off through the
 /// same pool. When more than 64 jobs are stalled at once (for example keeper calls waiting out
@@ -5817,10 +5826,12 @@ pub fn run_rd_bridge_cli() -> i32 {
 const DAEMON_MAX_BLOCKING_THREADS: usize = 64;
 
 /// The daemon's runtime: [`crate::runtime_worker_threads`] async workers instead of one per core,
-/// and a blocking pool of [`DAEMON_MAX_BLOCKING_THREADS`] whose idle threads exit after 10 s.
+/// [`DAEMON_WORKER_STACK_BYTES`] thread stacks, and a blocking pool of
+/// [`DAEMON_MAX_BLOCKING_THREADS`] whose idle threads exit after 10 s.
 fn daemon_runtime() -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(crate::runtime_worker_threads())
+        .thread_stack_size(DAEMON_WORKER_STACK_BYTES)
         .max_blocking_threads(DAEMON_MAX_BLOCKING_THREADS)
         .thread_keep_alive(std::time::Duration::from_secs(10))
         .enable_all()
