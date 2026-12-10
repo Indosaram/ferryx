@@ -16,7 +16,8 @@
 //
 // Flags: --sessions N (20), --minutes D (10), --bytes-per-tick B (busy 12288, else 0),
 //   --keeper on|off (off; on is macOS-only: the keeper module is gated to macOS), --ptys P
-//   (= --sessions), --dag-subs S (0), --gui-serve-dist <dir>, --daemon-bin, --keeper-bin, --helper-bin, --gui-bin (default:
+//   (= --sessions), --dag-subs S (0), --dag-dirs K (1: S subscriptions spread round-robin over K
+//   project runs dirs), --gui-serve-dist <dir>, --daemon-bin, --keeper-bin, --helper-bin, --gui-bin (default:
 //   siblings of --daemon-bin, else $CARGO_TARGET_DIR/debug or src-tauri/target/debug), --out <dir>
 //   (required), --compare <baseline.json>, --max-regress <pct> (5), --gates is|none (is with
 //   --compare, else none), --settle-s (10: startup settle before the child baseline and first
@@ -188,6 +189,7 @@ export function parseGateArgs(argv, env = process.env, platform = process.platfo
     keeper: 'off',
     ptys: null,
     dagSubs: 0,
+    dagDirs: 1,
     daemonBin: null,
     keeperBin: null,
     helperBin: null,
@@ -225,6 +227,7 @@ export function parseGateArgs(argv, env = process.env, platform = process.platfo
       case '--keeper': options.keeper = take(++i, flag); break;
       case '--ptys': options.ptys = number(take(++i, flag), flag, { integer: true, min: 1 }); break;
       case '--dag-subs': options.dagSubs = number(take(++i, flag), flag, { integer: true }); break;
+      case '--dag-dirs': options.dagDirs = number(take(++i, flag), flag, { integer: true, min: 1 }); break;
       case '--daemon-bin': options.daemonBin = take(++i, flag); break;
       case '--keeper-bin': options.keeperBin = take(++i, flag); break;
       case '--helper-bin': options.helperBin = take(++i, flag); break;
@@ -1034,11 +1037,17 @@ async function main(argv = process.argv.slice(2)) {
       const control = await connectFramed(endpoint.address);
       connections.push(control);
       await helperCall(control, endpoint.token, 'handshake');
-      // A project with a DAG runs dir (dag/paths.rs: <project>/.omo/senpi-task/dag/runs).
-      const runs = path.join(layout.project, '.omo', 'senpi-task', 'dag', 'runs');
-      mkdirSync(runs, { recursive: true });
-      writeFileSync(path.join(runs, 'perf-run-1.json'), JSON.stringify({ id: 'perf-run-1', status: 'done' }));
-      await helperCall(control, endpoint.token, 'project.register', { id: HELPER_PROJECT_ID, path: layout.project });
+      // --dag-dirs projects, each with a DAG runs dir (dag/paths.rs: <project>/.omo/senpi-task/dag/runs).
+      const dagProjects = [];
+      for (let index = 0; index < options.dagDirs; index += 1) {
+        const id = index === 0 ? HELPER_PROJECT_ID : `${HELPER_PROJECT_ID}-${index + 1}`;
+        const projectPath = index === 0 ? layout.project : path.join(layout.root, `project-${index + 1}`);
+        const runs = path.join(projectPath, '.omo', 'senpi-task', 'dag', 'runs');
+        mkdirSync(runs, { recursive: true });
+        writeFileSync(path.join(runs, 'perf-run-1.json'), JSON.stringify({ id: 'perf-run-1', status: 'done' }));
+        await helperCall(control, endpoint.token, 'project.register', { id, path: projectPath });
+        dagProjects.push(id);
+      }
       const targets = [];
       for (let index = 0; index < options.ptys; index += 1) {
         const spawnedPty = await helperCall(control, endpoint.token, 'pty.spawn', {
@@ -1049,7 +1058,7 @@ async function main(argv = process.argv.slice(2)) {
       for (let index = 0; index < options.dagSubs; index += 1) {
         const connection = await connectFramed(endpoint.address);
         connections.push(connection);
-        const frame = await helperCall(connection, endpoint.token, 'dag.subscribe', { projectId: HELPER_PROJECT_ID });
+        const frame = await helperCall(connection, endpoint.token, 'dag.subscribe', { projectId: dagProjects[index % dagProjects.length] });
         const subscriptionId = frame?.subscriptionId;
         if (!subscriptionId) throw new UnverifiedError('HELPER_DAG_FAILED', `dag.subscribe frame ${JSON.stringify(frame)}`);
         // The bridge's long-poll: one dag.next in flight per subscription for the whole run.
@@ -1084,6 +1093,7 @@ async function main(argv = process.argv.slice(2)) {
       helper = { control, token: endpoint.token, targets };
       result.params.helperPtys = targets.length;
       result.params.helperDagSubs = options.dagSubs;
+      result.params.helperDagDirs = options.dagDirs;
       roles.set('helper', { pid: entry.child.pid, name: path.basename(options.helperBin, EXE), entry });
     } else {
       result.params.bins.daemon = await binInfo(options.daemonBin);
