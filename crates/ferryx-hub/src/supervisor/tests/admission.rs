@@ -2610,6 +2610,7 @@ async fn a_lane_pane_is_told_its_hub_worktree_and_registered_repository() {
             owned_worktree: Some(crate::agent_control::OwnedWorktree {
                 path: tree.clone(),
                 repo: checkout.clone(),
+                host_id: None,
             }),
             registered_project: true,
             model: None,

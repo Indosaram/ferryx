@@ -38,7 +38,7 @@ pub(crate) const LANE_START_WINDOW: Duration = Duration::from_secs(20);
 
 /// The longest single wait between two looks at a new pane. A reading on the pane's bus wakes
 /// it sooner; a hook report that publishes no reading is seen at the next look.
-const LOOK_INTERVAL: Duration = Duration::from_millis(500);
+pub(crate) const LOOK_INTERVAL: Duration = Duration::from_millis(500);
 
 /// One agent's folder-trust dialog: the detection rule that reads it (its manifest is the
 /// agent's id) and the option labels that accept it, lowercase.
@@ -73,6 +73,11 @@ pub(crate) async fn live_agent_panes(state: &Arc<RemoteGatewayState>) -> Option<
     let listed = crate::remote::server::agent_control_service::handle(state, AgentControlOp::List)
         .await
         .ok()?;
+    agent_panes_of(&listed)
+}
+
+/// The running panes with a coding agent in an agent-control list reply.
+pub(crate) fn agent_panes_of(listed: &Value) -> Option<u64> {
     let sessions = listed.get("sessions")?.as_array()?;
     Some(
         sessions
@@ -728,6 +733,7 @@ mod tests {
             owned_worktree: Some(OwnedWorktree {
                 path: TREE.into(),
                 repo: "/Users/owner/code/project".into(),
+                host_id: None,
             }),
             registered_project: false,
             model: model.map(str::to_owned),

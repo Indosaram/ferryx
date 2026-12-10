@@ -83,7 +83,7 @@ pub trait OversightEffects: Send + Sync {
     async fn remind(&self, lane: &LaneRef, text: &str) -> bool;
     async fn interrupt(&self, lane: &LaneRef);
     /// The lane's worktree fingerprint (HEAD plus the working-tree status), or `None` when it
-    /// cannot be read (a remote host, no git): an unknown fingerprint is never stuck.
+    /// cannot be read (no git, an unreachable host): an unknown fingerprint is never stuck.
     async fn fingerprint(&self, _lane: &LaneRef) -> Option<String> {
         None
     }
@@ -393,8 +393,11 @@ impl OversightEffects for PaneEffects {
     }
 
     async fn fingerprint(&self, lane: &LaneRef) -> Option<String> {
-        if lane.host.is_some() || lane.cwd.trim().is_empty() {
+        if lane.cwd.trim().is_empty() {
             return None;
+        }
+        if let Some(host) = lane.host.as_deref().filter(|host| crate::paired_lane::is_paired(Some(host))) {
+            return remote_fingerprint(host, &lane.cwd).await;
         }
         let cwd = std::path::PathBuf::from(&lane.cwd);
         tokio::task::spawn_blocking(move || worktree_fingerprint(&cwd)).await.ok().flatten()
@@ -413,17 +416,39 @@ impl OversightEffects for PaneEffects {
 /// HEAD plus the porcelain status (with untracked files) of the worktree at `cwd`, hashed; `None`
 /// when git cannot read it. Blocking: run it off the async runtime.
 fn worktree_fingerprint(cwd: &std::path::Path) -> Option<String> {
-    use sha2::{Digest, Sha256};
     let git = |args: &[&str]| -> Option<Vec<u8>> {
         let output = std::process::Command::new("git").arg("-C").arg(cwd).args(args).output().ok()?;
         output.status.success().then_some(output.stdout)
     };
-    let head = git(&["rev-parse", "HEAD"])?;
-    let status = git(&["status", "--porcelain=v1", "-z", "--untracked-files=all"])?;
+    let head = git(&FINGERPRINT_HEAD)?;
+    let status = git(&FINGERPRINT_STATUS)?;
+    Some(fingerprint_of(&head, &status))
+}
+
+const FINGERPRINT_HEAD: [&str; 2] = ["rev-parse", "HEAD"];
+const FINGERPRINT_STATUS: [&str; 4] = ["status", "--porcelain=v1", "-z", "--untracked-files=all"];
+
+fn fingerprint_of(head: &[u8], status: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    hash.update(&head);
-    hash.update(&status);
-    Some(format!("{:x}", hash.finalize()))
+    hash.update(head);
+    hash.update(status);
+    format!("{:x}", hash.finalize())
+}
+
+/// [`worktree_fingerprint`] of a worktree on paired host `host`, read with git there.
+pub(super) async fn remote_fingerprint(host: &str, cwd: &str) -> Option<String> {
+    let paired = crate::paired_lane::current();
+    let mut outputs = Vec::with_capacity(2);
+    for args in [&FINGERPRINT_HEAD[..], &FINGERPRINT_STATUS[..]] {
+        let argv: Vec<String> = std::iter::once("git").chain(args.iter().copied()).map(str::to_owned).collect();
+        let run = paired.run_command(host, cwd, &argv, Duration::from_secs(30)).await.ok()?;
+        if run.exit_code != Some(0) {
+            return None;
+        }
+        outputs.push(run.stdout);
+    }
+    Some(fingerprint_of(outputs[0].as_bytes(), outputs[1].as_bytes()))
 }
 
 /// The production pass over the live fleet with the system clock.

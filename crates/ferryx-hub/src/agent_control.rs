@@ -558,6 +558,8 @@ pub const LANE_LAUNCH_HELD: &str = "LANE_LAUNCH_HELD";
 pub struct OwnedWorktree {
     pub path: String,
     pub repo: String,
+    /// The paired host the tree lives on, which reported creating it; `None` is this machine.
+    pub host_id: Option<String>,
 }
 
 /// What the dispatcher knows about the lane a worker pane opens for, read from the hub's own

@@ -1,4 +1,5 @@
-//! Done-signal grammar ported from omo-gateway. Checks run locally: there is no SSH runner.
+//! Done-signal grammar ported from omo-gateway. Checks of a local lane run here; checks of a
+//! paired-host lane read that host's worktree through [`crate::paired_lane`].
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -110,33 +111,222 @@ pub struct SignalResult {
     pub detail: String,
 }
 
-#[async_trait::async_trait]
-pub trait HostCommandRunner: Send + Sync {
-    async fn run(&self, host_id: &str, argv: &[String], cwd: &Path) -> Result<SignalResult, String>;
-}
-
+/// Checks `signals` against the lane worktree `cwd` on the lane's host: here for a local lane,
+/// and on paired host `host_id` (where `cwd` is that host's path) otherwise.
 pub async fn check_signals_for_host(
     signals: &[DoneSignal],
     cwd: &Path,
     host_id: Option<&str>,
-    runner: Option<&dyn HostCommandRunner>,
 ) -> Vec<SignalResult> {
-    if let Some(host_id) = host_id.filter(|id| !id.is_empty() && *id != crate::agent_control::LOCAL_HOST_ID) {
-        return match runner {
-            Some(runner) => {
-                let mut results = Vec::with_capacity(signals.len());
-                for signal in signals {
-                    match signal {
-                        DoneSignal::Command { argv, .. } => results.push(runner.run(host_id, argv, cwd).await.unwrap_or_else(|_| SignalResult { signal: format!("command {argv:?}"), passed: false, detail: "cannot evaluate on host".into() })),
-                        other => results.push(SignalResult { signal: format!("{other:?}"), passed: false, detail: "cannot evaluate on host".into() }),
-                    }
-                }
-                results
-            }
-            None => signals.iter().map(|signal| SignalResult { signal: format!("{signal:?}"), passed: false, detail: "cannot evaluate on host".into() }).collect(),
-        };
+    match host_id.filter(|host| crate::paired_lane::is_paired(Some(host))) {
+        Some(host) => check_signals_on_host(signals, cwd, host).await,
+        None => check_signals(signals, cwd).await,
     }
-    check_signals(signals, cwd).await
+}
+
+/// [`check_signals`] on paired host `host`, with the same rules: a command runs there without a
+/// shell within [`MAX_COMMAND_TIMEOUT_SECS`], a file is read from the lane worktree (a path that
+/// leaves it fails), and `pr_merged`/`http` checks, which read no worktree, run on this hub. A
+/// host that cannot run checks fails each one with
+/// [`crate::supervisor::completion::REMOTE_CHECK_UNAVAILABLE`] and its reason.
+async fn check_signals_on_host(
+    signals: &[DoneSignal],
+    cwd: &Path,
+    host: &str,
+) -> Vec<SignalResult> {
+    let paired = crate::paired_lane::current();
+    let mut results = Vec::with_capacity(signals.len());
+    for signal in signals {
+        let result = match signal {
+            DoneSignal::Merged { .. } | DoneSignal::Url { .. } | DoneSignal::OwnerConfirms { .. } => {
+                check_one(signal, cwd).await
+            }
+            _ => check_one_on_host(paired.as_ref(), host, signal, cwd).await,
+        };
+        results.push(result);
+    }
+    results
+}
+
+/// `relative` inside `root` on a paired host: refused when absolute or when it climbs out.
+fn jailed(root: &Path, relative: &Path) -> Result<String, String> {
+    use std::path::Component;
+    let text = relative.to_string_lossy();
+    let escapes = relative.is_absolute()
+        || text.starts_with('/')
+        || text.starts_with('\\')
+        || text.get(1..2) == Some(":")
+        || relative
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
+        || text.split(['/', '\\']).any(|part| part == "..");
+    if escapes {
+        return Err(format!("{text} is outside the lane worktree"));
+    }
+    Ok(root.join(relative).to_string_lossy().into_owned())
+}
+
+async fn check_one_on_host(
+    paired: &dyn crate::paired_lane::PairedLaneHost,
+    host: &str,
+    signal: &DoneSignal,
+    cwd: &Path,
+) -> SignalResult {
+    use crate::supervisor::completion::REMOTE_CHECK_UNAVAILABLE;
+    let root = cwd.to_string_lossy();
+    let refused = |label: String, refusal: crate::paired_lane::HostRefusal| SignalResult {
+        signal: label,
+        passed: false,
+        detail: format!("{REMOTE_CHECK_UNAVAILABLE}: host {host}: {refusal}"),
+    };
+    match signal {
+        DoneSignal::File { path, sha256 } => {
+            let label = format!("file {}", path.display());
+            if let Err(refusal) = paired.check_capability(host).await {
+                return refused(label, refusal);
+            }
+            let read = read_on_host(paired, host, &root, path).await;
+            file_result(label, sha256.as_deref(), read, path.display().to_string())
+        }
+        DoneSignal::JsonField { path, pointer, equals } => {
+            let label = format!("json_field {}{pointer}", path.display());
+            if let Err(refusal) = paired.check_capability(host).await {
+                return refused(label, refusal);
+            }
+            json_result(label, pointer, equals, read_on_host(paired, host, &root, path).await)
+        }
+        DoneSignal::Command { argv, stdout_regex, cwd: subdir, timeout_secs } => {
+            let label = format!("command {argv:?}");
+            if argv.is_empty() {
+                return SignalResult { signal: label, passed: false, detail: "empty argv".into() };
+            }
+            let dir = match subdir {
+                Some(subdir) => match jailed(cwd, Path::new(subdir)) {
+                    Ok(dir) => dir,
+                    Err(detail) => return SignalResult { signal: label, passed: false, detail },
+                },
+                None => root.clone().into_owned(),
+            };
+            let limit = command_limit(*timeout_secs);
+            match paired.run_command(host, &dir, argv, limit).await {
+                Ok(run) => command_result(label, stdout_regex.as_deref(), Ok((run.exit_code == Some(0), run.exit_code.map_or_else(|| "a signal".to_owned(), |code| code.to_string()), run.stdout))),
+                Err(refusal) if refusal.code == "TIMED_OUT" => {
+                    SignalResult { signal: label, passed: false, detail: "timed out".into() }
+                }
+                Err(refusal) => refused(label, refusal),
+            }
+        }
+        other => SignalResult {
+            signal: format!("{other:?}"),
+            passed: false,
+            detail: "not checked by the in-process hub".into(),
+        },
+    }
+}
+
+/// The bytes of `path` (relative, inside the worktree `root`) on paired host `host`.
+async fn read_on_host(
+    paired: &dyn crate::paired_lane::PairedLaneHost,
+    host: &str,
+    root: &str,
+    path: &Path,
+) -> Result<Vec<u8>, String> {
+    let relative = jailed(Path::new(""), path)?;
+    paired
+        .read_file(host, root, &relative, crate::paired_lane::CHECK_FILE_MAX_BYTES)
+        .await
+        .map_err(|refusal| refusal.to_string())
+}
+
+fn command_limit(timeout_secs: Option<u64>) -> Duration {
+    Duration::from_secs(
+        timeout_secs
+            .unwrap_or(MAX_COMMAND_TIMEOUT_SECS)
+            .clamp(1, MAX_COMMAND_TIMEOUT_SECS),
+    )
+}
+
+fn sha256_matches(bytes: &[u8], expected: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    let actual = Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    actual.eq_ignore_ascii_case(expected)
+}
+
+/// A file check's result from the bytes read (or why they were not).
+fn file_result(
+    label: String,
+    sha256: Option<&str>,
+    read: Result<Vec<u8>, String>,
+    shown: String,
+) -> SignalResult {
+    match read {
+        Err(detail) => SignalResult { signal: label, passed: false, detail },
+        Ok(bytes) => SignalResult {
+            signal: label,
+            passed: sha256.is_none_or(|expected| sha256_matches(&bytes, expected)),
+            detail: shown,
+        },
+    }
+}
+
+/// A JSON field check's result from the bytes read (or why they were not).
+fn json_result(
+    label: String,
+    pointer: &str,
+    equals: &str,
+    read: Result<Vec<u8>, String>,
+) -> SignalResult {
+    let value = read.and_then(|bytes| {
+        serde_json::from_slice::<serde_json::Value>(&bytes)
+            .map_err(|error| format!("not JSON: {error}"))
+    });
+    match value {
+        Err(detail) => SignalResult { signal: label, passed: false, detail },
+        Ok(value) => match value.pointer(pointer) {
+            None => SignalResult {
+                signal: label,
+                passed: false,
+                detail: format!("{pointer} is not in the file"),
+            },
+            Some(found) => {
+                let text = match found {
+                    serde_json::Value::String(text) => text.clone(),
+                    other => other.to_string(),
+                };
+                SignalResult {
+                    signal: label,
+                    passed: text == equals,
+                    detail: format!("found {text}"),
+                }
+            }
+        },
+    }
+}
+
+/// A command check's result from how it ended: (succeeded, the exit shown, stdout), or why it
+/// did not run.
+fn command_result(
+    label: String,
+    stdout_regex: Option<&str>,
+    ended: Result<(bool, String, String), String>,
+) -> SignalResult {
+    match ended {
+        Ok((true, _, stdout)) => SignalResult {
+            signal: label,
+            passed: stdout_regex
+                .is_none_or(|pattern| regex::Regex::new(pattern).is_ok_and(|re| re.is_match(&stdout))),
+            detail: stdout.trim().to_owned(),
+        },
+        Ok((false, exit, _)) => SignalResult {
+            signal: label,
+            passed: false,
+            detail: format!("exit {exit}"),
+        },
+        Err(detail) => SignalResult { signal: label, passed: false, detail },
+    }
 }
 
 /// Removes a leading `done =` prefix if present.
@@ -596,71 +786,23 @@ async fn check_one(signal: &DoneSignal, cwd: &Path) -> SignalResult {
     match signal {
         DoneSignal::File { path, sha256 } => {
             let full = under(cwd, path);
-            match std::fs::read(&full) {
-                Err(error) => SignalResult {
-                    signal: format!("file {}", path.display()),
-                    passed: false,
-                    detail: error.to_string(),
-                },
-                Ok(bytes) => {
-                    let passed = match sha256 {
-                        Some(expected) => {
-                            use sha2::{Digest, Sha256};
-                            let digest = Sha256::digest(&bytes);
-                            let actual = digest
-                                .iter()
-                                .map(|byte| format!("{byte:02x}"))
-                                .collect::<String>();
-                            actual.eq_ignore_ascii_case(expected)
-                        }
-                        None => true,
-                    };
-                    SignalResult {
-                        signal: format!("file {}", path.display()),
-                        passed,
-                        detail: full.display().to_string(),
-                    }
-                }
-            }
+            file_result(
+                format!("file {}", path.display()),
+                sha256.as_deref(),
+                std::fs::read(&full).map_err(|error| error.to_string()),
+                full.display().to_string(),
+            )
         }
         DoneSignal::JsonField {
             path,
             pointer,
             equals,
-        } => {
-            let label = format!("json_field {}{pointer}", path.display());
-            let read = std::fs::read(under(cwd, path))
-                .map_err(|error| error.to_string())
-                .and_then(|bytes| {
-                    serde_json::from_slice::<serde_json::Value>(&bytes)
-                        .map_err(|error| format!("not JSON: {error}"))
-                });
-            match read {
-                Err(detail) => SignalResult {
-                    signal: label,
-                    passed: false,
-                    detail,
-                },
-                Ok(value) => match value.pointer(pointer) {
-                    None => SignalResult {
-                        signal: label,
-                        passed: false,
-                        detail: format!("{pointer} is not in the file"),
-                    },
-                    Some(found) => {
-                        let text = match found {
-                            serde_json::Value::String(text) => text.clone(),
-                            other => other.to_string(),
-                        };
-                        SignalResult {
-                            signal: label,
-                            passed: &text == equals,
-                            detail: format!("found {text}"),
-                        }
-                    }
-                },
-            }
-        }
+        } => json_result(
+            format!("json_field {}{pointer}", path.display()),
+            pointer,
+            equals,
+            std::fs::read(under(cwd, path)).map_err(|error| error.to_string()),
+        ),
         DoneSignal::Command {
             argv,
             stdout_regex,
@@ -674,42 +816,18 @@ async fn check_one(signal: &DoneSignal, cwd: &Path) -> SignalResult {
                 Some(subdir) => cwd.join(subdir),
                 None => cwd.to_path_buf(),
             };
-            let limit = timeout_secs
-                .unwrap_or(MAX_COMMAND_TIMEOUT_SECS)
-                .clamp(1, MAX_COMMAND_TIMEOUT_SECS);
             let mut command = crate::child_env::command(executable);
             command.args(&argv[1..]).current_dir(dir);
-            match tokio::time::timeout(Duration::from_secs(limit), command.output()).await {
-                Ok(Ok(output)) if output.status.success() => {
-                    let stdout = String::from_utf8_lossy(&output.stdout);
-                    let passed = match stdout_regex {
-                        Some(pattern) => {
-                            regex::Regex::new(pattern).is_ok_and(|re| re.is_match(&stdout))
-                        }
-                        None => true,
-                    };
-                    SignalResult {
-                        signal: format!("command {argv:?}"),
-                        passed,
-                        detail: stdout.trim().to_owned(),
-                    }
-                }
-                Ok(Ok(output)) => SignalResult {
-                    signal: format!("command {argv:?}"),
-                    passed: false,
-                    detail: format!("exit {}", output.status),
-                },
-                Ok(Err(error)) => SignalResult {
-                    signal: format!("command {argv:?}"),
-                    passed: false,
-                    detail: error.to_string(),
-                },
-                Err(_) => SignalResult {
-                    signal: format!("command {argv:?}"),
-                    passed: false,
-                    detail: "timed out".into(),
-                },
-            }
+            let ended = match tokio::time::timeout(command_limit(*timeout_secs), command.output()).await {
+                Ok(Ok(output)) => Ok((
+                    output.status.success(),
+                    output.status.to_string(),
+                    String::from_utf8_lossy(&output.stdout).into_owned(),
+                )),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(_) => Err("timed out".to_owned()),
+            };
+            command_result(format!("command {argv:?}"), stdout_regex.as_deref(), ended)
         }
         DoneSignal::Merged {
             owner_repo,
@@ -754,24 +872,54 @@ mod tests {
         assert!(matches!(error, SignalParseError::UncheckableCommand(_)));
     }
 
-    struct PairedRunner;
-
-    #[async_trait::async_trait]
-    impl HostCommandRunner for PairedRunner {
-        async fn run(&self, host_id: &str, argv: &[String], _cwd: &Path) -> Result<SignalResult, String> {
-            Ok(SignalResult { signal: format!("{host_id}:{argv:?}"), passed: true, detail: "host result".into() })
-        }
-    }
-
     #[tokio::test]
     async fn a_paired_lane_check_runs_on_its_host_or_fails_closed() {
-        let signals = parse_signals(r#"command ["false"]"#).unwrap();
-        let local_only = check_signals_for_host(&signals, Path::new("/tmp"), Some("paired-host"), None).await;
-        assert!(!local_only[0].passed);
-        assert_eq!(local_only[0].detail, "cannot evaluate on host");
-        let routed = check_signals_for_host(&signals, Path::new("/tmp"), Some("paired-host"), Some(&PairedRunner)).await;
-        assert!(routed[0].passed);
-        assert!(routed[0].signal.starts_with("paired-host:"));
+        use crate::paired_lane::{fake::FakeHost, scoped, HostRefusal};
+        use crate::supervisor::completion::REMOTE_CHECK_UNAVAILABLE;
+        use std::sync::Arc;
+        let tree = Path::new("/srv/app/.ferryx-worktrees/ws/lane-1");
+        let signals: Vec<DoneSignal> = serde_json::from_value(serde_json::json!([
+            {"kind": "command", "argv": ["cargo", "test"], "stdout_regex": "ok", "timeout_secs": 900},
+            {"kind": "command", "argv": ["make"], "cwd": "sub"},
+            {"kind": "file_hash", "path": "out.txt",
+             "sha256": "8a2ea5f4cd3bc0de7a1e2ce1f6b29f1b9ec6b0ff4b8e42a8b5cfbe2b3c0d1e01"},
+            {"kind": "json_field", "path": "report.json", "pointer": "/status", "equals": "ok"},
+            {"kind": "file_hash", "path": "../escape.txt", "sha256": "00"},
+        ]))
+        .unwrap();
+        // No transport: each worktree check fails typed; nothing runs on this machine.
+        let unwired = check_signals_for_host(&signals, tree, Some("far")).await;
+        assert!(unwired.iter().all(|result| !result.passed), "{unwired:?}");
+        assert!(unwired[0].detail.starts_with(REMOTE_CHECK_UNAVAILABLE), "{unwired:?}");
+
+        let host = Arc::new(FakeHost::default());
+        host.answer("cargo test", 0, "test result: ok");
+        host.answer("make", 2, "");
+        host.files.lock().unwrap().insert("out.txt".into(), b"READY".to_vec());
+        host.files
+            .lock()
+            .unwrap()
+            .insert("report.json".into(), br#"{"status":"ok"}"#.to_vec());
+        let results = scoped(host.clone(), check_signals_for_host(&signals, tree, Some("far"))).await;
+        assert!(results[0].passed, "{results:?}");
+        assert_eq!((results[1].passed, results[1].detail.as_str()), (false, "exit 2"));
+        // The hash is checked here, of the host's bytes.
+        assert!(!results[2].passed);
+        assert!(results[3].passed, "{results:?}");
+        assert!(results[4].detail.contains("outside the lane worktree"), "{results:?}");
+        let root = tree.to_string_lossy();
+        let calls = host.calls();
+        // Clamped to 120 s, no shell, run in the worktree (or its subdirectory) on the host.
+        assert!(calls.contains(&format!("run far {root} cargo test 120s")), "{calls:?}");
+        assert!(calls.contains(&format!("run far {} make 120s", tree.join("sub").display())), "{calls:?}");
+        assert!(calls.iter().all(|call| !call.contains("escape")), "{calls:?}");
+
+        // A host that cannot run checks says so, per check.
+        *host.no_checks.lock().unwrap() =
+            Some(HostRefusal::new("PAIRED_HOST_CAPABILITY_UNAVAILABLE", "old host"));
+        let refused = scoped(host, check_signals_for_host(&signals[..1], tree, Some("far"))).await;
+        assert!(refused[0].detail.starts_with(REMOTE_CHECK_UNAVAILABLE), "{refused:?}");
+        assert!(refused[0].detail.contains("old host"), "{refused:?}");
     }
 
     #[tokio::test]

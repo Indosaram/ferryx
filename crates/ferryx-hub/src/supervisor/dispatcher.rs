@@ -69,6 +69,7 @@ use crate::agent_control::{
 };
 use crate::error::HubError;
 use crate::goals::types::{GoalMode, SendOutcome};
+use crate::paired_lane::{HostReach, PAIRED_HOST_UNREACHABLE};
 use crate::storage::WriteTx;
 
 /// How often the dispatcher rereads durable ready intents when nothing wakes it: the path by
@@ -401,6 +402,7 @@ impl Dispatcher {
                 () = tokio::time::sleep(self.rescan) => {}
                 _ = retry_sweep.tick() => {
                     self.retry_config_failures().await;
+                    self.resume_paired_hosts().await;
                 }
             }
         }
@@ -444,6 +446,152 @@ impl Dispatcher {
             }
         }
         requeued
+    }
+
+    /// Shows on a `ready` goal that its paired host is unreachable, without moving it: nothing was
+    /// claimed or sent, so the same intent goes out once the host answers.
+    async fn note_host_wait(
+        &self,
+        goal: &SupervisorGoal,
+        host: &str,
+        reason: &str,
+    ) -> Result<(), SupervisorError> {
+        if super::require_holder(&goal.goal_id).is_err() {
+            return Ok(());
+        }
+        let detail = format!(
+            "{PAIRED_HOST_UNREACHABLE}: host {host} is unreachable ({reason}); nothing was sent, and the dispatch goes out when the host answers again"
+        );
+        let noted = sqlx::query(
+            "UPDATE supervisor_goals SET state_detail = ?, updated_at = ?
+              WHERE goal_id = ? AND run_state = 'ready' AND revision = ? AND state_detail IS NOT ?",
+        )
+        .bind(&detail)
+        .bind(crate::storage::now_rfc3339())
+        .bind(&goal.goal_id)
+        .bind(goal.revision)
+        .bind(&detail)
+        .execute(&self.pool)
+        .await?
+        .rows_affected()
+            == 1;
+        if noted {
+            tracing::info!(goal_id = %goal.goal_id, host, reason, "a dispatch waits for its paired host");
+            super::changes::announce(&goal.goal_id);
+        }
+        Ok(())
+    }
+
+    /// Goals held `degraded` [`PAIRED_HOST_UNREACHABLE`] whose host answers again: a run that had
+    /// started on it is watched again from its own start reading (it settles, or is reported
+    /// [`super::receipts::PAIRED_SETTLE_UNOBSERVED`] when the host's observer restarted
+    /// meanwhile), never sent again; a goal whose instruction was never sent goes back to `ready`
+    /// with a new intent ([`super::requeue_after_host_return`]). Returns how many resumed.
+    pub async fn resume_paired_hosts(&self) -> usize {
+        let rows: Vec<(String, i64, String)> = match sqlx::query_as(
+            "SELECT g.goal_id, g.revision, b.host_id FROM supervisor_goals g
+               JOIN supervisor_execution_bindings b ON b.goal_id = g.goal_id
+              WHERE g.run_state = 'degraded' AND instr(g.state_detail, ?) = 1
+              ORDER BY g.updated_at, g.goal_id",
+        )
+        .bind(PAIRED_HOST_UNREACHABLE)
+        .fetch_all(&self.pool)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(%error, "goals held for unreachable paired hosts were not read");
+                return 0;
+            }
+        };
+        let paired = crate::paired_lane::current();
+        let mut resumed = 0;
+        for (goal_id, revision, host) in rows {
+            if paired.reach(&host).await != HostReach::Reachable {
+                continue;
+            }
+            let outcome = match self.started_run(&goal_id).await {
+                Ok(Some(dispatch)) => self.rewatch(&goal_id, revision, &host, dispatch).await,
+                Ok(None) => super::requeue_after_host_return(&self.pool, &goal_id, revision)
+                    .await
+                    .map(|dispatch| {
+                        tracing::info!(%goal_id, host, request_id = %dispatch.request_id, "a paired host answers again; the unsent dispatch goes out");
+                    }),
+                Err(error) => Err(error),
+            };
+            match outcome {
+                Ok(()) => resumed += 1,
+                Err(error) => {
+                    tracing::warn!(%goal_id, host, %error, "a goal held for its paired host was not resumed");
+                }
+            }
+        }
+        resumed
+    }
+
+    /// The goal's started dispatch whose run is the binding's live run, if it has one.
+    async fn started_run(&self, goal_id: &str) -> Result<Option<Dispatch>, SupervisorError> {
+        let sql = format!(
+            "SELECT {} FROM supervisor_dispatches d
+             JOIN supervisor_execution_bindings b
+               ON b.goal_id = d.goal_id AND b.generation = d.generation
+             WHERE d.goal_id = ? AND d.state = 'started' AND d.run_id = b.run_id
+             ORDER BY d.id DESC LIMIT 1",
+            DISPATCH_COLUMNS
+                .split(", ")
+                .map(|column| format!("d.{}", column.trim()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let row: Option<DispatchRow> = sqlx::query_as(&sql)
+            .bind(goal_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        row.map(super::dispatch_from_row).transpose()
+    }
+
+    /// Moves a goal held for its unreachable host back to `running` and watches its started run
+    /// on the host again. Nothing is sent.
+    async fn rewatch(
+        &self,
+        goal_id: &str,
+        revision: i64,
+        host: &str,
+        dispatch: Dispatch,
+    ) -> Result<(), SupervisorError> {
+        let (Some(run_id), Some(session_id)) =
+            (dispatch.run_id.clone(), dispatch.provider_session_id.clone())
+        else {
+            return Err(SupervisorError::Invalid(format!(
+                "the started dispatch {} names no run",
+                dispatch.request_id
+            )));
+        };
+        transition_goal(
+            &self.pool,
+            goal_id,
+            revision,
+            RunState::Degraded,
+            RunState::Running,
+            None,
+        )
+        .await?;
+        let run = StartReceipt {
+            request_id: dispatch.request_id.clone(),
+            session_id,
+            run_id,
+        };
+        let (notice, settle) = oneshot::channel();
+        self.own_watch(watch_paired_settle(
+            Arc::clone(&self.control),
+            host.to_owned(),
+            run.clone(),
+            self.settle_watch,
+            notice,
+        ));
+        self.watch_settle(&dispatch, host.to_owned(), run, settle);
+        tracing::info!(goal_id, host, request_id = %dispatch.request_id, "a paired host answers again; its started run is watched again");
+        Ok(())
     }
 
     /// Startup lane reconciliation: finish recorded closes, probe every open lane's session,
@@ -729,6 +877,16 @@ impl Dispatcher {
         if self.lane_paused(&goal).await {
             return Ok(skipped(request_id, LANE_PAUSED));
         }
+        // Nothing is claimed for a paired host that is offline: the intent stays ready, the goal
+        // says why, and the dispatch goes out on the first pass after the host answers again.
+        if binding.kind == ExecutionKind::Pty && binding.host_id != self.local_host_id {
+            if let HostReach::Unreachable(reason) =
+                crate::paired_lane::current().reach(&binding.host_id).await
+            {
+                self.note_host_wait(&goal, &binding.host_id, &reason).await?;
+                return Ok(skipped(request_id, PAIRED_HOST_UNREACHABLE));
+            }
+        }
         // The target host must hold this holder's fence before anything is claimed for it;
         // until its push succeeds the intent stays ready.
         if let Some(gate) = &self.fence {
@@ -783,7 +941,7 @@ impl Dispatcher {
         let request_id = claimed.request_id.as_str();
         let session = match binding.provider_session_id.clone() {
             Some(session) => session,
-            None => match self.launch(goal, claimed).await? {
+            None => match self.launch(goal, binding, claimed).await? {
                 Launch::Session(session) => session,
                 Launch::Held(result) => return Ok(result),
             },
@@ -869,18 +1027,6 @@ impl Dispatcher {
                 RunState::Degraded,
                 format!(
                     "{MHC_WORKER_UNAVAILABLE}: no native mhc worker session is wired to this dispatcher"
-                ),
-            )));
-        }
-        if binding.kind == ExecutionKind::Pty
-            && binding.host_id != self.local_host_id
-            && binding.provider_session_id.is_none()
-        {
-            return Ok(Some((
-                RunState::Degraded,
-                format!(
-                    "{REMOTE_LAUNCH_UNAVAILABLE}: a worker cannot be launched on host {} from here",
-                    binding.host_id
                 ),
             )));
         }
@@ -982,6 +1128,7 @@ impl Dispatcher {
     async fn launch(
         &self,
         goal: &SupervisorGoal,
+        binding: &ExecutionBinding,
         claimed: &Dispatch,
     ) -> Result<Launch, SupervisorError> {
         let cwd: Option<String> = sqlx::query_scalar("SELECT cwd FROM lanes WHERE key = ?")
@@ -994,6 +1141,9 @@ impl Dispatcher {
                 self.hold_claimed(claimed, RunState::Degraded, detail).await?,
             ));
         };
+        if binding.host_id != self.local_host_id {
+            return self.launch_remote(goal, claimed, &binding.host_id, cwd).await;
+        }
         // Before a worktree or a pane exists: a host short of disk or memory, or already
         // running its limit of agents, takes no new lane. Held as a setup failure, so the
         // configuration sweep retries it a bounded number of times once the host recovers.
@@ -1037,8 +1187,8 @@ impl Dispatcher {
         // What the hub knows about this lane: a worktree it created itself (and whether the
         // owner trusts its source), and the pinned lane model.
         let lane = super::lane_launch::context(&self.pool, goal, &self.local_host_id, &cwd).await?;
-        let (session, hold) = match self.launcher.launch_lane_agent_pane(&cwd, &lane).await {
-            Ok(launched) => (launched.session_id, launched.hold),
+        match self.launcher.launch_lane_agent_pane(&cwd, &lane).await {
+            Ok(launched) => self.bind_launched(goal, claimed, launched).await,
             Err(error) => {
                 let code = if is_config_error(&error) {
                     LAUNCH_FAILED_CONFIG
@@ -1046,11 +1196,105 @@ impl Dispatcher {
                     LAUNCH_FAILED
                 };
                 let detail = format!("{code}: {error}");
+                Ok(Launch::Held(
+                    self.hold_claimed(claimed, RunState::Degraded, detail).await?,
+                ))
+            }
+        }
+    }
+
+    /// [`Self::launch`] on paired host `host`, with the same guarantees as on this machine, each
+    /// decided from that host's own facts ([`crate::paired_lane`]): resource admission on the
+    /// host's readings, the lane's worktree created by the host from its checkout (`cwd`, a host
+    /// path) and recorded as the hub's, and an agent pane the host launches there with the lane
+    /// context (pinned model, auto-trust only for that hub-created worktree of a project the owner
+    /// registered on that host). A host that cannot do a step refuses it, and the goal is held
+    /// with [`REMOTE_LAUNCH_UNAVAILABLE`] and the host's reason; an unreachable host holds it
+    /// [`crate::paired_lane::PAIRED_HOST_UNREACHABLE`] until it returns. Nothing is sent either way.
+    async fn launch_remote(
+        &self,
+        goal: &SupervisorGoal,
+        claimed: &Dispatch,
+        host: &str,
+        cwd: String,
+    ) -> Result<Launch, SupervisorError> {
+        let paired = crate::paired_lane::current();
+        let refused = |step: &str, refusal: crate::paired_lane::HostRefusal| {
+            let code = if refusal.code == PAIRED_HOST_UNREACHABLE {
+                PAIRED_HOST_UNREACHABLE
+            } else {
+                REMOTE_LAUNCH_UNAVAILABLE
+            };
+            format!("{code}: host {host} did not {step} for lane {}: {refusal}", goal.lane_key)
+        };
+        let readings = match paired.readings(host, &cwd).await {
+            Ok(readings) => readings,
+            Err(refusal) => {
+                let detail = refused("report its resources", refusal);
                 return Ok(Launch::Held(
                     self.hold_claimed(claimed, RunState::Degraded, detail).await?,
                 ));
             }
         };
+        let limits = self
+            .admission_limits
+            .unwrap_or_else(AdmissionLimits::from_settings);
+        if let Err(reason) = super::lane_admission::admit(&limits, &readings, &cwd) {
+            tracing::warn!(lane = %goal.lane_key, host, %reason, "a paired-host lane launch was held for host resources");
+            let detail = format!("{LAUNCH_FAILED_CONFIG}: on host {host}: {reason}");
+            return Ok(Launch::Held(
+                self.hold_claimed(claimed, RunState::Degraded, detail).await?,
+            ));
+        }
+        let live_checkout = super::system_work::is_cron_goal(&self.pool, &goal.goal_id).await?;
+        let existing = crate::lanes::worktree::remote_tree(&self.pool, &goal.lane_key, host)
+            .await
+            .map_err(|error| SupervisorError::Storage(error.to_string()))?;
+        let cwd = match existing {
+            Some(tree) => tree,
+            None if live_checkout => cwd,
+            None => match paired.create_worktree(host, &cwd, &goal.lane_key).await {
+                Ok(tree) => crate::lanes::worktree::record_remote(
+                    &self.pool,
+                    &goal.lane_key,
+                    host,
+                    &tree,
+                    &cwd,
+                )
+                .await
+                .map_err(|error| SupervisorError::Storage(error.to_string()))?,
+                Err(refusal) => {
+                    let detail = refused("create the lane worktree", refusal);
+                    return Ok(Launch::Held(
+                        self.hold_claimed(claimed, RunState::Degraded, detail).await?,
+                    ));
+                }
+            },
+        };
+        crate::lanes::state::set_host(&self.pool, &goal.lane_key, host)
+            .await
+            .map_err(|error| SupervisorError::Storage(error.to_string()))?;
+        let lane = super::lane_launch::context(&self.pool, goal, host, &cwd).await?;
+        match paired.launch_agent_pane(host, &cwd, &lane).await {
+            Ok(launched) => self.bind_launched(goal, claimed, launched).await,
+            Err(refusal) => {
+                let detail = refused("launch a lane agent", refusal);
+                Ok(Launch::Held(
+                    self.hold_claimed(claimed, RunState::Degraded, detail).await?,
+                ))
+            }
+        }
+    }
+
+    /// Binds a launched lane pane to the claimed generation; a pane launched with a hold reason
+    /// is bound but held for the owner before anything is typed into it.
+    async fn bind_launched(
+        &self,
+        goal: &SupervisorGoal,
+        claimed: &Dispatch,
+        launched: crate::agent_control::LaunchedAgent,
+    ) -> Result<Launch, SupervisorError> {
+        let (session, hold) = (launched.session_id, launched.hold);
         match attach_session(&self.pool, &goal.goal_id, claimed.generation, &session).await {
             Ok(_) => match hold {
                 None => Ok(Launch::Session(session)),
@@ -1580,6 +1824,7 @@ impl Dispatcher {
         let goal_id = sent.goal_id.clone();
         let generation = sent.generation;
         let probe = self.settled.clone();
+        let paired = (host != self.local_host_id).then(crate::paired_lane::current);
         self.own_watch(async move {
             let Ok(report) = settle.await else {
                 return;
@@ -1591,6 +1836,18 @@ impl Dispatcher {
                         tracing::warn!(request_id = %request_id, run_id = %run.run_id, "an unobserved settle named another run; it was ignored");
                         return;
                     }
+                    // A run whose host went offline is held for the host, and watched again
+                    // when it returns ([`Dispatcher::resume_paired_hosts`]).
+                    let (code, reason) = match &paired {
+                        Some(paired) => match paired.reach(&host).await {
+                            HostReach::Unreachable(why) => (
+                                PAIRED_HOST_UNREACHABLE.to_owned(),
+                                format!("{reason}; host {host} is unreachable ({why}), its run is watched again when it returns"),
+                            ),
+                            _ => (code, reason),
+                        },
+                        None => (code, reason),
+                    };
                     hold_unobserved(&pool, &goal_id, &request_id, &host, &run, &code, &reason).await;
                     if let Some(probe) = probe {
                         let _ = probe.send(request_id);

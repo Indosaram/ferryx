@@ -143,7 +143,8 @@ pub async fn resume_recorded_close_intents(
             AND (status IN ('working','blocked','not_done','done_claimed')
                  OR (status = 'verified_done' AND EXISTS (
                      SELECT 1 FROM lane_owned_worktrees w
-                      WHERE w.lane_key = lanes.key AND w.state = 'registered')))",
+                      WHERE w.lane_key = lanes.key AND w.state = 'registered'
+                        AND w.host_id IS NULL)))",
     )
     .fetch_all(pool)
     .await?;

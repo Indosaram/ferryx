@@ -665,6 +665,7 @@ async fn a_verifier_missing_from_the_admitted_revision_waits_for_the_owner() {
     let unpinned = crate::goals::evidence::unpinned_verifiers(
         &pool,
         &lane,
+        None,
         &[crate::goals::contract::Requirement {
             verifier: "verify.sh exits 0".into(),
             ..contract_of(&pool, &lane)
@@ -689,6 +690,7 @@ async fn a_verifier_missing_from_the_admitted_revision_waits_for_the_owner() {
     let unpinned = crate::goals::evidence::unpinned_verifiers(
         &pool,
         &lane,
+        None,
         &contract_of(&pool, &lane)
             .await
             .unwrap()
@@ -1533,14 +1535,94 @@ async fn a_remote_run_is_never_checked_against_the_local_checkout() {
     )
     .await
     .unwrap();
+    // With no paired-host transport nothing passes: git is unknown and each check fails typed.
     assert!(
         bundle
             .items
             .iter()
-            .all(|item| !item.reference.starts_with("git:") && !item.reference.starts_with("sig:")),
+            .filter(|item| item.reference.starts_with("git:") || item.reference.starts_with("sig:"))
+            .all(|item| item.passed != Some(true)),
         "{:?}",
         bundle.refs()
     );
+    assert!(bundle.refs().contains(&"git:unknown".to_owned()), "{:?}", bundle.refs());
+    assert!(
+        bundle
+            .items
+            .iter()
+            .any(|item| item.reference == "sig:req:r1" && item.detail.contains(REMOTE_CHECK_UNAVAILABLE)),
+        "{:?}",
+        bundle.items
+    );
+}
+
+/// A run on a paired host is checked on that host: its git state and the requirement's
+/// verifier, unchanged from the admitted revision there, run through the paired transport,
+/// and the run is graded on those results.
+#[tokio::test]
+async fn a_paired_host_run_is_checked_on_its_host_and_graded() {
+    use crate::paired_lane::{fake::FakeHost, scoped};
+    const TREE: &str = "/srv/ferryx/.ferryx-worktrees/ws/lane-1";
+    let pool = owner_pool().await;
+    let (goal, lane) = admit(&pool, "m-1", None).await;
+    let control = idle_control();
+    dispatcher(&pool, control.clone(), PANE).drain().await;
+    sqlx::query("UPDATE lanes SET cwd = ? WHERE key = ?")
+        .bind(TREE)
+        .bind(&lane)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO lane_owned_worktrees(lane_key, path, state, repo, branch, start_commit, origin_cwd, host_id)
+         VALUES (?, ?, 'registered', '/srv/ferryx', 'ferryx/ws/lane-1', 'abc123', '/srv/ferryx', ?)",
+    )
+    .bind(&lane)
+    .bind(TREE)
+    .bind(HOST)
+    .execute(&pool)
+    .await
+    .unwrap();
+    settle(&pool, PANE, 1_000).await;
+    let running = goal_of(&pool, &goal).await.unwrap().unwrap();
+    transition_goal(&pool, &goal, running.revision, RunState::Running, RunState::Verifying, None)
+        .await
+        .unwrap();
+    let host = Arc::new(FakeHost::default());
+    host.answer("git status --porcelain --untracked-files=no", 0, "");
+    host.answer("git rev-parse --verify -q HEAD", 0, "def456\n");
+    host.answer("git rev-list --count HEAD --not --remotes", 0, "0\n");
+    host.answer("git --no-replace-objects cat-file -e abc123:./verify.sh", 0, "");
+    host.answer(
+        "git --no-replace-objects diff --quiet --no-ext-diff --no-textconv abc123 -- verify.sh",
+        0,
+        "",
+    );
+    host.answer("sh verify.sh", 0, "READY");
+    let model = ScriptedModel::new(&[ASSESS_COMPLETE, CONVERGED]);
+    // This driver is on another machine than the binding's host.
+    let driver = CompletionDriver::new(pool.clone(), judge(&pool, model.clone()), control, "hub-other");
+    let graded = scoped(host.clone(), driver.verify(&goal)).await.unwrap();
+    assert!(matches!(graded, Verification::Claimed { .. }), "{graded:?}");
+    assert_eq!(model.prompts().len(), 2, "graded on the host's checks");
+    let calls = host.calls();
+    assert!(calls.contains(&format!("run {HOST} {TREE} sh verify.sh 120s")), "{calls:?}");
+    assert!(calls.iter().all(|call| call.contains(TREE)), "nothing ran outside the worktree: {calls:?}");
+
+    // A verifier the worker changed on the host is not run as it was left.
+    host.answer(
+        "git --no-replace-objects diff --quiet --no-ext-diff --no-textconv abc123 -- verify.sh",
+        1,
+        "",
+    );
+    let requirements = contract_of(&pool, &lane).await.unwrap().unwrap().requirements;
+    let unpinned = scoped(
+        host,
+        crate::goals::evidence::unpinned_verifiers(&pool, &lane, Some(HOST), &requirements),
+    )
+    .await
+    .unwrap();
+    assert!(unpinned[0].starts_with(VERIFIER_UNPINNED), "{unpinned:?}");
 }
 
 /// A settle whose pane is not idle when it is about to be graded (a quiet-timer idle) is not

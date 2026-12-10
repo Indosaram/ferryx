@@ -231,6 +231,31 @@ async fn git_item(pool: &SqlitePool, lane_key: &str, cwd: &str) -> EvidenceItem 
     }
 }
 
+/// [`git_item`] of a lane worktree on paired host `host`, read with git on that host.
+async fn remote_git_item(host: &str, cwd: &str) -> EvidenceItem {
+    let reasons = crate::lanes::settle_worktree::remote_worktree_reasons(host, cwd).await;
+    match reasons.first() {
+        None => EvidenceItem {
+            reference: "git:clean".into(),
+            source: EvidenceSource::FerryxGit,
+            passed: Some(true),
+            detail: format!("no uncommitted tracked files or unpushed commits on host {host}"),
+        },
+        Some(first) if first.starts_with("git state unreadable") => EvidenceItem {
+            reference: "git:unknown".into(),
+            source: EvidenceSource::FerryxGit,
+            passed: None,
+            detail: reasons.join("; "),
+        },
+        Some(_) => EvidenceItem {
+            reference: "git:dirty".into(),
+            source: EvidenceSource::FerryxGit,
+            passed: Some(false),
+            detail: reasons.join("; "),
+        },
+    }
+}
+
 /// [`git_item`] of a cron goal's live checkout: what the worker changed there.
 async fn cron_git_item(cwd: &str) -> EvidenceItem {
     match crate::lanes::settle_worktree::changed_paths(cwd).await {
@@ -433,11 +458,87 @@ async fn pin_signal(
     ))
 }
 
+/// [`pin_signal`] for a run on `host`: on a paired host the script cannot be copied out of the
+/// admitted revision there, so it runs in place only when that host's git shows it is exactly
+/// the admitted blob (present at `admitted`, no difference from it in the worktree); otherwise
+/// it is unpinned. Checked immediately before the run, on the host that runs it.
+async fn pin_for(
+    host: Option<&str>,
+    cwd: &str,
+    admitted: Option<&str>,
+    signal: DoneSignal,
+) -> Result<(DoneSignal, Option<PinnedScript>), String> {
+    let Some(host) = host else {
+        return pin_signal(cwd, admitted, signal).await;
+    };
+    let DoneSignal::Command { argv, .. } = &signal else {
+        return Ok((signal, None));
+    };
+    let Some(index) = script_index(argv) else {
+        return Ok((signal, None));
+    };
+    let script = argv[index].trim_start_matches("./").to_owned();
+    if script.is_empty() || script.split('/').any(|part| part == "..") {
+        return Err(format!(
+            "{VERIFIER_UNPINNED}: {script} is not a path inside the worktree"
+        ));
+    }
+    let Some(admitted) = admitted else {
+        return Err(format!(
+            "{VERIFIER_UNPINNED}: the lane has no admitted source revision to run {script} from"
+        ));
+    };
+    let paired = crate::paired_lane::current();
+    let git = |args: Vec<String>| {
+        let paired = std::sync::Arc::clone(&paired);
+        async move {
+            let argv: Vec<String> = ["git".to_owned(), "--no-replace-objects".to_owned()]
+                .into_iter()
+                .chain(args)
+                .collect();
+            paired
+                .run_command(host, cwd, &argv, std::time::Duration::from_secs(30))
+                .await
+                .map(|run| run.exit_code == Some(0))
+                .map_err(|refusal| format!("{VERIFIER_UNPINNED}: host {host}: {refusal}"))
+        }
+    };
+    let present = git(vec![
+        "cat-file".into(),
+        "-e".into(),
+        format!("{admitted}:./{script}"),
+    ])
+    .await?;
+    if !present {
+        return Err(format!(
+            "{VERIFIER_UNPINNED}: {script} is not in the admitted source revision {admitted}"
+        ));
+    }
+    let unchanged = git(vec![
+        "diff".into(),
+        "--quiet".into(),
+        "--no-ext-diff".into(),
+        "--no-textconv".into(),
+        admitted.to_owned(),
+        "--".into(),
+        script.clone(),
+    ])
+    .await?;
+    if !unchanged {
+        return Err(format!(
+            "{VERIFIER_UNPINNED}: {script} on host {host} differs from the admitted source revision {admitted}"
+        ));
+    }
+    Ok((signal, None))
+}
+
 /// The [`VERIFIER_UNPINNED`] details of the lane's non-waived requirements whose verifier
-/// script cannot be run as admitted. Empty when every script check can be pinned.
+/// script cannot be run as admitted, on the run's host (`None` is this machine). Empty when
+/// every script check can be pinned.
 pub async fn unpinned_verifiers(
     pool: &SqlitePool,
     lane_key: &str,
+    host_id: Option<&str>,
     requirements: &[super::contract::Requirement],
 ) -> Result<Vec<String>, GoalError> {
     let cwd: Option<String> = sqlx::query_scalar("SELECT cwd FROM lanes WHERE key = ?")
@@ -456,7 +557,7 @@ pub async fn unpinned_verifiers(
         let Some(signal) = verifier_signal(&requirement.verifier) else {
             continue;
         };
-        if let Err(detail) = pin_signal(&cwd, admitted.as_deref(), signal).await {
+        if let Err(detail) = pin_for(host_id, &cwd, admitted.as_deref(), signal).await {
             unpinned.push(format!("{} ({})", detail, requirement.id));
         }
     }
@@ -464,11 +565,11 @@ pub async fn unpinned_verifiers(
 }
 
 /// A fresh evidence bundle for one supervisor run: the bound worker session read on its host
-/// (never `lanes.omo_thread_id`) and the latest claim; and, only when the run is on this
-/// machine (`host_id` is `None`), the lane's git state and one Ferryx-run check per
-/// requirement whose verifier names one ([`verifier_signal`], ref [`requirement_check_ref`]).
-/// A run on another host gets no local git and no local checks: this hub's checkout at the
-/// same path is not that host's. Waived requirements are not checked.
+/// (never `lanes.omo_thread_id`), the latest claim, the lane's git state and one Ferryx-run
+/// check per requirement whose verifier names one ([`verifier_signal`], ref
+/// [`requirement_check_ref`]). A run on paired host `host_id` has its git state and checks
+/// read on that host ([`crate::paired_lane`]), never from this hub's checkout at the same path.
+/// Waived requirements are not checked.
 /// A verifier script runs as it was at the lane's admitted source revision ([`pin_signal`]);
 /// one that cannot be pinned is a failed check.
 pub async fn collect_for_run<C: AgentControl + ?Sized>(
@@ -507,8 +608,11 @@ pub async fn collect_for_run<C: AgentControl + ?Sized>(
             detail: "the lane has no pane".into(),
         }),
     }
-    if host_id.is_none() {
-        items.push(git_item(pool, lane_key, &cwd).await);
+    {
+        items.push(match host_id {
+            None => git_item(pool, lane_key, &cwd).await,
+            Some(host) => remote_git_item(host, &cwd).await,
+        });
         let admitted = admitted_revision(pool, lane_key).await?;
         for requirement in requirements {
             if requirement.status == super::types::RequirementStatus::Waived {
@@ -517,13 +621,16 @@ pub async fn collect_for_run<C: AgentControl + ?Sized>(
             let Some(signal) = verifier_signal(&requirement.verifier) else {
                 continue;
             };
-            let (passed, detail) = match pin_signal(&cwd, admitted.as_deref(), signal).await {
+            let (passed, detail) = match pin_for(host_id, &cwd, admitted.as_deref(), signal).await {
                 Err(detail) => (false, detail),
                 Ok((signal, pinned)) => {
-                    let check =
-                        check_signals(std::slice::from_ref(&signal), std::path::Path::new(&cwd))
-                            .await
-                            .pop();
+                    let check = crate::lanes::signals::check_signals_for_host(
+                        std::slice::from_ref(&signal),
+                        std::path::Path::new(&cwd),
+                        host_id,
+                    )
+                    .await
+                    .pop();
                     drop(pinned);
                     match check {
                         Some(check) => {
