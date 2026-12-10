@@ -52,8 +52,8 @@ where
     }
 }
 
-/// The floor of the failure backoff ceiling: a job is never held back longer than its own
-/// period, nor less than this.
+/// The smallest failure backoff ceiling. A job whose own period is longer is capped at that
+/// period instead ([`failure_backoff_ceiling`]).
 pub const FAILURE_BACKOFF_CEILING: Duration = Duration::from_secs(3600);
 
 /// The backoff after `consecutive_failures` failures with the default 1 h ceiling.
