@@ -5,7 +5,17 @@ import path from 'node:path';
 
 import net from 'node:net';
 
-import { CURSOR_POSITION_QUERY, GuardError, connectJsonLines, cursorQueryScanner, daemonEndpoint, makeLayout, stageSoakDaemon } from '../lib/perf-fixture.mjs';
+import {
+  CURSOR_POSITION_QUERY,
+  CURSOR_POSITION_REPORT,
+  GuardError,
+  connectJsonLines,
+  cursorQueryScanner,
+  daemonEndpoint,
+  makeLayout,
+  settlePanes,
+  stageSoakDaemon,
+} from '../lib/perf-fixture.mjs';
 import {
   defaultBin,
   guiPanesHeld,
@@ -298,5 +308,58 @@ describe('cursor position queries', () => {
     expect(scan(Buffer.from('6nxx'))).toBe(1);
     expect(scan(Buffer.from(`${CURSOR_POSITION_QUERY}a${CURSOR_POSITION_QUERY}`))).toBe(2);
     expect(scan(Buffer.from('x'.repeat(4096)))).toBe(0);
+  });
+
+  // A fake daemon whose one pane has sent only a query (the maho-win ConPTY case) and prints its
+  // prompt once `printsAfterAnswer` and the answer arrives.
+  async function settleAgainstFakePane({ printsAfterAnswer, timeoutMs }) {
+    let subscriber = null;
+    const server = net.createServer((socket) => {
+      subscriber = socket;
+      let buffer = '';
+      socket.on('data', (chunk) => {
+        buffer += chunk.toString('utf8');
+        let index;
+        while ((index = buffer.indexOf('\n')) !== -1) {
+          const frame = JSON.parse(buffer.slice(0, index));
+          buffer = buffer.slice(index + 1);
+          if (frame.type === 'handshake') socket.write('{"type":"handshakeOk","pid":4242}\n');
+          if (frame.type === 'attach') {
+            socket.write(`${JSON.stringify({ type: 'attachOk', history: Buffer.from(CURSOR_POSITION_QUERY).toString('base64') })}\n`);
+          }
+        }
+      });
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const writes = [];
+    const data = {
+      call: async (request) => {
+        writes.push(request);
+        if (printsAfterAnswer) {
+          subscriber.write(`${JSON.stringify({ type: 'output', sessionId: 's1', data: Buffer.from('PS C:\\> ').toString('base64') })}\n`);
+        }
+        return { type: 'writeOk' };
+      },
+    };
+    try {
+      const answered = await settlePanes({
+        endpoint: { host: '127.0.0.1', port: server.address().port }, pid: 4242, data, sessionIds: ['s1'], timeoutMs,
+      }).catch((error) => error);
+      return { answered, writes };
+    } finally {
+      server.close();
+    }
+  }
+
+  test('settlePanes answers a pane\'s query and returns once it prints its prompt', async () => {
+    const { answered, writes } = await settleAgainstFakePane({ printsAfterAnswer: true, timeoutMs: 10_000 });
+    expect(answered).toBe(1);
+    expect(writes).toEqual([{ type: 'write', sessionId: 's1', data: Buffer.from(CURSOR_POSITION_REPORT).toString('base64') }]);
+  });
+
+  test('settlePanes fails a pane that prints nothing besides its query', async () => {
+    const { answered, writes } = await settleAgainstFakePane({ printsAfterAnswer: false, timeoutMs: 300 });
+    expect(answered.code).toBe('PANE_SILENT');
+    expect(writes.length).toBe(1);
   });
 });

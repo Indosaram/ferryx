@@ -52,7 +52,10 @@
 //              `[Console]::Out.Write('x' * B)` there and `head -c B /dev/zero | tr` elsewhere.
 //              Outside the gui scenario the reader answers a pane's cursor position query
 //              (ESC[6n) as a terminal would: a Windows ConPTY pane prints nothing until it is
-//              answered. output.cursorReports counts the answers.
+//              answered. A run that keeps no reader (idle, helper without --bytes-per-tick)
+//              settles each pane once before sampling instead (settlePanes): it answers the
+//              query and waits for the prompt, then detaches. output.cursorReports counts the
+//              answers either way.
 //   tunnelSidecarWrites  changes of <data>/ssh_tunnel_runtimes.json (mtime, inode or size) per tick.
 // Every sampler subprocess has a deadline (--sampler-timeout-ms, 3000): a hung `ps`/`footprint`
 // yields a null observation and is counted in `samplerTimeouts`, it never stalls the run.
@@ -137,8 +140,10 @@ import {
   stageSoakDaemon,
   writeOutputCommand,
   outputCommand,
+  CURSOR_POSITION_QUERY,
   CURSOR_POSITION_REPORT,
   cursorQueryScanner,
+  settlePanes,
 } from '../lib/perf-fixture.mjs';
 import {
   DEFAULT_MAX_REGRESS_PCT,
@@ -650,6 +655,34 @@ async function helperCall(connection, token, op, params = {}, timeoutMs) {
   return reply.data;
 }
 
+/**
+ * The helper half of settlePanes: reads one PTY from its start until it has printed anything besides
+ * cursor position queries, answering each query. For runs that keep no reader on their PTYs.
+ */
+async function settleHelperPty(connection, token, target, timeoutMs = 30_000) {
+  const scan = cursorQueryScanner();
+  const report = Buffer.from(CURSOR_POSITION_REPORT, 'utf8').toString('base64');
+  const deadline = Date.now() + timeoutMs;
+  let cursor = '0';
+  let bytes = 0;
+  let queries = 0;
+  while (bytes <= queries * CURSOR_POSITION_QUERY.length) {
+    if (Date.now() >= deadline) {
+      throw new UnverifiedError('PANE_SILENT', `pty ${target} printed ${bytes} B (${queries} cursor queries) and nothing else within ${timeoutMs} ms`);
+    }
+    const page = await helperCall(connection, token, 'pty.read', { target, cursor, waitMs: 1000 }, 15_000);
+    for (const chunk of page?.chunks ?? []) {
+      const chunkBytes = Buffer.from(chunk.data ?? '', 'base64');
+      bytes += chunkBytes.length;
+      const found = scan(chunkBytes);
+      queries += found;
+      for (let query = 0; query < found; query += 1) await helperCall(connection, token, 'pty.write', { target, data: report });
+    }
+    cursor = String(page?.cursor ?? cursor);
+  }
+  return queries;
+}
+
 /** Serves a built frontend at the debug GUI's devUrl (127.0.0.1:5173) with SPA fallback. */
 function serveDist(dir) {
   const root = path.resolve(dir);
@@ -1110,6 +1143,8 @@ async function main(argv = process.argv.slice(2)) {
             }
           })();
         }
+      } else if (answersCursor) {
+        for (const target of targets) observed.cursorReports += await settleHelperPty(control, endpoint.token, target);
       }
       helper = { control, token: endpoint.token, targets };
       result.params.helperPtys = targets.length;
@@ -1199,6 +1234,10 @@ async function main(argv = process.argv.slice(2)) {
           // A query the pane sent before this attach is in the replayed history.
           answerQueries(Buffer.from(attached.history ?? '', 'base64'));
         }
+      } else if (answersCursor) {
+        observed.cursorReports += await settlePanes({
+          endpoint: daemonEndpoint(layout, 'data', platform), pid: daemonEntry.child.pid, data, sessionIds,
+        });
       }
 
       if (options.scenario === 'gui') {

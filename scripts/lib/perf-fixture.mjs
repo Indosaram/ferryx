@@ -832,6 +832,73 @@ export function cursorQueryScanner() {
   };
 }
 
+/**
+ * Brings every daemon pane to its first prompt before a window that keeps no subscriber on it (idle,
+ * the soak). Each session is attached once on its own connection; every cursor position query in its
+ * output is answered through `data`, and the connection is dropped once the pane has printed anything
+ * besides queries. Without it a Windows ConPTY pane stays blocked on its query for the whole window,
+ * and the run measures a shell that never started. Where no shell asks, this only waits for the
+ * prompt. Resolves the number of queries answered; a pane that prints nothing else within
+ * `timeoutMs` is PANE_SILENT.
+ */
+export async function settlePanes({ endpoint, pid, data, sessionIds, timeoutMs = 30_000 }) {
+  const report = Buffer.from(CURSOR_POSITION_REPORT, 'utf8').toString('base64');
+  const settleOne = async (sessionId) => {
+    const scan = cursorQueryScanner();
+    let bytes = 0;
+    let queries = 0;
+    let failure = null;
+    let answered = Promise.resolve();
+    let markPrinted;
+    const printed = new Promise((resolve) => { markPrinted = resolve; });
+    const take = (chunk) => {
+      bytes += chunk.length;
+      const found = scan(chunk);
+      queries += found;
+      for (let query = 0; query < found; query += 1) {
+        answered = answered
+          .then(() => data.call({ type: 'write', sessionId, data: report }))
+          .then((reply) => { if (reply?.type !== 'writeOk') failure ??= `write ${JSON.stringify(reply).slice(0, 200)}`; })
+          .catch((error) => { failure ??= String(error?.message ?? error); });
+      }
+      if (bytes > queries * CURSOR_POSITION_QUERY.length) markPrinted();
+    };
+    const subscriber = await connectJsonLines(endpoint, 15_000, 30_000, (frame) => {
+      if (frame.type === 'output' && (frame.sessionId === undefined || frame.sessionId === sessionId)) {
+        take(Buffer.from(frame.data ?? '', 'base64'));
+      }
+    });
+    let timer = null;
+    try {
+      await handshakeWith(subscriber, pid);
+      const attached = await subscriber.call({ type: 'attach', sessionId, afterSequence: 0 });
+      if (attached?.type !== 'attachOk') {
+        throw new UnverifiedError('PANE_SETTLE_FAILED', `attach ${sessionId}: ${JSON.stringify(attached).slice(0, 300)}`);
+      }
+      // A query or prompt the pane printed before this attach is in the replayed history.
+      take(Buffer.from(attached.history ?? '', 'base64'));
+      const settled = await Promise.race([
+        printed.then(() => true),
+        new Promise((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); }),
+      ]);
+      await answered;
+      if (failure) throw new UnverifiedError('PANE_SETTLE_FAILED', `answering ${sessionId}'s cursor query: ${failure}`);
+      if (!settled) {
+        throw new UnverifiedError(
+          'PANE_SILENT',
+          `session ${sessionId} printed ${bytes} B (${queries} cursor queries) and nothing else within ${timeoutMs} ms`,
+        );
+      }
+      return queries;
+    } finally {
+      clearTimeout(timer);
+      subscriber.close();
+    }
+  };
+  const answers = await Promise.all(sessionIds.map(settleOne));
+  return answers.reduce((sum, count) => sum + count, 0);
+}
+
 // ---------------------------------------------------------------------------------------------
 // daemon startup and workload helpers shared by the harnesses
 // ---------------------------------------------------------------------------------------------
