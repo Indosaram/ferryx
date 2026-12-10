@@ -60,6 +60,8 @@
 //   tunnelSidecarWrites}` (plus verdict/exitCode/errors/notes/coverage) and <out>/summary.md.
 //   gitSha is the commit the measured binaries were built from (--bin-git-sha <sha> or
 //   FERRYX_PERF_BIN_GIT_SHA; null when not given), harnessGitSha the checkout running this script.
+//   --bin-source-dir <dir> (FERRYX_PERF_BIN_SOURCE_DIR, default this checkout) is the tree the
+//   binaries were built from; --keeper on stages the keeper generation under its src-tauri version.
 //
 // --compare: refused (exit 2) unless the baseline has this run's platform, scenario and workload
 //   params. Exit 1 when any metric of any role in the baseline is worse than the baseline by more
@@ -113,6 +115,7 @@ import {
   assertIsolated,
   connectDaemon,
   connectJsonLines,
+  daemonEndpoint,
   handshakeWith,
   connectKeeper,
   daemonArgv,
@@ -202,6 +205,7 @@ export function parseGateArgs(argv, env = process.env, platform = process.platfo
     guiRestoreTimeoutS: 120,
     guiServeDist: null,
     binGitSha: env.FERRYX_PERF_BIN_GIT_SHA ?? null,
+    binSourceDir: env.FERRYX_PERF_BIN_SOURCE_DIR ?? null,
     help: false,
   };
   const take = (index, flag) => {
@@ -238,6 +242,7 @@ export function parseGateArgs(argv, env = process.env, platform = process.platfo
       case '--sampler-timeout-ms': options.samplerTimeoutMs = number(take(++i, flag), flag, { integer: true, min: 100 }); break;
       case '--gui-serve-dist': options.guiServeDist = path.resolve(take(++i, flag)); break;
       case '--bin-git-sha': options.binGitSha = take(++i, flag); break;
+      case '--bin-source-dir': options.binSourceDir = take(++i, flag); break;
       case '--gui-restore-timeout-s': options.guiRestoreTimeoutS = number(take(++i, flag), flag, { min: 1 }); break;
       case '--help': case '-h': options.help = true; break;
       default:
@@ -248,6 +253,10 @@ export function parseGateArgs(argv, env = process.env, platform = process.platfo
   if (options.help) return options;
   if (options.binGitSha !== null && !/^[0-9a-f]{7,40}$/.test(options.binGitSha)) {
     throw new GuardError(`--bin-git-sha must be a git commit id, got ${options.binGitSha}`);
+  }
+  options.binSourceDir = path.resolve(options.binSourceDir ?? REPO_ROOT);
+  if (!existsSync(path.join(options.binSourceDir, 'src-tauri', 'Cargo.toml'))) {
+    throw new GuardError(`--bin-source-dir has no src-tauri/Cargo.toml: ${options.binSourceDir}`);
   }
   if (!SCENARIOS.includes(options.scenario)) {
     throw new GuardError(`scenario must be one of ${SCENARIOS.join('|')}, got ${options.scenario}`);
@@ -833,6 +842,7 @@ async function main(argv = process.argv.slice(2)) {
       ptys: options.scenario === 'helper' ? options.ptys : undefined,
       dagSubs: options.scenario === 'helper' ? options.dagSubs : undefined,
       sampleMs: options.sampleMs,
+      binSourceDir: options.binSourceDir,
       bins: {},
     },
     processes: {},
@@ -1107,7 +1117,7 @@ async function main(argv = process.argv.slice(2)) {
           if (!keeperProof) await sleep(100);
         }
         if (!keeperProof) throw new UnverifiedError('KEEPER_UNREACHABLE', 'keeper never answered HELLO with the pid we spawned');
-        daemonBin = stageSoakDaemon(layout, options.daemonBin, options.keeperBin, platform);
+        daemonBin = stageSoakDaemon(layout, options.daemonBin, options.keeperBin, platform, options.binSourceDir);
         roles.set('keeper', { pid: keeperEntry.child.pid, name: path.basename(options.keeperBin, EXE), entry: keeperEntry });
       }
       const daemonEntry = spawnRole('daemon', daemonBin, daemonArgv(), { captureStdout: true });
@@ -1116,6 +1126,7 @@ async function main(argv = process.argv.slice(2)) {
         pid: daemonEntry.child.pid,
         readStdout: () => daemonEntry.tail,
         isGone: () => daemonEntry.exited,
+        platform,
       });
       connections.push(connected.control, connected.data);
       data = connected.data;
@@ -1142,7 +1153,7 @@ async function main(argv = process.argv.slice(2)) {
         // An attach turns its connection into that one session's output stream (server.rs
         // pump_session_stream), so each session gets its own subscriber, as each GUI pane does.
         for (const sessionId of sessionIds) {
-          const subscriber = await connectJsonLines(layout.daemonSocket, 15_000, 30_000, (frame) => {
+          const subscriber = await connectJsonLines(daemonEndpoint(layout, 'data', platform), 15_000, 30_000, (frame) => {
             if (frame.sessionId !== undefined && frame.sessionId !== sessionId) return;
             if (frame.type === 'output') observed.bytes += Buffer.from(frame.data ?? '', 'base64').length;
             else if (frame.type === 'replayGap' || frame.type === 'gap') observed.gaps += 1;

@@ -88,7 +88,7 @@ use crate::ffi::crypto_api::MahoMailSetDefaultSmimeIdentity;
 use crate::ffi::crypto_api::MahoMailSignEmailPgp;
 use crate::ffi::crypto_api::MahoMailSignEmailSmime;
 use crate::ffi::crypto_api::MahoMailVerifyEmailPgp;
-use crate::ffi::crypto_api::MahoMailVerifyEmailSmime;
+use crate::ffi::crypto_api::MahoMailVerifyEmailSmimeFrom;
 use crate::ffi::data_api::MahoMailCreateContactGroup;
 use crate::ffi::data_api::MahoMailCreateSignature;
 use crate::ffi::data_api::MahoMailCreateTemplate;
@@ -148,6 +148,7 @@ use crate::ffi::organize_api::MahoMailRemoveLabelFromEmail;
 use crate::ffi::organize_api::MahoMailReorderMailRules;
 use crate::ffi::organize_api::MahoMailSaveSearch;
 use crate::ffi::organize_api::MahoMailScheduleSend;
+use crate::ffi::organize_api::MahoMailRetryScheduledSend;
 use crate::ffi::organize_api::MahoMailSetReminder;
 use crate::ffi::organize_api::MahoMailSnoozeEmail;
 use crate::ffi::organize_api::MahoMailStartScheduler;
@@ -167,6 +168,7 @@ use crate::ffi::write_api::MahoMailBatchDelete;
 use crate::ffi::write_api::MahoMailBatchMarkRead;
 use crate::ffi::write_api::MahoMailBatchMarkUnread;
 use crate::ffi::write_api::MahoMailBatchMove;
+use crate::ffi::write_api::MahoMailBatchPermanentDelete;
 use crate::ffi::write_api::MahoMailBatchToggleStar;
 use crate::ffi::write_api::MahoMailCreateFolder;
 use crate::ffi::write_api::MahoMailDeleteEmail;
@@ -178,6 +180,7 @@ use crate::ffi::write_api::MahoMailListPendingMutations;
 use crate::ffi::write_api::MahoMailMarkRead;
 use crate::ffi::write_api::MahoMailMarkUnread;
 use crate::ffi::write_api::MahoMailMoveEmail;
+use crate::ffi::write_api::MahoMailPermanentDeleteEmail;
 use crate::ffi::write_api::MahoMailRenameFolder;
 use crate::ffi::write_api::MahoMailSyncFolder;
 use crate::ffi::write_api::MahoMailSyncFolders;
@@ -207,8 +210,79 @@ impl DispatchError {
             Self::UnknownMethod(_) => "MAIL_UNKNOWN_METHOD",
             Self::InvalidArgument { .. } => "MAIL_INVALID_ARGUMENT",
             Self::Rejected(_) => "MAIL_REJECTED",
+            // The backend's own structured refusals keep their code (B10).
+            Self::Failed(message) if message.contains(crate::ffi::write_api::MAIL_NO_TRASH) => {
+                crate::ffi::write_api::MAIL_NO_TRASH
+            }
+            // B14: a server change that would reuse the stored secret.
+            Self::Failed(message)
+                if message.contains(crate::ffi::onboarding_api::MAIL_CREDENTIALS_REQUIRED) =>
+            {
+                crate::ffi::onboarding_api::MAIL_CREDENTIALS_REQUIRED
+            }
+            // No AI provider configured: the UI offers the AI settings.
+            Self::Failed(message) if message.contains(crate::ffi::ai_api::MAIL_AI_NOT_CONFIGURED) => {
+                crate::ffi::ai_api::MAIL_AI_NOT_CONFIGURED
+            }
+            // An agent-facing read of an account the owner keeps from the assistant (A3).
+            Self::Failed(message) if message.contains(crate::read::ASSISTANT_EXCLUDED) => {
+                crate::read::ASSISTANT_EXCLUDED
+            }
             Self::Failed(_) => "MAIL_FAILED",
         }
+    }
+}
+
+/// Why a mail method is the machine owner's alone, or `None` when any local client of the
+/// daemon may call it (reads, flag changes, drafts, agent sends).
+///
+/// `method` is a [`METHODS`] name; for `CallBackend` the command in `args[0]` is classified.
+/// The daemon refuses an owner-only method to a process running inside a Ferryx pane, so an
+/// agent there can read mail (subject to the per-account assistant switch) and send through
+/// `AgentSendEmail`, whose undo window it cannot skip, but cannot send as the owner, export or
+/// use secret keys, or change accounts, settings, AI endpoints or rules.
+pub fn owner_only_reason(method: &str, args: &Value) -> Option<&'static str> {
+    let (name, body) = if method == "CallBackend" {
+        let command = args.get(0).and_then(Value::as_str).unwrap_or_default();
+        let body = args
+            .get(1)
+            .and_then(Value::as_str)
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .unwrap_or(Value::Null);
+        (command, body)
+    } else {
+        (method, Value::Null)
+    };
+    match name {
+        "SendEmail" | "QueueEmail" | "FlushOutbox" | "RetryOutboxItem" | "ScheduleSend"
+        | "RetryScheduledSend" | "SendMdnReceipt" | "DelegateEmail" | "UpdateRsvp" => {
+            Some("sends mail as the owner")
+        }
+        // A public key export is harmless; the private half, or an unreadable flag, is not.
+        "ExportPgpKey" => {
+            let include_private = if method == "CallBackend" {
+                body.get("include_private").and_then(Value::as_bool)
+            } else {
+                args.get(1).and_then(Value::as_bool)
+            };
+            (include_private != Some(false)).then_some("exports a private key")
+        }
+        "SignEmailPgp" | "SignEmailSmime" | "DecryptEmailPgp" | "DecryptEmailSmime" => {
+            Some("uses the owner's private key")
+        }
+        "GeneratePgpKey" | "ImportPgpKey" | "DeletePgpKey" | "SetDefaultPgpKey"
+        | "ImportSmimeIdentity" | "DeleteSmimeIdentity" | "SetDefaultSmimeIdentity"
+        | "CleanupSmimeForAccount" => Some("changes the owner's keys"),
+        "AddAccount" | "UpdateAccount" | "DeleteAccount" | "ReconnectAccount" | "TestConnection"
+        | "OAuthStartUrl" | "OAuthComplete" | "OAuthLoopbackSignIn" | "OAuthCancel"
+        | "RefreshOAuthToken" | "DeleteFolder" => Some("changes mail accounts"),
+        "SetAppSetting" | "UpdateBehaviorSetting" | "SaveAiConfig" | "DeleteAiConfig"
+        | "TestAiConnection" => Some("changes mail settings"),
+        "CreateMailRule" | "UpdateMailRule" | "DeleteMailRule" | "ReorderMailRules" => {
+            Some("changes mail rules")
+        }
+        "ImportEmlContent" | "ImportMboxContent" => Some("imports mail into the store"),
+        _ => None,
     }
 }
 
@@ -217,11 +291,15 @@ pub const METHODS: &[&str] = &[
     "AddAccount",
     "AddLabelToEmail",
     "AdjustTone",
+    "AgentGetEmail",
+    "AgentListInbox",
+    "AgentSearchEmails",
     "AutoImportCalendarEvents",
     "BatchDelete",
     "BatchMarkRead",
     "BatchMarkUnread",
     "BatchMove",
+    "BatchPermanentDelete",
     "BatchToggleStar",
     "CallBackend",
     "CancelScheduledSend",
@@ -321,6 +399,7 @@ pub const METHODS: &[&str] = &[
     "OAuthComplete",
     "OAuthLoopbackSignIn",
     "OAuthStartUrl",
+    "PermanentDeleteEmail",
     "PinEmail",
     "PopulateContactsFromHistory",
     "QueueEmail",
@@ -330,6 +409,7 @@ pub const METHODS: &[&str] = &[
     "RenameFolder",
     "ReorderMailRules",
     "RetryOutboxItem",
+    "RetryScheduledSend",
     "SaveAiConfig",
     "SaveDraft",
     "SaveSearch",
@@ -462,6 +542,7 @@ pub const BACKEND_COMMANDS: &[&str] = &[
     "RemoveLabelFromEmail",
     "ReorderMailRules",
     "RetryOutboxItem",
+    "RetryScheduledSend",
     "SaveAiConfig",
     "SaveDraft",
     "SaveSearch",
@@ -523,6 +604,26 @@ pub async fn dispatch(method: &str, args: Value) -> Result<Value, DispatchError>
                 MahoMailAddLabelToEmail(email_id.as_ptr(), label_id.as_ptr(), cb, ud)
             })
         }
+        // Agent-facing reads (`ferryx-cli mail list/search/read`): unlike the owner's
+        // ListEmails/SearchEmails/GetEmail they honor `mail.ai_excluded_accounts` (A3).
+        "AgentGetEmail" => {
+            let email_id = args.str(0, "email_id")?;
+            return crate::read::assistant::get(email_id).await.map_err(assistant_error);
+        }
+        "AgentListInbox" => {
+            let limit = args.i64(0, "limit")?;
+            let offset = args.i64(1, "offset")?;
+            let limit = if limit <= 0 { 50 } else { limit };
+            return crate::read::assistant::list_inbox(limit, offset)
+                .await
+                .map_err(assistant_error);
+        }
+        "AgentSearchEmails" => {
+            let query_json = args.str(0, "query_json")?;
+            return crate::read::assistant::search(query_json)
+                .await
+                .map_err(assistant_error);
+        }
         "AdjustTone" => {
             let request_json = cstr(args.str(0, "request_json")?)?;
             call(method, |cb, ud| {
@@ -549,6 +650,12 @@ pub async fn dispatch(method: &str, args: Value) -> Result<Value, DispatchError>
             let request_json = cstr(args.str(0, "request_json")?)?;
             call(method, |cb, ud| {
                 MahoMailBatchDelete(request_json.as_ptr(), cb, ud)
+            })
+        }
+        "BatchPermanentDelete" => {
+            let request_json = cstr(args.str(0, "request_json")?)?;
+            call(method, |cb, ud| {
+                MahoMailBatchPermanentDelete(request_json.as_ptr(), cb, ud)
             })
         }
         "BatchMarkRead" => {
@@ -842,19 +949,35 @@ pub async fn dispatch(method: &str, args: Value) -> Result<Value, DispatchError>
                 MahoMailExportSmimeCert(id.as_ptr(), cb, ud)
             })
         }
+        // Autofill only: the requesting page's origin (arg 4) is required so the backend
+        // can bind a code to it; the look-back is clamped and excluded accounts are skipped
+        // in `otp_api`.
         "ExtractOtp" => {
             let account_id = cstr(args.str(0, "account_id")?)?;
             let folder_id = cstr(args.str(1, "folder_id")?)?;
             let query = cstr(args.str(2, "query")?)?;
             let max_age_seconds = args.i64(3, "max_age_seconds")?;
-            let page_origin = std::ptr::null::<c_char>();
+            let origin = args.str(4, "page_origin")?;
+            if origin.trim().is_empty() {
+                return Err(DispatchError::InvalidArgument {
+                    name: "page_origin".into(),
+                    reason: "the requesting page origin is required".into(),
+                });
+            }
+            if max_age_seconds < 0 {
+                return Err(DispatchError::InvalidArgument {
+                    name: "max_age_seconds".into(),
+                    reason: "must not be negative".into(),
+                });
+            }
+            let page_origin = cstr(origin)?;
             call(method, |cb, ud| {
                 MahoMailExtractOtp(
                     account_id.as_ptr(),
                     folder_id.as_ptr(),
                     query.as_ptr(),
                     max_age_seconds,
-                    page_origin,
+                    page_origin.as_ptr(),
                     cb,
                     ud,
                 )
@@ -1239,6 +1362,14 @@ pub async fn dispatch(method: &str, args: Value) -> Result<Value, DispatchError>
                 )
             })
         }
+        // Confirmed permanent delete (B10): the UI calls this only after the user
+        // accepted a `MAIL_NO_TRASH` refusal of `DeleteEmail`.
+        "PermanentDeleteEmail" => {
+            let email_id = cstr(args.str(0, "email_id")?)?;
+            call(method, |cb, ud| {
+                MahoMailPermanentDeleteEmail(email_id.as_ptr(), cb, ud)
+            })
+        }
         "PinEmail" => {
             let email_id = cstr(args.str(0, "email_id")?)?;
             call(method, |cb, ud| MahoMailPinEmail(email_id.as_ptr(), cb, ud))
@@ -1299,6 +1430,12 @@ pub async fn dispatch(method: &str, args: Value) -> Result<Value, DispatchError>
             let item_id = cstr(args.str(0, "item_id")?)?;
             call(method, |cb, ud| {
                 MahoMailRetryOutboxItem(item_id.as_ptr(), cb, ud)
+            })
+        }
+        "RetryScheduledSend" => {
+            let id = cstr(args.str(0, "id")?)?;
+            call(method, |cb, ud| {
+                MahoMailRetryScheduledSend(id.as_ptr(), cb, ud)
             })
         }
         "SaveAiConfig" => {
@@ -1585,8 +1722,10 @@ pub async fn dispatch(method: &str, args: Value) -> Result<Value, DispatchError>
         }
         "VerifyEmailSmime" => {
             let signed_body = cstr(args.str(0, "signed_body")?)?;
+            // Optional second argument: the message's From, for `signer_matches_from` (B11).
+            let from_address = cstr(args.str(1, "from_address")?)?;
             call(method, |cb, ud| {
-                MahoMailVerifyEmailSmime(signed_body.as_ptr(), cb, ud)
+                MahoMailVerifyEmailSmimeFrom(signed_body.as_ptr(), from_address.as_ptr(), cb, ud)
             })
         }
         "CallBackend" => {
@@ -2150,6 +2289,12 @@ async fn call_backend(command: &str, body: Body) -> Result<Value, DispatchError>
                 MahoMailRetryOutboxItem(a0.as_ptr(), cb, ud)
             })
         }
+        "RetryScheduledSend" => {
+            let a0 = cstr(body.str_or_empty("item_id"))?;
+            call(command, |cb, ud| {
+                MahoMailRetryScheduledSend(a0.as_ptr(), cb, ud)
+            })
+        }
         "SaveAiConfig" => {
             let a0 = cstr(body.raw())?;
             call(command, |cb, ud| MahoMailSaveAiConfig(a0.as_ptr(), cb, ud))
@@ -2360,8 +2505,9 @@ async fn call_backend(command: &str, body: Body) -> Result<Value, DispatchError>
         }
         "VerifyEmailSmime" => {
             let a0 = cstr(body.str_or_empty("signed_body"))?;
+            let a1 = cstr(body.str_or_empty("from_address"))?;
             call(command, |cb, ud| {
-                MahoMailVerifyEmailSmime(a0.as_ptr(), cb, ud)
+                MahoMailVerifyEmailSmimeFrom(a0.as_ptr(), a1.as_ptr(), cb, ud)
             })
         }
         "StartAutoSync" => {
@@ -2375,8 +2521,12 @@ async fn call_backend(command: &str, body: Body) -> Result<Value, DispatchError>
                 Err(DispatchError::Failed("Failed to start sync".into()))
             };
         }
+        // Sync belongs to the daemon (contract C2): it runs for every client whether or not a
+        // mail window is open, so one window unmounting must not stop it for all of them.
+        // Answered for older UIs that still call it; an account's workers stop when the
+        // account is removed, and all of them when the daemon stops (`host::stop`).
         "StopAutoSync" => {
-            crate::ffi::MahoMailStopSync();
+            log::debug!("StopAutoSync ignored: the daemon owns mail sync");
             return Ok(serde_json::json!({}));
         }
         "StartIdleMonitor" => {
@@ -2460,6 +2610,17 @@ fn cstr(value: String) -> Result<CString, DispatchError> {
         name: "string".into(),
         reason: "contains a NUL byte".into(),
     })
+}
+
+/// A refused or failed agent-facing read keeps the backend's message (`ASSISTANT_EXCLUDED: ...`
+/// when the owner keeps the account from the assistant).
+fn assistant_error(error: crate::error::MailFfiError) -> DispatchError {
+    match error {
+        crate::error::MailFfiError::NotInitialized | crate::error::MailFfiError::KeysMissing => {
+            DispatchError::Rejected(error.to_string())
+        }
+        other => DispatchError::Failed(other.to_string()),
+    }
 }
 
 /// The positional arguments of a mojom method.

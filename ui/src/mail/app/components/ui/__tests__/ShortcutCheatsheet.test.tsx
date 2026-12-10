@@ -3,42 +3,38 @@ import userEvent from "@testing-library/user-event";
 import { describe, it, expect, vi } from "vitest";
 import { ShortcutCheatsheet } from "../ShortcutCheatsheet";
 
+const ENTRIES = [
+  { keys: "c", description: "Compose new email" },
+  { keys: "j", description: "Next email" },
+  { keys: "Ctrl+Enter", description: "Send email" },
+  { keys: "Ctrl+Shift+K", description: "Command palette" },
+];
+
 describe("ShortcutCheatsheet", () => {
   it("does not render content when isOpen is false", () => {
-    render(
-      <ShortcutCheatsheet isOpen={false} onClose={vi.fn()} />,
-    );
+    render(<ShortcutCheatsheet isOpen={false} onClose={vi.fn()} entries={ENTRIES} />);
     expect(screen.queryByText("Keyboard Shortcuts")).not.toBeInTheDocument();
   });
 
   it("renders shortcut list when isOpen is true", () => {
-    render(
-      <ShortcutCheatsheet isOpen={true} onClose={vi.fn()} />,
-    );
+    render(<ShortcutCheatsheet isOpen={true} onClose={vi.fn()} entries={ENTRIES} />);
     expect(screen.getByText("Keyboard Shortcuts")).toBeInTheDocument();
   });
 
   it("calls onClose when close button is clicked", async () => {
     const user = userEvent.setup();
     const onClose = vi.fn();
-    render(
-      <ShortcutCheatsheet isOpen={true} onClose={onClose} />,
-    );
-    const closeButton = screen.getByRole("button", { name: "Close" });
-    await user.click(closeButton);
+    render(<ShortcutCheatsheet isOpen={true} onClose={onClose} entries={ENTRIES} />);
+    await user.click(screen.getByRole("button", { name: "Close" }));
     expect(onClose).toHaveBeenCalled();
   });
 
-  it("shows all shortcut keys", () => {
-    render(
-      <ShortcutCheatsheet isOpen={true} onClose={vi.fn()} />,
-    );
-    expect(screen.getByText("c")).toBeInTheDocument();
-    expect(screen.getByText("j")).toBeInTheDocument();
-    expect(screen.getByText("k")).toBeInTheDocument();
-    expect(screen.getByText("Enter")).toBeInTheDocument();
-    expect(screen.getByText("/")).toBeInTheDocument();
-    expect(screen.getByText("Escape")).toBeInTheDocument();
-    expect(screen.getByText("r")).toBeInTheDocument();
+  it("shows exactly the bindings it is given", () => {
+    render(<ShortcutCheatsheet isOpen={true} onClose={vi.fn()} entries={ENTRIES} />);
+    for (const entry of ENTRIES) {
+      expect(screen.getByText(entry.keys)).toBeInTheDocument();
+      expect(screen.getByText(entry.description)).toBeInTheDocument();
+    }
+    expect(screen.queryByText("Escape")).not.toBeInTheDocument();
   });
 });

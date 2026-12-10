@@ -167,7 +167,7 @@ struct StubMail;
 impl ferryx_hub::inbox_mail::MailSource for StubMail {
     async fn inbox_since(
         &self,
-        _after: Option<chrono::DateTime<chrono::Utc>>,
+        _after: ferryx_hub::inbox_mail::MailCursor,
         _limit: usize,
     ) -> ferryx_hub::error::Result<Vec<ferryx_hub::inbox_mail::MailMessage>> {
         Ok(vec![ferryx_hub::inbox_mail::MailMessage {
@@ -180,6 +180,7 @@ impl ferryx_hub::inbox_mail::MailSource for StubMail {
             snippet: "stub mail".into(),
             received_at: chrono::Utc::now(),
             category: None,
+            seq: 1,
         }])
     }
     async fn body(&self, _email_id: &str) -> ferryx_hub::error::Result<Option<String>> {

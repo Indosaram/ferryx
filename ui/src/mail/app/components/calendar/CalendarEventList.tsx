@@ -8,6 +8,7 @@ import { useToast } from "../ui/Toast";
 import { EmptyState } from "../common/EmptyState";
 import * as api from "../../api";
 import type { AccountSummary, CalendarEvent } from "../../types";
+import { mailIntlLocale } from "../ui/utils";
 
 interface CalendarEventListProps {
   accountId: string;
@@ -34,10 +35,10 @@ function getDateGroup(dtstart: string): DateGroup {
 function formatEventTime(event: CalendarEvent): string {
   if (event.all_day) return "";
   const start = new Date(event.dtstart);
-  const time = start.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+  const time = start.toLocaleTimeString(mailIntlLocale(), { hour: "2-digit", minute: "2-digit" });
   if (event.dtend) {
     const end = new Date(event.dtend);
-    return `${time} – ${end.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}`;
+    return `${time} – ${end.toLocaleTimeString(mailIntlLocale(), { hour: "2-digit", minute: "2-digit" })}`;
   }
   return time;
 }

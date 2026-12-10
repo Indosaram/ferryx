@@ -248,3 +248,71 @@ fn central_dispatch_routes_to_registered_flow() {
     let res2 = registry.dispatch("state_a", "payload_for_a".to_string());
     assert_eq!(res2.unwrap_err(), "payload_for_a");
 }
+
+#[test]
+fn loopback_fd_env_prefers_the_ferryx_name_and_accepts_the_legacy_one() {
+    let env = |pairs: &'static [(&'static str, &'static str)]| {
+        move |name: &str| {
+            pairs
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.to_string())
+        }
+    };
+    assert_eq!(super::loopback_fd_from_env(env(&[])), None);
+    assert_eq!(
+        super::loopback_fd_from_env(env(&[("MAHO_MAIL_OAUTH_LOOPBACK_FD", "7")])),
+        Some(7)
+    );
+    assert_eq!(
+        super::loopback_fd_from_env(env(&[
+            ("FERRYX_MAIL_OAUTH_LOOPBACK_FD", "9"),
+            ("MAHO_MAIL_OAUTH_LOOPBACK_FD", "7"),
+        ])),
+        Some(9)
+    );
+    // A bad new value falls through to the legacy one; bad values alone mean "none".
+    assert_eq!(
+        super::loopback_fd_from_env(env(&[
+            ("FERRYX_MAIL_OAUTH_LOOPBACK_FD", "nope"),
+            ("MAHO_MAIL_OAUTH_LOOPBACK_FD", "7"),
+        ])),
+        Some(7)
+    );
+    assert_eq!(
+        super::loopback_fd_from_env(env(&[("FERRYX_MAIL_OAUTH_LOOPBACK_FD", "-1")])),
+        None
+    );
+}
+
+/// Without an inherited descriptor (Ferryx never sets one) every OS, Linux included, binds its
+/// own ephemeral IPv4 loopback listener and completes on it.
+#[test]
+fn owned_loopback_listener_completes_without_an_inherited_descriptor() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let handle = super::LoopbackListenerHandle::Owned(listener);
+    let address = handle.local_addr().unwrap();
+    assert!(address.ip().is_loopback() && address.is_ipv4());
+    let state = "owned-loopback-state".to_string();
+    let state_for_worker = state.clone();
+    let worker = std::thread::spawn(move || {
+        CALLBACK_COMPLETION.with(|enabled| enabled.set(true));
+        EXPECTED_CALLBACK_STATE.with(|slot| *slot.borrow_mut() = state_for_worker.clone());
+        super::accept_and_complete_owned(&handle, &state_for_worker)
+    });
+    let mut browser = TcpStream::connect(address).unwrap();
+    browser.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    browser
+        .write_all(
+            format!("GET /?code=browser-code&state={state} HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .as_bytes(),
+        )
+        .unwrap();
+    let mut response = String::new();
+    browser.read_to_string(&mut response).unwrap();
+    assert_eq!(worker.join().unwrap().unwrap(), "loopback@example.com");
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+}

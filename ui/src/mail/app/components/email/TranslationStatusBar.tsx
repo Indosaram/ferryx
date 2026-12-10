@@ -1,22 +1,33 @@
 import { Languages, X } from "lucide-react";
+import { useTranslation } from "react-i18next";
+import { intlLocale } from "../../i18n/language";
+import { MAIL_ERROR_CODES } from "../../mail_errors";
 
 export interface TranslationStatusBarProps {
   fromLang: string;
   toLang: string;
   onClose: () => void;
   error?: string | null;
+  /** Wire code of `error` (mail_errors.ts); `MAIL_AI_NOT_CONFIGURED` shows the AI settings hint. */
+  errorCode?: string | null;
   onOpenAiSettings?: () => void;
   /** When provided, the target language becomes a picker instead of static text. */
   languages?: ReadonlyArray<{ code: string; name: string }>;
   onChangeToLang?: (code: string) => void;
 }
 
-const NEEDS_AI_CONFIG_PATTERN = /^(no ai provider|ai provider not configured|translation provider not yet configured)/i;
-
 export function TranslationStatusBar(props: TranslationStatusBarProps) {
-  const { fromLang, toLang, onClose, error, onOpenAiSettings, languages, onChangeToLang } = props;
+  const { fromLang, toLang, onClose, error, errorCode, onOpenAiSettings, languages, onChangeToLang } = props;
+  const { t, i18n } = useTranslation();
+  const languageName = (code: string, fallback: string): string => {
+    try {
+      return new Intl.DisplayNames([intlLocale(i18n.language)], { type: "language" }).of(code) ?? fallback;
+    } catch {
+      return fallback;
+    }
+  };
 
-  const needsAiConfig = error ? NEEDS_AI_CONFIG_PATTERN.test(error) : false;
+  const needsAiConfig = errorCode === MAIL_ERROR_CODES.aiNotConfigured;
   const hasError = Boolean(error);
 
   return (
@@ -27,15 +38,15 @@ export function TranslationStatusBar(props: TranslationStatusBarProps) {
           <>
             <span className="uppercase tracking-wide">{fromLang} →</span>
             <select
-              aria-label="Translate into"
-              title="Translate into"
+              aria-label={t("translation.translateInto")}
+              title={t("translation.translateInto")}
               value={toLang}
               onChange={(e) => onChangeToLang(e.target.value)}
               className="rounded bg-transparent text-xs font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
             >
               {languages.map((lang) => (
                 <option key={lang.code} value={lang.code}>
-                  {lang.name}
+                  {languageName(lang.code, lang.name)}
                 </option>
               ))}
             </select>
@@ -48,8 +59,8 @@ export function TranslationStatusBar(props: TranslationStatusBarProps) {
         <button
           type="button"
           onClick={onClose}
-          aria-label="Close translation"
-          title="Close translation"
+          aria-label={t("translation.closeTranslation")}
+          title={t("translation.closeTranslation")}
           className="mail-pressable flex h-6 w-6 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           <X size={12} />
@@ -58,15 +69,15 @@ export function TranslationStatusBar(props: TranslationStatusBarProps) {
 
       {hasError && needsAiConfig && (
         <div className="rounded-md border border-status-warning-border/30 bg-status-warning-container px-2 py-1 text-[11px] text-status-warning-on dark:text-status-warning-on">
-          AI provider not configured for translation.{" "}
+          {t("translation.aiNotConfigured")}{" "}
           {onOpenAiSettings && (
             <button
               type="button"
               onClick={onOpenAiSettings}
-              aria-label="Open AI settings"
+              aria-label={t("translation.openAiSettings")}
               className="font-medium text-primary hover:underline"
             >
-              Open AI settings →
+              {t("translation.openAiSettings")} →
             </button>
           )}
         </div>

@@ -1,0 +1,3 @@
+USER      PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+I552267 90059   ??    0.0 S    20T   0:00.01   0:00.00 bun -e await Bun.sleep(8000)
+        90059         0.0 S    20T   0:00.00   0:00.00 
