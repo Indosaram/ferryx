@@ -297,6 +297,60 @@ pub fn note_window_geometry_changed<R: Runtime>(window: &Window<R>) {
     if is_secondary_window_label(window.label()) {
         schedule_windows_save(window.app_handle());
     }
+    sync_minimized_webview_visibility(window);
+}
+
+/// WebKitGTK and WKWebView tell the page it is hidden when its window is minimized; WebView2 is
+/// never told (wry only skips the resize), so the page would keep every timer, retry loop and
+/// animation running. On such a platform the app webview is hidden while its window is minimized.
+const WEBVIEW_REPORTS_MINIMIZE: bool = cfg!(not(target_os = "windows"));
+
+fn minimized_webviews() -> &'static Mutex<HashSet<String>> {
+    static HIDDEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    HIDDEN.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Returns the webview visibility to apply for this window state, or `None` when it is unchanged.
+fn minimized_visibility_change(
+    hidden: &mut HashSet<String>,
+    label: &str,
+    minimized: bool,
+) -> Option<bool> {
+    if minimized {
+        hidden.insert(label.to_owned()).then_some(false)
+    } else {
+        hidden.remove(label).then_some(true)
+    }
+}
+
+fn sync_minimized_webview_visibility<R: Runtime>(window: &Window<R>) {
+    if WEBVIEW_REPORTS_MINIMIZE || !is_app_window_label(window.label()) {
+        return;
+    }
+    let Ok(minimized) = window.is_minimized() else {
+        return;
+    };
+    let Some(visible) =
+        minimized_visibility_change(&mut minimized_webviews().lock(), window.label(), minimized)
+    else {
+        return;
+    };
+    let Some(webview) = window.app_handle().get_webview(window.label()) else {
+        return;
+    };
+    let outcome = if visible {
+        webview.show()
+    } else {
+        webview.hide()
+    };
+    if let Err(error) = outcome {
+        tracing::debug!(
+            ?error,
+            label = window.label(),
+            visible,
+            "Could not sync webview visibility with the minimized window"
+        );
+    }
 }
 
 /// Window event hook: a user-closed secondary window is dropped from the saved list. App quit
@@ -317,6 +371,7 @@ fn windows_focus_registrations() -> &'static Mutex<std::collections::HashMap<Str
 
 /// Window event hook: releases per-window native state of a destroyed secondary window.
 pub fn note_window_destroyed<R: Runtime>(window: &Window<R>) {
+    minimized_webviews().lock().remove(window.label());
     // Adoptions queued for a window that never booted must not outlive it; the sessions they
     // named were re-owned to this window and are handed on as orphans by the destroy hook.
     if let Some(pending) = window.app_handle().try_state::<PendingWindowAdoptions>() {
@@ -717,6 +772,18 @@ pub fn cmd_window_take_pending_adoptions<R: Runtime>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn minimized_visibility_changes_only_on_transitions() {
+        let mut hidden = HashSet::new();
+        assert_eq!(minimized_visibility_change(&mut hidden, "main", false), None);
+        assert_eq!(minimized_visibility_change(&mut hidden, "main", true), Some(false));
+        assert_eq!(minimized_visibility_change(&mut hidden, "main", true), None);
+        assert_eq!(minimized_visibility_change(&mut hidden, "ws-1", true), Some(false));
+        assert_eq!(minimized_visibility_change(&mut hidden, "main", false), Some(true));
+        assert_eq!(minimized_visibility_change(&mut hidden, "main", false), None);
+        assert!(hidden.contains("ws-1"));
+    }
 
     #[test]
     fn windows_file_sits_beside_the_primary_session_file() {
