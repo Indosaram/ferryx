@@ -190,7 +190,7 @@ pub(super) fn parse_branch(head: &str) -> Option<String> {
     (!branch.is_empty() && !branch.chars().any(char::is_control)).then(|| branch.to_owned())
 }
 
-pub(super) /// The branch a reftable repository's HEAD file names. Reftable keeps refs out of files and
+/// The branch a reftable repository's HEAD file names. Reftable keeps refs out of files and
 /// leaves HEAD as `ref: refs/heads/.invalid`, a name git refuses for any real branch.
 const REFTABLE_HEAD_STUB: &str = ".invalid";
 

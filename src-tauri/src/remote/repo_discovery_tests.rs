@@ -364,7 +364,6 @@ async fn http_route_lists_repositories_and_capability_needs_machine_control() {
     }
 }
 
-
 /// A reftable repository's HEAD file is a stub (`refs/heads/.invalid`); discovery reports the
 /// branch git names instead. Needs a git that can create reftable repositories (2.45+).
 #[test]
