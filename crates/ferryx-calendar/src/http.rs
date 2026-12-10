@@ -100,13 +100,20 @@ impl Default for ReqwestHttp {
 }
 
 impl ReqwestHttp {
+    /// The client; falls back to reqwest's defaults if the tuned client cannot be built.
     pub fn new() -> Self {
+        Self::try_new().unwrap_or_else(|_| Self {
+            client: reqwest::Client::new(),
+        })
+    }
+
+    pub fn try_new() -> Result<Self> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .user_agent(concat!("ferryx-calendar/", env!("CARGO_PKG_VERSION")))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self { client }
+            .map_err(|error| CalendarError::Unavailable(format!("no HTTP client: {error}")))?;
+        Ok(Self { client })
     }
 }
 

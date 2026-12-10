@@ -1,7 +1,7 @@
 //! `ferryx-cli calendar connect <provider> | list | disconnect <id>`, independent of any
-//! terminal: [`parse`] reads the words after `calendar`, [`run`] performs the command on a
-//! [`Registry`] and talks to the owner through a [`ConnectIo`] (prompts, the device code, the
-//! sign-in URL). The binary only supplies the registry and the I/O.
+//! terminal: [`parse`] reads the words after `calendar`, [`execute`] performs the command on
+//! a [`Registry`] and talks to the owner through a [`ConnectIo`] (prompts, the device code, the
+//! sign-in URL). [`run`] is the whole command for a binary, on the terminal ([`TerminalIo`]).
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
@@ -49,6 +49,30 @@ pub trait ConnectIo: Send {
     fn env(&self, name: &str) -> Option<String>;
 }
 
+/// The owner at a terminal: lines on stderr, the password read without echo, the process
+/// environment.
+pub struct TerminalIo;
+
+impl ConnectIo for TerminalIo {
+    fn say(&mut self, line: &str) {
+        eprintln!("{line}");
+    }
+
+    fn secret(&mut self, prompt: &str) -> Result<String> {
+        rpassword::prompt_password(prompt).map_err(CalendarError::from)
+    }
+
+    fn env(&self, name: &str) -> Option<String> {
+        std::env::var(name).ok()
+    }
+}
+
+/// `ferryx-cli calendar <args>` on the terminal: parses `args` (the words after `calendar`) and
+/// executes them; the text to print on success.
+pub async fn run(registry: &Registry, args: &[String]) -> Result<String> {
+    execute(registry, parse(args)?, &mut TerminalIo).await
+}
+
 /// The command in `args`, the words after `calendar`.
 pub fn parse(args: &[String]) -> Result<Command> {
     let usage = || CalendarError::Invalid(USAGE.into());
@@ -89,9 +113,9 @@ pub fn parse(args: &[String]) -> Result<Command> {
 }
 
 /// Performs `command`; the text to print on success.
-pub async fn run(registry: &Registry, command: Command, io: &mut dyn ConnectIo) -> Result<String> {
+pub async fn execute(registry: &Registry, command: Command, io: &mut dyn ConnectIo) -> Result<String> {
     match command {
-        Command::List => Ok(list(registry)),
+        Command::List => list(registry),
         Command::Disconnect { id } => {
             if registry.remove(&id)? {
                 Ok(format!("Disconnected {id}."))
@@ -106,15 +130,15 @@ pub async fn run(registry: &Registry, command: Command, io: &mut dyn ConnectIo) 
     }
 }
 
-fn list(registry: &Registry) -> String {
-    let connections = registry.connections();
+fn list(registry: &Registry) -> Result<String> {
+    let connections = registry.connections()?;
     if connections.is_empty() {
-        return "No calendars are connected.".into();
+        return Ok("No calendars are connected.".into());
     }
-    connections
+    Ok(connections
         .iter()
         .map(|connection| {
-            let mut line = format!("{}  {}  {}", connection.id, connection.kind, connection.label);
+            let mut line = format!("{}  {}  {}", connection.id, connection.provider, connection.label);
             if let Some(url) = &connection.url {
                 line.push_str(&format!("  {url}"));
             }
@@ -124,7 +148,7 @@ fn list(registry: &Registry) -> String {
             line
         })
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("\n"))
 }
 
 fn caldav_url(args: &ConnectArgs) -> Result<String> {
@@ -148,7 +172,7 @@ fn required_env(io: &dyn ConnectIo, name: &str) -> Result<String> {
 
 /// Signs in to `args.kind`, checks the connection reads, and adds it to `registry`.
 pub async fn connect(registry: &Registry, args: &ConnectArgs, io: &mut dyn ConnectIo) -> Result<Connection> {
-    let id = registry.next_id(args.kind);
+    let id = registry.next_id(args.kind)?;
     let default_label = match args.kind {
         ProviderKind::Google => "Google Calendar",
         ProviderKind::Microsoft => "Microsoft 365",
@@ -158,7 +182,7 @@ pub async fn connect(registry: &Registry, args: &ConnectArgs, io: &mut dyn Conne
     };
     let mut connection = Connection {
         id: id.clone(),
-        kind: args.kind,
+        provider: args.kind,
         label: args.label.clone().unwrap_or_else(|| default_label.to_owned()),
         url: None,
         username: None,
@@ -278,7 +302,7 @@ mod tests {
     fn registry(scratch: &Scratch, http: FixtureHttp) -> (Registry, Arc<dyn SecretStore>) {
         let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
         let http: Arc<dyn HttpClient> = Arc::new(http);
-        (Registry::open(scratch.file(), secrets.clone(), http).unwrap(), secrets)
+        (Registry::new(scratch.file(), secrets.clone(), http), secrets)
     }
 
     #[test]
@@ -305,15 +329,15 @@ mod tests {
         let (registry, _) = registry(&scratch, http);
         let mut io = FakeIo::default();
         let command = parse(&words("connect webcal --url webcal://example.com/team.ics --label Team")).unwrap();
-        assert_eq!(run(&registry, command, &mut io).await.unwrap(), "Connected ics-1 (Team).");
-        let listed = run(&registry, Command::List, &mut io).await.unwrap();
+        assert_eq!(execute(&registry, command, &mut io).await.unwrap(), "Connected ics-1 (Team).");
+        let listed = execute(&registry, Command::List, &mut io).await.unwrap();
         assert_eq!(listed, "ics-1  ics  Team  https://example.com/team.ics");
         assert_eq!(
-            run(&registry, Command::Disconnect { id: "ics-1".into() }, &mut io).await.unwrap(),
+            execute(&registry, Command::Disconnect { id: "ics-1".into() }, &mut io).await.unwrap(),
             "Disconnected ics-1."
         );
-        assert_eq!(run(&registry, Command::List, &mut io).await.unwrap(), "No calendars are connected.");
-        assert!(run(&registry, Command::Disconnect { id: "ics-1".into() }, &mut io).await.is_err());
+        assert_eq!(execute(&registry, Command::List, &mut io).await.unwrap(), "No calendars are connected.");
+        assert!(execute(&registry, Command::Disconnect { id: "ics-1".into() }, &mut io).await.is_err());
     }
 
     #[tokio::test]
@@ -329,8 +353,8 @@ mod tests {
             ..FakeIo::default()
         };
         let command = parse(&words("connect nextcloud --url https://caldav.example.com/ --user me")).unwrap();
-        run(&registry, command, &mut io).await.unwrap();
-        let kept = registry.get("caldav-1").unwrap();
+        execute(&registry, command, &mut io).await.unwrap();
+        let kept = registry.get("caldav-1").unwrap().unwrap();
         assert_eq!(kept.username.as_deref(), Some("me"));
         assert_eq!(secrets.load(&secret_account("caldav-1")).unwrap().as_deref(), Some(&b"app-pw"[..]));
         assert_eq!(io.said, vec!["Found 1 calendar(s)."]);
@@ -340,7 +364,7 @@ mod tests {
             ..FakeIo::default()
         };
         let command = parse(&words("connect nextcloud --user me")).unwrap();
-        assert!(matches!(run(&registry, command, &mut no_url).await, Err(CalendarError::Invalid(_))));
+        assert!(matches!(execute(&registry, command, &mut no_url).await, Err(CalendarError::Invalid(_))));
     }
 
     #[tokio::test]
@@ -352,8 +376,8 @@ mod tests {
             ..FakeIo::default()
         };
         let command = parse(&words("connect icloud --user me@icloud.com")).unwrap();
-        assert!(matches!(run(&registry, command, &mut io).await, Err(CalendarError::Auth(_))));
-        assert!(registry.connections().is_empty());
+        assert!(matches!(execute(&registry, command, &mut io).await, Err(CalendarError::Auth(_))));
+        assert!(registry.connections().unwrap().is_empty());
         assert_eq!(secrets.load(&secret_account("caldav-1")).unwrap(), None);
     }
 
@@ -365,11 +389,11 @@ mod tests {
             .on("POST", oauth::MS_TOKEN_URL, 200, r#"{"access_token":"eyJ.ms","refresh_token":"M.r","expires_in":3600}"#);
         let (registry, secrets) = registry(&scratch, http);
         let mut io = FakeIo::default();
-        let missing = run(&registry, parse(&words("connect outlook")).unwrap(), &mut io).await;
+        let missing = execute(&registry, parse(&words("connect outlook")).unwrap(), &mut io).await;
         assert!(matches!(missing, Err(CalendarError::Unavailable(_))), "no client id, no sign-in");
 
         io.env.insert(oauth::MS_CLIENT_ID_ENV.into(), "ms-cid".into());
-        run(&registry, parse(&words("connect outlook")).unwrap(), &mut io).await.unwrap();
+        execute(&registry, parse(&words("connect outlook")).unwrap(), &mut io).await.unwrap();
         assert!(io.said[0].contains("ABCD-EFGH"), "{:?}", io.said);
         let stored: OAuthSecret =
             serde_json::from_slice(&secrets.load(&secret_account("microsoft-1")).unwrap().unwrap()).unwrap();

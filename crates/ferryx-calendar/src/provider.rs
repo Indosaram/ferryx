@@ -5,7 +5,7 @@ use crate::model::{busy_blocks, BusyBlock, CalendarEvent, EventDraft, ProviderKi
 
 /// A calendar source. Reads are free to make; `create_event`, `update_event` and
 /// `delete_event` are only ever called for an action the owner approved (the caller enforces
-/// that, see [`crate::Registry::writer`]). A read-only source answers every write with
+/// that, see [`crate::Registry::provider`]). A read-only source answers every write with
 /// [`crate::CalendarError::ReadOnly`].
 #[async_trait]
 pub trait CalendarProvider: Send + Sync {
