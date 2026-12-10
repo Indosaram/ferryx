@@ -152,7 +152,7 @@ fn step_phrase(language: OwnerLanguage, run_state: &str) -> &'static str {
         (OwnerLanguage::English, "waiting_event") => "it is waiting for a result",
         (OwnerLanguage::English, "awaiting_owner") => "it is waiting for your confirmation",
         (OwnerLanguage::English, "verifying") => "its result is being verified",
-        (OwnerLanguage::English, "paused") => "it is paused",
+        (OwnerLanguage::English, "paused") => "it is on hold for now",
         (OwnerLanguage::English, "degraded") => "it hit a problem and is being retried",
         (OwnerLanguage::English, "delivery_uncertain") => "its delivery is being confirmed",
         (OwnerLanguage::English, _) => "it is in progress",

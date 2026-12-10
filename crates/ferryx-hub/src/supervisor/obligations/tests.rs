@@ -422,11 +422,12 @@ async fn a_running_goal_gets_a_progress_line_every_15_minutes_until_it_settles()
     }
     let wait = recorder.last_wait.lock().unwrap().expect("a scheduled wait");
     assert!(wait > Duration::from_secs(14 * 60), "never more than one per 15 minutes: {wait:?}");
-    sqlx::query("UPDATE supervisor_goals SET run_state = 'completed' WHERE goal_id = ?")
+    // The goal stops running (a settled goal needs its lane closed first; paused is not active).
+    sqlx::query("UPDATE supervisor_goals SET run_state = 'paused' WHERE goal_id = ?")
         .bind(&goal_id).execute(&pool).await.unwrap();
     recorder.release.notify_waiters();
     task.await.unwrap().unwrap();
-    assert_eq!(recorder.count.load(Ordering::SeqCst), 1, "a settled goal gets no more progress lines");
+    assert_eq!(recorder.count.load(Ordering::SeqCst), 1, "a goal that stopped running gets no more progress lines");
 }
 
 /// One progress line per thread per 15 minutes, however many requests there watch running work.
@@ -435,6 +436,10 @@ async fn a_thread_gets_at_most_one_progress_line_per_15_minutes() {
     let pool = memory_pool_long_timeout().await;
     let first = open_obligation(&pool, "slack", "C8", "C8/1.1", Some("C8"), Some("T8")).await.unwrap();
     let second = open_obligation(&pool, "slack", "C8", "C8/1.2", Some("C8"), Some("T8")).await.unwrap();
+    // Both requests were admitted long ago, so only the thread's last line decides the slot.
+    let admitted = (Utc::now() - chrono::Duration::minutes(20)).to_rfc3339();
+    sqlx::query("UPDATE owner_answer_obligations SET admitted_at = ?")
+        .bind(&admitted).execute(&pool).await.unwrap();
     let recent = (Utc::now() - chrono::Duration::minutes(2)).to_rfc3339();
     sqlx::query("UPDATE owner_answer_obligations SET last_progress_at = ? WHERE id = ?")
         .bind(&recent).bind(first).execute(&pool).await.unwrap();
