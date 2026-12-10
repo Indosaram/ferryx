@@ -1,6 +1,8 @@
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use ferryx_ptykeeper::rawlog::{RawLog, RawLogError, RecordMeta, Records, SeqGap};
+use ferryx_ptykeeper::rawlog::{
+    heap_capacity_for_payload, RawLog, RawLogError, RecordMeta, Records, SeqGap,
+};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Weak};
 use thiserror::Error;
@@ -372,9 +374,13 @@ impl SessionHubSnapshot {
 
 /// The per-session recovery ring: one record per published chunk in a heap [`RawLog`], the same
 /// record ring a keeper-owned session shares over memory (todo 21). `capacity` stays the payload
-/// budget it always was (oldest chunks are evicted past it); the log is sized to twice that, so for
-/// ordinary chunk sizes the budget, not the ring, decides eviction and a chunk of exactly
-/// `capacity` bytes (a recovered tail) still fits.
+/// budget it always was (oldest chunks are evicted past it). The log holds that budget plus one
+/// record's overhead ([`heap_capacity_for_payload`]), so a chunk of exactly `capacity` bytes (a
+/// keeper-recovered tail) still fits. Each record costs up to
+/// [`MAX_RECORD_OVERHEAD`](ferryx_ptykeeper::rawlog::MAX_RECORD_OVERHEAD) ring bytes beyond its
+/// payload, so with small chunks the ring, not the budget, bounds retention (about 94% of the
+/// budget at 256-byte chunks). That only shortens the delta window: full replay comes from
+/// `RetainedHistory`, and a cursor older than the ring gets a ReplayGap as before.
 pub struct BoundedBuffer {
     capacity: usize,
     log: RawLog,
@@ -428,7 +434,7 @@ impl BoundedBuffer {
     ) -> Self {
         Self {
             capacity,
-            log: RawLog::heap(capacity.saturating_mul(2)),
+            log: RawLog::heap(heap_capacity_for_payload(capacity)),
             current_size: 0,
             last_sequence: 0,
             bracketed_paste_enabled: false,

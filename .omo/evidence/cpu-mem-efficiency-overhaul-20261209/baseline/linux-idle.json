@@ -1,0 +1,84 @@
+{
+  "schemaVersion": 1,
+  "scenario": "idle",
+  "platform": "linux-x64",
+  "gitSha": "229fbc47a391428ced004a1f55359edd3f57aca6",
+  "harnessGitSha": "693a73a54283d3844a7c731a3ea6ea5340ae9962",
+  "params": {
+    "sessions": 20,
+    "minutes": 10,
+    "bytesPerTick": 0,
+    "keeper": "off",
+    "sampleMs": 1000,
+    "binSourceDir": "/home/ubuntu/code/ferryx-wt/cpu-mem-t2-base-20261210",
+    "bins": {
+      "daemon": {
+        "path": "/home/ubuntu/code/ferryx-wt/.target/debug/ferryx",
+        "sha256": "9995b2d361d03bd7f1eaf1255449465ce5b9c281f794086f3f8a8dd02e682ab9"
+      }
+    },
+    "liveSessions": 20,
+    "settleS": 10,
+    "workloadAtEnd": {
+      "liveSessions": 20
+    }
+  },
+  "processes": {
+    "daemon": {
+      "cpuPctAvg": 0.3467,
+      "cpuSecPerMiBOut": null,
+      "threadsMax": 43,
+      "footprintMiBP50": 215.75,
+      "footprintMiBMax": 219.13,
+      "wakeupsPerSec": 33.017,
+      "childForks": 280,
+      "childSpawnsLongLived": 0,
+      "pid": 3536846
+    }
+  },
+  "tunnelSidecarWrites": 120,
+  "outBytes": 0,
+  "coverage": {
+    "daemon": {
+      "samples": 601,
+      "cpuObservations": 601,
+      "footprintObservations": 601,
+      "wakeupObservations": 601,
+      "forkWatchScans": 256221,
+      "forkWatchMaxGapMs": 6,
+      "samplerTimeouts": 0
+    }
+  },
+  "verdict": "pass",
+  "exitCode": 0,
+  "errors": [],
+  "notes": [
+    "teardown pass 0: signalled leftover Xvfb(3536864)",
+    "teardown pass 1: signalled leftover Xvfb(3536864)"
+  ],
+  "startedAt": "2026-12-10T10:13:03.311Z",
+  "endedAt": "2026-12-10T10:23:17.211Z",
+  "output": {
+    "requestedBytes": 0,
+    "observedBytes": 0,
+    "gaps": 0,
+    "readerErrors": 0
+  },
+  "childWatch": {
+    "daemon": {
+      "forks": 280,
+      "longLived": [],
+      "byName": {
+        "ps": 242,
+        "tokio-rt-worker": 38
+      },
+      "baselineChildren": 21,
+      "scans": 256221,
+      "maxGapMs": 6,
+      "method": "proc-task-children",
+      "reapedChildCpuTicks": 286
+    }
+  },
+  "comparison": null,
+  "gates": null
+}
