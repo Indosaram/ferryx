@@ -3375,10 +3375,14 @@ mod lead_sleep {
 
         let running = supervisor.clone();
         let turn = tokio::spawn(async move { running.decide("HANG long").await });
-        assert!(
-            until(|| count(&harness.peer.frames(), "prompt", "HANG") == 1).await,
-            "the turn reached the engine"
-        );
+        // Awaited on the peer's frame signal, not a bounded number of yields: the engine's launch
+        // writes its profile on blocking threads, which no count of yields is guaranteed to outlast.
+        harness
+            .peer
+            .wait_for("the turn reaching the engine", |frames| {
+                count(frames, "prompt", "HANG") == 1
+            })
+            .await;
 
         // Far past the window while the turn (and its dialog inside it) runs: the engine stays,
         // and no window is even evaluated, since a turn in flight arms no timer.
