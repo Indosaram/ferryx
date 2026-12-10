@@ -4,7 +4,8 @@ use crate::terminal::session::PtySessionExport;
 #[cfg(unix)]
 use crate::terminal::session::PtySessionSnapshot;
 use crate::terminal::{
-    session::PtySessionConfig, PtyError, PtySession, PtySessionState, TerminalSignal,
+    session::{ChildExitWatch, PtySessionConfig},
+    PtyError, PtySession, PtySessionState, TerminalSignal,
 };
 use crate::worktree::WorktreeManager;
 use parking_lot::{Mutex, RwLock};
@@ -16,7 +17,13 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-pub(crate) const LIFECYCLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// The lifecycle poll for a child whose exit has no OS event (a Linux kernel without `pidfd_open`).
+/// Every other exit wakes the watcher by event, so an idle daemon runs no lifecycle timer.
+pub(crate) const EXIT_FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// The OS can report an exit a moment before the status is collectable (Darwin posts `NOTE_EXIT`
+/// while the process is exiting): the reap is retried at this interval for at most the window.
+const EXIT_REAP_RETRY_INTERVAL: Duration = Duration::from_millis(5);
+const EXIT_REAP_RETRY_WINDOW: Duration = Duration::from_millis(500);
 const READER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// The bounded wait a handover export applies for the reader to reach its park. Only a reader that
 /// has been woken and scheduled can satisfy it, so the bound is generous enough for a loaded host;
@@ -27,14 +34,10 @@ const EXPORT_READER_PARK_TIMEOUT: Duration = Duration::from_secs(2);
 /// How many bounded reader waits one close can apply: stage 1, which lets the stream end the reader,
 /// the stage-2 cancellation fallback, and the bounded join that follows them.
 const READER_WAIT_STAGES: u32 = 3;
-/// The poll a bounded REAP takes inside a close. `poll_reap_bounded` sleeps
-/// `LIFECYCLE_POLL_INTERVAL.min(this)`, so a reap can return up to this long after the deadline it
-/// was given - which is why `close_fence_for` sums it once per reap it covers.
+/// The poll a bounded REAP falls back to when the child's exit has no OS event; `close_fence_for`
+/// keeps one per reap it covers as headroom.
 const REAP_POLL_INTERVAL: Duration = Duration::from_millis(50);
-/// The poll a bounded READER wait takes. `await_reader_finished` sleeps
-/// `LIFECYCLE_POLL_INTERVAL.min(this)`, and it can return up to this long after its own deadline
-/// for the same reason `REAP_POLL_INTERVAL` can, so `close_fence_for` sums it once per
-/// reader wait it covers.
+/// Headroom `close_fence_for` keeps per bounded READER wait it covers.
 const READER_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// The bounded wait the close applies to the master release it hands to the blocking pool. The pool
 /// is a thread budget rather than a duration bound, so the release needs a bound of its own to be
@@ -59,15 +62,15 @@ const CLOSE_FENCE_SCHEDULING_SLACK: Duration = Duration::from_secs(5);
 /// so the bound is a function of the grace rather than a constant derived from the default one: a
 /// constant would describe one path and be short by the difference on every other.
 ///
-/// The phase deadlines alone are still not an upper bound. Every bounded wait tests its deadline only
-/// AFTER taking a poll, so it can return up to one poll interval past the deadline it was given, and
-/// one close applies four such waits: the two bounded reaps (`poll_reap_bounded`, the TERM grace
-/// phase and the KILL escalation) at `REAP_POLL_INTERVAL`, and the two bounded reader waits
-/// (`await_reader_finished`, the stream stage and the cancellation stage) at
-/// `READER_WAIT_POLL_INTERVAL`. Those overshoots are summed here, one per wait the sum above
-/// covers, because a fence that stops at the deadlines expires before a close that spends its whole
-/// bound can leave the registry. The master release and the reader join are `timeout`s over a
-/// handle, which wake on their own deadline, so they contribute no poll of their own.
+/// The phase deadlines alone are still not an upper bound: a bounded wait that hits its deadline
+/// still has to be scheduled and take one last look before it returns, and one close applies four
+/// such waits: the two bounded reaps (`poll_reap_bounded`, the TERM grace phase and the KILL
+/// escalation), which wake on the child's exit event and fall back to `REAP_POLL_INTERVAL` only
+/// where the exit has no event, and the two bounded reader waits (`await_reader_finished`, the stream
+/// stage and the cancellation stage). One `REAP_POLL_INTERVAL` / `READER_WAIT_POLL_INTERVAL` is kept
+/// as headroom per wait the sum above covers, because a fence that stops at the deadlines expires
+/// before a close that spends its whole bound can leave the registry. The master release and the
+/// reader join are `timeout`s over a handle, which wake on their own deadline.
 ///
 /// What this cannot bound is work the CALLER owns: `authorize` runs on the close path but is not
 /// one of the close's phases, so a caller whose closure is slow can still outlast the fence. That is
@@ -663,6 +666,16 @@ enum SpawnPathPolicy {
     Inherited,
 }
 
+/// A session as the lifecycle watcher tracks it: id plus the identity of that `Arc<PtySession>`.
+type LifecycleKey = (String, usize);
+
+/// What woke the lifecycle watcher for one session.
+enum LifecycleWake {
+    OutputEnded,
+    ChildExited,
+    ExitUnobservable,
+}
+
 struct LifecycleWatcherGuard {
     running: Arc<std::sync::atomic::AtomicBool>,
     disarmed: bool,
@@ -714,9 +727,15 @@ pub struct PtyManager {
     lifecycle_wake: Arc<tokio::sync::Notify>,
     #[cfg(test)]
     lifecycle_watcher_spawns: Arc<std::sync::atomic::AtomicUsize>,
+    /// Watcher passes, so a test can see that it neither ticks nor spins.
+    #[cfg(test)]
+    lifecycle_watcher_passes: Arc<std::sync::atomic::AtomicUsize>,
+    /// Watcher passes started by its fallback timer rather than by an event.
+    #[cfg(test)]
+    lifecycle_watcher_timer_wakes: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     lifecycle_watcher_exit_notify: Arc<tokio::sync::Notify>,
-    #[cfg(test)]
+    /// Signalled on every registry removal; a concurrent close waits on it.
     removal_notify: Arc<tokio::sync::Notify>,
 }
 
@@ -750,8 +769,11 @@ impl PtyManager {
             #[cfg(test)]
             lifecycle_watcher_spawns: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
-            lifecycle_watcher_exit_notify: Arc::new(tokio::sync::Notify::new()),
+            lifecycle_watcher_passes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
+            lifecycle_watcher_timer_wakes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            lifecycle_watcher_exit_notify: Arc::new(tokio::sync::Notify::new()),
             removal_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
@@ -1418,13 +1440,24 @@ impl PtyManager {
                 #[cfg(test)]
                 exit_notify: Arc::clone(&manager.lifecycle_watcher_exit_notify),
             };
-            let mut tracked_readers: HashSet<(String, usize)> = HashSet::new();
-            let mut tearing_down: HashSet<(String, usize)> = HashSet::new();
-            let mut reader_eofs: FuturesUnordered<
-                futures_util::future::BoxFuture<'static, (String, usize)>,
+            // Each session is armed once, by key, with the events that can end it: its output side and
+            // its child's exit. A key stays tracked until it leaves the registry: both signals are
+            // monotonic, so re-arming one that fired would resolve at once and spin the teardown.
+            let mut tracked: HashSet<LifecycleKey> = HashSet::new();
+            let mut tearing_down: HashSet<LifecycleKey> = HashSet::new();
+            // Exits the OS reported, with when, so a reap that is not collectable yet is retried.
+            let mut exit_signalled: HashMap<LifecycleKey, tokio::time::Instant> = HashMap::new();
+            // Children with no exit event; only these keep a periodic poll alive.
+            let mut exit_polled: HashSet<LifecycleKey> = HashSet::new();
+            let mut wakes: FuturesUnordered<
+                futures_util::future::BoxFuture<'static, (LifecycleKey, LifecycleWake)>,
             > = FuturesUnordered::new();
 
             loop {
+                #[cfg(test)]
+                manager
+                    .lifecycle_watcher_passes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let snapshot: Vec<(String, Arc<PtySession>)> = {
                     let sessions = manager.sessions.read();
                     if sessions.is_empty() {
@@ -1443,33 +1476,36 @@ impl PtyManager {
                         .collect()
                 };
 
-                let mut active_keys: HashSet<(String, usize)> =
-                    HashSet::with_capacity(snapshot.len());
+                let mut active_keys: HashSet<LifecycleKey> = HashSet::with_capacity(snapshot.len());
+                let mut reap_retry = false;
+                let mut exit_poll = false;
                 for (session_id, session) in snapshot {
                     let key = (session_id.clone(), Arc::as_ptr(&session) as usize);
                     active_keys.insert(key.clone());
 
-                    if tracked_readers.insert(key.clone()) {
-                        let notify = session.reader_finished_notify();
-                        let weak = Arc::downgrade(&session);
-                        let fut_key = key.clone();
-                        reader_eofs.push(Box::pin(async move {
-                            loop {
-                                let notified = notify.notified();
-                                tokio::pin!(notified);
-                                notified.as_mut().enable();
-                                match weak.upgrade() {
-                                    Some(s) if s.is_reader_finished() => {
-                                        // Chain-wake any concurrent `await_reader_finished` waiter.
-                                        notify.notify_waiters();
-                                        return fut_key;
-                                    }
-                                    None => return fut_key,
-                                    Some(_) => {}
-                                }
-                                notified.await;
+                    if tracked.insert(key.clone()) {
+                        wakes.push(Self::output_side_ended(&session, key.clone()));
+                        match session.child_exit_watch() {
+                            ChildExitWatch::Event(watch) => {
+                                let fut_key = key.clone();
+                                wakes.push(Box::pin(async move {
+                                    let wake = match watch.exited().await {
+                                        Ok(()) => LifecycleWake::ChildExited,
+                                        Err(error) => {
+                                            tracing::warn!(session_id = %fut_key.0, %error, "PTY child exit watch failed; polling");
+                                            LifecycleWake::ExitUnobservable
+                                        }
+                                    };
+                                    (fut_key, wake)
+                                }));
                             }
-                        }));
+                            ChildExitWatch::Exited => {
+                                exit_signalled.insert(key.clone(), tokio::time::Instant::now());
+                            }
+                            ChildExitWatch::Poll => {
+                                exit_polled.insert(key.clone());
+                            }
+                        }
                     }
 
                     if tearing_down.contains(&key) {
@@ -1504,16 +1540,18 @@ impl PtyManager {
                                 m.finalize_natural_exit(&session_id, None).await;
                             });
                         }
+                        // An exported session belongs to the successor: the predecessor's receiver
+                        // going away must not end the child it handed over. A session handed back is
+                        // re-checked when `resume_paused_readers` wakes the watcher.
                         Ok(None)
-                            if session.output_receiver_closed() || session.is_reader_finished() =>
+                            if session.output_receiver_closed() && !session.is_pause_requested() =>
                         {
                             // Info, not debug: this branch closes (SIGHUP/SIGTERM) a shell that has not
-                            // exited, so the log must say which side ended first.
+                            // exited, so the log must say why.
                             tracing::info!(
                                 session_id = %session_id,
-                                receiver_closed = session.output_receiver_closed(),
                                 reader_finished = session.is_reader_finished(),
-                                "closing a live PTY because its output side ended"
+                                "closing a live PTY because its output receiver is gone"
                             );
                             tearing_down.insert(key);
                             let m = manager.clone();
@@ -1527,7 +1565,15 @@ impl PtyManager {
                                 }
                             });
                         }
-                        Ok(None) => {}
+                        // The reader's EOF alone ends nothing: a child that closed its terminal and keeps
+                        // running is reported when it exits, with its own status.
+                        Ok(None) => match exit_signalled.get(&key) {
+                            Some(at) if at.elapsed() < EXIT_REAP_RETRY_WINDOW => reap_retry = true,
+                            // Signalled but still not collectable (a Windows child whose real exit
+                            // code is STILL_ACTIVE): keep looking, slowly.
+                            Some(_) => exit_poll = true,
+                            None => exit_poll |= exit_polled.contains(&key),
+                        },
                         Err(error) => {
                             session.mark_failed(error.to_string());
                             // Tearing the session down: give the master up so the console host can
@@ -1547,7 +1593,9 @@ impl PtyManager {
                 }
 
                 tearing_down.retain(|key| active_keys.contains(key));
-                tracked_readers.retain(|key| active_keys.contains(key));
+                tracked.retain(|key| active_keys.contains(key));
+                exit_signalled.retain(|key, _| active_keys.contains(key));
+                exit_polled.retain(|key| active_keys.contains(key));
 
                 {
                     let sessions = manager.sessions.read();
@@ -1563,26 +1611,84 @@ impl PtyManager {
                     }
                 }
 
-                // Wait for any session's reader EOF, a manager wake (new session / empty check),
-                // or the single shared fallback tick for exits only the child reports.
+                // Wait for an output side to end, a child exit, or a manager wake. A timer runs only
+                // while some exit has no event, or a signalled exit is not collectable yet.
+                let fallback = if reap_retry {
+                    Some(EXIT_REAP_RETRY_INTERVAL)
+                } else if exit_poll {
+                    Some(EXIT_FALLBACK_POLL_INTERVAL)
+                } else {
+                    None
+                };
                 let wake = manager.lifecycle_wake.notified();
                 tokio::pin!(wake);
                 wake.as_mut().enable();
                 tokio::select! {
                     _ = wake => {}
-                    Some(_done_key) = reader_eofs.next(), if !reader_eofs.is_empty() => {
-                        // Drain all resolved EOF futures without removing from `tracked_readers`:
-                        // `is_reader_finished()` stays true until the session is removed from
-                        // `manager.sessions`, so re-tracking it while teardown runs would spin.
-                        while futures_util::FutureExt::now_or_never(reader_eofs.next())
-                            .flatten()
-                            .is_some()
-                        {}
+                    Some(first) = wakes.next(), if !wakes.is_empty() => {
+                        // Drain every resolved wake without re-arming its key (see `tracked`).
+                        let mut woken = Some(first);
+                        while let Some((key, wake)) = woken {
+                            match wake {
+                                LifecycleWake::OutputEnded => {}
+                                LifecycleWake::ChildExited => {
+                                    exit_signalled.insert(key, tokio::time::Instant::now());
+                                }
+                                LifecycleWake::ExitUnobservable => {
+                                    exit_polled.insert(key);
+                                }
+                            }
+                            woken = futures_util::FutureExt::now_or_never(wakes.next()).flatten();
+                        }
                     }
-                    _ = tokio::time::sleep(LIFECYCLE_POLL_INTERVAL) => {}
+                    _ = tokio::time::sleep(fallback.unwrap_or_default()), if fallback.is_some() => {
+                        #[cfg(test)]
+                        manager
+                            .lifecycle_watcher_timer_wakes
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
             }
         });
+    }
+
+    /// Resolves once this session's output side has ended: its reader returned, or its output
+    /// receiver went away. The sender held here never delays the channel's end: the reader keeps its
+    /// own until it returns.
+    fn output_side_ended(
+        session: &Arc<PtySession>,
+        key: LifecycleKey,
+    ) -> futures_util::future::BoxFuture<'static, (LifecycleKey, LifecycleWake)> {
+        let notify = session.reader_finished_notify();
+        let weak = Arc::downgrade(session);
+        let sender = session.output_sender();
+        Box::pin(async move {
+            let reader_finished = async {
+                loop {
+                    let notified = notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    match weak.upgrade() {
+                        Some(s) if s.is_reader_finished() => {
+                            // Chain-wake any concurrent `await_reader_finished` waiter.
+                            notify.notify_waiters();
+                            return;
+                        }
+                        None => return,
+                        Some(_) => {}
+                    }
+                    notified.await;
+                }
+            };
+            match sender {
+                Some(sender) => tokio::select! {
+                    _ = sender.closed() => {}
+                    _ = reader_finished => {}
+                },
+                None => reader_finished.await,
+            }
+            (key, LifecycleWake::OutputEnded)
+        })
     }
 
     async fn finalize_natural_exit(&self, session_id: &str, code: Option<i32>) {
@@ -1740,17 +1846,42 @@ impl PtyManager {
         session: &Arc<PtySession>,
         timeout: Duration,
     ) -> Result<Option<i32>, PtyError> {
+        // The exit event wakes this the moment the child is gone; the short retry covers a status
+        // not collectable yet, and the poll is the fallback for a child with no event source.
         let deadline = tokio::time::Instant::now() + timeout;
+        let mut watch = session.child_exit_watch();
         loop {
             match session.poll_exit_code()? {
                 Some(code) => return Ok(Some(code)),
                 None if session.is_reaped() => return Ok(None),
                 None => {}
             }
-            if tokio::time::Instant::now() >= deadline {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
                 return Ok(None);
             }
-            tokio::time::sleep(LIFECYCLE_POLL_INTERVAL.min(REAP_POLL_INTERVAL)).await;
+            let event = match &watch {
+                ChildExitWatch::Event(event) => Some(Arc::clone(event)),
+                ChildExitWatch::Exited | ChildExitWatch::Poll => None,
+            };
+            if let Some(event) = event {
+                match tokio::time::timeout_at(deadline, event.exited()).await {
+                    Ok(Ok(())) => watch = ChildExitWatch::Exited,
+                    Ok(Err(error)) => {
+                        tracing::warn!(session_id = %session.id, %error, "PTY child exit watch failed; polling");
+                        watch = ChildExitWatch::Poll;
+                    }
+                    // The deadline passed: the next look reports it.
+                    Err(_) => {}
+                }
+                continue;
+            }
+            let pause = if matches!(watch, ChildExitWatch::Exited) {
+                EXIT_REAP_RETRY_INTERVAL
+            } else {
+                REAP_POLL_INTERVAL
+            };
+            tokio::time::sleep_until(deadline.min(now + pause)).await;
         }
     }
 
@@ -1815,7 +1946,11 @@ impl PtyManager {
             // 5 s machine close would report a timeout for a close that does happen.
             let started = tokio::time::Instant::now();
             let mut deadline = started + close_fence_for(grace);
-            while tokio::time::Instant::now() < deadline {
+            // The wait ends on the registry removal itself, never on a poll.
+            loop {
+                let removed = self.removal_notify.notified();
+                tokio::pin!(removed);
+                removed.as_mut().enable();
                 if !self.has_session(session_id) {
                     return Ok(());
                 }
@@ -1824,13 +1959,14 @@ impl PtyManager {
                 if bound > deadline {
                     deadline = bound;
                 }
-                tokio::time::sleep(LIFECYCLE_POLL_INTERVAL).await;
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::select! {
+                    _ = removed => {}
+                    _ = tokio::time::sleep_until(deadline) => {}
+                }
             }
-            // The loop's last look at the registry is taken BEFORE its final poll, so it can precede
-            // the deadline by up to one `LIFECYCLE_POLL_INTERVAL` - and a session that leaves the
-            // registry inside that window would be reported as a timeout for a close that happened.
-            // The registry is therefore read once more here, at the moment the deadline has actually
-            // passed and the report is about to be made.
             if !self.has_session(session_id) {
                 return Ok(());
             }
@@ -2036,7 +2172,6 @@ impl PtyManager {
             if is_empty {
                 self.lifecycle_wake.notify_one();
             }
-            #[cfg(test)]
             self.removal_notify.notify_waiters();
         }
         removed
@@ -2096,12 +2231,18 @@ impl PtyManager {
         // flight, which is the property the handover needs. `pause_reader` writes the reader's wake
         // byte so the wait ends at once instead of on the child's next output.
         session.pause_reader();
+        // A refused export hands the session back, which may have lost its receiver meanwhile and
+        // which no event reports any more: one watcher pass re-checks it.
+        let retain = |error: PtyError| {
+            session.resume_reader();
+            self.lifecycle_wake.notify_one();
+            Err(error)
+        };
         if !session.await_reader_parked(EXPORT_READER_PARK_TIMEOUT) {
             // A read may still be in flight, so handing the master over would lose the next bytes
             // the child prints. Resume and refuse instead: the predecessor keeps serving the session
             // and the handover reports it as not transferred.
-            session.resume_reader();
-            return Err(PtyError::Other(format!(
+            return retain(PtyError::Other(format!(
                 "PTY session '{session_id}' reader did not park for handover; source retained"
             )));
         }
@@ -2109,8 +2250,7 @@ impl PtyManager {
         // their sequence numbers. The output pump publishes them; a pump that cannot catch up in
         // time leaves the session here rather than exporting a snapshot with a hole.
         if !session.await_output_published(EXPORT_READER_PARK_TIMEOUT) {
-            session.resume_reader();
-            return Err(PtyError::Other(format!(
+            return retain(PtyError::Other(format!(
                 "PTY session '{session_id}' output was not published before handover; source retained"
             )));
         }
@@ -2118,10 +2258,7 @@ impl PtyManager {
             Ok(export) => Ok(export),
             // A failed export leaves the session untouched and the predecessor keeps serving it, so
             // give the reader back rather than leaving it parked for a handover that did not happen.
-            Err(error) => {
-                session.resume_reader();
-                Err(error)
-            }
+            Err(error) => retain(error),
         }
     }
 
@@ -2141,6 +2278,11 @@ impl PtyManager {
             if session.resume_reader() {
                 resumed += 1;
             }
+        }
+        // A session handed back may have lost its receiver while it was exported, which no event
+        // reports any more: one watcher pass re-checks it.
+        if resumed > 0 {
+            self.lifecycle_wake.notify_one();
         }
         resumed
     }
@@ -2901,10 +3043,9 @@ mod tests {
 
         let export = manager.export_session(&session_id).expect("export succeeds");
 
-        // The observation window is legitimate here because the behaviour under test is a periodic
-        // watcher running on LIFECYCLE_POLL_INTERVAL. If the watcher erroneously considered the
-        // exported session closed, it would close_session and SIGTERM the child process.
-        let observation_duration = LIFECYCLE_POLL_INTERVAL * 4;
+        // The observation window is legitimate here because the behaviour under test is the absence
+        // of a close: no watcher pass, event or fallback poll, may close the exported session.
+        let observation_duration = EXIT_FALLBACK_POLL_INTERVAL;
         let start = tokio::time::Instant::now();
         while start.elapsed() < observation_duration {
             assert!(
@@ -2925,6 +3066,148 @@ mod tests {
         }
         drop(export);
         let _ = manager.close_session(&session_id).await;
+    }
+
+    async fn await_reader_eof(session: &Arc<PtySession>) {
+        let notify = session.reader_finished_notify();
+        tokio::time::timeout(LOAD_TOLERANT_BOUND, async {
+            loop {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if session.is_reader_finished() {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("the reader must reach EOF");
+    }
+
+    async fn await_removal(manager: &PtyManager, session_id: &str) {
+        let removal = manager.removal_notify();
+        tokio::time::timeout(LOAD_TOLERANT_BOUND, async {
+            loop {
+                let notified = removal.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !manager.has_session(session_id) {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("the session must leave the registry");
+    }
+
+    /// The exit is reported by the OS event with the child's own status: no lifecycle tick sits
+    /// between the child ending (which is what ends its reader) and the report.
+    #[tokio::test]
+    async fn a_child_exit_reports_its_status_within_100ms() {
+        let manager = PtyManager::new();
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.args(["-c", "exit 7"]);
+        let (session_id, _rx) = manager.spawn(cmd, 80, 24).expect("spawn PTY session");
+        let session = manager.get_session(&session_id).expect("session registered");
+        await_reader_eof(&session).await;
+        let eof_at = tokio::time::Instant::now();
+        await_removal(&manager, &session_id).await;
+        let reported_after = eof_at.elapsed();
+        assert_eq!(session.state(), PtySessionState::Exited { code: Some(7) });
+        let watch = match session.child_exit_watch() {
+            ChildExitWatch::Event(_) => "event",
+            ChildExitWatch::Exited => "exited",
+            ChildExitWatch::Poll => "poll",
+        };
+        assert!(
+            reported_after < Duration::from_millis(100),
+            "the exit must be reported within 100ms, took {reported_after:?} (watch: {watch})"
+        );
+    }
+
+    /// A child that closes its terminal and keeps running is reported when the process exits, not
+    /// at the reader's EOF, and the watcher neither ticks nor spins meanwhile (the teardown spin
+    /// fixed in perf-cpu-mem-20261127 stays fixed).
+    #[tokio::test]
+    async fn a_child_that_closes_its_terminal_is_reported_on_exit_not_on_eof() {
+        let manager = PtyManager::new();
+        let release = std::env::temp_dir().join(format!("ferryx-pty-exit-{}", Uuid::new_v4()));
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "exec 0<&- 1>&- 2>&-; while [ ! -e \"$0\" ]; do sleep 0.02; done; exit 7",
+            release.to_str().expect("utf-8 temp path"),
+        ]);
+        let (session_id, _rx) = manager.spawn(cmd, 80, 24).expect("spawn PTY session");
+        let session = manager.get_session(&session_id).expect("session registered");
+        await_reader_eof(&session).await;
+        let counters = || {
+            (
+                manager
+                    .lifecycle_watcher_passes
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                manager
+                    .lifecycle_watcher_timer_wakes
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            )
+        };
+        let (passes_at_eof, timer_wakes_at_eof) = counters();
+        // Time is the behaviour under test: a periodic tick (250 ms before, or the 1 s fallback)
+        // would wake the watcher by its timer over this window, a spin would add thousands of
+        // passes. Only the watcher's first pass and the EOF wake may land after the counts above
+        // were read: the child can close its terminal before the new watcher has run at all.
+        tokio::time::sleep(EXIT_FALLBACK_POLL_INTERVAL + Duration::from_millis(100)).await;
+        let (passes, timer_wakes) = counters();
+        let idle_passes = passes - passes_at_eof;
+        assert_eq!(
+            timer_wakes - timer_wakes_at_eof,
+            0,
+            "the watcher woke by timer while the child kept running"
+        );
+        assert!(
+            idle_passes <= 2,
+            "the watcher made {idle_passes} passes while the child kept running"
+        );
+        assert!(
+            manager.has_session(&session_id) && session.state() == PtySessionState::Running,
+            "EOF must not close a running child, state {:?}",
+            session.state()
+        );
+        std::fs::write(&release, b"").expect("release the child");
+        await_removal(&manager, &session_id).await;
+        let _ = std::fs::remove_file(&release);
+        assert_eq!(session.state(), PtySessionState::Exited { code: Some(7) });
+    }
+
+    /// Repeated interruptions: fifty spawn/exit cycles, each of which empties the registry and so
+    /// retires and restarts the watcher, then fifty sessions exiting at once, all report their own
+    /// status.
+    #[tokio::test]
+    async fn fifty_rapid_spawn_exit_cycles_all_report_their_status() {
+        let manager = PtyManager::new();
+        for _ in 0..50 {
+            let mut cmd = CommandBuilder::new("/bin/sh");
+            cmd.args(["-c", "exit 7"]);
+            let (session_id, _rx) = manager.spawn(cmd, 80, 24).expect("spawn PTY session");
+            let session = manager.get_session(&session_id).expect("session registered");
+            await_removal(&manager, &session_id).await;
+            assert_eq!(session.state(), PtySessionState::Exited { code: Some(7) });
+        }
+        let mut sessions = Vec::new();
+        for _ in 0..50 {
+            let mut cmd = CommandBuilder::new("/bin/sh");
+            cmd.args(["-c", "exit 7"]);
+            let (session_id, rx) = manager.spawn(cmd, 80, 24).expect("spawn PTY session");
+            let session = manager.get_session(&session_id).expect("session registered");
+            sessions.push((session_id, session, rx));
+        }
+        for (session_id, session, _rx) in &sessions {
+            await_removal(&manager, session_id).await;
+            assert_eq!(session.state(), PtySessionState::Exited { code: Some(7) });
+        }
+        assert_eq!(manager.session_count(), 0);
     }
 
     #[tokio::test]
