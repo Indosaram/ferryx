@@ -37,8 +37,11 @@ import { isMacShortcutPlatform } from "../lib/shortcuts";
 import { toIpcError } from "../lib/tauri";
 import { isMacHost } from "../lib/platform";
 import {
+  formatRdDisplayMode,
   mapClientPointToFrame,
   onRdDisplayRefreshChanged,
+  rdDisplayModesEqual,
+  rdModeForViewport,
   RD_QUALITY_PRESETS,
   RdAudioPlayer,
   rdCopyClipboardImage,
@@ -55,6 +58,7 @@ import {
   rdSetAudio,
   rdSetAudioDevice,
   rdSetAudioMuted,
+  rdSetDisplayMode,
   rdSetOptions,
   rdSetStreamOptions,
   rdSpecialKey,
@@ -67,6 +71,7 @@ import {
   type RdConnectionState,
   type RdAudioDeviceInfo,
   type RdCursorFrame,
+  type RdDisplayMode,
   type RdFitMode,
   type RdFrameMessage,
   type RdInputEvent,
@@ -370,6 +375,8 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
   const decodingRef = useRef(false);
   const rafIdRef = useRef<number | null>(null);
   const pressedKeysRef = useRef(new Set<string>());
+  // The host refusal already shown, so each new refusal surfaces exactly once.
+  const displayModeErrorRef = useRef<string | null>(null);
   // Remote buttons this pane has pressed, as a `MouseEvent.buttons` mask.
   const pressedButtonsRef = useRef(0);
   const capturedPointersRef = useRef(new Set<number>());
@@ -761,6 +768,11 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
       const sid = sessionIdRef.current;
       if (sid) lastMetaBySessionId.set(sid, message.meta);
       setMeta(message.meta);
+      const refusal = message.meta.displayModeError;
+      if (refusal !== displayModeErrorRef.current) {
+        displayModeErrorRef.current = refusal;
+        if (refusal) showNotice("error", `Host resolution unchanged: ${refusal}`);
+      }
       setAudioMuted(message.meta.audioMuted);
       audioRef.current?.setMuted(message.meta.audioMuted);
       return;
@@ -807,7 +819,7 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
     // Only the newest frame is kept; the rAF pump draws it at most once per display frame.
     pendingFrameRef.current = message;
     scheduleFrameDrawRef.current();
-  }), [hostId, applyCursorFrame]);
+  }), [hostId, applyCursorFrame, showNotice]);
 
   // The native surface is attached for exactly as long as the session is presented here: detaching
   // releases the child window while the session that owns it is still alive.
@@ -1446,6 +1458,37 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
     );
   };
 
+  /** `mode` null restores the host display's original mode. */
+  const handleSelectDisplayMode = (displayIndex: number, mode: RdDisplayMode | null) => {
+    const sid = sessionIdRef.current;
+    setOpenMenu(null);
+    if (!sid) return;
+    void rdSetDisplayMode(sid, displayIndex, mode).then(
+      () => {
+        showNotice("info", mode ? `Changing host resolution to ${mode.width}×${mode.height}` : "Restoring host resolution");
+        canvasRef.current?.focus({ preventScroll: true });
+      },
+      (error: unknown) => showNotice("error", rdErrorMessage(toIpcError(error))),
+    );
+  };
+
+  const handleMatchWindowResolution = (displayIndex: number) => {
+    const modes = meta?.displayModes.find((entry) => entry.displayIndex === displayIndex);
+    if (!modes) return;
+    const bounds = measureBounds();
+    const mode = rdModeForViewport(
+      modes,
+      Math.round(bounds.width * bounds.scaleFactor),
+      Math.round(bounds.height * bounds.scaleFactor),
+    );
+    if (!mode) {
+      setOpenMenu(null);
+      showNotice("error", "The host lists no resolution for this display");
+      return;
+    }
+    handleSelectDisplayMode(displayIndex, mode);
+  };
+
   const handleSelectQuality = (presetId: RdQualityPresetId) => {
     const preset = RD_QUALITY_PRESETS.find((item) => item.id === presetId);
     if (!preset) return;
@@ -1749,6 +1792,7 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
   const statusColor = status === "error" ? "text-destructive" : "text-foreground";
   const isConnected = status === "connected";
   const displays = meta?.displays ?? [];
+  const activeDisplayModes = meta?.displayModes.find((entry) => entry.displayIndex === (meta?.activeDisplay ?? 0)) ?? null;
   const clipboardAllowed = clipboardEnabled && (meta?.clipboardAllowed ?? true);
   const telemetry = formatTelemetry(meta, frameSize);
   // The interactive canvas stays hit-testable from the moment the session connects: in wgpu
@@ -2005,6 +2049,51 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                         );
                       })
                     )}
+                    {activeDisplayModes ? (
+                      <div data-testid="rd-resolution-section" className="mt-1 border-t border-border pt-1">
+                        <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-[0.06em] text-muted-foreground/80">
+                          Host resolution
+                        </div>
+                        <button
+                          type="button"
+                          data-testid="rd-resolution-match"
+                          disabled={!isConnected}
+                          className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[12px] text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
+                          onClick={() => handleMatchWindowResolution(activeDisplayModes.displayIndex)}
+                        >
+                          Match this window
+                        </button>
+                        {activeDisplayModes.changed ? (
+                          <button
+                            type="button"
+                            data-testid="rd-resolution-restore"
+                            disabled={!isConnected}
+                            className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[12px] text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
+                            onClick={() => handleSelectDisplayMode(activeDisplayModes.displayIndex, null)}
+                          >
+                            Restore original
+                          </button>
+                        ) : null}
+                        <div className="max-h-56 overflow-y-auto">
+                          {activeDisplayModes.modes.map((mode, index) => {
+                            const current = rdDisplayModesEqual(mode, activeDisplayModes.current);
+                            return (
+                              <button
+                                key={index}
+                                type="button"
+                                data-testid={`rd-resolution-option-${index}`}
+                                disabled={!isConnected || current}
+                                className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left font-mono text-[11px] tabular-nums text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-60"
+                                onClick={() => handleSelectDisplayMode(activeDisplayModes.displayIndex, mode)}
+                              >
+                                <span className="truncate">{formatRdDisplayMode(mode)}</span>
+                                {current ? <Check className="size-3.5 shrink-0 text-foreground" aria-hidden /> : null}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ) : null}
                   </div>
                 ) : null}
               </div>

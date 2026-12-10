@@ -9,7 +9,7 @@ import * as api from '../api';
 vi.mock('../i18n', () => ({}));
 vi.mock('../mojo_client', () => ({
   handler: {listAccounts: async () => ({ok: true, resultJson: '[{"id":"acc-1","email":"user@example.com","auth_type":"password"}]'}), getBrowserUiPrefs: async () => ({prefsJson: '{}'})},
-  callbackRouter: {onAccountsChanged: {addListener: vi.fn()}, onBrowserUiPrefsChanged: {addListener: vi.fn()}, onLifecycleChanged: {addListener: vi.fn()}, removeListener: vi.fn()},
+  callbackRouter: {onAccountsChanged: {addListener: vi.fn()}, onBrowserUiPrefsChanged: {addListener: vi.fn()}, onLifecycleChanged: {addListener: vi.fn()}, onCalendar: {addListener: vi.fn()}, removeListener: vi.fn()},
 }));
 vi.mock('../api', () => ({
   listAccounts: vi.fn(), listFolders: vi.fn(), syncFolders: vi.fn(), listEmails: vi.fn(), getEmail: vi.fn(),
