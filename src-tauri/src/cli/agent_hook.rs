@@ -281,6 +281,26 @@ mod tests {
         }
     }
 
+    // claude and codex name their model on SessionStart; the report carries it, and nothing
+    // else does, so a pinned lane model can be read back from the agent itself.
+    #[test]
+    fn session_start_reports_carry_the_agents_model() {
+        for (name, agent, model) in [
+            ("claude-SessionStart", "claude", Some("claude-haiku-5-5")),
+            ("codex-SessionStart", "codex", Some("gpt-5.6-luna")),
+        ] {
+            let (_, line) = prepare(agent, "SessionStart", fixture(name).as_bytes(), &socket_env).unwrap();
+            let report: AgentStateReport = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(report.model.as_deref(), model, "{name}");
+        }
+        let stop = br#"{"session_id":"s","hook_event_name":"Stop","model":"claude-opus-5-5"}"#;
+        let (_, line) = prepare("claude", "Stop", stop, &socket_env).unwrap();
+        assert!(!line.contains("\"model\""), "{line}");
+        let odd = serde_json::json!({"model": "a\nb"});
+        assert_eq!(started_model("claude", "SessionStart", &odd), None);
+        assert_eq!(started_model("grok", "SessionStart", &serde_json::json!({"model": "m"})), None);
+    }
+
     #[test]
     fn reports_decode_as_daemon_reports_and_keep_a_resumable_provider_session() {
         // The daemon keeps providerSession only when the agent's resume plan accepts it

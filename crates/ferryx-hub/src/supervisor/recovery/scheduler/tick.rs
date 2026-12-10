@@ -3,16 +3,18 @@ use super::*;
 
 mod steps;
 
-/// One live session as this pass sees it. `kind` reads only the output that appeared after
-/// the session's baseline (first sight, or the last resume sent to it), so an old error is
-/// never read twice.
+/// One live, typed session as this pass sees it. `kind` reads only typed events that arrived
+/// after the session's baseline (first sight, or the last resume sent to it), so an old fault
+/// report is never read twice. Screen text is never part of an observation.
 pub(super) struct Obs {
     pub session: FleetSession,
-    pub tail: String,
+    /// The session's newest typed event sequence this pass.
+    pub seq: u64,
     pub kind: HealthKind,
-    /// Fresh output since the baseline that is neither empty nor the echo of the resume text
-    /// we typed: evidence a resume produced something (H3).
+    /// A typed event arrived since the baseline: evidence a resume produced something (H3).
     pub progress: bool,
+    /// When the hub first saw `seq`: the session's last typed activity.
+    pub last_event_ms: i64,
 }
 
 fn faulted(kind: &HealthKind) -> bool {
@@ -59,13 +61,31 @@ fn new_incident(
     }
 }
 
-/// A terminal line that only shows the resume text we typed, behind a prompt glyph.
-fn is_echo(line: &str, text: &str) -> bool {
-    line.trim_start_matches(|c: char| {
-        c.is_whitespace() || matches!(c, '>' | '$' | '\u{276f}' | '\u{203a}' | '\u{2502}')
-    })
-    .trim()
-        == text
+/// Whether the session's current typed report is an agent fault (error, quota, rate limit).
+fn typed_fault(session: &FleetSession) -> bool {
+    matches!(
+        session.health,
+        Some(HealthKind::Quota { .. } | HealthKind::UpstreamError { .. })
+    )
+}
+
+/// The session's newest typed event sequence, or `None` when nothing typed can be trusted:
+/// no typed provenance (observe-only), or a typed stream in a sequence gap that no snapshot
+/// has resynced yet (state unknown, so no action).
+fn typed_sequence(st: &mut State, session: &FleetSession) -> Option<u64> {
+    if !crate::supervisor::health::typed_provenance(session) {
+        return None;
+    }
+    let seq = session.event_sequence?;
+    let state = match session.state.as_str() {
+        "working" => AgentState::Working,
+        "idle" => AgentState::Idle,
+        "blocked" => AgentState::AwaitingOwner,
+        _ => AgentState::Unknown,
+    };
+    let stream = st.streams.entry(session.session_ref.clone()).or_default();
+    stream.apply(AgentEvent::state(seq, state, StateSource::TypedEvent, session.event_is_snapshot));
+    (!stream.in_gap()).then_some(seq)
 }
 
 impl State {
@@ -123,66 +143,54 @@ impl RecoveryScheduler {
             if session.stale {
                 continue;
             }
+            // Observe-only: without typed provenance nothing about the session is trusted, so
+            // it is never observed, never faulted and never sent anything.
+            let Some(seq) = typed_sequence(&mut st, &session) else {
+                continue;
+            };
+            let r = session.session_ref.clone();
+            let last_event_ms = match st.seen_seq.get(&r) {
+                Some((known, at)) if *known == seq => *at,
+                _ => {
+                    st.seen_seq.insert(r.clone(), (seq, now));
+                    now
+                }
+            };
             // A session showing a real prompt is excluded from fault detection (its card is
             // the owner's decision), but one with an outstanding resume, or a restarted stall
             // primary, has plainly started a new turn: that is progress for judging sends.
             if session.pending_prompt.is_some() {
-                if st.sent.contains_key(&session.session_ref)
-                    || st.restarted(&session.session_ref)
-                {
-                    let tail = self
-                        .deps
-                        .control
-                        .read_tail(&session.session_ref, TAIL_LINES)
-                        .await
-                        .unwrap_or_default();
+                if st.sent.contains_key(&r) || st.restarted(&r) {
                     obs.insert(
-                        session.session_ref.clone(),
-                        Obs { session, tail, kind: HealthKind::Healthy, progress: true },
+                        r,
+                        Obs { session, seq, kind: HealthKind::Healthy, progress: true, last_event_ms },
                     );
                 }
                 continue;
             }
-            let Ok(tail) = self
-                .deps
-                .control
-                .read_tail(&session.session_ref, TAIL_LINES)
-                .await
-            else {
-                continue;
-            };
             // A session seen for the first time (startup, or back after its baseline was
-            // lost) only sets the baseline: old scrollback is never news (H2). A session first
-            // seen after the first pass whose screen changed since then drew its tail while
+            // lost) only sets the baseline: an old fault report is never news (H2). A session
+            // first seen after the first pass whose typed state began since then reported while
             // we watched: a 429 it hit between two passes is news (F1).
-            let mut base = st.base.get(&session.session_ref).cloned();
+            let mut base = st.base.get(&r).copied();
             if base.is_none()
-                && !st.known.contains(&session.session_ref)
-                && session.screen_changed_at_ms.is_some_and(|at| at > since)
+                && !st.known.contains(&r)
+                && session.state_since_ms.is_some_and(|at| at > since)
             {
-                base = Some(String::new());
-                st.base.insert(session.session_ref.clone(), String::new());
+                base = Some(0);
+                st.base.insert(r.clone(), 0);
             }
-            st.known.insert(session.session_ref.clone());
-            let (seen, progress) = match base {
-                Some(base) => {
-                    let fresh = fresh_lines(&base, &tail);
-                    let text = resume_text_for(&rules, &session.agent).unwrap_or_default();
-                    let progress = fresh
-                        .iter()
-                        .any(|l| !l.trim().is_empty() && !is_echo(l, &text));
-                    (fresh.join("\n"), progress)
-                }
+            st.known.insert(r.clone());
+            let (fresh_fault, progress) = match base {
+                Some(base) => (seq > base && typed_fault(&session), seq > base),
                 None => {
-                    st.base.insert(session.session_ref.clone(), tail.clone());
-                    (String::new(), false)
+                    st.base.insert(r.clone(), seq);
+                    (false, false)
                 }
             };
-            let kind = self.deps.classifier.classify(&session, &seen, &rules, now);
-            obs.insert(
-                session.session_ref.clone(),
-                Obs { session, tail, kind, progress },
-            );
+            let typed = TypedReading { fresh_fault, quiet_since_ms: Some(last_event_ms) };
+            let kind = self.deps.classifier.classify(&session, &typed, &rules, now);
+            obs.insert(r, Obs { session, seq, kind, progress, last_event_ms });
         }
         self.track_absence(&mut st, now, grace);
         // Dismissed sessions: their handled fault lines are consumed; once a pass reads them
@@ -190,7 +198,7 @@ impl RecoveryScheduler {
         for r in st.dismissed.clone() {
             match obs.get(&r) {
                 Some(o) if faulted(&o.kind) => {
-                    st.base.insert(r, o.tail.clone());
+                    st.base.insert(r, o.seq);
                 }
                 Some(_) => {
                     st.dismissed.remove(&r);
@@ -221,7 +229,7 @@ impl RecoveryScheduler {
             for r in inc.ever.iter().chain([&inc.primary]) {
                 if let Some(o) = obs.get(r) {
                     if !faulted(&o.kind) {
-                        st.base.insert(r.clone(), o.tail.clone());
+                        st.base.insert(r.clone(), o.seq);
                     }
                 }
             }
@@ -256,6 +264,8 @@ impl RecoveryScheduler {
         for r in gone {
             st.sent.remove(&r);
             st.base.remove(&r);
+            st.seen_seq.remove(&r);
+            st.streams.remove(&r);
         }
     }
 
@@ -409,7 +419,7 @@ impl RecoveryScheduler {
         }
         *stopped = false;
         st.sent.insert(r.clone(), now);
-        st.base.insert(r.clone(), o.tail.clone());
+        st.base.insert(r.clone(), o.seq);
         true
     }
 
@@ -521,7 +531,7 @@ impl RecoveryScheduler {
             let generation = st.gens.get(&scope).copied().unwrap_or(0);
             let key = format!("{CARD_PREFIX}{scope}:g{generation}");
             let inc = new_incident(key, scope, Fault::Stall, o, now, now);
-            st.base.insert(r.clone(), o.tail.clone());
+            st.base.insert(r.clone(), o.seq);
             st.refused.insert(r.clone(), inc);
         }
     }
