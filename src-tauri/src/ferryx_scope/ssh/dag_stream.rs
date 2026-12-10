@@ -868,9 +868,13 @@ impl DirWatch {
                 return;
             }
             if batch.root_gone {
-                // A recreated directory may reuse the old inode, so the removal itself
-                // retires the watched instance.
-                scanner.forget_instance();
+                // The directory the watch was added to went away. A recreated one is
+                // normally a new identity, replaced below; one that reused the old
+                // identity gets the watch re-added and a full sweep for what it missed.
+                // The event may also be a late one about an instance already replaced,
+                // so it never forces a resync on its own.
+                scanner.rewatch_same_instance();
+                batch.full = true;
             }
             if batch.touched || scanner.sweep_due() {
                 match scanner.refresh_presence() {
@@ -1126,12 +1130,14 @@ impl Scanner {
         });
     }
 
-    fn forget_instance(&mut self) {
+    fn rewatch_same_instance(&mut self) {
+        if self.identity.is_none() || dir_identity(&self.runs_dir) != self.identity {
+            return;
+        }
         if let Some(notifier) = self.notifier.as_mut() {
             let _ = notifier.unwatch(&self.runs_dir);
         }
-        self.watching = false;
-        self.identity = None;
+        self.watch();
     }
 
     fn sweep_interval(&self) -> Duration {
