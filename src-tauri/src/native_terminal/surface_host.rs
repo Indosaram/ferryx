@@ -89,6 +89,23 @@ fn pump_idle_wakeup(
     }
 }
 
+/// Output restarts the idle compression delay of a visible pane. A pane released while hidden
+/// keeps the pass it is in: a pane that keeps printing would otherwise push its deadline back on
+/// every batch and never compress. Showing the pane again ends the released state.
+fn note_output_activity(
+    compression: &mut CompressionScheduler,
+    hidden_released: &mut bool,
+    surface_attached: impl FnOnce() -> bool,
+) {
+    let now = std::time::Instant::now();
+    if *hidden_released && !surface_attached() {
+        compression.mark_background_activity(now);
+    } else {
+        *hidden_released = false;
+        compression.mark_activity(now);
+    }
+}
+
 /// Whether an output burst is still being absorbed. The window closes on the first gap longer
 /// than [`REPLAY_ABSORB_IDLE`], or at `max` for a stream that never goes idle.
 fn replay_absorb_continues(
@@ -5554,7 +5571,10 @@ impl NativeTerminalSurfaceHostState {
 
                         if session_exists {
                             agent_detect_maybe_pending = true;
-                            compression.mark_activity(std::time::Instant::now());
+                            note_output_activity(&mut compression, &mut hidden_released, || {
+                                read_session(&sessions, &session_id_owned, |session| session.surface_attached)
+                                    .unwrap_or(true)
+                            });
                         }
                         // The per-batch render receipt fires at output cadence; a build without
                         // the debug opt-in must not even assemble its JSON tree.
@@ -5731,7 +5751,10 @@ impl NativeTerminalSurfaceHostState {
                         if session_exists {
                             schedule_render();
                             update_sender.send_replace(());
-                            compression.mark_activity(std::time::Instant::now());
+                            note_output_activity(&mut compression, &mut hidden_released, || {
+                                read_session(&sessions, &session_id_owned, |session| session.surface_attached)
+                                    .unwrap_or(true)
+                            });
                         }
                     }
                     DaemonStreamMessage::Gap {
@@ -13706,6 +13729,114 @@ mod tests {
         assert!(session.terminal.holds_render_handles());
         drop(session);
 
+        state.teardown();
+    }
+
+    /// Attaches a session whose history fills many scrollback pages, as a hidden-pane fixture.
+    fn attach_long_history(
+        state: &NativeTerminalSurfaceHostState,
+        session_id: &str,
+    ) -> tokio::sync::mpsc::Sender<DaemonStreamMessage<'static>> {
+        let (tx, messages) = tokio::sync::mpsc::channel(10);
+        let attachment = DaemonAttachment {
+            session_id: session_id.to_string(),
+            epoch: 1,
+            start_sequence: Some(1),
+            end_sequence: Some(1),
+            gap: None,
+            history: bytes::Bytes::from(
+                (0..20_000)
+                    .map(|i| format!("compressible history line {i:06} {}\r\n", "x".repeat(40)))
+                    .collect::<String>()
+                    .into_bytes(),
+            ),
+            history_segments: Vec::new(),
+            pty_cols: Some(80),
+            pty_rows: Some(24),
+            remote_generation: None,
+            messages,
+            stream_task: tokio::spawn(std::future::pending()),
+        };
+        state
+            .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
+            .expect("attach session");
+        tx
+    }
+
+    /// Lets the pump run hidden-pane compression for up to `rounds` turns. Compression steps are
+    /// paced on the real clock, so each turn advances it by one step interval; `output` sends a
+    /// line per turn so the stream never goes quiet for the idle delay. Returns the compressed
+    /// page count, or `None` where this platform cannot compress.
+    async fn run_hidden_compression(
+        state: &NativeTerminalSurfaceHostState,
+        session_id: &str,
+        output: Option<&tokio::sync::mpsc::Sender<DaemonStreamMessage<'static>>>,
+        rounds: u64,
+    ) -> Option<u64> {
+        let compressed = || {
+            let memory = state.test_session(session_id).lock().terminal.memory_usage().expect("memory usage");
+            memory.compression_supported.then_some(memory.primary_compressed_pages)
+        };
+        for round in 0..rounds {
+            if let Some(tx) = output {
+                tx.send(DaemonStreamMessage::Output {
+                    session_id: session_id.to_string().into(),
+                    sequence: 2 + round,
+                    data: format!("busy hidden output {round}\r\n").into_bytes().into(),
+                    metrics_read_unix_micros: None,
+                })
+                .await
+                .expect("send output");
+            }
+            std::thread::sleep(crate::native_terminal::compression::COMPRESSION_STEP_INTERVAL);
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            match compressed() {
+                None => return None,
+                Some(pages) if pages > 0 && output.is_none() => return Some(pages),
+                _ => {}
+            }
+        }
+        compressed()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_released_hidden_pane_compresses_without_waiting_for_output_to_stop() {
+        let state = NativeTerminalSurfaceHostState::default();
+        let session_id = "test-hidden-pane-busy-compression";
+        let tx = attach_long_history(&state, session_id);
+        state.detach_session(session_id);
+        tokio::time::sleep(HIDDEN_PANE_RELEASE_DELAY + std::time::Duration::from_secs(1)).await;
+        assert!(!state.test_session(session_id).lock().terminal.holds_render_handles());
+
+        // Output every half second never leaves the stream quiet for the 2 s idle delay, so only
+        // the released state can compress this pane.
+        if let Some(pages) = run_hidden_compression(&state, session_id, Some(&tx), 400).await {
+            assert!(pages > 0, "a busy hidden pane must compress its scrollback");
+        }
+        assert!(!state
+            .test_session(session_id)
+            .lock()
+            .terminal
+            .search_grid("compressible history line 000000", false)
+            .expect("search")
+            .is_empty());
+        state.teardown();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_hidden_pane_release_starts_compression_of_attach_only_history() {
+        let state = NativeTerminalSurfaceHostState::default();
+        let session_id = "test-hidden-pane-arm-now";
+        let _tx = attach_long_history(&state, session_id);
+        state.detach_session(session_id);
+        // Attach history alone never arms the idle pass; nothing compresses before the release.
+        tokio::time::sleep(HIDDEN_PANE_RELEASE_DELAY - std::time::Duration::from_secs(1)).await;
+        let memory = state.test_session(session_id).lock().terminal.memory_usage().expect("memory usage");
+        assert_eq!(memory.primary_compressed_pages, 0);
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        if let Some(pages) = run_hidden_compression(&state, session_id, None, 150).await {
+            assert!(pages > 0, "the release must start a compression pass");
+        }
         state.teardown();
     }
 
