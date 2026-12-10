@@ -811,6 +811,12 @@ export function outputCommand(bytes, platform = process.platform) {
 // daemon startup and workload helpers shared by the harnesses
 // ---------------------------------------------------------------------------------------------
 
+/** True once the daemon's data and control endpoints are on disk (see daemonEndpoint). */
+function daemonEndpointsPublished(layout, platform) {
+  if (platform !== 'win32') return existsSync(layout.daemonSocket);
+  return daemonEndpoint(layout, 'data', platform) !== null && daemonEndpoint(layout, 'control', platform) !== null;
+}
+
 /**
  * Waits for the daemon this run spawned to announce readiness, then proves both of its sockets are
  * that process: control-v1 Hello and the data handshake must each answer with `pid`. `readStdout`
@@ -818,11 +824,6 @@ export function outputCommand(bytes, platform = process.platform) {
  * connection opened here is closed before the error propagates, so the caller owns nothing partial.
  * Throws ProcessGoneError (the daemon exited) or UnverifiedError (not ready / not ours).
  */
-function daemonEndpointsPublished(layout, platform) {
-  if (platform !== 'win32') return existsSync(layout.daemonSocket);
-  return daemonEndpoint(layout, 'data', platform) !== null && daemonEndpoint(layout, 'control', platform) !== null;
-}
-
 export async function connectDaemon({ layout, pid, readStdout, isGone, readyTimeoutMs = 30_000, platform = process.platform }) {
   let control = null;
   let data = null;
