@@ -52,13 +52,41 @@ where
     }
 }
 
+/// The floor of the failure backoff ceiling: a job is never held back longer than its own
+/// period, nor less than this.
+pub const FAILURE_BACKOFF_CEILING: Duration = Duration::from_secs(3600);
+
+/// The backoff after `consecutive_failures` failures with the default 1 h ceiling.
 pub fn failure_backoff(consecutive_failures: u32) -> Duration {
+    failure_backoff_capped(consecutive_failures, FAILURE_BACKOFF_CEILING)
+}
+
+/// Exponential backoff from 10 s, capped at `ceiling` (never below 10 s).
+pub fn failure_backoff_capped(consecutive_failures: u32, ceiling: Duration) -> Duration {
     if consecutive_failures == 0 {
         return Duration::ZERO;
     }
     let exponent = (consecutive_failures - 1).min(10);
     let multiplier = 1u64.checked_shl(exponent).unwrap_or(1024);
-    Duration::from_secs((10u64.saturating_mul(multiplier)).clamp(10, 3600))
+    let ceiling = ceiling.as_secs().max(10);
+    Duration::from_secs((10u64.saturating_mul(multiplier)).clamp(10, ceiling))
+}
+
+/// The backoff ceiling of a job: the larger of [`FAILURE_BACKOFF_CEILING`] and the job's own
+/// interval between two consecutive scheduled runs, so a failing 2 h job is not retried on a
+/// tighter cadence than its schedule and its backoff can still grow past 1 h.
+pub fn failure_backoff_ceiling(
+    expression: &str,
+    now: DateTime<Utc>,
+    timezone: Option<&str>,
+) -> Duration {
+    let interval = next_run_tz(expression, now, timezone).ok().and_then(|first| {
+        let second = next_run_tz(expression, first, timezone).ok()?;
+        (second - first).to_std().ok()
+    });
+    interval.map_or(FAILURE_BACKOFF_CEILING, |interval| {
+        interval.max(FAILURE_BACKOFF_CEILING)
+    })
 }
 
 pub fn next_run(expression: &str, after: DateTime<Utc>) -> Result<DateTime<Utc>> {
@@ -122,7 +150,8 @@ pub fn next_run_after_failure(
         return Ok(None);
     }
     let scheduled = next_run_tz(expression, now, timezone)?;
-    let backoff = TimeDelta::from_std(failure_backoff(consecutive_failures))
+    let ceiling = failure_backoff_ceiling(expression, now, timezone);
+    let backoff = TimeDelta::from_std(failure_backoff_capped(consecutive_failures, ceiling))
         .map_err(|_| HubError::config("backoff duration out of range"))?;
     Ok(Some(std::cmp::max(scheduled, now + backoff)))
 }
@@ -330,21 +359,29 @@ pub(crate) async fn upsert_cron_owner_item(
     conn: &mut sqlx::SqliteConnection,
     item: &CronOwnerItem<'_>,
 ) -> Result<()> {
-    let id = cron_owner_item_id(item.job_id);
+    upsert_owner_item_with_id(conn, &cron_owner_item_id(item.job_id), item).await
+}
+
+/// [`upsert_cron_owner_item`] under an explicit item id (a pause notice is its own item).
+async fn upsert_owner_item_with_id(
+    conn: &mut sqlx::SqliteConnection,
+    id: &str,
+    item: &CronOwnerItem<'_>,
+) -> Result<()> {
     sqlx::query(
         "DELETE FROM delivery_obligations WHERE id = ?
            AND NOT EXISTS (SELECT 1 FROM inbox_decisions WHERE item_id = ? AND status = 'open')",
     )
     .bind(format!("{}{id}", crate::owner_alert::OBLIGATION_PREFIX))
-    .bind(&id)
+    .bind(id)
     .execute(&mut *conn)
     .await?;
     sqlx::query(
         "INSERT INTO inbox_items(id, source, source_ref, author, title, snippet, received_at, raw_hash, collected_at) VALUES(?, 'cron', ?, ?, ?, ?, ?, 'cron', ?)
          ON CONFLICT(id) DO UPDATE SET title = excluded.title, snippet = excluded.snippet, received_at = excluded.received_at",
     )
-    .bind(&id)
-    .bind(&id)
+    .bind(id)
+    .bind(id)
     .bind(item.job_id)
     .bind(item.title)
     .bind(item.action)
@@ -359,7 +396,7 @@ pub(crate) async fn upsert_cron_owner_item(
            decided_at = CASE WHEN inbox_decisions.status = 'open' THEN inbox_decisions.decided_at ELSE excluded.decided_at END,
            status = 'open'",
     )
-    .bind(&id)
+    .bind(id)
     .bind(item.reason)
     .bind(item.action)
     .bind(item.lane_key)
@@ -401,7 +438,8 @@ struct LegacyOwnerRow {
 /// Idempotent; returns how many legacy decisions were dismissed.
 pub async fn reconcile_cron_owner_items(pool: &SqlitePool) -> Result<u64> {
     const LEGACY: &str = "d.status = 'open' AND d.class = 'owner' AND i.source = 'cron'
-        AND d.item_id LIKE 'cron:%' AND d.item_id NOT LIKE 'cron:job:%' AND d.item_id NOT LIKE 'cron:env:%'";
+        AND d.item_id LIKE 'cron:%' AND d.item_id NOT LIKE 'cron:job:%' AND d.item_id NOT LIKE 'cron:env:%'
+        AND d.item_id NOT LIKE 'cron:paused:%'";
     let mut tx = pool.begin_write().await?;
     // Remediation problem items (`cron:<problem id>`) were written without an author; take the
     // job from the problem row so they collapse with the rest of the job.
@@ -550,6 +588,264 @@ pub const PUBLISHING_JOBS: [&str; 3] = [
 pub fn publishing(id: &str, payload: &Value) -> bool {
     PUBLISHING_JOBS.contains(&id)
         || payload.get("external_effect").and_then(Value::as_bool) == Some(true)
+}
+
+/// Finished runs in a row that must all fail with one failure signature before the circuit
+/// breaker pauses the job.
+pub const CRON_BREAKER_THRESHOLD: u32 = 5;
+/// Payload key naming why the breaker paused a job ([`PAUSE_REPEATED_FAILURE`] or
+/// [`PAUSE_UNCERTAIN_PUBLISH`]).
+pub const PAUSED_REASON_KEY: &str = "paused_reason";
+/// Payload key holding when the breaker paused a job (RFC 3339).
+pub const PAUSED_AT_KEY: &str = "paused_at";
+/// Payload key holding the normalized failure signature that paused a job.
+pub const PAUSED_SIGNATURE_KEY: &str = "paused_signature";
+/// The last [`CRON_BREAKER_THRESHOLD`] runs failed the same way.
+pub const PAUSE_REPEATED_FAILURE: &str = "repeated_failure";
+/// A publishing job failed without knowing whether it published: a rerun could publish twice.
+pub const PAUSE_UNCERTAIN_PUBLISH: &str = "uncertain_publish";
+/// The `cron_incidents.kind` a pause opens.
+pub const PAUSED_INCIDENT_KIND: &str = "paused";
+/// Markers a run prints (or fails with) when it cannot tell whether its external effect
+/// happened. `PUBLISH_UNCERTAIN` is the publishers' own; the other is the generic one.
+pub const UNCERTAIN_MARKERS: [&str; 2] = ["PUBLISH_UNCERTAIN", "FERRYX_CRON_UNCERTAIN"];
+
+/// A failed run of a publishing job ([`publishing`]) whose error or output says the publish
+/// outcome is unknown. Such a job is paused at once and never rerun automatically.
+pub fn uncertain_publish(job_id: &str, payload: &Value, error: Option<&str>, output: &str) -> bool {
+    publishing(job_id, payload)
+        && UNCERTAIN_MARKERS
+            .iter()
+            .any(|marker| error.is_some_and(|error| error.contains(marker)) || output.contains(marker))
+}
+
+/// The normalized signature of a failed run, equal for the same failure whatever its
+/// timestamps, run ids, counts or durations ([`problem_signature`] with every number,
+/// including long hex-looking ones, collapsed).
+pub fn failure_signature(error: Option<&str>) -> String {
+    problem_signature("failed", error.unwrap_or("cron run failed")).replace("<hex>", "#")
+}
+
+/// Why the breaker paused the job described by `payload`, if it did.
+pub fn paused_reason(payload: &Value) -> Option<&str> {
+    payload
+        .get(PAUSED_REASON_KEY)
+        .and_then(Value::as_str)
+        .filter(|reason| !reason.is_empty())
+}
+
+/// Why the breaker paused `job_id`, when it is paused now (disabled with a pause reason).
+pub(crate) async fn job_paused(pool: &SqlitePool, job_id: &str) -> Result<Option<String>> {
+    let row: Option<(String, i64)> =
+        sqlx::query_as("SELECT payload_json, enabled FROM scheduled_jobs WHERE id = ?")
+            .bind(job_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.and_then(|(payload_json, enabled)| {
+        if enabled != 0 {
+            return None;
+        }
+        let payload: Value = serde_json::from_str(&payload_json).ok()?;
+        paused_reason(&payload).map(str::to_owned)
+    }))
+}
+
+/// True when the job's last [`CRON_BREAKER_THRESHOLD`] finished runs all failed with
+/// `signature`.
+async fn breaker_tripped(pool: &SqlitePool, job_id: &str, signature: &str) -> Result<bool> {
+    let runs: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT status, error FROM cron_runs
+          WHERE job_id = ? AND status != 'running' AND finished_at IS NOT NULL
+          ORDER BY julianday(finished_at) DESC, rowid DESC LIMIT ?",
+    )
+    .bind(job_id)
+    .bind(i64::from(CRON_BREAKER_THRESHOLD))
+    .fetch_all(pool)
+    .await?;
+    Ok(runs.len() == CRON_BREAKER_THRESHOLD as usize
+        && runs
+            .iter()
+            .all(|(status, error)| status == "failed" && failure_signature(error.as_deref()) == signature))
+}
+
+/// The owner item a pause opens: one per pause, so a later pause of the same job is news again.
+fn paused_owner_item_id(job_id: &str, paused_at: &str) -> String {
+    format!("cron:paused:{job_id}:{paused_at}")
+}
+
+/// Tells the owner once that the breaker paused `job_id`: one owner item, which the owner alert
+/// sweep posts once and the digest lists until a clean run or a resume closes it.
+async fn notify_pause(
+    pool: &SqlitePool,
+    job_id: &str,
+    reason: &str,
+    signature: &str,
+    paused_at: &str,
+) -> Result<()> {
+    let excerpt: String = crate::judge::scrub_for_external(signature)
+        .chars()
+        .take(160)
+        .collect();
+    let (why, resume) = if reason == PAUSE_UNCERTAIN_PUBLISH {
+        (
+            crate::locale::text(
+                "게시 결과를 확인할 수 없는 실패라 다시 실행하면 중복 게시될 수 있어 자동으로 멈췄습니다",
+                "its publish outcome is uncertain and a rerun could publish twice, so it was paused",
+            ),
+            crate::locale::text(
+                "실제로 게시된 항목을 확인·정리한 뒤 작업을 다시 켜면(resume) 재개됩니다",
+                "reconcile what was actually published, then re-enable (resume) the job to run it again",
+            ),
+        )
+    } else {
+        (
+            crate::locale::text(
+                &format!("같은 오류로 {CRON_BREAKER_THRESHOLD}회 연속 실패해 자동으로 멈췄습니다"),
+                &format!("it failed {CRON_BREAKER_THRESHOLD} times in a row with the same error, so it was paused"),
+            ),
+            crate::locale::text(
+                "원인을 해결한 뒤 작업을 다시 켜면(resume) 재개됩니다",
+                "fix the cause, then re-enable (resume) the job to run it again",
+            ),
+        )
+    };
+    // The digest groups cron items by the text before ": 확인 필요" / ": needs you".
+    let title = crate::locale::text(
+        &format!("{job_id}: 확인 필요 - 일시 중지({reason}): {why}"),
+        &format!("{job_id}: needs you - paused ({reason}): {why}"),
+    );
+    let action = crate::locale::text(
+        &format!("{why}. 오류 요약: {excerpt}. {resume}."),
+        &format!("{why}. Failure: {excerpt}. To resume, {resume}."),
+    );
+    let id = paused_owner_item_id(job_id, paused_at);
+    let mut tx = pool.begin_write().await?;
+    upsert_owner_item_with_id(
+        &mut tx,
+        &id,
+        &CronOwnerItem {
+            job_id,
+            title: &title,
+            action: &action,
+            reason: PAUSED_INCIDENT_KIND,
+            lane_key: None,
+            at: paused_at,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    let log = crate::locale::text(
+        &format!("[크론 {job_id}] {action}"),
+        &format!("[cron {job_id}] {action}"),
+    );
+    if let Err(error) = crate::http::record_log(pool, "error", &log).await {
+        tracing::warn!(%error, %job_id, "cron pause was not written to the activity log");
+    }
+    Ok(())
+}
+
+/// Drops the pause fields of `job_id` and settles what the pause opened (its incident and
+/// owner item). `reenable` also schedules a job the pause left disabled.
+async fn clear_pause(pool: &SqlitePool, job_id: &str, reenable: bool, now: DateTime<Utc>) -> Result<()> {
+    let row: Option<(String, String, i64)> = sqlx::query_as(
+        "SELECT expression, payload_json, enabled FROM scheduled_jobs WHERE id = ?",
+    )
+    .bind(job_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((expression, payload_json, enabled)) = row else {
+        return Ok(());
+    };
+    let mut payload: Value = serde_json::from_str(&payload_json).unwrap_or(Value::Null);
+    let Some(obj) = payload.as_object_mut() else {
+        return Ok(());
+    };
+    for key in [PAUSED_REASON_KEY, PAUSED_AT_KEY, PAUSED_SIGNATURE_KEY] {
+        obj.remove(key);
+    }
+    let text = serde_json::to_string(&payload).unwrap_or(payload_json);
+    if reenable && enabled == 0 {
+        let expression = job_expression(&expression, &payload);
+        let next = next_run_tz(&expression, now, payload_timezone(&payload)).ok();
+        sqlx::query(
+            "UPDATE scheduled_jobs SET payload_json = ?, consecutive_failures = 0, enabled = ?, next_run_at = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(&text)
+        .bind(i64::from(next.is_some()))
+        .bind(next.map(|at| at.to_rfc3339()))
+        .bind(now.to_rfc3339())
+        .bind(job_id)
+        .execute(pool)
+        .await?;
+    } else {
+        sqlx::query(
+            "UPDATE scheduled_jobs SET payload_json = ?, consecutive_failures = 0, updated_at = ? WHERE id = ?",
+        )
+        .bind(&text)
+        .bind(now.to_rfc3339())
+        .bind(job_id)
+        .execute(pool)
+        .await?;
+    }
+    sqlx::query(
+        "UPDATE cron_incidents SET status = 'resolved', resolved_at = ? WHERE job_id = ? AND kind = ? AND status = 'open'",
+    )
+    .bind(now.to_rfc3339())
+    .bind(job_id)
+    .bind(PAUSED_INCIDENT_KIND)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "UPDATE inbox_decisions SET status = 'done' WHERE status = 'open' AND instr(item_id, ?) = 1",
+    )
+    .bind(format!("cron:paused:{job_id}:"))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// The owner re-enabled a job the breaker paused: its pause fields go, its failure count
+/// restarts (so the breaker needs [`CRON_BREAKER_THRESHOLD`] new failures), and the pause
+/// incident and owner item settle. Returns how many jobs were resumed.
+pub async fn clear_resumed_pauses(pool: &SqlitePool, now: DateTime<Utc>) -> Result<usize> {
+    let jobs: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM scheduled_jobs
+          WHERE enabled = 1 AND json_valid(payload_json)
+            AND json_extract(payload_json, '$.paused_reason') IS NOT NULL",
+    )
+    .fetch_all(pool)
+    .await?;
+    for job_id in &jobs {
+        tracing::info!(%job_id, "paused cron job was re-enabled; pause cleared");
+        clear_pause(pool, job_id, false, now).await?;
+    }
+    Ok(jobs.len())
+}
+
+/// A clean run finished at `at` clears a pause recorded no later than `at`, and re-enables a
+/// job the pause disabled.
+async fn clear_pause_after_success(pool: &SqlitePool, job_id: &str, at: &str) -> Result<()> {
+    let payload_json: Option<String> =
+        sqlx::query_scalar("SELECT payload_json FROM scheduled_jobs WHERE id = ?")
+            .bind(job_id)
+            .fetch_optional(pool)
+            .await?;
+    let Some(payload_json) = payload_json else {
+        return Ok(());
+    };
+    let payload: Value = serde_json::from_str(&payload_json).unwrap_or(Value::Null);
+    if paused_reason(&payload).is_none() {
+        return Ok(());
+    }
+    let paused_at = payload
+        .get(PAUSED_AT_KEY)
+        .and_then(Value::as_str)
+        .and_then(parse_instant);
+    let at = parse_instant(at).unwrap_or_else(Utc::now);
+    if paused_at.is_some_and(|paused| paused > at) {
+        return Ok(());
+    }
+    clear_pause(pool, job_id, true, Utc::now()).await
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1394,6 +1690,7 @@ pub async fn claim_due(
     owner_pid: u32,
 ) -> Result<Vec<ClaimedJob>> {
     recover_stale_runs(pool, now, process_alive).await?;
+    clear_resumed_pauses(pool, now).await?;
     let now_text = now.to_rfc3339();
     let lease = (now + LEASE).to_rfc3339();
     // Compare parsed UTC instants rather than raw RFC3339 strings so jobs stored with non-UTC
@@ -1581,7 +1878,7 @@ pub async fn finish_run(
         }
     }
     let limit_reached = should_disable_after(completed, times);
-    let (next, consecutive, enabled) = if job_enabled == 0 {
+    let (mut next, consecutive, mut enabled) = if job_enabled == 0 {
         // Disabled while it ran: stays disabled and unscheduled.
         (
             None,
@@ -1615,6 +1912,34 @@ pub async fn finish_run(
             1_i64,
         )
     };
+    // The circuit breaker: a publish whose outcome is unknown pauses at once (a rerun could
+    // publish twice); a recurring job whose last CRON_BREAKER_THRESHOLD runs failed the same
+    // way pauses instead of retrying forever. An already paused job is not paused again.
+    let signature = failure_signature(error);
+    let pause = if ok || paused_reason(&payload).is_some() {
+        None
+    } else if uncertain_publish(job_id, &payload, error, output) {
+        Some(PAUSE_UNCERTAIN_PUBLISH)
+    } else if enabled == 1
+        && consecutive >= i64::from(CRON_BREAKER_THRESHOLD)
+        && breaker_tripped(pool, job_id, &signature).await?
+    {
+        Some(PAUSE_REPEATED_FAILURE)
+    } else {
+        None
+    };
+    let paused_at = now.to_rfc3339();
+    if let Some(reason) = pause {
+        next = None;
+        enabled = 0;
+        if let Some(obj) = payload.as_object_mut() {
+            obj.remove("retry_at");
+            obj.insert(PAUSED_REASON_KEY.to_owned(), Value::String(reason.to_owned()));
+            obj.insert(PAUSED_AT_KEY.to_owned(), Value::String(paused_at.clone()));
+            obj.insert(PAUSED_SIGNATURE_KEY.to_owned(), Value::String(signature.clone()));
+        }
+        tracing::warn!(%job_id, %reason, %signature, "cron circuit breaker paused the job");
+    }
     if !ok {
         if let Some(next) = next {
             if let Some(obj) = payload.as_object_mut() {
@@ -1645,11 +1970,23 @@ pub async fn finish_run(
                 .await?;
             // With a remediator running, the failure is triaged first: an auto-fix is only
             // reported in the home channel, and the remediator itself escalates to the owner
-            // when it cannot fix the job. Without one, the owner is told at once.
-            if crate::cron_remediate::installed().is_none() {
+            // when it cannot fix the job. Without one, the owner is told at once. A failure
+            // that paused the job is told once, by the pause notice below.
+            if crate::cron_remediate::installed().is_none() && pause.is_none() {
                 escalate_incident(pool, job_id, kind, &detail, now).await?;
             }
         }
+    }
+    if let Some(reason) = pause {
+        sqlx::query("INSERT INTO cron_incidents(id, job_id, kind, detail, status, created_at) VALUES(?,?,?,?, 'open', ?)")
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(job_id)
+            .bind(PAUSED_INCIDENT_KIND)
+            .bind(format!("{reason}: {signature}"))
+            .bind(&paused_at)
+            .execute(pool)
+            .await?;
+        notify_pause(pool, job_id, reason, &signature, &paused_at).await?;
     }
     Ok(true)
 }
@@ -2029,6 +2366,15 @@ pub(crate) async fn note_run_health(
         }
         return resolve_after_success(pool, job_id, &now_rfc3339(), Some(run_id)).await;
     };
+    // A paused job, or a publish whose outcome is unknown, opens no problem: no remediation
+    // lane, goal, brief or rerun could help, and a rerun could publish twice. The pause
+    // notice ([`notify_pause`]) is what the owner hears.
+    if status == "failed"
+        && (uncertain_publish(job_id, payload, error, output)
+            || job_paused(pool, job_id).await?.is_some())
+    {
+        return Ok(());
+    }
     let signature = problem_signature(kind, &detail);
     let opened = record_problem(pool, job_id, run_id, kind, &signature, &detail).await?;
     if crate::cron_exec::EnvironmentFault::parse(&detail).is_some() {
@@ -2095,6 +2441,7 @@ pub(crate) async fn resolve_after_success(
 ) -> Result<()> {
     settle_failures_before(pool, job_id, at).await?;
     close_cron_owner_items(pool, job_id).await?;
+    clear_pause_after_success(pool, job_id, at).await?;
     crate::cron_remediate::reconcile_fixed(pool, job_id, run_id).await?;
     // A clean run after an environment fault whose path is back closes the fault's one item and
     // reports its one recovery result.
@@ -4411,5 +4758,224 @@ mod tests {
         .unwrap();
         assert_eq!(outcome.claimed, 1);
         assert!(outcome.deliveries.is_empty());
+    }
+
+    /// One scheduled failure of `job`, booked the way `run_claimed` books it.
+    async fn fail_run(pool: &SqlitePool, job: &str, run: &str, error: &str) {
+        insert_running(pool, run, job, 1, Utc::now() + LEASE).await;
+        let payload: Value = serde_json::from_str(
+            &sqlx::query_scalar::<_, String>("SELECT payload_json FROM scheduled_jobs WHERE id = ?")
+                .bind(job)
+                .fetch_one(pool)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(finish_run(pool, job, run, false, Some(error), "", None).await.unwrap());
+        note_run_health(pool, job, run, "failed", "", Some(error), &payload)
+            .await
+            .unwrap();
+    }
+
+    async fn job_payload_of(pool: &SqlitePool, job: &str) -> Value {
+        serde_json::from_str(
+            &sqlx::query_scalar::<_, String>("SELECT payload_json FROM scheduled_jobs WHERE id = ?")
+                .bind(job)
+                .fetch_one(pool)
+                .await
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    async fn paused_incidents(pool: &SqlitePool, job: &str, status: &str) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM cron_incidents WHERE job_id = ? AND kind = 'paused' AND status = ?")
+            .bind(job)
+            .bind(status)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn open_pause_items(pool: &SqlitePool, job: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM inbox_decisions WHERE status = 'open' AND class = 'owner' AND instr(item_id, ?) = 1",
+        )
+        .bind(format!("cron:paused:{job}:"))
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    /// The same failure as it recurs: a new run id, timestamp, duration and count each time.
+    fn same_failure(n: u32) -> String {
+        format!(
+            "publish run 20261210-1{n}0002-86{n}5 failed after {n}.5s at 2026-12-10T1{n}:00:02Z (exit 1)\nTraceback: {n} items left"
+        )
+    }
+
+    #[test]
+    fn a_failure_signature_ignores_run_ids_timestamps_and_durations() {
+        assert_eq!(
+            failure_signature(Some(&same_failure(1))),
+            failure_signature(Some(&same_failure(7)))
+        );
+        assert_ne!(
+            failure_signature(Some("disk full")),
+            failure_signature(Some("network unreachable"))
+        );
+    }
+
+    #[tokio::test]
+    async fn five_identical_failures_pause_the_job_and_four_do_not() {
+        let pool = crate::storage::memory().await.unwrap();
+        insert_job(&pool, "job", 1, Some(Utc::now())).await;
+        for n in 1..CRON_BREAKER_THRESHOLD {
+            fail_run(&pool, "job", &format!("run-{n}"), &same_failure(n)).await;
+        }
+        let (enabled, next) = job_row(&pool, "job").await;
+        assert_eq!(enabled, 1, "four failures do not pause");
+        assert!(next.is_some());
+        assert!(paused_reason(&job_payload_of(&pool, "job").await).is_none());
+        assert_eq!(paused_incidents(&pool, "job", "open").await, 0);
+
+        fail_run(&pool, "job", "run-5", &same_failure(5)).await;
+        assert_eq!(job_row(&pool, "job").await, (0, None));
+        let payload = job_payload_of(&pool, "job").await;
+        assert_eq!(payload[PAUSED_REASON_KEY], PAUSE_REPEATED_FAILURE);
+        assert!(payload[PAUSED_AT_KEY].as_str().is_some());
+        assert_eq!(
+            payload[PAUSED_SIGNATURE_KEY].as_str(),
+            Some(failure_signature(Some(&same_failure(5))).as_str())
+        );
+        assert!(payload.get("retry_at").is_none());
+        assert_eq!(paused_incidents(&pool, "job", "open").await, 1);
+        assert_eq!(open_pause_items(&pool, "job").await, 1, "the owner is told once");
+        // A paused job opens no new remediation: only the first failure's problem was queued.
+        let events: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM lane_events WHERE kind = 'cron_problem'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(events, 1);
+        // A forced run that fails again while paused does not pause or notify a second time.
+        fail_run(&pool, "job", "run-6", &same_failure(6)).await;
+        assert_eq!(paused_incidents(&pool, "job", "open").await, 1);
+        assert_eq!(open_pause_items(&pool, "job").await, 1);
+    }
+
+    #[tokio::test]
+    async fn failures_with_differing_signatures_do_not_pause() {
+        let pool = crate::storage::memory().await.unwrap();
+        insert_job(&pool, "job", 1, Some(Utc::now())).await;
+        for n in 1..CRON_BREAKER_THRESHOLD {
+            fail_run(&pool, "job", &format!("run-{n}"), "disk full").await;
+        }
+        fail_run(&pool, "job", "run-5", "network unreachable").await;
+        assert_eq!(job_row(&pool, "job").await.0, 1);
+        assert!(paused_reason(&job_payload_of(&pool, "job").await).is_none());
+        assert_eq!(paused_incidents(&pool, "job", "open").await, 0);
+    }
+
+    #[tokio::test]
+    async fn an_uncertain_publish_pauses_on_the_first_failure_without_remediation() {
+        let pool = crate::storage::memory().await.unwrap();
+        sqlx::query("INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at, delivery_json) VALUES('pub', '0 */2 * * *', '{\"command\":\"publish\",\"external_effect\":true}', 1, ?, '[]')")
+            .bind(Utc::now().to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
+        fail_run(&pool, "pub", "run-1", "item 3: PUBLISH_UNCERTAIN (timeout after 30s)").await;
+        assert_eq!(job_row(&pool, "pub").await, (0, None));
+        let payload = job_payload_of(&pool, "pub").await;
+        assert_eq!(payload[PAUSED_REASON_KEY], PAUSE_UNCERTAIN_PUBLISH);
+        assert_eq!(paused_incidents(&pool, "pub", "open").await, 1);
+        assert_eq!(open_pause_items(&pool, "pub").await, 1);
+        let problems: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cron_problems WHERE job_id = 'pub'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let events: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM lane_events WHERE kind = 'cron_problem'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!((problems, events), (0, 0), "an uncertain publish opens no remediation");
+        // The generic marker pauses a publishing job too; a job without an external effect
+        // that prints it is an ordinary failure.
+        assert!(uncertain_publish("x", &serde_json::json!({"external_effect": true}), None, "FERRYX_CRON_UNCERTAIN"));
+        assert!(!uncertain_publish("x", &serde_json::json!({}), Some("PUBLISH_UNCERTAIN"), ""));
+    }
+
+    #[tokio::test]
+    async fn a_success_clears_the_pause_and_reenables_the_job() {
+        let pool = crate::storage::memory().await.unwrap();
+        insert_job(&pool, "job", 1, Some(Utc::now())).await;
+        for n in 1..=CRON_BREAKER_THRESHOLD {
+            fail_run(&pool, "job", &format!("run-{n}"), &same_failure(n)).await;
+        }
+        assert_eq!(job_row(&pool, "job").await.0, 0);
+        insert_running(&pool, "ok", "job", 1, Utc::now() + LEASE).await;
+        let payload = job_payload_of(&pool, "job").await;
+        assert!(finish_run(&pool, "job", "ok", true, None, "done", None).await.unwrap());
+        note_run_health(&pool, "job", "ok", "succeeded", "done", None, &payload)
+            .await
+            .unwrap();
+        let payload = job_payload_of(&pool, "job").await;
+        for key in [PAUSED_REASON_KEY, PAUSED_AT_KEY, PAUSED_SIGNATURE_KEY] {
+            assert!(payload.get(key).is_none(), "{key} cleared");
+        }
+        let (enabled, next) = job_row(&pool, "job").await;
+        assert_eq!(enabled, 1);
+        assert!(next.is_some());
+        assert_eq!(paused_incidents(&pool, "job", "open").await, 0);
+        assert_eq!(open_pause_items(&pool, "job").await, 0);
+    }
+
+    #[tokio::test]
+    async fn reenabling_a_paused_job_clears_the_pause_and_restarts_the_count() {
+        let pool = crate::storage::memory().await.unwrap();
+        insert_job(&pool, "job", 1, Some(Utc::now())).await;
+        for n in 1..=CRON_BREAKER_THRESHOLD {
+            fail_run(&pool, "job", &format!("run-{n}"), &same_failure(n)).await;
+        }
+        assert_eq!(job_row(&pool, "job").await.0, 0);
+        // The owner resumes the job (the dashboard sets enabled and a next run).
+        sqlx::query("UPDATE scheduled_jobs SET enabled = 1, next_run_at = ? WHERE id = 'job'")
+            .bind((Utc::now() + TimeDelta::hours(1)).to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
+        claim_due(&pool, Utc::now(), 1).await.unwrap();
+        let payload = job_payload_of(&pool, "job").await;
+        assert!(paused_reason(&payload).is_none());
+        let failures: i64 =
+            sqlx::query_scalar("SELECT consecutive_failures FROM scheduled_jobs WHERE id = 'job'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(failures, 0);
+        assert_eq!(paused_incidents(&pool, "job", "open").await, 0);
+        assert_eq!(open_pause_items(&pool, "job").await, 0);
+        // One more identical failure after the resume does not pause again at once.
+        fail_run(&pool, "job", "run-after", &same_failure(8)).await;
+        assert_eq!(job_row(&pool, "job").await.0, 1);
+    }
+
+    #[test]
+    fn the_backoff_ceiling_of_a_two_hour_job_exceeds_one_hour() {
+        let now = at("2026-12-10T13:00:02Z");
+        let ceiling = failure_backoff_ceiling("0 */2 * * *", now, None);
+        assert_eq!(ceiling, Duration::from_secs(7200));
+        assert!(failure_backoff_capped(20, ceiling) > Duration::from_secs(3600));
+        let next = next_run_after_failure("0 */2 * * *", now, 20, None)
+            .unwrap()
+            .unwrap();
+        assert!(next - now > TimeDelta::hours(1));
+        // A job more frequent than hourly keeps the 1 h ceiling.
+        assert_eq!(
+            failure_backoff_ceiling("every 10m", now, None),
+            Duration::from_secs(3600)
+        );
     }
 }

@@ -1155,6 +1155,22 @@ impl Remediator {
         .fetch_optional(&self.pool)
         .await?;
         let detail = Detail::parse(&problem.detail);
+        // A job the circuit breaker paused waits for its owner, who was told once by the pause
+        // notice; a publish whose outcome is unknown must never be judged into a rerun. Neither
+        // opens a lane, a goal or a brief; the problem stays open until a clean run settles it.
+        if let Some(reason) = crate::schedule::job_paused(&self.pool, &problem.job_id).await? {
+            tracing::info!(problem = id, job = %problem.job_id, %reason, "cron job is paused; remediation skipped");
+            return Ok(());
+        }
+        if crate::schedule::uncertain_publish(
+            &problem.job_id,
+            &payload,
+            Some(detail.cause.as_str()),
+            output.as_deref().unwrap_or(""),
+        ) {
+            tracing::info!(problem = id, job = %problem.job_id, "uncertain publish; remediation skipped");
+            return Ok(());
+        }
         // A host/environment fault is deterministic and not the job's: it never reaches the
         // judge (which read a bare "No such file or directory" as a login problem).
         if let Some(fault) = problem_environment(&detail) {
@@ -1589,6 +1605,13 @@ impl Remediator {
             return Ok(None);
         }
         let mut detail = Detail::parse(&problem.detail);
+        // A paused job is rerun only on the owner's approval: an automatic rerun of an uncertain
+        // publish could publish twice, and a repeated failure already failed the same way.
+        if !detail.owner_approved
+            && crate::schedule::job_paused(&self.pool, &problem.job_id).await?.is_some()
+        {
+            return Ok(None);
+        }
         let payload = job_payload(&self.pool, &problem.job_id).await?;
         let publishes = publishing(&problem.job_id, &payload);
         if detail.reruns >= MAX_RERUNS || (publishes && !detail.owner_approved) {
