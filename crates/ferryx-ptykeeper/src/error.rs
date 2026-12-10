@@ -44,6 +44,9 @@ pub enum KeeperErrorCode {
     InvalidSpawn,
     /// The keeper is shutting down.
     ShuttingDown,
+    /// `ACQUIRE_PTY` while another connection holds the session's PTY, `RELEASE_PTY` from one that
+    /// does not, or a PTY that cannot be handed off (its reader is gone or could not be parked).
+    PtyHandoffRefused,
 }
 
 impl KeeperErrorCode {
@@ -65,6 +68,7 @@ impl KeeperErrorCode {
             Self::PeerUidMismatch => "PEER_UID_MISMATCH",
             Self::InvalidSpawn => "INVALID_SPAWN",
             Self::ShuttingDown => "SHUTTING_DOWN",
+            Self::PtyHandoffRefused => "PTY_HANDOFF_REFUSED",
         }
     }
 }

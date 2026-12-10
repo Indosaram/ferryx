@@ -46,10 +46,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use portable_pty::{native_pty_system, Child, ChildKiller, CommandBuilder, MasterPty, PtySize};
 
 use crate::budget::{BudgetRefusal, MemoryBudget};
+use crate::bytelog::ByteLog;
 use crate::checkpoint::{CheckpointInfo, CheckpointStore};
 use crate::epoch::EpochFence;
 use crate::error::{KeeperError, KeeperErrorCode, KeeperResult};
-use crate::replay::{ReplayGap, ReplayLog};
+use crate::replay::ReplayGap;
 use crate::session::SessionState;
 
 /// Memory charged to the aggregate budget for one live session. The plan's per-session replay cap
@@ -437,9 +438,14 @@ pub struct Session {
     /// the pump thread by `Arc`, so the descriptors outlive this struct exactly as long as the thread
     /// that reads them does.
     wake: Arc<PumpWake>,
-    /// The replay log is shared with this session's pump thread, which appends every byte the
-    /// master produces: one `Arc`, two holders, so the pump never reaches into the session.
-    replay: Arc<Mutex<ReplayLog>>,
+    /// The session's output log, in shared memory so a daemon that acquires the PTY can append to
+    /// it directly. Shared with the pump thread, which appends every byte the master produces while
+    /// the keeper holds the writer role.
+    replay: Arc<Mutex<ByteLog>>,
+    /// Parks the pump while a daemon reads the PTY (`ACQUIRE_PTY`), resumes it on release.
+    pump_control: Arc<PumpControl>,
+    /// The connection that acquired the PTY, if any. Taken under `ownership`.
+    pty_holder: Mutex<Option<u64>>,
     /// Registered live-output tap wakers notified whenever the pump pushes bytes or session state
     /// changes (epoch advance, retirement, pump EOF).
     output_wakers: Arc<OutputWakers>,
@@ -536,13 +542,10 @@ impl Session {
     /// The allocation this makes is bounded by `limit`, not by what the log retains, so a reply can
     /// never turn into a copy of the whole 8 MiB window.
     fn replay_page(&self, after: u64, limit: usize) -> ReplayPage {
-        // `head` and `read_into_bounded` both take `&self`, so the guard needs no `mut`.
         let replay = lock(&self.replay);
-        let head = replay.head();
-        let mut data = Vec::new();
-        match replay.read_into_bounded(after, limit, &mut data) {
-            Ok((_copied, more)) => ReplayPage { head, data, more, gap: None },
-            Err(gap) => ReplayPage { head, data: Vec::new(), more: false, gap: Some(gap) },
+        match replay.read(after, limit) {
+            Ok(page) => ReplayPage { head: page.head, data: page.data, more: page.more, gap: None },
+            Err(gap) => ReplayPage { head: replay.head(), data: Vec::new(), more: false, gap: Some(gap) },
         }
     }
 
@@ -1456,10 +1459,18 @@ impl Keeper {
         #[cfg(unix)]
         let master_fd = pair.master.as_raw_fd();
 
-        let replay = Arc::new(Mutex::new(ReplayLog::new(
-            request.session_id.clone(),
-            crate::replay::REPLAY_SESSION_BYTES,
-        )));
+        let replay = match ByteLog::create(crate::rawlog::SHM_CAPACITY) {
+            Ok(log) => Arc::new(Mutex::new(log)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(KeeperError::new(
+                    KeeperErrorCode::InvalidSpawn,
+                    format!("cannot create the output log for {}: {error}", request.session_id),
+                ));
+            }
+        };
+        let pump_control = Arc::new(PumpControl::default());
         let output_wakers = Arc::new(OutputWakers::default());
         // The wake pipe is created before the pump and shared with it, so the teardown that sets the
         // stop flag can also end the pump's wait instead of leaving it to a poll tick.
@@ -1489,6 +1500,7 @@ impl Keeper {
             request.session_id.clone(),
             reader,
             Arc::clone(&replay),
+            Arc::clone(&pump_control),
             Arc::clone(&output_wakers),
             Arc::clone(&reaper),
             pump_master_fd,
@@ -1523,6 +1535,8 @@ impl Keeper {
             master_fd,
             wake,
             replay,
+            pump_control,
+            pty_holder: Mutex::new(None),
             output_wakers,
             pump: Mutex::new(Some(pump)),
             interrupt: Mutex::new(interrupt),
@@ -1637,6 +1651,88 @@ impl Keeper {
         let _ownership = lock(&session.ownership);
         lock(&self.epochs).verify(session_id, epoch)?;
         Ok(())
+    }
+
+    /// Hands the session's PTY reads to the connection `holder` (`ACQUIRE_PTY`).
+    ///
+    /// Under the `ownership` gate: the epoch must be the newest, no connection may hold the PTY, and
+    /// the pump must park (proving no keeper read is in flight) before the writer role of the output
+    /// log is released for the daemon to claim. The descriptors are duplicated first, so a failure
+    /// leaves the keeper reading exactly as before.
+    pub fn acquire_pty(&self, session_id: &str, epoch: u64, holder: u64) -> KeeperResult<AcquiredPty> {
+        let refused = |why: String| {
+            KeeperError::new(KeeperErrorCode::PtyHandoffRefused, format!("session {session_id}: {why}"))
+        };
+        let session = self.session(session_id)?;
+        let _ownership = lock(&session.ownership);
+        lock(&self.epochs).verify(session_id, epoch)?;
+        let mut pty_holder = lock(&session.pty_holder);
+        if let Some(current) = *pty_holder {
+            return Err(refused(format!("the PTY is held by connection {current}")));
+        }
+        let master_fd = session.master_fd.ok_or_else(|| refused("the master has no descriptor".into()))?;
+        if session.has_exited() || session.pump_control.ended() {
+            return Err(refused("the child has exited".into()));
+        }
+        let master = dup_cloexec(master_fd).map_err(|error| refused(format!("dup master: {error}")))?;
+        let log_fd = {
+            let log = lock(&session.replay);
+            let shm = log.raw().shm_fd().ok_or_else(|| refused("the output log is not shared".into()))?;
+            dup_cloexec(std::os::fd::AsRawFd::as_raw_fd(&shm))
+                .map_err(|error| refused(format!("dup output log: {error}")))?
+        };
+        session.pump_control.request_pause(true);
+        session.wake.wake();
+        if !session.pump_control.wait_parked(PUMP_PARK_TIMEOUT) {
+            session.pump_control.request_pause(false);
+            session.wake.wake();
+            return Err(refused("the keeper reader could not be parked".into()));
+        }
+        let mut log = lock(&session.replay);
+        if let Err(error) = log.raw_mut().release_writer() {
+            drop(log);
+            session.pump_control.request_pause(false);
+            session.wake.wake();
+            return Err(refused(format!("the output log writer role: {error}")));
+        }
+        *pty_holder = Some(holder);
+        session.touch();
+        Ok(AcquiredPty {
+            master,
+            log: log_fd,
+            capacity: log.capacity(),
+            write_offset: log.raw().write_offset(),
+            head: log.head(),
+            writer_epoch: log.raw().writer_epoch(),
+        })
+    }
+
+    /// Takes the PTY back from `holder` and resumes the keeper's reader (`RELEASE_PTY`, or the
+    /// holder's connection closing). The epoch bump fences the old writer; a read it had in flight is
+    /// recorded as a gap. Returns whether that gap was written.
+    pub fn release_pty(&self, session_id: &str, holder: u64) -> KeeperResult<bool> {
+        let session = self.session(session_id)?;
+        let mut pty_holder = lock(&session.pty_holder);
+        if *pty_holder != Some(holder) {
+            return Err(KeeperError::new(
+                KeeperErrorCode::PtyHandoffRefused,
+                format!("session {session_id}: connection {holder} does not hold the PTY"),
+            ));
+        }
+        let gap = lock(&session.replay)
+            .take_over(crate::rawlog::WriterRole::Daemon, crate::rawlog::WriterRole::Keeper)
+            .map_err(|error| {
+                KeeperError::new(
+                    KeeperErrorCode::PtyHandoffRefused,
+                    format!("session {session_id}: the output log could not be taken back: {error}"),
+                )
+            })?;
+        *pty_holder = None;
+        drop(pty_holder);
+        session.pump_control.request_pause(false);
+        session.wake.wake();
+        session.output_wakers.notify();
+        Ok(gap)
     }
 
     /// Registers a live-output tap waker on `session_id` so the tap is woken immediately when the
@@ -2125,7 +2221,7 @@ impl Keeper {
         let mut checkpoints = lock(&self.checkpoints);
         let (value, truncate_to) = mutate(&mut checkpoints)?;
         if let Some(offset) = truncate_to {
-            lock(&session.replay).truncate_before(offset);
+            lock(&session.replay).set_checkpoint(offset);
         }
         Ok(value)
     }
@@ -2289,6 +2385,98 @@ impl Drop for PumpWake {
 #[derive(Default)]
 struct PumpWake;
 
+/// Parks a session's pump for `ACQUIRE_PTY` and resumes it on release.
+///
+/// The park is a handshake, not a flag: `ACQUIRE_PTY` sets `pause`, wakes the pump and waits until
+/// the pump reports `parked`, which it does only between reads. That is what proves no keeper
+/// `read()` is in flight when the master is handed to a daemon, so the two never read concurrently.
+#[derive(Default)]
+struct PumpControl {
+    phase: Mutex<PumpPhase>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct PumpPhase {
+    pause: bool,
+    parked: bool,
+    ended: bool,
+}
+
+impl PumpControl {
+    fn pause_requested(&self) -> bool {
+        lock(&self.phase).pause
+    }
+
+    fn request_pause(&self, pause: bool) {
+        lock(&self.phase).pause = pause;
+        self.changed.notify_all();
+    }
+
+    fn set_parked(&self, parked: bool) {
+        lock(&self.phase).parked = parked;
+        self.changed.notify_all();
+    }
+
+    fn ended(&self) -> bool {
+        lock(&self.phase).ended
+    }
+
+    /// Whether the pump parked within `timeout`. `false` once it ended: a pump that saw EOF has no
+    /// reader to hand over.
+    fn wait_parked(&self, timeout: Duration) -> bool {
+        let guard = lock(&self.phase);
+        let (phase, _) = self
+            .changed
+            .wait_timeout_while(guard, timeout, |phase| !phase.parked && !phase.ended)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        phase.parked && !phase.ended
+    }
+}
+
+/// Marks the pump ended on every exit path of its thread.
+struct PumpEnded(Arc<PumpControl>);
+
+impl Drop for PumpEnded {
+    fn drop(&mut self) {
+        lock(&self.0.phase).ended = true;
+        self.0.changed.notify_all();
+    }
+}
+
+/// Blocks on the wake pipe alone (a parked pump), then drains it.
+fn wait_for_wake(wake: &PumpWake) {
+    let mut poll_fd = libc::pollfd { fd: wake.read, events: libc::POLLIN, revents: 0 };
+    while unsafe { libc::poll(&mut poll_fd, 1, -1) } < 0
+        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+    {}
+    wake.drain();
+}
+
+/// How long `ACQUIRE_PTY` waits for the pump to park. A pump finishes one non-blocking read and one
+/// log append before it looks at the request, so this only expires when the pump is wedged.
+const PUMP_PARK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// What `ACQUIRE_PTY` hands the daemon.
+#[derive(Debug)]
+pub struct AcquiredPty {
+    pub master: std::os::fd::OwnedFd,
+    pub log: std::os::fd::OwnedFd,
+    pub capacity: usize,
+    pub write_offset: u64,
+    pub head: u64,
+    pub writer_epoch: u64,
+}
+
+fn dup_cloexec(fd: std::os::fd::RawFd) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(dup) })
+}
+
 #[cfg(not(unix))]
 impl PumpWake {
     fn wake(&self) {}
@@ -2321,7 +2509,8 @@ fn set_cloexec_fd(fd: std::os::fd::RawFd) -> std::io::Result<()> {
 fn spawn_pump(
     session_id: String,
     mut reader: Box<dyn std::io::Read + Send>,
-    replay: Arc<Mutex<ReplayLog>>,
+    replay: Arc<Mutex<ByteLog>>,
+    control: Arc<PumpControl>,
     output_wakers: Arc<OutputWakers>,
     reaper: Arc<ChildReaper>,
     master_fd: Option<i32>,
@@ -2336,10 +2525,22 @@ fn spawn_pump(
     std::thread::Builder::new()
         .name(format!("pty-pump-{session_id}"))
         .spawn(move || {
+            let _ended = PumpEnded(Arc::clone(&control));
             let mut buffer = vec![0u8; PUMP_BUFFER_BYTES];
             loop {
                 if reaper.is_stopping() {
                     return;
+                }
+                if control.pause_requested() {
+                    // A daemon is taking the PTY: no read is in flight here, so say so and wait on
+                    // the wake pipe alone. The master is not polled while parked, because its bytes
+                    // now belong to the daemon's reader.
+                    control.set_parked(true);
+                    while control.pause_requested() && !reaper.is_stopping() {
+                        wait_for_wake(&wake);
+                    }
+                    control.set_parked(false);
+                    continue;
                 }
                 #[cfg(unix)]
                 {
@@ -2378,9 +2579,10 @@ fn spawn_pump(
                         return;
                     }
                     Ok(count) => {
-                        {
-                            let mut replay = lock(&replay);
-                            replay.push(&buffer[..count]);
+                        if let Err(error) = lock(&replay).push(&buffer[..count]) {
+                            eprintln!(
+                                "ferryx-ptykeeper: session {session_id}: {count} output bytes not logged: {error}"
+                            );
                         }
                         output_wakers.notify();
                     }
@@ -3046,7 +3248,7 @@ mod tests {
         keeper.spawn(request("s1")).expect("spawn");
         {
             let session = keeper.session("s1").expect("session");
-            lock(&session.replay).push(b"hello");
+            lock(&session.replay).push(b"hello").expect("push");
         }
         keeper.attach("s1", 2, 0).expect("a successor takes the session");
 
@@ -3256,7 +3458,7 @@ mod tests {
         keeper.spawn(request("s1")).expect("spawn");
         {
             let session = keeper.session("s1").expect("session");
-            lock(&session.replay).push(b"0123456789");
+            lock(&session.replay).push(b"0123456789").expect("push");
         }
         keeper
             .install_checkpoint("s1", "c1", 4, 4, b"abcd".to_vec(), 1)
@@ -3286,7 +3488,7 @@ mod tests {
         keeper.attach("s1", 3, 0).expect("attach");
         {
             let session = keeper.session("s1").expect("session");
-            lock(&session.replay).push(b"hello");
+            lock(&session.replay).push(b"hello").expect("push");
         }
 
         let owned = keeper.ownership();
@@ -3598,60 +3800,73 @@ mod tests {
     }
 
     #[test]
-    fn a_replay_read_past_an_overflow_is_a_gap_that_resumes_at_the_head() {
-        // Goal 2's second half, at the level where it is decidable: the ring is 8 MiB and a real PTY
-        // cannot be made to emit exactly 8 MiB + 1 deterministically, so the overflow is driven
-        // through the session's own log. The reader's answer is what matters, and it must be a gap -
-        // never a short answer that looks complete.
+    fn a_replay_read_from_overwritten_output_is_a_gap_that_resumes_at_the_oldest_retained_byte() {
+        // The ring is 4 MiB and a real PTY cannot be made to emit an exact amount deterministically,
+        // so the overflow is driven through the session's own log. The reader's answer is what
+        // matters, and it must be a gap - never a short answer that looks complete.
         let keeper = keeper();
         keeper.spawn(request("s1")).expect("spawn");
-        // The guard borrows `session`, so the binding must outlive it: returning
-        // `lock(&session.replay)` from a block tail moved the guard past the `session` it borrows.
         let session = keeper.session("s1").expect("session");
         let capacity = lock(&session.replay).capacity();
-        assert_eq!(
-            capacity,
-            crate::REPLAY_SESSION_BYTES,
-            "the production ring is the plan cap"
-        );
+        assert_eq!(capacity, crate::rawlog::SHM_CAPACITY, "the production ring is the shared-memory size");
 
-        // Fill exactly, then one byte more. A run that exactly fills is retained; the overflow is the
-        // byte after it, which discards the whole suffix and moves the resume point to the head.
-        let fill = vec![b'a'; capacity];
-        {
-            lock(&session.replay).push(&fill);
-        }
-        assert_eq!(keeper.head("s1").expect("head"), capacity as u64);
-        let full = keeper.replay("s1", 0).expect("a full ring still replays from 0");
-        assert!(full.replay_gap.is_none(), "a window that exactly fills is not a gap");
-        assert_eq!(full.data.len(), REPLY_PAGE_BYTES, "one page, and the rest is `more`");
-        assert!(full.more);
-
-        {
-            lock(&session.replay).push(b"x");
+        let chunk = vec![b'a'; 64 * 1024];
+        for _ in 0..(2 * capacity / chunk.len()) {
+            lock(&session.replay).push(&chunk).expect("the keeper writes its own log");
         }
         let head = keeper.head("s1").expect("head");
-        assert_eq!(head, capacity as u64 + 1);
+        let start = lock(&session.replay).start();
+        assert!(start > 0, "the ring overwrote its oldest output");
 
         let overflowed = keeper.replay("s1", 0).expect("a gap is an answer, not an error");
         let gap = overflowed.replay_gap.expect("the reader is told the history is gone");
-        assert_eq!(
-            gap.resumed_at_offset, head,
-            "the resume point is the output head, never the first discarded byte"
-        );
         assert_eq!(gap.requested_after_offset, 0);
-        assert_eq!(
-            gap.retained_from_offset, head,
-            "nothing of the discarded suffix is claimed as retained"
-        );
+        assert_eq!(gap.resumed_at_offset, start, "the reader resumes at the oldest retained byte");
         assert!(overflowed.data.is_empty(), "a gap carries no bytes to mistake for history");
-        assert_eq!(overflowed.sequence_offset, head);
-        assert!(!overflowed.more);
 
-        // And the gap is not sticky: a read from the new head is a clean, empty answer.
+        let resumed = keeper.replay("s1", start).expect("the retained suffix replays");
+        assert!(resumed.replay_gap.is_none());
+        assert_eq!(resumed.data.len(), REPLY_PAGE_BYTES, "one page, and the rest is `more`");
+        assert!(resumed.more);
+
         let from_head = keeper.replay("s1", head).expect("a read at the head is fine");
         assert!(from_head.replay_gap.is_none(), "reading at the head is not a gap");
         assert!(from_head.data.is_empty());
+        keeper.kill("s1").expect("kill");
+    }
+
+    #[test]
+    fn a_pty_handoff_has_one_holder_and_a_release_after_a_read_in_flight_writes_a_gap() {
+        use crate::rawlog::{RawLogError, WriterRole};
+        let keeper = keeper();
+        keeper.spawn(request("s1")).expect("spawn");
+        keeper.attach("s1", 2, 0).expect("attach");
+        assert_eq!(
+            keeper.acquire_pty("s1", 1, 7).expect_err("a stale epoch cannot take the PTY").code,
+            KeeperErrorCode::EpochMismatch
+        );
+        let acquired = keeper.acquire_pty("s1", 2, 7).expect("acquire");
+        assert_eq!(
+            keeper.acquire_pty("s1", 2, 8).expect_err("one holder at a time").code,
+            KeeperErrorCode::PtyHandoffRefused
+        );
+        let mut daemon = ByteLog::open(acquired.log).expect("map the shared log");
+        daemon.raw_mut().claim_writer(WriterRole::Daemon).expect("the role was left free for the daemon");
+        daemon.push(b"daemon").expect("publish");
+        assert_eq!(keeper.head("s1").expect("head"), 6, "keeper verbs serve what the daemon published");
+        daemon.raw_mut().set_read_in_progress(true).expect("a read begins");
+        assert_eq!(
+            keeper.release_pty("s1", 8).expect_err("only the holder releases").code,
+            KeeperErrorCode::PtyHandoffRefused
+        );
+        assert!(keeper.release_pty("s1", 7).expect("take back"), "the in-flight read becomes a gap");
+        assert!(matches!(daemon.push(b"late"), Err(RawLogError::Fenced { .. })), "the old writer is fenced");
+
+        let before = keeper.replay("s1", 0).expect("replay");
+        assert_eq!(before.data, b"daemon", "the bytes before the gap come first");
+        let gap = keeper.replay("s1", 6).expect("replay").replay_gap.expect("then the gap");
+        assert_eq!((gap.requested_after_offset, gap.resumed_at_offset), (6, 7));
+        keeper.acquire_pty("s1", 2, 9).expect("the PTY can be acquired again");
         keeper.kill("s1").expect("kill");
     }
 
