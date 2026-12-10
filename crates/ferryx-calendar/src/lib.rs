@@ -10,7 +10,8 @@
 //! password in an injected [`SecretStore`] (the hub implements it over its secret store; nothing
 //! here writes a secret to a file or the environment). Reads are the supervisor's to make; a
 //! write (create, update, delete) is only ever made for an action the owner approved, which the
-//! caller enforces by going through [`Registry::writer`] from its approval path only.
+//! caller enforces by calling a provider's write methods ([`Registry::provider`]) from its
+//! approval path only.
 //!
 //! # Public API
 //!
@@ -19,16 +20,21 @@
 //!   [`providers::google::GoogleCalendar`], [`providers::microsoft::MicrosoftCalendar`],
 //!   [`providers::caldav::CaldavCalendar`], [`providers::ics::IcsSubscription`] (read-only) and
 //!   [`providers::eventkit::EventKitCalendar`] (macOS; [`CalendarError::Unavailable`] elsewhere).
-//! - [`Registry`]: `open(path, secrets, http)`, `connections`, `add`, `remove`, `provider`,
-//!   `writer(id)` and `read(window) -> CalendarRead` (events of every connection plus per
-//!   connection [`ReadFailure`]s; `CalendarRead::busy` merges busy time).
-//! - [`SecretStore`]: `load` / `store` / `delete` by account ([`secret_account`]); the hub
-//!   implements it. [`MemorySecretStore`] is for tests.
+//! - [`Registry`]: `new(path, secrets, http)`, `open_default(data_dir)` (the hub daemon and
+//!   `ferryx-cli`: `<data_dir>/calendars.json` plus owner-only secret files under
+//!   `<data_dir>/calendar-secrets/`), `connections`, `get`, `next_id`, `add(connection, secret)`,
+//!   `remove(id)` (secret deleted too), `provider(id) -> Arc<dyn CalendarProvider>` and
+//!   `events_in(window) -> CalendarRead` (events of every connection sorted by start, plus
+//!   `(connection id, CalendarError)` failures; `CalendarRead::busy` merges busy time). The file
+//!   is re-read on every call, so a CLI change is seen by a running daemon.
+//! - [`SecretStore`]: `load` / `store` / `delete` by account ([`secret_account`]).
+//!   [`FileSecretStore`] is the default (0700 dir, 0600 files on Unix); the hub may inject its
+//!   own. [`MemorySecretStore`] is for tests.
 //! - [`HttpClient`]: [`ReqwestHttp`] in production, [`FixtureHttp`] (recorded responses) in
 //!   tests.
-//! - [`cli`]: `parse(words after "calendar")` and `run(registry, command, io)` for
-//!   `ferryx-cli calendar connect <provider> | list | disconnect <id>`; the binary supplies a
-//!   [`cli::ConnectIo`] (prompt, password input, environment).
+//! - [`cli`]: `run(registry, args)` is `ferryx-cli calendar <args>` on the terminal
+//!   (`connect <provider> | list | disconnect <id>`); `parse` + `execute(registry, command, io)`
+//!   take any [`cli::ConnectIo`].
 //! - [`oauth`]: Google loopback + PKCE and Microsoft device-code sign-in, token refresh. The
 //!   OAuth client ids are the owner's own app registrations, read from
 //!   `FERRYX_CALENDAR_GOOGLE_CLIENT_ID` / `FERRYX_CALENDAR_GOOGLE_CLIENT_SECRET` /
@@ -48,5 +54,5 @@ mod xml;
 pub use http::{FixtureHttp, HttpClient, HttpRequest, HttpResponse, ReqwestHttp};
 pub use model::*;
 pub use provider::CalendarProvider;
-pub use registry::{CalendarRead, Connection, ReadFailure, Registry};
-pub use secrets::{secret_account, MemorySecretStore, SecretStore};
+pub use registry::{CalendarRead, Connection, Registry};
+pub use secrets::{secret_account, FileSecretStore, MemorySecretStore, SecretStore};

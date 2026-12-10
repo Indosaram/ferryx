@@ -202,10 +202,10 @@ pub fn merge_busy(mut blocks: Vec<BusyBlock>) -> Vec<BusyBlock> {
 }
 
 /// The busy time of `events` inside `window`: busy events clipped to it, merged.
-pub fn busy_blocks<'a>(events: impl IntoIterator<Item = &'a CalendarEvent>, window: &TimeWindow) -> Vec<BusyBlock> {
+pub fn busy_blocks(events: &[CalendarEvent], window: &TimeWindow) -> Vec<BusyBlock> {
     merge_busy(
         events
-            .into_iter()
+            .iter()
             .filter(|event| event.busy)
             .map(|event| BusyBlock {
                 start: event.start.max(window.start),

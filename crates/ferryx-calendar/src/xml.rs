@@ -92,12 +92,10 @@ pub(crate) fn parse(xml: &str) -> Result<Node> {
                     top.text.push_str(&String::from_utf8_lossy(&data));
                 }
             }
-            Event::End(_) => {
-                if stack.len() > 1 {
-                    let node = stack.pop().unwrap_or_default();
-                    if let Some(parent) = stack.last_mut() {
-                        parent.children.push(node);
-                    }
+            Event::End(_) if stack.len() > 1 => {
+                let node = stack.pop().unwrap_or_default();
+                if let Some(parent) = stack.last_mut() {
+                    parent.children.push(node);
                 }
             }
             Event::Eof => break,
