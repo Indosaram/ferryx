@@ -1,5 +1,6 @@
 pub mod actions;
 pub mod ask;
+pub mod checks;
 pub mod dispatch;
 pub mod evidence;
 pub mod guard;

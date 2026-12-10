@@ -415,6 +415,10 @@ pub enum WorkToolCall {
         project: Option<String>,
         /// The model's hint at the working directory; it only counts inside a project checkout.
         cwd: Option<String>,
+        /// Typed done checks ([`crate::lanes::checks`]), each an object with a `kind` (and an
+        /// optional 1-based `requirement`) or a spec string. Empty when the engine forwards
+        /// only `requirements`; then each requirement states its check inline.
+        checks: Vec<Value>,
     },
     Status {
         goal_id: Option<String>,
@@ -518,6 +522,9 @@ struct SubmitPayload {
     project: Option<String>,
     #[serde(default)]
     cwd: Option<String>,
+    /// Optional, so an engine that sends only `title`/`requirements`/`worker` still parses.
+    #[serde(default)]
+    checks: Vec<Value>,
 }
 
 #[derive(Deserialize)]
@@ -592,6 +599,7 @@ pub(crate) fn parse_work_call(data: &Value) -> Result<WorkToolCall, WorkToolReje
                 worker: payload.worker.unwrap_or(WorkerPreference::Any),
                 project: payload.project,
                 cwd: payload.cwd,
+                checks: payload.checks,
             })
         }
         Some("status") => {

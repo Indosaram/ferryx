@@ -2729,10 +2729,11 @@ pub(crate) mod stub_tests {
                     turn: Some(turn),
                     call: WorkToolCall::Submit {
                         title: "Write result.txt".into(),
-                        requirements: vec!["result.txt contains READY".into()],
+                        requirements: vec!["result.txt contains READY | check: command [\"cargo\",\"test\"]".into()],
                         worker: crate::meta::mhc_supervisor::WorkerPreference::Any,
                         project: Some("ferryx".into()),
                         cwd: None,
+                        checks: Vec::new(),
                     },
                 })
                 .await
@@ -2789,10 +2790,11 @@ pub(crate) mod stub_tests {
             let calls: Vec<(&'static str, WorkToolCall)> = vec![
                 ("submit", WorkToolCall::Submit {
                     title: "Hand over pane-1 and pause it".into(),
-                    requirements: vec!["pane-1 is handed over".into()],
+                    requirements: vec!["pane-1 is handed over | check: command [\"cargo\",\"test\"]".into()],
                     worker: WorkerPreference::Any,
                     project: Some("ferryx".into()),
                     cwd: None,
+                    checks: Vec::new(),
                 }),
                 ("answer", WorkToolCall::AnswerPrompt {
                     session_ref: pane(),

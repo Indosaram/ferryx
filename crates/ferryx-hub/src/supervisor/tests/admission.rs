@@ -697,8 +697,9 @@ async fn the_first_instruction_carries_the_worker_contract_once() {
         "{instruction}"
     );
     for part in [
-        "at most three sentences",
-        "exact commands you ran with their results",
+        "final report of five lines labelled Result, Changes, Checks run, Checks not run and Handoff",
+        "the exact checks you ran with their results",
+        "the text of the hub tool lane_report with your lane key and kind finished",
         "call the hub tool lane_ask with your lane key and the question, then stop",
         "stay idle: do not poll or start other work",
     ] {

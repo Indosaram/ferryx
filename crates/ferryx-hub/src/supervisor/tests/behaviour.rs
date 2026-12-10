@@ -516,7 +516,8 @@ fn ferryx_cli_stand_in() -> std::path::PathBuf {
 #[tokio::test]
 async fn s09_a_cron_goal_whose_verifier_passes_completes_with_one_report() {
     use super::completion::{
-        epoch, git, idle_control, judge, reports_of, ScriptedModel, ASSESS_COMPLETE, EPOCH, PANE,
+        epoch, git, idle_control, judge, reports_of, worker_reports, ScriptedModel, ASSESS_COMPLETE,
+        EPOCH, PANE, REPORT_ROWS,
     };
     use std::sync::Arc;
 
@@ -553,6 +554,7 @@ async fn s09_a_cron_goal_whose_verifier_passes_completes_with_one_report() {
     .await;
     // The worker fixes the script where the job runs, then its run settles.
     std::fs::write(cwd.join("run.sh"), "exit 0\n").unwrap();
+    worker_reports(&pool, LOCAL_HOST_ID, PANE, &REPORT_ROWS.join("\n")).await;
     let settled = record_pty_settle(&pool, LOCAL_HOST_ID, PANE, EPOCH, 1_000)
         .await
         .unwrap();
@@ -579,6 +581,11 @@ async fn s09_a_cron_goal_whose_verifier_passes_completes_with_one_report() {
         .scope(cli.clone(), scheduler.tick(epoch()))
         .await
         .unwrap();
+    // The converged grading is a done claim; the settlement closes it on the job's verified run.
+    let settled = crate::child_env::TEST_BIN_DIR
+        .scope(cli.clone(), super::completion::close_claims(&pool))
+        .await;
+    assert!(settled.iter().all(|settlement| settlement.passed()), "{settled:?}");
     let goal = crate::supervisor::goal_of(&pool, &goal_id)
         .await
         .unwrap()
@@ -783,10 +790,11 @@ mod slack {
             };
             let submit = WorkToolCall::Submit {
                 title: "Write result.txt".into(),
-                requirements: vec!["result.txt contains READY".into()],
+                requirements: vec!["result.txt contains READY | check: command [\"cargo\",\"test\"]".into()],
                 worker: WorkerPreference::Any,
                 project: None,
                 cwd: None,
+                checks: Vec::new(),
             };
             match self.tools.handle(request(submit)).await {
                 Ok(_) => Ok("On it.".into()),
@@ -1013,8 +1021,8 @@ async fn s12_no_reply_posts_nothing_on_slack_app_and_telegram() {
 async fn s13_a_blocked_worker_waits_for_the_owner_with_one_question() {
     use super::completion::{
         admit, completion_scheduler, dispatcher, epoch, goal_state, idle_control, owner_pool,
-        reports_of, settle, use_clean_repo, worker_asks, ScriptedModel, ASSESS_COMPLETE, CONVERGED,
-        PANE,
+        reports_of, settle_quietly, use_clean_repo, worker_asks, ScriptedModel, ASSESS_COMPLETE,
+        CONVERGED, PANE,
     };
     use crate::supervisor::completion::WORKER_BLOCKED;
     let pool = owner_pool().await;
@@ -1024,7 +1032,7 @@ async fn s13_a_blocked_worker_waits_for_the_owner_with_one_question() {
     let _repo = use_clean_repo(&pool, &lane, "READY").await;
     // The worker asks through the typed lane_ask tool; screen text never asks.
     worker_asks(&pool, &lane, "Which staging token should the verifier use?").await;
-    settle(&pool, PANE, 1_000).await;
+    settle_quietly(&pool, PANE, 1_000).await;
     let model = ScriptedModel::new(&[ASSESS_COMPLETE, CONVERGED]);
     let scheduler = completion_scheduler(&pool, model.clone(), control);
     scheduler.tick(epoch()).await.unwrap();
@@ -1141,6 +1149,7 @@ async fn s17_a_system_submit_with_push_waits_for_the_owner() {
         requirements: vec![crate::supervisor::app_work::requirement_spec(
             0,
             "the build passes on main",
+            &crate::lanes::signals::DoneSignal::command(vec!["cargo".into(), "build".into()]),
         )],
         cwd: None,
         operations: vec![OperationClass::Edit, OperationClass::Push],

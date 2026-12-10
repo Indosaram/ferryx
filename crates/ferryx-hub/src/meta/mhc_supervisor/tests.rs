@@ -284,7 +284,8 @@ impl Peer {
                     self.emit(json!({"type": "extension_event", "sessionId": handle,
                         "name": "supervisor.work_request", "data": {
                             "requestId": "work-early", "sessionId": durable, "action": "submit",
-                            "payload": {"title": "ship it", "requirements": ["tests pass"], "worker": "pty"}}}));
+                            "payload": {"title": "ship it", "requirements": ["tests pass"], "worker": "pty",
+                                        "checks": [{"kind": "command", "argv": ["cargo", "test"]}]}}}));
                     self.emit(ok(json!({"disposition": "started"})));
                     self.emit(json!({"type": "agent_start", "sessionId": handle}));
                     return;
@@ -349,7 +350,8 @@ impl Peer {
                     self.emit(json!({"type": "extension_event", "sessionId": handle,
                         "name": "supervisor.work_request", "data": {
                             "requestId": "work-1", "sessionId": durable, "action": "submit",
-                            "payload": {"title": "ship it", "requirements": ["tests pass"], "worker": "pty"}}}));
+                            "payload": {"title": "ship it", "requirements": ["tests pass"], "worker": "pty",
+                                        "checks": [{"kind": "command", "argv": ["cargo", "test"]}]}}}));
                 } else {
                     self.assistant(&handle, &format!("answer:{message}"));
                 }
@@ -1252,6 +1254,7 @@ async fn work_tool_requests_reach_the_typed_handler_with_the_hub_scope() {
                 worker: WorkerPreference::Pty,
                 project: None,
                 cwd: None,
+                checks: vec![json!({"kind": "command", "argv": ["cargo", "test"]})],
             }
         );
     }
@@ -3127,6 +3130,7 @@ fn a_submit_with_project_and_cwd_hints_is_parsed() {
             worker: WorkerPreference::Any,
             project: Some("ferryx".to_owned()),
             cwd: Some("/home/owner/code/ferryx".to_owned()),
+            checks: Vec::new(),
         }
     );
     let rejection = parse_work_call(&json!({
@@ -3397,10 +3401,14 @@ mod lead_sleep {
 
         let running = supervisor.clone();
         let turn = tokio::spawn(async move { running.decide("HANG long").await });
-        assert!(
-            until(|| count(&harness.peer.frames(), "prompt", "HANG") == 1).await,
-            "the turn reached the engine"
-        );
+        // Awaited on the peer's frame signal, not a bounded number of yields: the engine's launch
+        // writes its profile on blocking threads, which no count of yields is guaranteed to outlast.
+        harness
+            .peer
+            .wait_for("the turn reaching the engine", |frames| {
+                count(frames, "prompt", "HANG") == 1
+            })
+            .await;
 
         // Far past the window while the turn (and its dialog inside it) runs: the engine stays,
         // and no window is even evaluated, since a turn in flight arms no timer.

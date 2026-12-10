@@ -283,6 +283,19 @@ pub async fn report_retry(
         "Retrying after a setup error (attempt {attempt} of {})",
         super::AUTO_RETRY_LIMIT
     );
+    report_line(pool, goal_id, &key, &body).await
+}
+
+/// Tells the conversation `goal_id` came from one line, `body`, once per `key`: queued into the
+/// same chat thread through the owner alert outbox, or written to the app transcript. Returns
+/// whether something new was written.
+pub async fn report_line(
+    pool: &SqlitePool,
+    goal_id: &str,
+    key: &str,
+    body: &str,
+) -> Result<bool, SupervisorError> {
+    let (key, body) = (key.to_owned(), body.to_owned());
     let origin = origin_of(pool, goal_id).await?;
     let (provider, channel_id, thread_id, source_message_id) = match origin {
         Origin::App { .. } => return append_transcript(pool, &key, &body, None).await,
