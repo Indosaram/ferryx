@@ -25,7 +25,8 @@ times such as `2026-12-10 09:00` in the owner's time zone.
   checks it on its own and tells the owner once when it holds.
 - `supervisor_schedule`: `title`, `cron` (five to seven fields), optional `timezone`, and either
   `post` (a message to send at each run) or `goal` (`title`, `requirements`, optional `project`:
-  work admitted for the owner at each run).
+  work admitted for the owner at each run; every requirement states its check inline as
+  `<text> | check: <spec>`, the same check forms `supervisor_submit` takes).
 - `supervisor_jobs` lists his reminders, watches and schedules; `supervisor_cancel_job` takes a
   `jobId` from that list.
 - `calendar_list`: optional `from`, `days` and `freeBusy`. Answer from what it returns.

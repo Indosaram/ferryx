@@ -457,6 +457,13 @@ pub fn parse(action: &str, payload: Value) -> Result<SecretaryCall, WorkToolReje
                         .iter()
                         .map(|text| bounded("goal.requirements[]", text, MAX_TEXT))
                         .collect::<Result<Vec<_>, _>>()?;
+                    // Each run is admitted like the owner's own submit, so every requirement
+                    // must carry a check Ferryx runs itself; refuse now rather than at 3 a.m.
+                    crate::supervisor::app_work::requirements_from_call(
+                        &requirements,
+                        &[],
+                        crate::supervisor::app_work::MissingCheck::Refuse,
+                    )?;
                     JobAction::Goal {
                         title,
                         requirements,
@@ -1043,7 +1050,7 @@ mod tests {
         // Thursday 2026-12-10 09:00 KST = 00:00 UTC, which is not after now; next is Friday.
         assert_eq!(job.next_at, unstamp("2026-12-11T00:00:00Z").unwrap());
         assert_eq!(job.spec["timezone"], "Asia/Seoul");
-        let tight = parse("schedule", json!({"title": "t", "cron": "*/10 * * * *", "goal": {"title": "g", "requirements": ["r"]}})).unwrap();
+        let tight = parse("schedule", json!({"title": "t", "cron": "*/10 * * * *", "goal": {"title": "g", "requirements": ["r | check: pr_merged acme/app#1"]}})).unwrap();
         assert!(plan(&tight, "m", now(), seoul()).is_err());
         let ok_post = parse("schedule", json!({"title": "t", "cron": "*/10 * * * *", "post": "p"})).unwrap();
         assert!(plan(&ok_post, "m", now(), seoul()).is_ok());
@@ -1051,6 +1058,8 @@ mod tests {
         assert!(parse("schedule", json!({"title": "t", "cron": "0 9 * * *"})).is_err());
         assert!(parse("schedule", json!({"title": "t", "cron": "0 9 * * *", "post": "p", "goal": {"title": "g", "requirements": ["r"]}})).is_err());
         assert!(parse("schedule", json!({"title": "t", "cron": "0 9 * * *", "goal": {"title": "g", "requirements": []}})).is_err());
+        // A requirement with no check Ferryx can run is refused when the job is scheduled.
+        assert!(parse("schedule", json!({"title": "t", "cron": "0 9 * * *", "goal": {"title": "g", "requirements": ["r"]}})).is_err());
         let zone = parse("schedule", json!({"title": "t", "cron": "0 9 * * *", "post": "p", "timezone": "Mars/Base"})).unwrap();
         assert!(plan(&zone, "m", now(), seoul()).is_err());
         let bad = parse("schedule", json!({"title": "t", "cron": "61 9 * * *", "post": "p"})).unwrap();

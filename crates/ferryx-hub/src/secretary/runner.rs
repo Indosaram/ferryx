@@ -286,25 +286,30 @@ async fn admit_goal(
         channel_binding_id: origin.binding_id.clone(),
         choices: OwnerChoices::default(),
     };
-    let mut work = crate::supervisor::app_work::submit_from_call(
+    // A job stored before checks were required is refused here and reported, never admitted.
+    let problem = match crate::supervisor::app_work::submit_from_call(
         title,
         requirements,
+        &[],
         crate::meta::mhc_supervisor::WorkerPreference::Any,
         &actor,
-    );
-    if let Some(identity) = crate::supervisor::identity_of(pool, &origin.principal).await? {
-        match crate::supervisor::app_work::project_of_hints(pool, &identity.supervisor_id, project, None).await {
-            Ok(Some(project_id)) => work.project_id = Some(project_id),
-            Ok(None) => {}
-            Err(error) => tracing::warn!(%error, job = %job.job_id, "scheduled goal project hint was not resolved"),
+    ) {
+        Err(rejection) => Some(format!("{}: {}", rejection.code, rejection.message)),
+        Ok(mut work) => {
+            if let Some(identity) = crate::supervisor::identity_of(pool, &origin.principal).await? {
+                match crate::supervisor::app_work::project_of_hints(pool, &identity.supervisor_id, project, None).await {
+                    Ok(Some(project_id)) => work.project_id = Some(project_id),
+                    Ok(None) => {}
+                    Err(error) => tracing::warn!(%error, job = %job.job_id, "scheduled goal project hint was not resolved"),
+                }
+            }
+            match admission::handle_message(pool, &actor, Some(&work), false).await {
+                Ok(SubmitOutcome::Admitted(_) | SubmitOutcome::AwaitingOwner(_)) => None,
+                Ok(SubmitOutcome::NeedsChoice { missing, detail }) => Some(format!("{missing}: {detail}")),
+                Ok(SubmitOutcome::Conversational { reason }) => Some(reason),
+                Err(error) => Some(error.to_string()),
+            }
         }
-    }
-    let outcome = admission::handle_message(pool, &actor, Some(&work), false).await;
-    let problem = match outcome {
-        Ok(SubmitOutcome::Admitted(_) | SubmitOutcome::AwaitingOwner(_)) => None,
-        Ok(SubmitOutcome::NeedsChoice { missing, detail }) => Some(format!("{missing}: {detail}")),
-        Ok(SubmitOutcome::Conversational { reason }) => Some(reason),
-        Err(error) => Some(error.to_string()),
     };
     match problem {
         None => {
@@ -707,7 +712,7 @@ mod tests {
             json!({
                 "title": "nightly audit",
                 "cron": "0 * * * *",
-                "goal": { "title": "Audit deps", "requirements": ["cargo audit is clean"] }
+                "goal": { "title": "Audit deps", "requirements": ["cargo audit is clean | check: command [\"cargo\",\"test\"]"] }
             }),
             "app:1",
             t0,
