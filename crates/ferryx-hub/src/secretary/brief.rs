@@ -37,6 +37,29 @@ pub trait BriefPhraser: Send + Sync {
     async fn phrase(&self, assembled: &str) -> Option<String>;
 }
 
+/// A [`BriefPhraser`] over the hub's model: one call, the assembled text on any failure.
+pub struct ModelPhraser(pub std::sync::Arc<dyn crate::lanes::kibitzer::ModelTurn>);
+
+#[async_trait]
+impl BriefPhraser for ModelPhraser {
+    async fn phrase(&self, assembled: &str) -> Option<String> {
+        let prompt = format!(
+            "Rewrite this brief for the owner to read on a phone. Keep every fact, add none, keep \
+             its language and its line-per-item layout. Reply with the brief only.\n\n{assembled}"
+        );
+        match self.0.complete(&prompt).await {
+            Ok(text) if !text.trim().is_empty() && text.len() <= assembled.len() * 2 => {
+                Some(text.trim().to_owned())
+            }
+            Ok(_) => None,
+            Err(error) => {
+                tracing::warn!(%error, "brief phrasing failed; the assembled brief is sent");
+                None
+            }
+        }
+    }
+}
+
 const MAX_LINES: usize = 8;
 
 fn state_word(state: &str) -> String {
@@ -409,6 +432,24 @@ mod tests {
         assert_eq!(facts.prs, vec!["Bump deps (acme/app#9)".to_owned()]);
         assert!(has_news(&facts));
         assert!(!has_news(&BriefFacts::default()));
+    }
+
+    #[tokio::test]
+    async fn the_model_phraser_falls_back_to_the_assembled_text() {
+        struct Model(Result<String, String>);
+        #[async_trait]
+        impl crate::lanes::kibitzer::ModelTurn for Model {
+            async fn complete(&self, _prompt: &str) -> Result<String> {
+                self.0.clone().map_err(crate::error::HubError::message)
+            }
+        }
+        let phrase = |answer: Result<String, String>| async move {
+            ModelPhraser(std::sync::Arc::new(Model(answer))).phrase("Today: nothing").await
+        };
+        assert_eq!(phrase(Ok(" A quiet day. ".into())).await.as_deref(), Some("A quiet day."));
+        assert_eq!(phrase(Ok("  ".into())).await, None);
+        assert_eq!(phrase(Err("model down".into())).await, None);
+        assert_eq!(phrase(Ok("x".repeat(100))).await, None);
     }
 
     #[tokio::test]

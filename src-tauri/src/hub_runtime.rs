@@ -6221,13 +6221,24 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
     {
         let pool = launch.hub.pool.clone();
         let home = launch.hub.owner_session().storage_key();
+        let phraser = mhc_supervisor.as_ref().map(|runtime| {
+            Arc::new(ferryx_hub::secretary::brief::ModelPhraser(Arc::new(runtime.model())))
+                as Arc<dyn ferryx_hub::secretary::brief::BriefPhraser>
+        });
         tasks.push(tokio::spawn(async move {
             match crate::ipc::run_blocking(|| Ok(crate::cli::calendar::open_registry())).await {
                 Ok(Ok(registry)) => ferryx_hub::secretary::install(ferryx_hub::secretary::Deps {
                     calendar: Some(Arc::new(registry)),
+                    phraser,
                     ..ferryx_hub::secretary::Deps::default()
                 }),
-                Ok(Err(error)) => tracing::warn!(%error, "calendar registry was not opened; the secretary runs without calendars"),
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "calendar registry was not opened; the secretary runs without calendars");
+                    ferryx_hub::secretary::install(ferryx_hub::secretary::Deps {
+                        phraser,
+                        ..ferryx_hub::secretary::Deps::default()
+                    });
+                }
                 Err(error) => tracing::warn!(%error, "calendar registry open did not run"),
             }
             ferryx_hub::secretary::runner::serve(pool, Some(home)).await;
