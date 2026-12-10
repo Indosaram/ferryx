@@ -362,6 +362,8 @@ static ENGINES: LazyLock<Mutex<HashMap<String, Engine>>> = LazyLock::new(Default
 /// two engines on one profile dir, and the second fails CEF initialization.
 static LAUNCHING: Mutex<()> = Mutex::new(());
 static TABS: LazyLock<Mutex<HashMap<String, Tab>>> = LazyLock::new(Default::default);
+/// Wakes [`wait_for_tabs`] when a tab registers.
+static TAB_OPENED: LazyLock<tokio::sync::Notify> = LazyLock::new(Default::default);
 /// An engine told to quit (its last tab closed) whose process may still run: Chromium refuses
 /// a profile dir another live engine holds, so the next engine of that profile waits on the
 /// single [`EngineProcess`] waiter until it exits.
@@ -525,6 +527,35 @@ pub fn begin_opening(browser_id: &str) -> Option<OpeningTab> {
 /// The ids of all open engine tabs.
 pub fn tab_ids() -> Vec<String> {
     TABS.lock().keys().cloned().collect()
+}
+
+/// Returns once at least one engine tab is open; parks while there is none.
+pub async fn wait_for_tabs() {
+    wait_until_any(&TABS, &TAB_OPENED).await;
+}
+
+/// Parks until `tabs` holds an entry, woken by [`insert_and_wake`]. A permit stored by an
+/// insert nobody was waiting for only costs one re-check: an empty set parks again.
+pub(crate) async fn wait_until_any<T>(tabs: &Mutex<HashMap<String, T>>, opened: &tokio::sync::Notify) {
+    while tabs.lock().is_empty() {
+        opened.notified().await;
+    }
+}
+
+/// Inserts `tab` and wakes [`wait_until_any`] on the same set.
+pub(crate) fn insert_and_wake<T>(
+    tabs: &Mutex<HashMap<String, T>>,
+    opened: &tokio::sync::Notify,
+    id: &str,
+    tab: T,
+) {
+    tabs.lock().insert(id.to_string(), tab);
+    // A stored permit: a waiter that checked just before this insert still wakes.
+    opened.notify_one();
+}
+
+fn insert_tab(browser_id: &str, tab: Tab) {
+    insert_and_wake(&TABS, &TAB_OPENED, browser_id, tab);
 }
 
 pub fn to_physical(bounds: &LogicalRect, scale: f64) -> PhysicalRect {
@@ -845,7 +876,7 @@ fn open_with(
 ) -> Result<(), BrowserError> {
     let tab = Tab { url: url.to_string(), rect, visible, session_sequence, ..Tab::new(profile) };
     let open_id = tab.open_id;
-    TABS.lock().insert(browser_id.to_string(), tab);
+    insert_tab(browser_id, tab);
     open_entry(profile, browser_id, open_id, start)
 }
 
@@ -1199,7 +1230,7 @@ fn answer_devtools(id: u32, ok: bool, result: String) {
 /// Makes a window the engine opened on its own the window of the Ferryx tab `browser_id`.
 pub fn adopt(profile: &str, browser_id: &str, popup: u32, session_sequence: Option<u64>) -> bool {
     // The engine already made the window, so no `Created` follows for it.
-    TABS.lock().insert(browser_id.to_string(), Tab { created: true, session_sequence, ..Tab::new(profile) });
+    insert_tab(browser_id, Tab { created: true, session_sequence, ..Tab::new(profile) });
     let sent = send(profile, &EngineCommand::Adopt { tab: browser_id.to_string(), popup });
     if !sent {
         TABS.lock().remove(browser_id);
@@ -1565,9 +1596,8 @@ pub(crate) mod fake {
         HANDLERS.lock().insert(profile.to_string(), handler);
         // A stand-in is a current engine: it announces every feature (see `set_features`).
         set_features(profile, ferryx_browser_engine_protocol::ENGINE_FEATURES);
-        let mut known = TABS.lock();
         for tab in tabs {
-            known.insert((*tab).to_string(), Tab::new(profile));
+            insert_tab(tab, Tab::new(profile));
         }
     }
 
@@ -1579,12 +1609,12 @@ pub(crate) mod fake {
 
     /// Registers `tab` under `profile` while no engine runs for that profile.
     pub(crate) fn orphan_tab(profile: &str, tab: &str) {
-        TABS.lock().insert(tab.to_string(), Tab::new(profile));
+        insert_tab(tab, Tab::new(profile));
     }
 
     /// Registers `tab` as an engine window opened for session `session_sequence`.
     pub(crate) fn opened_tab(profile: &str, tab: &str, session_sequence: u64) {
-        TABS.lock().insert(tab.to_string(), Tab { session_sequence: Some(session_sequence), ..Tab::new(profile) });
+        insert_tab(tab, Tab { session_sequence: Some(session_sequence), ..Tab::new(profile) });
     }
 
     /// Delivers an engine event line Ferryx reads before the sink (a tab's dialog opening or

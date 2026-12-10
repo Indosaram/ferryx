@@ -732,7 +732,13 @@ impl Judge {
         let (outcome, result) = match answer {
             Ok(Ok(text)) => (std::borrow::Cow::Borrowed("ok"), Ok(text)),
             Ok(Err(crate::meta::mhc_fault::TurnFault::Supervisor(fault))) => {
-                tracing::warn!(%fault, purpose = purpose.as_str(), "structured judge turn hit a supervisor engine fault");
+                // The breaker logged the unavailable model once when its window opened; each
+                // skipped call is not worth another warning.
+                if matches!(fault, crate::meta::mhc_fault::SupervisorFault::ModelUnavailable { .. }) {
+                    tracing::debug!(%fault, purpose = purpose.as_str(), "structured judge turn skipped: model unavailable");
+                } else {
+                    tracing::warn!(%fault, purpose = purpose.as_str(), "structured judge turn hit a supervisor engine fault");
+                }
                 (
                     std::borrow::Cow::Owned(format!("fault:{}", fault.code())),
                     Err(GoalError::SupervisorFault(fault)),

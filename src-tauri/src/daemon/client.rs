@@ -2299,6 +2299,7 @@ impl DaemonClient {
         session_id: &str,
         after_sequence: Option<u64>,
         deadline: tokio::time::Instant,
+        control_only: bool,
     ) -> Result<DaemonAttachment, IpcError> {
         let (mut connection, _, _) = self.split_connect_until(None, deadline, false).await?;
         let response = split_exchange_until(
@@ -2307,6 +2308,7 @@ impl DaemonClient {
             &DaemonRequest::Attach {
                 session_id: session_id.into(),
                 after_sequence,
+                control_only,
             },
             None,
             deadline,
@@ -4830,6 +4832,18 @@ impl DaemonClient {
         session_id: &str,
         after_sequence: Option<u64>,
     ) -> Result<DaemonAttachment, IpcError> {
+        self.attach_stream(session_id, after_sequence, false).await
+    }
+
+    /// Attaches like [`Self::attach`]; with `control_only` the stream carries every non-output
+    /// frame and no `Output`. Only meaningful against a daemon that [`Self::supports_control_stream`];
+    /// an older one ignores the flag and streams output as before.
+    pub async fn attach_stream(
+        &self,
+        session_id: &str,
+        after_sequence: Option<u64>,
+        control_only: bool,
+    ) -> Result<DaemonAttachment, IpcError> {
         // The same bounded handshake every request connection uses: a silent owner is reported
         // within the handshake wait, a retiring one is retried, and a mismatched one enters the
         // update-pending path.
@@ -4842,6 +4856,7 @@ impl DaemonClient {
         let attach_req = DaemonRequest::Attach {
             session_id: session_id.to_string(),
             after_sequence,
+            control_only,
         };
         let mut attach_json = serde_json::to_string(&attach_req).map_err(|e| {
             IpcError::new(
@@ -5142,6 +5157,15 @@ impl DaemonClient {
             self.send_request(DaemonRequest::GetCapabilities).await,
             Ok(DaemonResponse::CapabilitiesOk { capabilities })
                 if capabilities.iter().any(|c| c == crate::daemon::protocol::SETUP_COMMAND_CAPABILITY)
+        )
+    }
+
+    /// Whether the daemon honours `Attach { controlOnly: true }`.
+    pub async fn supports_control_stream(&self) -> bool {
+        matches!(
+            self.send_request(DaemonRequest::GetCapabilities).await,
+            Ok(DaemonResponse::CapabilitiesOk { capabilities })
+                if capabilities.iter().any(|c| c == crate::daemon::protocol::CONTROL_STREAM_CAPABILITY)
         )
     }
 
@@ -9355,6 +9379,7 @@ mod local_split_transport_tests {
                         "owned-backend",
                         None,
                         tokio::time::Instant::now() + Duration::from_secs(4),
+                        false,
                     )
                     .await
             });
@@ -9377,7 +9402,8 @@ mod local_split_transport_tests {
                         read_request(&mut connection).await,
                         DaemonRequest::Attach {
                             session_id,
-                            after_sequence: None
+                            after_sequence: None,
+                            ..
                         } if session_id == "owned-backend"
                     ));
                     connection
@@ -9451,6 +9477,7 @@ mod local_split_transport_tests {
                     "owned-backend",
                     Some(17),
                     tokio::time::Instant::now() + Duration::from_secs(4),
+                    false,
                 )
                 .await
                 .unwrap();
@@ -9617,6 +9644,7 @@ mod local_split_transport_tests {
                 DaemonRequest::Attach {
                     ref session_id,
                     after_sequence: Some(10),
+                    ..
                 } if session_id == "session-cancel-test"
             ));
             reply(

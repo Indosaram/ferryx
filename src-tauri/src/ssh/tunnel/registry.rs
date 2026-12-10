@@ -6,7 +6,7 @@
 //! Draining is a property of a generation, including generations of retained failed
 //! entries. It reserves its port until wait has completed, regardless of caller.
 use super::{argv::{self, ConfigSource}, *};
-use super::runtime_records::{RuntimeRecords, SweptRecord};
+use super::runtime_records::{RuntimeRecords, SweepOutcome};
 use crate::ssh::{password, SshHost};
 use crate::ssh::tunnel_store::Clock;
 use serde::Serialize;
@@ -282,7 +282,7 @@ impl TunnelRegistry {
     pub fn records(&self) -> Option<&Arc<RuntimeRecords>> { self.core.records.as_ref() }
     /// The sweep lives with the child owner because only the registry holds the
     /// spawner that can kill a process group.
-    pub fn sweep_records(&self, records: &RuntimeRecords) -> Vec<SweptRecord> {
+    pub fn sweep_records(&self, records: &RuntimeRecords) -> SweepOutcome {
         records.sweep(&*self.core.spawner)
     }
     /// Resolves once any runtime is live. The observer cancels on idle and calls

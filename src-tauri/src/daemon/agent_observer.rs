@@ -15,7 +15,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use tokio::sync::{broadcast, watch};
 
-use crate::agent_control::events::{classify_screen, AgentEventBus};
+use crate::agent_control::events::{classify_screen, AgentEventBus, AgentObservation};
 use crate::agent_control::{AgentControlState, ProviderReport};
 use crate::daemon::agent_state::AgentStateHub;
 use crate::terminal::screen_mirror::VisibleScreen;
@@ -184,6 +184,38 @@ struct PublishFlags {
     interrupted: bool,
 }
 
+fn is_live(state: AgentControlState) -> bool {
+    matches!(state, AgentControlState::Working | AgentControlState::Blocked)
+}
+
+/// Whether the session's reading on the bus is live (Working or Blocked), kept from the bus's
+/// own publishes so a wake never copies the reading under the bus lock.
+struct Liveness {
+    live: bool,
+    /// Sequence of the reading `live` came from; an older publish still queued is ignored.
+    sequence: u64,
+}
+
+impl Liveness {
+    /// The bus's reading as a publish attempt left it (`None` once the session was removed).
+    fn settle(&mut self, reading: Option<AgentObservation>) {
+        match reading {
+            Some(reading) => self.heard(&reading),
+            None => self.live = false,
+        }
+    }
+
+    /// A reading the bus published for this session, whoever published it.
+    fn heard(&mut self, reading: &AgentObservation) {
+        if reading.sequence >= self.sequence {
+            self.live = is_live(reading.state);
+            self.sequence = reading.sequence;
+        }
+    }
+}
+
+/// Publishes the reading when it changed (or renews a live one on a heartbeat) and returns the
+/// session's reading on the bus afterwards, which the observer keeps as its liveness.
 fn publish_if_changed(
     bus: &AgentEventBus,
     session_id: &str,
@@ -191,17 +223,22 @@ fn publish_if_changed(
     provider: Option<&ProviderReport>,
     screen: &VisibleScreen,
     flags: PublishFlags,
-) {
+) -> Option<AgentObservation> {
+    let previous = bus.latest(session_id);
+    // A heartbeat renews only a reading the bus still holds as live.
+    if flags.heartbeat && !previous.as_ref().is_some_and(|reading| is_live(reading.state)) {
+        return previous;
+    }
     let mut draft = classify_screen(
         provider, screen.cols, screen.rows, &screen.text, &screen.title, flags.quiet_elapsed,
     );
-    let is_live = matches!(draft.state, AgentControlState::Working | AgentControlState::Blocked);
-    let expires = is_live.then(|| bus.lease_deadline(SESSION_STALE_MS));
+    let live = is_live(draft.state);
+    let expires = live.then(|| bus.lease_deadline(SESSION_STALE_MS));
     draft.outcome = provider.and_then(|report| report.outcome);
     draft.interrupted = flags.interrupted;
     draft.lease_expires_at_ms = expires;
     // No idle timer writes: remove an old lease only on the edge leaving a live state.
-    if is_live || bus.verified_lease(session_id).is_some() {
+    if live || bus.verified_lease(session_id).is_some() {
         bus.set_verified_lease(session_id, expires);
     }
     draft.session_id = session_id.to_string();
@@ -214,13 +251,14 @@ fn publish_if_changed(
         crate::remote::reference_chat::prompts::ReferencePromptReader::ScreenOnly,
     );
     draft.workspace_id = workspace_of.and_then(|lookup| lookup(session_id));
-    let changed = match bus.latest(session_id) {
+    let changed = match &previous {
         Some(previous) => !previous.same_reading(&draft),
         None => true,
     };
-    if changed || (flags.heartbeat && is_live) {
-        bus.publish(draft);
+    if changed || (flags.heartbeat && live) {
+        return Some(bus.publish(draft));
     }
+    previous
 }
 
 async fn observe_session(
@@ -250,16 +288,42 @@ async fn observe_session(
     let mut debounce_at = tokio::time::Instant::now() + timing.debounce;
     let mut quiet_at = tokio::time::Instant::now() + timing.quiet;
     let mut heartbeat_at = tokio::time::Instant::now() + timing.heartbeat;
+    // Subscribe before reading the state, so no publish falls between the two.
+    let mut readings = Some(bus.subscribe());
+    let mut liveness = Liveness {
+        live: bus.state_of(&session_id).is_some_and(is_live),
+        sequence: 0,
+    };
+    // One timer for whichever of the debounce, quiet and heartbeat deadlines is next.
+    let timer = tokio::time::sleep_until(debounce_at);
+    tokio::pin!(timer);
 
-    loop {
-        let is_live = bus.latest(&session_id).is_some_and(|reading| {
-            matches!(reading.state, AgentControlState::Working | AgentControlState::Blocked)
-        });
-        if !is_live {
+    'observe: loop {
+        let live = liveness.live;
+        if !live {
             heartbeat_at = tokio::time::Instant::now() + timing.heartbeat;
+        }
+        let next = [
+            dirty.then_some(debounce_at),
+            (!dirty && !quiet_done).then_some(quiet_at),
+            live.then_some(heartbeat_at),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        if let Some(deadline) = next {
+            if timer.deadline() != deadline {
+                timer.as_mut().reset(deadline);
+            }
         }
         let agent_wait = async {
             match agent_rx.as_mut() {
+                Some(receiver) => receiver.recv().await,
+                None => std::future::pending().await,
+            }
+        };
+        let reading_wait = async {
+            match readings.as_mut() {
                 Some(receiver) => receiver.recv().await,
                 None => std::future::pending().await,
             }
@@ -271,10 +335,32 @@ async fn observe_session(
                     break;
                 }
             }
+            reading = reading_wait => {
+                match reading {
+                    Ok(reading) if reading.session_id == session_id => liveness.heard(&reading),
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        liveness.live = bus.state_of(&session_id).is_some_and(is_live);
+                    }
+                    Err(broadcast::error::RecvError::Closed) => readings = None,
+                }
+                // A reading another writer made live is verified one heartbeat from now.
+                if !live && liveness.live {
+                    heartbeat_at = tokio::time::Instant::now() + timing.heartbeat;
+                }
+            }
             incoming = output.recv() => {
                 match incoming {
                     // A lagged receiver missed only wake-ups; the mirror saw every byte.
                     Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // Chunks already queued are the same wake-up.
+                        loop {
+                            match output.try_recv() {
+                                Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                                Err(broadcast::error::TryRecvError::Empty) => break,
+                                Err(broadcast::error::TryRecvError::Closed) => break 'observe,
+                            }
+                        }
                         dirty = true;
                         quiet_done = false;
                         debounce_at = tokio::time::Instant::now() + timing.debounce;
@@ -299,7 +385,7 @@ async fn observe_session(
                             detail: update.state.detail.clone(),
                             outcome: update.state.outcome,
                         };
-                        publish_if_changed(
+                        liveness.settle(publish_if_changed(
                             &bus,
                             &session_id,
                             workspace_of.as_ref(),
@@ -312,7 +398,7 @@ async fn observe_session(
                                     crate::daemon::protocol::AgentStateOrigin::ManualReset
                                     | crate::daemon::protocol::AgentStateOrigin::ProcessReleased),
                             },
-                        );
+                        ));
                         quiet_done = false;
                     }
                     Ok(_) => {}
@@ -328,37 +414,28 @@ async fn observe_session(
                     }
                 }
             }
-            _ = tokio::time::sleep_until(debounce_at), if dirty => {
+            () = &mut timer, if next.is_some() => {
+                // The deadlines in their old priority: the debounce, then quiet, then heartbeat.
+                let now = tokio::time::Instant::now();
+                let flags = if dirty && now >= debounce_at {
+                    dirty = false;
+                    PublishFlags { quiet_elapsed: false, heartbeat: false, interrupted: false }
+                } else if !dirty && !quiet_done && now >= quiet_at {
+                    quiet_done = true;
+                    PublishFlags { quiet_elapsed: true, heartbeat: false, interrupted: false }
+                } else {
+                    // Verify the session still exists and classify its current screen before
+                    // renewing. A missing cue can settle after quiet instead of living forever.
+                    heartbeat_at = now + timing.heartbeat;
+                    PublishFlags { quiet_elapsed: quiet_done, heartbeat: true, interrupted: false }
+                };
                 let Some(screen) = read_screen(&terminals, &session_id) else { break };
                 let provider = sources.as_ref().and_then(|states| provider_report(states, &session_id));
                 let interrupted = sources.as_ref().and_then(|states| states.current(&session_id))
                     .is_some_and(|state| matches!(state.origin,
                         crate::daemon::protocol::AgentStateOrigin::ManualReset
                         | crate::daemon::protocol::AgentStateOrigin::ProcessReleased));
-                publish_if_changed(&bus, &session_id, workspace_of.as_ref(), provider.as_ref(), &screen, PublishFlags { quiet_elapsed: false, heartbeat: false, interrupted });
-                dirty = false;
-            }
-            _ = tokio::time::sleep_until(quiet_at), if !dirty && !quiet_done => {
-                let Some(screen) = read_screen(&terminals, &session_id) else { break };
-                let provider = sources.as_ref().and_then(|states| provider_report(states, &session_id));
-                let interrupted = sources.as_ref().and_then(|states| states.current(&session_id))
-                    .is_some_and(|state| matches!(state.origin,
-                        crate::daemon::protocol::AgentStateOrigin::ManualReset
-                        | crate::daemon::protocol::AgentStateOrigin::ProcessReleased));
-                publish_if_changed(&bus, &session_id, workspace_of.as_ref(), provider.as_ref(), &screen, PublishFlags { quiet_elapsed: true, heartbeat: false, interrupted });
-                quiet_done = true;
-            }
-            _ = tokio::time::sleep_until(heartbeat_at), if is_live => {
-                // Verify the session still exists and classify its current screen before
-                // renewing. A missing cue can settle after quiet instead of living forever.
-                let Some(screen) = read_screen(&terminals, &session_id) else { break };
-                let provider = sources.as_ref().and_then(|states| provider_report(states, &session_id));
-                let interrupted = sources.as_ref().and_then(|states| states.current(&session_id))
-                    .is_some_and(|state| matches!(state.origin,
-                        crate::daemon::protocol::AgentStateOrigin::ManualReset
-                        | crate::daemon::protocol::AgentStateOrigin::ProcessReleased));
-                publish_if_changed(&bus, &session_id, workspace_of.as_ref(), provider.as_ref(), &screen, PublishFlags { quiet_elapsed: quiet_done, heartbeat: true, interrupted });
-                heartbeat_at = tokio::time::Instant::now() + timing.heartbeat;
+                liveness.settle(publish_if_changed(&bus, &session_id, workspace_of.as_ref(), provider.as_ref(), &screen, PublishFlags { interrupted, ..flags }));
             }
         }
     }
@@ -514,6 +591,134 @@ mod tests {
         next_reading(&mut readings, session, AgentControlState::Working).await;
         let reading = bus.latest(session).unwrap();
         assert_eq!(reading.state_source, AgentStateSource::Provider);
+        observers.unwatch(session);
+    }
+
+    /// Output chunks are only wake-ups: the observer reads the bus once when it starts and once
+    /// per classified reading, never per chunk.
+    #[tokio::test(start_paused = true)]
+    async fn ten_thousand_chunks_read_the_bus_only_per_reading() {
+        let (terminals, bus, observers) = hub();
+        let session = "observer-chunks";
+        terminals.output_hub().register_session(session);
+        let mut readings = bus.subscribe();
+        assert!(observers.watch(session));
+        // Let the observer subscribe to the output before the first chunk.
+        tokio::task::yield_now().await;
+        for index in 0..10_000 {
+            terminals
+                .output_hub()
+                .publish(session, format!("chunk {index}\r\n").into_bytes());
+            // Run the observer once per chunk, so every chunk is its own wake.
+            tokio::task::yield_now().await;
+        }
+        let mut changes = 0u64;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let reading = readings.recv().await.expect("bus open");
+                if reading.session_id == session {
+                    changes += 1;
+                    if reading.state == AgentControlState::Idle {
+                        return;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the pane settled idle");
+        tokio::time::advance(timing().heartbeat * 5).await;
+        assert!(
+            bus.reader_lock_count() <= changes + 1,
+            "{} bus reads for {changes} readings",
+            bus.reader_lock_count()
+        );
+        observers.unwatch(session);
+    }
+
+    /// A live screen reading that loses its working cue settles Idle only after the quiet
+    /// window, and the heartbeat stops renewing it.
+    #[tokio::test(start_paused = true)]
+    async fn working_settles_idle_after_the_quiet_window_and_stops_renewing() {
+        let (terminals, bus, observers) = hub();
+        let session = "observer-working-to-idle";
+        terminals.output_hub().register_session(session);
+        terminals.output_hub().publish(session, "\x1b]2;⠋ Claude Code\x07".as_bytes().to_vec());
+        let mut readings = bus.subscribe();
+        observers.watch(session);
+        next_reading(&mut readings, session, AgentControlState::Working).await;
+        assert!(bus.verified_lease(session).is_some());
+        let cue_cleared = tokio::time::Instant::now();
+        terminals
+            .output_hub()
+            .publish(session, b"\x1b]2;\x07compiled 3 crates\r\n".to_vec());
+        let idle = next_reading(&mut readings, session, AgentControlState::Idle).await;
+        assert!(cue_cleared.elapsed() >= timing().quiet, "idle after {:?}", cue_cleared.elapsed());
+        assert_eq!(bus.verified_lease(session), None);
+        tokio::time::advance(timing().heartbeat * 5).await;
+        assert_eq!(bus.latest(session).unwrap().sequence, idle.sequence, "an idle pane is not renewed");
+        observers.unwatch(session);
+    }
+
+    /// The observer's liveness follows its provider-report readings too: after Working then
+    /// Idle reports, no heartbeat renews the session.
+    #[tokio::test(start_paused = true)]
+    async fn a_provider_idle_report_stops_the_heartbeat() {
+        let (terminals, bus, observers) = hub();
+        let states = Arc::new(AgentStateHub::default());
+        let session = "observer-provider-idle";
+        terminals.output_hub().register_session(session);
+        observers.attach(
+            Arc::clone(&states),
+            Arc::new(crate::remote::machine_events::MachineEvents::new(8)),
+        );
+        let mut readings = bus.subscribe();
+        assert!(observers.watch(session));
+        states.publish_canonical(report(session, "working"));
+        next_reading(&mut readings, session, AgentControlState::Working).await;
+        // The heartbeat renews a live provider reading ...
+        next_reading(&mut readings, session, AgentControlState::Working).await;
+        states.publish_canonical(report(session, "idle"));
+        let idle = next_reading(&mut readings, session, AgentControlState::Idle).await;
+        // ... and stops once the report is idle.
+        tokio::time::advance(timing().heartbeat * 5).await;
+        assert_eq!(bus.latest(session).unwrap().sequence, idle.sequence);
+        assert_eq!(bus.verified_lease(session), None);
+        observers.unwatch(session);
+    }
+
+    /// The observer's liveness follows every bus publish for its session, not only its own:
+    /// a live reading another writer publishes is verified (here settled back to Idle) one
+    /// heartbeat later, as when the observer read the bus on every wake.
+    #[tokio::test(start_paused = true)]
+    async fn a_live_reading_published_by_another_writer_is_verified_on_the_next_heartbeat() {
+        let (terminals, bus, observers) = hub();
+        let session = "observer-foreign-working";
+        terminals.output_hub().register_session(session);
+        terminals.output_hub().publish(session, b"plain output\r\n".to_vec());
+        let mut readings = bus.subscribe();
+        assert!(observers.watch(session));
+        next_reading(&mut readings, session, AgentControlState::Idle).await;
+        let foreign = bus.publish(crate::agent_control::events::ObservationDraft {
+            session_id: session.into(),
+            state: AgentControlState::Working,
+            state_source: crate::agent_control::AgentStateSource::Screen,
+            tier: crate::agent_control::AgentTier::Screen,
+            prompt_id: None,
+            kind: None,
+            screen_revision: Some("foreign-rev".into()),
+            workspace_id: None,
+            outcome: None,
+            lease_expires_at_ms: None,
+            interrupted: false,
+        });
+        let published = tokio::time::Instant::now();
+        let settled = next_reading(&mut readings, session, AgentControlState::Idle).await;
+        assert!(settled.sequence > foreign.sequence);
+        let elapsed = published.elapsed();
+        assert!(
+            elapsed >= timing().heartbeat && elapsed < timing().heartbeat * 2,
+            "verified after {elapsed:?}"
+        );
         observers.unwatch(session);
     }
 

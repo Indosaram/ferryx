@@ -498,6 +498,23 @@ impl RoleMachine {
         self.held_fence
     }
 
+    /// When an [`Event::Tick`] next has work, on the monotonic clock: the next renew, acquire or
+    /// query attempt while a capable session is open, the end of the held grant, the end of
+    /// Provisional. `None` when only an event (a session, an ack, a command) changes anything.
+    /// A wall-clock deadline or jump has no monotonic instant; the caller bounds its sleep.
+    pub fn next_tick_at(&self) -> Option<Instant> {
+        let attempt = (self.leased() && !matches!(self.role, Role::Unleased { .. }) && self.can_send())
+            .then(|| self.next_attempt.unwrap_or(self.last_obs.mono));
+        let expiry = match self.role {
+            Role::Holder { fence } if fence > 0 => {
+                Some(self.deadline.map_or(self.last_obs.mono, |deadline| deadline.mono))
+            }
+            Role::Provisional => self.provisional_until,
+            _ => None,
+        };
+        attempt.into_iter().chain(expiry).min()
+    }
+
     pub fn handle(&mut self, event: Event, now: Now) -> Vec<Action> {
         let mut out = Vec::new();
         self.observe_clocks(now, &mut out);
@@ -975,6 +992,22 @@ mod tests {
         assert!(opened.is_empty());
         assert!(m.handle(Event::Tick, clock.at(10_000)).is_empty());
         assert!(m.is_holder_now(clock.skewed(10_000, 99_999)));
+    }
+
+    #[test]
+    fn the_next_tick_is_the_renew_or_the_deadline_and_none_when_only_events_matter() {
+        let clock = Clock::new();
+        let (selfhost, _) =
+            RoleMachine::new(RoleConfig::default(), "mach-a", false, None, clock.at(0));
+        assert_eq!(selfhost.next_tick_at(), None, "an unleased hub has nothing timed");
+        let mut m = holder(&clock);
+        assert_eq!(m.next_tick_at(), Some(clock.at(lease::RENEW_SECS).mono), "the renew comes first");
+        // Without a session no renew can go out: only the grant's deadline is timed.
+        m.handle(Event::SessionClosed, clock.at(1));
+        assert_eq!(m.next_tick_at(), Some(clock.at(TTL_LESS_MARGIN).mono));
+        let out = m.handle(Event::Tick, clock.at(TTL_LESS_MARGIN));
+        assert!(has(&out, &Action::StopHub { reason: StandDownReason::DeadlineReached }));
+        assert_eq!(m.next_tick_at(), None, "a standby without a session waits for events");
     }
 
     #[test]

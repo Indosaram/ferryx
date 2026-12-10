@@ -56,6 +56,8 @@ pub const SETUP_COMMAND_CAPABILITY: &str = "setupCommandV1";
 pub const AGENT_MEMORY_BLOCK_CAPABILITY: &str = "agentMemoryBlockV1";
 /// Advertised by a host that accepts `agentContinue` and builds the continuation argv itself.
 pub const TERMINAL_CONTINUE_CAPABILITY: &str = "terminalContinueV1";
+/// Advertised in `GetCapabilities` by a daemon that honours `Attach { controlOnly: true }`.
+pub const CONTROL_STREAM_CAPABILITY: &str = "controlStreamV1";
 /// Advertised in `GetCapabilities` by a daemon built with the `remote-desktop` feature, which
 /// serves `RemoteDesktopHost{Get,Set,Respond}`. Consent prompts reach the GUI as the remote event
 /// `rd-host-consent` `{requestId, clientName}`.
@@ -522,6 +524,18 @@ pub struct DaemonSessionDetails {
     pub is_paired_proxy: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<String>,
+    /// Debug counter: live attach streams on this session, split by whether they carry output.
+    /// Absent from older daemons and from sessions served by a legacy peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_attachments: Option<StreamAttachmentCounts>,
+}
+
+/// Live attach streams of one session as counted by the daemon serving it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamAttachmentCounts {
+    pub output: u32,
+    pub control: u32,
 }
 
 pub struct DaemonSessionDetailsParams {
@@ -587,6 +601,7 @@ impl DaemonSessionDetails {
             recovery_authority: None,
             is_paired_proxy: None,
             generation: None,
+            stream_attachments: None,
         }
     }
 }
@@ -1500,6 +1515,11 @@ pub enum DaemonRequest {
     Attach {
         session_id: String,
         after_sequence: Option<u64>,
+        /// Stream every non-output event (exit, remote status, gaps, agent state) and no `Output`
+        /// frames. Only sent to a daemon advertising [`CONTROL_STREAM_CAPABILITY`]; an older daemon
+        /// ignores the field and streams output as before. Omitted from the wire when false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        control_only: bool,
     },
     #[serde(rename_all = "camelCase")]
     SaveSession {
@@ -4551,6 +4571,7 @@ mod tests {
                 recovery_authority: None,
                 is_paired_proxy: None,
                 generation: None,
+                stream_attachments: None,
             },
         };
         let desc_resp_json = serde_json::to_string(&desc_resp).expect("serialize describe resp");

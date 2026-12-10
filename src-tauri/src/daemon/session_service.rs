@@ -270,6 +270,141 @@ pub(super) struct StoredSessionMeta {
     pub(super) spawned_agent: Option<String>,
 }
 
+/// Session ownership records keyed by session id, with an index by `client_request_id` for the
+/// spawn idempotency replay. Reads go through `Deref`; every mutation goes through the methods
+/// below so the index never drifts from the records.
+#[derive(Default)]
+pub(super) struct SessionMetaTable {
+    records: HashMap<String, StoredSessionMeta>,
+    by_request: HashMap<String, Vec<String>>,
+}
+
+impl std::ops::Deref for SessionMetaTable {
+    type Target = HashMap<String, StoredSessionMeta>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.records
+    }
+}
+
+impl SessionMetaTable {
+    pub(super) fn insert(
+        &mut self,
+        session_id: String,
+        meta: StoredSessionMeta,
+    ) -> Option<StoredSessionMeta> {
+        let request = meta.client_request_id.clone();
+        let previous = self.records.insert(session_id.clone(), meta);
+        if let Some(previous) = &previous {
+            self.unindex(&previous.client_request_id, &session_id);
+        }
+        self.by_request.entry(request).or_default().push(session_id);
+        previous
+    }
+
+    pub(super) fn remove(&mut self, session_id: &str) -> Option<StoredSessionMeta> {
+        let removed = self.records.remove(session_id)?;
+        self.unindex(&removed.client_request_id, session_id);
+        Some(removed)
+    }
+
+    /// `client_request_id` is the index key and must not be changed through this reference.
+    pub(super) fn get_mut(&mut self, session_id: &str) -> Option<&mut StoredSessionMeta> {
+        self.records.get_mut(session_id)
+    }
+
+    pub(super) fn sessions_for_request(&self, client_request_id: &str) -> &[String] {
+        self.by_request
+            .get(client_request_id)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    fn unindex(&mut self, client_request_id: &str, session_id: &str) {
+        if let Some(ids) = self.by_request.get_mut(client_request_id) {
+            ids.retain(|id| id != session_id);
+            if ids.is_empty() {
+                self.by_request.remove(client_request_id);
+            }
+        }
+    }
+}
+
+/// What a spawn in flight reserves until it has published its session or failed. See
+/// `docs/perf/spawn-lock.md`.
+#[derive(Clone)]
+struct SpawnClaimKeys {
+    request: String,
+    requested_session: Option<String>,
+    /// `(agent type, provider session id)` of a resume or continue.
+    conversation: Option<(String, String)>,
+}
+
+impl SpawnClaimKeys {
+    fn new(client_request_id: &str, requested_session: Option<String>, startup: Option<&TerminalStartup>) -> Self {
+        let conversation = match startup {
+            Some(
+                TerminalStartup::AgentResume { agent_type, provider_session }
+                | TerminalStartup::AgentContinue { agent_type, provider_session, .. },
+            ) => Some((
+                agent_type.trim().to_ascii_lowercase(),
+                provider_session.id.trim().to_string(),
+            )),
+            _ => None,
+        };
+        Self { request: client_request_id.to_string(), requested_session, conversation }
+    }
+
+    fn collides(&self, other: &Self) -> bool {
+        self.request == other.request
+            || (self.requested_session.is_some() && self.requested_session == other.requested_session)
+            || (self.conversation.is_some() && self.conversation == other.conversation)
+    }
+}
+
+/// Spawns in flight. A claim is taken together with the idempotency replay and released when its
+/// spawn has published its session or failed; `released` ticks on every release.
+pub(super) struct SpawnClaims {
+    inflight: Mutex<Vec<(u64, SpawnClaimKeys)>>,
+    next_id: std::sync::atomic::AtomicU64,
+    released: tokio::sync::watch::Sender<u64>,
+}
+
+impl SpawnClaims {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inflight: Mutex::new(Vec::new()),
+            next_id: std::sync::atomic::AtomicU64::new(0),
+            released: tokio::sync::watch::channel(0).0,
+        })
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn in_flight(&self) -> usize {
+        self.inflight.lock().len()
+    }
+}
+
+struct SpawnClaim {
+    claims: Arc<SpawnClaims>,
+    id: u64,
+}
+
+impl Drop for SpawnClaim {
+    fn drop(&mut self) {
+        self.claims.inflight.lock().retain(|(id, _)| *id != self.id);
+        self.claims
+            .released
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+}
+
+/// A spawn waits at most this long for the login-shell PATH resolved at daemon boot.
+const SEARCH_PATHS_WAIT: Duration = Duration::from_secs(2);
+
+#[cfg(test)]
+pub(super) type LocalSpawnHook = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+
 /// Serves a stored session cwd only when it can be a real local absolute path. A probe that captured
 /// command output planted values like `cwd|rtd info error: No such file or directory` on sessions,
 /// and serving such a value back made panes inherit a cwd they cannot spawn a shell from, so it is
@@ -701,6 +836,76 @@ impl Drop for MachineSocketLease {
     }
 }
 
+/// Per-workspace admission gates, taken by local splits and local spawns before their worktree
+/// gate. An entry lives only while a create or spawn holds or waits on its gate: the last
+/// [`SplitGate`] to drop removes it, so a daemon that spawns in many workspaces does not keep one
+/// mutex per workspace it has ever seen.
+#[derive(Default)]
+pub(crate) struct SplitAdmission {
+    gates: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+}
+
+impl SplitAdmission {
+    pub(crate) fn gate(&self, workspace: &str) -> SplitGate {
+        let gate = Arc::clone(
+            self.gates
+                .lock()
+                .entry(workspace.into())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        );
+        SplitGate { gates: Arc::clone(&self.gates), workspace: workspace.into(), gate }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.gates.lock().len()
+    }
+}
+
+/// One create's or spawn's handle on its workspace gate, whether it holds the lock, waits for it
+/// or gave up.
+pub(crate) struct SplitGate {
+    gates: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    workspace: String,
+    gate: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// A held workspace gate that can move into a blocking spawn worker. The lock guard is declared
+/// first so it drops (and gives up its clone of the gate) before the handle checks for eviction.
+pub(crate) struct OwnedSplitGuard {
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    _gate: SplitGate,
+}
+
+impl SplitGate {
+    pub(crate) async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.gate.lock().await
+    }
+
+    /// Waits for the gate untimed, like the global spawn lock it replaces.
+    pub(crate) async fn lock_owned(self) -> OwnedSplitGuard {
+        let guard = Arc::clone(&self.gate).lock_owned().await;
+        OwnedSplitGuard { _guard: guard, _gate: self }
+    }
+}
+
+impl Drop for SplitGate {
+    fn drop(&mut self) {
+        let mut gates = self.gates.lock();
+        // Every handle is cloned under this map lock; the only other clone, an owned lock guard's,
+        // is dropped before its handle. So two means the map and this handle, and no other create
+        // or spawn holds or waits on the gate; a guard still alive only delays the removal to the
+        // last handle.
+        if Arc::strong_count(&self.gate) == 2
+            && gates
+                .get(&self.workspace)
+                .is_some_and(|gate| Arc::ptr_eq(gate, &self.gate))
+        {
+            gates.remove(&self.workspace);
+        }
+    }
+}
+
 /// Headless session authority; owns metadata, claims and spawn idempotency.
 /// Holds no server/gateway or AppHandle. Handover is weak to avoid a callback cycle.
 pub struct DaemonSessionService {
@@ -713,15 +918,20 @@ pub struct DaemonSessionService {
     pub(super) handover_manager: Weak<super::handover::HandoverManager>,
     pub(super) remote_event_tx: broadcast::Sender<DaemonRemoteEvent>,
     pub(super) spawn_idempotency_cache: Arc<Mutex<HashMap<String, SpawnCacheEntry>>>,
-    pub(super) split_admission: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub(super) split_admission: SplitAdmission,
+    /// Held by machine and SSH spawns for their whole life and by every other spawn only for
+    /// its idempotency replay and claim (`docs/perf/spawn-lock.md`).
     pub(super) spawn_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(super) spawn_claims: Arc<SpawnClaims>,
+    /// Set when a session exits; the next spawn then sweeps dead spawn ownership once.
+    pub(super) spawn_prune_pending: Arc<std::sync::atomic::AtomicBool>,
     /// Sole authority shared by socket replacement, input, resize and HTTP close.
     pub(crate) machine_controllers: tokio::sync::Mutex<HashMap<String, MachineController>>,
     pub(super) machine_lifecycles: Arc<Mutex<HashMap<String, tokio::sync::watch::Receiver<bool>>>>,
     pub(super) remote_persistence_lock: Arc<tokio::sync::Mutex<()>>,
     pub(super) remote_sessions_path: PathBuf,
     pub(super) ssh_store_path: PathBuf,
-    pub(super) session_metadata: Arc<RwLock<HashMap<String, StoredSessionMeta>>>,
+    pub(super) session_metadata: Arc<RwLock<SessionMetaTable>>,
     pub(super) provider_session_claims: Arc<Mutex<HashMap<ProviderSessionClaimKey, String>>>,
     pub(super) desktop_geometries: Arc<Mutex<HashMap<String, (u16, u16)>>>,
     pub(super) size_drivers: Arc<Mutex<HashMap<String, SizeDriver>>>,
@@ -744,6 +954,9 @@ pub struct DaemonSessionService {
     pub(super) session_removed_sink: Mutex<Option<crate::agent_control::events::RemovalSink>>,
     #[cfg(test)]
     pub(super) test_shell_command: parking_lot::Mutex<Option<portable_pty::CommandBuilder>>,
+    /// Runs in the spawn worker of a local spawn right before the PTY fork.
+    #[cfg(test)]
+    pub(super) local_spawn_hook: parking_lot::Mutex<Option<LocalSpawnHook>>,
 }
 
 impl DaemonSessionService {
@@ -1055,11 +1268,10 @@ impl DaemonSessionService {
         if crate::ssh::projects::is_remote(workspace) {
             return Err(crate::ipc::IpcError::internal("Local split cannot target an SSH workspace"));
         }
-        let gate = self.split_admission.lock().entry(workspace.into())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone();
+        let gate = self.split_admission.gate(workspace);
         let deadline = tokio::time::Instant::now() + Duration::from_millis(
             envelope.remaining_ms.min(crate::daemon::protocol::STAGE_CREATE_OR_STATUS_MAX_MS));
-        let _guard = tokio::time::timeout_at(deadline, gate.lock_owned()).await
+        let _guard = tokio::time::timeout_at(deadline, gate.lock()).await
             .map_err(|_| crate::ipc::IpcError::internal("Local split admission budget exhausted"))?;
         let fingerprint = serde_json::to_string(&(workspace, &worktree, &cwd, cols, rows, &shell))
             .map_err(crate::ipc::IpcError::internal)?;
@@ -1421,11 +1633,11 @@ impl DaemonSessionService {
 
     /// What the live pane an earlier spawn with this request id created was asked for, if any.
     pub(crate) fn live_spawn_for_request(&self, client_request_id: &str) -> Option<AgentSpawnRecord> {
-        let candidates: Vec<AgentSpawnRecord> = self
-            .session_metadata
-            .read()
+        let metadata = self.session_metadata.read();
+        let candidates: Vec<AgentSpawnRecord> = metadata
+            .sessions_for_request(client_request_id)
             .iter()
-            .filter(|(_, meta)| meta.client_request_id == client_request_id)
+            .filter_map(|id| metadata.get(id).map(|meta| (id, meta)))
             .map(|(id, meta)| AgentSpawnRecord {
                 session_id: id.clone(),
                 agent: meta.spawned_agent.clone(),
@@ -1435,6 +1647,7 @@ impl DaemonSessionService {
                 startup: meta.spawn_fingerprint.startup.clone(),
             })
             .collect();
+        drop(metadata);
         candidates.into_iter().find(|record| self.session_is_live(&record.session_id))
     }
 
@@ -2500,7 +2713,7 @@ impl DaemonSessionService {
         path: PathBuf,
         lock: Arc<tokio::sync::Mutex<()>>,
         runtime: Arc<crate::terminal::remote::RemoteRuntime>,
-        metadata: Arc<RwLock<HashMap<String, StoredSessionMeta>>>,
+        metadata: Arc<RwLock<SessionMetaTable>>,
     ) -> Result<(), String> {
         let _guard = lock.lock().await;
         // Read failures must never become destructive writes: an unreadable or
@@ -3445,7 +3658,18 @@ impl DaemonSessionService {
                 probe("sessionBeforeSpawnGate");
             }
         }
-        let _spawn_guard = if LOCAL_SPLIT_SPAWN.try_with(|_| ()).is_ok() {
+        let local_split = LOCAL_SPLIT_SPAWN.try_with(|_| ()).is_ok();
+        // A local spawn is admitted per workspace before it touches the global lock or a claim,
+        // in the same order a local split takes (split_admission -> spawn_lock -> claim): a claim
+        // holder then never waits for admission, so no claim wait can close a cycle. Untimed, like
+        // the global lock it replaces; the spawn's own budgets start once it is admitted. A local
+        // split already holds this gate for its whole create.
+        let admission = if machine.is_none() && remote.is_none() && !local_split {
+            Some(self.split_admission.gate(workspace_id).lock_owned().await)
+        } else {
+            None
+        };
+        let _spawn_guard = if local_split {
             None
         } else if let Some(machine) = &machine {
             Some(tokio::time::timeout_at(
@@ -3458,7 +3682,7 @@ impl DaemonSessionService {
             Some(Arc::clone(&self.spawn_lock).lock_owned().await)
         };
 
-        let (_spawn_guard, previous) = if let Some(machine) = &machine {
+        let (mut _spawn_guard, previous) = if let Some(machine) = &machine {
             (machine.check)()?;
             let context = machine.clone();
             let workspaces = self.workspace_service.clone();
@@ -3507,62 +3731,101 @@ impl DaemonSessionService {
             startup: startup.clone(),
             requested_session_id: requested_session_id.clone(),
         };
-        self.prune_dead_spawn_ownership(now);
+        if self
+            .spawn_prune_pending
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
         {
-            let mut cache = self.spawn_idempotency_cache.lock();
-            if let Some(entry) = cache.get_mut(client_request_id) {
-                if entry.fingerprint != spawn_fingerprint {
-                    return Err(SpawnError::Other(format!(
-                        "clientRequestId '{client_request_id}' {SPAWN_REQUEST_REUSED}"
-                    )));
+            self.prune_dead_spawn_ownership(now);
+        }
+        // Replay or claim, atomically under the claim table: a spawn whose request id, requested
+        // session id or agent conversation is already in flight waits for that spawn to publish
+        // its session (or fail) and replays again, so one request never yields two sessions.
+        let claim_keys =
+            SpawnClaimKeys::new(client_request_id, requested_session_id.clone(), startup.as_ref());
+        // Splits and machine spawns wait within their own deadline. Every other spawn waits as
+        // long as the claim holder runs, which its own budgets bound, exactly as it used to wait
+        // on the global lock.
+        let claim_deadline = LOCAL_SPLIT_SPAWN
+            .try_with(|deadline| *deadline)
+            .ok()
+            .or_else(|| {
+                machine
+                    .as_ref()
+                    .map(|machine| tokio::time::Instant::from_std(machine.deadline))
+            });
+        let request_claim = loop {
+            let mut released = {
+                let mut inflight = self.spawn_claims.inflight.lock();
+                if let Some(session_id) =
+                    self.replay_spawn_request(client_request_id, &spawn_fingerprint, now)?
+                {
+                    return Ok(session_id);
                 }
-                entry.created_at = now;
-                return Ok(entry.session_id.clone());
+                if inflight.iter().any(|(_, held)| held.collides(&claim_keys)) {
+                    self.spawn_claims.released.subscribe()
+                } else {
+                    if let Some(id) = &requested_session_id {
+                        if self.session_metadata.read().contains_key(id) {
+                            self.release_if_dead(id);
+                        }
+                        // Router and metadata are in-memory, so neither can see a keeper pane
+                        // recovered from the durable table on this boot -- precisely the panes
+                        // that outlive a daemon generation. `keeper_holds` reads that table,
+                        // which is why it is checked in addition to the routing predicates: two
+                        // panes under one id would share one broker principal, so revoking either
+                        // one would strip the other's capability.
+                        if self.session_router.is_local_session(id)
+                            || self.session_metadata.read().contains_key(id)
+                            || self.owns_machine_session(id)
+                            || self.terminal_service.keeper_holds(id)
+                        {
+                            return Err(SpawnError::Structured(crate::ipc::IpcError::new(
+                                crate::ipc::IpcErrorCode::SessionIdConflict,
+                                "Requested session ID is already owned",
+                            )));
+                        }
+                    }
+                    if let Some(claim) = &provider_claim {
+                        let owner = self.provider_session_claims.lock().get(claim).cloned();
+                        if let Some(owner) = owner.filter(|owner| !self.session_is_live(owner)) {
+                            self.provider_session_claims
+                                .lock()
+                                .retain(|key, session_id| key != claim || *session_id != owner);
+                        }
+                    }
+                    let id = self
+                        .spawn_claims
+                        .next_id
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    inflight.push((id, claim_keys.clone()));
+                    break SpawnClaim { claims: Arc::clone(&self.spawn_claims), id };
+                }
+            };
+            // A local spawn does not keep the global lock while it waits for another spawn.
+            let relock = machine.is_none() && remote.is_none() && _spawn_guard.take().is_some();
+            // The sender lives as long as `self`, so `changed` only ends on a release.
+            match claim_deadline {
+                Some(deadline) => {
+                    let _ = tokio::time::timeout_at(deadline, released.changed())
+                        .await
+                        .map_err(|_| SpawnError::Other("TIMEOUT".into()))?;
+                }
+                None => {
+                    let _ = released.changed().await;
+                }
             }
-        }
-
-        let existing_request = self
-            .session_metadata
-            .read()
-            .iter()
-            .find(|(session_id, meta)| {
-                meta.client_request_id == client_request_id && self.session_is_live(session_id)
-            })
-            .map(|(session_id, meta)| (session_id.clone(), meta.spawn_fingerprint.clone()));
-        if let Some((live_session_id, existing_fingerprint)) = existing_request {
-            if existing_fingerprint != spawn_fingerprint {
-                return Err(SpawnError::Other(format!(
-                    "clientRequestId '{client_request_id}' {SPAWN_REQUEST_REUSED}"
-                )));
+            if relock {
+                _spawn_guard = Some(Arc::clone(&self.spawn_lock).lock_owned().await);
             }
-            self.spawn_idempotency_cache.lock().insert(
-                client_request_id.to_string(),
-                SpawnCacheEntry {
-                    session_id: live_session_id.clone(),
-                    created_at: now,
-                    fingerprint: spawn_fingerprint.clone(),
-                },
-            );
-            return Ok(live_session_id);
-        }
-
-        if let Some(id) = &requested_session_id {
-            // Router and metadata are in-memory, so neither can see a keeper pane recovered from
-            // the durable table on this boot -- precisely the panes that outlive a daemon
-            // generation. `keeper_holds` reads that table, which is why it is checked in addition
-            // to the routing predicates: two panes under one id would share one broker principal,
-            // so revoking either one would strip the other's capability.
-            if self.session_router.is_local_session(id)
-                || self.session_metadata.read().contains_key(id)
-                || self.owns_machine_session(id)
-                || self.terminal_service.keeper_holds(id)
-            {
-                return Err(SpawnError::Structured(crate::ipc::IpcError::new(
-                    crate::ipc::IpcErrorCode::SessionIdConflict,
-                    "Requested session ID is already owned",
-                )));
-            }
-        }
+        };
+        // Machine and SSH spawns keep the global lock for their whole life (journal order,
+        // machine capacity); every other spawn is admitted per workspace from here on.
+        let _spawn_guard = if machine.is_some() || remote.is_some() {
+            _spawn_guard
+        } else {
+            drop(_spawn_guard);
+            None
+        };
 
         // Claim the in-flight spawn slot for the whole registered-session lifecycle so a
         // handover cannot commit over a spawn that is still creating its session.
@@ -3630,6 +3893,9 @@ impl DaemonSessionService {
         })
         .await
         .map_err(|error| SpawnError::InvalidAgentResume(error.to_string()))?;
+        // The PTY is spawned with the login-shell PATH, which the daemon resolves at boot; wait
+        // for it here rather than on a blocking worker that holds the workspace gate.
+        crate::ipc::agents::await_search_paths(SEARCH_PATHS_WAIT).await;
         let workspace_service = Arc::clone(&self.workspace_service);
         let terminal_service = Arc::clone(&self.terminal_service);
         let vault = Arc::clone(&self.vault);
@@ -3654,6 +3920,9 @@ impl DaemonSessionService {
         let split_deadline = LOCAL_SPLIT_SPAWN.try_with(|deadline| (*deadline).into_std()).ok();
         #[cfg(test)]
         let test_shell_command = self.test_shell_command.lock().clone();
+        #[cfg(test)]
+        let local_spawn_hook = self.local_spawn_hook.lock().clone();
+        let spawn_prune_pending = Arc::clone(&self.spawn_prune_pending);
         let uncommitted = Arc::new(parking_lot::Mutex::new(None::<String>));
         let uncommitted_session = Arc::clone(&uncommitted);
         // Mint before entering the blocking spawn worker: the broker's owner dispatch is async.
@@ -3697,6 +3966,8 @@ impl DaemonSessionService {
         let spawn_result = crate::ipc::run_blocking(move || {
             // Cancellation cannot release admission before PTY ownership is published.
             let _spawn_guard = _spawn_guard;
+            let _admission = admission;
+            let _request_claim = request_claim;
             let workspace_gate = workspace_service.worktree_gate(&workspace_id_owned);
             // A local spawn has no caller-supplied deadline, so without a bound here it waits on
             // the workspace gate forever when another operation holds it (measured: a spawn into
@@ -3708,7 +3979,7 @@ impl DaemonSessionService {
             let _workspace_gate = workspace_gate
                 .try_lock_until(deadline)
                 .ok_or_else(|| crate::ipc::IpcError::internal("TIMEOUT"))?;
-            let _gate = if split_deadline.is_some() {
+            let mut catalog_gate = if split_deadline.is_some() {
                 None
             } else {
                 Some(
@@ -3772,6 +4043,12 @@ impl DaemonSessionService {
                         SpawnError::Other(e.to_string())
                     }
                 })?;
+                // A local spawn needs the catalog stable only while it resolves its target; the
+                // worktree gate still excludes this workspace's own mutations until the PTY is
+                // published. Machine spawns keep it for their journal order.
+                if machine.is_none() {
+                    drop(catalog_gate.take());
+                }
 
                 let cwd = if let Some(machine) = &machine {
                     if let Some(parent) = &machine.request.inherit_from_session_id {
@@ -4111,6 +4388,12 @@ impl DaemonSessionService {
                 // `spawn_worktree` already carries the managed workspace id and `default_cwd` is
                 // the canonical worktree path, so the PTY layer must not re-resolve either
                 // through git (that costs two subprocesses per spawn).
+                #[cfg(test)]
+                if machine.is_none() {
+                    if let Some(hook) = &local_spawn_hook {
+                        hook(&client_request_id).map_err(SpawnError::Other)?;
+                    }
+                }
                 let (session_id, mut lifecycle_rx) = terminal_service
                     .spawn_in_worktree_resolved(
                         raw_id,
@@ -4214,6 +4497,7 @@ impl DaemonSessionService {
                 let cleanup_size_drivers = Arc::clone(&size_drivers);
                 let cleanup_agent_states = Arc::clone(&agent_states);
                 let cleanup_watch = cleanup_watch.clone();
+                let cleanup_prune = Arc::clone(&spawn_prune_pending);
                 let handover_manager = handover_manager.clone();
                 let terminal_service = Arc::clone(&terminal_service);
                 let exited_pty = terminal_service.get_session(&session_id);
@@ -4400,6 +4684,7 @@ impl DaemonSessionService {
                         .lock()
                         .remove(&cleanup_session_id);
                     cleanup_size_drivers.lock().remove(&cleanup_session_id);
+                    cleanup_prune.store(true, std::sync::atomic::Ordering::Release);
                     if let Some(manager) = handover_manager.upgrade() {
                         manager.check_retirement_if_empty(&terminal_service);
                     }
@@ -4524,8 +4809,8 @@ impl DaemonSessionService {
             return true;
         }
         // A keeper-routed session has no `PtySession` here, so the lookup above is false for a
-        // session this daemon is serving. Without this arm `prune_dead_spawn_ownership` -- which
-        // runs on every spawn -- reads that false as "dead" and releases the session's metadata,
+        // session this daemon is serving. Without this arm the spawn ownership prune reads that
+        // false as "dead" and releases the session's metadata,
         // spawn-cache entry and provider claim while the keeper is still running the child.
         self.terminal_service.keeper_serves(session_id)
     }
@@ -4559,6 +4844,90 @@ impl DaemonSessionService {
         self.provider_session_claims
             .lock()
             .retain(|key, owner| key != &claim || owner != session_id);
+    }
+
+    /// Releases a session's ownership when it is no longer live and no paired recovery holds it;
+    /// the same rule `prune_dead_spawn_ownership` applies to every session.
+    fn release_if_dead(&self, session_id: &str) {
+        if !self.session_is_live(session_id)
+            && self.terminal_service.paired().recovery_outcome(session_id).is_none()
+        {
+            self.release_session_ownership(session_id);
+        }
+    }
+
+    /// The live session an earlier spawn with this request id created, if any. Dead entries this
+    /// lookup reads are released on the way.
+    fn replay_spawn_request(
+        &self,
+        client_request_id: &str,
+        fingerprint: &SpawnRequestFingerprint,
+        now: Instant,
+    ) -> Result<Option<String>, SpawnError> {
+        let reused = || {
+            SpawnError::Other(format!(
+                "clientRequestId '{client_request_id}' {SPAWN_REQUEST_REUSED}"
+            ))
+        };
+        let stale = {
+            let mut cache = self.spawn_idempotency_cache.lock();
+            let hit = cache.get(client_request_id).map(|entry| {
+                (
+                    entry.session_id.clone(),
+                    entry.fingerprint == *fingerprint,
+                    now.duration_since(entry.created_at) <= SPAWN_REQUEST_TTL,
+                )
+            });
+            match hit {
+                Some((session_id, same_request, fresh))
+                    if fresh && self.session_is_live(&session_id) =>
+                {
+                    if !same_request {
+                        return Err(reused());
+                    }
+                    if let Some(entry) = cache.get_mut(client_request_id) {
+                        entry.created_at = now;
+                    }
+                    return Ok(Some(session_id));
+                }
+                Some(_) => cache.remove(client_request_id).map(|entry| entry.session_id),
+                None => None,
+            }
+        };
+        if let Some(session_id) = stale {
+            self.release_if_dead(&session_id);
+        }
+        let candidates: Vec<(String, SpawnRequestFingerprint)> = {
+            let metadata = self.session_metadata.read();
+            metadata
+                .sessions_for_request(client_request_id)
+                .iter()
+                .filter_map(|id| {
+                    metadata
+                        .get(id)
+                        .map(|meta| (id.clone(), meta.spawn_fingerprint.clone()))
+                })
+                .collect()
+        };
+        for (session_id, existing) in candidates {
+            if !self.session_is_live(&session_id) {
+                self.release_if_dead(&session_id);
+                continue;
+            }
+            if existing != *fingerprint {
+                return Err(reused());
+            }
+            self.spawn_idempotency_cache.lock().insert(
+                client_request_id.to_string(),
+                SpawnCacheEntry {
+                    session_id: session_id.clone(),
+                    created_at: now,
+                    fingerprint: existing,
+                },
+            );
+            return Ok(Some(session_id));
+        }
+        Ok(None)
     }
 
     pub(super) fn prune_dead_spawn_ownership(&self, now: Instant) {
@@ -4710,6 +5079,7 @@ impl DaemonSessionService {
                     recovery_authority: None,
                     is_paired_proxy: Some(false),
                     generation: Some(details.generation.to_string()),
+                    stream_attachments: None,
                 },
             };
         }
@@ -4758,6 +5128,7 @@ impl DaemonSessionService {
                         recovery_authority,
                         is_paired_proxy: Some(true),
                         generation: generation.map(|g| g.0.to_string()),
+                        stream_attachments: None,
                     },
                 };
             }
@@ -4881,6 +5252,7 @@ impl DaemonSessionService {
                 recovery_authority,
                 is_paired_proxy: Some(false),
                 generation: None,
+                stream_attachments: None,
             },
         }
     }
@@ -4960,6 +5332,7 @@ fn keeper_describe_ok(
             recovery_authority,
             is_paired_proxy: Some(false),
             generation: Some(status.epoch.to_string()),
+            stream_attachments: None,
         },
     }
 }
@@ -4967,6 +5340,37 @@ fn keeper_describe_ok(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Held, contended, timed-out and abandoned gates all leave the map empty once their creates
+    /// are done; a gate another create still waits on survives the holder's release.
+    #[tokio::test]
+    async fn split_admission_evicts_each_gate_after_its_last_create() {
+        let admission = SplitAdmission::default();
+        for cycle in 0..1_000 {
+            let workspace = format!("ws-{}", cycle % 3);
+            let holder = admission.gate(&workspace);
+            let waiter = admission.gate(&workspace);
+            let held = holder.lock().await;
+            assert!(
+                tokio::time::timeout(Duration::ZERO, waiter.lock()).await.is_err(),
+                "the gate admits one create at a time"
+            );
+            if cycle % 2 == 0 {
+                drop(waiter);
+                drop(held);
+                drop(holder);
+            } else {
+                drop(held);
+                drop(holder);
+                assert_eq!(admission.len(), 1, "a waiting create keeps its gate");
+                drop(waiter.lock().await);
+                drop(waiter);
+            }
+            assert_eq!(admission.len(), 0);
+        }
+        drop(admission.gate("never-locked"));
+        assert_eq!(admission.len(), 0);
+    }
 
     #[test]
     fn remote_snapshot_lock_creates_missing_parents_and_names_failed_paths() {
@@ -5084,6 +5488,7 @@ mod tests {
             .expect_err("a reused request identity with different parameters must be rejected");
 
         assert_eq!(error.code, crate::ipc::error::IpcErrorCode::SpawnRequestConflict);
+        assert_eq!(service.split_admission.len(), 0, "a finished create must release its gate");
     }
 
     /// The paired describe branch must report the proxy actor's own incarnation, because the
@@ -5209,5 +5614,351 @@ mod tests {
         let mut resized = a.clone();
         resized.descriptor.cols = 120;
         assert!(a.checkpoint_key() != resized.checkpoint_key());
+    }
+
+    /// A server with `workspaces` registered workspaces whose panes idle in `sleep`, and whose
+    /// local spawns run `hook` in the spawn worker right before the PTY fork.
+    #[cfg(unix)]
+    async fn spawn_admission_server(
+        workspaces: usize,
+        hook: LocalSpawnHook,
+    ) -> (Arc<crate::daemon::server::DaemonServer>, Vec<tempfile::TempDir>) {
+        let server = Arc::new(crate::daemon::server::DaemonServer::new());
+        let mut repos = Vec::new();
+        for index in 0..workspaces {
+            let repo = tempfile::tempdir().unwrap();
+            let _ = std::process::Command::new("git").arg("init").current_dir(repo.path()).output();
+            server
+                .handle_register_workspace(&format!("admission-{index}"), repo.path().to_str().unwrap())
+                .unwrap();
+            repos.push(repo);
+        }
+        let mut command = portable_pty::CommandBuilder::new("/bin/sleep");
+        command.arg("60");
+        server.set_test_shell_command(command);
+        *server.local_spawn_hook.lock() = Some(hook);
+        // The login PATH is a one-time cost the daemon pays at boot, not part of a spawn.
+        crate::ipc::run_blocking(|| Ok(crate::ipc::agents::search_paths().len())).await.unwrap();
+        (server, repos)
+    }
+
+    #[cfg(unix)]
+    fn shell_options() -> SpawnOptions {
+        SpawnOptions { worktree: None, cwd: None, cols: 80, rows: 24, shell: None }
+    }
+
+    #[cfg(unix)]
+    async fn close_all(server: &crate::daemon::server::DaemonServer, sessions: &[String]) {
+        for session_id in sessions {
+            server
+                .handle_close(session_id)
+                .await
+                .map_err(|error| error.to_string())
+                .unwrap();
+        }
+    }
+
+    // Spawns into different workspaces fork in parallel; spawns into one workspace stay ordered.
+    // The hook stands in for a 200 ms fork, so 20 spawns over 4 workspaces take ~1 s instead of
+    // the ~4 s the global spawn lock used to impose.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn spawns_across_workspaces_are_admitted_per_workspace() {
+        let in_fork = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_in_fork = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (current, peak) = (Arc::clone(&in_fork), Arc::clone(&max_in_fork));
+        let hook: LocalSpawnHook = Arc::new(move |_: &str| {
+            use std::sync::atomic::Ordering;
+            let now = current.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(200));
+            current.fetch_sub(1, Ordering::SeqCst);
+            Ok(())
+        });
+        let (server, _repos) = spawn_admission_server(4, hook).await;
+        let started = Instant::now();
+        let spawns: Vec<_> = (0..20)
+            .map(|index| {
+                let server = Arc::clone(&server);
+                tokio::spawn(async move {
+                    server
+                        .handle_spawn(
+                            &format!("admission-request-{index}"),
+                            &format!("admission-{}", index % 4),
+                            shell_options(),
+                            None,
+                            None,
+                        )
+                        .await
+                })
+            })
+            .collect();
+        let mut sessions = Vec::new();
+        for spawn in spawns {
+            sessions.push(spawn.await.unwrap().expect("spawn succeeds"));
+        }
+        let elapsed = started.elapsed();
+        let distinct: std::collections::HashSet<_> = sessions.iter().collect();
+        assert_eq!(distinct.len(), 20, "every request gets its own session");
+        assert_eq!(server.spawn_claims.in_flight(), 0, "every claim is released");
+        assert!(
+            max_in_fork.load(std::sync::atomic::Ordering::SeqCst) <= 4,
+            "one fork in flight per workspace at most"
+        );
+        assert!(elapsed < Duration::from_millis(1500), "20 spawns over 4 workspaces took {elapsed:?}");
+        close_all(&server, &sessions).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_duplicate_requests_yield_exactly_one_session() {
+        let forks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&forks);
+        let hook: LocalSpawnHook = Arc::new(move |_: &str| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(50));
+            Ok(())
+        });
+        let (server, _repos) = spawn_admission_server(1, hook).await;
+        let spawns: Vec<_> = (0..50)
+            .map(|_| {
+                let server = Arc::clone(&server);
+                tokio::spawn(async move {
+                    server
+                        .handle_spawn("admission-duplicate", "admission-0", shell_options(), None, None)
+                        .await
+                })
+            })
+            .collect();
+        let mut sessions = Vec::new();
+        for spawn in spawns {
+            sessions.push(spawn.await.unwrap().expect("a duplicate replays the first session"));
+        }
+        sessions.dedup();
+        assert_eq!(sessions.len(), 1, "50 duplicates must share one session");
+        assert_eq!(forks.load(std::sync::atomic::Ordering::SeqCst), 1, "only one PTY is forked");
+        assert_eq!(server.terminal_service.list_sessions().len(), 1);
+        assert_eq!(server.session_metadata.read().sessions_for_request("admission-duplicate").len(), 1);
+        assert_eq!(server.spawn_claims.in_flight(), 0);
+        close_all(&server, &sessions).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_failed_spawn_releases_its_claim_and_a_retry_succeeds() {
+        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_once = Arc::clone(&failed);
+        let hook: LocalSpawnHook = Arc::new(move |request: &str| {
+            if request == "admission-retry" && !fail_once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return Err("injected spawn failure".into());
+            }
+            Ok(())
+        });
+        let (server, _repos) = spawn_admission_server(1, hook).await;
+        let error = server
+            .handle_spawn("admission-retry", "admission-0", shell_options(), None, None)
+            .await
+            .expect_err("the injected failure surfaces");
+        assert!(error.to_string().contains("injected spawn failure"), "{error}");
+        assert_eq!(server.spawn_claims.in_flight(), 0, "the failed spawn released its claim");
+        assert!(server.session_metadata.read().sessions_for_request("admission-retry").is_empty());
+        let retried = server
+            .handle_spawn("admission-retry", "admission-0", shell_options(), None, None)
+            .await
+            .expect("a retry after the failure succeeds");
+        assert!(failed.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(server.terminal_service.list_sessions(), vec![retried.clone()]);
+        close_all(&server, &[retried]).await;
+    }
+
+    /// Counts forks and makes each one take `delay`.
+    #[cfg(unix)]
+    fn counting_hook(delay: Duration) -> (LocalSpawnHook, Arc<std::sync::atomic::AtomicUsize>) {
+        let forks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&forks);
+        let hook: LocalSpawnHook = Arc::new(move |_: &str| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(delay);
+            Ok(())
+        });
+        (hook, forks)
+    }
+
+    // A restore into one workspace queues on its admission gate for as long as the queue takes;
+    // 48 forks of 250 ms are 12 s, past every per-spawn budget, and none of them may time out.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_long_restore_into_one_workspace_queues_without_timing_out() {
+        let (hook, forks) = counting_hook(Duration::from_millis(250));
+        let (server, _repos) = spawn_admission_server(1, hook).await;
+        let spawns: Vec<_> = (0..48)
+            .map(|index| {
+                let server = Arc::clone(&server);
+                tokio::spawn(async move {
+                    server
+                        .handle_spawn(&format!("restore-{index}"), "admission-0", shell_options(), None, None)
+                        .await
+                })
+            })
+            .collect();
+        let (mut sessions, mut errors) = (Vec::new(), Vec::new());
+        for spawn in spawns {
+            match spawn.await.unwrap() {
+                Ok(session_id) => sessions.push(session_id),
+                Err(error) => errors.push(error.to_string()),
+            }
+        }
+        close_all(&server, &sessions).await;
+        assert!(errors.is_empty(), "{} of 48 spawns failed: {:?}", errors.len(), errors.first());
+        assert_eq!(forks.load(std::sync::atomic::Ordering::SeqCst), 48);
+        assert_eq!(server.spawn_claims.in_flight(), 0);
+    }
+
+    // The same request id sent into four workspaces at once: the claim makes the three late ones
+    // wait for the first to publish, so they are refused as a reused id instead of forking.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_request_in_flight_in_another_workspace_is_never_forked_twice() {
+        let (hook, forks) = counting_hook(Duration::from_millis(200));
+        let (server, _repos) = spawn_admission_server(4, hook).await;
+        let spawns: Vec<_> = (0..4)
+            .map(|index| {
+                let server = Arc::clone(&server);
+                tokio::spawn(async move {
+                    server
+                        .handle_spawn("cross-workspace", &format!("admission-{index}"), shell_options(), None, None)
+                        .await
+                })
+            })
+            .collect();
+        let (mut sessions, mut errors) = (Vec::new(), Vec::new());
+        for spawn in spawns {
+            match spawn.await.unwrap() {
+                Ok(session_id) => sessions.push(session_id),
+                Err(error) => errors.push(error.to_string()),
+            }
+        }
+        close_all(&server, &sessions).await;
+        assert_eq!(sessions.len(), 1, "exactly one workspace gets the request: {errors:?}");
+        assert_eq!(errors.len(), 3);
+        assert!(errors.iter().all(|error| error.contains(SPAWN_REQUEST_REUSED)), "{errors:?}");
+        assert_eq!(forks.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(server.spawn_claims.in_flight(), 0);
+    }
+
+    // Different requests asking for one session id, in four workspaces at once: one owns it, the
+    // others wait for its claim and are then refused, and only one PTY is forked.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_requested_session_id_in_flight_is_owned_by_one_spawn() {
+        let (hook, forks) = counting_hook(Duration::from_millis(200));
+        let (server, _repos) = spawn_admission_server(4, hook).await;
+        let requested = uuid::Uuid::new_v4().to_string();
+        let spawns: Vec<_> = (0..8)
+            .map(|index| {
+                let server = Arc::clone(&server);
+                let requested = requested.clone();
+                tokio::spawn(async move {
+                    server
+                        .handle_spawn_requested(
+                            &format!("requested-{index}"),
+                            &format!("admission-{}", index % 4),
+                            shell_options(),
+                            None,
+                            Some(requested),
+                            None,
+                        )
+                        .await
+                })
+            })
+            .collect();
+        let (mut sessions, mut errors) = (Vec::new(), Vec::new());
+        for spawn in spawns {
+            match spawn.await.unwrap() {
+                Ok(session_id) => sessions.push(session_id),
+                Err(error) => errors.push(error),
+            }
+        }
+        close_all(&server, &sessions).await;
+        assert_eq!(sessions, vec![requested.clone()]);
+        assert_eq!(errors.len(), 7);
+        assert!(
+            errors.iter().all(|error| matches!(
+                error,
+                SpawnError::Structured(error) if error.code == crate::ipc::IpcErrorCode::SessionIdConflict
+            )),
+            "{errors:?}"
+        );
+        assert_eq!(forks.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(server.spawn_claims.in_flight(), 0);
+    }
+
+    #[test]
+    fn spawn_claims_collide_on_request_requested_id_and_conversation() {
+        let conversation = |agent: &str, id: &str, mode: Option<crate::daemon::protocol::ContinueMode>| {
+            let provider_session = crate::daemon::protocol::AgentProviderSession {
+                launcher: None,
+                key: AgentProviderSessionKey::SessionId,
+                id: id.into(),
+                transcript_path: None,
+            };
+            match mode {
+                None => TerminalStartup::AgentResume { agent_type: agent.into(), provider_session },
+                Some(mode) => TerminalStartup::AgentContinue { agent_type: agent.into(), provider_session, mode },
+            }
+        };
+        let keys = |request: &str, requested: Option<&str>, startup: Option<TerminalStartup>| {
+            SpawnClaimKeys::new(request, requested.map(str::to_string), startup.as_ref())
+        };
+        let plain = keys("r1", None, None);
+        assert!(plain.collides(&keys("r1", None, None)));
+        assert!(!plain.collides(&keys("r2", None, None)), "no requested id or conversation in common");
+        assert!(keys("r1", Some("s"), None).collides(&keys("r2", Some("s"), None)));
+        assert!(!keys("r1", Some("s"), None).collides(&keys("r2", Some("t"), None)));
+        let resume = keys("r1", None, Some(conversation("Claude", " c1 ", None)));
+        // A resume and a continue of one conversation reserve the same conversation.
+        assert!(resume.collides(&keys(
+            "r2",
+            None,
+            Some(conversation("claude", "c1", Some(crate::daemon::protocol::ContinueMode::Fork)))
+        )));
+        assert!(!resume.collides(&keys("r2", None, Some(conversation("claude", "c2", None)))));
+        assert!(!resume.collides(&keys("r2", None, Some(conversation("codex", "c1", None)))));
+    }
+
+    #[test]
+    fn session_meta_table_indexes_sessions_by_request() {
+        let meta = |request: &str| StoredSessionMeta {
+            lineage: None,
+            spawned_agent: None,
+            machine_session: None,
+            client_request_id: request.into(),
+            workspace_id: "ws".into(),
+            worktree: None,
+            cwd: PathBuf::from("/repo"),
+            provider_claim: None,
+            spawn_fingerprint: SpawnRequestFingerprint {
+                workspace_id: "ws".into(),
+                worktree: None,
+                cwd: None,
+                cols: 80,
+                rows: 24,
+                shell: None,
+                provider_claim: None,
+                startup: None,
+                requested_session_id: None,
+            },
+        };
+        let mut table = SessionMetaTable::default();
+        table.insert("a".into(), meta("r1"));
+        table.insert("b".into(), meta("r1"));
+        assert_eq!(table.sessions_for_request("r1").to_vec(), vec!["a".to_string(), "b".to_string()]);
+        // Replacing a record moves it to its new request id.
+        table.insert("a".into(), meta("r2"));
+        assert_eq!(table.sessions_for_request("r1").to_vec(), vec!["b".to_string()]);
+        assert_eq!(table.sessions_for_request("r2").to_vec(), vec!["a".to_string()]);
+        table.remove("b");
+        assert!(table.sessions_for_request("r1").is_empty());
+        assert_eq!(table.len(), 1);
     }
 }

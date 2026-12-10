@@ -289,6 +289,7 @@ fn test_condvar_interruptible_shutdown() {
     let shutdown = Arc::new(WatchdogShutdown {
         stopped: Mutex::new(false),
         condvar: Condvar::new(),
+        presence: Mutex::new(WindowPresence::at_start(Instant::now())),
     });
     let handle = WatchdogHandle {
         shutdown: Arc::clone(&shutdown),
@@ -383,4 +384,147 @@ fn test_single_capture_in_flight_guard() {
     assert!(sink.capture_in_flight.load(Ordering::SeqCst));
     sink.capture_in_flight.store(false, Ordering::SeqCst);
     assert!(!sink.capture_in_flight.load(Ordering::SeqCst));
+}
+
+fn presence(visible: bool, focused: bool, last_active: Option<Instant>) -> WindowPresence {
+    WindowPresence {
+        visible,
+        focused,
+        last_active,
+    }
+}
+
+#[test]
+fn test_heartbeat_cadence_follows_window_presence() {
+    let config = WatchdogConfig::default();
+    let now = Instant::now();
+    let active = Some(config.heartbeat_interval);
+    let idle = Some(config.idle_heartbeat_interval);
+
+    assert_eq!(heartbeat_cadence(&config, &presence(true, true, None), now), active);
+    let recent = now - Duration::from_secs(30);
+    assert_eq!(heartbeat_cadence(&config, &presence(true, false, Some(recent)), now), active);
+    let stale = now - Duration::from_secs(61);
+    assert_eq!(heartbeat_cadence(&config, &presence(true, false, Some(stale)), now), idle);
+    assert_eq!(heartbeat_cadence(&config, &presence(true, false, None), now), idle);
+    assert_eq!(heartbeat_cadence(&config, &presence(false, true, Some(now)), now), None);
+    assert_eq!(config.heartbeat_interval, Duration::from_secs(1));
+    assert_eq!(config.idle_heartbeat_interval, Duration::from_secs(15));
+    assert_eq!(config.hang_threshold, Duration::from_secs(5));
+}
+
+#[test]
+fn test_next_heartbeat_wait_parks_waits_and_ticks() {
+    let config = WatchdogConfig::default();
+    let now = Instant::now();
+    let focused = presence(true, true, Some(now));
+    let last_tick = now - Duration::from_millis(400);
+
+    assert_eq!(
+        next_heartbeat_wait(&config, &presence(false, false, None), last_tick, now),
+        HeartbeatWait::Park
+    );
+    assert_eq!(
+        next_heartbeat_wait(&config, &focused, last_tick, now),
+        HeartbeatWait::For(Duration::from_millis(600))
+    );
+    assert_eq!(
+        next_heartbeat_wait(&config, &focused, now - Duration::from_secs(1), now),
+        HeartbeatWait::Tick(Duration::from_secs(1))
+    );
+    let idle = presence(true, false, None);
+    assert_eq!(
+        next_heartbeat_wait(&config, &idle, now - Duration::from_secs(1), now),
+        HeartbeatWait::For(Duration::from_secs(14))
+    );
+    assert_eq!(
+        next_heartbeat_wait(&config, &idle, now - Duration::from_secs(15), now),
+        HeartbeatWait::Tick(Duration::from_secs(15))
+    );
+}
+
+#[test]
+fn test_idle_cadence_still_reports_a_hang_instead_of_a_sleep_gap() {
+    let clock = MockClock::new();
+    let dispatcher = MockDispatcher::new();
+    let sink = MockSink::new();
+    let config = WatchdogConfig::default();
+    let idle = config.idle_heartbeat_interval;
+    let mut engine = WatchdogEngine::new(config);
+
+    engine.tick_with_interval(idle, &clock, &dispatcher, &sink);
+    assert_eq!(dispatcher.total_count(), 1);
+
+    // The main thread never answered across one idle period.
+    clock.advance(idle);
+    engine.tick_with_interval(idle, &clock, &dispatcher, &sink);
+    assert_eq!(engine.current_state(), WatchdogState::Hung);
+    assert_eq!(sink.hang_count(), 1);
+    assert_eq!(dispatcher.total_count(), 1);
+}
+
+#[test]
+fn test_focus_loss_keeps_the_window_recently_active() {
+    let shared = WatchdogShutdown {
+        stopped: Mutex::new(false),
+        condvar: Condvar::new(),
+        presence: Mutex::new(presence(true, true, None)),
+    };
+    let lost_at = Instant::now();
+    shared.update_presence(true, false, lost_at);
+    let observed = *shared.presence.lock().unwrap();
+    assert_eq!(observed, presence(true, false, Some(lost_at)));
+    let config = WatchdogConfig::default();
+    assert_eq!(
+        heartbeat_cadence(&config, &observed, lost_at + Duration::from_secs(59)),
+        Some(config.heartbeat_interval)
+    );
+    assert_eq!(
+        heartbeat_cadence(&config, &observed, lost_at + Duration::from_secs(60)),
+        Some(config.idle_heartbeat_interval)
+    );
+}
+
+struct SignalingDispatcher(Mutex<std::sync::mpsc::Sender<()>>);
+
+impl MainThreadDispatcher for SignalingDispatcher {
+    fn dispatch(&self, task: Box<dyn FnOnce() + Send>) -> Result<(), String> {
+        task();
+        let _ = self.0.lock().unwrap().send(());
+        Ok(())
+    }
+}
+
+#[test]
+fn test_parked_loop_resumes_heartbeats_when_a_window_shows() {
+    let shared = Arc::new(WatchdogShutdown {
+        stopped: Mutex::new(false),
+        condvar: Condvar::new(),
+        presence: Mutex::new(presence(false, false, None)),
+    });
+    let handle = WatchdogHandle {
+        shutdown: Arc::clone(&shared),
+    };
+    let (dispatched_tx, dispatched_rx) = std::sync::mpsc::channel();
+    let thread_shared = Arc::clone(&shared);
+    let thread = std::thread::spawn(move || {
+        let mut engine = WatchdogEngine::new(WatchdogConfig::default());
+        let dispatcher = SignalingDispatcher(Mutex::new(dispatched_tx));
+        run_heartbeat_loop(
+            &thread_shared,
+            &mut engine,
+            &ProductionClock,
+            &dispatcher,
+            &MockSink::new(),
+        );
+    });
+
+    // Hidden at start: the loop parks with no deadline, so only this wakes it.
+    shared.update_presence(true, true, Instant::now());
+    dispatched_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("a shown, focused window resumes heartbeats");
+
+    handle.stop();
+    thread.join().expect("loop exits on stop");
 }

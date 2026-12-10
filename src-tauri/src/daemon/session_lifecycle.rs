@@ -94,6 +94,11 @@ impl SessionLifecycleRegistry {
         self.records.remove(session_id)
     }
 
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.records.len()
+    }
+
     pub fn hibernation_candidates_at(&self, now: Instant, idle_timeout: Duration) -> Vec<String> {
         self.records
             .iter()

@@ -1,0 +1,189 @@
+import { afterAll, describe, expect, test } from 'bun:test';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { GuardError } from '../lib/perf-fixture.mjs';
+import {
+  defaultBin,
+  guiPanesHeld,
+  guiRestoreProven,
+  liveSessionCount,
+  main,
+  guiSessionState,
+  parseGateArgs,
+  runCommand,
+  windowsSurvivors,
+  windowsCounterScript,
+  windowsSamplerScript,
+  workloadShortfall,
+} from './perf-gate.mjs';
+
+function fakeBins() {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'perf-gate-test-'));
+  for (const name of ['ferryx', 'ferryx-ptykeeper', 'ferryx-remote-helper']) {
+    writeFileSync(path.join(dir, name), '#!/bin/sh\n');
+    chmodSync(path.join(dir, name), 0o755);
+  }
+  return dir;
+}
+
+describe('parseGateArgs', () => {
+  const dir = fakeBins();
+  const daemon = path.join(dir, 'ferryx');
+
+  test('defaults per scenario and sibling binaries of --daemon-bin', () => {
+    const idle = parseGateArgs(['idle', '--daemon-bin', daemon, '--out', '/tmp/o'], {}, 'linux');
+    expect(idle).toMatchObject({ scenario: 'idle', sessions: 20, minutes: 10, bytesPerTick: 0, keeper: 'off', maxRegress: 5, gates: 'none', settleS: 10 });
+    expect(idle.keeperBin).toBe(path.join(dir, 'ferryx-ptykeeper'));
+    expect(idle.helperBin).toBe(path.join(dir, 'ferryx-remote-helper'));
+    expect(idle.guiBin).toBe(daemon);
+    const busy = parseGateArgs(['busy', '--daemon-bin', daemon, '--out', '/tmp/o', '--sessions', '50'], {}, 'linux');
+    expect(busy.bytesPerTick).toBe(12288);
+    const helper = parseGateArgs(['helper', '--daemon-bin', daemon, '--out', '/tmp/o', '--sessions', '4', '--dag-subs', '2'], {}, 'linux');
+    expect(helper).toMatchObject({ ptys: 4, dagSubs: 2 });
+    const gated = parseGateArgs(['idle', '--daemon-bin', daemon, '--out', '/tmp/o', '--gates', 'is', '--compare', 'b.json', '--max-regress', '10'], {}, 'linux');
+    expect(gated).toMatchObject({ gates: 'is', compare: 'b.json', maxRegress: 10 });
+  });
+
+  test('--compare evaluates the Success-criteria gates unless --gates none opts out', () => {
+    const base = ['idle', '--daemon-bin', daemon, '--out', '/tmp/o'];
+    expect(parseGateArgs([...base, '--compare', 'b.json'], {}, 'linux').gates).toBe('is');
+    expect(parseGateArgs([...base, '--compare', 'b.json', '--gates', 'none'], {}, 'linux').gates).toBe('none');
+    expect(parseGateArgs([...base, '--gates', 'is'], {}, 'linux').gates).toBe('is');
+    expect(parseGateArgs(base, {}, 'linux').gates).toBe('none');
+    expect(parseGateArgs([...base, '--settle-s', '0'], {}, 'linux').settleS).toBe(0);
+    expect(() => parseGateArgs([...base, '--settle-s', '-1'], {}, 'linux')).toThrow(GuardError);
+  });
+
+  test('the measured binaries\' commit comes from --bin-git-sha or FERRYX_PERF_BIN_GIT_SHA', () => {
+    const base = ['idle', '--daemon-bin', daemon, '--out', '/tmp/o'];
+    expect(parseGateArgs(base, {}, 'linux').binGitSha).toBeNull();
+    expect(parseGateArgs([...base, '--bin-git-sha', 'abc1234'], {}, 'linux').binGitSha).toBe('abc1234');
+    expect(parseGateArgs(base, { FERRYX_PERF_BIN_GIT_SHA: '2399406fd27bf809cabb3b45b08fb96d4bd6500e' }, 'linux').binGitSha).toHaveLength(40);
+    expect(() => parseGateArgs([...base, '--bin-git-sha', 'HEAD'], {}, 'linux')).toThrow(GuardError);
+  });
+
+  test('refuses what cannot be measured honestly', () => {
+    const base = ['--daemon-bin', daemon, '--out', '/tmp/o'];
+    expect(() => parseGateArgs(['nope', ...base], {}, 'linux')).toThrow(GuardError);
+    expect(() => parseGateArgs(['idle', ...base, '--keeper', 'on'], {}, 'linux')).toThrow(/macOS-only/);
+    expect(() => parseGateArgs(['idle', ...base, '--keeper', 'on'], {}, 'darwin')).not.toThrow();
+    expect(() => parseGateArgs(['idle', ...base, '--bytes-per-tick', '10'], {}, 'linux')).toThrow(GuardError);
+    expect(() => parseGateArgs(['busy', ...base, '--bytes-per-tick', '0'], {}, 'linux')).toThrow(GuardError);
+    expect(() => parseGateArgs(['idle', '--daemon-bin', daemon], {}, 'linux')).toThrow(/--out/);
+    expect(() => parseGateArgs(['idle', ...base, '--gates', 'all'], {}, 'linux')).toThrow(GuardError);
+    expect(() => parseGateArgs(['idle', ...base, '--sessions', '1.5'], {}, 'linux')).toThrow(GuardError);
+    expect(() => parseGateArgs(['idle', '--daemon-bin', path.join(dir, 'missing'), '--out', '/tmp/o'], {}, 'linux')).toThrow(/not found/);
+  });
+
+  test('without --daemon-bin the cargo debug dir is used, never PATH', () => {
+    expect(defaultBin('ferryx', { env: { CARGO_TARGET_DIR: '/x/target' } })).toBe(path.join('/x/target', 'debug', `ferryx${process.platform === 'win32' ? '.exe' : ''}`));
+  });
+
+  test('an incomparable --compare baseline is refused before anything is spawned, exit 2 from the CLI', async () => {
+    const baselineFile = path.join(dir, 'baseline.json');
+    writeFileSync(baselineFile, JSON.stringify({ scenario: 'idle', platform: 'plan9-mips', params: { sessions: 20, minutes: 10, bytesPerTick: 0, keeper: 'off' } }));
+    const argv = ['idle', '--daemon-bin', daemon, '--out', path.join(dir, 'out'), '--compare', baselineFile];
+    await expect(main(argv)).rejects.toThrow(/not comparable.*platform plan9-mips/);
+    const cli = Bun.spawn([process.execPath, path.join(import.meta.dir, 'perf-gate.mjs'), ...argv], { stdout: 'pipe', stderr: 'pipe' });
+    const [stderr, code] = await Promise.all([new Response(cli.stderr).text(), cli.exited]);
+    expect(code).toBe(2);
+    expect(stderr).toContain('GUARD --compare baseline is not comparable');
+  });
+
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+});
+
+describe('runCommand', () => {
+  test('a hung sampler command is killed at its deadline and reported, not awaited', async () => {
+    const started = Date.now();
+    const result = await runCommand(['sleep', '30'], { timeoutMs: 200 });
+    expect(result.timedOut).toBe(true);
+    expect(Date.now() - started).toBeLessThan(5000);
+  });
+
+  test('a finished command returns its stdout and status', async () => {
+    const result = await runCommand(['sh', '-c', 'printf ok; exit 3'], { timeoutMs: 5000 });
+    expect(result).toMatchObject({ stdout: 'ok', status: 3, timedOut: false });
+  });
+
+  test('a missing executable is a failed result, not a throw', async () => {
+    const result = await runCommand(['/nonexistent/perf-gate-binary'], { timeoutMs: 1000 });
+    expect(result.status === null || result.status !== 0).toBe(true);
+  });
+});
+
+describe('windows sampler scripts', () => {
+  test('pids are embedded as integers and the loop samples once a second', () => {
+    const script = windowsSamplerScript([10, '20; Remove-Item x']);
+    expect(script).toContain('$targets=@(10,NaN)');
+    expect(script).toContain('Start-Sleep -Milliseconds 1000');
+    expect(script).not.toContain('$pid=');
+  });
+
+  test('the counter process name is sanitised', () => {
+    const script = windowsCounterScript("ferryx'; rm");
+    expect(script).toContain('\\Thread(ferryxrm*)\\Context Switches/sec');
+  });
+});
+
+describe('windows teardown sweep', () => {
+  test('a snapshot row survives only while the same process (pid and creation time) is still there', () => {
+    const snapshot = [{ pid: 11, comm: 'conhost.exe', created: '1' }, { pid: 12, comm: 'pwsh.exe', created: '2' }, { pid: 13, comm: 'git.exe', created: '3' }];
+    const table = [{ pid: 11, comm: 'conhost.exe', created: '1' }, { pid: 12, comm: 'notepad.exe', created: '9' }];
+    expect(windowsSurvivors(snapshot, table).map((row) => row.pid)).toEqual([11]);
+    expect(windowsSurvivors(snapshot, [])).toEqual([]);
+  });
+});
+
+describe('gui seeding', () => {
+  const seeded = guiSessionState({ workspaceId: 'ws', repoRoot: '/r', backendIds: ['b1', 'b2'], daemonEpoch: 7, seed: 'SEED1', now: 1 });
+
+  test('one shell tab per backend session, bound to the daemon epoch', () => {
+    const workspace = seeded.workspaces.ws;
+    expect(seeded.activeWorkspaceId).toBe('ws');
+    expect(workspace.layout.tabs).toHaveLength(2);
+    expect(Object.values(workspace.terminalSessions).map((session) => [session.backendSessionId, session.daemonEpoch])).toEqual([['b1', '7'], ['b2', '7']]);
+    expect(workspace.perfGateSeed).toBe('SEED1');
+  });
+
+  test('restore is proven only by a re-save without the marker and with every backend id', () => {
+    expect(guiRestoreProven(JSON.stringify(seeded), ['b1', 'b2'], 'SEED1')).toBe(false);
+    const resaved = JSON.parse(JSON.stringify(seeded));
+    delete resaved.workspaces.ws.perfGateSeed;
+    expect(guiRestoreProven(JSON.stringify(resaved), ['b1', 'b2'], 'SEED1')).toBe(true);
+    expect(guiRestoreProven(JSON.stringify(resaved), ['b1', 'b3'], 'SEED1')).toBe(false);
+    expect(guiRestoreProven(null, ['b1'], 'SEED1')).toBe(false);
+  });
+});
+
+describe('end-of-window workload check', () => {
+  const described = {
+    sessions: [
+      { backendId: 'a', localChildPid: 11, readerOpen: true },
+      { backendId: 'b', localChildPid: 12, readerOpen: false },
+      { backendId: 'c', localChildPid: 13, readerOpen: true },
+      { backendId: 'd', localChildPid: null, readerOpen: true },
+      { backendId: 'zz', localChildPid: 14, readerOpen: true },
+    ],
+  };
+
+  test('a session counts only while listed, its reader is open and its shell is alive', () => {
+    expect(liveSessionCount(described, ['a', 'b', 'c', 'd'])).toBe(3);
+    expect(liveSessionCount(described, ['a', 'b', 'c', 'd'], (pid) => pid !== 13)).toBe(2);
+    expect(liveSessionCount(null, ['a'])).toBe(0);
+  });
+
+  test('GUI panes still held in session_state.json', () => {
+    expect(guiPanesHeld('{"x":"a","y":"c"}', ['a', 'b', 'c'])).toBe(2);
+    expect(guiPanesHeld(null, ['a'])).toBe(0);
+  });
+
+  test('anything short of what was set up is named; a full workload is empty', () => {
+    const expected = { liveSessions: 4, keeperOwned: 4, guiPanes: 4 };
+    expect(workloadShortfall(expected, { liveSessions: 4, keeperOwned: 4, guiPanes: 4 })).toEqual([]);
+    expect(workloadShortfall(expected, { liveSessions: 3, keeperOwned: 4 })).toEqual(['liveSessions 3/4', 'guiPanes unknown/4']);
+    expect(workloadShortfall({ helperPtys: 4 }, { helperPtys: 0 })).toEqual(['helperPtys 0/4']);
+  });
+});

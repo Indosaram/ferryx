@@ -1,4 +1,4 @@
-import type { BrowserSessionSummary, BrowserState, DirtyState, Worktree, TerminalOutputPayload, TerminalLifecyclePayload } from '@ui/lib/types';
+import type { BrowserSessionSummary, BrowserState, DirtyState, Worktree, TerminalLifecyclePayload } from '@ui/lib/types';
 import { setLocalSplitPersistence } from '@ui/lib/localSplitLifecycle';
 
 // The demo preview has no desktop daemon; register a no-op durable binding persistence handler
@@ -21,15 +21,18 @@ const id = (prefix: string) => `${prefix}-${nextId++}`;
 const argsOf = (args: unknown) => (args && typeof args === 'object' ? args as Record<string, any> : {});
 const prompt = (s: { cwd: string }) => `ferryx on git:${s.cwd === '.' ? 'main' : 'feature/live-demo'} % `;
 
-// Real PTY protocol streams terminal_output payloads as base64 UTF-8; match it.
-function toBase64Utf8(text: string): string {
-  const bytes = new TextEncoder().encode(text);
-  let binary = '';
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return globalThis.btoa(binary);
-}
+// Real PTY output reaches the UI as v1 binary frames on the channel registered by
+// cmd_terminal_output_channel: a 20-byte header, the session id, then the bytes.
+let outputChannel: { send(frame: ArrayBuffer): void } | null = null;
 function emitOutput(sessionId: string, text: string) {
-  emitEvent('terminal_output', { sessionId, data: toBase64Utf8(text) } satisfies TerminalOutputPayload);
+  const name = new TextEncoder().encode(sessionId);
+  const data = new TextEncoder().encode(text);
+  const frame = new Uint8Array(20 + name.byteLength + data.byteLength);
+  frame[0] = 1;
+  new DataView(frame.buffer).setUint16(2, name.byteLength, true);
+  frame.set(name, 20);
+  frame.set(data, 20 + name.byteLength);
+  outputChannel?.send(frame.buffer);
 }
 
 function shell(session: { cwd: string; line: string }, command: string) {
@@ -78,6 +81,8 @@ export async function invoke(command: string, rawArgs?: unknown): Promise<unknow
         },
       };
     }
+    case 'cmd_terminal_output_channel': outputChannel = a.channel; return undefined;
+    case 'cmd_terminal_output_listen': return undefined;
     case 'cmd_terminal_list': return [...sessions].map(([sessionId, s]) => ({ sessionId, worktreePath: s.cwd }));
     case 'cmd_terminal_write': { const s = sessions.get(a.sessionId); if (!s) throw new Error(`Unknown terminal session: ${a.sessionId}`); for (const ch of String(a.data ?? '')) { if (ch === '\n' || ch === '\r') { const output = shell(s, s.line); emitOutput(a.sessionId, output ? `${ch}${output}\r\n${prompt(s)}` : `${ch}${prompt(s)}`); s.line = ''; } else if (ch === '\u007f') { s.line = s.line.slice(0, -1); } else if (ch !== '\b') { s.line += ch; emitOutput(a.sessionId, ch); } } return undefined; }
     case 'cmd_terminal_get_cwd': { const s = sessions.get(a.sessionId); return { cwd: s?.cwd ?? '.' }; }

@@ -1642,6 +1642,7 @@ async fn retained_ssh_agent_state_changes_reach_clients_attached_through_the_suc
     let mut attach = serde_json::to_vec(&DaemonRequest::Attach {
         session_id: "retained-ssh".into(),
         after_sequence: None,
+        control_only: false,
     })
     .unwrap();
     attach.push(b'\n');

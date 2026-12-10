@@ -160,7 +160,15 @@ impl ActionLoop {
         let stamp = now.to_rfc3339();
         let mut owned = Vec::new();
         for item in items {
-            if foreign.iter().any(|key| key == &item.item_key) {
+            // An item the lead already received (or that ran) is closed: listing it again
+            // would hand the lead the same notice and the upsert below would reopen it.
+            let closed: Option<String> = sqlx::query_scalar(
+                "SELECT status FROM action_loop_outcomes WHERE item_key = ? AND status IN ('executed', 'verified')",
+            )
+            .bind(&item.item_key)
+            .fetch_optional(&self.pool)
+            .await?;
+            if closed.is_some() || foreign.iter().any(|key| key == &item.item_key) {
                 sqlx::query(
                     "INSERT INTO action_loop_seen(item_key, seen_at) VALUES(?,?)
                      ON CONFLICT(item_key) DO NOTHING",
@@ -239,7 +247,8 @@ impl ActionLoop {
                     attempts = excluded.attempts,
                     lane_event_id = excluded.lane_event_id,
                     status = 'enqueued',
-                    updated_at = excluded.updated_at",
+                    updated_at = excluded.updated_at
+                 WHERE action_loop_outcomes.status NOT IN ('executed', 'verified')",
             )
             .bind(&item.item_key)
             .bind(event_id)
@@ -642,6 +651,42 @@ async fn requeue_stale(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<Loop
             attempts: attempts + 1,
         })
         .collect())
+}
+
+/// Lane-event delivery reasons that count as the item being handled: the lead's turn (or the
+/// supervisor goal's wake) is the handling. A failed turn is re-injected by the hub resume path,
+/// so the action loop does not requeue it.
+pub const DELIVERED_REASONS: [&str; 2] = ["lead_turn", "supervisor_wake"];
+
+/// Closes the `enqueued` action-loop items carried by `lane_event_ids`, delivered as `reason`:
+/// they become `executed` with detail `delivered: <reason>`, so `requeue_stale` never lists
+/// them again. Any other reason (`jev_skip`, `duplicate`, `misrouted`, ...) leaves them open.
+/// An `inbox_owner` row stays open: `executed` there would claim the owner was told, and only
+/// the owner alert path may say that (see [`record_outcome`]).
+pub async fn close_delivered(
+    pool: &SqlitePool,
+    lane_event_ids: &[i64],
+    reason: &str,
+    stamp: &str,
+) -> Result<u64> {
+    if lane_event_ids.is_empty() || !DELIVERED_REASONS.contains(&reason) {
+        return Ok(0);
+    }
+    let detail = format!("delivered: {reason}");
+    let mut closed = 0;
+    for id in lane_event_ids {
+        closed += sqlx::query(
+            "UPDATE action_loop_outcomes SET status = 'executed', detail = ?, updated_at = ?
+             WHERE lane_event_id = ? AND status = 'enqueued' AND kind <> 'inbox_owner'",
+        )
+        .bind(&detail)
+        .bind(stamp)
+        .bind(id)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    }
+    Ok(closed)
 }
 
 async fn insert_event(

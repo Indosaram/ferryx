@@ -218,7 +218,8 @@ pub(crate) struct Observation {
 /// group held the foreground (or whose group could not be read) on its own: that may be a builtin
 /// or a sourced function (a `read` prompt that reported `blocked`). A reporter that exited before
 /// its bytes were parsed is attributed to the shell's group the same way; what tells it apart is
-/// the foreground the observer sampled last ([`Self::sampled`], every observer tick) before the
+/// the foreground the observer sampled last ([`Self::sampled`], every pass that reads a pane's
+/// marker: while the pane is active, and at each listing) before the
 /// report. When that sample was a group other than the report's own and other than the shell's
 /// (learned from the observer's Shell observations), a child held the terminal and has handed it
 /// back since: the report is taken to be that child's, and a later lone-shell listing (which
@@ -674,18 +675,115 @@ fn pick_agent(
         .map(|agent| (agent.0, agent.3))
 }
 
-/// One process listing shared by every session a tick observes.
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+use self::macos as listing;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use self::linux as listing;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use self::windows as listing;
+
+/// Unix targets without a native listing backend: ownership stays unknown there.
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+mod listing {
+    pub(super) fn sample() -> std::io::Result<Vec<super::Process>> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "no process listing on this platform",
+        ))
+    }
+
+    pub(super) fn command_line(_: u32) -> Option<String> {
+        None
+    }
+
+    pub(super) fn row(_: u32) -> Option<super::Process> {
+        None
+    }
+
+    pub(super) fn pane_tty(_: &std::path::Path) -> Option<u64> {
+        None
+    }
+}
+
+/// One row of a Unix process listing, read from the kernel without forking.
+#[cfg(unix)]
+struct Process {
+    pid: Option<u32>,
+    parent: Option<u32>,
+    pgid: Option<u32>,
+    /// The controlling terminal's device number; `None` for no terminal.
+    tty: Option<u64>,
+    /// The kernel's short command name, the command line's stand-in when that is unreadable.
+    name: String,
+    /// When the process started, in the backend's own unit; with the pid it names one process.
+    started: Option<u64>,
+    /// The full command line, read on first use: a classification only inspects the rows in
+    /// the pane's foreground group or under its shell.
+    command: std::sync::OnceLock<String>,
+}
+
+#[cfg(unix)]
+impl Process {
+    /// The command line, read after the listing. It is kept only when the pid, read again once
+    /// the command line is in hand, is still the process the listing showed: same start time
+    /// (not a reused pid) and same name (no exec since). Otherwise the row would pair the
+    /// listing's group and name with another program's arguments, so it falls back to its name.
+    fn command(&self) -> &str {
+        self.command.get_or_init(|| {
+            self.pid
+                .and_then(|pid| {
+                    let command = listing::command_line(pid)?;
+                    listing::row(pid)
+                        .filter(|now| now.started == self.started && now.name == self.name)?;
+                    Some(command)
+                })
+                .unwrap_or_else(|| self.name.clone())
+        })
+    }
+}
+
+/// One row of the Windows process table.
+#[cfg(windows)]
+#[derive(Clone)]
+struct Process {
+    pid: u32,
+    parent: u32,
+    /// The image name (`pwsh.exe`).
+    name: String,
+    /// The command line, read on first use: only the shell's descendants are inspected.
+    command: std::sync::OnceLock<Option<String>>,
+    /// The Windows logon session; a process in another one cannot have the pane's console.
+    session: Option<u32>,
+    /// Creation time as a UTC FILETIME, `None` when unknown.
+    created: Option<i64>,
+}
+
+#[cfg(windows)]
+impl Process {
+    fn command(&self) -> Option<&str> {
+        self.command
+            .get_or_init(|| listing::command_line(self.pid, self.created))
+            .as_deref()
+    }
+}
+
+/// One process listing shared by every session an observer pass classifies.
 ///
-/// A Windows observation is decided from the whole `Win32_Process` table, and taking that
-/// sample is one `powershell.exe` + `Get-CimInstance` enumeration costing hundreds of
-/// milliseconds. The daemon observes every live session once per tick, so a per-session
-/// sample multiplies that cost by the pane count: capture once, then hand the same snapshot
-/// to every [`observe_with_snapshot`] call in the tick.
+/// The listing is read from the kernel (`sysctl(KERN_PROC_ALL)` on macOS, `/proc` on Linux,
+/// `NtQuerySystemInformation` on Windows), never by forking `ps` or `powershell.exe`. It is
+/// still a walk of the whole process table, so a pass captures it once and hands the same
+/// snapshot to every [`observe_with_snapshot`] call.
 pub(crate) struct ProcessSnapshot {
-    /// On Unix this is one `ps` listing; each session filters it by its own foreground
-    /// process group instead of forking `ps` per session.
+    /// Each Unix session filters it by its own foreground process group; a ConPTY session walks
+    /// its shell's descendants.
     #[cfg(any(unix, windows))]
-    processes: Vec<platform::Process>,
+    processes: Vec<Process>,
 }
 
 /// Capture the process listing one tick's observations share.
@@ -696,7 +794,7 @@ pub(crate) fn capture_process_snapshot() -> std::io::Result<ProcessSnapshot> {
     #[cfg(any(unix, windows))]
     {
         Ok(ProcessSnapshot {
-            processes: platform::sample()?,
+            processes: listing::sample()?,
         })
     }
     #[cfg(not(any(unix, windows)))]
@@ -729,44 +827,6 @@ pub(crate) fn observe_with_snapshot(
 #[cfg(unix)]
 mod platform {
     use super::*;
-    pub(super) struct Process {
-        pid: Option<u32>,
-        parent: Option<u32>,
-        pgid: Option<u32>,
-        /// The controlling terminal as `ps` names it (`pts/3`, `ttys002`; `?` or `??` for none).
-        tty: Option<String>,
-        command: String,
-    }
-
-    /// One `ps` listing for the whole tick. ps is available on both macOS and Linux. Do not
-    /// assume /proc exists. Both name the controlling terminal by its path below `/dev`.
-    pub(super) fn sample() -> std::io::Result<Vec<Process>> {
-        let output = std::process::Command::new("ps")
-            .args(["-axo", "pid=,ppid=,pgid=,tty=,args="])
-            .output()?;
-        if !output.status.success() {
-            return Err(std::io::Error::other("foreground process snapshot failed"));
-        }
-        let text = String::from_utf8_lossy(&output.stdout);
-        Ok(text
-            .lines()
-            .map(|line| {
-                let mut fields = line.split_whitespace();
-                let pid = fields.next().and_then(|s| s.parse::<u32>().ok());
-                let parent = fields.next().and_then(|s| s.parse::<u32>().ok());
-                let pgid = fields.next().and_then(|s| s.parse::<u32>().ok());
-                let tty = fields.next().map(str::to_string);
-                let command = fields.collect::<Vec<_>>().join(" ");
-                Process {
-                    pid,
-                    parent,
-                    pgid,
-                    tty,
-                    command,
-                }
-            })
-            .collect())
-    }
 
     pub(super) fn observe_with_snapshot(
         session: &PtySession,
@@ -779,11 +839,10 @@ mod platform {
         let Some(group) = session.foreground_process_group()? else {
             return Ok(None);
         };
-        let tty = session.slave_tty_name();
-        let tty = tty
+        let tty = session
+            .slave_tty_name()
             .as_deref()
-            .and_then(|path| path.to_str())
-            .and_then(|path| path.strip_prefix("/dev/"));
+            .and_then(listing::pane_tty);
         let observed = classify(&snapshot.processes, shell, group, tty);
         // Ownership can change while this session is classified. A mixed snapshot is
         // unknown, not an Other edge that would erase the observed agent.
@@ -794,12 +853,12 @@ mod platform {
     }
 
     /// Classifies the pane whose shell is `shell`, whose foreground group is `group` and whose
-    /// terminal `ps` names `tty`.
+    /// terminal is the device `tty`.
     fn classify(
         processes: &[Process],
         shell: u32,
         group: u32,
-        tty: Option<&str>,
+        tty: Option<u64>,
     ) -> Option<Observation> {
         let mut shell_foreground = false;
         // The foreground group always has a member; a shared listing taken before the group
@@ -814,19 +873,18 @@ mod platform {
         // Every agent process the pane holds: (pid, parent, in the foreground group, name).
         let mut agents = Vec::new();
         for process in processes {
-            let (pid, parent, pgid, command) =
-                (process.pid, process.parent, process.pgid, process.command.as_str());
+            let (pid, parent, pgid) = (process.pid, process.parent, process.pgid);
             group_listed |= pgid == Some(group);
-            let on_pane = tty.is_some_and(|tty| process.tty.as_deref() == Some(tty));
+            let on_pane = tty.is_some() && process.tty == tty;
             accompanied |= pid != Some(shell)
                 && (parent == Some(shell) || pgid == Some(group) || on_pane);
             // A suspended/background agent is still alive: do not call shell ownership exit.
             if pgid == Some(group) || parent == Some(shell) {
-                if let Some(name) = agent_identity(command) {
+                if let Some(name) = agent_identity(process.command()) {
                     agents.push((pid, parent, pgid == Some(group), name));
                 }
             }
-            if pid == Some(shell) && pgid == Some(group) && is_shell(command) {
+            if pid == Some(shell) && pgid == Some(group) && is_shell(process.command()) {
                 shell_foreground = true;
             }
         }
@@ -860,13 +918,20 @@ mod platform {
     mod tests {
         use super::*;
 
-        fn row(pid: u32, parent: u32, pgid: u32, tty: &str, command: &str) -> Process {
+        /// pts/3, pts/9 and a macOS ttys002, as device numbers.
+        const PTS3: u64 = 0x8803;
+        const PTS9: u64 = 0x8809;
+        const TTYS002: u64 = 0x1000002;
+
+        fn row(pid: u32, parent: u32, pgid: u32, tty: Option<u64>, command: &str) -> Process {
             Process {
                 pid: Some(pid),
                 parent: Some(parent),
                 pgid: Some(pgid),
-                tty: Some(tty.to_string()),
-                command: command.to_string(),
+                tty,
+                name: String::new(),
+                started: None,
+                command: std::sync::OnceLock::from(command.to_string()),
             }
         }
 
@@ -878,31 +943,33 @@ mod platform {
                     shell_alone: alone,
                 })
             };
-            let pane = Some("pts/3");
-            let prompt = [row(1, 0, 1, "?", "launchd"), row(100, 1, 100, "pts/3", "-bash")];
+            let pane = Some(PTS3);
+            let prompt = [row(1, 0, 1, None, "launchd"), row(100, 1, 100, pane, "-bash")];
             assert_eq!(classify(&prompt, 100, 100, pane), shell(true));
             // A pane whose terminal is unknown cannot prove anything absent.
             assert_eq!(classify(&prompt, 100, 100, None), shell(false));
             // A background job (its own group) is a live child: whatever reported may be it.
-            let job = [row(100, 1, 100, "pts/3", "-bash"), row(300, 100, 300, "pts/3", "sleep")];
+            let job = [row(100, 1, 100, pane, "-bash"), row(300, 100, 300, pane, "sleep")];
             assert_eq!(classify(&job, 100, 100, pane), shell(false));
             // A child that has not taken its own group yet, or a zombie not reaped yet.
-            let forked = [row(100, 1, 100, "pts/3", "-bash"), row(301, 100, 100, "pts/3", "bash")];
+            let forked = [row(100, 1, 100, pane, "-bash"), row(301, 100, 100, pane, "bash")];
             assert_eq!(classify(&forked, 100, 100, pane), shell(false));
             // A row whose pid did not parse is not evidence of absence.
             let unreadable = [
-                row(100, 1, 100, "pts/3", "-bash"),
+                row(100, 1, 100, pane, "-bash"),
                 Process {
                     pid: None,
                     parent: Some(100),
                     pgid: Some(302),
                     tty: None,
-                    command: String::new(),
+                    name: String::new(),
+                    started: None,
+                    command: std::sync::OnceLock::new(),
                 },
             ];
             assert_eq!(classify(&unreadable, 100, 100, pane), shell(false));
             // Another program in front is never alone, and a listing without the group is unknown.
-            let other = [row(100, 1, 100, "pts/3", "-bash"), row(400, 100, 400, "pts/3", "vim")];
+            let other = [row(100, 1, 100, pane, "-bash"), row(400, 100, 400, pane, "vim")];
             assert_eq!(
                 classify(&other, 100, 400, pane),
                 Some(Observation {
@@ -919,17 +986,17 @@ mod platform {
         /// report must survive a refresh that otherwise finds the shell alone.
         #[test]
         fn a_detached_writer_on_the_pane_terminal_keeps_the_shell_accompanied() {
-            for pane in ["pts/3", "ttys002"] {
+            for pane in [PTS3, TTYS002] {
                 let mut rows = vec![
-                    row(1, 0, 1, "?", "init"),
-                    row(100, 1, 100, pane, "-bash"),
+                    row(1, 0, 1, None, "init"),
+                    row(100, 1, 100, Some(pane), "-bash"),
                     // Another pane's process and a daemon without a terminal are no company.
-                    row(200, 1, 200, "pts/9", "vim"),
-                    row(201, 1, 201, "??", "sshd"),
+                    row(200, 1, 200, Some(PTS9), "vim"),
+                    row(201, 1, 201, None, "sshd"),
                 ];
                 let observed = classify(&rows, 100, 100, Some(pane)).expect("shell in front");
-                assert!(observed.shell_alone, "{pane}: nothing else is on the pane");
-                rows.push(row(500, 1, 500, pane, "reporter --watch"));
+                assert!(observed.shell_alone, "{pane:#x}: nothing else is on the pane");
+                rows.push(row(500, 1, 500, Some(pane), "reporter --watch"));
                 let observed = classify(&rows, 100, 100, Some(pane)).expect("shell in front");
                 assert_eq!(
                     observed,
@@ -937,9 +1004,51 @@ mod platform {
                         foreground: Foreground::Shell,
                         shell_alone: false,
                     },
-                    "{pane}: the reparented writer is still on the pane"
+                    "{pane:#x}: the reparented writer is still on the pane"
                 );
             }
+        }
+
+        /// A row whose command line cannot be read is classified by its kernel name, as `ps`
+        /// showed it.
+        #[test]
+        fn an_unreadable_command_line_falls_back_to_the_process_name() {
+            let unreadable = Process {
+                // No live process has this pid, so its command line is unreadable.
+                pid: Some(u32::MAX),
+                parent: Some(100),
+                pgid: Some(400),
+                tty: Some(PTS3),
+                name: "claude".to_string(),
+                started: None,
+                command: std::sync::OnceLock::new(),
+            };
+            assert_eq!(unreadable.command(), "claude");
+        }
+
+        /// The command line is read after the listing. When the pid no longer names the listed
+        /// process (reused: another start time; exec'd since: another name), its command line
+        /// belongs to another program and the row keeps its listed name instead.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[test]
+        fn a_command_line_is_used_only_while_the_pid_is_still_the_listed_process() {
+            let listed = |name: &str, started: Option<u64>| Process {
+                pid: Some(std::process::id()),
+                parent: None,
+                pgid: None,
+                tty: None,
+                name: name.to_string(),
+                started,
+                command: std::sync::OnceLock::new(),
+            };
+            let own = listing::row(std::process::id()).expect("this process is listed");
+            assert!(own.started.is_some(), "the listing records a start time");
+            let current = listed(&own.name, own.started);
+            assert_ne!(current.command(), own.name, "the live command line is read");
+            let reused = listed(&own.name, own.started.map(|started| started + 1));
+            assert_eq!(reused.command(), own.name);
+            let execed = listed("sh", own.started);
+            assert_eq!(execed.command(), "sh");
         }
     }
 }
@@ -947,44 +1056,6 @@ mod platform {
 #[cfg(windows)]
 mod platform {
     use super::*;
-    #[derive(Clone, serde::Deserialize)]
-    pub(super) struct Process {
-        #[serde(rename = "ProcessId")]
-        pid: u32,
-        #[serde(rename = "ParentProcessId")]
-        parent: u32,
-        #[serde(rename = "Name")]
-        name: String,
-        #[serde(rename = "CommandLine")]
-        command: Option<String>,
-        /// The Windows logon session; a process in another one cannot have the pane's console.
-        #[serde(rename = "SessionId")]
-        session: Option<u32>,
-        /// Creation time as a UTC FILETIME, `None` when Windows did not report one.
-        #[serde(rename = "Created")]
-        created: Option<i64>,
-    }
-
-    /// The `Win32_Process` columns [`Process`] reads. `CreationDate` goes out as a FILETIME so
-    /// the JSON carries a plain integer whatever the PowerShell version.
-    const LISTING: &str = concat!(
-        "ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_Process -ErrorAction Stop",
-        " | Select-Object ProcessId,ParentProcessId,Name,CommandLine,SessionId,",
-        "@{n='Created';e={if ($_.CreationDate) { $_.CreationDate.ToFileTimeUtc() }}})"
-    );
-
-    /// The complete `Win32_Process` listing. ConPTY has no tcgetpgrp, so ownership is decided
-    /// from the whole process table; taking that sample is one `powershell.exe` launch, which
-    /// is why a tick takes it once and shares it with every session it observes.
-    pub(super) fn sample() -> std::io::Result<Vec<Process>> {
-        let output = crate::util::no_window_command("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", LISTING])
-            .output()?;
-        if !output.status.success() {
-            return Err(std::io::Error::other("ConPTY process snapshot failed"));
-        }
-        serde_json::from_slice(&output.stdout).map_err(std::io::Error::other)
-    }
 
     pub(super) fn observe_with_snapshot(
         session: &PtySession,
@@ -1023,10 +1094,11 @@ mod platform {
     /// Limit: a pane stops counting another pane's orphan only when a listing showed that
     /// process itself inside the other pane's shell tree (a parent seen there is not enough:
     /// parent pids are reused). A launcher that starts its app and exits between two listings
-    /// (the idle refresh is 2s on Windows) leaves an orphan no listing ever tied to a pane, even
-    /// when the launcher itself was listed. Every pane whose shell started before it must keep
-    /// counting it as company for as long as it lives: it may be the writer of that pane's
-    /// pending report, and nothing in `Win32_Process` tells which console it holds. Such a
+    /// (they follow pane activity, at most one per 2s per pane) leaves an orphan no listing
+    /// ever tied to a pane, even when the launcher itself was listed. Every pane whose shell
+    /// started before it must keep counting it as company for as long as it lives: it may be
+    /// the writer of that pane's pending report, and nothing in the process table tells which
+    /// console it holds. Such a
     /// report is then released only by a prompt start, a clear or a newer report.
     #[derive(Default)]
     struct Lineage {
@@ -1248,7 +1320,7 @@ mod platform {
             .filter(|p| p.pid != shell && descendants.contains(&p.pid))
             .find_map(|p| {
                 agent_identity(&p.name)
-                    .or_else(|| p.command.as_deref().and_then(agent_identity))
+                    .or_else(|| p.command().and_then(agent_identity))
                     .map(|name| (p.pid, name))
             });
         // The shell with no descendant at all owns the foreground. It is alone only when no
@@ -1312,7 +1384,7 @@ mod platform {
                 pid,
                 parent,
                 name: name.to_string(),
-                command: None,
+                command: std::sync::OnceLock::from(None),
                 session: Some(1),
                 created: Some(created),
             }
@@ -2515,5 +2587,92 @@ mod tests {
         manager.close_session(&shell_id).await.unwrap();
         drop((agent_output, shell_output));
         drop(directory);
+    }
+
+    /// The native listing resolves the program a pane runs in front, without forking `ps`:
+    /// `sleep 30` started from the pane's shell is listed as the leader of the pane's
+    /// foreground group, under the shell, on the pane's terminal, with its full command line.
+    /// Once it is interrupted the same pane classifies as its shell again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_native_listing_resolves_a_foreground_sleep_under_a_pty() {
+        use portable_pty::CommandBuilder;
+        use std::sync::Arc;
+        let manager = crate::terminal::PtyManager::new();
+        let mut command = CommandBuilder::new("/bin/bash");
+        command.args(["--noprofile", "--norc", "-i"]);
+        let (id, mut output) = manager.spawn(command, 80, 24).unwrap();
+        let session = manager.get_session(&id).unwrap();
+        let shell = session.pid().expect("shell pid");
+        session
+            .write_input(b"stty -echo; PS1='SHELL_''READY>'\n")
+            .unwrap();
+        output_until(&mut output, "SHELL_READY>").await;
+        // The job prints its marker and then execs sleep in the same process, which already
+        // leads the pane's foreground group. The marker is quoted for `sh`: a bare `>` would be
+        // a redirection, and split so no echo of the command line can match it.
+        session
+            .write_input(b"/bin/sh -c 'printf \"SLEEP_\"\"GO>\"; exec sleep 30'\n")
+            .unwrap();
+        output_until(&mut output, "SLEEP_GO>").await;
+        let group = session.foreground_process_group().unwrap().expect("group");
+        assert_ne!(group, shell, "the job owns the pane");
+        let pane = session
+            .slave_tty_name()
+            .as_deref()
+            .and_then(listing::pane_tty)
+            .expect("pane terminal");
+        // The exec follows the marker by microseconds: re-list until it has happened. Each pass
+        // is a fresh listing, so this waits for the state itself, bounded. The wait reads only
+        // what the listing itself recorded: the command line is read later and must not decide
+        // which listing is used.
+        let snapshot = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let snapshot = crate::ipc::run_blocking(|| Ok(capture_process_snapshot().unwrap()))
+                    .await
+                    .unwrap();
+                let execed = snapshot
+                    .processes
+                    .iter()
+                    .any(|row| row.pid == Some(group) && row.name == "sleep");
+                if execed {
+                    return snapshot;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("sleep leads the foreground group");
+        let leader = snapshot
+            .processes
+            .iter()
+            .find(|row| row.pid == Some(group))
+            .unwrap();
+        assert_eq!(leader.parent, Some(shell));
+        assert_eq!(leader.pgid, Some(group));
+        assert_eq!(leader.tty, Some(pane));
+        assert_eq!(leader.name, "sleep");
+        assert_eq!(leader.command(), "sleep 30");
+        let observed = {
+            let session = Arc::clone(&session);
+            crate::ipc::run_blocking(move || Ok(inspect_with_snapshot(&session, &snapshot).unwrap()))
+                .await
+                .unwrap()
+        };
+        assert_eq!(observed, Some(Foreground::Other));
+
+        // The child exits: the pane falls back to its shell.
+        session.write_input(b"\x03").unwrap();
+        output_until(&mut output, "SHELL_READY>").await;
+        let observed = {
+            let session = Arc::clone(&session);
+            crate::ipc::run_blocking(move || Ok(inspect(&session).unwrap()))
+                .await
+                .unwrap()
+        };
+        assert_eq!(observed, Some(Foreground::Shell));
+        session.write_input(b"exit\n").unwrap();
+        manager.close_session(&id).await.unwrap();
+        drop(output);
     }
 }

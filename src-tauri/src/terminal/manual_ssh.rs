@@ -153,6 +153,25 @@ pub fn parse_cmdline(buffer: &[u8]) -> Option<Vec<String>> {
     trimmed.split(|b| *b == 0).map(|p| String::from_utf8(p.to_vec()).ok()).collect()
 }
 
+/// A macOS process's exec path and argv (`KERN_PROCARGS2`), `None` when it is unreadable
+/// (another user's process, a zombie, or one that exited).
+#[cfg(target_os = "macos")]
+pub(crate) fn procargs(pid: libc::pid_t) -> Option<(String, Vec<String>)> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    let mut len: libc::size_t = 0;
+    let ok = unsafe { libc::sysctl(mib.as_mut_ptr(), 3, std::ptr::null_mut(), &mut len, std::ptr::null_mut(), 0) };
+    if ok != 0 || len == 0 {
+        return None;
+    }
+    let mut buffer = vec![0u8; len];
+    let ok = unsafe { libc::sysctl(mib.as_mut_ptr(), 3, buffer.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) };
+    if ok != 0 {
+        return None;
+    }
+    buffer.truncate(len);
+    parse_procargs2(&buffer)
+}
+
 /// Inspects one local daemon PTY. `Ok(None)` means a normal local foreground.
 pub fn detect(session: &super::PtySession) -> Result<Option<ManualSshProcess>, DetectError> {
     platform::detect(session)
@@ -245,23 +264,6 @@ mod platform {
         }
         buffer.truncate(len as usize);
         String::from_utf8(buffer).ok()
-    }
-
-    #[cfg(target_os = "macos")]
-    fn procargs(pid: libc::pid_t) -> Option<(String, Vec<String>)> {
-        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
-        let mut len: libc::size_t = 0;
-        let ok = unsafe { libc::sysctl(mib.as_mut_ptr(), 3, std::ptr::null_mut(), &mut len, std::ptr::null_mut(), 0) };
-        if ok != 0 || len == 0 {
-            return None;
-        }
-        let mut buffer = vec![0u8; len];
-        let ok = unsafe { libc::sysctl(mib.as_mut_ptr(), 3, buffer.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) };
-        if ok != 0 {
-            return None;
-        }
-        buffer.truncate(len);
-        parse_procargs2(&buffer)
     }
 }
 

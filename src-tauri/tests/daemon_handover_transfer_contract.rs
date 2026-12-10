@@ -223,6 +223,7 @@ impl TestAttachStream {
         let req = DaemonRequest::Attach {
             session_id: session_id.to_string(),
             after_sequence,
+            control_only: false,
         };
         let mut req_json = serde_json::to_string(&req)?;
         req_json.push('\n');
@@ -837,7 +838,7 @@ async fn a_session_exported_to_a_slow_successor_survives_and_returns_on_abort() 
     // like a successor that has not adopted yet.
     let _held_exports = exports;
 
-    // 6. Observation window of 4s: at least LIFECYCLE_POLL_INTERVAL (250ms) + TERM_GRACE (1s) + KILL_REAP (1s) + margin.
+    // 6. Observation window of 4s: at least EXIT_FALLBACK_POLL_INTERVAL (1s) + TERM_GRACE (1s) + KILL_REAP (1s) + margin.
     // The observation window is legitimate here because the behaviour under test is a periodic watcher;
     // if D1 erroneously considered the exported session's reader finished, the watcher would close it and
     // kill the child with SIGTERM/SIGKILL within 1-2s.

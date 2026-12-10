@@ -110,6 +110,15 @@ pub fn install_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
+/// Async worker threads of the long-lived daemon and GUI runtimes.
+///
+/// Tokio defaults to one worker per core (16 on a 16-core Mac), but both processes spend nearly all
+/// their time waiting on sockets and send blocking work to the separate blocking pool
+/// (`ipc::run_blocking`), so four workers serve the same load with a quarter of the threads.
+pub(crate) fn runtime_worker_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |cores| cores.get()).min(4)
+}
+
 /// Raises the soft descriptor limit before a test binary reaches `main`.
 ///
 /// `cargo test --lib` links this library into an executable whose `main` belongs to libtest, not
@@ -1801,6 +1810,20 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
                 }
                 _ => {}
             }
+            // The GUI watchdog paces its heartbeat by window visibility and focus.
+            if window_registry::is_app_window_label(window.label())
+                && matches!(
+                    event,
+                    tauri::WindowEvent::Focused(_)
+                        | tauri::WindowEvent::Moved(_)
+                        | tauri::WindowEvent::Resized(_)
+                        | tauri::WindowEvent::Destroyed
+                )
+            {
+                if let Some(watchdog) = window.try_state::<crate::watchdog::WatchdogHandle>() {
+                    watchdog.observe_windows(window.app_handle());
+                }
+            }
             // A move, resize or scale change may land the window on another monitor.
             if matches!(
                 event,
@@ -2152,6 +2175,7 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         crate::ipc::updater::cmd_updater_install,
         cmd_switch_debug_log,
         cmd_terminal_output_channel,
+        cmd_terminal_output_listen,
         cmd_terminal_spawn,
         cmd_terminal_spawn_operation,
         cmd_terminal_spawn_batch,
@@ -3729,6 +3753,18 @@ pub fn run() {
         }
         context
     };
+    // Tauri otherwise builds a default runtime with one worker per core on first use. `set` must
+    // come before anything touches `tauri::async_runtime` (it panics once a runtime exists), and
+    // the runtime must never be dropped: like Tauri's own static default it lives for the process,
+    // since dropping a runtime waits for every blocking task still running (dialogs, git).
+    let runtime: &'static tokio::runtime::Runtime = Box::leak(Box::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(runtime_worker_threads())
+            .enable_all()
+            .build()
+            .expect("error while building the app's async runtime"),
+    ));
+    tauri::async_runtime::set(runtime.handle().clone());
     create_app(tauri::Builder::default())
         .build(context)
         .expect("error while building tauri application")
