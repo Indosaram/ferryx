@@ -4607,7 +4607,7 @@ mod tests {
             assert!(reader.read_line(&mut line).await.unwrap() > 0);
             assert!(matches!(
                 serde_json::from_str::<crate::daemon::DaemonRequest>(&line).unwrap(),
-                crate::daemon::DaemonRequest::Attach { session_id: id, after_sequence: None }
+                crate::daemon::DaemonRequest::Attach { session_id: id, after_sequence: None, .. }
                     if id == session_id
             ));
             let err_resp = serde_json::to_string(&crate::daemon::DaemonResponse::Error {

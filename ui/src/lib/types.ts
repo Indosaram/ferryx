@@ -835,13 +835,6 @@ export type ActiveAgent = {
   sessionId: string;
 };
 
-export type TerminalOutputPayload = {
-  sessionId: string;
-  data: string;
-  sequence?: string | null;
-  daemonEpoch?: string | null;
-};
-
 export type TerminalReplayGap = {
   requestedAfterSequence: string;
   availableFromSequence: string;

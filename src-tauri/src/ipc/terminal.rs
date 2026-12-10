@@ -16,7 +16,6 @@ use tauri::ipc::{Channel, Response};
 #[cfg(feature = "desktop")]
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
-pub const TERMINAL_OUTPUT_EVENT: &str = "terminal_output";
 pub const TERMINAL_LIFECYCLE_EVENT: &str = "terminal_lifecycle";
 
 const BATCH_FLUSH_INTERVAL: Duration = Duration::from_millis(10);
@@ -191,6 +190,41 @@ struct PumpHandle {
     token: PumpToken,
     task: tokio::task::JoinHandle<()>,
     stream_task: tokio::task::JoinHandle<()>,
+    /// The daemon was asked for a control-only stream: exit, status, gaps and agent state, no bytes.
+    #[cfg(feature = "desktop")]
+    control_only: bool,
+    /// History end the attach answered with. A control-only stream never advances past it, so it
+    /// is the cursor an output listener resumes from when the pump switches to carrying bytes.
+    #[cfg(feature = "desktop")]
+    resume_after: Option<u64>,
+}
+
+/// Sessions a JS output listener consumes (compatibility panes, transports). Only these get a
+/// byte-carrying managed pump; a native pane renders from its own surface attach, so its managed
+/// pump only delivers exit, status and gap events.
+#[cfg(feature = "desktop")]
+static OUTPUT_LISTENERS: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+
+#[cfg(feature = "desktop")]
+fn session_wants_output(session_id: &str) -> bool {
+    OUTPUT_LISTENERS.lock().as_ref().is_some_and(|set| set.contains(session_id))
+}
+
+/// The running managed pump's mode and resume cursor, if the session has one.
+#[cfg(feature = "desktop")]
+fn managed_pump_mode(session_id: &str) -> Option<(bool, Option<u64>)> {
+    ACTIVE_PUMPS
+        .lock()
+        .as_ref()
+        .and_then(|map| map.get(session_id))
+        .map(|pump| (pump.control_only, pump.resume_after))
+}
+
+/// Whether the managed pump for this session should ask the daemon for a control-only stream.
+/// A daemon without [`crate::daemon::protocol::CONTROL_STREAM_CAPABILITY`] keeps the byte pump.
+#[cfg(feature = "desktop")]
+async fn managed_pump_control_only(daemon_client: &DaemonClient, session_id: &str) -> bool {
+    !session_wants_output(session_id) && daemon_client.supports_control_stream().await
 }
 
 static ACTIVE_PUMPS: Mutex<Option<HashMap<String, PumpHandle>>> = Mutex::new(None);
@@ -252,14 +286,89 @@ pub fn start_managed_pump<R: Runtime>(
     session_id: String,
     app_handle: AppHandle<R>,
     attachment: DaemonAttachment,
+    control_only: bool,
 ) {
     let token = reserve_managed_pump(&session_id);
-    start_managed_pump_token(session_id, app_handle, attachment, token);
+    start_managed_pump_token(session_id, app_handle, attachment, token, control_only);
+}
+
+/// Brings the session's managed pump in line with its output listeners: a byte-carrying stream
+/// while a JS listener consumes output, a control-only stream otherwise. A session without a pump
+/// is left alone; its next attach picks the mode. On failure the current pump keeps running.
+#[cfg(feature = "desktop")]
+async fn reconcile_managed_pump<R: Runtime>(
+    app: &AppHandle<R>,
+    daemon_client: &DaemonClient,
+    session_id: &str,
+) -> Result<(), IpcError> {
+    let wants_output = session_wants_output(session_id);
+    let Some((control_only, resume_after)) = managed_pump_mode(session_id) else {
+        return Ok(());
+    };
+    if wants_output != control_only {
+        return Ok(());
+    }
+    if !wants_output && !daemon_client.supports_control_stream().await {
+        return Ok(());
+    }
+    let attachment = daemon_client
+        .attach_stream(session_id, if wants_output { resume_after } else { None }, !wants_output)
+        .await?;
+    let token = reserve_managed_pump(session_id);
+    if wants_output {
+        // The control-only stream never delivered the bytes after `resume_after`; hand them to the
+        // listener before the live stream continues from the end of this history.
+        let epoch = attachment.epoch;
+        if let Some(gap) = attachment.gap.as_ref() {
+            emit_terminal_replay_gap(
+                session_id,
+                TerminalReplayGapParams {
+                    requested_after_sequence: gap.requested_after_sequence,
+                    available_from_sequence: gap.available_from_sequence,
+                    start_sequence: attachment.start_sequence,
+                    end_sequence: attachment.end_sequence,
+                    history: &attachment.history,
+                },
+                Some(&epoch.to_string()),
+            );
+        } else {
+            let mut history = attachment.history.to_vec();
+            flush_terminal_output(session_id, &mut history, attachment.end_sequence, Some(epoch));
+        }
+    }
+    start_managed_pump_token(session_id.to_owned(), app.clone(), attachment, token, !wants_output);
+    Ok(())
+}
+
+/// Registers whether a JS output listener consumes this session's bytes and switches its managed
+/// pump between a byte-carrying and a control-only daemon stream accordingly.
+#[cfg(feature = "desktop")]
+#[tauri::command]
+pub async fn cmd_terminal_output_listen<R: Runtime>(
+    app: AppHandle<R>,
+    daemon_client: State<'_, Arc<DaemonClient>>,
+    session_id: String,
+    listening: bool,
+) -> Result<(), IpcError> {
+    {
+        let mut listeners = OUTPUT_LISTENERS.lock();
+        let set = listeners.get_or_insert_with(Default::default);
+        if listening {
+            set.insert(session_id.clone());
+        } else {
+            set.remove(&session_id);
+        }
+    }
+    reconcile_managed_pump(&app, &daemon_client, &session_id).await
 }
 
 #[cfg(feature = "desktop")]
 pub fn start_managed_pump_token<R: Runtime>(
-    session_id: String, app_handle: AppHandle<R>, attachment: DaemonAttachment, token: PumpToken,
+    session_id: String,
+    app_handle: AppHandle<R>,
+    attachment: DaemonAttachment,
+    token: PumpToken,
+    control_only: bool,
 ) {
     let mut guard = ACTIVE_PUMPS.lock();
     let bindings = PUMP_BINDINGS.lock();
@@ -278,6 +387,7 @@ pub fn start_managed_pump_token<R: Runtime>(
 
     let stream_task = attachment.stream_task;
     let epoch = attachment.epoch;
+    let resume_after = attachment.end_sequence;
     let mut messages = attachment.messages;
     let session_id_clone = session_id.clone();
     let app = app_handle.clone();
@@ -303,7 +413,6 @@ pub fn start_managed_pump_token<R: Runtime>(
                             return;
                         }
                         flush_terminal_output(
-                            &app,
                             &session_id_clone,
                             &mut buffer,
                             last_seq.take(),
@@ -354,14 +463,12 @@ pub fn start_managed_pump_token<R: Runtime>(
                                 ..
                             }) => {
                                 flush_terminal_output(
-                                    &app,
                                     &session_id_clone,
                                     &mut buffer,
                                     last_seq.take(),
                                     Some(epoch),
                                 );
                                 emit_terminal_replay_gap(
-                                    &app,
                                     &session_id_clone,
                                     TerminalReplayGapParams {
                                         requested_after_sequence, available_from_sequence, start_sequence, end_sequence, history: &history,
@@ -375,14 +482,12 @@ pub fn start_managed_pump_token<R: Runtime>(
                                 ..
                             }) => {
                                 flush_terminal_output(
-                                    &app,
                                     &session_id_clone,
                                     &mut buffer,
                                     last_seq.take(),
                                     Some(epoch),
                                 );
                                 emit_terminal_replay_gap(
-                                    &app,
                                     &session_id_clone,
                                     TerminalReplayGapParams {
                                         requested_after_sequence, available_from_sequence, start_sequence: None, end_sequence: None, history: &[],
@@ -406,7 +511,6 @@ pub fn start_managed_pump_token<R: Runtime>(
                             | Ok(DaemonStreamMessage::Mail { .. }) => {}
                             Ok(DaemonStreamMessage::Exit { exit_code, incarnation, .. }) => {
                                 flush_terminal_output(
-                                    &app,
                                     &session_id_clone,
                                     &mut buffer,
                                     last_seq.take(),
@@ -426,7 +530,6 @@ pub fn start_managed_pump_token<R: Runtime>(
                     }
                     if buffer.len() >= BATCH_MAX_BYTES {
                         flush_terminal_output(
-                            &app,
                             &session_id_clone,
                             &mut buffer,
                             last_seq.take(),
@@ -443,14 +546,12 @@ pub fn start_managed_pump_token<R: Runtime>(
                     ..
                 }) => {
                     flush_terminal_output(
-                        &app,
                         &session_id_clone,
                         &mut buffer,
                         last_seq.take(),
                         Some(epoch),
                     );
                     emit_terminal_replay_gap(
-                        &app,
                         &session_id_clone,
                         TerminalReplayGapParams {
                             requested_after_sequence, available_from_sequence, start_sequence, end_sequence, history: &history,
@@ -464,14 +565,12 @@ pub fn start_managed_pump_token<R: Runtime>(
                     ..
                 }) => {
                     flush_terminal_output(
-                        &app,
                         &session_id_clone,
                         &mut buffer,
                         last_seq.take(),
                         Some(epoch),
                     );
                     emit_terminal_replay_gap(
-                        &app,
                         &session_id_clone,
                         TerminalReplayGapParams {
                             requested_after_sequence, available_from_sequence, start_sequence: None, end_sequence: None, history: &[],
@@ -495,7 +594,6 @@ pub fn start_managed_pump_token<R: Runtime>(
                 | Some(DaemonStreamMessage::Mail { .. }) => {}
                 Some(DaemonStreamMessage::Exit { exit_code, incarnation, .. }) => {
                     flush_terminal_output(
-                        &app,
                         &session_id_clone,
                         &mut buffer,
                         last_seq.take(),
@@ -521,7 +619,6 @@ pub fn start_managed_pump_token<R: Runtime>(
         }
         if !buffer.is_empty() {
             flush_terminal_output(
-                &app,
                 &session_id_clone,
                 &mut buffer,
                 last_seq.take(),
@@ -543,7 +640,7 @@ pub fn start_managed_pump_token<R: Runtime>(
         drop(messages);
     });
 
-    map.insert(session_id, PumpHandle { token, task, stream_task });
+    map.insert(session_id, PumpHandle { token, task, stream_task, control_only, resume_after });
 }
 
 /// Physical cell size from the native font manager, used by the frontend to derive the initial
@@ -639,33 +736,6 @@ pub struct TerminalSessionSummary {
 #[serde(rename_all = "camelCase")]
 pub struct TerminalCwdResponse {
     pub cwd: PathBuf,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum TerminalOutputKind {
-    Output,
-    ReplayGap,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TerminalOutputPayload {
-    pub session_id: String,
-    pub kind: TerminalOutputKind,
-    pub data: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sequence: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub daemon_epoch: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub requested_after_sequence: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub available_from_sequence: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub start_sequence: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub end_sequence: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -793,8 +863,7 @@ pub fn cmd_terminal_output_channel(channel: Channel<Response>) {
 }
 
 #[cfg(feature = "desktop")]
-fn flush_terminal_output<R: Runtime>(
-    app: &AppHandle<R>,
+fn flush_terminal_output(
     session_id: &str,
     buffer: &mut Vec<u8>,
     sequence: Option<u64>,
@@ -838,28 +907,13 @@ fn flush_terminal_output<R: Runtime>(
         }
     }
 
-    // Compatibility/failure fallback. Normal desktop runtime registers the raw-byte channel
-    // before terminals are attached, so large stdout does not take this JSON/base64 path.
-    let payload = TerminalOutputPayload {
-        session_id: session_id.to_string(),
-        kind: TerminalOutputKind::Output,
-        data: STANDARD.encode(&buffer),
-        sequence: sequence.map(|s| s.to_string()),
-        daemon_epoch: daemon_epoch.map(|s| s.to_string()),
-        requested_after_sequence: None,
-        available_from_sequence: None,
-        start_sequence: None,
-        end_sequence: None,
-    };
+    // Bytes only reach JS through the registered binary channel. A session is streamed here only
+    // while a JS listener asked for its output (`cmd_terminal_output_listen`), and that listener
+    // registers the channel first, so a missing channel means nobody can consume these bytes.
     buffer.clear();
     shrink_oversized_buffer(buffer);
     crate::terminal::metrics::clear_pending_batch_read(session_id);
-    if let Err(error) = app.emit(TERMINAL_OUTPUT_EVENT, payload) {
-        tracing::debug!("Failed to emit terminal output event: {error}");
-        false
-    } else {
-        true
-    }
+    false
 }
 
 #[cfg(feature = "desktop")]
@@ -872,8 +926,7 @@ struct TerminalReplayGapParams<'a> {
 }
 
 #[cfg(feature = "desktop")]
-fn emit_terminal_replay_gap<R: Runtime>(
-    app: &AppHandle<R>,
+fn emit_terminal_replay_gap(
     session_id: &str,
     gap: TerminalReplayGapParams<'_>,
     daemon_epoch: Option<&str>,
@@ -914,23 +967,8 @@ fn emit_terminal_replay_gap<R: Runtime>(
         }
     }
 
-    let payload = TerminalOutputPayload {
-        session_id: session_id.to_string(),
-        kind: TerminalOutputKind::ReplayGap,
-        data: STANDARD.encode(history),
-        sequence: end_sequence.map(|s| s.to_string()),
-        daemon_epoch: daemon_epoch.map(|s| s.to_string()),
-        requested_after_sequence: Some(requested_after_sequence.to_string()),
-        available_from_sequence: Some(available_from_sequence.to_string()),
-        start_sequence: start_sequence.map(|s| s.to_string()),
-        end_sequence: end_sequence.map(|s| s.to_string()),
-    };
-    if let Err(error) = app.emit(TERMINAL_OUTPUT_EVENT, payload) {
-        tracing::debug!("Failed to emit terminal replay-gap event: {error}");
-        false
-    } else {
-        true
-    }
+    // Like output, a gap only matters to a JS output listener, which reaches it on the channel.
+    false
 }
 
 #[cfg(feature = "desktop")]
@@ -2854,7 +2892,7 @@ mod qa_split_producers {
         }
 
         match daemon_client
-            .attach_until(&command.backend_session_id, None, deadline)
+            .attach_until(&command.backend_session_id, None, deadline, false)
             .await
         {
             Ok(attachment) => {
@@ -5032,6 +5070,7 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
                 recovery_authority: None,
                 is_paired_proxy: Some(true),
                 generation,
+                stream_attachments: None,
             },
         }
     } else {
@@ -5164,7 +5203,8 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
     {
         host.mark_pending_startup(&session_id);
     }
-    let attachment = match daemon_client.attach(&session_id, None).await {
+    let control_only = managed_pump_control_only(&daemon_client, &session_id).await;
+    let attachment = match daemon_client.attach_stream(&session_id, None, control_only).await {
         Ok(attachment) => attachment,
         Err(err) => {
             #[cfg(feature = "native-terminal")]
@@ -5180,7 +5220,7 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
             return Err(err);
         }
     };
-    start_managed_pump(session_id.clone(), app.clone(), attachment);
+    start_managed_pump(session_id.clone(), app.clone(), attachment, control_only);
 
     let started = TerminalLifecyclePayload {
         session_id: session_id.clone(),
@@ -5318,8 +5358,9 @@ pub async fn cmd_terminal_attach<R: Runtime>(
         if description.incarnation != binding.incarnation {
             return Err(IpcError::spawn_request_conflict("Attach incarnation differs from authoritative owner"));
         }
+        let control_only = managed_pump_control_only(&daemon_client, &session_id).await;
         let attachment = daemon_client.attach_until(&session_id,
-            after_sequence.as_deref().and_then(|value| value.parse().ok()), deadline).await?;
+            after_sequence.as_deref().and_then(|value| value.parse().ok()), deadline, control_only).await?;
         let mut authoritative = binding;
         // The served epoch is what this daemon's sequence space is keyed by, so it is what the
         // response reports. A paired binding, however, carries its target's epoch: that is the
@@ -5345,7 +5386,11 @@ pub async fn cmd_terminal_attach<R: Runtime>(
             }),
         };
         let token = reserve_managed_pump(&session_id);
-        start_managed_pump_token(session_id, app, attachment, token);
+        start_managed_pump_token(session_id.clone(), app.clone(), attachment, token, control_only);
+        // An output listener registered while this attach was in flight finds the pump here.
+        if let Err(error) = reconcile_managed_pump(&app, &daemon_client, &session_id).await {
+            tracing::warn!(session_id = %session_id, code = ?error.code, "managed pump mode switch failed after attach");
+        }
         return Ok(response);
     }
     if split_attempt.is_some() {
@@ -5375,6 +5420,7 @@ async fn terminal_attach<R: Runtime>(
     let after_seq = after_sequence
         .as_deref()
         .and_then(|s| s.parse::<u64>().ok());
+    let control_only = managed_pump_control_only(&daemon_client, &session_id).await;
 
     let (attachment, target_session_id) = if session_id.starts_with("daemon-session:") {
         match daemon_client
@@ -5402,7 +5448,7 @@ async fn terminal_attach<R: Runtime>(
 
                 loop {
                     match daemon_client
-                        .attach(&proxy_session_id, effective_after_seq)
+                        .attach_stream(&proxy_session_id, effective_after_seq, control_only)
                         .await
                     {
                         Ok(att) => break (att, proxy_session_id),
@@ -5430,7 +5476,7 @@ async fn terminal_attach<R: Runtime>(
                 }
             }
             Ok(None) => {
-                let att = daemon_client.attach(&session_id, after_seq).await?;
+                let att = daemon_client.attach_stream(&session_id, after_seq, control_only).await?;
                 (att, session_id.clone())
             }
             Err(e)
@@ -5440,12 +5486,12 @@ async fn terminal_attach<R: Runtime>(
                 return Err(map_client_error(&e, None, None));
             }
             Err(_) => {
-                let att = daemon_client.attach(&session_id, after_seq).await?;
+                let att = daemon_client.attach_stream(&session_id, after_seq, control_only).await?;
                 (att, session_id.clone())
             }
         }
     } else {
-        let att = daemon_client.attach(&session_id, after_seq).await?;
+        let att = daemon_client.attach_stream(&session_id, after_seq, control_only).await?;
         (att, session_id.clone())
     };
 
@@ -5487,7 +5533,10 @@ async fn terminal_attach<R: Runtime>(
         stop_managed_pump(&session_id);
     }
     let pump_token = reserve_managed_pump(&target_session_id);
-    start_managed_pump_token(target_session_id, app, attachment, pump_token);
+    start_managed_pump_token(target_session_id.clone(), app.clone(), attachment, pump_token, control_only);
+    if let Err(error) = reconcile_managed_pump(&app, &daemon_client, &target_session_id).await {
+        tracing::warn!(session_id = %target_session_id, code = ?error.code, "managed pump mode switch failed after attach");
+    }
 
     Ok(resp)
 }
@@ -6169,10 +6218,14 @@ mod tests {
             session_id: session.clone(), epoch: 1, start_sequence: None, end_sequence: None,
             gap: None, history: bytes::Bytes::new(), history_segments: Vec::new(),
             pty_cols: None, pty_rows: None, remote_generation: None, messages, stream_task,
-        }, current);
+        }, current, true);
         stop_managed_pump_token(&session, old);
         assert_eq!(PUMP_BINDINGS.lock().as_ref().unwrap().get(&session), Some(&current));
         assert_eq!(ACTIVE_PUMPS.lock().as_ref().unwrap().get(&session).unwrap().token, current);
+        assert!(
+            ACTIVE_PUMPS.lock().as_ref().unwrap().get(&session).unwrap().control_only,
+            "a stale teardown must leave the current pump's control-only mode intact"
+        );
         stop_managed_pump_token(&session, current);
         tokio::time::timeout(Duration::from_secs(1), closed).await.unwrap();
     }
@@ -6192,7 +6245,7 @@ mod tests {
             session_id: session.clone(), epoch: 1, start_sequence: None, end_sequence: None,
             gap: None, history: bytes::Bytes::new(), history_segments: Vec::new(),
             pty_cols: None, pty_rows: None, remote_generation: None, messages, stream_task,
-        }, old);
+        }, old, true);
         tokio::time::timeout(Duration::from_secs(1), closed).await.unwrap();
         assert_eq!(PUMP_BINDINGS.lock().as_ref().unwrap().get(&session), Some(&current));
         assert!(!ACTIVE_PUMPS.lock().as_ref().is_some_and(|map| map.contains_key(&session)));
@@ -6309,6 +6362,7 @@ mod tests {
                 stream_task,
             },
             initial_token,
+            true,
         );
 
         let tuple = crate::daemon::protocol::PaneAttachTuple {
@@ -6380,6 +6434,7 @@ mod tests {
                 stream_task,
             },
             token,
+            true,
         );
 
         assert_eq!(
@@ -6451,6 +6506,7 @@ mod tests {
                 stream_task: tokio::spawn(std::future::pending::<()>()),
             },
             token,
+            true,
         );
 
         sender

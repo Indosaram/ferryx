@@ -5079,6 +5079,7 @@ impl DaemonSessionService {
                     recovery_authority: None,
                     is_paired_proxy: Some(false),
                     generation: Some(details.generation.to_string()),
+                    stream_attachments: None,
                 },
             };
         }
@@ -5127,6 +5128,7 @@ impl DaemonSessionService {
                         recovery_authority,
                         is_paired_proxy: Some(true),
                         generation: generation.map(|g| g.0.to_string()),
+                        stream_attachments: None,
                     },
                 };
             }
@@ -5250,6 +5252,7 @@ impl DaemonSessionService {
                 recovery_authority,
                 is_paired_proxy: Some(false),
                 generation: None,
+                stream_attachments: None,
             },
         }
     }
@@ -5329,6 +5332,7 @@ fn keeper_describe_ok(
             recovery_authority,
             is_paired_proxy: Some(false),
             generation: Some(status.epoch.to_string()),
+            stream_attachments: None,
         },
     }
 }
