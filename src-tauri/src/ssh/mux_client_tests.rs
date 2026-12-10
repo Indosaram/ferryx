@@ -15,12 +15,14 @@ fn private_tempdir() -> tempfile::TempDir {
 struct Peer {
     mux: Arc<HostMux>,
     _helper: std::thread::JoinHandle<Result<(), String>>,
+    /// The daemon stops serving when its runtime is dropped.
+    _daemon: Arc<crate::ssh::helper_runtime::helper::Runtime>,
     _dir: tempfile::TempDir,
 }
 
 async fn peer(host: &str) -> Peer {
     let dir = private_tempdir();
-    serve_test_daemon(dir.path(), host);
+    let daemon = serve_test_daemon(dir.path(), host);
     let (client_read, helper_write) = std::io::pipe().unwrap();
     let (helper_read, client_write) = std::io::pipe().unwrap();
     let root = dir.path().to_path_buf();
@@ -37,7 +39,7 @@ async fn peer(host: &str) -> Peer {
         .unwrap();
     assert_eq!((hello.channel, hello.kind), (0, MuxKind::Hello));
     let mux = HostMux::start(writer, reader, None);
-    Peer { mux, _helper: helper, _dir: dir }
+    Peer { mux, _helper: helper, _daemon: daemon, _dir: dir }
 }
 
 async fn connection(peer: &Peer) -> BridgeConnection {
@@ -85,7 +87,7 @@ async fn a_dropped_connection_does_not_disturb_its_neighbours() {
 #[tokio::test]
 async fn transport_loss_fails_every_open_connection() {
     let dir = private_tempdir();
-    serve_test_daemon(dir.path(), "qa-mux-loss");
+    let _daemon = serve_test_daemon(dir.path(), "qa-mux-loss");
     let (client_read, helper_write) = std::io::pipe().unwrap();
     let (helper_read, client_write) = std::io::pipe().unwrap();
     let reader = tokio::net::unix::pipe::Receiver::from_owned_fd(client_read.into()).unwrap();
