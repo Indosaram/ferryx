@@ -341,6 +341,7 @@ vi.mock("./lib/parkedRemoteRecovery", () => ({
 }));
 
 const workspaceStoreModule = await import("./state/workspaceStore");
+const { workspaceActivityDouble } = await import("./test/workspaceActivityDouble");
 const { AUTO_RESUME_STAGGER_INTERVAL_MS, MAX_AUTO_RESUME_CANDIDATES } = await import("./lib/agentAutoResume");
 let storeSpy: any;
 
@@ -580,8 +581,10 @@ describe("App project workspace flow", () => {
   beforeEach(() => {
     workspace.storeState = JSON.parse(JSON.stringify(defaultStoreState));
     resetWorkspaceRestore();
+    const storeActivity = workspaceActivityDouble(() => workspace.storeState as never);
     storeSpy = vi.spyOn(workspaceStoreModule, "useWorkspaceStore").mockImplementation((() => ({
       state: workspace.storeState,
+      activity: storeActivity,
       recoveredFromHmr: false,
       agents: [],
       activateTab: workspace.activateTab,
@@ -4177,8 +4180,10 @@ describe("App project workspace flow", () => {
         activityBySessionId: {} as Record<string, { state: "working"; title: string; isAgent: boolean; agentType?: string }>,
       };
 
+      const currentActivity = workspaceActivityDouble(() => currentState as never);
       storeSpy = vi.spyOn(workspaceStoreModule, "useWorkspaceStore").mockImplementation(() => ({
         state: currentState as unknown as typeof workspace.storeState,
+        activity: currentActivity,
         recoveredFromHmr: false,
         agents: [],
         activateTab: workspace.activateTab,
@@ -4447,8 +4452,10 @@ describe("App project workspace flow", () => {
     native.loadSession.mockClear();
     workspace.restoreWorkspace.mockClear();
 
+    const hydratedActivity = workspaceActivityDouble(() => workspace.storeState as never);
     storeSpy.mockImplementation((() => ({
       state: workspace.storeState,
+      activity: hydratedActivity,
       recoveredFromHmr: true,
       agents: [],
       activateTab: workspace.activateTab,
@@ -4528,8 +4535,10 @@ describe("App project workspace flow", () => {
     workspace.restoreWorkspace.mockClear();
     workspace.ensureSessionBackends.mockClear();
 
+    const hmrActivity = workspaceActivityDouble(() => hmrState as never);
     storeSpy.mockImplementation((() => ({
       state: hmrState,
+      activity: hmrActivity,
       recoveredFromHmr: true,
       agents: [],
       activateTab: workspace.activateTab,
@@ -5168,8 +5177,10 @@ describe("App project workspace flow", () => {
         },
       };
 
+      const sessionActivity = workspaceActivityDouble(() => storeWithSession as never);
       storeSpy.mockImplementation((() => ({
         state: storeWithSession,
+        activity: sessionActivity,
         recoveredFromHmr: false,
         agents: [],
         activateTab: workspace.activateTab,
@@ -5276,8 +5287,10 @@ describe("App project workspace flow", () => {
         },
       };
 
+      const agentActivity = workspaceActivityDouble(() => storeWithActivity as never);
       storeSpy.mockImplementation(() => ({
         state: storeWithActivity,
+        activity: agentActivity,
         recoveredFromHmr: false,
         agents: [],
         activateTab: workspace.activateTab,
@@ -5356,8 +5369,10 @@ describe("App project workspace flow", () => {
         },
       };
 
+      const currentActivity = workspaceActivityDouble(() => currentStoreState as never);
       const mockStore = () => ({
         state: currentStoreState,
+        activity: currentActivity,
         recoveredFromHmr: false,
         agents: [],
         activateTab: workspace.activateTab,
@@ -5661,11 +5676,14 @@ describe("App project workspace flow", () => {
       localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, "orca-lite");
       native.registerProject.mockResolvedValue({ workspaceId: "orca-lite", repoRoot: "/repo/orca-lite" });
 
+      const unreadState = {
+        ...workspace.storeState,
+        unreadTabIds: { "tab-1": true, "tab-2": true, "tab-3": false },
+      };
+      const unreadActivity = workspaceActivityDouble(() => unreadState as never);
       storeSpy.mockImplementation(() => ({
-        state: {
-          ...workspace.storeState,
-          unreadTabIds: { "tab-1": true, "tab-2": true, "tab-3": false },
-        },
+        state: unreadState,
+        activity: unreadActivity,
         dispatch: vi.fn(),
         openTab: workspace.openTab,
         ensureTabForWorktree: workspace.ensureTabForWorktree,
@@ -5696,11 +5714,14 @@ describe("App project workspace flow", () => {
       const badgeError = new Error("Native badge unsupported");
       native.setBadgeCount.mockRejectedValue(badgeError);
 
+      const unreadState = {
+        ...workspace.storeState,
+        unreadTabIds: { "tab-1": true },
+      };
+      const unreadActivity = workspaceActivityDouble(() => unreadState as never);
       storeSpy.mockImplementation(() => ({
-        state: {
-          ...workspace.storeState,
-          unreadTabIds: { "tab-1": true },
-        },
+        state: unreadState,
+        activity: unreadActivity,
         dispatch: vi.fn(),
         openTab: workspace.openTab,
         ensureTabForWorktree: workspace.ensureTabForWorktree,
