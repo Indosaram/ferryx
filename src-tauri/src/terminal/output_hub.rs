@@ -2719,7 +2719,7 @@ mod tests {
 
         hub.publish(session_id, b"live chunk".to_vec());
         let received = rx.recv().await.expect("received live message");
-        assert_eq!(&received[..], b"live chunk");
+        assert_eq!(&received.bytes[..], b"live chunk");
     }
 
     #[tokio::test]
