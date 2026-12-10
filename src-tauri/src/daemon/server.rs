@@ -18324,7 +18324,7 @@ mod instance_lock_deadline_tests {
                     None,
                     None,
                     None,
-                    false,
+                    StreamMode { control_only: false, binary_output: false },
                 )
                 .await;
         });
