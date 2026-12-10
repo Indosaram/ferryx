@@ -92,9 +92,9 @@ describe('macOS parsers', () => {
 
 describe('linux /proc parsers', () => {
   test('stat counts fields after the last paren, so a comm with spaces and parens parses', () => {
-    const fields = ['S', '1', '4242', '4242', '0', '-1', '4194560', '100', '0', '0', '0', '250', '75', '0', '0', '20', '0', '9', '0'];
+    const fields = ['S', '1', '4242', '4242', '0', '-1', '4194560', '100', '0', '0', '0', '250', '75', '7', '5', '20', '0', '9', '0'];
     const stat = `4243 (ferryx (daemon) x) ${fields.join(' ')} 12345 6789`;
-    expect(parseProcStat(stat)).toEqual({ ppid: 1, utimeTicks: 250, stimeTicks: 75, threads: 9 });
+    expect(parseProcStat(stat)).toEqual({ ppid: 1, utimeTicks: 250, stimeTicks: 75, childTicks: 12, threads: 9 });
     expect(parseProcStat('4243 (short) S 1')).toBeNull();
     expect(parseProcStat('no paren')).toBeNull();
   });
@@ -495,5 +495,66 @@ describe('captured linux sampler output', () => {
 
   test('ps time', () => {
     expect(parsePsCpuTime(fixture('linux-ps-time.txt'))).toBe(0);
+  });
+});
+
+// Captured on a real macOS host (maho-mac, arm64) by the todo 2 payload: an idle `bun` process read
+// with the exact commands the darwin sampler runs.
+describe('captured darwin sampler output', () => {
+  const fixture = (name) => readFileSync(path.join(import.meta.dir, 'fixtures', name), 'utf8');
+  const meta = JSON.parse(fixture('darwin-meta.json'));
+
+  test('footprint -p: phys_footprint from the header line', () => {
+    expect(parseMacFootprint(fixture('darwin-footprint.txt'))).toBe(4273 * 1024);
+  });
+
+  test('ps -M: one line per thread under the header', () => {
+    expect(parsePsThreadCount(fixture('darwin-ps-M.txt'))).toBe(meta.threads);
+  });
+
+  test('ps -o time=', () => {
+    expect(parsePsCpuTime(fixture('darwin-ps-time.txt'))).toBeCloseTo(0.01, 6);
+  });
+
+  test('top -stats pid,idlew,csw: cumulative csw per sample, one second apart on top\'s clock', () => {
+    const samples = parseTopStream(fixture('darwin-top.txt'), meta.pid);
+    expect(samples.map((sample) => sample.csw)).toEqual([113, 117, 119]);
+    expect(samples.map((sample) => sample.idlew)).toEqual([0, 0, 0]);
+    expect(samples[1].at - samples[0].at).toBe(1000);
+    expect(samples[2].at - samples[1].at).toBe(1000);
+    expect(parseTopStream(fixture('darwin-top.txt'), meta.pid + 1)).toEqual([]);
+  });
+});
+
+// Captured on a real Windows host (maho-win, x86_64) by the todo 2 payload: an idle `bun` process
+// read with windowsSamplerScript, windowsCounterScript and WINDOWS_PROCESS_TABLE_SCRIPT.
+describe('captured win32 sampler output', () => {
+  const fixture = (name) => readFileSync(path.join(import.meta.dir, 'fixtures', name), 'utf8');
+  const meta = JSON.parse(fixture('win32-meta.json'));
+  const lines = (name) => fixture(name).split('\n').filter((line) => line.trim().length > 0);
+
+  test('sampler lines: cpu seconds, threads and private bytes of the pid', () => {
+    const parsed = lines('win32-sampler.txt').map(parsePowershellLine);
+    expect(parsed.length).toBeGreaterThanOrEqual(1);
+    for (const line of parsed) {
+      expect(line).toEqual({ kind: 'sample', processes: [{ pid: meta.pid, cpuSec: 0, threads: 3, privateBytes: 58839040 }] });
+    }
+  });
+
+  test('Get-Counter: two bun processes share thread InstanceNames, so instances come from the Path', () => {
+    const samples = lines('win32-counter.txt').map((line) => JSON.parse(line));
+    const expected = [3.9801216802800097, 2.7741700723457314, 3.9270075328840246, 2.948717961319307, 3.9371624928971127];
+    expect(samples).toHaveLength(expected.length);
+    samples.forEach((sample, index) => expect(sumThreadContextSwitches(sample, meta.pid)).toBeCloseTo(expected[index], 9));
+    // The other bun (pid 1924) owns bun/0#1..bun/2#1 plus bun/3..bun/12; keyed on InstanceName it read 0.
+    expect(sumThreadContextSwitches(samples[0], 1924)).toBeCloseTo(2.985091260210007, 9);
+  });
+
+  test('Win32_Process table: rows, and the pid as a descendant of its parent', () => {
+    const rows = parseWindowsProcessTable(fixture('win32-process-table.json'));
+    expect(rows).toHaveLength(3);
+    const self = rows.find((row) => row.pid === meta.pid);
+    expect(self).toMatchObject({ comm: 'bun.exe', created: '134413776872116430' });
+    expect(descendantsOf(rows, [self.ppid]).map((row) => row.pid)).toEqual([meta.pid]);
   });
 });

@@ -17,7 +17,8 @@ import { Input } from "../ui/Input";
 import { Textarea } from "../ui/Textarea";
 import { Switch } from "../ui/Switch";
 import { useToast } from "../ui/Toast";
-import { RefreshCw, X, TriangleAlert } from "lucide-react";
+import { Check, RefreshCw, X, TriangleAlert } from "lucide-react";
+import { inkOn } from "../../account_display";
 import * as api from "../../api";
 import type { CalendarEvent, CreateCalendarEventRequest, UpdateCalendarEventRequest } from "../../types";
 import { ContactAutocomplete } from "../compose/ContactAutocomplete";
@@ -43,6 +44,16 @@ function toDateLocal(iso: string): string {
 }
 
 import type { CalendarCategory, GoogleCalendarEntry } from "../../types";
+
+/** Event colors, each with a name: the swatch says which one it is and whether it is chosen. */
+const EVENT_COLOR_SWATCHES: readonly { value: string; labelKey: string }[] = [
+  { value: "", labelKey: "calendar.dialog.colorDefault" },
+  { value: "#ef4444", labelKey: "calendar.dialog.colorRed" },
+  { value: "#f59e0b", labelKey: "calendar.dialog.colorAmber" },
+  { value: "#10b981", labelKey: "calendar.dialog.colorGreen" },
+  { value: "#3b82f6", labelKey: "calendar.dialog.colorBlue" },
+  { value: "#8b5cf6", labelKey: "calendar.dialog.colorViolet" },
+];
 
 export function CreateEventDialog({ isOpen, onClose, accountId, editEvent, onEventSaved, initialSummary }: CreateEventDialogProps) {
   const { t } = useTranslation();
@@ -394,8 +405,8 @@ export function CreateEventDialog({ isOpen, onClose, accountId, editEvent, onEve
           <form onSubmit={handleSubmit} className="space-y-4">
             {conflicts.length > 0 && (
               <div className="rounded-lg bg-status-warning-container border border-status-warning-border/30 p-3 text-xs text-status-warning-on dark:text-status-warning-on space-y-1">
-                <p className="font-semibold flex items-center gap-1"><TriangleAlert size={13} aria-hidden="true" /> Scheduling Conflict Warning</p>
-                <p>This event overlaps with {conflicts.length} existing event(s):</p>
+                <p className="font-semibold flex items-center gap-1"><TriangleAlert size={13} aria-hidden="true" /> {t("calendar.dialog.conflictTitle")}</p>
+                <p>{t("calendar.dialog.conflictBody", { count: conflicts.length })}</p>
                 <ul className="list-disc list-inside">
                   {conflicts.map(c => (
                     <li key={c.id} className="truncate">
@@ -424,7 +435,7 @@ export function CreateEventDialog({ isOpen, onClose, accountId, editEvent, onEve
 
             {calendars.length > 0 && (
               <div className="flex flex-col gap-1.5">
-                <label htmlFor="event-calendar" className="text-sm font-medium text-foreground">Calendar</label>
+                <label htmlFor="event-calendar" className="text-sm font-medium text-foreground">{t("calendar.dialog.calendar")}</label>
                 <select
                   id="event-calendar"
                   value={selectedCalendarId}
@@ -464,14 +475,14 @@ export function CreateEventDialog({ isOpen, onClose, accountId, editEvent, onEve
 
             <div className="grid grid-cols-2 gap-3">
               <div className="flex flex-col gap-1.5">
-                <label htmlFor="event-category" className="text-sm font-medium text-foreground">Category</label>
+                <label htmlFor="event-category" className="text-sm font-medium text-foreground">{t("calendar.dialog.category")}</label>
                 <select
                   id="event-category"
                   value={selectedCategory}
                   onChange={(e) => setSelectedCategory(e.target.value)}
                   className="flex h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-sm focus:outline-none focus:ring-1 focus:ring-ring"
                 >
-                  <option value="" className="bg-popover text-popover-foreground">None</option>
+                  <option value="" className="bg-popover text-popover-foreground">{t("calendar.dialog.none")}</option>
                   {categories.map(cat => (
                     <option key={cat.id} value={cat.name} className="bg-popover text-popover-foreground">
                       {cat.name}
@@ -480,39 +491,39 @@ export function CreateEventDialog({ isOpen, onClose, accountId, editEvent, onEve
                 </select>
               </div>
               <div className="flex flex-col gap-1.5">
-                <label htmlFor="event-travel-time" className="text-sm font-medium text-foreground">Travel Time (minutes)</label>
+                <label htmlFor="event-travel-time" className="text-sm font-medium text-foreground">{t("calendar.dialog.travelTime")}</label>
                 <select
                   id="event-travel-time"
                   value={travelTime}
                   onChange={(e) => setTravelTime(Number(e.target.value))}
                   className="flex h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-sm focus:outline-none focus:ring-1 focus:ring-ring"
                 >
-                  <option value={0} className="bg-popover text-popover-foreground">None</option>
-                  <option value={15} className="bg-popover text-popover-foreground">15 mins</option>
-                  <option value={30} className="bg-popover text-popover-foreground">30 mins</option>
-                  <option value={45} className="bg-popover text-popover-foreground">45 mins</option>
-                  <option value={60} className="bg-popover text-popover-foreground">60 mins</option>
+                  <option value={0} className="bg-popover text-popover-foreground">{t("calendar.dialog.none")}</option>
+                  <option value={15} className="bg-popover text-popover-foreground">{t("calendar.dialog.minutesShort", { count: 15 })}</option>
+                  <option value={30} className="bg-popover text-popover-foreground">{t("calendar.dialog.minutesShort", { count: 30 })}</option>
+                  <option value={45} className="bg-popover text-popover-foreground">{t("calendar.dialog.minutesShort", { count: 45 })}</option>
+                  <option value={60} className="bg-popover text-popover-foreground">{t("calendar.dialog.minutesShort", { count: 60 })}</option>
                 </select>
               </div>
             </div>
 
             <div className="flex flex-col gap-1.5">
-              <label htmlFor="event-type" className="text-sm font-medium text-foreground">Event Type</label>
+              <label htmlFor="event-type" className="text-sm font-medium text-foreground">{t("calendar.dialog.eventType")}</label>
               <select
                 id="event-type"
                 value={eventType}
                 onChange={(e) => setEventType(e.target.value)}
                 className="flex h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-sm focus:outline-none focus:ring-1 focus:ring-ring"
               >
-                <option value="default" className="bg-popover text-popover-foreground">Default Event</option>
-                <option value="outOfOffice" className="bg-popover text-popover-foreground">Out of Office (Auto-Decline)</option>
-                <option value="focusTime" className="bg-popover text-popover-foreground">Focus Time</option>
+                <option value="default" className="bg-popover text-popover-foreground">{t("calendar.dialog.typeDefault")}</option>
+                <option value="outOfOffice" className="bg-popover text-popover-foreground">{t("calendar.dialog.typeOoo")}</option>
+                <option value="focusTime" className="bg-popover text-popover-foreground">{t("calendar.dialog.typeFocus")}</option>
               </select>
             </div>
 
             {!allDay && (
               <div className="flex flex-col gap-1.5">
-                <label htmlFor="event-timezone" className="text-sm font-medium text-foreground">Event Time Zone</label>
+                <label htmlFor="event-timezone" className="text-sm font-medium text-foreground">{t("calendar.dialog.timeZone")}</label>
                 <select
                   id="event-timezone"
                   value={timeZone}
@@ -523,10 +534,10 @@ export function CreateEventDialog({ isOpen, onClose, accountId, editEvent, onEve
                     Local ({Intl.DateTimeFormat().resolvedOptions().timeZone})
                   </option>
                   <option value="UTC" className="bg-popover text-popover-foreground">UTC</option>
-                  <option value="America/New_York" className="bg-popover text-popover-foreground">New York (EST/EDT)</option>
-                  <option value="Europe/London" className="bg-popover text-popover-foreground">London (GMT/BST)</option>
-                  <option value="Asia/Tokyo" className="bg-popover text-popover-foreground">Tokyo (JST)</option>
-                  <option value="Asia/Seoul" className="bg-popover text-popover-foreground">Seoul (KST)</option>
+                  <option value="America/New_York" className="bg-popover text-popover-foreground">{t("calendar.tz.newYork")}</option>
+                  <option value="Europe/London" className="bg-popover text-popover-foreground">{t("calendar.tz.london")}</option>
+                  <option value="Asia/Tokyo" className="bg-popover text-popover-foreground">{t("calendar.tz.tokyo")}</option>
+                  <option value="Asia/Seoul" className="bg-popover text-popover-foreground">{t("calendar.tz.seoul")}</option>
                 </select>
               </div>
             )}
@@ -575,14 +586,14 @@ export function CreateEventDialog({ isOpen, onClose, accountId, editEvent, onEve
             )}
 
             <div className="space-y-2">
-              <label className="text-sm font-medium text-foreground">Reminders</label>
+              <label className="text-sm font-medium text-foreground">{t("calendar.dialog.reminders")}</label>
               <div className="flex flex-wrap gap-2">
                 {remindersList.map((rem, idx) => {
-                  let label = `${rem.minutes} min`;
+                  let label = t("calendar.dialog.reminderMinutes", { count: rem.minutes });
                   if (rem.minutes % 1440 === 0) {
-                    label = `${rem.minutes / 1440} day`;
+                    label = t("calendar.dialog.reminderDays", { count: rem.minutes / 1440 });
                   } else if (rem.minutes % 60 === 0) {
-                    label = `${rem.minutes / 60} hr`;
+                    label = t("calendar.dialog.reminderHours", { count: rem.minutes / 60 });
                   }
                   return (
                     <div key={idx} className="flex items-center gap-1 bg-secondary text-secondary-foreground rounded-full px-2.5 py-0.5 text-xs border border-border pointer-coarse:min-h-11 pointer-coarse:pr-0">
@@ -612,9 +623,9 @@ export function CreateEventDialog({ isOpen, onClose, accountId, editEvent, onEve
                   onChange={(e) => setNewReminderUnit(e.target.value as "min" | "hour" | "day")}
                   className="h-8 rounded border border-input bg-transparent px-2 text-xs focus:outline-none focus:ring-1 focus:ring-ring"
                 >
-                  <option value="min" className="bg-popover text-popover-foreground">Minutes</option>
-                  <option value="hour" className="bg-popover text-popover-foreground">Hours</option>
-                  <option value="day" className="bg-popover text-popover-foreground">Days</option>
+                  <option value="min" className="bg-popover text-popover-foreground">{t("calendar.dialog.unitMinutes")}</option>
+                  <option value="hour" className="bg-popover text-popover-foreground">{t("calendar.dialog.unitHours")}</option>
+                  <option value="day" className="bg-popover text-popover-foreground">{t("calendar.dialog.unitDays")}</option>
                 </select>
                 <Button
                   type="button"
@@ -628,7 +639,7 @@ export function CreateEventDialog({ isOpen, onClose, accountId, editEvent, onEve
                     setRemindersList(prev => [...prev, { method: "popup", minutes: mins }]);
                   }}
                 >
-                  + Add reminder
+                  {t("calendar.dialog.addReminder")}
                 </Button>
               </div>
             </div>
@@ -646,19 +657,24 @@ export function CreateEventDialog({ isOpen, onClose, accountId, editEvent, onEve
             )}
 
             <div className="space-y-1.5">
-              <label className="text-sm font-medium text-foreground">{t("calendar.fields.color") || "Event Color"}</label>
-              <div className="flex items-center gap-2">
-                {["", "#ef4444", "#f59e0b", "#10b981", "#3b82f6", "#8b5cf6"].map((c) => (
+              <span id="create-event-color-label" className="text-sm font-medium text-foreground">{t("calendar.fields.color") || "Event Color"}</span>
+              <div className="flex items-center gap-2" role="radiogroup" aria-labelledby="create-event-color-label">
+                {EVENT_COLOR_SWATCHES.map(({ value: c, labelKey }) => (
                   <button
                     key={c}
                     type="button"
+                    role="radio"
+                    aria-checked={color === c}
+                    aria-label={t(labelKey)}
                     onClick={() => setColor(c)}
                     className={`mail-pressable h-7 w-7 pointer-coarse:h-11 pointer-coarse:w-11 rounded-full border ${
                       color === c ? "ring-2 ring-primary ring-offset-2 ring-offset-background border-transparent" : "border-border hover:scale-110"
                     }`}
                     style={{ backgroundColor: c || "var(--primary)" }}
-                    title={c || "Default"}
-                  />
+                    title={t(labelKey)}
+                  >
+                    {color === c && <Check size={14} aria-hidden="true" className="mx-auto" style={{ color: c ? inkOn(c) : "var(--primary-foreground)" }} />}
+                  </button>
                 ))}
               </div>
             </div>
@@ -675,10 +691,10 @@ export function CreateEventDialog({ isOpen, onClose, accountId, editEvent, onEve
         ) : !attendees.trim() ? (
           <div className="py-8 text-center space-y-3">
             <p className="text-xs text-muted-foreground">
-              Please enter one or more attendee email addresses (separated by commas) in the Details tab first to find a suitable time.
+              {t("calendar.dialog.needAttendees")}
             </p>
             <Button type="button" variant="outline" size="sm" onClick={() => setActiveTab("details")}>
-              Go to Details
+              {t("calendar.dialog.goToDetails")}
             </Button>
           </div>
         ) : (
@@ -690,7 +706,7 @@ export function CreateEventDialog({ isOpen, onClose, accountId, editEvent, onEve
               <table className="w-full text-xs text-left">
                 <thead>
                   <tr className="bg-muted border-b border-border">
-                    <th className="p-2 font-medium">Time</th>
+                    <th className="p-2 font-medium">{t("calendar.dialog.time")}</th>
                     {Object.keys(busySlotsMap).map(email => (
                       <th key={email} className="p-2 font-medium truncate max-w-[120px]" title={email}>
                         {email.split("@")[0]}
@@ -715,7 +731,7 @@ export function CreateEventDialog({ isOpen, onClose, accountId, editEvent, onEve
                             <div className={`w-full py-1 text-center font-bold rounded ${
                               isBusy ? "bg-destructive/10 text-destructive" : "bg-status-success-container text-status-success-on"
                             }`}>
-                              {isBusy ? "Busy" : "Free"}
+                              {isBusy ? t("calendar.dialog.busy") : t("calendar.dialog.free")}
                             </div>
                           </td>
                         );

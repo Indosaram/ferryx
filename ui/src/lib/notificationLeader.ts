@@ -1,5 +1,6 @@
 import { emit, listen } from "@tauri-apps/api/event";
 
+import { documentPageVisibility } from "./pageVisibility";
 import type { UnifiedInboxItem } from "./attentionProjection";
 import { PRIMARY_WINDOW_LABEL, currentWindowLabel, isAppWindowLabel, isDesktopRuntime } from "./windowIdentity";
 
@@ -281,7 +282,16 @@ export type WindowAttentionRecord = {
   windowId: string;
   updatedAtMs: number;
   items: UnifiedInboxItem[];
+  /** Set while the publishing window is hidden, where Chromium throttles its heartbeat to 1/min. */
+  hidden?: boolean;
 };
+
+/** Staleness allowance for a hidden publisher: intensive wake-up throttling (WebView2) delays timers to once a minute. */
+export const WINDOW_ATTENTION_HIDDEN_STALE_MS = 180_000;
+
+export function isAttentionRecordStale(record: WindowAttentionRecord, nowMs: number): boolean {
+  return nowMs - record.updatedAtMs > (record.hidden ? WINDOW_ATTENTION_HIDDEN_STALE_MS : WINDOW_ATTENTION_STALE_MS);
+}
 
 type AttentionChannelMessage =
   | { type: "upsert"; record: WindowAttentionRecord }
@@ -419,14 +429,14 @@ function pruneStaleAttentionRecords(nowMs = Date.now()): boolean {
   const selfId = currentWindowLabel();
   let peerChanged = false;
   for (const [windowId, record] of [...peerAttentionRecords.entries()]) {
-    if (nowMs - record.updatedAtMs > WINDOW_ATTENTION_STALE_MS) {
+    if (isAttentionRecordStale(record, nowMs)) {
       peerAttentionRecords.delete(windowId);
       deleteAttentionRecordFromStorage(windowId);
       if (windowId !== selfId && record.items.length > 0) peerChanged = true;
     }
   }
   for (const record of readAllStorageAttentionRecords()) {
-    if (nowMs - record.updatedAtMs > WINDOW_ATTENTION_STALE_MS) {
+    if (isAttentionRecordStale(record, nowMs)) {
       const mem = peerAttentionRecords.get(record.windowId);
       peerAttentionRecords.delete(record.windowId);
       deleteAttentionRecordFromStorage(record.windowId);
@@ -451,7 +461,7 @@ function ensureAttentionSweepTimer(): void {
   attentionSweepTimer = setInterval(() => {
     const nowMs = Date.now();
     if (lastSelfAttentionRecord) {
-      lastSelfAttentionRecord = { ...lastSelfAttentionRecord, updatedAtMs: nowMs };
+      lastSelfAttentionRecord = { ...lastSelfAttentionRecord, updatedAtMs: nowMs, hidden: documentPageVisibility.isHidden() };
       writeAttentionRecordToStorage(lastSelfAttentionRecord);
       postAttentionChannelMessage({ type: "upsert", record: lastSelfAttentionRecord });
     }
@@ -598,6 +608,7 @@ export function publishWindowAttentionItems(
       windowId,
       updatedAtMs: nowMs,
       items: mergedItems,
+      hidden: documentPageVisibility.isHidden(),
     };
     publishedSelfWindowIds.add(windowId);
     lastSelfAttentionRecord = record;
@@ -666,7 +677,7 @@ export function readPeerWindowAttentionItems(options?: {
   const combined = new Map<string, WindowAttentionRecord>();
 
   for (const record of readAllStorageAttentionRecords()) {
-    if (nowMs - record.updatedAtMs > WINDOW_ATTENTION_STALE_MS) {
+    if (isAttentionRecordStale(record, nowMs)) {
       peerAttentionRecords.delete(record.windowId);
       deleteAttentionRecordFromStorage(record.windowId);
       continue;
@@ -677,7 +688,7 @@ export function readPeerWindowAttentionItems(options?: {
     }
   }
   for (const [windowId, record] of [...peerAttentionRecords.entries()]) {
-    if (nowMs - record.updatedAtMs > WINDOW_ATTENTION_STALE_MS) {
+    if (isAttentionRecordStale(record, nowMs)) {
       peerAttentionRecords.delete(windowId);
       deleteAttentionRecordFromStorage(windowId);
       continue;

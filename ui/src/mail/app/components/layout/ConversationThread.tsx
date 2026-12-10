@@ -3,7 +3,9 @@ import { ChevronDown, Paperclip, Star } from "lucide-react";
 
 import type { EmailDetail, EmailSummary } from "../../types";
 import * as api from "../../api";
+import { useTranslation } from "react-i18next";
 import { useToast } from "../ui/Toast";
+import { mailIntlLocale } from "../ui/utils";
 import { EmailBodyView } from "./EmailBodyView";
 
 interface ConversationThreadProps {
@@ -25,10 +27,12 @@ function initialFor(name: string | null, address: string): string {
   return ch ? ch.toUpperCase() : "?";
 }
 
-function formatMessageTime(date: string): string {
+/** Message time in the mail language; the year is shown for messages not from the current year. */
+export function formatMessageTime(date: string, now: Date = new Date()): string {
   const d = new Date(date);
   if (Number.isNaN(d.getTime())) return "";
-  return d.toLocaleString("en-US", {
+  return d.toLocaleString(mailIntlLocale(), {
+    ...(d.getFullYear() === now.getFullYear() ? {} : { year: "numeric" }),
     month: "short",
     day: "numeric",
     hour: "numeric",
@@ -52,6 +56,7 @@ export function ConversationThread({
   onEmailAddressClick,
 }: ConversationThreadProps) {
   const { toast } = useToast();
+  const { t } = useTranslation();
 
   const ordered = useMemo(
     () =>
@@ -101,14 +106,14 @@ export function ConversationThread({
         })
         .catch((err) => {
           if (mountedRef.current) {
-            toast("error", err instanceof Error ? err.message : "Failed to load message");
+            toast("error", err instanceof Error ? err.message : t("email.thread.loadFailed"));
           }
         })
         .finally(() => {
           inFlight.current.delete(id);
         });
     }
-  }, [expanded, details, toast]);
+  }, [expanded, details, toast, t]);
 
   const toggle = (id: string) =>
     setExpanded((prev) => {
@@ -119,7 +124,7 @@ export function ConversationThread({
     });
 
   return (
-    <ul className="flex flex-col gap-2 px-4 py-4" aria-label="Conversation">
+    <ul className="flex flex-col gap-2 px-4 py-4" aria-label={t("email.thread.conversation")}>
       {ordered.map((m) => {
         const isExpanded = expanded.has(m.id);
         const detail = details[m.id];
@@ -189,7 +194,7 @@ export function ConversationThread({
                       : {})}
                   />
                 ) : (
-                  <div className="px-6 py-8 text-sm text-muted-foreground">Loading message…</div>
+                  <div className="px-6 py-8 text-sm text-muted-foreground">{t("email.thread.loadingMessage")}</div>
                 )}
               </div>
             )}

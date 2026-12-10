@@ -46,6 +46,8 @@ describe("generalSettings", () => {
     expect(loadGeneralSettings()).toEqual({
       confirmCloseTab: true,
       sessionRestorePolicy: "eager",
+      featureTipsEnabled: true,
+      starNagEnabled: true,
     });
   });
 
@@ -64,6 +66,8 @@ describe("generalSettings", () => {
       expect(updated).toEqual({
         confirmCloseTab: true,
         sessionRestorePolicy: "activeOnly",
+        featureTipsEnabled: true,
+        starNagEnabled: true,
       });
       expect(JSON.parse(localStorage.getItem(GENERAL_SETTINGS_STORAGE_KEY) ?? "null")).toEqual(updated);
       expect(observed).toEqual(updated);
@@ -88,6 +92,8 @@ describe("generalSettings", () => {
     expect(settings).toEqual({
       confirmCloseTab: true,
       sessionRestorePolicy: "lazy",
+      featureTipsEnabled: true,
+      starNagEnabled: true,
     });
     expect(JSON.parse(localStorage.getItem(GENERAL_SETTINGS_STORAGE_KEY) ?? "null")).toEqual({ confirmCloseTab: true });
   });

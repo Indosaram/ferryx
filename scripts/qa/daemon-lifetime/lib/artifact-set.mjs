@@ -48,6 +48,8 @@ const RUN_ID = /^\d{8}t\d{6}z$/;
 const VERSION = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
 /** A Windows shared library carried beside the executables; names, never paths. */
 const DLL = /^[A-Za-z0-9][A-Za-z0-9._-]*\.dll$/i;
+/** Remote helper assets dir (resources/helpers) a Windows or Linux variant carries next to ferryx. */
+const HELPERS = 'helpers';
 const MAX_ENTRIES = 20_000;
 const MAX_TREE_DEPTH = 64;
 const MAX_LINK_HOPS = 8;
@@ -275,6 +277,7 @@ function variantRoots({ names, name, identity }) {
   if (platform === 'linux') {
     const roots = (name === 'baseline' ? ['ferryx'] : ['ferryx', 'ferryx-cli']).map((rel) => ({ rel, dir: false, allowLinks: false }));
     if (!['v1bump', 'baseline'].includes(name) || names.includes('ffmpeg')) roots.push({ rel: 'ffmpeg', dir: true, allowLinks: false });
+    if (name !== 'baseline' && names.includes(HELPERS)) roots.push({ rel: HELPERS, dir: true, allowLinks: false });
     return roots;
   }
   if (name === 'baseline') return [{ rel: exeName(platform), dir: false, allowLinks: false }];
@@ -289,7 +292,7 @@ function variantRoots({ names, name, identity }) {
     for (const lib of FFMPEG_LIBRARIES) {
       if (!dlls.some((dll) => new RegExp(`^${lib}-[0-9]+\\.dll$`, 'i').test(dll))) fail('ARTIFACT_SET_VARIANT', `${name}: missing Windows runtime ${lib}-<major>.dll`);
     }
-    return [...['ferryx.exe', 'ferryx-cli.exe'], ...dlls].map((rel) => ({ rel, dir: false, allowLinks: false }));
+    return [...['ferryx.exe', 'ferryx-cli.exe'], ...dlls, ...(names.includes(HELPERS) ? [HELPERS] : [])].map((rel) => ({ rel, dir: rel === HELPERS, allowLinks: false }));
   }
   return ['ferryx', 'ferryx-cli'].map((rel) => ({ rel, dir: false, allowLinks: false }));
 }
@@ -466,6 +469,7 @@ function expectedEntryRoots({ platform, name, runId, entries }) {
       assertLinuxQaLibraries(libs);
       roots.push('ffmpeg');
     }
+    if (name !== 'baseline' && entries.some((e) => e.path === HELPERS)) roots.push(HELPERS);
     return roots;
   }
   if (name === 'baseline') return [exeName(platform)];
@@ -478,6 +482,7 @@ function expectedEntryRoots({ platform, name, runId, entries }) {
       if (entry.type !== 'file') fail('ARTIFACT_SET_MANIFEST', `${entry.path} must be a DLL file`);
       roots.add(entry.path);
     }
+    if (entries.some((e) => e.path === HELPERS)) roots.add(HELPERS);
     return [...roots];
   }
   return ['ferryx', 'ferryx-cli'];
@@ -508,7 +513,8 @@ function validateEntries(entries, { platform, name, runId }) {
       fail('ARTIFACT_SET_MANIFEST', `${rel} has unsupported type ${JSON.stringify(entry.type)}`);
     }
     const linuxRuntimeDir = platform === 'linux' && rel === 'ffmpeg' && entry.type === 'directory';
-    if (entry.type !== 'symlink' && platform !== 'mac' && entry.type !== 'file' && !linuxRuntimeDir) {
+    const helperAssetsDir = platform !== 'mac' && name !== 'baseline' && top(rel) === HELPERS && entry.type === 'directory';
+    if (entry.type !== 'symlink' && platform !== 'mac' && entry.type !== 'file' && !linuxRuntimeDir && !helperAssetsDir) {
       fail('ARTIFACT_SET_MANIFEST', `${rel}: only regular files are sealed on ${platform}`);
     }
     seen.set(rel, entry);

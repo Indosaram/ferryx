@@ -95,6 +95,8 @@ describe("SupervisorPanelHost", () => {
     const { actions } = renderHost(panelSnapshotFixture);
     const card = await screen.findByRole("article", { name: "Decision for Fix relay reconnect" });
     await act(async () => fireEvent.click(within(card).getByRole("button", { name: "Deny" })));
+    expect(actions.answer).not.toHaveBeenCalled();
+    await act(async () => fireEvent.click(within(card).getByRole("button", { name: "Send now" })));
     expect(actions.answer).toHaveBeenCalledWith(
       { sessionRef: "mac:relay", promptId: "prompt-relay-1", screenRevision: "rev-relay-41" },
       1,
@@ -107,15 +109,24 @@ describe("SupervisorPanelHost", () => {
     });
     const card = await screen.findByRole("article", { name: "Decision for Fix relay reconnect" });
     await act(async () => fireEvent.click(within(card).getByRole("button", { name: "Allow" })));
+    await act(async () => fireEvent.click(within(card).getByRole("button", { name: "Send now" })));
     expect(within(card).getByRole("alert")).toHaveTextContent("cmd_supervisor_answer is missing");
   });
 
   it("pauses, stops, undoes and sends through the actions", async () => {
     const { actions } = renderHost(panelSnapshotFixture);
     await screen.findByTestId("supervisor-status-line");
-    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Pause" })));
+    fireEvent.click(screen.getByRole("button", { name: "More supervisor actions" }));
+    await act(async () => fireEvent.click(screen.getByRole("menuitem", { name: "Pause supervisor" })));
     expect(actions.setPaused).toHaveBeenCalledWith(true);
-    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Stop Windows installer tests" })));
+    expect(screen.getByTestId("supervisor-panel-notice")).toHaveTextContent("Supervisor paused");
+    // A stop is held with a countdown and Cancel before it runs.
+    fireEvent.click(screen.getByRole("button", { name: "Stop Windows installer tests" }));
+    expect(actions.stop).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel stopping Windows installer tests" }));
+    fireEvent.click(screen.getByRole("button", { name: "Stop Windows installer tests" }));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Stop Windows installer tests now" })));
+    expect(actions.stop).toHaveBeenCalledTimes(1);
     expect(actions.stop).toHaveBeenCalledWith("win:wintests");
     fireEvent.click(screen.getByRole("button", { name: /^All \d+$/ }));
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Undo: Answered Release notes: v2026.1102.1" })));
@@ -208,10 +219,11 @@ describe("SupervisorPanelHost", () => {
         session: { ...session, updatedAtMs: NOW, health: { type: "failed", reason: "the agent exited in the middle of a turn" } },
       }),
     );
-    // The row, not the stuck-summary line that now also names the session.
+    // The failed row sits under Needs you; the stuck summary no longer repeats it.
     const killedRow = screen.getAllByTestId("session-row").find((r) => r.textContent?.includes("Killed agent"));
     expect(killedRow?.getAttribute("data-state")).toBe("failed");
-    expect(within(screen.getByTestId("supervisor-blockers")).getByTestId("blocker-line")).toHaveAttribute("data-kind", "failed");
+    expect(within(screen.getByRole("region", { name: "Needs you" })).getAllByTestId("session-row")).toContain(killedRow);
+    expect(screen.queryByTestId("supervisor-blockers")).toBeNull();
   });
 
   // The panel lists the active project's worktrees for a PR hand-off. That read must wait for

@@ -1,6 +1,7 @@
 import { groupOf } from "../attentionGroup";
 import type { FleetSession, PanelSnapshot, SessionRef } from "./contract";
 import type { PanelView } from "./model";
+import { elapsedSince } from "./timeFormat";
 import type { GlyphState } from "../../components/supervisorPanel/types";
 
 export type SessionBucket = "waiting" | "running" | "finished";
@@ -18,11 +19,7 @@ export interface UnifiedSessionItem {
   readonly age: string | null;
 }
 
-function shortAge(sinceMs: number | null, nowMs: number): string | null {
-  if (sinceMs === null) return null;
-  const elapsedMin = Math.max(1, Math.floor((nowMs - sinceMs) / 60_000));
-  return elapsedMin < 120 ? `${elapsedMin}m` : `${Math.floor(elapsedMin / 60)}h`;
-}
+const shortAge = elapsedSince;
 
 function shortPathTail(cwd: string): string {
   const parts = cwd.replace(/\\/g, "/").split("/").filter(Boolean);

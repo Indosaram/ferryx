@@ -1,7 +1,9 @@
 // Plain view-model props for the supervisor panel components. These mirror the shapes in
 // ui/src/lib/supervisorPanel/contract.ts but carry only display-ready strings, so the
 // components stay independent of the reducer (todo 10) that produces them.
+import type { PanelActionResult } from '../../lib/supervisorPanel/actions';
 import type { VoiceConversationProps } from '../supervisor/VoiceConversationButton';
+import type { ActionFeedback } from './controls';
 
 /** D12 status vocabulary. */
 export type GlyphState = 'needs' | 'working' | 'done' | 'failed' | 'idle';
@@ -33,6 +35,10 @@ export interface DecisionCardProps extends TouchProps {
   pending?: boolean;
   /** Why the last answer did not go through. */
   error?: string | null;
+  /** An answer held in its grace window: what will be sent, and when. */
+  queued?: { index: number; label: string; secondsLeft: number } | null;
+  onCancelQueued?: () => void;
+  onSendQueuedNow?: () => void;
 }
 
 export interface HandlingRowProps extends TouchProps {
@@ -40,8 +46,10 @@ export interface HandlingRowProps extends TouchProps {
   detail: string;
   computer?: string;
   onOpen: () => void;
-  /** Absent when the action names no session to stop. */
-  onStop?: () => void;
+  /** Absent when the action names no session to stop. Held for a grace window before it runs. */
+  onStop?: () => Promise<PanelActionResult>;
+  /** Where the stop's result is said. */
+  feedback?: ActionFeedback;
 }
 
 export interface SessionRowProps extends TouchProps {
@@ -83,6 +91,8 @@ export interface ActionLogProps extends TouchProps {
 }
 
 export interface StatusLineProps extends TouchProps {
+  /** The pause call is in flight. */
+  pausing?: boolean;
   /** Header sub line, for example "2 running · handled 4 things today". */
   summary: string;
   /** Hero sentence, for example "2 decisions for you." */

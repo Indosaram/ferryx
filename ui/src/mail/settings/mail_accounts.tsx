@@ -6,6 +6,7 @@
 // modular split and maps 1:1 to a single contentKind='mail' responsibility.
 
 import {useCallback, useEffect, useRef, useState} from 'react';
+import {useTranslation} from 'react-i18next';
 import { useConfirm } from '../app/components/ui/ConfirmDialog';
 import {
   ArrowDown,
@@ -61,9 +62,9 @@ type Feedback = {readonly kind: 'error' | 'success'; readonly message: string} |
 
 
 const ADD_OPTIONS = [
-  {view: 'oauth', provider: 'gmail', title: 'Gmail', body: 'Connect securely with Google', icon: Mail},
-  {view: 'oauth', provider: 'outlook', title: 'Outlook', body: 'Connect Microsoft mail', icon: Cloud},
-  {view: 'imap', title: 'IMAP / other', body: 'Use an email and app password', icon: Server},
+  {view: 'oauth', provider: 'gmail', title: 'Gmail', bodyKey: 'mailSettings.accounts.addGmailBody', icon: Mail},
+  {view: 'oauth', provider: 'outlook', title: 'Outlook', bodyKey: 'mailSettings.accounts.addOutlookBody', icon: Cloud},
+  {view: 'imap', title: 'IMAP / other', titleKey: 'mailSettings.accounts.addImapTitle', bodyKey: 'mailSettings.accounts.addImapBody', icon: Server},
 ] as const;
 
 function parseMailAccounts(resultJson: string): MailAccount[] | null {
@@ -140,6 +141,7 @@ function parseHttpsUrl(candidate: string): string | null {
 
 export function MailAccountsPane(
     {pane, store}: {pane: PaneDefinition; store: MahoSettingsStore}) {
+  const {t} = useTranslation();
   const confirm = useConfirm();
   const handler: MailSettingsHandler = store.getHandler();
   const mountedRef = useRef(true);
@@ -171,13 +173,13 @@ export function MailAccountsPane(
 
   useEffect(() => {
     loadAccountDisplay().catch((error: unknown) => {
-      if (mountedRef.current) setFeedback({kind: 'error', message: `Account colours did not load: ${String(error)}`});
+      if (mountedRef.current) setFeedback({kind: 'error', message: t('mailSettings.accounts.colorsLoadFailed', {error: String(error)})});
     });
-  }, []);
+  }, [t]);
 
   const runDisplayChange = (change: Promise<void>) => {
     change.catch((error: unknown) => {
-      if (mountedRef.current) setFeedback({kind: 'error', message: `Could not save the account display: ${String(error)}`});
+      if (mountedRef.current) setFeedback({kind: 'error', message: t('mailSettings.accounts.displaySaveFailed', {error: String(error)})});
     });
   };
 
@@ -192,17 +194,17 @@ export function MailAccountsPane(
   const loadAccounts = useCallback(async (): Promise<MailAccount[] | null> => {
     setModelState({status: 'loading'});
     try {
-      const {ok, resultJson} = await handler.mailListAccounts();
+      const {ok, resultJson, error} = await handler.mailListAccounts();
       if (!mountedRef.current) {
         return null;
       }
       if (!ok) {
-        setModelState(classifyMailSettingsFailure(resultJson, 'Could not load mail accounts.'));
+        setModelState(classifyMailSettingsFailure(error ?? {message: resultJson}, t('mailSettings.accounts.loadFailed')));
         return null;
       }
       const parsed = parseMailAccounts(resultJson);
       if (parsed === null) {
-        setModelState({status: 'error', message: 'The mail service returned invalid account data.'});
+        setModelState({status: 'error', message: t('mailSettings.accounts.invalidData')});
         return null;
       }
       setAccounts(parsed);
@@ -212,18 +214,18 @@ export function MailAccountsPane(
         const connected = parsed.some(account => !preOAuthIds.current.has(account.id));
         if (connected) {
           activeOAuthState.current = null;
-          setFeedback({kind: 'success', message: 'Mail account connected.'});
+          setFeedback({kind: 'success', message: t('mailSettings.accounts.connected')});
           setView('list');
         }
       }
       return parsed;
     } catch {
       if (mountedRef.current) {
-        setModelState({status: 'error', message: 'Could not load mail accounts.'});
+        setModelState({status: 'error', message: t('mailSettings.accounts.loadFailed')});
       }
       return null;
     }
-  }, [handler, view]);
+  }, [handler, view, t]);
 
   useEffect(() => {
     void loadAccounts();
@@ -276,9 +278,9 @@ export function MailAccountsPane(
   const removeAccount = async (account: MailAccount) => {
     if (busy) return;
     const remove = await confirm({
-      title: `Remove ${account.email}?`,
-      message: 'This deletes its local mail data and saved credentials, including any unsynced local changes.',
-      confirmLabel: 'Remove account',
+      title: t('mailSettings.accounts.removeConfirmTitle', {email: account.email}),
+      message: t('mailSettings.accounts.removeConfirmMessage'),
+      confirmLabel: t('mailSettings.accounts.removeAccount'),
       danger: true,
     });
     if (!remove) return;
@@ -286,13 +288,13 @@ export function MailAccountsPane(
     try {
       const {ok, resultJson} = await handler.mailDeleteAccount(account.id);
       if (!ok) {
-        setFeedback({kind: 'error', message: resultJson || 'Could not remove this account.'});
+        setFeedback({kind: 'error', message: resultJson || t('mailSettings.accounts.removeFailed')});
         return;
       }
-      setFeedback({kind: 'success', message: `Removed ${account.email}.`});
+      setFeedback({kind: 'success', message: t('mailSettings.accounts.removed', {email: account.email})});
       await loadAccounts();
     } catch {
-      setFeedback({kind: 'error', message: 'Could not remove this account.'});
+      setFeedback({kind: 'error', message: t('mailSettings.accounts.removeFailed')});
     } finally {
       setBusy(false);
     }
@@ -302,13 +304,13 @@ export function MailAccountsPane(
     try {
       const {ok, resultJson} = await handler.mailReconnectAccount(account.id);
       if (!ok) {
-        setFeedback({kind: 'error', message: resultJson || 'Could not reconnect this account.'});
+        setFeedback({kind: 'error', message: resultJson || t('mailSettings.accounts.reconnectFailed')});
         return;
       }
-      setFeedback({kind: 'success', message: `Reconnecting ${account.email}…`});
+      setFeedback({kind: 'success', message: t('mailSettings.accounts.reconnecting', {email: account.email})});
       await loadAccounts();
     } catch {
-      setFeedback({kind: 'error', message: 'Could not reconnect this account.'});
+      setFeedback({kind: 'error', message: t('mailSettings.accounts.reconnectFailed')});
     }
   };
 
@@ -321,12 +323,12 @@ export function MailAccountsPane(
     try {
       const {ok, resultJson} = await handler.mailBeginOAuth(provider);
       if (!ok) {
-        setFeedback({kind: 'error', message: resultJson || 'OAuth is unavailable. Try IMAP instead.'});
+        setFeedback({kind: 'error', message: resultJson || t('mailSettings.accounts.oauthUnavailable')});
         return;
       }
       const oauthStart = parseOAuthStartResponse(resultJson);
       if (oauthStart === null) {
-        setFeedback({kind: 'error', message: 'The mail service returned an invalid authorization link.'});
+        setFeedback({kind: 'error', message: t('mailSettings.accounts.invalidAuthLink')});
         return;
       }
       if (attempt !== oauthAttempt.current || !mountedRef.current) {
@@ -337,7 +339,7 @@ export function MailAccountsPane(
       window.open(oauthStart.authUrl, '_blank', 'noopener,noreferrer');
       setView('oauth');
     } catch {
-      setFeedback({kind: 'error', message: 'OAuth is unavailable. Try IMAP instead.'});
+      setFeedback({kind: 'error', message: t('mailSettings.accounts.oauthUnavailable')});
     } finally {
       setBusy(false);
     }
@@ -347,7 +349,7 @@ export function MailAccountsPane(
     const username = email.trim();
     const host = imapHost.trim();
     if (!username || !password || !host) {
-      setFeedback({kind: 'error', message: 'Email, app password, and IMAP host are required.'});
+      setFeedback({kind: 'error', message: t('mailSettings.accounts.imapRequired')});
       return;
     }
     setBusy(true);
@@ -360,22 +362,22 @@ export function MailAccountsPane(
         username, auth_type: 'password', password,
       }));
       if (!probe.ok) {
-        setFeedback({kind: 'error', message: probe.resultJson || 'Could not connect to the IMAP server.'});
+        setFeedback({kind: 'error', message: probe.resultJson || t('mailSettings.accounts.imapConnectFailed')});
         return;
       }
       const {ok, resultJson} = await handler.mailAddAccount(requestJson);
       if (!ok) {
-        setFeedback({kind: 'error', message: resultJson || 'Could not add this mail account.'});
+        setFeedback({kind: 'error', message: resultJson || t('mailSettings.accounts.addFailed')});
         return;
       }
       setEmail('');
       setPassword('');
       setImapHost('');
-      setFeedback({kind: 'success', message: 'Mail account added. IMAP connection verified; outgoing mail has not been tested.'});
+      setFeedback({kind: 'success', message: t('mailSettings.accounts.added')});
       setView('list');
       await loadAccounts();
     } catch {
-      setFeedback({kind: 'error', message: 'Could not connect or add this mail account. Try again.'});
+      setFeedback({kind: 'error', message: t('mailSettings.accounts.connectOrAddFailed')});
     } finally {
       setBusy(false);
     }
@@ -391,37 +393,41 @@ export function MailAccountsPane(
       ) : null}
 
       <SectionCard
-        title="Connected accounts"
-        description="Manage the mail accounts connected to Ferryx. Add new accounts or remove ones you no longer use."
+        title={t('mailSettings.accounts.connectedTitle')}
+        description={t('mailSettings.accounts.connectedDescription')}
         action={view === 'list' ? (
           <Button type="button" size="sm" variant="outline" onClick={() => { setFeedback(null); setView('picker'); }}>
             <Plus aria-hidden="true" />
-            Add account
+            {t('mailSettings.accounts.addAccount')}
           </Button>
         ) : null}>
         {modelState.status === 'loading' ? (
           <div className="flex items-center gap-3 border-b border-border px-6 py-6 text-sm text-muted-foreground">
             <Loader2 className="size-4 animate-spin" aria-hidden="true" />
-            Loading mail accounts…
+            {t('mailSettings.accounts.loading')}
           </div>
         ) : null}
 
         {modelState.status === 'unavailable' || modelState.status === 'error' ? (
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-6 py-4 text-sm text-muted-foreground">
             <span>{modelState.message}</span>
-            <Button type="button" size="sm" variant="outline" onClick={() => { void loadAccounts(); }}>Retry</Button>
+            <Button type="button" size="sm" variant="outline" onClick={() => { void loadAccounts(); }}>{t('mailSettings.common.retry')}</Button>
           </div>
         ) : null}
 
         {modelState.status === 'empty' ? (
           <div className="border-b border-border px-6 py-4 text-sm leading-6 text-muted-foreground">
-            No mail accounts connected yet.
+            {t('mailSettings.accounts.empty')}
           </div>
         ) : null}
 
         {orderedAccounts.map((account, index) => {
           const shown = displayFor(account.id, accountIds, accountDisplay);
           const needsAttention = account.status !== '' && account.status !== 'connected' && account.status !== 'ok';
+          const colorName = (color: string) => {
+            const name = ACCOUNT_COLOR_NAMES[color];
+            return name ? t(`mailSettings.accounts.colors.${name.toLowerCase()}`, {defaultValue: name}) : color;
+          };
           const secondary = [account.displayName, account.provider].filter(Boolean).join(' · ');
           return (
             <div key={account.id} className="flex items-center gap-3 border-b border-border px-6 py-4">
@@ -434,15 +440,15 @@ export function MailAccountsPane(
                 <p className="truncate text-sm font-medium text-foreground">{account.email}</p>
                 {secondary ? <p className="mt-0.5 truncate text-xs text-muted-foreground">{secondary}</p> : null}
                 <div className="mt-2 flex flex-wrap items-center gap-2">
-                  <div role="radiogroup" aria-label={`Colour for ${account.email}`} className="flex flex-wrap items-center">
+                  <div role="radiogroup" aria-label={t('mailSettings.accounts.colorFor', {email: account.email})} className="flex flex-wrap items-center">
                     {ACCOUNT_PALETTE.map(color => (
                       <button
                         key={color}
                         type="button"
                         role="radio"
                         aria-checked={shown.color === color}
-                        aria-label={ACCOUNT_COLOR_NAMES[color] ?? color}
-                        title={ACCOUNT_COLOR_NAMES[color] ?? color}
+                        aria-label={colorName(color)}
+                        title={colorName(color)}
                         className="group/swatch flex size-6 items-center justify-center rounded-full pointer-coarse:size-11 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                         onClick={() => { runDisplayChange(setAccountColor(account.id, color)); }}
                       >
@@ -456,10 +462,10 @@ export function MailAccountsPane(
                     ))}
                   </div>
                   <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                    Short name
+                    {t('mailSettings.accounts.shortName')}
                   <Input
                     key={shown.alias ?? ''}
-                    aria-label={`Short name for ${account.email}`}
+                    aria-label={t('mailSettings.accounts.shortNameFor', {email: account.email})}
                     placeholder={account.email.split('@')[0]}
                     defaultValue={shown.alias ?? ''}
                     maxLength={24}
@@ -477,25 +483,25 @@ export function MailAccountsPane(
                       checked={!accountDisplay.aiExcluded.includes(account.id)}
                       onChange={event => { runDisplayChange(setAccountAiAccess(account.id, event.currentTarget.checked)); }}
                     />
-                    Assistant can read this account
+                    {t('mailSettings.accounts.assistantCanRead')}
                   </label>
                 </div>
               </div>
               <div className="flex shrink-0 flex-col">
-                <Button type="button" size="icon" variant="ghost" className="size-6 pointer-coarse:size-11" disabled={index === 0} aria-label={`Move ${account.email} up`} onClick={() => { moveAccount(index, -1); }}>
+                <Button type="button" size="icon" variant="ghost" className="size-6 pointer-coarse:size-11" disabled={index === 0} aria-label={t('mailSettings.accounts.moveUp', {email: account.email})} onClick={() => { moveAccount(index, -1); }}>
                   <ArrowUp aria-hidden="true" />
                 </Button>
-                <Button type="button" size="icon" variant="ghost" className="size-6 pointer-coarse:size-11" disabled={index === orderedAccounts.length - 1} aria-label={`Move ${account.email} down`} onClick={() => { moveAccount(index, 1); }}>
+                <Button type="button" size="icon" variant="ghost" className="size-6 pointer-coarse:size-11" disabled={index === orderedAccounts.length - 1} aria-label={t('mailSettings.accounts.moveDown', {email: account.email})} onClick={() => { moveAccount(index, 1); }}>
                   <ArrowDown aria-hidden="true" />
                 </Button>
               </div>
               {needsAttention ? (
-                <Button type="button" size="sm" variant="outline" aria-label={`Reconnect ${account.email}`} onClick={() => { void reconnectAccount(account); }}>
+                <Button type="button" size="sm" variant="outline" aria-label={t('mailSettings.accounts.reconnectFor', {email: account.email})} onClick={() => { void reconnectAccount(account); }}>
                   <RefreshCw aria-hidden="true" />
-                  Reconnect
+                  {t('mailSettings.accounts.reconnect')}
                 </Button>
               ) : null}
-              <Button type="button" size="icon" variant="ghost" className="size-8 shrink-0 pointer-coarse:size-11 text-muted-foreground hover:text-destructive" disabled={busy} aria-label={`Remove ${account.email}`} onClick={() => { void removeAccount(account); }}>
+              <Button type="button" size="icon" variant="ghost" className="size-8 shrink-0 pointer-coarse:size-11 text-muted-foreground hover:text-destructive" disabled={busy} aria-label={t('mailSettings.accounts.removeFor', {email: account.email})} onClick={() => { void removeAccount(account); }}>
                 <Trash2 aria-hidden="true" />
               </Button>
             </div>
@@ -525,8 +531,8 @@ export function MailAccountsPane(
                       <Icon className="size-4 text-muted-foreground transition-colors group-hover:text-foreground" aria-hidden="true" />
                     </span>
                     <span>
-                      <span className="block text-sm font-semibold text-foreground">{option.title}</span>
-                      <span className="mt-1 block text-xs text-muted-foreground">{option.body}</span>
+                      <span className="block text-sm font-semibold text-foreground">{'titleKey' in option ? t(option.titleKey) : option.title}</span>
+                      <span className="mt-1 block text-xs text-muted-foreground">{t(option.bodyKey)}</span>
                     </span>
                   </button>
                 );
@@ -534,7 +540,7 @@ export function MailAccountsPane(
             </div>
             <Button type="button" size="sm" variant="ghost" className="px-0 text-muted-foreground hover:bg-transparent hover:text-foreground" onClick={() => { ++oauthAttempt.current; setView('list'); }}>
               <ArrowLeft aria-hidden="true" />
-              Cancel
+              {t('common.cancel')}
             </Button>
           </div>
         ) : null}
@@ -543,27 +549,27 @@ export function MailAccountsPane(
           <div className="flex flex-col items-center gap-4 border-b border-border px-6 py-8 text-center">
             <Loader2 className="size-8 animate-spin text-muted-foreground" aria-hidden="true" />
             <div>
-              <p className="text-sm font-semibold text-foreground">Waiting for authorization…</p>
+              <p className="text-sm font-semibold text-foreground">{t('mailSettings.accounts.waitingAuth')}</p>
               <p className="mt-1 text-xs text-muted-foreground">
-                Finish signing in to {oauthProvider === 'gmail' ? 'Google' : 'Microsoft'} in the new tab.
+                {t('mailSettings.accounts.finishSignIn', {provider: oauthProvider === 'gmail' ? 'Google' : 'Microsoft'})}
               </p>
             </div>
-            <Button type="button" size="sm" variant="outline" onClick={cancelOAuth}>Cancel</Button>
+            <Button type="button" size="sm" variant="outline" onClick={cancelOAuth}>{t('common.cancel')}</Button>
           </div>
         ) : null}
 
         {view === 'imap' ? (
           <div className="flex flex-col gap-4 border-b border-border px-6 py-5">
-            <MailField label="Email" type="email" value={email} placeholder="you@example.com" onChange={setEmail} />
-            <MailField label="App password" type="password" value={password} placeholder="App-specific password" onChange={setPassword} />
-            <MailField label="IMAP host" value={imapHost} placeholder="imap.example.com" onChange={setImapHost} />
+            <MailField id="mail-account-email" label={t('mailSettings.accounts.email')} type="email" value={email} placeholder="you@example.com" onChange={setEmail} />
+            <MailField id="mail-account-app-password" label={t('mailSettings.accounts.appPassword')} type="password" value={password} placeholder={t('mailSettings.accounts.appPasswordPlaceholder')} onChange={setPassword} />
+            <MailField id="mail-account-imap-host" label={t('mailSettings.accounts.imapHost')} value={imapHost} placeholder="imap.example.com" onChange={setImapHost} />
             <div className="flex items-center gap-2">
               <Button type="button" disabled={busy} onClick={() => { void connectImap(); }}>
-                {busy ? 'Testing connection…' : 'Connect account'}
+                {busy ? t('mailSettings.accounts.testingConnection') : t('mailSettings.accounts.connectAccount')}
               </Button>
               <Button type="button" variant="ghost" disabled={busy} onClick={() => { setPassword(''); setView('picker'); }}>
                 <ArrowLeft aria-hidden="true" />
-                Back
+                {t('common.back')}
               </Button>
             </div>
           </div>
@@ -575,14 +581,14 @@ export function MailAccountsPane(
 }
 
 function MailField(
-    {label, type = 'text', value, placeholder, onChange}: {
+    {id, label, type = 'text', value, placeholder, onChange}: {
+      readonly id: string;
       readonly label: string;
       readonly type?: string;
       readonly value: string;
       readonly placeholder: string;
       readonly onChange: (value: string) => void;
     }) {
-  const id = `mail-account-${label.toLowerCase().replaceAll(' ', '-')}`;
   return (
     <div className="space-y-1.5">
       <label htmlFor={id} className="text-sm font-medium text-foreground">{label}</label>

@@ -77,7 +77,7 @@ export function MiniCalendar({ value, onChange, events, weekStartsOn = 0 }: Mini
             type="button"
             onClick={handlePrevMonth}
             className="mail-pressable flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:h-11 pointer-coarse:w-11"
-            aria-label="Previous month"
+            aria-label={t("calendar.previousMonth")}
           >
             <ChevronLeft size={14} />
           </button>
@@ -85,7 +85,7 @@ export function MiniCalendar({ value, onChange, events, weekStartsOn = 0 }: Mini
             type="button"
             onClick={handleNextMonth}
             className="mail-pressable flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:h-11 pointer-coarse:w-11"
-            aria-label="Next month"
+            aria-label={t("calendar.nextMonth")}
           >
             <ChevronRight size={14} />
           </button>

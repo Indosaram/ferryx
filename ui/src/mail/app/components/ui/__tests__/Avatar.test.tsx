@@ -76,3 +76,12 @@ describe("Avatar", () => {
     expect(cXl.firstElementChild?.className).toContain("h-16 w-16");
   });
 });
+
+describe("avatarInkClass", () => {
+  it("uses dark initials on light fills and white on dark ones", async () => {
+    const { avatarInkClass } = await import("../Avatar");
+    expect(avatarInkClass("#d97706")).toBe("text-black"); // amber-600
+    expect(avatarInkClass("#0891b2")).toBe("text-black"); // cyan-600
+    expect(avatarInkClass("#4f46e5")).toBe("text-white"); // indigo-600
+  });
+});

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode, type TouchEvent } from "react";
 
+import { useTranslation } from "react-i18next";
 import { useFocusTrap } from "../../hooks/useFocusTrap";
 import { cn } from "../../lib/utils";
 
@@ -12,6 +13,7 @@ interface MobileDrawerProps {
 const SWIPE_CLOSE_THRESHOLD = 50;
 
 export function MobileDrawer({ isOpen, onClose, children }: MobileDrawerProps) {
+  const { t } = useTranslation();
   const drawerRef = useRef<HTMLDivElement>(null);
   const [touchStartX, setTouchStartX] = useState<number | null>(null);
   const [dragOffset, setDragOffset] = useState(0);
@@ -96,7 +98,7 @@ export function MobileDrawer({ isOpen, onClose, children }: MobileDrawerProps) {
     >
       <button
         type="button"
-        aria-label="Close navigation drawer"
+        aria-label={t("mobile.closeDrawer")}
         className={cn(
           "absolute inset-0 bg-black/50 transition-opacity duration-300",
           isOpen ? "opacity-100" : "opacity-0",
@@ -108,7 +110,7 @@ export function MobileDrawer({ isOpen, onClose, children }: MobileDrawerProps) {
         ref={drawerRef}
         role="dialog"
         aria-modal="true"
-        aria-label="Mailbox folders"
+        aria-label={t("mobile.mailboxFolders")}
         tabIndex={-1}
         className="absolute inset-y-0 left-0 flex h-full w-[80%] max-w-[320px] flex-col overflow-hidden border-r border-border bg-background shadow-2xl transition-transform duration-300"
         style={{ transform: drawerTransform }}

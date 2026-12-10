@@ -338,6 +338,37 @@ fn refresh_oauth2_token(
     credential_key: &[u8; 32],
     account: &Account,
 ) -> Result<String> {
+    let plan = prepare_oauth2_refresh(conn, credential_key, account)?;
+    let refreshed = execute_oauth2_refresh(&plan)?;
+    persist_refreshed_oauth2_credentials(
+        conn,
+        credential_key,
+        &account.id,
+        &refreshed.access_token,
+        refreshed.refresh_token.as_deref(),
+        refreshed.expires_at.as_deref(),
+    )?;
+    Ok(refreshed.access_token)
+}
+
+/// Everything the token endpoint call needs, read from the store up front so
+/// the HTTP round trip (up to 30 s) runs without the database connection.
+struct OAuth2RefreshPlan {
+    token_url: String,
+    form: Vec<(&'static str, String)>,
+}
+
+struct OAuth2Refreshed {
+    access_token: String,
+    refresh_token: Option<String>,
+    expires_at: Option<String>,
+}
+
+fn prepare_oauth2_refresh(
+    conn: &Connection,
+    credential_key: &[u8; 32],
+    account: &Account,
+) -> Result<OAuth2RefreshPlan> {
     let token_url = token_endpoint(&account.auth_type).ok_or_else(|| {
         MailFfiError::OAuth2Refresh(format!("unknown provider {}", account.auth_type))
     })?;
@@ -373,16 +404,26 @@ fn refresh_oauth2_token(
     )?
     .ok_or_else(|| MailFfiError::OAuth2Refresh("missing refresh_token".into()))?;
 
-    let params = build_refresh_params(&client_id, &client_secret, &refresh_token);
+    let form = build_refresh_params(&client_id, &client_secret, &refresh_token)
+        .into_iter()
+        .map(|(name, value)| (name, value.to_string()))
+        .collect();
+    Ok(OAuth2RefreshPlan {
+        token_url: token_url.to_string(),
+        form,
+    })
+}
 
+/// The token endpoint round trip. Touches no database state.
+fn execute_oauth2_refresh(plan: &OAuth2RefreshPlan) -> Result<OAuth2Refreshed> {
     let http = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| MailFfiError::OAuth2Refresh(format!("http client: {e}")))?;
 
     let resp = http
-        .post(token_url)
-        .form(&params)
+        .post(plan.token_url.as_str())
+        .form(&plan.form)
         .send()
         .map_err(|e| MailFfiError::OAuth2Refresh(format!("request: {e}")))?;
 
@@ -406,18 +447,140 @@ fn refresh_oauth2_token(
         .expires_in
         .map(|secs| (Utc::now() + chrono::Duration::seconds(secs)).to_rfc3339());
 
-    let new_access_token = token.access_token;
-    let rotated_refresh_token = token.refresh_token;
-    persist_refreshed_oauth2_credentials(
-        conn,
-        credential_key,
-        &account.id,
-        &new_access_token,
-        rotated_refresh_token.as_deref(),
-        expires_at.as_deref(),
-    )?;
+    Ok(OAuth2Refreshed {
+        access_token: token.access_token,
+        refresh_token: token.refresh_token,
+        expires_at,
+    })
+}
 
-    Ok(new_access_token)
+/// Serializes token refreshes per account. The refresh itself runs without the
+/// database connection, so two callers could otherwise both spend the same
+/// (possibly rotating) refresh token.
+fn oauth_refresh_lock(account_id: &str) -> Arc<std::sync::Mutex<()>> {
+    static LOCKS: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<String, Arc<std::sync::Mutex<()>>>>,
+    > = std::sync::LazyLock::new(Default::default);
+    let mut locks = LOCKS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    Arc::clone(locks.entry(account_id.to_string()).or_default())
+}
+
+/// [`resolve_account_auth`] for callers that hold the shared pool rather than
+/// a connection: the store is read in one short lease, an OAuth2 refresh (an
+/// HTTP round trip of up to 30 s) runs with no lease held, and the rotated
+/// token is written back in a second short lease. The pool is one connection
+/// behind a mutex, so holding it across the refresh would stall every other
+/// mail operation in the process.
+pub fn resolve_account_auth_pooled(
+    pool: &ferryx_mail_core::db::SqlitePool,
+    credential_key: &[u8; 32],
+    account_id: &str,
+) -> Result<AccountAuth> {
+    enum Lease {
+        Ready(AccountAuth),
+        Refresh {
+            account: Account,
+            current: Option<String>,
+            expired: bool,
+            plan: Result<OAuth2RefreshPlan>,
+        },
+    }
+    let read = |pool: &ferryx_mail_core::db::SqlitePool| -> Result<Lease> {
+        let conn = pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
+        let account = load_account(&conn, account_id)?;
+        if !account.auth_type.starts_with("oauth2") {
+            return resolve_account_auth(&conn, credential_key, account_id).map(Lease::Ready);
+        }
+        let current = column_or_encrypted(
+            account.oauth2_access_token.clone(),
+            &conn,
+            credential_key,
+            &account.id,
+            "oauth2_access_token",
+        )?;
+        let expired = account
+            .oauth2_expires_at
+            .as_deref()
+            .map(is_expired)
+            .unwrap_or(false);
+        if let Some(token) = current.as_ref().filter(|_| !expired) {
+            return Ok(Lease::Ready(AccountAuth {
+                account,
+                auth: ImapAuth::OAuth2 { access_token: token.clone() },
+            }));
+        }
+        let plan = prepare_oauth2_refresh(&conn, credential_key, &account);
+        Ok(Lease::Refresh { account, current, expired, plan })
+    };
+
+    if let Lease::Ready(auth) = read(pool)? {
+        return Ok(auth);
+    }
+    let refresh_lock = oauth_refresh_lock(account_id);
+    let _refreshing = refresh_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Another caller may have refreshed while this one waited for the lock.
+    let (account, current, expired, plan) = match read(pool)? {
+        Lease::Ready(auth) => return Ok(auth),
+        Lease::Refresh { account, current, expired, plan } => (account, current, expired, plan),
+    };
+    let refreshed = plan.and_then(|plan| execute_oauth2_refresh(&plan)).and_then(|refreshed| {
+        let conn = pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
+        persist_refreshed_oauth2_credentials(
+            &conn,
+            credential_key,
+            &account.id,
+            &refreshed.access_token,
+            refreshed.refresh_token.as_deref(),
+            refreshed.expires_at.as_deref(),
+        )?;
+        Ok(refreshed.access_token)
+    });
+    let access_token = match refreshed {
+        Ok(token) => {
+            crate::ffi::emit_refresh_succeeded_event(&account.id);
+            token
+        }
+        Err(refresh_err) => {
+            crate::ffi::emit_reauth_event(
+                &account.id,
+                &account.auth_type,
+                classify_reauth_reason(&refresh_err),
+            );
+            match current {
+                Some(token) if !expired => token,
+                _ => return Err(refresh_err),
+            }
+        }
+    };
+    Ok(AccountAuth {
+        account,
+        auth: ImapAuth::OAuth2 { access_token },
+    })
+}
+
+/// [`connect_imap_with_retry`] for pool holders: the IMAP connect and any
+/// forced OAuth2 refresh run with no database lease held.
+pub fn connect_imap_with_retry_pooled(
+    pool: &ferryx_mail_core::db::SqlitePool,
+    credential_key: &[u8; 32],
+    resolved: &mut AccountAuth,
+) -> Result<ImapClient> {
+    match connect_imap(resolved) {
+        Ok(client) => Ok(client),
+        Err(err) if resolved.account.auth_type.starts_with("oauth2") && is_auth_error(&err) => {
+            log::warn!(
+                "[mail-ffi] IMAP authentication failed for oauth2 account {}; forcing token refresh and retrying once: {err}",
+                resolved.account.id
+            );
+            {
+                let conn = pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
+                invalidate_oauth2_token(&conn, &resolved.account.id)?;
+            }
+            *resolved = resolve_account_auth_pooled(pool, credential_key, &resolved.account.id)?;
+            connect_imap(resolved)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[derive(serde::Deserialize)]

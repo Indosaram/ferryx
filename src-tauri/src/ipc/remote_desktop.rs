@@ -56,6 +56,52 @@ pub mod wire {
         pub primary: bool,
     }
 
+    /// One host display mode; `width`/`height` are backing pixels.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct RdDisplayMode {
+        pub width: u32,
+        pub height: u32,
+        pub logical_width: u32,
+        pub logical_height: u32,
+        pub refresh_millihertz: u32,
+    }
+
+    impl From<ferryx_rd_proto::DisplayMode> for RdDisplayMode {
+        fn from(mode: ferryx_rd_proto::DisplayMode) -> Self {
+            Self {
+                width: mode.width,
+                height: mode.height,
+                logical_width: mode.logical_width,
+                logical_height: mode.logical_height,
+                refresh_millihertz: mode.refresh_millihertz,
+            }
+        }
+    }
+
+    impl From<RdDisplayMode> for ferryx_rd_proto::DisplayMode {
+        fn from(mode: RdDisplayMode) -> Self {
+            Self {
+                width: mode.width,
+                height: mode.height,
+                logical_width: mode.logical_width,
+                logical_height: mode.logical_height,
+                refresh_millihertz: mode.refresh_millihertz,
+            }
+        }
+    }
+
+    /// The modes a host display offers; present only for hosts that can switch modes.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct RdDisplayModes {
+        pub display_index: u8,
+        pub custom_allowed: bool,
+        pub changed: bool,
+        pub current: RdDisplayMode,
+        pub modes: Vec<RdDisplayMode>,
+    }
+
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase")]
     pub struct RdSessionMeta {
@@ -77,6 +123,9 @@ pub mod wire {
         pub clipboard_allowed: bool,
         pub audio_available: bool,
         pub audio_muted: bool,
+        pub display_modes: Vec<RdDisplayModes>,
+        /// The host's refusal of the latest display mode request, if it refused.
+        pub display_mode_error: Option<String>,
     }
 
     #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -799,6 +848,20 @@ pub mod wire {
                 clipboard_allowed: true,
                 audio_available: true,
                 audio_muted: false,
+                display_modes: vec![RdDisplayModes {
+                    display_index: 0,
+                    custom_allowed: false,
+                    changed: true,
+                    current: RdDisplayMode {
+                        width: 1920,
+                        height: 1080,
+                        logical_width: 1920,
+                        logical_height: 1080,
+                        refresh_millihertz: 60_000,
+                    },
+                    modes: vec![],
+                }],
+                display_mode_error: None,
             };
             let encoded_meta = encode_meta_message(&meta);
             assert_eq!(encoded_meta[0], FRAME_KIND_META);
@@ -874,13 +937,14 @@ pub mod viewer {
         detect_codec, CodecKind, DecodedVideoFrame, HardwareAcceleration, HevcDecoder,
     };
     use ferryx_rd_proto::{
-        ControlMessage, StreamCodecPreference, StreamOptionsActive, StreamOptionsRequest,
+        ControlMessage, DisplayModeStatus, StreamCodecPreference, StreamOptionsActive,
+        StreamOptionsRequest,
     };
     use parking_lot::Mutex;
     use serde::{Deserialize, Serialize};
     use tauri::ipc::{Channel, Response};
 
-    use super::wire::{self, RdDisplayInfo, RdSessionMeta};
+    use super::wire::{self, RdDisplayInfo, RdDisplayModes, RdSessionMeta};
     use crate::ipc::remote_desktop_codec::{CodecAction, RdCodecPolicy};
     use crate::ipc::remote_desktop_media::{RdAudioPlayer, RdClipboardBridge, RdCursorEncoder};
     use crate::ipc::remote_desktop_stats::RdTelemetry;
@@ -983,6 +1047,21 @@ pub mod viewer {
                 .snapshot(None, Instant::now())
                 .present_fps;
             let audio_muted = self.shared.audio.lock().is_muted();
+            let display_modes = stream_state
+                .display_modes
+                .iter()
+                .map(|list| RdDisplayModes {
+                    display_index: list.display_index,
+                    custom_allowed: list.custom_allowed,
+                    changed: list.changed,
+                    current: list.current.into(),
+                    modes: list.modes.iter().copied().map(Into::into).collect(),
+                })
+                .collect();
+            let display_mode_error = stream_state
+                .display_mode_result
+                .filter(|result| result.status != DisplayModeStatus::Applied)
+                .map(|result| result.message);
             RdSessionMeta {
                 route: (*self.route.lock()).to_owned(),
                 host_name: self.host_name.lock().clone(),
@@ -1002,6 +1081,8 @@ pub mod viewer {
                 clipboard_allowed: session.clipboard_allowed().unwrap_or(false),
                 audio_available: self.shared.audio_available.load(Ordering::Relaxed),
                 audio_muted,
+                display_modes,
+                display_mode_error,
             }
         }
 
@@ -1759,6 +1840,19 @@ pub mod viewer {
                             ),
                         }
                     }
+                    Ok(SessionEvent::StreamConfig(ControlMessage::DisplayModeResult(result))) => {
+                        if result.status != DisplayModeStatus::Applied {
+                            tracing::info!(
+                                status = ?result.status,
+                                message = %result.message,
+                                "remote desktop host refused a display mode change"
+                            );
+                        }
+                        meta_dirty = true;
+                    }
+                    Ok(SessionEvent::StreamConfig(ControlMessage::DisplayModeList(_))) => {
+                        meta_dirty = true;
+                    }
                     Ok(SessionEvent::StreamConfig(
                         ControlMessage::HostDisplayList(_)
                         | ControlMessage::GuestPermissions(_)
@@ -2409,12 +2503,14 @@ pub mod viewer {
 pub mod commands {
     use std::collections::HashMap;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::Arc;
 
     use ferryx_rd_app::frame_queue::PlayoutMode;
     use ferryx_rd_app::{ClientSession, PairingStore, SessionConfig};
-    use ferryx_rd_proto::{ControlMessage, InputEvent, StreamCodecPreference};
+    use ferryx_rd_proto::{
+        ControlMessage, DisplayMode, DisplayModeRequest, InputEvent, StreamCodecPreference,
+    };
     use parking_lot::Mutex;
     use serde::{Deserialize, Serialize};
     use tauri::ipc::{Channel, Response};
@@ -2425,7 +2521,8 @@ pub mod commands {
     };
     use super::viewer::{self, RdScaleMode, ViewerRuntime};
     use super::wire::{
-        self, InputMapper, RdInputEvent, RdSessionMeta, RdSpecialKeyAction, RdStreamOptions,
+        self, InputMapper, RdDisplayMode, RdInputEvent, RdSessionMeta, RdSpecialKeyAction,
+        RdStreamOptions,
     };
     use crate::ipc::display_refresh::{self, DisplayRefreshInfo};
     use crate::ipc::error::IpcError;
@@ -3350,6 +3447,43 @@ pub mod commands {
             .set_audio_stats(active, underruns, drops);
         entry.runtime.emit_meta(&entry.session);
         Ok(muted)
+    }
+
+    /// Switches a host display to `mode`, or back to its original mode when `mode` is absent.
+    /// The host answers asynchronously; the meta carries the new modes or the refusal.
+    #[tauri::command]
+    pub async fn cmd_rd_set_display_mode(
+        rd_session_id: String,
+        display_index: u8,
+        mode: Option<RdDisplayMode>,
+    ) -> Result<(), IpcError> {
+        static NEXT_REQUEST_ID: AtomicU32 = AtomicU32::new(1);
+        let entry = session_or_not_found(&rd_session_id)?;
+        crate::ipc::run_blocking(move || {
+            let state = entry
+                .session
+                .stream_state()
+                .map_err(|error| rd_error(RD_CONNECT_FAILED, error.to_string()))?;
+            if !state
+                .display_modes
+                .iter()
+                .any(|list| list.display_index == display_index)
+            {
+                return Err(rd_error(
+                    RD_UNSUPPORTED,
+                    "The remote host cannot change this display's resolution",
+                ));
+            }
+            entry
+                .session
+                .request_display_mode(DisplayModeRequest {
+                    request_id: NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed),
+                    display_index,
+                    mode: mode.map_or(DisplayMode::RESTORE, Into::into),
+                })
+                .map_err(|error| rd_error(RD_CONNECT_FAILED, error.to_string()))
+        })
+        .await
     }
 
     #[tauri::command]
