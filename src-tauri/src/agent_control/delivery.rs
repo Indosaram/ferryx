@@ -1013,12 +1013,16 @@ mod tests {
         assert_eq!(backend.write_attempts.load(Ordering::SeqCst), 0);
     }
 
-    fn not_ready_report(session_id: &str, request_id: &str) -> DeliveryReport {
+    fn not_ready_report(
+        session_id: &str,
+        request_id: &str,
+        message: Option<&str>,
+    ) -> DeliveryReport {
         DeliveryReport::NotReady {
             request_id: request_id.into(),
             session_id: session_id.into(),
             code: ferryx_hub::agent_control::PANE_NOT_READY.into(),
-            message: None,
+            message: message.map(str::to_string),
         }
     }
 
@@ -1087,7 +1091,7 @@ mod tests {
 
         assert_eq!(
             deliver_one(&state, session_id, "sv-goal-r1-d4").await.expect("not an error"),
-            not_ready_report(session_id, "sv-goal-r1-d4")
+            not_ready_report(session_id, "sv-goal-r1-d4", Some("the pane is working, not idle"))
         );
         assert!(begun.elapsed() >= PANE_READY_WAIT, "it waited the bounded time for readiness");
         assert_eq!(backend.write_attempts.load(Ordering::SeqCst), 0, "nothing was typed");
@@ -1101,7 +1105,11 @@ mod tests {
 
         assert_eq!(
             deliver_one(&state, session_id, "sv-goal-r1-d5").await.expect("not an error"),
-            not_ready_report(session_id, "sv-goal-r1-d5")
+            not_ready_report(
+                session_id,
+                "sv-goal-r1-d5",
+                Some("the pane has no observer reading yet (still starting)")
+            )
         );
         assert_eq!(backend.write_attempts.load(Ordering::SeqCst), 0, "nothing was typed");
     }
@@ -1159,7 +1167,11 @@ mod tests {
 
         assert_eq!(
             deliver_one(&state, session_id, "sv-goal-r1-d9").await.expect("not an error"),
-            not_ready_report(session_id, "sv-goal-r1-d9"),
+            not_ready_report(
+                session_id,
+                "sv-goal-r1-d9",
+                Some("the pane reads idle but newer input to it is not settled yet")
+            ),
             "the stale Idle cannot carry this request's start"
         );
         assert!(begun.elapsed() >= PANE_READY_WAIT, "it waited the bounded time for readiness");
@@ -1263,7 +1275,11 @@ mod tests {
 
         assert_eq!(
             delivery.await.expect("typed"),
-            not_ready_report(session_id, "sv-goal-r1-d7"),
+            not_ready_report(
+                session_id,
+                "sv-goal-r1-d7",
+                Some("the pane reads idle but newer input to it is not settled yet")
+            ),
             "the Enter ahead reached the pane after the readiness check: under the step the \
              pane is no longer observed ready, so nothing is typed"
         );
@@ -1369,7 +1385,7 @@ mod tests {
             }
         );
         // A pane that was not ready typed nothing: released and held.
-        let not_ready = serde_json::to_value(not_ready_report("pane", "sv-1")).unwrap();
+        let not_ready = serde_json::to_value(not_ready_report("pane", "sv-1", None)).unwrap();
         assert_eq!(
             not_ready,
             serde_json::json!({"stage": "notReady", "requestId": "sv-1", "sessionId": "pane", "code": "PANE_NOT_READY"})
