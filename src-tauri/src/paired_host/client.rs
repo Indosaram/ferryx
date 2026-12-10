@@ -2887,9 +2887,11 @@ pub async fn probe_paired_hosts(client: &MachineClient, service: &PairedHostServ
 /// Probes paired hosts on demand until `alive` reports false. While `watched` holds (a client
 /// subscribed to the inventory, or a paired session is live) a pass runs at start and then every
 /// `cadence.watched`; otherwise every `cadence.idle`. `wake` and a direct route coming up or
-/// going down start a pass at once, at most one per [`WAKE_PROBE_GAP`]. `watched` is re-read
-/// after every pass and wake, so whoever starts watching must also notify `wake`. The daemon
-/// passes [`PROBE_CADENCE`], [`PROBE_WAKE`] and the global route events; tests inject their own.
+/// going down start a pass at once, at most one per [`WAKE_PROBE_GAP`]; wakes and route
+/// changes still queued when a pass starts are covered by it, so a burst costs one pass.
+/// `watched` is re-read after every pass and wake, so whoever starts watching must also notify
+/// `wake`. The daemon passes [`PROBE_CADENCE`], [`PROBE_WAKE`] and the global route events;
+/// tests inject their own.
 pub async fn run_probe_loop(
     service: PairedHostService,
     cadence: ProbeCadence,
@@ -2924,6 +2926,7 @@ pub async fn run_probe_loop(
         if !alive() {
             break;
         }
+        coalesce_pending_wakes(&wake, &mut routes);
         probe_paired_hosts(&client, &service).await;
         last_pass = Some(tokio::time::Instant::now());
     }
@@ -2950,6 +2953,25 @@ async fn next_route_change(
             Ok(_) => {}
             Err(RecvError::Lagged(_)) => return,
             Err(RecvError::Closed) => *routes = None,
+        }
+    }
+}
+
+/// Takes the wake permit and the route events already queued: the pass about to start covers
+/// them, so only a wake or route change that arrives during the pass starts another one.
+fn coalesce_pending_wakes(
+    wake: &tokio::sync::Notify,
+    routes: &mut Option<tokio::sync::broadcast::Receiver<super::direct_route::RouteEvent>>,
+) {
+    use std::future::Future;
+    use tokio::sync::broadcast::error::TryRecvError;
+    let permit = std::pin::pin!(wake.notified());
+    let _ = permit.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+    while let Some(receiver) = routes.as_mut() {
+        match receiver.try_recv() {
+            Ok(_) | Err(TryRecvError::Lagged(_)) => {}
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Closed) => *routes = None,
         }
     }
 }
