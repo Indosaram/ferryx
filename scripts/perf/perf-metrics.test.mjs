@@ -525,3 +525,36 @@ describe('captured darwin sampler output', () => {
     expect(parseTopStream(fixture('darwin-top.txt'), meta.pid + 1)).toEqual([]);
   });
 });
+
+// Captured on a real Windows host (maho-win, x86_64) by the todo 2 payload: an idle `bun` process
+// read with windowsSamplerScript, windowsCounterScript and WINDOWS_PROCESS_TABLE_SCRIPT.
+describe('captured win32 sampler output', () => {
+  const fixture = (name) => readFileSync(path.join(import.meta.dir, 'fixtures', name), 'utf8');
+  const meta = JSON.parse(fixture('win32-meta.json'));
+  const lines = (name) => fixture(name).split('\n').filter((line) => line.trim().length > 0);
+
+  test('sampler lines: cpu seconds, threads and private bytes of the pid', () => {
+    const parsed = lines('win32-sampler.txt').map(parsePowershellLine);
+    expect(parsed.length).toBeGreaterThanOrEqual(1);
+    for (const line of parsed) {
+      expect(line).toEqual({ kind: 'sample', processes: [{ pid: meta.pid, cpuSec: 0, threads: 3, privateBytes: 58839040 }] });
+    }
+  });
+
+  test('Get-Counter: two bun processes share thread InstanceNames, so instances come from the Path', () => {
+    const samples = lines('win32-counter.txt').map((line) => JSON.parse(line));
+    const expected = [3.9801216802800097, 2.7741700723457314, 3.9270075328840246, 2.948717961319307, 3.9371624928971127];
+    expect(samples).toHaveLength(expected.length);
+    samples.forEach((sample, index) => expect(sumThreadContextSwitches(sample, meta.pid)).toBeCloseTo(expected[index], 9));
+    // The other bun (pid 1924) owns bun/0#1..bun/2#1 plus bun/3..bun/12; keyed on InstanceName it read 0.
+    expect(sumThreadContextSwitches(samples[0], 1924)).toBeCloseTo(2.985091260210007, 9);
+  });
+
+  test('Win32_Process table: rows, and the pid as a descendant of its parent', () => {
+    const rows = parseWindowsProcessTable(fixture('win32-process-table.json'));
+    expect(rows).toHaveLength(3);
+    const self = rows.find((row) => row.pid === meta.pid);
+    expect(self).toMatchObject({ comm: 'bun.exe', created: '134413776872116430' });
+    expect(descendantsOf(rows, [self.ppid]).map((row) => row.pid)).toEqual([meta.pid]);
+  });
+});
