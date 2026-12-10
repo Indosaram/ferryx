@@ -1,9 +1,9 @@
 import { afterAll, describe, expect, test } from 'bun:test';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { GuardError } from '../lib/perf-fixture.mjs';
+import { GuardError, makeLayout, stageSoakDaemon } from '../lib/perf-fixture.mjs';
 import {
   defaultBin,
   guiPanesHeld,
@@ -63,6 +63,15 @@ describe('parseGateArgs', () => {
     expect(parseGateArgs([...base, '--bin-git-sha', 'abc1234'], {}, 'linux').binGitSha).toBe('abc1234');
     expect(parseGateArgs(base, { FERRYX_PERF_BIN_GIT_SHA: '2399406fd27bf809cabb3b45b08fb96d4bd6500e' }, 'linux').binGitSha).toHaveLength(40);
     expect(() => parseGateArgs([...base, '--bin-git-sha', 'HEAD'], {}, 'linux')).toThrow(GuardError);
+  });
+
+  test('the binaries\' source tree comes from --bin-source-dir or FERRYX_PERF_BIN_SOURCE_DIR', () => {
+    const base = ['idle', '--daemon-bin', daemon, '--out', '/tmp/o'];
+    const repoRoot = path.resolve(import.meta.dir, '..', '..');
+    expect(parseGateArgs(base, {}, 'linux').binSourceDir).toBe(repoRoot);
+    expect(parseGateArgs([...base, '--bin-source-dir', repoRoot + '/'], {}, 'linux').binSourceDir).toBe(repoRoot);
+    expect(parseGateArgs(base, { FERRYX_PERF_BIN_SOURCE_DIR: repoRoot }, 'linux').binSourceDir).toBe(repoRoot);
+    expect(() => parseGateArgs([...base, '--bin-source-dir', dir], {}, 'linux')).toThrow(/src-tauri\/Cargo.toml/);
   });
 
   test('refuses what cannot be measured honestly', () => {
@@ -197,5 +206,31 @@ describe('end-of-window workload check', () => {
     expect(workloadShortfall(expected, { liveSessions: 4, keeperOwned: 4, guiPanes: 4 })).toEqual([]);
     expect(workloadShortfall(expected, { liveSessions: 3, keeperOwned: 4 })).toEqual(['liveSessions 3/4', 'guiPanes unknown/4']);
     expect(workloadShortfall({ helperPtys: 4 }, { helperPtys: 0 })).toEqual(['helperPtys 0/4']);
+  });
+});
+
+describe('stageSoakDaemon', () => {
+  // maho-mac, base 229fbc47a binaries driven by a newer harness checkout: the keeper generation must
+  // be the version the measured daemon was built with, not this checkout's, or --keeper on is refused.
+  test('names the keeper generation after the source tree the binaries were built from', () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'perf-gate-stage-'));
+    try {
+      const src = path.join(root, 'src');
+      mkdirSync(path.join(src, 'src-tauri'), { recursive: true });
+      mkdirSync(path.join(src, 'crates', 'ferryx-ptykeeper', 'src'), { recursive: true });
+      writeFileSync(path.join(src, 'src-tauri', 'Cargo.toml'), '[package]\nname = "ferryx"\nversion = "2026.1208.1"\n');
+      writeFileSync(path.join(src, 'crates', 'ferryx-ptykeeper', 'Cargo.toml'), '[package]\nname = "ferryx-ptykeeper"\nversion = "0.1.0"\n');
+      writeFileSync(path.join(src, 'crates', 'ferryx-ptykeeper', 'src', 'lib.rs'), 'pub const PROTOCOL_MAJOR: u16 = 3;\npub const PROTOCOL_MINOR: u16 = 1;\n');
+      const bins = fakeBins();
+      const layout = makeLayout(path.join(root, 'run'));
+      const staged = stageSoakDaemon(layout, path.join(bins, 'ferryx'), path.join(bins, 'ferryx-ptykeeper'), 'darwin', src);
+      expect(staged).toBe(path.join(layout.root, 'Ferryx.app', 'Contents', 'MacOS', 'ferryx'));
+      const manifest = JSON.parse(readFileSync(path.join(layout.root, 'Ferryx.app', 'Contents', 'Resources', 'keeper', 'keeper.json'), 'utf8'));
+      expect(manifest).toMatchObject({ version: '2026.1208.1', crateVersion: '0.1.0', protocolMajor: 3, protocolMinor: 1 });
+      expect(stageSoakDaemon(layout, path.join(bins, 'ferryx'), path.join(bins, 'ferryx-ptykeeper'), 'linux', src)).toBe(path.join(bins, 'ferryx'));
+      rmSync(bins, { recursive: true, force: true });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

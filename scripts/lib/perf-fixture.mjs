@@ -11,8 +11,11 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { keeperPayloadDirFor, stageAppBundle } from './keeper-bundle.mjs';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 export const KEEPER_SOCKET_NAME = 'keeper.sock';
 export const DAEMON_SOCKET_NAME = 'daemon.sock';
@@ -87,16 +90,22 @@ export function isInside(child, parent) {
  * outcome this run used to report. Staging the real bytes into the shipped layout is what lets the
  * soak measure a keeper-owned footprint at all.
  *
+ * `sourceDir` is the source tree the daemon and keeper were built from: the keeper generation is
+ * named after its `src-tauri` version (what the daemon's CARGO_PKG_VERSION installs under) and the
+ * protocol is read from its keeper library. Binaries built from another commit than this checkout
+ * must name their own tree, or the staged generation disagrees with the daemon under test.
+ *
  * Linux has no keeper to install (`daemon/mod.rs` gates the module to macOS), so the daemon is run as
  * given there; the argv and environment the soak passes are unchanged on both platforms.
  */
-export function stageSoakDaemon(layout, daemonBin, keeperBin, platform = process.platform) {
+export function stageSoakDaemon(layout, daemonBin, keeperBin, platform = process.platform, sourceDir = REPO_ROOT) {
   if (platform !== 'darwin') return daemonBin;
   if (keeperPayloadDirFor(daemonBin) !== null) return daemonBin;
   const staged = stageAppBundle({
     appPath: path.join(layout.root, 'Ferryx.app'),
     daemonBinary: daemonBin,
     keeperBinary: keeperBin,
+    sourceDir,
     triples: [],
   });
   return staged.daemon;
