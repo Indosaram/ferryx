@@ -100,6 +100,7 @@ fn lines_of(turns: &[ReferenceTurn]) -> Vec<String> {
         .collect()
 }
 
+pub(crate) mod lane_launch;
 pub(crate) mod panel_autonomy;
 
 #[cfg(all(test, unix))]
@@ -249,6 +250,36 @@ impl AgentControl for DaemonBridge {
         &self,
         send: &ferryx_hub::agent_control::WorkerSend,
     ) -> ferryx_hub::agent_control::Delivery {
+        let delivery = self.deliver_once(send).await;
+        log_refusal(send, &delivery);
+        delivery
+    }
+}
+
+/// The delivery boundary's record of a refusal: the code and the target's own words, which
+/// the hub's hold detail alone never kept.
+fn log_refusal(
+    send: &ferryx_hub::agent_control::WorkerSend,
+    delivery: &ferryx_hub::agent_control::Delivery,
+) {
+    if let ferryx_hub::agent_control::Delivery::Refused { code } = delivery {
+        tracing::warn!(
+            request_id = %send.request_id,
+            session_id = %send.session_id,
+            host = send.host_id.as_deref().unwrap_or(ferryx_hub::agent_control::LOCAL_HOST_ID),
+            code = %code,
+            message = code.message().unwrap_or("(the target gave no reason)"),
+            "a supervisor delivery was refused before anything was typed"
+        );
+    }
+}
+
+impl DaemonBridge {
+    /// [`AgentControl::deliver`] without its refusal log.
+    async fn deliver_once(
+        &self,
+        send: &ferryx_hub::agent_control::WorkerSend,
+    ) -> ferryx_hub::agent_control::Delivery {
         use ferryx_hub::agent_control::Delivery;
         let deadline = crate::agent_control::delivery::turn_start_deadline();
         let op = AgentControlOp::Deliver {
@@ -273,7 +304,7 @@ impl AgentControl for DaemonBridge {
             // one-shot: once the first byte is allowed, the ask before Enter always passes.
             // The lease fence is ratcheted on this machine's daemon before that.
             if let Err(refusal) = crate::agent_control::fence::admit_stamped(gateway).await {
-                return Delivery::from_error_code(Some(refusal.code()));
+                return Delivery::from_error(Some(refusal.code()), Some(refusal.message().as_str()));
             }
             let fence = crate::agent_control::delivery::supervisor_fence(&send.request_id);
             return match crate::remote::server::agent_control_service::handle_as(
@@ -291,7 +322,9 @@ impl AgentControl for DaemonBridge {
         let (supervisor_fence, supervisor_account) =
             match crate::agent_control::fence::stamp_for(&op) {
                 Ok(fence) => crate::agent_control::fence::wire(fence),
-                Err(refusal) => return Delivery::from_error_code(Some(refusal.code())),
+                Err(refusal) => {
+                    return Delivery::from_error(Some(refusal.code()), Some(refusal.message().as_str()))
+                }
             };
         let request = DaemonRequest::AgentControl {
             request: op,
@@ -303,13 +336,45 @@ impl AgentControl for DaemonBridge {
             Ok(DaemonResponse::AgentControlOk { result }) => {
                 crate::agent_control::delivery::hub_delivery_from_reply(&result)
             }
-            Ok(DaemonResponse::Error { code, .. }) => Delivery::from_error_code(code.as_deref()),
+            Ok(DaemonResponse::Error { code, message, .. }) => {
+                Delivery::from_error(code.as_deref(), Some(message.as_str()))
+            }
             // Whether the daemon forwarded the request cannot be known.
             Ok(_) | Err(_) => Delivery::Uncertain {
                 accepted: false,
                 code: ferryx_hub::agent_control::SEND_FAILED.into(),
             },
         }
+    }
+}
+
+impl DaemonBridge {
+    /// [`lane_launch::settle_new_pane`] against the in-process gateway. Nothing to settle
+    /// (no hub-created worktree for claude, no pinned model) needs no gateway; anything else
+    /// does, and a hub outside the daemon holds the pane instead.
+    async fn settle_lane_pane(
+        &self,
+        agent: &str,
+        session_id: &str,
+        cwd: &str,
+        lane: &ferryx_hub::agent_control::LaneLaunch,
+    ) -> Result<(), String> {
+        let trust_step =
+            lane_launch::trust_dialog(agent).is_some() && lane.owned_worktree.is_some();
+        if !trust_step && lane.model.is_none() {
+            return Ok(());
+        }
+        let Some(gateway) = self.gateway.as_ref() else {
+            return Err("this hub runs outside the daemon, so it cannot watch the new lane pane".to_owned());
+        };
+        let agent_trusts = match (&lane.owned_worktree, trust_step) {
+            (Some(tree), true) => lane_launch::agent_trusts_repo(agent, &tree.repo).await,
+            _ => false,
+        };
+        let pane = lane_launch::GatewayPane {
+            state: Arc::clone(gateway),
+        };
+        lane_launch::settle_new_pane(&pane, agent, session_id, cwd, lane, agent_trusts).await
     }
 }
 
@@ -380,7 +445,21 @@ impl TaskLauncher for DaemonBridge {
         &self,
         cwd: &str,
     ) -> Result<ferryx_hub::agent_control::LaunchedAgent, HubError> {
-        use ferryx_hub::agent_control::AGENT_LAUNCH_UNAVAILABLE;
+        self.launch_lane_agent_pane(cwd, &ferryx_hub::agent_control::LaneLaunch::default())
+            .await
+    }
+
+    /// [`TaskLauncher::launch_agent_pane`] with the lane's context: a pinned lane model starts
+    /// the agent with its model flag (an agent without one is not started), and once the pane
+    /// exists it must pass [`lane_launch::settle_new_pane`] (the trust handshake for a
+    /// hub-created worktree, the model readback). A pane that does not is returned with its
+    /// hold reason, so the dispatcher binds it and sends nothing.
+    async fn launch_lane_agent_pane(
+        &self,
+        cwd: &str,
+        lane: &ferryx_hub::agent_control::LaneLaunch,
+    ) -> Result<ferryx_hub::agent_control::LaunchedAgent, HubError> {
+        use ferryx_hub::agent_control::{AGENT_LAUNCH_UNAVAILABLE, LANE_MODEL_UNVERIFIED};
         let workspace = self.lane_workspace(cwd).await?;
         let preferred = ferryx_hub::hub_env::var("FERRYX_HUB_LANE_AGENT").ok();
         let Some(agent) = lane_agent(preferred.as_deref(), |command| {
@@ -395,6 +474,16 @@ impl TaskLauncher for DaemonBridge {
                 LANE_AGENT_ORDER.join(", ")
             )));
         };
+        let args = match &lane.model {
+            None => Vec::new(),
+            Some(model) => ferryx_hub::supervisor::lane_launch::model_args(agent.id, model)
+                .ok_or_else(|| {
+                    HubError::message(format!(
+                        "{LANE_MODEL_UNVERIFIED}: {} cannot be started on the pinned lane model {model}",
+                        agent.id
+                    ))
+                })?,
+        };
         // The request shape `ferryx-cli agents spawn --agent <name> --cwd <dir>` sends, with no
         // prompt: the supervisor's instruction is delivered afterwards under its own request id,
         // so the turn it starts is attributed to that dispatch.
@@ -406,7 +495,7 @@ impl TaskLauncher for DaemonBridge {
             name: None,
             prompt: None,
             command: None,
-            args: Vec::new(),
+            args,
             request_id: hub_spawn_request_id(),
         };
         let (supervisor_fence, supervisor_account) = crate::agent_control::fence::wire(
@@ -432,9 +521,11 @@ impl TaskLauncher for DaemonBridge {
                     .and_then(Value::as_str)
                     .ok_or_else(|| HubError::message("the daemon's agent spawn named no session"))?
                     .to_owned();
+                let hold = self.settle_lane_pane(agent.id, &session_id, cwd, lane).await.err();
                 Ok(ferryx_hub::agent_control::LaunchedAgent {
                     agent: agent.id.to_owned(),
                     session_id,
+                    hold,
                 })
             }
             DaemonResponse::Error { message, code, .. } => Err(HubError::message(match code {
@@ -5801,7 +5892,10 @@ fn spawn_supervisor_dispatcher(
         ferryx_hub::agent_control::LOCAL_HOST_ID,
     )
     .with_idle_ledger(idle)
-    .with_fence_gate(fence_gate);
+    .with_fence_gate(fence_gate)
+    .with_resource_probe(Arc::new(lane_launch::DaemonResourceProbe {
+        gateway: launch.bridge.gateway.clone(),
+    }));
     tokio::spawn(dispatcher.run(ferryx_hub::supervisor::dispatcher::dispatch_wake()))
 }
 

@@ -336,6 +336,7 @@ impl TaskLauncher for PausingLauncher {
         Ok(crate::agent_control::LaunchedAgent {
             agent: "claude".into(),
             session_id: self.hold().await?,
+            hold: None,
         })
     }
 }
@@ -377,6 +378,7 @@ impl TaskLauncher for SequenceLauncher {
         Ok(crate::agent_control::LaunchedAgent {
             agent: "claude".into(),
             session_id: self.next(cwd),
+            hold: None,
         })
     }
 }
@@ -410,6 +412,7 @@ impl TaskLauncher for BreakingLauncher {
         Ok(crate::agent_control::LaunchedAgent {
             agent: "claude".into(),
             session_id: PANE.to_owned(),
+            hold: None,
         })
     }
 }
@@ -2532,4 +2535,200 @@ async fn a_second_submit_in_a_bound_thread_with_live_work_names_the_running_goal
     assert_ne!(follow_up.receipt.goal_id, live.receipt.goal_id);
     assert_ne!(direct.receipt.goal_id, live.receipt.goal_id);
     assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 7);
+}
+
+/// A lane pane learns what the hub knows about it: the worktree the hub created for it, from
+/// which repository, and that the owner registered that repository on this host.
+#[tokio::test]
+async fn a_lane_pane_is_told_its_hub_worktree_and_registered_repository() {
+    crate::lanes::worktree::isolate_test_env();
+    let (base, root) = git_repo("lane-context");
+    let checkout = root.to_string_lossy().into_owned();
+    let pool = crate::storage::memory().await.unwrap();
+    let identity = ensure_identity(&pool, OWNER).await.unwrap();
+    let project = create_project(&pool, &identity.supervisor_id, "app", "github.com/example/app")
+        .await
+        .unwrap();
+    bind_project_host(&pool, &project.project_id, HOST, &format!("{checkout}/.git"))
+        .await
+        .unwrap();
+    let goal = admitted(submit_work(&pool, &actor("m-1", BODY), &work()).await.unwrap());
+    let control = Arc::new(RecordingControl::observing());
+    let launcher = Arc::new(FixedLauncher::new(PANE));
+    let results = dispatcher(&pool, control.clone(), launcher.clone()).drain().await;
+    assert!(
+        matches!(&results[..], [DispatchResult::Transmitted { .. }]),
+        "{results:?}"
+    );
+    let tree = root
+        .parent()
+        .unwrap()
+        .join("app-lanes")
+        .join(&goal.receipt.lane_key)
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(
+        launcher.lanes.lock().unwrap().clone(),
+        vec![crate::agent_control::LaneLaunch {
+            owned_worktree: Some(crate::agent_control::OwnedWorktree {
+                path: tree.clone(),
+                repo: checkout.clone(),
+            }),
+            registered_project: true,
+            model: None,
+        }]
+    );
+    let lane = launcher.lanes.lock().unwrap()[0].clone();
+    assert!(crate::supervisor::lane_launch::auto_trust(&lane, &tree, false).is_ok());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A lane pane outside any hub worktree (the lane's cwd is not a repository root) carries no
+/// worktree, so its trust dialog is never answered for it.
+#[tokio::test]
+async fn a_lane_pane_outside_a_hub_worktree_is_told_none() {
+    let pool = owner_pool().await;
+    admitted(submit_work(&pool, &actor("m-1", BODY), &work()).await.unwrap());
+    let launcher = Arc::new(FixedLauncher::new(PANE));
+    dispatcher(&pool, Arc::new(RecordingControl::observing()), launcher.clone())
+        .drain()
+        .await;
+    let lanes = launcher.lanes.lock().unwrap().clone();
+    assert_eq!(lanes.len(), 1);
+    assert_eq!(lanes[0].owned_worktree, None);
+    assert!(!lanes[0].registered_project);
+}
+
+/// A pane that opened but did not check out (an unanswerable trust dialog, an unverified
+/// model) is bound to the goal, so it is not launched again, and nothing is typed into it.
+#[tokio::test]
+async fn a_lane_held_after_its_pane_opened_binds_the_pane_and_types_nothing() {
+    let pool = owner_pool().await;
+    let goal = admitted(submit_work(&pool, &actor("m-1", BODY), &work()).await.unwrap());
+    let control = Arc::new(RecordingControl::observing());
+    let launcher = Arc::new(FixedLauncher::new(PANE));
+    *launcher.hold.lock().unwrap() =
+        Some("the trust dialog names /elsewhere, not the hub's worktree".into());
+    let results = dispatcher(&pool, control.clone(), launcher.clone()).drain().await;
+    assert!(
+        matches!(
+            &results[..],
+            [DispatchResult::Held { state: RunState::AwaitingOwner, detail, .. }]
+                if detail.starts_with(crate::agent_control::LANE_LAUNCH_HELD)
+                    && detail.contains("names /elsewhere")
+                    && detail.contains(PANE)
+        ),
+        "{results:?}"
+    );
+    assert!(sends(&control).is_empty(), "nothing is typed into a held pane");
+    assert_eq!(
+        dispatch_state(&pool, &goal.receipt.dispatch_request_id).await,
+        "released"
+    );
+    assert_eq!(run_state(&pool, &goal.receipt.goal_id).await, RunState::AwaitingOwner);
+    let binding = execution_binding_of(&pool, &goal.receipt.goal_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(binding.provider_session_id.as_deref(), Some(PANE));
+}
+
+fn ample() -> crate::supervisor::lane_admission::HostReadings {
+    crate::supervisor::lane_admission::HostReadings {
+        disk_free_bytes: Some(500_000_000_000),
+        memory_total_bytes: Some(64_000_000_000),
+        memory_available_bytes: Some(32_000_000_000),
+        live_agent_panes: Some(2),
+    }
+}
+
+/// The resource bar is checked before anything exists: a host short of disk or memory, at its
+/// agent limit, or one whose readings are unknown launches no pane and sends nothing.
+#[tokio::test]
+async fn a_host_short_of_resources_launches_no_lane() {
+    use crate::supervisor::dispatcher::LAUNCH_FAILED_CONFIG;
+    use crate::supervisor::lane_admission::{
+        AdmissionLimits, FixedReadings, HostReadings, LANE_RESOURCES_LOW, LANE_RESOURCES_UNKNOWN,
+    };
+    for (readings, code) in [
+        (
+            HostReadings {
+                disk_free_bytes: Some(10_000_000_000),
+                ..ample()
+            },
+            LANE_RESOURCES_LOW,
+        ),
+        (
+            HostReadings {
+                memory_available_bytes: Some(1_000_000_000),
+                ..ample()
+            },
+            LANE_RESOURCES_LOW,
+        ),
+        (
+            HostReadings {
+                live_agent_panes: Some(20),
+                ..ample()
+            },
+            LANE_RESOURCES_LOW,
+        ),
+        (
+            HostReadings {
+                live_agent_panes: None,
+                ..ample()
+            },
+            LANE_RESOURCES_UNKNOWN,
+        ),
+    ] {
+        let pool = owner_pool().await;
+        let goal = admitted(submit_work(&pool, &actor("m-1", BODY), &work()).await.unwrap());
+        let control = Arc::new(RecordingControl::observing());
+        let launcher = Arc::new(FixedLauncher::new(PANE));
+        let results = dispatcher(&pool, control.clone(), launcher.clone())
+            .with_resource_probe(Arc::new(FixedReadings(readings)))
+            .with_admission_limits(AdmissionLimits::default())
+            .drain()
+            .await;
+        let prefix = format!("{LAUNCH_FAILED_CONFIG}: {code}");
+        assert!(
+            matches!(
+                &results[..],
+                [DispatchResult::Held { state: RunState::Degraded, detail, .. }]
+                    if detail.starts_with(&prefix)
+            ),
+            "{readings:?}: {results:?}"
+        );
+        assert!(launcher.agents.lock().unwrap().is_empty(), "no pane opened");
+        assert!(sends(&control).is_empty());
+        assert_eq!(
+            dispatch_state(&pool, &goal.receipt.dispatch_request_id).await,
+            "released"
+        );
+        let detail = goal_of(&pool, &goal.receipt.goal_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state_detail
+            .unwrap_or_default();
+        assert!(
+            crate::supervisor::is_config_launch_failure(&detail),
+            "retried by the configuration sweep once the host recovers: {detail}"
+        );
+    }
+
+    // Enough of everything launches as before.
+    let pool = owner_pool().await;
+    admitted(submit_work(&pool, &actor("m-1", BODY), &work()).await.unwrap());
+    let control = Arc::new(RecordingControl::observing());
+    let launcher = Arc::new(FixedLauncher::new(PANE));
+    let results = dispatcher(&pool, control.clone(), launcher.clone())
+        .with_resource_probe(Arc::new(FixedReadings(ample())))
+        .with_admission_limits(AdmissionLimits::default())
+        .drain()
+        .await;
+    assert!(
+        matches!(&results[..], [DispatchResult::Transmitted { .. }]),
+        "{results:?}"
+    );
+    assert_eq!(launcher.agents.lock().unwrap().len(), 1);
 }

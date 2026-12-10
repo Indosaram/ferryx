@@ -61,9 +61,11 @@ use super::{
     record_start, transition_goal, Dispatch, DispatchRow, ExecutionBinding, ExecutionKind, Receipt,
     RunState, SupervisorError, SupervisorGoal, DISPATCH_COLUMNS,
 };
+use super::lane_admission::{AdmissionLimits, ResourceProbe};
 use crate::agent_control::{
     AgentControl, AgentOp, Delivery, StartReceipt, TaskLauncher, WorkerSend,
-    AGENT_LAUNCH_UNAVAILABLE, RECEIPT_MISMATCH, STALE_SUPERVISOR_FENCE, SUPERVISOR_NOT_HOLDER,
+    AGENT_LAUNCH_UNAVAILABLE, LANE_LAUNCH_HELD, RECEIPT_MISMATCH, STALE_SUPERVISOR_FENCE,
+    SUPERVISOR_NOT_HOLDER,
 };
 use crate::error::HubError;
 use crate::goals::types::{GoalMode, SendOutcome};
@@ -270,6 +272,11 @@ pub struct Dispatcher {
     /// its hub generation (a stand-down aborts [`Dispatcher::run`]) aborts every watch instead
     /// of recording settles on a standby.
     watches: std::sync::Mutex<tokio::task::JoinSet<()>>,
+    /// This host's disk, memory and agent pane readings, checked before a lane pane launches
+    /// ([`super::lane_admission`]). `None` checks nothing (tests, hosts without a sampler).
+    resources: Option<Arc<dyn ResourceProbe>>,
+    /// The admission bounds; `None` reads them from the hub settings at each launch.
+    admission_limits: Option<AdmissionLimits>,
 }
 
 impl Dispatcher {
@@ -293,7 +300,23 @@ impl Dispatcher {
             idle: Arc::new(IdleLedger::default()),
             fence: None,
             watches: std::sync::Mutex::new(tokio::task::JoinSet::new()),
+            resources: None,
+            admission_limits: None,
         }
+    }
+
+    /// Checks this host's resources through `probe` before each lane pane launch; a reading
+    /// below its bound, or one that cannot be read, holds the launch
+    /// ([`super::lane_admission::admit`]).
+    pub fn with_resource_probe(mut self, probe: Arc<dyn ResourceProbe>) -> Self {
+        self.resources = Some(probe);
+        self
+    }
+
+    /// Fixed admission bounds instead of the hub settings.
+    pub fn with_admission_limits(mut self, limits: AdmissionLimits) -> Self {
+        self.admission_limits = Some(limits);
+        self
     }
 
     /// Pushes this holder's lease fence before the first dispatch and to each host before its
@@ -972,6 +995,22 @@ impl Dispatcher {
                 self.hold_claimed(claimed, RunState::Degraded, detail).await?,
             ));
         };
+        // Before a worktree or a pane exists: a host short of disk or memory, or already
+        // running its limit of agents, takes no new lane. Held as a setup failure, so the
+        // configuration sweep retries it a bounded number of times once the host recovers.
+        if let Some(probe) = &self.resources {
+            let readings = probe.read(&cwd).await;
+            let limits = self
+                .admission_limits
+                .unwrap_or_else(AdmissionLimits::from_settings);
+            if let Err(reason) = super::lane_admission::admit(&limits, &readings, &cwd) {
+                tracing::warn!(lane = %goal.lane_key, %reason, "a lane launch was held for host resources");
+                let detail = format!("{LAUNCH_FAILED_CONFIG}: {reason}");
+                return Ok(Launch::Held(
+                    self.hold_claimed(claimed, RunState::Degraded, detail).await?,
+                ));
+            }
+        }
         // A cron goal's worker fixes the job's live checkout, the one its verifier's run-now
         // executes; a task-owned worktree would leave the fix where the job never runs.
         let live_checkout = super::system_work::is_cron_goal(&self.pool, &goal.goal_id).await?;
@@ -996,8 +1035,11 @@ impl Dispatcher {
         // The pane that takes this instruction must be an agent session: a worker instruction
         // typed at a shell prompt is a parse error, and the goal then never observes a turn.
         // A launcher that cannot start an agent refuses here, so the goal is held instead.
-        let session = match self.launcher.launch_agent_pane(&cwd).await {
-            Ok(launched) => launched.session_id,
+        // What the hub knows about this lane: a worktree it created itself (and whether the
+        // owner trusts its source), and the pinned lane model.
+        let lane = super::lane_launch::context(&self.pool, goal, &self.local_host_id, &cwd).await?;
+        let (session, hold) = match self.launcher.launch_lane_agent_pane(&cwd, &lane).await {
+            Ok(launched) => (launched.session_id, launched.hold),
             Err(error) => {
                 let code = if is_config_error(&error) {
                     LAUNCH_FAILED_CONFIG
@@ -1011,7 +1053,19 @@ impl Dispatcher {
             }
         };
         match attach_session(&self.pool, &goal.goal_id, claimed.generation, &session).await {
-            Ok(_) => Ok(Launch::Session(session)),
+            Ok(_) => match hold {
+                None => Ok(Launch::Session(session)),
+                // The pane is bound, so a resume sends to it instead of launching another, but
+                // nothing is sent until the owner looks: its trust dialog or model did not
+                // check out.
+                Some(reason) => {
+                    tracing::warn!(session_id = %session, goal_id = %goal.goal_id, %reason, "a launched lane pane is held before its brief");
+                    let detail = format!("{LANE_LAUNCH_HELD}: {reason}; nothing was typed into pane {session}");
+                    Ok(Launch::Held(
+                        self.hold_claimed(claimed, RunState::AwaitingOwner, detail).await?,
+                    ))
+                }
+            },
             Err(SupervisorError::Sql(error)) => Err(SupervisorError::Sql(error)),
             Err(error) => {
                 tracing::warn!(%error, session_id = %session, goal_id = %goal.goal_id, "a launched pane was not bound to the goal and is left unused");

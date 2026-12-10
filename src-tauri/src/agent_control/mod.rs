@@ -18,6 +18,7 @@ use crate::remote::reference_chat::types::ReferencePromptAnswer;
 pub mod delivery;
 pub mod events;
 pub mod fence;
+pub mod model_readback;
 pub mod parent_watch;
 pub mod pending_input;
 pub mod policy;
