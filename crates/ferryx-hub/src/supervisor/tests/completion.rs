@@ -1793,6 +1793,12 @@ async fn an_ask_from_before_the_run_does_not_hold_it() {
     settle(&pool, PANE, 1_000).await;
     let model = ScriptedModel::new(&[ASSESS_COMPLETE, CONVERGED]);
     completion_scheduler(&pool, model.clone(), control).tick(epoch()).await.unwrap();
+    // The old question does not hold the grading: it converges on a done claim.
+    let (state, detail) = goal_state(&pool, &goal).await;
+    assert_eq!(state, RunState::Verifying, "{detail}");
+    assert!(detail.starts_with(SETTLE_PENDING), "{detail}");
+    let settled = close_claims(&pool).await;
+    assert!(settled.iter().all(|settlement| settlement.passed()), "{settled:?}");
     let (state, detail) = goal_state(&pool, &goal).await;
     assert_eq!(state, RunState::Completed, "{detail}");
 }

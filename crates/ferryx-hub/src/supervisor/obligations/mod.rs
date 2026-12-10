@@ -402,9 +402,11 @@ async fn run_holding(pool: &SqlitePool, id: i64, notifier: &dyn ObligationNotifi
         if current.answered_at.is_some() { return Ok(()) }
         let now = Utc::now();
         if now >= cutoff { return Ok(()) }
-        // Claim the reminder slot before posting, so two overlapping timers cannot both post it.
+        // Claim the slot this timer waited for, not the one it reads after waking: an
+        // overlapping timer that already posted it has advanced the count, and claiming the
+        // advanced count would post the next line long before its deadline.
         let claimed = sqlx::query("UPDATE owner_answer_obligations SET reminded_count = reminded_count + 1, last_reminded_at = ? WHERE id = ? AND answered_at IS NULL AND reminded_count = ?")
-            .bind(now.to_rfc3339()).bind(id).bind(current.reminded_count).execute(pool).await?;
+            .bind(now.to_rfc3339()).bind(id).bind(ob.reminded_count).execute(pool).await?;
         if claimed.rows_affected() == 0 { return Ok(()) }
         let text = holding_text(pool, &current).await;
         if !notifier.send_holding(&current, &text).await? {
