@@ -133,9 +133,7 @@ impl WorkerTransport for PtyWorker {
     async fn deliver(&self, send: &WorkerSend, settled: SettleNotice) -> Delivery {
         // An owner hold or correction may have landed since the claim was confirmed.
         if let Err(code) = super::delivery::check_before_typing(&send.request_id) {
-            return Delivery::Refused {
-                code: code.to_owned(),
-            };
+            return Delivery::Refused { code: code.into() };
         }
         let delivery = self.control.deliver(send).await;
         // On this machine the settle is the hub observer's idle reading (`record_pty_settle`).
@@ -352,11 +350,13 @@ impl WorkerTransport for MhcWorker {
         });
         let data = match client.request(command, self.request_deadline).await {
             Ok(data) => data,
-            Err(RequestError::Refused { code, .. }) => {
+            Err(RequestError::Refused { code, error, .. }) => {
                 return Delivery::Refused {
-                    code: code
-                        .map(|code| format!("MHC_{}", code.to_ascii_uppercase()))
-                        .unwrap_or_else(|| MHC_PROMPT_REFUSED.to_owned()),
+                    code: crate::agent_control::RefusalCode::new(
+                        code.map(|code| format!("MHC_{}", code.to_ascii_uppercase()))
+                            .unwrap_or_else(|| MHC_PROMPT_REFUSED.to_owned()),
+                    )
+                    .with_message(Some(&error)),
                 }
             }
             Err(RequestError::Timeout) => {

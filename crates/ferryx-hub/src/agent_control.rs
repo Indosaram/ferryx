@@ -187,13 +187,126 @@ impl StartReceipt {
     }
 }
 
+/// The code of a refused delivery, and the target's own words for why, when it gave any.
+///
+/// The code is the decision: equality, ordering of holds and every `code == X` check read only
+/// the code, and it displays as the bare code, so a hold detail written from it is unchanged.
+/// The message is diagnostic (the daemon's `ScopeError` message, or a paired host's error
+/// text): it rides along so the hub can log and persist why the pane refused, which the code
+/// alone never said (5 of 5 production dispatches were stored as a bare `CONTROL_CONFLICT`).
+/// It lives inside the code value so that `Delivery::Refused { code }` patterns keep their
+/// shape. No wire format carries this type: a paired host's message arrives in its own error
+/// frame or `DeliveryReport`.
+#[derive(Debug, Clone, Default)]
+pub struct RefusalCode {
+    code: String,
+    message: Option<String>,
+}
+
+/// Longest refusal message kept, in characters: a hold detail is shown to the owner.
+pub const REFUSAL_MESSAGE_MAX_CHARS: usize = 400;
+
+impl RefusalCode {
+    pub fn new(code: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: None,
+        }
+    }
+
+    /// The same code with the target's message; a blank message is none. Kept to
+    /// [`REFUSAL_MESSAGE_MAX_CHARS`].
+    pub fn with_message(mut self, message: Option<&str>) -> Self {
+        self.message = message
+            .map(str::trim)
+            .filter(|message| !message.is_empty())
+            .map(|message| message.chars().take(REFUSAL_MESSAGE_MAX_CHARS).collect());
+        self
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.code
+    }
+
+    /// Why the target refused, in its own words, when it said.
+    pub fn message(&self) -> Option<&str> {
+        self.message.as_deref()
+    }
+
+    /// `"<code>: <message>"`, or the bare code when there is no message.
+    pub fn describe(&self) -> String {
+        match &self.message {
+            Some(message) => format!("{}: {message}", self.code),
+            None => self.code.clone(),
+        }
+    }
+}
+
+impl std::ops::Deref for RefusalCode {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.code
+    }
+}
+
+impl std::fmt::Display for RefusalCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.code)
+    }
+}
+
+impl PartialEq for RefusalCode {
+    fn eq(&self, other: &Self) -> bool {
+        self.code == other.code
+    }
+}
+
+impl Eq for RefusalCode {}
+
+impl PartialEq<str> for RefusalCode {
+    fn eq(&self, other: &str) -> bool {
+        self.code == other
+    }
+}
+
+impl PartialEq<&str> for RefusalCode {
+    fn eq(&self, other: &&str) -> bool {
+        self.code == *other
+    }
+}
+
+impl PartialEq<String> for RefusalCode {
+    fn eq(&self, other: &String) -> bool {
+        &self.code == other
+    }
+}
+
+impl From<String> for RefusalCode {
+    fn from(code: String) -> Self {
+        Self::new(code)
+    }
+}
+
+impl From<&str> for RefusalCode {
+    fn from(code: &str) -> Self {
+        Self::new(code)
+    }
+}
+
+impl From<RefusalCode> for String {
+    fn from(code: RefusalCode) -> Self {
+        code.code
+    }
+}
+
 /// What one [`AgentControl::deliver`] learned. Accepted and started are separate facts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Delivery {
     /// Nothing was sent: the target cannot report a causal start (a capability hold).
     Unsupported { code: String },
-    /// Nothing was typed; the target refused the send.
-    Refused { code: String },
+    /// Nothing was typed; the target refused the send. `code` also carries the target's
+    /// message ([`RefusalCode::message`]).
+    Refused { code: RefusalCode },
     /// The target accepted the bytes and attributes this run to the request. The caller still
     /// checks [`StartReceipt::names`] before recording a start.
     Started(StartReceipt),
@@ -210,6 +323,11 @@ impl Delivery {
     /// error after the host may have executed, a timeout, an unknown code) is uncertain: a
     /// dispatch is released only when nothing can have been typed.
     pub fn from_error_code(code: Option<&str>) -> Self {
+        Self::from_error(code, None)
+    }
+
+    /// [`Delivery::from_error_code`], keeping the failure's own message on a refusal.
+    pub fn from_error(code: Option<&str>, message: Option<&str>) -> Self {
         match code.map(str::trim).filter(|code| !code.is_empty()) {
             None => Delivery::Uncertain {
                 accepted: false,
@@ -225,7 +343,7 @@ impl Delivery {
                 }
             }
             Some(code) if PRE_WRITE_REFUSALS.contains(&code) => Delivery::Refused {
-                code: code.to_owned(),
+                code: RefusalCode::new(code).with_message(message),
             },
             Some(code) => Delivery::Uncertain {
                 accepted: false,
@@ -243,9 +361,18 @@ impl Delivery {
                 code: RECEIPT_MISMATCH.to_owned(),
             },
             Delivery::Uncertain { code, .. } => SendOutcome::Uncertain { code: code.clone() },
-            Delivery::Refused { code } | Delivery::Unsupported { code } => {
-                SendOutcome::Refused { code: code.clone() }
-            }
+            Delivery::Refused { code } => SendOutcome::Refused {
+                code: code.as_str().to_owned(),
+            },
+            Delivery::Unsupported { code } => SendOutcome::Refused { code: code.clone() },
+        }
+    }
+
+    /// Why a refused delivery was refused, in the target's words, when it said.
+    pub fn refusal_message(&self) -> Option<&str> {
+        match self {
+            Delivery::Refused { code } => code.message(),
+            _ => None,
         }
     }
 }
@@ -686,6 +813,60 @@ mod tests {
                 "{code} may follow a write"
             );
         }
+    }
+
+    // A refusal keeps the target's own words beside its code; the code alone still decides.
+    #[test]
+    fn a_refusal_carries_its_message_without_changing_its_code() {
+        let refused = Delivery::from_error(
+            Some("CONTROL_CONFLICT"),
+            Some("  the pane holds a blocked prompt: Accessing workspace  "),
+        );
+        let Delivery::Refused { code } = &refused else {
+            panic!("CONTROL_CONFLICT is a pre-write refusal: {refused:?}");
+        };
+        assert_eq!(code, "CONTROL_CONFLICT");
+        assert_eq!(code.to_string(), "CONTROL_CONFLICT");
+        assert_eq!(
+            refused.refusal_message(),
+            Some("the pane holds a blocked prompt: Accessing workspace")
+        );
+        assert_eq!(
+            code.describe(),
+            "CONTROL_CONFLICT: the pane holds a blocked prompt: Accessing workspace"
+        );
+        // Equal to the bare refusal: holds and tests compare decisions, not wording.
+        assert_eq!(
+            refused,
+            Delivery::Refused {
+                code: "CONTROL_CONFLICT".into()
+            }
+        );
+        assert_eq!(
+            refused.send_outcome(&send()),
+            SendOutcome::Refused {
+                code: "CONTROL_CONFLICT".into()
+            }
+        );
+        // A message never turns an uncertain code into a refusal, and a blank one is none.
+        assert_eq!(
+            Delivery::from_error(Some("TIMEOUT"), Some("typed?")),
+            Delivery::Uncertain {
+                accepted: false,
+                code: "TIMEOUT".into()
+            }
+        );
+        assert_eq!(
+            Delivery::from_error(Some("NOT_FOUND"), Some("   ")).refusal_message(),
+            None
+        );
+        let long = "x".repeat(REFUSAL_MESSAGE_MAX_CHARS + 50);
+        assert_eq!(
+            Delivery::from_error(Some("NOT_FOUND"), Some(&long))
+                .refusal_message()
+                .map(|message| message.chars().count()),
+            Some(REFUSAL_MESSAGE_MAX_CHARS)
+        );
     }
 
     #[test]

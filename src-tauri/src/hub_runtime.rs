@@ -249,6 +249,36 @@ impl AgentControl for DaemonBridge {
         &self,
         send: &ferryx_hub::agent_control::WorkerSend,
     ) -> ferryx_hub::agent_control::Delivery {
+        let delivery = self.deliver_once(send).await;
+        log_refusal(send, &delivery);
+        delivery
+    }
+}
+
+/// The delivery boundary's record of a refusal: the code and the target's own words, which
+/// the hub's hold detail alone never kept.
+fn log_refusal(
+    send: &ferryx_hub::agent_control::WorkerSend,
+    delivery: &ferryx_hub::agent_control::Delivery,
+) {
+    if let ferryx_hub::agent_control::Delivery::Refused { code } = delivery {
+        tracing::warn!(
+            request_id = %send.request_id,
+            session_id = %send.session_id,
+            host = send.host_id.as_deref().unwrap_or(ferryx_hub::agent_control::LOCAL_HOST_ID),
+            code = %code,
+            message = code.message().unwrap_or("(the target gave no reason)"),
+            "a supervisor delivery was refused before anything was typed"
+        );
+    }
+}
+
+impl DaemonBridge {
+    /// [`AgentControl::deliver`] without its refusal log.
+    async fn deliver_once(
+        &self,
+        send: &ferryx_hub::agent_control::WorkerSend,
+    ) -> ferryx_hub::agent_control::Delivery {
         use ferryx_hub::agent_control::Delivery;
         let deadline = crate::agent_control::delivery::turn_start_deadline();
         let op = AgentControlOp::Deliver {
@@ -273,7 +303,7 @@ impl AgentControl for DaemonBridge {
             // one-shot: once the first byte is allowed, the ask before Enter always passes.
             // The lease fence is ratcheted on this machine's daemon before that.
             if let Err(refusal) = crate::agent_control::fence::admit_stamped(gateway).await {
-                return Delivery::from_error_code(Some(refusal.code()));
+                return Delivery::from_error(Some(refusal.code()), Some(&refusal.message()));
             }
             let fence = crate::agent_control::delivery::supervisor_fence(&send.request_id);
             return match crate::remote::server::agent_control_service::handle_as(
@@ -291,7 +321,9 @@ impl AgentControl for DaemonBridge {
         let (supervisor_fence, supervisor_account) =
             match crate::agent_control::fence::stamp_for(&op) {
                 Ok(fence) => crate::agent_control::fence::wire(fence),
-                Err(refusal) => return Delivery::from_error_code(Some(refusal.code())),
+                Err(refusal) => {
+                    return Delivery::from_error(Some(refusal.code()), Some(&refusal.message()))
+                }
             };
         let request = DaemonRequest::AgentControl {
             request: op,
@@ -303,7 +335,9 @@ impl AgentControl for DaemonBridge {
             Ok(DaemonResponse::AgentControlOk { result }) => {
                 crate::agent_control::delivery::hub_delivery_from_reply(&result)
             }
-            Ok(DaemonResponse::Error { code, .. }) => Delivery::from_error_code(code.as_deref()),
+            Ok(DaemonResponse::Error { code, message, .. }) => {
+                Delivery::from_error(code.as_deref(), Some(message.as_str()))
+            }
             // Whether the daemon forwarded the request cannot be known.
             Ok(_) | Err(_) => Delivery::Uncertain {
                 accepted: false,
