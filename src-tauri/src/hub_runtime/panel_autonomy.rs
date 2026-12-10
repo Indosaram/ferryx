@@ -1084,7 +1084,6 @@ pub(crate) mod tests {
         let stalled = |n: u32| {
             let mut s = outage_session();
             s.session_ref = SessionRef::new("mac-2", &format!("card{n}"));
-            s.state_source = "provider".into();
             s.state_since_ms = Some(START_MS - 600_000);
             s.screen_changed_at_ms = Some(START_MS - 600_000);
             s
@@ -1096,10 +1095,18 @@ pub(crate) mod tests {
             Arc::new(FixedFleet { sessions: (1..=4).map(stalled).collect() }),
             clock.clone(),
         );
+        // The typed clock starts at first sight: the quiet stream stalls after the threshold, is
+        // restarted once, stays quiet and stalls again, which opens the card.
         scheduler.tick().await;
-        clock.advance(400_000);
-        scheduler.tick().await;
-        let cards = autonomy.escalation_source().pending().await.unwrap();
+        let mut cards = Vec::new();
+        for _ in 0..60 {
+            clock.advance(30_000);
+            scheduler.tick().await;
+            cards = autonomy.escalation_source().pending().await.unwrap();
+            if cards.len() == 4 {
+                break;
+            }
+        }
         assert_eq!(cards.len(), 4, "{cards:?}");
         let hub = ferryx_hub::Hub::with_policy(
             pool,
@@ -1285,14 +1292,9 @@ pub(crate) mod tests {
     struct ScriptedControl {
         stops: std::sync::Mutex<Vec<String>>,
         sends: std::sync::Mutex<Vec<(String, String)>>,
-        fresh: std::sync::Mutex<String>,
     }
 
     impl ScriptedControl {
-        fn outage(&self) {
-            self.fresh.lock().unwrap().push_str("API Error: 502 Bad Gateway\n");
-        }
-
         fn stops(&self) -> Vec<String> {
             self.stops.lock().unwrap().clone()
         }
@@ -1316,7 +1318,7 @@ pub(crate) mod tests {
             Ok(None)
         }
         async fn read_tail(&self, _: &SessionRef, _: usize) -> ferryx_hub::error::Result<String> {
-            Ok(format!("working on the relay\n{}", self.fresh.lock().unwrap()))
+            Err(ferryx_hub::error::HubError::message("recovery never reads a screen tail"))
         }
     }
 
@@ -1332,7 +1334,30 @@ pub(crate) mod tests {
         }
     }
 
-    /// A Claude Code session on another computer that is working through a proxy outage.
+    /// A fleet whose sessions report typed agent events: each `report` is one new typed event
+    /// carrying the agent's own fault report (`health`).
+    struct TypedFleet {
+        sessions: std::sync::Mutex<Vec<FleetSession>>,
+    }
+
+    impl TypedFleet {
+        fn report(&self, health: Option<ferryx_hub::supervisor::panel_contract::HealthKind>) {
+            for session in self.sessions.lock().unwrap().iter_mut() {
+                session.event_sequence = session.event_sequence.map(|seq| seq + 1);
+                session.health = health.clone();
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ferryx_hub::meta::mhc_supervisor::FleetSource for TypedFleet {
+        async fn list(&self) -> ferryx_hub::error::Result<Vec<FleetSession>> {
+            Ok(self.sessions.lock().unwrap().clone())
+        }
+    }
+
+    /// A Claude Code session on another computer, working, with a typed agent-event stream
+    /// (recovery acts only on typed sessions).
     fn outage_session() -> FleetSession {
         FleetSession {
             session_ref: SessionRef::new("mac-2", "s9"),
@@ -1342,10 +1367,10 @@ pub(crate) mod tests {
             cwd: "/nonexistent/recovery-test".into(),
             agent: "claude".into(),
             state: "working".into(),
-            state_source: "screen".into(),
+            state_source: "provider".into(),
             screen_readable: true,
-            event_sequence: None,
-            event_is_snapshot: false,
+            event_sequence: Some(1),
+            event_is_snapshot: true,
             state_since_ms: Some(START_MS),
             screen_changed_at_ms: Some(START_MS),
             pending_prompt: None,
@@ -1380,14 +1405,13 @@ pub(crate) mod tests {
         let autonomy = Autonomy::open(pool, Arc::new(NoControl), Arc::new(Silent)).await.unwrap();
         let control = Arc::new(ScriptedControl::default());
         let clock = Arc::new(FakeClock::new(START_MS));
-        let scheduler = build_recovery(
-            &autonomy,
-            control.clone(),
-            Arc::new(FixedFleet { sessions: vec![outage_session()] }),
-            clock.clone(),
-        );
+        let fleet = Arc::new(TypedFleet { sessions: std::sync::Mutex::new(vec![outage_session()]) });
+        let scheduler = build_recovery(&autonomy, control.clone(), fleet.clone(), clock.clone());
         scheduler.tick().await;
-        control.outage();
+        // The agent's own typed report of the proxy outage.
+        fleet.report(Some(ferryx_hub::supervisor::panel_contract::HealthKind::UpstreamError {
+            status: Some(502),
+        }));
         RecoveryFixture { autonomy, scheduler, control, clock }
     }
 
