@@ -503,11 +503,12 @@ impl WorktreeBranchCache {
 
 /// The short name of the branch checked out at `path`, read from the HEAD file of the nearest
 /// enclosing worktree (its `.git` directory, or the admin directory a linked worktree's `.git`
-/// file names with `gitdir:`) rather than by running git, so a list read never forks. A HEAD
-/// is a symbolic ref, so packed refs never matter here. `None` for a detached HEAD, a missing
-/// path or one inside no worktree. Blocking file reads: callers go through `run_blocking`.
+/// file names with `gitdir:`) rather than by running git, so a list read never forks; only a
+/// reftable repository, whose HEAD file is a stub, asks git. A HEAD is a symbolic ref, so
+/// packed refs never matter here. `None` for a detached HEAD, a missing path or one inside no
+/// worktree. Blocking: callers go through `run_blocking`.
 fn worktree_branch(path: &std::path::Path) -> Option<String> {
-    use crate::remote::repo_discovery::{parse_branch, parse_gitdir, read_marker};
+    use crate::remote::repo_discovery::{head_branch, parse_gitdir, read_marker};
     if !std::fs::metadata(path).ok()?.is_dir() {
         return None;
     }
@@ -521,7 +522,7 @@ fn worktree_branch(path: &std::path::Path) -> Option<String> {
         } else {
             parse_gitdir(dir, &read_marker(&marker)?)?
         };
-        return read_marker(&git_dir.join("HEAD")).as_deref().and_then(parse_branch);
+        return head_branch(dir, &git_dir);
     }
     None
 }
@@ -5548,6 +5549,25 @@ mod tests {
         assert_eq!(worktree_branch(&linked), None, "detached");
         std::fs::write(linked.join(".git"), "gitdir: missing-admin\n").unwrap();
         assert_eq!(worktree_branch(&linked), None, "a dangling gitdir");
+    }
+
+    /// A reftable repository's HEAD file is the stub `ref: refs/heads/.invalid`; its real branch
+    /// comes from git. Needs a git that can create reftable repositories (2.45+).
+    #[test]
+    fn agent_control_service_worktree_branch_asks_git_in_a_reftable_repository() {
+        let root = tempfile::tempdir().unwrap();
+        let init = ["init", "--quiet", "--ref-format=reftable", "-b", "feat/reftable"];
+        if let Err(error) = crate::worktree::git::run_git(root.path(), &init) {
+            println!("skipped: this git cannot create a reftable repository: {error:?}");
+            return;
+        }
+        let head = std::fs::read_to_string(root.path().join(".git").join("HEAD")).unwrap();
+        assert_eq!(
+            crate::remote::repo_discovery::parse_branch(&head).as_deref(),
+            Some(".invalid"),
+            "the HEAD file is the reftable stub"
+        );
+        assert_eq!(worktree_branch(root.path()).as_deref(), Some("feat/reftable"));
     }
 
     static RESOLVES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
