@@ -219,7 +219,7 @@ fn session_process_groups(leader: u32) -> Vec<u32> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn all_process_ids() -> Vec<libc::pid_t> {
+pub(crate) fn all_process_ids() -> Vec<libc::pid_t> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
     };

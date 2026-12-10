@@ -90,6 +90,30 @@ export function sessionPersistenceKey(sessions: Record<string, TerminalSession>)
     .join(",");
 }
 
+/**
+ * Content fingerprint of a serialized session, used to skip a save whose document is identical to
+ * the last one that reached disk. The save-time stamps (`timestamp`, per-session `createdAt`) are
+ * rewritten on every serialization and carry no state, so they are left out; everything else is
+ * hashed with FNV-1a over the JSON text, keyed with its length.
+ */
+export function persistedSessionFingerprint(session: PersistedWorkspaceSession): string {
+  const workspaces: Record<string, PersistedWorkspace> = {};
+  for (const [id, workspace] of Object.entries(session.workspaces ?? {})) {
+    const terminalSessions: Record<string, PersistedTerminalSession> = {};
+    for (const [sessionId, terminal] of Object.entries(workspace.terminalSessions ?? {})) {
+      terminalSessions[sessionId] = { ...terminal, createdAt: 0 };
+    }
+    workspaces[id] = { ...workspace, terminalSessions };
+  }
+  const serialized = JSON.stringify({ ...session, timestamp: 0, workspaces });
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < serialized.length; index += 1) {
+    hash ^= serialized.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return `${serialized.length}:${(hash >>> 0).toString(16)}`;
+}
+
 function realPublicationBackendId(id: string | null | undefined): string | undefined {
   if (!id || isStandbyBackendSessionId(id)) return undefined;
   return id;

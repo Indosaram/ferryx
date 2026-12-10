@@ -1049,3 +1049,188 @@ async fn windows_arms_refuse_before_store() {
     }
     assert!(!definitions.exists(), "no arm may create the definitions file");
 }
+
+/// Inode and mtime of a file: a temp-file-and-rename write always changes the
+/// inode, so an equal pair proves the sidecar was not rewritten.
+#[cfg(unix)]
+fn file_identity(path: &std::path::Path) -> (u64, i64, i64) {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).unwrap();
+    (meta.ino(), meta.mtime(), meta.mtime_nsec())
+}
+
+/// Opens an owner from a previous boot and leaves one record of it behind; its
+/// instance lock is gone once it drops, so the identity half proves it dead.
+#[cfg(unix)]
+fn seed_dead_owner(data: &std::path::Path, seed: impl FnOnce(&RuntimeRecords)) -> String {
+    use crate::ssh::tunnel::runtime_records::PsProcessIdentity;
+    let dead = RuntimeRecords::open_as_owner(
+        data.to_path_buf(),
+        Arc::new(PsProcessIdentity),
+        OwnerIdentity {
+            owner_instance_id: uuid::Uuid::new_v4().to_string(),
+            owner_pid: std::process::id(),
+            owner_start_time: String::new(),
+            owner_boot_id: "a-previous-boot".into(),
+        },
+    )
+    .unwrap();
+    seed(&dead);
+    dead.owner().owner_instance_id.clone()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sweep_writes_the_sidecar_only_when_it_reaps() {
+    use crate::ssh::tunnel::runtime_records::PsProcessIdentity;
+
+    let fixture = Fixture::default_host();
+    let dispatch = fixture.dispatch_with(Arc::new(TestClock::new(30)), NullSpawner::new());
+    let records = dispatch.records().unwrap();
+    let data = data_dir(&fixture);
+
+    // Only this instance's own record: the sweep never evaluates it.
+    records.record_intent(&TunnelRuntimeId("own".into()), 1, free_port()).unwrap();
+    let own = file_identity(records.path());
+    assert!(!dispatch.sweep_once(), "no foreign record leaves nothing to re-sweep");
+    assert!(!dispatch.sweep_once());
+    assert_eq!(file_identity(records.path()), own, "a sweep that changed nothing must not rewrite the sidecar");
+    // A removal that matches no generation is not a change either.
+    records.remove(&TunnelRuntimeId("own".into()), 2).unwrap();
+    assert_eq!(file_identity(records.path()), own);
+
+    // A live foreign owner keeps the sweep armed without a rewrite.
+    let predecessor = RuntimeRecords::open(data.clone(), Arc::new(PsProcessIdentity)).unwrap();
+    predecessor.record_intent(&TunnelRuntimeId("live".into()), 1, free_port()).unwrap();
+    let live = file_identity(records.path());
+    assert!(dispatch.sweep_once(), "a live foreign record keeps the sweep armed");
+    assert_eq!(file_identity(records.path()), live);
+    predecessor.remove(&TunnelRuntimeId("live".into()), 1).unwrap();
+    drop(predecessor);
+
+    // A dead owner's record is reaped once, by exactly one rewrite.
+    seed_dead_owner(&data, |dead| {
+        dead.record_intent(&TunnelRuntimeId("dead".into()), 1, free_port()).unwrap();
+    });
+    let seeded = file_identity(records.path());
+    assert!(!dispatch.sweep_once(), "the only foreign record was reaped");
+    let reaped = file_identity(records.path());
+    assert_ne!(reaped, seeded, "the reap rewrote the sidecar");
+    assert!(!records.load().unwrap().contains_key("dead"));
+    assert!(records.load().unwrap().contains_key("own"));
+    assert!(!dispatch.sweep_once());
+    assert_eq!(file_identity(records.path()), reaped, "and nothing rewrote it again");
+    let temps: Vec<_> = std::fs::read_dir(&data)
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(".ssh-tunnel-runtimes."))
+        .collect();
+    assert!(temps.is_empty(), "no temp file is left behind");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sweep_under_sidecar_lock_contention_stays_armed_and_writes_nothing() {
+    use crate::ssh::tunnel::runtime_records::RUNTIMES_LOCK;
+    use std::os::fd::AsRawFd;
+
+    let fixture = Fixture::default_host();
+    let dispatch = fixture.dispatch_with(Arc::new(TestClock::new(30)), NullSpawner::new());
+    let records = dispatch.records().unwrap();
+    let data = data_dir(&fixture);
+    seed_dead_owner(&data, |dead| {
+        dead.record_intent(&TunnelRuntimeId("dead".into()), 1, free_port()).unwrap();
+    });
+    let seeded = file_identity(records.path());
+
+    let held = std::fs::OpenOptions::new().read(true).write(true).open(data.join(RUNTIMES_LOCK)).unwrap();
+    assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+    assert!(dispatch.sweep_once(), "a pass that could not judge anything stays armed");
+    assert_eq!(file_identity(records.path()), seeded);
+    drop(held);
+    assert!(!dispatch.sweep_once(), "the next pass reaps once the lock is free");
+    assert!(!records.load().unwrap().contains_key("dead"));
+}
+
+/// Reports the thread every kill runs on, so a test can see where the sweep ran.
+#[cfg(unix)]
+struct ThreadProbeSpawner(tokio::sync::mpsc::UnboundedSender<std::thread::ThreadId>);
+
+#[cfg(unix)]
+impl TunnelSpawner for ThreadProbeSpawner {
+    fn spawn(&self, _argv: &[String]) -> std::io::Result<SpawnedTunnel> {
+        Err(std::io::Error::other("probe spawner"))
+    }
+    fn kill_group(&self, _pgid: i32, _signal: Signal) {
+        let _ = self.0.send(std::thread::current().id());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn background_sweep_runs_off_the_runtime_thread() {
+    let fixture = Fixture::default_host();
+    let (sender, mut kills) = tokio::sync::mpsc::unbounded_channel();
+    let dispatch = fixture.dispatch_with(Arc::new(TestClock::new(30)), Arc::new(ThreadProbeSpawner(sender)));
+    let data = data_dir(&fixture);
+    let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let pid = child.id();
+    seed_dead_owner(&data, |dead| {
+        dead.record_pid(&TunnelRuntimeId("dead-child".into()), 1, free_port(), pid, -(pid as i32)).unwrap();
+    });
+
+    // `#[tokio::test]` is a current-thread runtime on this very thread: a sweep
+    // run inline would kill from here and stall every task while it waits on the
+    // sidecar flock or `ps`.
+    dispatch.start_background_tasks();
+    let killed_on = tokio::time::timeout(Duration::from_secs(30), kills.recv())
+        .await
+        .expect("the boot sweep reaps the dead owner's child")
+        .unwrap();
+    assert_ne!(killed_on, std::thread::current().id(), "the sweep ran on a runtime thread");
+    dispatch.stop_background_tasks().await;
+    assert!(!dispatch.records().unwrap().load().unwrap().contains_key("dead-child"));
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stale_instance_locks_are_reaped_and_shutdown_retires_its_own() {
+    use crate::ssh::tunnel::runtime_records::{PsProcessIdentity, INSTANCE_LOCK_PREFIX};
+
+    let fixture = Fixture::default_host();
+    let dispatch = fixture.dispatch_with(Arc::new(TestClock::new(30)), NullSpawner::new());
+    let records = dispatch.records().unwrap();
+    let data = data_dir(&fixture);
+    let lock = |instance: &str| data.join(format!("{INSTANCE_LOCK_PREFIX}{instance}.lock"));
+
+    // Free and named by no record: reaped.
+    let orphan = uuid::Uuid::new_v4().to_string();
+    std::fs::write(lock(&orphan), b"").unwrap();
+    // Held by a live owner: kept.
+    let holder = RuntimeRecords::open(data.clone(), Arc::new(PsProcessIdentity)).unwrap();
+    // Free but named by a record: left to the reap rule.
+    let named = seed_dead_owner(&data, |dead| {
+        dead.record_intent(&TunnelRuntimeId("named".into()), 1, free_port()).unwrap();
+    });
+    std::fs::write(lock(&named), b"").unwrap();
+    let own = records.owner().owner_instance_id.clone();
+
+    assert_eq!(records.reap_stale_instance_locks(), 1);
+    assert!(!lock(&orphan).exists());
+    assert!(lock(&holder.owner().owner_instance_id).exists());
+    assert!(lock(&named).exists());
+    assert!(lock(&own).exists());
+    assert_eq!(records.reap_stale_instance_locks(), 0, "a second pass finds nothing");
+    drop(holder);
+
+    // A record of this instance keeps its lock: the successor decides by it.
+    records.record_intent(&TunnelRuntimeId("mine".into()), 1, free_port()).unwrap();
+    assert!(!records.retire().unwrap());
+    assert!(lock(&own).exists());
+    // A clean shutdown removes this instance's records, then its lock.
+    dispatch.shutdown().await.unwrap();
+    assert!(!lock(&own).exists(), "a clean shutdown leaves no instance lock behind");
+    assert!(!records.load().unwrap().contains_key("mine"));
+}
