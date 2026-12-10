@@ -9292,7 +9292,12 @@ mod tests {
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        let pool = ferryx_hub::storage::memory().await.unwrap();
+        // A file database, opened as the hub opens it. Ending a generation drops its queries in
+        // flight, and the pool may replace the connection they ran on; an in-memory database
+        // lives only in that one connection, so its replacement would be empty and the next
+        // generation's poll would fail on missing tables instead of polling.
+        let dir = tempfile::tempdir().unwrap();
+        let pool = ferryx_hub::storage::connect(&dir.path().join("hub.db")).await.unwrap();
         let (launch, _) = test_launch(pool, HubConfig::default(), &CountingEffects::new());
         let no_token = TelegramSetup { token: false, owner: Some("4242".into()) };
         assert!(telegram_connector(&launch, &no_token).is_none(), "no token, no poller");
@@ -9310,7 +9315,12 @@ mod tests {
             let running = Generation { tasks: vec![poller], mhc_supervisor: None };
             let bot = tokio::time::timeout(std::time::Duration::from_secs(30), polled.recv())
                 .await
-                .unwrap_or_else(|_| panic!("generation {generation} never polled"))
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "generation {generation} never polled: {:?}",
+                        ferryx_hub::chat::telegram::connector_status()
+                    )
+                })
                 .expect("the stand-in is serving");
             assert_eq!(bot, format!("bot{TOKEN}"));
             assert!(polled.try_recv().is_err(), "generation {generation} polls with more than one poller");
