@@ -2226,7 +2226,7 @@ async fn an_uncommitted_cron_fix_completes_its_goal(remote: bool) {
     let control = Arc::new(RecordingControl::observing());
     *control.result.lock().unwrap() = json!({
         "session": {"state": "idle", "stateSource": "provider", "tier": "provider", "pending": null,
-                    "screen": {"revision": "r1", "text": "fixed run.sh"}}
+                    "screen": {"revision": "r1", "text": "fixed run.sh\nResult: run.sh exits 0\nChanges: jobs/run.sh\nChecks run: sh run.sh (exit 0)\nChecks not run: none\nHandoff: the fix stays uncommitted in the live checkout"}}
     });
     crate::supervisor::dispatcher::Dispatcher::new(
         pool.clone(),
@@ -2273,6 +2273,18 @@ async fn an_uncommitted_cron_fix_completes_its_goal(remote: bool) {
         .await
         .unwrap();
     assert_eq!(tick.delivered.len(), 1, "{tick:?}");
+    // The converged grading is a done claim; its window closes on the job's verified run.
+    assert_eq!(the_goal(&pool).await.2, "verifying");
+    let after = chrono::Utc::now()
+        + chrono::Duration::seconds(crate::lanes::settle::OBJECTION_WINDOW_SECS + 1);
+    let settled = crate::lanes::settle::settle_claim(
+        &pool,
+        crate::lanes::settle::SettleTarget { key: &lane_key, cwd: &lane_cwd },
+        after,
+    )
+    .await
+    .unwrap();
+    assert!(settled.passed(), "{settled:?}");
     let (_, _, state, detail) = the_goal(&pool).await;
     assert_eq!(state, "completed", "{detail:?}");
     follow_goals(&pool).await.unwrap();

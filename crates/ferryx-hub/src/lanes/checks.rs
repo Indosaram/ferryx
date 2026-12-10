@@ -36,14 +36,26 @@ const MARKER_NAMES: &[&str] = &[
     ".complete", "completed", "finished", ".finished", "success", ".success",
 ];
 
-/// The accepted forms, quoted in every refusal so the caller can fix its check in place.
-pub const CHECK_SYNTAX: &str = "Give each requirement one check Ferryx can run itself: \
-`command [\"cargo\",\"test\",\"-p\",\"app\"]` (no shell; JSON form adds \"cwd\", \"timeout_secs\" <= 120, \
-\"stdout_pattern\"), `pr_merged owner/repo#12` or `pr_merged owner/repo branch=<name>`, \
-`file_hash <path> sha256=<64 hex>`, `http https://host/path status=200 body=<regex>`, a JSON \
-object such as {\"kind\":\"json_field\",\"path\":\"out.json\",\"pointer\":\"/ok\",\"equals\":\"true\"}, or, \
-only when nothing can be run, `owner_confirms <question for the owner>`. With only a \
-`requirements` list, append it to the requirement: `<text> | check: <spec>`.";
+/// The accepted forms, quoted in every refusal so the caller can fix its check in place. Kept
+/// short enough that a refusal carrying it stays whole under the work tool's message cap
+/// ([`crate::meta::mhc_fault::FAULT_DETAIL_MAX_CHARS`]).
+pub const CHECK_SYNTAX: &str = "Give each requirement one check Ferryx runs itself, as \
+`<text> | check: <spec>` or a `checks` entry: `command [\"cargo\",\"test\"]` (no shell, <= 120 s), \
+`pr_merged owner/repo#12`, `file_hash <path> sha256=<hex>`, `http <url> status=200 body=<regex>`, \
+a {\"kind\":\"json_field\",...} object, or, only if nothing can run, `owner_confirms <question>`.";
+
+/// How much of a requirement's text a refusal quotes.
+pub const REQUIREMENT_QUOTE_CHARS: usize = 60;
+
+/// A requirement's text as a refusal quotes it: at most [`REQUIREMENT_QUOTE_CHARS`] characters.
+pub fn quoted_requirement(text: &str) -> String {
+    if text.chars().count() <= REQUIREMENT_QUOTE_CHARS {
+        return text.to_owned();
+    }
+    let mut short: String = text.chars().take(REQUIREMENT_QUOTE_CHARS).collect();
+    short.push_str("...");
+    short
+}
 
 /// A requirement's own text and its inline check spec, if it states one.
 pub fn split_inline(requirement: &str) -> (&str, Option<&str>) {
@@ -371,6 +383,17 @@ mod tests {
             .contains("outside"));
         assert!(refused("owner_confirms").contains("question"));
         assert!(refused("closed acme/app#3").contains("not checks"));
+    }
+
+    /// A refusal quoting the syntax for a long requirement still fits the work tool's message
+    /// cap, so the model sees every accepted form.
+    #[test]
+    fn the_syntax_fits_a_refusal_whole() {
+        let refusal = format!(
+            "requirement r12 ({}) has no check Ferryx can run, so it could never be verified. {CHECK_SYNTAX}",
+            quoted_requirement(&"word ".repeat(100))
+        );
+        assert!(refusal.chars().count() <= crate::meta::mhc_fault::FAULT_DETAIL_MAX_CHARS, "{}", refusal.chars().count());
     }
 
     #[test]

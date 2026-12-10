@@ -131,7 +131,8 @@ impl DueDriver {
 /// crash between a goal's committed completion and the lane's own transition resumes here, and
 /// so does one after a settled goal claim moved its lane `verified_done` in the completing
 /// transaction but before its session was stopped and its worktree removed (the lane still
-/// holds a registered worktree).
+/// holds a registered worktree). A tree kept for unsent work stays registered, so its close is
+/// retried at each start until the work is sent and the tree can go.
 /// Returns how many closes were finished; one that fails is logged and left for the next start.
 pub async fn resume_recorded_close_intents(
     pool: &SqlitePool,

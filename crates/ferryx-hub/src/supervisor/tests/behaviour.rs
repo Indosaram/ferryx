@@ -579,6 +579,11 @@ async fn s09_a_cron_goal_whose_verifier_passes_completes_with_one_report() {
         .scope(cli.clone(), scheduler.tick(epoch()))
         .await
         .unwrap();
+    // The converged grading is a done claim; the settlement closes it on the job's verified run.
+    let settled = crate::child_env::TEST_BIN_DIR
+        .scope(cli.clone(), super::completion::close_claims(&pool))
+        .await;
+    assert!(settled.iter().all(|settlement| settlement.passed()), "{settled:?}");
     let goal = crate::supervisor::goal_of(&pool, &goal_id)
         .await
         .unwrap()

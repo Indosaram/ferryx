@@ -167,7 +167,7 @@ pub fn requirements_from_call(
     checks: &[Value],
     missing: MissingCheck,
 ) -> Result<Vec<RequirementSpec>, WorkToolRejection> {
-    use crate::lanes::checks::{admitted_check, split_inline, CHECK_SYNTAX};
+    use crate::lanes::checks::{admitted_check, quoted_requirement, split_inline, CHECK_SYNTAX};
     let refuse = |message: String| {
         WorkToolRejection::new(SUPERVISOR_CHECK_INVALID, &format!("{message}. {CHECK_SYNTAX}"))
     };
@@ -229,13 +229,14 @@ pub fn requirements_from_call(
             }
             (Some(check), None) => check,
             (None, Some(spec)) => admitted_check(spec)
-                .map_err(|reason| refuse(format!("requirement r{} ({text}): {reason}", index + 1)))?,
+                .map_err(|reason| refuse(format!("requirement r{} ({}): {reason}", index + 1, quoted_requirement(text))))?,
             (None, None) => match missing {
                 MissingCheck::AskOwner => owner_confirmation(text),
                 MissingCheck::Refuse => {
                     return Err(refuse(format!(
-                        "requirement r{} ({text}) has no check Ferryx can run, so it could never be verified",
-                        index + 1
+                        "requirement r{} ({}) has no check Ferryx can run, so it could never be verified",
+                        index + 1,
+                        quoted_requirement(text)
                     )))
                 }
             },

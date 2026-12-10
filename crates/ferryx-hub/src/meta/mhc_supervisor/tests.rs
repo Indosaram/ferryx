@@ -284,7 +284,8 @@ impl Peer {
                     self.emit(json!({"type": "extension_event", "sessionId": handle,
                         "name": "supervisor.work_request", "data": {
                             "requestId": "work-early", "sessionId": durable, "action": "submit",
-                            "payload": {"title": "ship it", "requirements": ["tests pass"], "worker": "pty"}}}));
+                            "payload": {"title": "ship it", "requirements": ["tests pass"], "worker": "pty",
+                                        "checks": [{"kind": "command", "argv": ["cargo", "test"]}]}}}));
                     self.emit(ok(json!({"disposition": "started"})));
                     self.emit(json!({"type": "agent_start", "sessionId": handle}));
                     return;
@@ -349,7 +350,8 @@ impl Peer {
                     self.emit(json!({"type": "extension_event", "sessionId": handle,
                         "name": "supervisor.work_request", "data": {
                             "requestId": "work-1", "sessionId": durable, "action": "submit",
-                            "payload": {"title": "ship it", "requirements": ["tests pass"], "worker": "pty"}}}));
+                            "payload": {"title": "ship it", "requirements": ["tests pass"], "worker": "pty",
+                                        "checks": [{"kind": "command", "argv": ["cargo", "test"]}]}}}));
                 } else {
                     self.assistant(&handle, &format!("answer:{message}"));
                 }
@@ -1252,7 +1254,7 @@ async fn work_tool_requests_reach_the_typed_handler_with_the_hub_scope() {
                 worker: WorkerPreference::Pty,
                 project: None,
                 cwd: None,
-                checks: Vec::new(),
+                checks: vec![json!({"kind": "command", "argv": ["cargo", "test"]})],
             }
         );
     }

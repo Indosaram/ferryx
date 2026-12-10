@@ -2557,13 +2557,21 @@ async fn a_crash_after_the_claim_completes_resumes_the_recorded_close() {
         .await
         .unwrap();
     assert_eq!(resumed, 1, "the interrupted close is finished from its intent");
-    let worktree: String =
-        sqlx::query_scalar("SELECT state FROM lane_owned_worktrees WHERE lane_key = ?")
-            .bind(&lane)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_ne!(worktree, "registered", "the settled worktree is closed");
+    // Finished, not re-decided: the check that fails now objected to nothing.
+    let status: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key = ?")
+        .bind(&lane)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "verified_done");
+    let objections: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM lane_events WHERE lane_key = ? AND kind = 'settlement_objection'",
+    )
+    .bind(&lane)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(objections, 0);
     assert_eq!(goal_state(&pool, &goal).await.0, RunState::Completed);
 }
 
