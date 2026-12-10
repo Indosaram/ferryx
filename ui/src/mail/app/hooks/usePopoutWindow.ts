@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useToast } from "../components/ui/Toast";
 import type { ReplyContext } from "../types";
+import i18next from "i18next";
 
 export interface PopoutOptions {
   url: string;
@@ -253,7 +254,7 @@ export function usePopoutWindow() {
       const label = `compose-${Date.now()}`;
       const created = await focusOrCreate(label, {
         url: popoutUrl(`mode=compose&popout=1`),
-        title: "Compose",
+        title: i18next.t("app.compose"),
         width: 800,
         height: 650,
       });
@@ -274,7 +275,7 @@ export function usePopoutWindow() {
             unlistenFn?.();
             if (pingTimer) clearTimeout(pingTimer);
             await closePopout(label);
-            reject(new Error("Compose window failed to initialize."));
+            reject(new Error(i18next.t("compose.popoutInitFailed")));
           }, 10000);
 
           pingTimer = setTimeout(() => {
@@ -296,7 +297,7 @@ export function usePopoutWindow() {
         return true;
       } catch (err) {
         const message =
-          err instanceof Error ? err.message : "Failed to open compose popout";
+          err instanceof Error ? err.message : i18next.t("compose.popoutOpenFailed");
         toast("error", message);
         return false;
       }

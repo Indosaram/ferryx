@@ -75,6 +75,8 @@ function metaFrame(overrides: Partial<RdSessionMeta> = {}): Uint8Array {
     clipboardAllowed: true,
     audioAvailable: true,
     audioMuted: false,
+    displayModes: [],
+    displayModeError: null,
     ...overrides,
   };
   const body = new TextEncoder().encode(JSON.stringify(meta));
@@ -814,6 +816,73 @@ describe("RemoteDesktopPane", () => {
     expect((screen.getByTestId("remote-desktop-canvas") as HTMLCanvasElement).width).toBe(320);
   });
 
+  it("switches, matches and restores the host resolution from the display menu", async () => {
+    invoke.mockImplementation(async (command: string) => {
+      if (command === "cmd_rd_connect") return { rdSessionId: "rd-1" };
+      return undefined;
+    });
+    const mode = (width: number, height: number, logicalWidth = width) => ({
+      width,
+      height,
+      logicalWidth,
+      logicalHeight: Math.round((height * logicalWidth) / width),
+      refreshMillihertz: 60_000,
+    });
+    const displayModes = (changed: boolean) => [{
+      displayIndex: 0,
+      customAllowed: false,
+      changed,
+      current: mode(2560, 1440),
+      modes: [mode(2560, 1440), mode(1920, 1080), mode(1280, 720)],
+    }];
+
+    render(<RemoteDesktopPane hostId="host-1" label="Studio" visible />);
+    await waitFor(() => expect(remoteDesktopStore.getSession("host-1")?.rdSessionId).toBe("rd-1"));
+    act(() => {
+      channels[0].onmessage(statusFrame("connected"));
+      channels[0].onmessage(metaFrame({ displayModes: displayModes(false) }));
+    });
+
+    fireEvent.click(screen.getByTestId("rd-display-trigger"));
+    expect(screen.getByTestId("rd-resolution-option-0")).toBeDisabled();
+    expect(screen.queryByTestId("rd-resolution-restore")).toBeNull();
+    fireEvent.click(screen.getByTestId("rd-resolution-option-1"));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("cmd_rd_set_display_mode", {
+        rdSessionId: "rd-1",
+        displayIndex: 0,
+        mode: mode(1920, 1080),
+      }),
+    );
+
+    // A 1300x800 physical window fits 1280x720 but not 1920x1080.
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
+      { left: 0, top: 0, width: 1300, height: 800, right: 1300, bottom: 800, x: 0, y: 0, toJSON: () => ({}) } as DOMRect,
+    );
+    vi.stubGlobal("devicePixelRatio", 1);
+    fireEvent.click(screen.getByTestId("rd-display-trigger"));
+    fireEvent.click(screen.getByTestId("rd-resolution-match"));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("cmd_rd_set_display_mode", {
+        rdSessionId: "rd-1",
+        displayIndex: 0,
+        mode: mode(1280, 720),
+      }),
+    );
+
+    act(() => channels[0].onmessage(metaFrame({ displayModes: displayModes(true), displayModeError: "busy" })));
+    expect(await screen.findByText("Host resolution unchanged: busy")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("rd-display-trigger"));
+    fireEvent.click(screen.getByTestId("rd-resolution-restore"));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("cmd_rd_set_display_mode", {
+        rdSessionId: "rd-1",
+        displayIndex: 0,
+        mode: null,
+      }),
+    );
+  });
+
   it("renders route badge, telemetry and drives display, special keys, quality, clipboard, audio, fullscreen and disconnect", async () => {
     const updatedMeta = {
       route: "direct",
@@ -837,6 +906,8 @@ describe("RemoteDesktopPane", () => {
       clipboardAllowed: true,
       audioAvailable: true,
       audioMuted: false,
+      displayModes: [],
+      displayModeError: null,
     };
     invoke.mockImplementation(async (command: string) => {
       if (command === "cmd_rd_connect") return { rdSessionId: "rd-1" };

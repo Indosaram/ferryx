@@ -552,8 +552,12 @@ export async function freshOwner(ctx, artifact, { env = {}, tag = 'QA_A', dataVe
   if (!confirmed.ok) throw new OwnerStateError(confirmed.code, { ...confirmed.detail, artifact: artifact.name, seen: changed.seen });
   // run-9a5db442 Q13: an enabled generation unit left by an earlier scenario won the lock and
   // became the "fresh" owner. With expectKey only the launched artifact's generation is accepted.
-  if (expectKey && identity.hello?.generation_key !== expectKey) {
-    throw new OwnerStateError('OWNER_WRONG_GENERATION', { pid: identity.pid, expected: expectKey, actual: identity.hello?.generation_key ?? null, artifact: artifact.name, seen: changed.seen });
+  // The owner publishes owner.json before it binds control (confirmOwner), so a fresh owner may
+  // not answer Hello yet; its confirmed record names the generation then (run 20261210t010626z
+  // Q08b: Hello null for the A owner 13052, whose owner.json already carried the A key).
+  const generation = identity.hello ? identity.hello.generation_key : (identity.owner?.pid === identity.pid ? identity.owner.generationKey : undefined);
+  if (expectKey && generation !== expectKey) {
+    throw new OwnerStateError('OWNER_WRONG_GENERATION', { pid: identity.pid, expected: expectKey, actual: generation ?? null, artifact: artifact.name, seen: changed.seen });
   }
   await ctx.agent.call('record', { pid: identity.pid, role: `daemon-${artifact.name}`, executable: identity.os.executable });
   ctx.state.daemon = identity;

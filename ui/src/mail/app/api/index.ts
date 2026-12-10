@@ -1,14 +1,24 @@
 // Copyright 2026 Maho Browser. All rights reserved.
 
-import { handler } from '../mojo_client';
+import { callMail, handler } from '../mojo_client';
 import { isBrowserTranslatorAvailable, browserTranslate, browserTranslateSegments } from '../browser_translator';
 import type * as Types from '../mail_types';
+import { MailCallError, type MailErrorInfo } from '../mail_errors';
+
+/** The failure of a backend call as a `MailCallError` carrying the daemon's code and details. */
+function callError(response: { resultJson: string; error?: MailErrorInfo }, fallback: string): MailCallError {
+  return new MailCallError(
+    response.error
+      ? { ...response.error, message: response.error.message || fallback }
+      : { code: 'MAIL_FAILED', message: response.resultJson || fallback, details: {} },
+  );
+}
 
 // Helper to wrap PageHandler responses to match Tauri's return signatures
-async function wrapMojoCall<T>(call: () => Promise<{ ok: boolean; resultJson: string }>, fallbackDesc: string): Promise<T> {
+async function wrapMojoCall<T>(call: () => Promise<{ ok: boolean; resultJson: string; error?: MailErrorInfo }>, fallbackDesc: string): Promise<T> {
   const response = await call();
   if (!response.ok) {
-    throw new Error(response.resultJson || `Mojo call failed for ${fallbackDesc}`);
+    throw callError(response, `Mojo call failed for ${fallbackDesc}`);
   }
   try {
     return JSON.parse(response.resultJson) as T;
@@ -21,7 +31,7 @@ async function callBackend<T>(command: string, args?: unknown): Promise<T> {
   const argsJson = args !== undefined ? JSON.stringify(args) : '{}';
   const response = await handler.callBackend(command, argsJson);
   if (!response.ok) {
-    throw new Error(response.resultJson || `CallBackend failed for ${command}`);
+    throw callError(response as { resultJson: string; error?: MailErrorInfo }, `CallBackend failed for ${command}`);
   }
   try {
     return JSON.parse(response.resultJson) as T;
@@ -52,7 +62,7 @@ export const reconnectAccount = (accountId: string): Promise<void> =>
 
 export const getOAuth2AuthUrl = async (config: Types.OAuth2Config, redirectUri: string): Promise<string> => {
   const res = await handler.oAuthStartUrl(config.provider, config.client_id || '', redirectUri);
-  if (!res.ok) throw new Error(res.resultJson);
+  if (!res.ok) throw callError(res as { resultJson: string; error?: MailErrorInfo }, 'oAuthStartUrl failed');
   const parsed = JSON.parse(res.resultJson) as { auth_url?: string };
   return parsed.auth_url || '';
 };
@@ -116,7 +126,10 @@ export const downloadAttachment = (
 
 export const openAttachment = async (capabilityToken: string): Promise<void> => {
   const res = await handler.openAttachment(capabilityToken);
-  if (!res.ok) throw new Error(res.errorMsg || 'openAttachment failed');
+  if (!res.ok) {
+    const failure = res as { errorMsg?: string; error?: MailErrorInfo };
+    throw callError({ resultJson: failure.errorMsg ?? '', error: failure.error }, 'openAttachment failed');
+  }
 };
 
 export const saveAttachment = async (capabilityToken: string): Promise<void> => {
@@ -138,6 +151,17 @@ export const toggleStar = (emailId: string): Promise<void> =>
 
 export const deleteEmail = (emailId: string): Promise<void> =>
   wrapMojoCall<void>(() => handler.deleteEmail(emailId), 'deleteEmail');
+
+/**
+ * Expunges an email for good. Only after the user confirmed it: `deleteEmail` refuses with
+ * `MAIL_NO_TRASH` when the account has no Trash folder instead of expunging silently (B10).
+ */
+export const permanentDeleteEmail = (emailId: string): Promise<void> =>
+  wrapMojoCall<void>(() => callMail('PermanentDeleteEmail', [emailId]), 'permanentDeleteEmail');
+
+/** `permanentDeleteEmail` for a selection; same confirmation rule. */
+export const batchPermanentDelete = (emailIds: string[]): Promise<void> =>
+  wrapMojoCall<void>(() => callMail('BatchPermanentDelete', [JSON.stringify({ email_ids: emailIds })]), 'batchPermanentDelete');
 
 export const moveEmail = (emailId: string, targetFolderId: string): Promise<void> =>
   wrapMojoCall<void>(() => handler.moveEmail(emailId, targetFolderId), 'moveEmail');
@@ -278,6 +302,18 @@ export const cancelScheduledSend = (id: string): Promise<void> =>
 
 export const listScheduledSends = (accountId?: string): Promise<Types.SendLaterItem[]> =>
   wrapMojoCall<Types.SendLaterItem[]>(() => handler.listScheduledSends(accountId ?? ''), 'listScheduledSends');
+
+/** Puts a failed, uncertain or stuck scheduled send back in the queue, due now (B2). */
+export const retryScheduledSend = (id: string): Promise<Types.SendLaterChange> =>
+  wrapMojoCall<Types.SendLaterChange>(() => callMail('RetryScheduledSend', [id]), 'retryScheduledSend');
+
+/** Agent-sent mail still inside its undo window (A2, contract C3). */
+export const listAgentSendQueue = (): Promise<Types.AgentSendQueueItem[]> =>
+  callBackend<Types.AgentSendQueueItem[]>('ListAgentSendQueue');
+
+/** Cancels an agent send before its undo window ends. */
+export const cancelAgentSend = (id: string): Promise<{ cancelled: boolean }> =>
+  callBackend<{ cancelled: boolean }>('CancelAgentSend', { id });
 
 export const searchContacts = (accountId: string, query: string, limit?: number): Promise<Types.Contact[]> =>
   wrapMojoCall<Types.Contact[]>(() => handler.searchContacts(accountId, query, BigInt(limit || 0)), 'searchContacts');
@@ -534,8 +570,9 @@ export const decryptEmailSmime = (accountId: string, encryptedBody: string): Pro
   wrapMojoCall<{ decrypted: string }>(() => handler.decryptEmailSmime(JSON.stringify({ account_id: accountId, encrypted_body: encryptedBody })), 'decryptEmailSmime')
     .then(response => response.decrypted);
 
-export const verifyEmailSmime = (signedBody: string): Promise<Types.SmimeVerifyResult> =>
-  wrapMojoCall<Types.SmimeVerifyResult>(() => handler.verifyEmailSmime(signedBody), 'verifyEmailSmime');
+/** `fromAddress` (the message's From) lets the backend report `signer_matches_from`. */
+export const verifyEmailSmime = (signedBody: string, fromAddress = ""): Promise<Types.SmimeVerifyResult> =>
+  wrapMojoCall<Types.SmimeVerifyResult>(() => handler.verifyEmailSmime(signedBody, fromAddress), 'verifyEmailSmime');
 
 export const cleanupSmimeForAccount = (accountId: string): Promise<void> =>
   wrapMojoCall<void>(() => handler.cleanupSmimeForAccount(accountId), 'cleanupSmimeForAccount');

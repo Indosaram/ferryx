@@ -1,35 +1,22 @@
-import { useState, useRef, useCallback, useEffect, type DragEvent, type ReactNode } from "react";
+import { useState, type DragEvent, type MouseEvent, type ReactNode } from "react";
 
 interface DraggableEmailProps {
   emailId: string;
   children: ReactNode;
 }
 
-const DRAG_HOLD_MS = 300;
-
 export function DraggableEmail({ emailId, children }: DraggableEmailProps) {
   const [dragging, setDragging] = useState(false);
   const [canDrag, setCanDrag] = useState(false);
-  const holdTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const clearHold = useCallback(() => {
-    if (holdTimer.current !== null) {
-      clearTimeout(holdTimer.current);
-      holdTimer.current = null;
-    }
-  }, []);
-
-  useEffect(() => clearHold, [clearHold]);
-
-  function handleMouseDown() {
-    clearHold();
-    holdTimer.current = setTimeout(() => {
-      setCanDrag(true);
-    }, DRAG_HOLD_MS);
+  // A primary-button press arms the drag at once: the browser's own movement threshold already
+  // tells a click from a drag, so no hold delay is needed (it made dragging feel broken).
+  function handleMouseDown(e: MouseEvent) {
+    if (e.button !== 0) return;
+    setCanDrag(true);
   }
 
   function handleMouseUp() {
-    clearHold();
     if (!dragging) {
       setCanDrag(false);
     }
@@ -48,7 +35,6 @@ export function DraggableEmail({ emailId, children }: DraggableEmailProps) {
   function handleDragEnd() {
     setDragging(false);
     setCanDrag(false);
-    clearHold();
   }
 
   return (

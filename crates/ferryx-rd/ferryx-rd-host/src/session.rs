@@ -23,6 +23,8 @@ use ferryx_rd_proto::{
     PacketType, PairingGrant, PairingReject, PairingRejectReason, PairingRequest,
     StreamCodecPreference, StreamConfiguration, StreamConfigurationErrorCode,
     StreamConfigurationReject, StreamConfigurationResponse, StreamOptionsActive, WireCodec,
+    DisplayModeList, DisplayModeResult, DisplayModeStatus, MAX_DISPLAY_MODES,
+    MAX_DISPLAY_MODE_MESSAGE_BYTES,
     MAX_AUDIO_FRAGMENT_BYTES, MAX_HOST_DISPLAY_NAME_BYTES, MAX_VIDEO_CHUNK_BYTES, PROTOCOL_VERSION,
 };
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
@@ -36,6 +38,8 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{debug, info, warn};
+
+use crate::display_mode::{DisplayModeError, DisplayModeRegistry, UnsupportedBackend};
 use uuid::Uuid;
 
 #[cfg(target_os = "linux")]
@@ -1350,13 +1354,21 @@ where
 /// Probes Hyprland monitors using `hyprctl monitors -j`.
 #[cfg(target_os = "linux")]
 pub fn probe_hyprland_monitors() -> Option<serde_json::Value> {
+    hyprland_live_instance().map(|(_, monitors)| monitors)
+}
+
+/// The signature `hyprctl` answered on (`None` for the bare probe) and its monitors.
+#[cfg(target_os = "linux")]
+pub(crate) fn hyprland_live_instance() -> Option<(Option<String>, serde_json::Value)> {
     let inherited = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok();
     let candidates = hyprland_instance_candidates();
-    hyprland_monitors_from_candidates(
-        inherited.as_deref(),
-        &candidates,
-        hyprland_monitors_with_signature,
-    )
+    let mut live = None;
+    let monitors = hyprland_monitors_from_candidates(inherited.as_deref(), &candidates, |sig| {
+        let monitors = hyprland_monitors_with_signature(sig)?;
+        live = Some(sig.map(str::to_owned));
+        Some(monitors)
+    })?;
+    Some((live?, monitors))
 }
 
 /// Derives `OutputGeometry` from compositor monitor topology.
@@ -3658,6 +3670,7 @@ pub struct HostServer {
     _advertisement: Option<ferryx_rd_net::discovery::ServiceAdvertiser>,
     #[cfg(all(test, target_os = "linux"))]
     prepared_admission_input: Mutex<Option<LinuxInputInjector>>,
+    display_modes: Arc<DisplayModeRegistry>,
 }
 
 #[cfg(test)]
@@ -3704,7 +3717,7 @@ fn host_guest_capabilities() -> Capabilities {
         target_os = "linux",
         target_os = "macos"
     )) {
-        capabilities |= Capabilities::TEXT_CLIPBOARD_SYNC;
+        capabilities |= Capabilities::TEXT_CLIPBOARD_SYNC | Capabilities::DISPLAY_MODE;
     }
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
@@ -3924,6 +3937,15 @@ impl HostServer {
         let mut server =
             Self::bind_with_media_advertising_and_factory(config, source, Some(factory), false)?;
         server.synthetic = Some(Arc::clone(&observer));
+        // A synthetic host has no physical display to switch.
+        server.display_modes = Arc::new(DisplayModeRegistry::open(
+            Arc::new(UnsupportedBackend),
+            server
+                .config
+                .pairing_store
+                .path()
+                .with_file_name(DISPLAY_MODE_RESTORE_FILE),
+        ));
         Ok((server, observer))
     }
 
@@ -4209,6 +4231,13 @@ impl HostServer {
         } else {
             None
         };
+        let display_modes = Arc::new(DisplayModeRegistry::open(
+            display_mode_backend(),
+            config
+                .pairing_store
+                .path()
+                .with_file_name(DISPLAY_MODE_RESTORE_FILE),
+        ));
         let guests = Arc::new(GuestRegistry::with_store(config.pairing_store.clone()));
         #[cfg(target_os = "windows")]
         guests
@@ -4233,7 +4262,38 @@ impl HostServer {
             _advertisement,
             #[cfg(all(test, target_os = "linux"))]
             prepared_admission_input: Mutex::new(None),
+            display_modes,
         })
+    }
+
+    /// Sends one `DisplayModeList` per display whose modes this host can change.
+    fn send_display_modes(
+        &self,
+        stream: &mut ferryx_rd_net::TlsPskStream<TcpStream>,
+        displays: &[HostDisplay],
+    ) -> Result<(), SessionError> {
+        for host_display in displays {
+            match self.display_modes.modes(&host_display.name) {
+                Ok((mut set, changed)) => {
+                    set.modes.truncate(MAX_DISPLAY_MODES);
+                    send_tcp_control(
+                        stream,
+                        ControlMessage::DisplayModeList(DisplayModeList {
+                            display_index: host_display.index,
+                            custom_allowed: set.custom_allowed,
+                            changed,
+                            current: set.current,
+                            modes: set.modes,
+                        }),
+                    )?;
+                }
+                Err(DisplayModeError::Unsupported) => {}
+                Err(error) => {
+                    debug!(%error, output = %host_display.name, "display modes unavailable")
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn is_advertising(&self) -> bool {
@@ -4518,6 +4578,7 @@ impl HostServer {
         let mut session_trust = PairingTrust::GuestOnce;
         let mut peer_caps = Capabilities::empty();
         let mut guest_guard = None;
+        let mut display_lease = None;
         let mut guest_commands: Option<Receiver<GuestCommand>> = None;
         let mut active_guest = None;
         // Platform probes (uinput, clipboard tools) are costly; resolve once per connection.
@@ -4740,6 +4801,24 @@ impl HostServer {
                                     &mut stream,
                                     ControlMessage::StreamOptionsActive(response),
                                 )?;
+                            } else if peer_has_stream_options {
+                                // A recovery restart (lost display, mode change) may change the
+                                // size, so the client learns it the way the other platforms tell it.
+                                send_tcp_control(
+                                    &mut stream,
+                                    ControlMessage::StreamOptionsActive(StreamOptionsActive {
+                                        request_id: 0,
+                                        width: restart.width,
+                                        height: restart.height,
+                                        fps: restart.fps as u16,
+                                        codec: restart.codec,
+                                        display_index: topology
+                                            .iter()
+                                            .find(|d| Some(&d.name) == selected_output.as_ref())
+                                            .map_or(0, |d| d.index),
+                                        bitrate: restart.bitrate,
+                                    }),
+                                )?;
                             }
                         }
                     }
@@ -4861,7 +4940,18 @@ impl HostServer {
                     if media_failed && !disappeared {
                         return Err(SessionError::MediaStopped);
                     }
+                    // A display mode change resizes the captured display; capture restarts at
+                    // the new size the same way it recovers from a lost display.
+                    let size_of = |list: &[HostDisplay]| {
+                        list.iter()
+                            .find(|d| Some(&d.name) == selected_output.as_ref())
+                            .map(|d| (d.width, d.height))
+                    };
+                    let resized = !disappeared && size_of(&topology) != size_of(&displays);
                     if peer_has_stream_options && displays != topology {
+                        if peer_caps.contains(Capabilities::DISPLAY_MODE) {
+                            self.send_display_modes(&mut stream, &displays)?;
+                        }
                         send_tcp_control(
                             &mut stream,
                             ControlMessage::HostDisplayList(HostDisplayList {
@@ -4870,7 +4960,7 @@ impl HostServer {
                         )?;
                     }
                     topology = displays;
-                    if media_failed || disappeared {
+                    if media_failed || disappeared || resized {
                         #[cfg(target_os = "macos")]
                         if pending_mac.is_some() {
                             continue;
@@ -4881,8 +4971,11 @@ impl HostServer {
                             }
                             continue;
                         };
-                        let Some(display) =
-                            topology.iter().find(|d| d.primary).or(topology.first())
+                        let Some(display) = topology
+                            .iter()
+                            .find(|d| Some(&d.name) == selected_output.as_ref())
+                            .or_else(|| topology.iter().find(|d| d.primary))
+                            .or(topology.first())
                         else {
                             return Err(SessionError::MediaStopped);
                         };
@@ -5852,6 +5945,7 @@ impl HostServer {
                         };
                         let (guard, commands) = self.guests.join(guest.clone());
                         guest_guard = Some(guard);
+                        display_lease = Some(self.display_modes.join());
                         guest_commands = Some(commands);
                         active_guest = Some(guest);
                         state = SessionState::Authenticated;
@@ -5873,6 +5967,9 @@ impl HostServer {
                                 allow_clipboard: effective_permissions.clipboard,
                             };
                             let displays = self.displays();
+                            if peer_caps.contains(Capabilities::DISPLAY_MODE) {
+                                self.send_display_modes(&mut stream, &displays)?;
+                            }
                             send_tcp_control(
                                 &mut stream,
                                 ControlMessage::HostDisplayList(HostDisplayList { displays }),
@@ -6078,8 +6175,54 @@ impl HostServer {
                             | ControlMessage::ClockPong(_)
                             | ControlMessage::RttPong(_)
                             | ControlMessage::CursorShape(_)
-                            | ControlMessage::SecureAttentionResponse(_) => {
+                            | ControlMessage::SecureAttentionResponse(_)
+                            | ControlMessage::DisplayModeList(_)
+                            | ControlMessage::DisplayModeResult(_) => {
                                 return Err(SessionError::PreAuth)
+                            }
+                            ControlMessage::DisplayModeRequest(request) => {
+                                let displays = self.displays();
+                                let outcome = if !(effective_permissions.keyboard
+                                    && effective_permissions.mouse)
+                                {
+                                    Err((
+                                        DisplayModeStatus::PermissionDenied,
+                                        "this device may not control the host".to_owned(),
+                                    ))
+                                } else if let Some(display) =
+                                    displays.iter().find(|d| d.index == request.display_index)
+                                {
+                                    self.display_modes
+                                        .change(&display.name, &request.mode)
+                                        .map_err(|error| (error.status(), error.to_string()))
+                                } else {
+                                    Err((
+                                        DisplayModeStatus::InvalidRequest,
+                                        format!("unknown display {}", request.display_index),
+                                    ))
+                                };
+                                let (status, message) = match outcome {
+                                    Ok(()) => (DisplayModeStatus::Applied, String::new()),
+                                    Err((status, message)) => {
+                                        warn!(%message, ?status, "display mode request refused");
+                                        (status, message)
+                                    }
+                                };
+                                send_tcp_control(
+                                    &mut stream,
+                                    ControlMessage::DisplayModeResult(DisplayModeResult {
+                                        request_id: request.request_id,
+                                        status,
+                                        message: truncate_str_to_bytes(
+                                            &message,
+                                            MAX_DISPLAY_MODE_MESSAGE_BYTES,
+                                        )
+                                        .to_owned(),
+                                    }),
+                                )?;
+                                self.send_display_modes(&mut stream, &self.displays())?;
+                                // Pick the new size up now instead of at the next 2 s tick.
+                                topology_check = Instant::now();
                             }
                             ControlMessage::ClipboardImageChunk(chunk) => {
                                 #[cfg(any(
@@ -6608,6 +6751,8 @@ impl HostServer {
         state = SessionState::Closed;
         drop(sleep_guard);
         drop(guest_guard);
+        // The last session out puts every display it changed back.
+        drop(display_lease);
         if let Some(trace) = host_trace::enabled() {
             if let Err(error) = trace.dump() {
                 warn!(%error, "Host diagnostic dump failed");
@@ -7869,6 +8014,18 @@ fn send_tcp_packet(
     packet.extend_from_slice(payload);
     stream.write_frame(&packet)?;
     Ok(())
+}
+
+/// Sits next to the pairing store, so every host install keeps its own restore record.
+const DISPLAY_MODE_RESTORE_FILE: &str = "display-modes.json";
+
+/// Unit tests run on developer machines; they must never switch the real display.
+fn display_mode_backend() -> Arc<dyn crate::display_mode::DisplayModeBackend> {
+    if cfg!(test) {
+        Arc::new(UnsupportedBackend)
+    } else {
+        crate::display_mode::platform_backend()
+    }
 }
 
 fn send_tcp_control(

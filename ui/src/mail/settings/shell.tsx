@@ -2,6 +2,7 @@
 // (`Project-Maho/maho-browser@c2830251`): only the parts the Mail panes render.
 
 import React, {useEffect, useRef, useState} from 'react';
+import {useTranslation} from 'react-i18next';
 
 import {Select, SelectContent, SelectItem, SelectTrigger, SelectValue} from '../common/ui/select';
 import {Switch} from '../common/ui/switch';
@@ -91,6 +92,7 @@ export function Toggle(
       label: string;
       onToggle: (nextEnabled: boolean) => Promise<void> | void;
     }) {
+  const {t} = useTranslation();
   const [isBusy, setIsBusy] = useState(false);
   const mountedRef = useMountedRef();
 
@@ -115,7 +117,7 @@ export function Toggle(
           }
         }}
       />
-      <span className="text-sm text-muted-foreground">{enabled ? 'On' : 'Off'}</span>
+      <span className="text-sm text-muted-foreground">{enabled ? t('mailSettings.common.on') : t('mailSettings.common.off')}</span>
     </div>
   );
 }
@@ -144,6 +146,7 @@ export function AiMailReadConsentSetting(
       allowed: boolean;
       onSave: (allowed: boolean) => Promise<boolean>;
     }) {
+  const {t} = useTranslation();
   const descriptionId = 'ai-mail-read-consent-description';
   const [displayedAllowed, setDisplayedAllowed] = useState(allowed);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -156,23 +159,22 @@ export function AiMailReadConsentSetting(
     <ManagedSettingRow
       description={
         <span id={descriptionId}>
-          Permit AI reads of Mail accounts, folders, message metadata, and message bodies.
-          This permission is off by default and can be revoked at any time.
+          {t('mailSettings.aiRead.description')}
         </span>
       }
-      title="Allow AI to read Mail">
+      title={t('mailSettings.aiRead.title')}>
       <div className="flex flex-col items-end gap-2">
         <Toggle
           ariaDescribedBy={descriptionId}
           enabled={displayedAllowed}
-          label="Allow AI to read Mail"
+          label={t('mailSettings.aiRead.title')}
           onToggle={async nextAllowed => {
             setSaveError(null);
             setDisplayedAllowed(nextAllowed);
             const saved = await onSave(nextAllowed);
             if (!saved) {
               setDisplayedAllowed(allowed);
-              setSaveError('Could not save Mail access. Your previous setting was restored.');
+              setSaveError(t('mailSettings.aiRead.saveError'));
             }
           }}
         />

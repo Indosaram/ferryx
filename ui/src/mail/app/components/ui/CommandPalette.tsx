@@ -2,6 +2,7 @@ import { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { useFocusTrap } from '../../hooks/useFocusTrap';
 import { calculateScore, groupByCategory } from '../../hooks/useCommandRegistry';
 import type { PaletteCommand, CommandCategory } from '../../hooks/useCommandRegistry';
+import { useTranslation } from 'react-i18next';
 
 interface CommandPaletteProps {
   open: boolean;
@@ -9,17 +10,19 @@ interface CommandPaletteProps {
   commands: PaletteCommand[];
 }
 
+// i18n keys for each category header.
 const CATEGORY_LABELS: Record<CommandCategory, string> = {
-  mail: 'Mail',
-  compose: 'Compose',
-  navigate: 'Navigate',
-  search: 'Search',
-  view: 'View',
-  settings: 'Settings',
-  ai: 'AI',
+  mail: 'app.commandCategories.mail',
+  compose: 'app.commandCategories.compose',
+  navigate: 'app.commandCategories.navigate',
+  search: 'app.commandCategories.search',
+  view: 'app.commandCategories.view',
+  settings: 'app.commandCategories.settings',
+  ai: 'app.commandCategories.ai',
 };
 
 export function CommandPalette({ open, onClose, commands }: CommandPaletteProps) {
+  const { t } = useTranslation();
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -137,12 +140,12 @@ export function CommandPalette({ open, onClose, commands }: CommandPaletteProps)
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 pt-[20vh] backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 pt-[20cqh] backdrop-blur-sm"
       onClick={handleBackdropClick}
       onKeyDown={handleKeyDown}
       role="dialog"
       aria-modal="true"
-      aria-label="Command palette"
+      aria-label={t('app.commandPalette.label')}
     >
       <div
         ref={containerRef}
@@ -154,9 +157,9 @@ export function CommandPalette({ open, onClose, commands }: CommandPaletteProps)
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Type a command..."
+            placeholder={t('app.commandPalette.placeholder')}
             className="w-full bg-transparent px-4 py-3 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none"
-            aria-label="Search commands"
+            aria-label={t('app.commandPalette.searchLabel')}
           />
         </div>
 
@@ -164,11 +167,11 @@ export function CommandPalette({ open, onClose, commands }: CommandPaletteProps)
           ref={listRef}
           className="max-h-80 overflow-y-auto py-2"
           role="listbox"
-          aria-label="Command results"
+          aria-label={t('app.commandPalette.resultsLabel')}
         >
           {filteredCommands.length === 0 ? (
             <div className="py-8 text-center text-sm text-muted-foreground">
-              No commands found
+              {t('app.commandPalette.empty')}
             </div>
           ) : (
             filteredCommands.map((command, index) => {
@@ -185,7 +188,7 @@ export function CommandPalette({ open, onClose, commands }: CommandPaletteProps)
                       id={`category-${command.category}`}
                       className="px-3 py-1 text-[11px] uppercase tracking-wider text-muted-foreground"
                     >
-                      {CATEGORY_LABELS[command.category]}
+                      {t(CATEGORY_LABELS[command.category])}
                     </div>
                   )}
                   <button

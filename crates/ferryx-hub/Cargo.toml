@@ -28,6 +28,7 @@ axum = { version = "0.8", features = ["json", "ws"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 chrono-tz = "0.10"
 cron = "0.15"
+ferryx-calendar = { path = "../ferryx-calendar" }
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

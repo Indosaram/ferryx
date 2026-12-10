@@ -4,7 +4,7 @@
 use sqlx::SqlitePool;
 
 use super::settle::SettleTarget;
-use super::settle_worktree::worktree_reasons;
+use super::settle_worktree::{remote_worktree_reasons, worktree_reasons};
 use super::signals::{check_signals_for_host, DoneSignal};
 use crate::error::Result;
 
@@ -14,6 +14,7 @@ pub(crate) async fn live_reasons(
     target: SettleTarget<'_>,
     signals: &[DoneSignal],
 ) -> Result<Vec<String>> {
+    let host = super::state::lane_host(pool, target.key).await?;
     let mut reasons = if target.cwd.trim().is_empty() {
         // A lane with no working directory has no worktree to check.
         Vec::new()
@@ -21,6 +22,8 @@ pub(crate) async fn live_reasons(
         // A cron goal fixes the job's live checkout under an edit-and-test grant: its edit
         // stays uncommitted and unpushed by design, and the job's verified run decides done.
         Vec::new()
+    } else if let Some(host) = host.as_deref().filter(|host| crate::paired_lane::is_paired(Some(host))) {
+        remote_worktree_reasons(host, target.cwd).await
     } else {
         worktree_reasons(pool, target.key, target.cwd).await?
     };
@@ -29,8 +32,7 @@ pub(crate) async fn live_reasons(
     let checks = match Box::pin(crate::cron_remediate::settle_lane(pool, target.key)).await? {
         Some(checks) => checks,
         None => {
-            let host = super::state::lane_host(pool, target.key).await?;
-            check_signals_for_host(signals, std::path::Path::new(target.cwd), host.as_deref(), None)
+            check_signals_for_host(signals, std::path::Path::new(target.cwd), host.as_deref())
                 .await
         }
     };

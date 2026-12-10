@@ -4148,6 +4148,8 @@ mod tests {
             golden!("claude/local1-idle", None),
             golden!("claude/local1-working", None),
             golden!("claude/resumed", Some("contains the current date: Thu Oct 22 16:04:12 KST 2026.")),
+            golden!("claude/trust", None),
+            golden!("claude/trust-legacy", None),
             golden!("claude/working", Some("contains the current date: Thu Oct 22 16:04:12 KST 2026.")),
             golden!("cline/after-turn-idle", None),
             golden!("cline/approval", None),

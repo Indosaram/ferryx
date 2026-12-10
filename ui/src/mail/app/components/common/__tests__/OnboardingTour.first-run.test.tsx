@@ -9,7 +9,7 @@ describe("OnboardingTour first-run behavior", () => {
   });
 
   it("shows onboarding tour automatically on first run when completed flag is absent", () => {
-    expect(localStorage.getItem("maho-onboarding-completed")).toBeNull();
+    expect(localStorage.getItem("ferryx.mail.onboardingCompleted")).toBeNull();
 
     render(
       <TestProviders>
@@ -25,7 +25,7 @@ describe("OnboardingTour first-run behavior", () => {
   });
 
   it("does not prematurely mark tour completed in localStorage on initial mount", () => {
-    expect(localStorage.getItem("maho-onboarding-completed")).toBeNull();
+    expect(localStorage.getItem("ferryx.mail.onboardingCompleted")).toBeNull();
 
     render(
       <TestProviders>
@@ -34,11 +34,11 @@ describe("OnboardingTour first-run behavior", () => {
     );
 
     // Mounting the tour must not mark it completed before user finishes/skips it
-    expect(localStorage.getItem("maho-onboarding-completed")).toBeNull();
+    expect(localStorage.getItem("ferryx.mail.onboardingCompleted")).toBeNull();
   });
 
   it("does not show onboarding tour when completed flag is already present", () => {
-    localStorage.setItem("maho-onboarding-completed", "true");
+    localStorage.setItem("ferryx.mail.onboardingCompleted", "true");
 
     render(
       <TestProviders>

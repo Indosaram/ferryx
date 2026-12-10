@@ -284,7 +284,8 @@ impl Peer {
                     self.emit(json!({"type": "extension_event", "sessionId": handle,
                         "name": "supervisor.work_request", "data": {
                             "requestId": "work-early", "sessionId": durable, "action": "submit",
-                            "payload": {"title": "ship it", "requirements": ["tests pass"], "worker": "pty"}}}));
+                            "payload": {"title": "ship it", "requirements": ["tests pass"], "worker": "pty",
+                                        "checks": [{"kind": "command", "argv": ["cargo", "test"]}]}}}));
                     self.emit(ok(json!({"disposition": "started"})));
                     self.emit(json!({"type": "agent_start", "sessionId": handle}));
                     return;
@@ -349,7 +350,8 @@ impl Peer {
                     self.emit(json!({"type": "extension_event", "sessionId": handle,
                         "name": "supervisor.work_request", "data": {
                             "requestId": "work-1", "sessionId": durable, "action": "submit",
-                            "payload": {"title": "ship it", "requirements": ["tests pass"], "worker": "pty"}}}));
+                            "payload": {"title": "ship it", "requirements": ["tests pass"], "worker": "pty",
+                                        "checks": [{"kind": "command", "argv": ["cargo", "test"]}]}}}));
                 } else {
                     self.assistant(&handle, &format!("answer:{message}"));
                 }
@@ -1252,6 +1254,7 @@ async fn work_tool_requests_reach_the_typed_handler_with_the_hub_scope() {
                 worker: WorkerPreference::Pty,
                 project: None,
                 cwd: None,
+                checks: vec![json!({"kind": "command", "argv": ["cargo", "test"]})],
             }
         );
     }
@@ -2919,6 +2922,32 @@ fn a_correct_call_is_parsed_and_its_payload_is_closed() {
     }
 }
 
+/// The model's recommendation for an owner question is a typed work action: a question id, a
+/// 1-based option and its reason; a zero option or a missing id is refused.
+#[test]
+fn a_recommend_option_call_is_parsed_and_validated() {
+    assert_eq!(
+        parse_work_call(&json!({"action": "recommend_option", "payload": {
+            "questionId": " q-1 ", "optionIndex": 2, "reason": "it has the failing test"}}))
+        .unwrap(),
+        WorkToolCall::RecommendOption {
+            question_id: "q-1".into(),
+            option_index: 2,
+            reason: "it has the failing test".into()
+        }
+    );
+    for payload in [
+        json!({"questionId": "q-1", "optionIndex": 0, "reason": "x"}),
+        json!({"questionId": " ", "optionIndex": 1, "reason": "x"}),
+        json!({"optionIndex": 1, "reason": "x"}),
+        json!({"questionId": "q-1", "optionIndex": 1, "reason": "x", "extra": true}),
+    ] {
+        let rejection =
+            parse_work_call(&json!({"action": "recommend_option", "payload": payload})).unwrap_err();
+        assert_eq!(rejection.code, "SUPERVISOR_WORK_INVALID", "{payload}");
+    }
+}
+
 /// Plan todo 15 review: the contract the sessions read matches what the launched engine can do.
 /// The pinned engine's capabilities leave the follow-up rule out (it has no tool that sends
 /// `correct`); an engine advertising the capability gets the rule at its handshake, before the
@@ -2926,7 +2955,7 @@ fn a_correct_call_is_parsed_and_its_payload_is_closed() {
 #[tokio::test]
 async fn the_handshake_writes_the_contract_the_engine_can_follow() {
     use crate::meta::mhc_profile::{
-        profile_instructions, PINNED_ENGINE_CAPABILITIES, WORK_CORRECT_CAPABILITY,
+        engine_contract, PINNED_ENGINE_CAPABILITIES, WORK_CORRECT_CAPABILITY,
     };
     for corrects in [false, true] {
         let mut capabilities: Vec<String> = PINNED_ENGINE_CAPABILITIES
@@ -2941,7 +2970,7 @@ async fn the_handshake_writes_the_contract_the_engine_can_follow() {
         supervisor.profile().prepare().unwrap();
         assert_eq!(supervisor.decide("question").await.unwrap(), "answer:question");
         let written = std::fs::read_to_string(supervisor.profile().instructions_path()).unwrap();
-        assert_eq!(written, profile_instructions(&capabilities));
+        assert_eq!(written, engine_contract(&capabilities));
         assert_eq!(written.contains("### Follow-ups to running work"), corrects);
     }
 }
@@ -3101,6 +3130,7 @@ fn a_submit_with_project_and_cwd_hints_is_parsed() {
             worker: WorkerPreference::Any,
             project: Some("ferryx".to_owned()),
             cwd: Some("/home/owner/code/ferryx".to_owned()),
+            checks: Vec::new(),
         }
     );
     let rejection = parse_work_call(&json!({
@@ -3371,10 +3401,14 @@ mod lead_sleep {
 
         let running = supervisor.clone();
         let turn = tokio::spawn(async move { running.decide("HANG long").await });
-        assert!(
-            until(|| count(&harness.peer.frames(), "prompt", "HANG") == 1).await,
-            "the turn reached the engine"
-        );
+        // Awaited on the peer's frame signal, not a bounded number of yields: the engine's launch
+        // writes its profile on blocking threads, which no count of yields is guaranteed to outlast.
+        harness
+            .peer
+            .wait_for("the turn reaching the engine", |frames| {
+                count(frames, "prompt", "HANG") == 1
+            })
+            .await;
 
         // Far past the window while the turn (and its dialog inside it) runs: the engine stays,
         // and no window is even evaluated, since a turn in flight arms no timer.

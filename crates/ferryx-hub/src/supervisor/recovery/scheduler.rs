@@ -3,17 +3,23 @@
 //! on the `upstreamRetry` backoff by one probe session and swept to the other members after
 //! the first success. A usage limit waits for its reset. A stalled session is cancelled and
 //! resumed once, then escalated. Every incident owns one action-log row edited in place.
+//!
+//! Every fault comes from typed agent events (the agent's own error/quota report, its typed
+//! event sequence for stalls and progress); screen text is never read. A session without typed
+//! provenance is observe-only: no incident, no stop, no resume text. A typed stream that skipped
+//! a sequence is unknown until a snapshot resyncs it, and nothing is done to it meanwhile.
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::Mutex;
 
-use super::{fresh_lines, LoopRetry, RecoveryDeps, RetryOutcome};
+use super::{LoopRetry, RecoveryDeps, RetryOutcome};
+use crate::lanes::oversight::{AgentEvent, AgentState, EventSupervision, StateSource};
 use crate::supervisor::health::reset_at_from_text;
 use crate::supervisor::panel_contract::{
     default_rules, resume_text, ActionEntry, ActionKind, Escalation, EvidenceRef, FleetSession,
-    HealthKind, PendingPrompt, RuleKind, SessionRef, StandingRule,
+    HealthKind, PendingPrompt, RuleKind, SessionRef, StandingRule, TypedReading,
 };
 
 mod card;
@@ -30,7 +36,6 @@ pub const BUDGET_MS: i64 = 20 * 60_000;
 /// or status line right after the send proves nothing: the next 502 usually arrives later.
 /// The `upstreamRetry` rule's `confirmSecs` overrides it.
 const CONFIRM_MS: i64 = 60_000;
-const TAIL_LINES: usize = 40;
 const DEFAULT_BACKOFF_SECS: [i64; 4] = [60, 120, 300, 600];
 const DEFAULT_EVERY_SECS: i64 = 600;
 const DEFAULT_QUOTA_SECS: i64 = 600;
@@ -150,8 +155,16 @@ struct State {
     incidents: Vec<Incident>,
     /// Sessions whose resume awaits judgement, with the send time.
     sent: HashMap<SessionRef, i64>,
-    /// The terminal tail at the last resume: only lines after it count as news.
-    base: HashMap<SessionRef, String>,
+    /// The typed event sequence consumed at the last baseline (first sight, a resume, a
+    /// handled fault): only a typed fault reported after it is news, and only events after it
+    /// are progress.
+    base: HashMap<SessionRef, u64>,
+    /// The newest typed event sequence of each session and when the hub first saw it: the
+    /// quiet clock a stall is judged on.
+    seen_seq: HashMap<SessionRef, (u64, i64)>,
+    /// Per-session typed stream supervision: a skipped sequence leaves it in a gap (unknown)
+    /// until a snapshot resyncs it.
+    streams: HashMap<SessionRef, EventSupervision>,
     /// Every session in the fleet this pass, readable or not.
     present: HashSet<SessionRef>,
     /// Since when a tracked session has been missing from the fleet (L2).
@@ -164,8 +177,8 @@ struct State {
     restored: bool,
     /// Fault generation per scope; bumped when an incident closes.
     gens: HashMap<String, u32>,
-    /// When the first pass ran: a session first seen later whose screen changed after this
-    /// drew its output under supervision, so that output is news, not old scrollback.
+    /// When the first pass ran: a session first seen later whose typed state began after this
+    /// reported under supervision, so its typed fault is news, not an old report.
     watching_since: Option<i64>,
     /// Every session ever observed; a returning one never replays its scrollback.
     known: HashSet<SessionRef>,

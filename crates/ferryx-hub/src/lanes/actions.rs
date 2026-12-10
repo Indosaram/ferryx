@@ -59,6 +59,18 @@ pub(crate) async fn open_lane_with_policy(
     if !cron_remediation && parsed.iter().all(|signal| matches!(signal, crate::lanes::signals::DoneSignal::File { .. })) {
         return Err(crate::error::HubError::message("needs a verifiable done check"));
     }
+    // Every check is admitted on its own: a worker-creatable marker next to a real command is
+    // still a check the worker can satisfy itself.
+    if !cron_remediation {
+        for signal in &parsed {
+            crate::lanes::checks::admit_check(signal).map_err(|reason| {
+                crate::error::HubError::message(format!(
+                    "done check refused: {reason}. {}",
+                    crate::lanes::checks::CHECK_SYNTAX
+                ))
+            })?;
+        }
+    }
     let brief_text = brief.trim();
     if brief_text.is_empty() || !brief_text.to_ascii_lowercase().contains("source:") || !brief_text.to_ascii_lowercase().contains("owner request:") {
         return Err(crate::error::HubError::message("brief must contain the owner's original request and source message reference"));
