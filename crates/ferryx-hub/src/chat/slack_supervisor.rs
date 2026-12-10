@@ -3827,6 +3827,68 @@ mod tests {
         assert_eq!(matched, None, "when two open questions could match, nothing is selected");
     }
 
+    /// The model, not the hub, recommends an option: a question asks with none, a valid
+    /// recommendation marks its option and shows the reason, and a bad index, a multi-line
+    /// reason or another owner's question is refused.
+    #[tokio::test]
+    async fn only_the_models_validated_recommendation_marks_a_question_option() {
+        use crate::supervisor::questions::{ask, recommend, QuestionDraft, QuestionOption, RecommendError};
+        let (pool, supervisor_id, _, _) = multi_project_pool().await;
+        let actor = ActorContext {
+            principal: OWNER.into(),
+            source_adapter: ChannelProvider::Slack,
+            source_message_id: "slack:D9/1".into(),
+            source_body: WORK.into(),
+            original_body: None,
+            channel_binding_id: None,
+            choices: OwnerChoices::default(),
+        };
+        let draft = QuestionDraft {
+            work: crate::supervisor::app_work::submit_from_call("t", &[], WorkerPreference::Any, &actor),
+            supervisor_id,
+            owner_principal: OWNER.into(),
+            adapter: ChannelProvider::Slack,
+            conversation_id: "slack:T1:UBOT:D9:".into(),
+            channel_id: "D9".into(),
+            thread_id: "".into(),
+            missing: "project".into(),
+        };
+        let options = [
+            QuestionOption { id: "p1".into(), name: "ferryx".into(), path: None },
+            QuestionOption { id: "p2".into(), name: "site".into(), path: None },
+        ];
+        let (question, asked) = ask(&pool, &draft, &options).await.unwrap();
+        assert!(!asked.contains("(recommended)"), "{asked}");
+        for (option, reason) in [(0, "fine"), (3, "fine"), (2, ""), (2, "two\nlines")] {
+            let refused = recommend(&pool, OWNER, &question, option, reason).await.unwrap_err();
+            assert!(
+                matches!(refused, RecommendError::OptionOutOfRange { options: 2 } | RecommendError::Reason),
+                "{option} {reason:?}: {refused:?}"
+            );
+        }
+        assert_eq!(
+            recommend(&pool, "someone-else", &question, 2, "fine").await.unwrap_err(),
+            RecommendError::NotFound
+        );
+        let (shown, now) = recommend(&pool, OWNER, &question, 2, "it has the failing test").await.unwrap();
+        assert_eq!(shown, asked);
+        assert!(now.contains("2. site (recommended)"), "{now}");
+        assert!(!now.contains("1. ferryx (recommended)"), "{now}");
+        assert!(now.contains("it has the failing test"), "{now}");
+        let stored: (Option<i64>, Option<String>) = sqlx::query_as(
+            "SELECT recommended_index, recommendation_reason FROM supervisor_questions WHERE question_id = ?",
+        )
+        .bind(&question)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, (Some(2), Some("it has the failing test".to_owned())));
+        // A reply that already carries the question shows the recommendation instead.
+        let mut outcomes = vec![SubmitOutcome::NeedsChoice { missing: "project".into(), detail: asked.clone() }];
+        assert!(crate::supervisor::questions::show_recommendation(&mut outcomes, &shown, &now));
+        assert!(matches!(&outcomes[0], SubmitOutcome::NeedsChoice { detail, .. } if detail == &now));
+    }
+
     #[tokio::test]
     async fn written_turn_engine_exit_fault_posts_interruption_notice_to_slack_thread() {
         let (pool, supervisor_id, project_id) = owner_pool().await;
@@ -4141,7 +4203,7 @@ mod tests {
     async fn before_cutover_the_dashboard_chat_keeps_the_legacy_turn() {
         let (pool, _, _) = owner_pool().await;
         crate::supervisor::cutover::note_import(&pool).await.unwrap();
-        let key = crate::chat::session::SessionKey::new("slack", "C1", None, "UOWNER");
+        let key = crate::chat::session::SessionKey::new("slack", None::<String>, "C1", None::<String>, "UOWNER");
         assert_eq!(try_dashboard(&pool, &key, "status?").await, None);
         assert_eq!(unanswered(&pool).await, 0);
     }
@@ -4153,7 +4215,7 @@ mod tests {
         let (pool, _, _) = owner_pool().await;
         let fake = FakeConversation::new(&pool, false, "Two goals are running.");
         let conversation: Arc<dyn SupervisorConversation> = fake.clone();
-        let key = crate::chat::session::SessionKey::new("web", "dash", None, "UOWNER");
+        let key = crate::chat::session::SessionKey::new("web", None::<String>, "dash", None::<String>, "UOWNER");
         let reply = TEST_CONVERSATION
             .scope(conversation, async { try_dashboard(&pool, &key, "status?").await })
             .await;

@@ -2342,6 +2342,61 @@ pub(crate) mod stub_tests {
         assert_eq!(sent[0]["text"], ENGINE_UNAVAILABLE_NOTICE);
     }
 
+    /// The owner's message gets the read receipt at once (the typing action where the chat
+    /// takes no reaction) and an obligation that its reply closes.
+    #[tokio::test]
+    async fn an_owner_message_gets_a_read_receipt_and_an_obligation_its_reply_closes() {
+        let pool = owner_pool(None).await;
+        let (base, calls) = serve_stub(vec![(
+            "setMessageReaction",
+            vec![(400, json!({"ok": false, "error_code": 400, "description": "Bad Request: REACTION_INVALID"}))],
+        )])
+        .await;
+        let (telegram, _) = connector(&pool, Engine::Fixed(scripted(&pool, "all quiet")));
+        let handled = with_test_api(base, TOKEN.into(), async {
+            telegram
+                .handle_update(parse_update(&private(1, OWNER_ID, 5, "status?")).unwrap())
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!(handled, Handled::Conversed { posted: true });
+        let reactions = calls_of(&calls, "setMessageReaction");
+        assert_eq!(reactions.len(), 1, "{reactions:?}");
+        assert_eq!(reactions[0]["message_id"], 5);
+        assert_eq!(reactions[0]["reaction"][0]["emoji"], READ_RECEIPT_EMOJI);
+        assert_eq!(calls_of(&calls, "sendChatAction").len(), 1, "the typing action stands in");
+        assert_eq!(
+            count(&pool, "SELECT COUNT(*) FROM owner_answer_obligations WHERE adapter = 'telegram' AND answered_at IS NOT NULL").await,
+            1
+        );
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM owner_answer_obligations WHERE answered_at IS NULL").await, 0);
+    }
+
+    /// A turn that ends without answering keeps the request open and the lead continues once
+    /// with it.
+    #[tokio::test]
+    async fn an_empty_turn_continues_the_lead_once_with_the_open_request() {
+        let pool = owner_pool(None).await;
+        let (base, calls) = serve_stub(Vec::new()).await;
+        let conversation = scripted(&pool, "");
+        let (telegram, _) = connector(&pool, Engine::Fixed(conversation.clone()));
+        let handled = with_test_api(base, TOKEN.into(), async {
+            telegram
+                .handle_update(parse_update(&private(1, OWNER_ID, 6, "what is running?")).unwrap())
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!(handled, Handled::Silent);
+        let seen = conversation.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(seen[1].1.contains("what is running?"), "{seen:?}");
+        assert!(calls_of(&calls, "sendMessage").is_empty());
+        assert_eq!(count(&pool, "SELECT continuations FROM owner_answer_obligations").await, 1);
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM owner_answer_obligations WHERE answered_at IS NULL").await, 1);
+    }
+
     #[tokio::test]
     async fn a_9000_character_reply_is_sent_in_three_messages() {
         let pool = owner_pool(None).await;
