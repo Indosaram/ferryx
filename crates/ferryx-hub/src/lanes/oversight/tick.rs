@@ -20,6 +20,9 @@ use crate::supervisor::recovery::Clock;
 const POLL: Duration = Duration::from_secs(60);
 const INVENTORY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// One overseen lane row: key, lead, pane, host and worktree.
+type OverseenRow = (String, String, Option<String>, Option<String>, String);
+
 /// A lane as the pass sees it. A supervisor goal's lane names the pane of its execution binding
 /// (a dispatched or a handed-over session); a legacy lane names its own pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,7 +132,7 @@ impl Oversight {
         let now = self.clock.now_ms();
         // A supervisor goal's lane is overseen through its execution binding's pane: the session
         // the dispatcher started or the owner handed over. A goal the owner paused is skipped.
-        let rows: Vec<(String, String, Option<String>, Option<String>, String)> = sqlx::query_as(
+        let rows: Vec<OverseenRow> = sqlx::query_as(
             "SELECT l.key, l.lead_session_key,
                     COALESCE(b.provider_session_id, l.omo_thread_id),
                     CASE WHEN b.provider_session_id IS NOT NULL

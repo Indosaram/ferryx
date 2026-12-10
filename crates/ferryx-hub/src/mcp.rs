@@ -1027,7 +1027,7 @@ mod tests {
             owner_route: None,
         };
         let tools = tool_list();
-        assert_eq!(tools.len(), 21);
+        assert_eq!(tools.len(), 22);
         for tool in tools {
             let name = tool["name"].as_str().unwrap();
             let response = dispatch(

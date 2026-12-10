@@ -719,7 +719,15 @@ async fn a_goal_quota_fault_is_retried_at_the_parsed_reset_with_one_row() {
 
 #[tokio::test]
 async fn an_error_already_in_the_scrollback_at_startup_drives_no_recovery() {
-    let rig = rig(four_claude_sessions(), BAD_GATEWAY);
+    // Idle sessions, so a quiet typed stream is no stall: only the old fault could act.
+    let idle = four_claude_sessions()
+        .into_iter()
+        .map(|mut s| {
+            s.state = "idle".into();
+            s
+        })
+        .collect();
+    let rig = rig(idle, BAD_GATEWAY);
     for _ in 0..60 {
         rig.step(30_000).await;
     }
@@ -731,7 +739,7 @@ async fn an_error_already_in_the_scrollback_at_startup_drives_no_recovery() {
 #[tokio::test]
 async fn a_session_that_lost_its_baseline_does_not_replay_its_old_fault() {
     let rig = rig(
-        vec![session("mac-2", "s1", "claude", "working", "provider", T0)],
+        vec![session("mac-2", "s1", "claude", "idle", "provider", T0)],
         BAD_GATEWAY,
     );
     rig.sched.tick().await;
@@ -1254,6 +1262,10 @@ async fn the_stop_answer_interrupts_each_session_once_and_leaves_them_alone() {
     let ops = rig.world.ops();
     assert_eq!(ops[before..].iter().filter(|op| op.starts_with("stop ")).count(), 4, "{ops:?}");
     assert_eq!(rig.sched.answer_card(&card.prompt.prompt_id, 1).await, Err(CardError::NotOpen));
+    // The interrupted agents report idle (a typed state change), so no stall follows either.
+    for s in rig.fleet.0.lock().unwrap().iter_mut() {
+        s.state = "idle".into();
+    }
     for _ in 0..10 {
         rig.step(30_000).await;
     }

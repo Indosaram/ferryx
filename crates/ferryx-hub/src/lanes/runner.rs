@@ -114,7 +114,6 @@ impl LaneRunner {
                 set_host(&self.pool, key, &target).await?;
                 tracing::info!(lane = key, host = %target, "lane placed on a paired host");
                 session_id = remote.session_id;
-                cwd = remote.cwd;
                 host = Some(target);
             }
             // The attach refuses a lane the supervisor adopted while this launch ran, in the

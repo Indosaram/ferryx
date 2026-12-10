@@ -50,11 +50,10 @@ impl HealthClassifier for SessionHealthClassifier {
             return HealthKind::Healthy;
         }
         if typed.fresh_fault {
-            match &session.health {
-                Some(fault @ (HealthKind::Quota { .. } | HealthKind::UpstreamError { .. })) => {
-                    return fault.clone();
-                }
-                _ => {}
+            if let Some(fault @ (HealthKind::Quota { .. } | HealthKind::UpstreamError { .. })) =
+                &session.health
+            {
+                return fault.clone();
             }
         }
         if session.state == "working" {
