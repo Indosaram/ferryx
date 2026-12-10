@@ -188,11 +188,13 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
         "machinePairingV1",
         "sshPasswordV1",
         "dagStreamingV1",
+        crate::daemon::protocol::BINARY_STREAM_CAPABILITY,
         crate::daemon::protocol::SSH_TUNNEL_CAPABILITY,
     ];
     if server.paired_hosts.available().await {
         capabilities.push("pairedHostInventoryV1");
         capabilities.push(crate::paired_host::reachability::PAIRED_HOST_REACHABILITY_CAPABILITY);
+        capabilities.push(crate::paired_host::platform_view::PAIRED_HOST_PLATFORM_CAPABILITY);
         capabilities.push(crate::paired_host::route_view::PAIRED_HOST_ROUTE_CAPABILITY);
         capabilities.push("pairedHostE2EV1");
     }
@@ -214,6 +216,7 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
     capabilities.push(crate::hub_runtime::SUPERVISOR_GOAL_CAPABILITY);
     capabilities.push(crate::hub_runtime::SUPERVISOR_REQUEST_CAPABILITY);
     capabilities.push(crate::hub_runtime::SUPERVISOR_READ_CAPABILITY);
+    capabilities.push(crate::daemon::mail_service::MAIL_CAPABILITY);
     capabilities.push(crate::daemon::protocol::LANE_LIFECYCLE_CAPABILITY);
     capabilities.push(crate::hub_runtime::SUPERVISOR_CONVERSE_CAPABILITY);
     capabilities.push(crate::hub_runtime::SUPERVISOR_SETUP_CAPABILITY);
@@ -226,6 +229,7 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
     capabilities.push(crate::daemon::protocol::SETUP_COMMAND_CAPABILITY);
     capabilities.push(crate::daemon::protocol::AGENT_MEMORY_BLOCK_CAPABILITY);
     capabilities.push(crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY);
+    capabilities.push(crate::daemon::protocol::CONTROL_STREAM_CAPABILITY);
     capabilities.push(crate::remote::reference_chat::REFERENCE_HISTORY_DELTA_V1);
     capabilities.push(crate::remote::reference_chat::REFERENCE_PAYLOAD_V1);
     #[cfg(feature = "remote-desktop")]
