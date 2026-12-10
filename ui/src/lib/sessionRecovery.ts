@@ -7,6 +7,7 @@
  */
 import { appendNativeRecoveryEvent } from "./nativeQaReceipts";
 import { getDurableNativeBinding } from "./nativeTerminalLifecycle";
+import { documentPageVisibility, type PageVisibility } from "./pageVisibility";
 
 export type RecoveryPhase =
   | "ready"
@@ -333,8 +334,15 @@ export interface RecoverySchedulerOptions<T = unknown> {
   readonly backoffFactor?: number;
   readonly attemptDeadlineMs?: number;
   readonly clock?: RecoveryClock;
+  readonly visibility?: PageVisibility;
   readonly onOutcomeChange?: RecoveryListener;
 }
+
+/**
+ * Backoff floor while the page is hidden. A minimized window keeps recovering, but slowly; showing
+ * it again retries at once, and explicit wakes (reconnect events) stay immediate.
+ */
+export const HIDDEN_RECOVERY_MIN_DELAY_MS = 30_000;
 
 export class RecoveryScheduler<T = unknown> {
   private identity: RecoveryIdentity;
@@ -345,8 +353,8 @@ export class RecoveryScheduler<T = unknown> {
   private readonly backoffFactor: number;
   private readonly attemptDeadlineMs: number;
   private readonly clock: RecoveryClock;
-
-  private ownershipToken: number = 1;
+  private readonly visibility: PageVisibility;
+  private unsubscribeVisible: (() => void) | null = null;: number = 1;
   private attemptToken: number = 0;
   private attemptCount: number = 0;
   private currentOutcome: RecoveryOutcome;
@@ -367,6 +375,7 @@ export class RecoveryScheduler<T = unknown> {
     this.backoffFactor = options.backoffFactor ?? 2;
     this.attemptDeadlineMs = options.attemptDeadlineMs ?? 5000;
     this.clock = options.clock ?? defaultRecoveryClock;
+    this.visibility = options.visibility ?? documentPageVisibility;
 
     this.currentOutcome = {
       phase: "retryable",
@@ -476,6 +485,8 @@ export class RecoveryScheduler<T = unknown> {
   }
 
   private clearTimer(): void {
+    this.unsubscribeVisible?.();
+    this.unsubscribeVisible = null;
     if (this.timerHandle !== null) {
       this.clock.clearTimeout(this.timerHandle);
       this.timerHandle = null;
@@ -866,7 +877,13 @@ export class RecoveryScheduler<T = unknown> {
       return;
     }
     // Always schedule via the clock's timer queue (even for 0ms delay) to keep transitions asynchronous
-    const ms = Math.max(0, delayMs);
+    let ms = Math.max(0, delayMs);
+    if (ms > 0 && this.visibility.isHidden()) {
+      ms = Math.max(ms, HIDDEN_RECOVERY_MIN_DELAY_MS);
+      this.unsubscribeVisible = this.visibility.subscribe(() => {
+        if (!this.visibility.isHidden()) this.wake("page-visible");
+      });
+    }
     this.timerHandle = this.clock.setTimeout(() => {
       this.timerHandle = null;
       void this.executeAttempt();

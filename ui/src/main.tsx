@@ -9,6 +9,7 @@ import { SERVICE_WORKER_PATH } from "./lib/pushSubscription";
 import { installSettingsRuntimeBridge } from "./lib/settingsRuntimeBridge";
 import { isMacShortcutPlatform } from "./lib/shortcuts";
 import { installShortcutDiagnostics } from "./lib/shortcutDiagnostics";
+import { installPageHiddenAttribute } from "./lib/pageVisibility";
 import { isSwitchDebugEnabled, switchDebug } from "./lib/switchDebug";
 import { bootTrace, describeRejection } from "./lib/tauri";
 import { applyCachedTerminalBackground } from "./lib/terminalSettings";
@@ -18,6 +19,7 @@ import "./settings-runtime.css";
 document.documentElement.classList.toggle("platform-macos", isMacShortcutPlatform());
 installSettingsRuntimeBridge();
 applyCachedTerminalBackground();
+import.meta.hot?.dispose(installPageHiddenAttribute());
 
 if (import.meta.env.DEV && import.meta.env.VITE_DISABLE_REACT_DEVTOOLS !== "1") {
   void import("react-grab");
