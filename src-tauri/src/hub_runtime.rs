@@ -8668,15 +8668,14 @@ mod tests {
     }
 
     /// A parked hub whose open failed is not reopened by every GUI poll: surfaces wait out
-    /// [`OPEN_RETRY_AFTER`], while `hub start` retries at once.
+    /// [`OPEN_RETRY_AFTER`], while `hub start` retries at once. The clock stays real (a paused
+    /// clock times out the in-memory pool's acquire); the backoff is passed by backdating the
+    /// recorded failure.
     #[tokio::test]
     async fn a_failed_open_is_retried_by_surfaces_only_after_the_backoff() {
-        // The pool is opened on the real clock: with time paused from the start, the pool's
-        // acquire timeout auto-advances and fires before the in-memory database connects.
         let pool = ferryx_hub::storage::memory().await.unwrap();
         let effects = CountingEffects::new();
         let (launch, _control) = test_launch(pool, HubConfig::default(), &effects);
-        tokio::time::pause();
         let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         slot_set(&HUB_INPUTS, Some(inputs_of(&launch)));
         let count = || opens.load(std::sync::atomic::Ordering::SeqCst);
@@ -8686,7 +8685,7 @@ mod tests {
         assert_eq!(count(), 1, "a poll right after the failure does not open again");
         ensure_open_with(true, counting_open(&launch, &opens, Err("broken".into()))).await;
         assert_eq!(count(), 2, "hub start retries at once");
-        tokio::time::advance(OPEN_RETRY_AFTER).await;
+        slot_set(&OPEN_FAILED_AT, Some(tokio::time::Instant::now() - OPEN_RETRY_AFTER));
         ensure_open_with(false, counting_open(&launch, &opens, Ok(()))).await;
         assert_eq!(count(), 3, "after the backoff a surface opens it");
         assert!(slot_get(&OPEN_FAILED_AT).is_none() && !hub_parked());
