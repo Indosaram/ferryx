@@ -2944,8 +2944,41 @@ pub async fn requeue_after_launch_failure(
             why,
         });
     }
+    let stamp = now.to_rfc3339();
+    let dispatch = requeue_degraded_in(&mut tx, goal_id, expected_revision, &stamp).await?;
+    let record = RetryRecord {
+        count: record.count + 1,
+        last_at: Some(stamp),
+    };
+    let value = serde_json::to_string(&record)
+        .map_err(|error| SupervisorError::Storage(error.to_string()))?;
+    sqlx::query(
+        "INSERT INTO hub_meta(key, value) VALUES(?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(auto_retry_key(goal_id))
+    .bind(value)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    changes::announce(goal_id);
+    wakes::poke();
+    dispatcher::poke();
+    Ok(dispatch)
+}
+
+/// Moves a `degraded` goal back to `ready` with a new intent carrying the instruction of its
+/// latest dispatch at the binding's current generation, inside the caller's transaction. Refused
+/// while an intent already waits ([`SupervisorError::DispatchPending`]); a goal with a dispatch in
+/// flight is refused by [`transition_goal_in`], so nothing that may have been sent is re-sent.
+async fn requeue_degraded_in(
+    tx: &mut SqliteConnection,
+    goal_id: &str,
+    expected_revision: i64,
+    stamp: &str,
+) -> Result<Dispatch, SupervisorError> {
     let goal = transition_goal_in(
-        &mut tx,
+        tx,
         goal_id,
         expected_revision,
         RunState::Degraded,
@@ -2974,24 +3007,36 @@ pub async fn requeue_after_launch_failure(
             goal_id: goal_id.to_owned(),
         });
     }
-    let generation = require_binding(&mut tx, goal_id).await?.generation;
-    let stamp = now.to_rfc3339();
+    let generation = require_binding(&mut *tx, goal_id).await?.generation;
+    insert_dispatch(&mut *tx, goal_id, goal.revision, generation, &instruction, stamp).await
+}
+
+/// A goal held `degraded` because its paired host was unreachable before anything was sent to
+/// it ([`crate::paired_lane::PAIRED_HOST_UNREACHABLE`], no started run) goes back to `ready` with
+/// a new intent once the host answers again, with no retry limit: an offline host is not the
+/// work's fault. A goal whose run did start is never requeued here; the dispatcher watches that
+/// run again instead.
+pub async fn requeue_after_host_return(
+    pool: &SqlitePool,
+    goal_id: &str,
+    expected_revision: i64,
+) -> Result<Dispatch, SupervisorError> {
+    let mut tx = pool.begin_write().await?;
+    let goal = require_goal(&mut tx, goal_id).await?;
+    check_revision(&goal, expected_revision)?;
+    let held_for_host = goal.run_state == RunState::Degraded
+        && goal
+            .state_detail
+            .as_deref()
+            .is_some_and(|detail| detail.starts_with(crate::paired_lane::PAIRED_HOST_UNREACHABLE));
+    if !held_for_host {
+        return Err(SupervisorError::RetryNotDue {
+            goal_id: goal_id.to_owned(),
+            why: "the goal is not held for an unreachable paired host".into(),
+        });
+    }
     let dispatch =
-        insert_dispatch(&mut tx, goal_id, goal.revision, generation, &instruction, &stamp).await?;
-    let record = RetryRecord {
-        count: record.count + 1,
-        last_at: Some(stamp),
-    };
-    let value = serde_json::to_string(&record)
-        .map_err(|error| SupervisorError::Storage(error.to_string()))?;
-    sqlx::query(
-        "INSERT INTO hub_meta(key, value) VALUES(?, ?)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-    )
-    .bind(auto_retry_key(goal_id))
-    .bind(value)
-    .execute(&mut *tx)
-    .await?;
+        requeue_degraded_in(&mut tx, goal_id, expected_revision, &Utc::now().to_rfc3339()).await?;
     tx.commit().await?;
     changes::announce(goal_id);
     wakes::poke();

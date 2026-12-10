@@ -294,12 +294,62 @@ pub async fn create(pool: &SqlitePool, key: &str, cwd: &str) -> Result<Option<St
     }
 }
 
+/// The worktree a paired host already created for this lane, when it has one: a relaunch after a
+/// failed start reuses it instead of asking the host for another.
+pub async fn remote_tree(pool: &SqlitePool, key: &str, host_id: &str) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT path FROM lane_owned_worktrees
+          WHERE lane_key = ? AND host_id = ? AND state = 'registered' ORDER BY rowid LIMIT 1",
+    )
+    .bind(key)
+    .bind(host_id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// Records the worktree paired host `host_id` reported creating for lane `key` and points the
+/// lane at it and at that host, in one transaction. The tree lives on the host: this machine
+/// never restores or removes it ([`owned`] lists only this machine's trees).
+pub async fn record_remote(
+    pool: &SqlitePool,
+    key: &str,
+    host_id: &str,
+    tree: &crate::paired_lane::RemoteWorktree,
+    origin_cwd: &str,
+) -> Result<String> {
+    let mut tx = pool.begin_write().await?;
+    sqlx::query(
+        "INSERT INTO lane_owned_worktrees(lane_key, path, state, repo, branch, start_commit, origin_cwd, host_id)
+         VALUES (?, ?, 'registered', ?, ?, ?, ?, ?)
+         ON CONFLICT(lane_key, path) DO UPDATE SET state = 'registered', host_id = excluded.host_id",
+    )
+    .bind(key)
+    .bind(&tree.path)
+    .bind(&tree.repo)
+    .bind(&tree.branch)
+    .bind(&tree.head)
+    .bind(origin_cwd)
+    .bind(host_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE lanes SET cwd = ?, host_id = ?, updated_at = ? WHERE key = ?")
+        .bind(&tree.path)
+        .bind(host_id)
+        .bind(now_rfc3339())
+        .bind(key)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(tree.path.clone())
+}
+
 type OwnedTree = (String, String, String, String, Option<String>);
 
 async fn owned(pool: &SqlitePool, key: &str) -> Result<Vec<OwnedTree>> {
     Ok(sqlx::query_as(
         "SELECT path, state, repo, branch, start_commit FROM lane_owned_worktrees
-         WHERE lane_key = ? AND repo IS NOT NULL AND branch IS NOT NULL ORDER BY rowid",
+         WHERE lane_key = ? AND repo IS NOT NULL AND branch IS NOT NULL AND host_id IS NULL
+         ORDER BY rowid",
     )
     .bind(key)
     .fetch_all(pool)

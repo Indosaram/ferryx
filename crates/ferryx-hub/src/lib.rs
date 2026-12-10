@@ -60,6 +60,7 @@ pub mod model_policy;
 pub mod outages;
 pub mod owner_alert;
 pub mod owner_directives;
+pub mod paired_lane;
 pub mod readiness;
 pub mod report_feedback;
 pub mod report_gate;
