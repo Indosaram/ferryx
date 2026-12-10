@@ -59,11 +59,11 @@ State each requirement's check after it, in the requirement text:
 
 or, when the tool offers a `checks` list, as one entry per requirement in order. A check is one of:
 
-- `command ["cargo","test","-p","app"]`: a program and its arguments, no shell, exit 0 within
-  120 seconds. The JSON form `{"kind":"command","argv":[...],"cwd":"...","stdout_pattern":"..."}`
+- `command [\"cargo\",\"test\",\"-p\",\"app\"]`: a program and its arguments, no shell, exit 0 within
+  120 seconds. The JSON form `{\"kind\":\"command\",\"argv\":[...],\"cwd\":\"...\",\"stdout_pattern\":\"...\"}`
   adds a directory and an output pattern.
 - `pr_merged owner/repo#12` or `pr_merged owner/repo branch=<name>`: the pull request is merged.
-- `file_hash <path> sha256=<hex>`, or `{"kind":"json_field","path":...,"pointer":...,"equals":...}`:
+- `file_hash <path> sha256=<hex>`, or `{\"kind\":\"json_field\",\"path\":...,\"pointer\":...,\"equals\":...}`:
   a file in the checkout has exactly that content or field.
 - `http https://host/path status=200 body=<pattern>`: a URL answers as expected.
 - `owner_confirms <question>`: only when nothing can be run; the owner answers the question.
