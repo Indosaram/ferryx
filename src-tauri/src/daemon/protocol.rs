@@ -1826,15 +1826,22 @@ pub enum DaemonRequest {
         data: Vec<u8>,
     },
     /// One mail UI method (`method` with its positional `args` array), served by the
-    /// daemon-owned mail backend. Local owner socket only. Gated by `mailV1`.
+    /// daemon-owned mail backend. Local owner socket only. Gated by `mailV1`. Methods that
+    /// send as the owner, export or use secret keys, or change accounts, settings or rules are
+    /// refused to a process inside a Ferryx pane with `MAIL_OWNER_ONLY`
+    /// (`mail_service::owner_only_reason`). An identical send retried while the first is
+    /// running, or within 10 minutes of its delivery, gets the first send's answer.
     #[serde(rename_all = "camelCase")]
     Mail { method: String, args: serde_json::Value },
     /// Streams the mail backend's events (new mail, accounts changed, re-authentication
-    /// required) as `DaemonStreamMessage::Mail` frames until the client disconnects. Local owner
-    /// socket only. Gated by `mailV1`.
+    /// required, scheduler, sync, dead-lettered mutations) as `DaemonStreamMessage::Mail` frames
+    /// until the client disconnects. A client skips a frame whose event kind it does not know.
+    /// Local owner socket only. Gated by `mailV1`.
     SubscribeMail,
     /// One-time import of a decrypted Maho Mail store before this machine's mail store exists.
-    /// Local owner socket only. Gated by `mailV1`.
+    /// Local owner socket only, never from inside a Ferryx pane. Gated by `mailV1`.
+    /// `plain_copy` must be the CLI's `ferryx-maho-import-*/plain.db` temporary copy; any other
+    /// path is refused (`INVALID_PATH`) before it is read or removed.
     #[serde(rename_all = "camelCase")]
     MailImportLegacy {
         plain_copy: std::path::PathBuf,
@@ -3597,6 +3604,51 @@ mod tests {
         let text = serde_json::to_string(&frame).unwrap();
         assert_eq!(text, r#"{"type":"mail","event":{"kind":"accountsChanged","accountId":"a"}}"#);
         assert_eq!(serde_json::from_str::<DaemonStreamMessage<'static>>(&text).unwrap(), frame);
+    }
+
+    /// Contract C1: the scheduler, sync and dead-lettered mutation events ride the same
+    /// `mail` stream frame. A client whose `MailEvent` predates a kind fails to parse only
+    /// that frame, and `DaemonClient::subscribe_mail` skips frames it cannot parse, so an
+    /// older GUI keeps receiving the kinds it knows.
+    #[test]
+    fn newer_mail_event_kinds_ride_the_mail_frame_and_unknown_kinds_are_skippable() {
+        let frame = DaemonStreamMessage::Mail {
+            event: ferryx_mail::host::MailEvent::Scheduler {
+                event: "sendLaterSent".into(),
+                item_id: "s1".into(),
+                account_id: Some("a".into()),
+                email_id: None,
+                error: None,
+            },
+        };
+        let text = serde_json::to_string(&frame).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+            serde_json::json!({"type": "mail", "event": {
+                "kind": "scheduler", "event": "sendLaterSent", "itemId": "s1",
+                "accountId": "a", "emailId": null, "error": null,
+            }})
+        );
+        assert_eq!(serde_json::from_str::<DaemonStreamMessage<'static>>(&text).unwrap(), frame);
+        let sync = DaemonStreamMessage::Mail {
+            event: ferryx_mail::host::MailEvent::Sync { account_id: "a".into(), state: "started".into(), error: None },
+        };
+        let text = serde_json::to_string(&sync).unwrap();
+        assert_eq!(serde_json::from_str::<DaemonStreamMessage<'static>>(&text).unwrap(), sync);
+        let failed = DaemonStreamMessage::Mail {
+            event: ferryx_mail::host::MailEvent::MutationFailed {
+                account_id: "a".into(),
+                email_ids: vec!["e1".into()],
+                op: "move".into(),
+                error: "gone".into(),
+            },
+        };
+        let text = serde_json::to_string(&failed).unwrap();
+        assert_eq!(serde_json::from_str::<DaemonStreamMessage<'static>>(&text).unwrap(), failed);
+
+        // A kind this build does not know is an error for that one frame, never a panic.
+        let future = r#"{"type":"mail","event":{"kind":"somethingNewer","accountId":"a"}}"#;
+        assert!(serde_json::from_str::<DaemonStreamMessage<'static>>(future).is_err());
     }
 
     #[test]

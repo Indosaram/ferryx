@@ -16,7 +16,7 @@ describe("DragDrop", () => {
     vi.restoreAllMocks();
   });
 
-  it("only becomes draggable after the hold delay", async () => {
+  it("becomes draggable on a primary-button press, with no hold delay", async () => {
     render(
       <DraggableEmail emailId="email-1">
         <div>Draggable row</div>
@@ -26,11 +26,10 @@ describe("DragDrop", () => {
     const wrapper = screen.getByText("Draggable row").parentElement as HTMLElement;
     expect(wrapper).toHaveAttribute("draggable", "false");
 
-    fireEvent.mouseDown(wrapper);
-    await act(async () => {
-      vi.advanceTimersByTime(300);
-    });
+    fireEvent.mouseDown(wrapper, { button: 2 });
+    expect(wrapper).toHaveAttribute("draggable", "false");
 
+    fireEvent.mouseDown(wrapper, { button: 0 });
     expect(wrapper).toHaveAttribute("draggable", "true");
   });
 

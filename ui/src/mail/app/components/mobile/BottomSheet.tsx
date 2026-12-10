@@ -22,7 +22,7 @@ export function BottomSheet({ isOpen, onClose, title, children }: BottomSheetPro
     >
       <DrawerContent
         className={cn(
-          "md:hidden flex max-h-[min(80vh,40rem)] flex-col overflow-hidden rounded-t-3xl border border-b-0 border-border bg-card p-0 shadow-2xl",
+          "md:hidden flex max-h-[min(80cqh,40rem)] flex-col overflow-hidden rounded-t-3xl border border-b-0 border-border bg-card p-0 shadow-2xl",
         )}
       >
         {title ? (

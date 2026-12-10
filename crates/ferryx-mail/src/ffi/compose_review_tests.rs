@@ -217,21 +217,24 @@ fn cc01_due_schedule_reaches_durable_delivery_attempt() {
         .unwrap()
         .block_on(run_scheduler_once(&ctx, now))
         .unwrap();
-    let (status, body, error): (String, String, Option<String>) = ctx
+    let (status, body, error, retries): (String, String, Option<String>, i64) = ctx
         .pool
         .get()
         .unwrap()
         .query_row(
-            "SELECT status,body_text,last_error FROM send_later WHERE id='due'",
+            "SELECT status,body_text,last_error,retry_count FROM send_later WHERE id='due'",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .unwrap();
     assert_eq!(body, "CIPHERTEXT");
+    // Missing credentials fail before the server could accept anything, so the row goes back
+    // to pending with a recorded attempt and a visible error (B2), never to sent.
     assert_eq!(
-        status, "failed",
+        status, "pending",
         "due schedule must attempt delivery, never fabricate sent"
     );
+    assert_eq!(retries, 1);
     assert!(error.is_some());
 }
 

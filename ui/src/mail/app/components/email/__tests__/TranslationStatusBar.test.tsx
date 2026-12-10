@@ -35,12 +35,13 @@ describe("TranslationStatusBar", () => {
     expect(matches.length).toBe(0);
   });
 
-  it("renders an actionable amber line when error is the 'needs AI config' shape", () => {
+  it("renders an actionable amber line when the error code is MAIL_AI_NOT_CONFIGURED", () => {
     const onOpenAiSettings = vi.fn();
     render(
       <TranslationStatusBar
         {...baseProps}
-        error="No AI provider configured"
+        error="AI provider not configured"
+        errorCode="MAIL_AI_NOT_CONFIGURED"
         onOpenAiSettings={onOpenAiSettings}
       />,
     );
@@ -52,6 +53,11 @@ describe("TranslationStatusBar", () => {
   it("does NOT render generic errors inline (consumer must toast instead)", () => {
     render(<TranslationStatusBar {...baseProps} error="Network timeout" />);
     expect(screen.queryByText(/network timeout/i)).toBeNull();
+  });
+
+  it("does not branch on message text: an uncoded 'AI provider' message gets no settings hint", () => {
+    render(<TranslationStatusBar {...baseProps} error="AI provider not configured" errorCode="MAIL_FAILED" />);
+    expect(screen.queryByRole("button", { name: /open ai settings/i })).toBeNull();
   });
 
   it("still shows the language-pair pill even when a non-actionable error is set", () => {

@@ -7874,11 +7874,33 @@ impl DaemonServer {
                                 )
                         )
                         || matches!(req.as_ref(), Ok(request) if request.is_owner_supervisor_control());
+                    // Mail that sends as the owner, exports or uses a secret key, or changes
+                    // accounts, settings or rules is refused to a process inside a Ferryx pane,
+                    // by the same peer check (mail_service::owner_only_reason). A paired peer is
+                    // refused all mail below (MAIL_LOCAL_ONLY).
+                    let mail_owner_method = match req.as_ref() {
+                        Ok(DaemonRequest::Mail { method, args }) if is_local => {
+                            super::mail_service::owner_only_reason(method, args).map(|reason| (method.clone(), reason))
+                        }
+                        Ok(DaemonRequest::MailImportLegacy { .. }) if is_local => {
+                            Some(("MailImportLegacy".to_owned(), "replaces the mail store"))
+                        }
+                        _ => None,
+                    };
                     let peer_refusal = if owner_decision {
                         self.supervisor_peer_refusal(origin).await.map(|message| DaemonResponse::Error {
                             code: Some(super::supervisor_peer::FORBIDDEN.into()),
                             message,
                             details: None,
+                        })
+                    } else if let Some((method, reason)) = mail_owner_method {
+                        self.supervisor_peer_refusal(origin).await.map(|peer| {
+                            let refusal = super::mail_service::owner_only_refusal(&method, reason, peer);
+                            DaemonResponse::Error {
+                                code: Some(refusal.code.to_string()),
+                                message: refusal.message,
+                                details: refusal.details,
+                            }
                         })
                     } else {
                         None

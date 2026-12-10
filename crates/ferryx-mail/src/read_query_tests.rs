@@ -324,3 +324,101 @@ fn body_text_reads_a_stored_body_or_none() {
     assert_eq!(body_text(&ctx, "em2").unwrap(), None);
     assert_eq!(body_text(&ctx, "missing").unwrap(), None);
 }
+
+fn exclude(ctx: &AppCtx, accounts: &str) {
+    ctx.with_db(|conn| {
+        conn.execute(
+            "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![crate::read::AI_EXCLUDED_KEY, accounts],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn assistant_may_read_follows_the_exclusion_setting_and_fails_closed() {
+    let ctx = fixture();
+    assert!(assistant_may_read(&ctx, "acc1").unwrap());
+    exclude(&ctx, "[\"acc1\"]");
+    assert!(!assistant_may_read(&ctx, "acc1").unwrap());
+    assert!(assistant_may_read(&ctx, "acc2").unwrap());
+    let refused = ctx.with_db(|c| require_assistant_may_read(c, "acc1")).unwrap_err();
+    assert!(refused.to_string().contains(ASSISTANT_EXCLUDED), "{refused}");
+    exclude(&ctx, "not json");
+    assert!(assistant_may_read(&ctx, "acc2").is_err(), "a malformed setting never reads as 'nothing excluded'");
+    exclude(&ctx, "");
+    assert!(assistant_may_read(&ctx, "acc1").unwrap());
+}
+
+#[test]
+fn assistant_search_refuses_or_drops_excluded_accounts() {
+    let ctx = fixture();
+    exclude(&ctx, "[\"acc1\"]");
+    let explicit = SearchParams { query: "Hello".into(), account_id: Some("acc1".into()), ..Default::default() };
+    assert!(search_emails_for_assistant(&ctx, &explicit).is_err());
+    let all = SearchParams { query: "Hello".into(), ..Default::default() };
+    let result = search_emails_for_assistant(&ctx, &all).unwrap();
+    assert!(result.emails.is_empty());
+    assert_eq!(result.total_count, 0);
+    // The owner's own search is unchanged.
+    assert_eq!(search_emails(&ctx, &all).unwrap().emails.len(), 2);
+}
+
+#[test]
+fn assistant_get_email_is_refused_for_an_excluded_account() {
+    let ctx = std::sync::Arc::new(fixture());
+    exclude(&ctx, "[\"acc1\"]");
+    let rt = crate::runtime::runtime().unwrap();
+    let error = rt.block_on(get_email_for_assistant(ctx.clone(), "em1")).unwrap_err();
+    assert!(error.to_string().contains(ASSISTANT_EXCLUDED), "{error}");
+    assert!(rt.block_on(get_email_for_assistant(ctx, "missing")).is_err());
+}
+
+#[test]
+fn hub_cursor_walks_insert_order_without_losing_ties_or_late_mail() {
+    let ctx = fixture();
+    let now = chrono::Utc::now();
+    let at = |minutes: i64| (now - chrono::Duration::minutes(minutes)).to_rfc3339();
+    let future = (now + chrono::Duration::days(365)).to_rfc3339();
+    ctx.with_db(|conn| {
+        // Same second for em1/em2 (a tie the old strict date cursor could drop).
+        conn.execute("UPDATE emails SET date = ?1 WHERE id IN ('em1', 'em2')", [at(5)])?;
+        conn.execute("INSERT INTO folders (id, account_id, name, path, folder_type) VALUES ('fold3', 'acc2', 'INBOX', 'INBOX', 'inbox')", [])?;
+        // A future-dated message, then a late one dated earlier than everything else.
+        for (id, uid, date) in [("emF", 10, future.clone()), ("emL", 11, at(600))] {
+            conn.execute(
+                "INSERT INTO emails (id, account_id, folder_id, uid, message_id, subject, from_address, to_addresses, date, snippet, is_read, is_starred, is_draft, has_attachments, raw_size)
+                 VALUES (?1, 'acc2', 'fold3', ?2, ?3, 's', 'x@example.com', '[]', ?4, 'x', 0, 0, 0, 0, 1)",
+                rusqlite::params![id, uid, format!("<{id}@x>"), date],
+            )?;
+        }
+        // Years-old backfill is not hub news.
+        conn.execute(
+            "INSERT INTO emails (id, account_id, folder_id, uid, message_id, subject, from_address, to_addresses, date, snippet, is_read, is_starred, is_draft, has_attachments, raw_size)
+             VALUES ('emOld', 'acc2', 'fold3', 12, '<old@x>', 's', 'x@example.com', '[]', '2019-01-01T00:00:00Z', 'x', 0, 0, 0, 0, 1)",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let first = inbox_after_seq(&ctx, 0, None, 1).unwrap();
+    assert_eq!(first.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["em1"]);
+    let rest = inbox_after_seq(&ctx, first[0].seq, None, 10).unwrap();
+    // The tie partner, the future-dated message (which no longer freezes the cursor) and the
+    // late message all follow in insert order; the old backfill does not.
+    assert_eq!(rest.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["em2", "emF", "emL"]);
+    assert!(rest.windows(2).all(|w| w[0].seq < w[1].seq));
+    assert!(!rest[1].inserted_at.is_empty());
+    let last = rest.last().unwrap().seq;
+    assert!(inbox_after_seq(&ctx, last, None, 10).unwrap().is_empty());
+
+    // Excluded accounts are never collected.
+    exclude(&ctx, "[\"acc2\"]");
+    assert_eq!(
+        inbox_after_seq(&ctx, 0, None, 10).unwrap().iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        ["em1", "em2"]
+    );
+}

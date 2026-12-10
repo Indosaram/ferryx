@@ -1,6 +1,6 @@
 import { renderHook, waitFor, act } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { useMailClient, MAIL_LIST_SNAPSHOT_KEY } from "../useMailClient";
+import { useMailClient } from "../useMailClient";
 
 vi.mock("../../api", () => ({
   listAccounts: vi.fn(),
@@ -16,6 +16,9 @@ vi.mock("../../api", () => ({
 
 import * as api from "../../api";
 
+// The Maho UI's plaintext snapshot of the last 50 inbox emails (F12).
+const LEGACY_SNAPSHOT_KEY = "maho-mail-list-snapshot-v1";
+
 const account = { id: "acc-1", email: "alice@example.com", display_name: "Alice", auth_type: "oauth2" };
 const inbox = {
   id: "inbox-1", account_id: "acc-1", name: "Inbox", path: "INBOX",
@@ -30,16 +33,13 @@ function email(id: string, subject: string) {
   };
 }
 
-function never<T>(): Promise<T> {
-  return new Promise<T>(() => {});
-}
-
-describe("useMailClient list snapshot", () => {
+describe("useMailClient keeps no mail content in localStorage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    localStorage.clear();
   });
 
-  it("persists the landing Inbox once it has loaded", async () => {
+  it("never persists the loaded inbox", async () => {
     vi.mocked(api.listAccounts).mockResolvedValue([account]);
     vi.mocked(api.listFolders).mockResolvedValue([inbox]);
     vi.mocked(api.listEmails).mockResolvedValue([email("e1", "Hello")]);
@@ -51,56 +51,22 @@ describe("useMailClient list snapshot", () => {
     });
     await waitFor(() => expect(result.current.emails).toHaveLength(1));
 
-    await waitFor(() => {
-      const saved = JSON.parse(localStorage.getItem(MAIL_LIST_SNAPSHOT_KEY) ?? "null");
-      expect(saved?.emails.map((e: { id: string }) => e.id)).toEqual(["e1"]);
-    });
+    const stored = Object.keys(localStorage).map((key) => localStorage.getItem(key) ?? "");
+    expect(stored.some((value) => value.includes("Hello"))).toBe(false);
   });
 
-  it("paints the saved list immediately while the helper is still starting", () => {
-    localStorage.setItem(MAIL_LIST_SNAPSHOT_KEY, JSON.stringify({
+  it("deletes a snapshot an older build left behind and does not paint it", () => {
+    localStorage.setItem(LEGACY_SNAPSHOT_KEY, JSON.stringify({
       accounts: [account],
       accountFolders: [{ account, folders: [inbox] }],
-      emails: [email("e1", "Hello")],
+      emails: [email("e1", "Secret subject")],
     }));
-    vi.mocked(api.listAccounts).mockReturnValue(never());
+    vi.mocked(api.listAccounts).mockReturnValue(new Promise(() => {}));
 
     const { result } = renderHook(() => useMailClient());
 
-    expect(result.current.isBootstrappingAccounts).toBe(false);
-    expect(result.current.selection).toEqual({ type: "aggregate", folderType: "Inbox" });
-    expect(result.current.emails.map((e) => e.id)).toEqual(["e1"]);
-    expect(api.listEmails).not.toHaveBeenCalled();
-  });
-
-  it("replaces the saved list with live data once the helper answers", async () => {
-    localStorage.setItem(MAIL_LIST_SNAPSHOT_KEY, JSON.stringify({
-      accounts: [account],
-      accountFolders: [{ account, folders: [inbox] }],
-      emails: [email("old", "Stale")],
-    }));
-    vi.mocked(api.listAccounts).mockResolvedValue([account]);
-    vi.mocked(api.listFolders).mockResolvedValue([inbox]);
-    vi.mocked(api.listEmails).mockResolvedValue([email("new", "Fresh")]);
-
-    const { result } = renderHook(() => useMailClient());
-
-    await waitFor(() => expect(result.current.emails.map((e) => e.id)).toEqual(["new"]));
-    expect(api.listFolders).toHaveBeenCalledWith("acc-1");
-  });
-
-  it("drops the saved list when the last account is gone", async () => {
-    localStorage.setItem(MAIL_LIST_SNAPSHOT_KEY, JSON.stringify({
-      accounts: [account],
-      accountFolders: [{ account, folders: [inbox] }],
-      emails: [email("e1", "Hello")],
-    }));
-    vi.mocked(api.listAccounts).mockResolvedValue([]);
-
-    const { result } = renderHook(() => useMailClient());
-
-    await waitFor(() => expect(result.current.accounts).toEqual([]));
+    expect(localStorage.getItem(LEGACY_SNAPSHOT_KEY)).toBeNull();
     expect(result.current.emails).toEqual([]);
-    expect(localStorage.getItem(MAIL_LIST_SNAPSHOT_KEY)).toBeNull();
+    expect(result.current.isBootstrappingAccounts).toBe(true);
   });
 });

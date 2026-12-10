@@ -21,8 +21,13 @@ import { isMobile } from "../../utils/platform";
 import { isValidEmail } from "../../utils/email";
 import { base64ToUint8Array, uint8ArrayToBase64 } from "../../utils/base64";
 import { sanitizeEmailHtml } from "../../utils/sanitizeHtml";
+import { blockExternalResources } from "../../utils/trackerBlocker";
+import { queueUndoableSend, undoQueuedSend } from "../../undo_send";
+import { discardDraft } from "../../delete_flow";
+import { mailErrorMessage } from "../../mail_errors";
 import { UndoSendToast } from "../common/UndoSendToast";
 import { emitMailUpdated } from "../../hooks/usePopoutWindow";
+import { isMacShortcutPlatform } from "../../../../lib/shortcuts";
 
 export interface BodySplit {
   userText: string;
@@ -141,7 +146,9 @@ function buildQuoteHtml(
   const dateStr = new Date(ctx.original_date).toLocaleString();
   const header = `<br><br><p>On ${escapeHtml(dateStr)}, ${escapeHtml(ctx.original_from)} wrote:</p>`;
   const rawBody = ctx.original_body_html ?? plainTextToHtml(ctx.original_body_text ?? "");
-  const body = sanitizeEmailHtml(rawBody);
+  // The quote renders in the editor (TipTap Image) the moment compose opens: remote images and
+  // tracking pixels would load there even when the reader blocked them (F5).
+  const body = blockExternalResources(sanitizeEmailHtml(rawBody), { blockImages: true, blockTrackers: true }).html;
   // data-maho-quote marks the quote so signature edits can find it after the
   // rich-text editor re-serializes the body.
   return header.replace("<p>", '<p data-maho-quote="true">') + `<blockquote data-maho-quote="true">${body}</blockquote>`;
@@ -339,7 +346,7 @@ export function ComposeForm({
   const mobile = isMobile();
 
   const isInitializedRef = useRef(false);
-  const [pendingSend, setPendingSend] = useState<ComposeEmailRequest | null>(null);
+  const [pendingSend, setPendingSend] = useState<{ id: string; request: ComposeEmailRequest } | null>(null);
 
   // Resolve the effective account ID for sending
   const effectiveAccountId = sourceAccountId || accountId || selectedAccountId;
@@ -377,24 +384,44 @@ export function ComposeForm({
     inReplyTo: initialInReplyTo ?? replyTo?.original_message_id ?? undefined,
     references: initialReferences ?? replyTo?.original_references ?? replyTo?.original_message_id ?? undefined,
     isReadingAttachments: attach.isReading,
+    encrypting: Boolean(security.pgpEncrypt || security.smimeEncrypt),
     onDraftSaved: (snapshot) => {
       setLastSavedSnapshot(snapshot);
     },
   });
-  const handleDiscardRef = useRef(handleDiscard);
-  handleDiscardRef.current = handleDiscard;
+  const composeRootRef = useRef<HTMLDivElement>(null);
+  const handleEscapeCloseRef = useRef(handleEscapeClose);
+  handleEscapeCloseRef.current = handleEscapeClose;
+  const handleSendRef = useRef(handleSend);
+  handleSendRef.current = handleSend;
 
-  // Listen for Escape key to close/save compose
+  // Escape saves the draft and closes (never deletes it); Mod+Enter (Cmd on macOS, Ctrl
+  // elsewhere) sends. Both act only on keys from inside this compose form, so another pane or
+  // the mail list behind it never triggers them.
   useEffect(() => {
-    const handleEscape = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !e.defaultPrevented) {
+    const isMac = isMacShortcutPlatform();
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+      const root = composeRootRef.current;
+      const target = e.target instanceof Node ? e.target : null;
+      // A popout window is only this form, so a key aimed at its body still belongs to it.
+      const inForm = !!root && !!target && (root.contains(target) || (isPopout && (target === document || target === document.body || target === document.documentElement)));
+      if (!inForm) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
         if (showSchedule) { setShowSchedule(false); return; }
         if (showTemplatePicker) { setShowTemplatePicker(false); return; }
-        void handleDiscardRef.current();
+        void handleEscapeCloseRef.current();
+        return;
+      }
+      const modDown = isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+      if (e.key === "Enter" && modDown && !e.altKey && !e.shiftKey) {
+        e.preventDefault();
+        void handleSendRef.current();
       }
     };
-    document.addEventListener("keydown", handleEscape);
-    return () => document.removeEventListener("keydown", handleEscape);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => document.removeEventListener("keydown", handleKeyDown);
   }, [showSchedule, showTemplatePicker]);
 
   useEffect(() => {
@@ -684,6 +711,9 @@ export function ComposeForm({
     submitRef.current = true;
     setSending(true);
     try {
+    // An autosave still creating the draft must finish first, or its id is missed and the
+    // draft outlives the send (F10).
+    await draft.whenSaved();
     const request: ComposeEmailRequest = {
       account_id: effectiveAccountId,
       to: toAddresses,
@@ -780,7 +810,7 @@ export function ComposeForm({
       // draft behind lets it be sent a second time from Drafts.
       const scheduledDraftId = draft.draftIdRef.current;
       if (scheduledDraftId) {
-        void api.deleteEmail(scheduledDraftId).catch(() => {});
+        void discardDraft(api, scheduledDraftId).catch(() => {});
       }
       toast("success", t("compose.scheduled"));
       onClose();
@@ -819,7 +849,16 @@ export function ComposeForm({
 
     // Support undo send delay for popout
     if (isPopout && undoSendDelay && undoSendDelay > 0) {
-      setPendingSend(request);
+      // The backend scheduler owns the delayed send (contract C5): closing the popout during
+      // the undo window still delivers it, and Undo cancels the scheduled row.
+      const scheduledId = await queueUndoableSend(api, request, undoSendDelay);
+      const sentDraftId = draft.draftIdRef.current;
+      if (sentDraftId) {
+        void discardDraft(api, sentDraftId).catch(() => {});
+      }
+      draft.draftIdRef.current = null;
+      draft.setDraftId(null);
+      setPendingSend({ id: scheduledId, request });
       return;
     }
 
@@ -839,8 +878,10 @@ export function ComposeForm({
       setSending(true);
       setSendError(null);
       const receipt = await api.sendEmail(request);
-      if (draft.draftId) {
-        void api.deleteEmail(draft.draftId).catch(() => {});
+      await draft.whenSaved();
+      const sentDraftId = draft.draftIdRef.current;
+      if (sentDraftId) {
+        void discardDraft(api, sentDraftId).catch(() => {});
       }
       switch (receipt.status) {
         case "sent":
@@ -850,7 +891,7 @@ export function ComposeForm({
           toast("info", t("compose.queuedOffline"));
           break;
         case "uncertain":
-          toast("warning", "Delivery could not be confirmed. Verify with the recipient before sending again.");
+          toast("warning", t("compose.deliveryUnconfirmed"));
           break;
       }
       void emitMailUpdated("", "send");
@@ -868,8 +909,10 @@ export function ComposeForm({
             body_html: request.body_html,
           });
           toast("info", t("compose.queuedOffline"));
-          if (draft.draftId) {
-            void api.deleteEmail(draft.draftId).catch(() => {});
+          await draft.whenSaved();
+          const queuedDraftId = draft.draftIdRef.current;
+          if (queuedDraftId) {
+            void discardDraft(api, queuedDraftId).catch(() => {});
           }
           onClose();
           return;
@@ -885,16 +928,42 @@ export function ComposeForm({
     }
   }
 
-  async function handleUndoSendComplete() {
+  /** The undo window closed: the daemon delivers the scheduled row. */
+  function handleUndoSendComplete() {
     if (!pendingSend) return;
-    await performSend(pendingSend);
     setPendingSend(null);
+    void emitMailUpdated("", "send");
+    onClose();
+  }
+
+  async function handleUndoPendingSend() {
+    const pending = pendingSend;
+    if (!pending) return;
+    setPendingSend(null);
+    try {
+      const outcome = await undoQueuedSend(api, pending.id, pending.request.account_id);
+      if (outcome === "tooLate") {
+        toast("warning", t("app.undoTooLate"));
+        onClose();
+        return;
+      }
+      // The composition is still on screen; the next autosave writes a fresh draft.
+      draft.isDirtyRef.current = true;
+      toast("success", t("app.sendCancelled"));
+    } catch (error) {
+      toast("error", mailErrorMessage(error, t("compose.failedToSend")));
+    }
   }
 
   async function handleSaveDraft() {
     if (attach.readingRef.current || submitRef.current || loadingAttachments || attachmentLoadError) return;
     if (!effectiveAccountId) {
       setSendError(t("compose.selectAccountDraft"));
+      return;
+    }
+    if (security.pgpEncrypt || security.smimeEncrypt) {
+      // A server draft is stored in plaintext; an encrypted message never gets one (F4).
+      setSendError(t("compose.encryptedDraftNotSaved"));
       return;
     }
     try {
@@ -913,8 +982,10 @@ export function ComposeForm({
         in_reply_to: initialInReplyTo ?? replyTo?.original_message_id ?? undefined,
         references: initialReferences ?? replyTo?.original_references ?? replyTo?.original_message_id ?? undefined,
       };
-      if (draft.draftId) {
-        await api.updateDraft(draft.draftId, request);
+      await draft.whenSaved();
+      const existingDraftId = draft.draftIdRef.current;
+      if (existingDraftId) {
+        await api.updateDraft(existingDraftId, request);
       } else {
         await api.saveDraft(request);
       }
@@ -941,11 +1012,26 @@ export function ComposeForm({
       danger: true,
     });
     if (confirmed) {
-      if (draft.draftId) {
-        void api.deleteEmail(draft.draftId).catch(() => {});
+      await draft.whenSaved();
+      const discardedDraftId = draft.draftIdRef.current;
+      if (discardedDraftId) {
+        void discardDraft(api, discardedDraftId).catch(() => {});
       }
       onClose();
     }
+  }
+
+  /**
+   * Escape is "put this away", not "throw it away": an untouched form just closes, an edited one
+   * is saved as a draft and closes. Discarding stays an explicit action with its confirmation.
+   */
+  async function handleEscapeClose() {
+    if (submitRef.current || sending) return;
+    if (!draft.isDirtyRef.current) {
+      onClose();
+      return;
+    }
+    await handleSaveDraft();
   }
 
   async function handleScheduleSend(scheduledAt: string) {
@@ -962,9 +1048,10 @@ export function ComposeForm({
 
   return (
     <div
+      ref={composeRootRef}
       className={cn(
         "flex flex-1 flex-col overflow-hidden bg-background text-foreground",
-        fullscreen && !isPopout && "h-screen w-screen",
+        fullscreen && !isPopout && "h-full w-full",
         isPopout && "h-full w-full"
       )}
     >
@@ -1049,7 +1136,7 @@ export function ComposeForm({
         {/* Sender Account Selector */}
         {(!accountId && !sourceAccountId && accounts.length > 1) ? (
           <div className="flex min-h-10 items-center gap-2 border-b border-border/60 pb-2 transition-colors focus-within:border-primary/50">
-            <label htmlFor={fromInputId} className="w-12 text-xs font-medium text-muted-foreground">
+            <label htmlFor={fromInputId} className="w-[4.5rem] shrink-0 whitespace-nowrap text-xs font-medium text-muted-foreground">
               {t("compose.from")}
             </label>
             <select
@@ -1071,7 +1158,7 @@ export function ComposeForm({
         ) : (
           accounts.length > 0 && (
             <div className="flex min-h-10 items-center gap-2 border-b border-border/60 pb-2 text-sm text-muted-foreground">
-              <span className="w-12 text-xs font-medium">{t("compose.from")}</span>
+              <span className="w-[4.5rem] shrink-0 whitespace-nowrap text-xs font-medium">{t("compose.from")}</span>
               <span className="flex-1 truncate">
                 {(() => {
                   const acc = accounts.find((a) => a.id === effectiveAccountId);
@@ -1088,7 +1175,7 @@ export function ComposeForm({
 
         {/* Recipients (To) */}
         <div className="flex items-start gap-2 border-b border-border/60 pb-2 transition-colors focus-within:border-primary/50">
-          <label htmlFor={toInputId} className="w-12 pt-2 text-xs font-medium text-muted-foreground">
+          <label htmlFor={toInputId} className="w-[4.5rem] shrink-0 whitespace-nowrap pt-2 text-xs font-medium text-muted-foreground">
             {t("compose.to")}
           </label>
           <div className="flex-1 min-w-0">
@@ -1116,7 +1203,7 @@ export function ComposeForm({
         {showCcBcc && (
           <div className="space-y-3 border-b border-border/60 pb-3 animate-slide-down">
             <div className="flex items-start gap-2">
-              <label htmlFor={ccInputId} className="w-12 pt-2 text-xs font-medium text-muted-foreground">
+              <label htmlFor={ccInputId} className="w-[4.5rem] shrink-0 whitespace-nowrap pt-2 text-xs font-medium text-muted-foreground">
                 {t("compose.cc")}
               </label>
               <div className="flex-1 min-w-0">
@@ -1131,7 +1218,7 @@ export function ComposeForm({
               </div>
             </div>
             <div className="flex items-start gap-2">
-              <label htmlFor={bccInputId} className="w-12 pt-2 text-xs font-medium text-muted-foreground">
+              <label htmlFor={bccInputId} className="w-[4.5rem] shrink-0 whitespace-nowrap pt-2 text-xs font-medium text-muted-foreground">
                 {t("compose.bcc")}
               </label>
               <div className="flex-1 min-w-0">
@@ -1150,7 +1237,7 @@ export function ComposeForm({
 
         {/* Subject */}
         <div className="flex min-h-10 items-center gap-2 border-b border-border/60 pb-2 transition-colors focus-within:border-primary/50">
-          <label htmlFor={subjectInputId} className="w-12 text-xs font-medium text-muted-foreground">
+          <label htmlFor={subjectInputId} className="w-[4.5rem] shrink-0 whitespace-nowrap text-xs font-medium text-muted-foreground">
             {t("compose.subjectLabel")}
           </label>
           <input
@@ -1241,7 +1328,7 @@ export function ComposeForm({
           </button>
 
           <div className="ml-1 min-w-[7rem] text-xs tabular-nums text-muted-foreground" aria-live="polite">
-            {draft.draftSavedAt ? `Saved ${draft.draftSavedAt}` : autoSaveDrafts ? "Draft autosaves" : "Not saved"}
+            {draft.draftSavedAt ? t("compose.savedAt", { time: draft.draftSavedAt }) : autoSaveDrafts ? t("compose.draftAutosaves") : t("compose.notSaved")}
           </div>
 
           <button
@@ -1260,7 +1347,7 @@ export function ComposeForm({
             title={t("compose.schedule")}
           >
             <Clock size={16} />
-            <span className="hidden text-xs sm:inline">Schedule</span>
+            <span className="hidden text-xs sm:inline">{t("compose.schedule")}</span>
           </button>
 
           {/* Attach Button */}
@@ -1452,7 +1539,7 @@ export function ComposeForm({
       {pendingSend && (
         <UndoSendToast
           delaySeconds={undoSendDelay ?? 5}
-          onUndo={() => { setPendingSend(null); toast("success", t("app.sendCancelled")); }}
+          onUndo={() => void handleUndoPendingSend()}
           onComplete={handleUndoSendComplete}
         />
       )}
