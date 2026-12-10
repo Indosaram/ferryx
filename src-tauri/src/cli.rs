@@ -5891,7 +5891,7 @@ pub fn run_daemon_headless(
                 Ok(())
             })
         } else {
-            let server = Arc::new(crate::daemon::server::DaemonServer::new());
+            let server = Arc::new(crate::daemon::server::DaemonServer::new_for_daemon_boot());
             hub_server = Some(Arc::clone(&server));
             let server_clone = Arc::clone(&server);
             let server_task = tokio::spawn(async move {

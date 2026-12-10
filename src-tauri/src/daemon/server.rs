@@ -2754,6 +2754,9 @@ pub fn load_hosts_strict(path: &Path) -> StrictHosts {
 
 pub struct DaemonServer {
     paired_hosts: crate::paired_host::service::PairedHostService,
+    /// Connections subscribed to remote events, which carry paired-host inventory and
+    /// reachability; the paired-host probe runs at its watched cadence while this is non-zero.
+    paired_inventory_watchers: Arc<std::sync::atomic::AtomicUsize>,
     pub session_router: Arc<crate::daemon::proxy::SessionRouter>,
     pub handover_manager: Arc<crate::daemon::handover::HandoverManager>,
     resource_sampler: Arc<crate::daemon::resource_usage::ResourceSampler>,
@@ -3944,7 +3947,10 @@ mod live_inventory_paired_tests {
         let (daemon, socket, descriptor, accept) = daemon_with_paired_host(root.path(), &host).await;
         let client = crate::daemon::client::DaemonClient::new_with_socket(socket.clone());
         let (id, _generation) = reattach_attached(&daemon, &client, descriptor).await;
-        let probe = daemon.spawn_paired_host_probe(Duration::from_millis(20));
+        let probe = daemon.spawn_paired_host_probe(crate::paired_host::client::ProbeCadence {
+            watched: Duration::from_millis(20),
+            idle: Duration::from_millis(20),
+        });
         // The loop exits only once its predicate reads false, so while it reads true the
         // loop is still running and the bounded wait below measures the commit alone.
         assert!(DaemonServer::owns_paired_host_inventory(&Arc::downgrade(&daemon)));
@@ -4511,16 +4517,54 @@ impl StreamStatusSource {
     }
 }
 
+/// When the constructor probes the catalog workspaces' roots.
+#[derive(Clone, Copy)]
+enum WorkspaceBootScan {
+    /// Before the constructor returns (tests, in-process servers).
+    AtConstruction,
+    /// On a blocking worker once the daemon listener is bound (`ferryx --daemon`).
+    AfterBind,
+}
+
+/// Counts one remote-event subscriber as a paired-host inventory watcher for its lifetime, and
+/// wakes the probe loop so the new watcher sees fresh reachability.
+struct PairedInventoryWatch(Arc<std::sync::atomic::AtomicUsize>);
+
+impl PairedInventoryWatch {
+    fn begin(watchers: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        watchers.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        crate::paired_host::client::request_probe();
+        Self(Arc::clone(watchers))
+    }
+}
+
+impl Drop for PairedInventoryWatch {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 impl DaemonServer {
     pub fn new() -> Self {
-        // Headless CLI constructs synchronously inside its multi-thread runtime.
-        // Yield that executor worker while startup waits for catalog restoration.
+        Self::off_executor(|| Self::new_with_paths(None, None))
+    }
+
+    /// The `ferryx --daemon` boot. Like [`Self::new`], except that catalog workspaces are only
+    /// loaded here: their roots are probed (stat, `git rev-parse`) on a blocking worker after
+    /// the listener binds, so readiness never waits on a scan of every workspace.
+    pub fn new_for_daemon_boot() -> Self {
+        Self::off_executor(|| Self::construct(None, None, None, WorkspaceBootScan::AfterBind))
+    }
+
+    /// Headless CLI constructs synchronously inside its multi-thread runtime.
+    /// Yield that executor worker while startup waits for catalog restoration.
+    fn off_executor(build: impl FnOnce() -> Self) -> Self {
         if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
             handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
         }) {
-            return tokio::task::block_in_place(|| Self::new_with_paths(None, None));
+            return tokio::task::block_in_place(build);
         }
-        Self::new_with_paths(None, None)
+        build()
     }
 
     pub fn new_with_paths(config_path: Option<PathBuf>, auth_path: Option<PathBuf>) -> Self {
@@ -4531,6 +4575,20 @@ impl DaemonServer {
         config_path: Option<PathBuf>,
         auth_path: Option<PathBuf>,
         terminal_service: Option<Arc<TerminalService>>,
+    ) -> Self {
+        Self::construct(
+            config_path,
+            auth_path,
+            terminal_service,
+            WorkspaceBootScan::AtConstruction,
+        )
+    }
+
+    fn construct(
+        config_path: Option<PathBuf>,
+        auth_path: Option<PathBuf>,
+        terminal_service: Option<Arc<TerminalService>>,
+        workspace_scan: WorkspaceBootScan,
     ) -> Self {
         // No-path unit constructors must never share or inspect owner state.
         // Explicit paths keep their persistent restart semantics.
@@ -4614,15 +4672,21 @@ impl DaemonServer {
             })
             .join("machine-workspaces.v1.json");
         // Keep restore filesystem/Git work off executor threads, and join before
-        // building the gateway or advertising readiness.
+        // building the gateway or advertising readiness. A deferred boot only loads the catalog
+        // here; `spawn_workspace_boot_scan` resolves the rows once the listener is bound.
         let workspace_service = std::thread::scope(|scope| {
             let registry = workspace_registry.clone();
             scope
                 .spawn(move || {
-                    Arc::new(super::workspace_service::DaemonWorkspaceService::new(
-                        registry,
-                        catalog_path,
-                    ))
+                    let open = match workspace_scan {
+                        WorkspaceBootScan::AtConstruction => {
+                            super::workspace_service::DaemonWorkspaceService::new
+                        }
+                        WorkspaceBootScan::AfterBind => {
+                            super::workspace_service::DaemonWorkspaceService::load
+                        }
+                    };
+                    Arc::new(open(registry, catalog_path))
                 })
                 .join()
                 .expect("workspace catalog initialization panicked")
@@ -4958,6 +5022,7 @@ impl DaemonServer {
         remote_state.set_paired_hosts(paired_hosts.clone());
         Self {
             paired_hosts,
+            paired_inventory_watchers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             session_router,
             handover_manager,
             resource_sampler: Arc::new(crate::daemon::resource_usage::ResourceSampler::new()),
@@ -6032,19 +6097,58 @@ impl DaemonServer {
         }))
     }
 
-    /// Probes every machine-granted paired host at start and then every `interval`
-    /// (production passes PROBE_INTERVAL). It holds only a weak server reference and stops
-    /// with the daemon, or as soon as a committed handover leaves this daemon Draining or
-    /// Retired: the successor owns paired-hosts.v1.json from then on, and a probe here could
-    /// revoke a host and rewrite that file under the successor (which then fences itself).
-    fn spawn_paired_host_probe(self: &Arc<Self>, interval: Duration) -> tokio::task::JoinHandle<()> {
+    /// Probes machine-granted paired hosts on demand (`run_probe_loop`): at the watched cadence
+    /// while a client is subscribed to remote events or a paired session is live, otherwise at
+    /// the idle cadence, and at once on `request_probe` or a direct route change. It holds only a
+    /// weak server reference and stops with the daemon, or as soon as a committed handover leaves
+    /// this daemon Draining or Retired: the successor owns paired-hosts.v1.json from then on, and
+    /// a probe here could revoke a host and rewrite that file under the successor (which then
+    /// fences itself).
+    fn spawn_paired_host_probe(
+        self: &Arc<Self>,
+        cadence: crate::paired_host::client::ProbeCadence,
+    ) -> tokio::task::JoinHandle<()> {
         let server = Arc::downgrade(self);
+        let watching = Arc::downgrade(self);
         let service = self.paired_hosts.clone();
+        // Subscribed here, before the accept loop runs, so no route change is missed.
+        let routes = crate::paired_host::direct_route::GLOBAL_DIRECT_ROUTES.subscribe();
         tokio::spawn(crate::paired_host::client::run_probe_loop(
             service,
-            interval,
+            cadence,
+            Arc::clone(&crate::paired_host::client::PROBE_WAKE),
+            routes,
+            move || {
+                watching.upgrade().is_some_and(|server| {
+                    server
+                        .paired_inventory_watchers
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        > 0
+                        || !server.terminal_service.paired().list().is_empty()
+                })
+            },
             move || Self::owns_paired_host_inventory(&server),
         ))
+    }
+
+    /// Resolves the catalog workspaces a deferred boot loaded unprobed
+    /// (`DaemonWorkspaceService::load`), on a blocking worker, updating the registry per
+    /// workspace as each root is checked. A no-op when the constructor already resolved them.
+    fn spawn_workspace_boot_scan(&self) {
+        let workspaces = Arc::clone(&self.session_service.workspace_service);
+        if !workspaces.boot_scan_pending() {
+            return;
+        }
+        tokio::spawn(async move {
+            if let Err(error) = crate::ipc::run_blocking(move || {
+                workspaces.resolve_boot_availability();
+                Ok(())
+            })
+            .await
+            {
+                tracing::warn!(%error, "The boot workspace scan did not run");
+            }
+        });
     }
 
     /// Reconciles the account's machines at start and then every `interval`. Pairing used to
@@ -7671,6 +7775,7 @@ impl DaemonServer {
         self.note_published_endpoint(&get_transport_token_path());
 
         tracing::info!("Ferryx daemon listening on {}", socket_path.display());
+        self.spawn_workspace_boot_scan();
 
         // One release of compatibility: GUIs from before the rename dial /tmp/rorca-{uid}.
         #[cfg(unix)]
@@ -7726,7 +7831,7 @@ impl DaemonServer {
         self.spawn_foreground_observer();
         // A pane spawned as another pane's child reports its block or stall to that parent.
         crate::daemon::parent_notice::spawn(&self.remote_state);
-        self.spawn_paired_host_probe(crate::paired_host::client::PROBE_INTERVAL);
+        self.spawn_paired_host_probe(crate::paired_host::client::PROBE_CADENCE);
         self.spawn_account_reconcile(ACCOUNT_RECONCILE_INTERVAL);
         self.spawn_paired_host_route_forwarder();
         // Restart the remote desktop host the owner left enabled. Capture setup may block, so it
@@ -9562,7 +9667,11 @@ impl DaemonServer {
                     Err(error) => DaemonResponse::PairedHostError { error },
                 },
                 Ok(DaemonRequest::PairedHostReachabilityList) => match self.paired_hosts.reachability_list().await {
-                    Ok(entries) => DaemonResponse::PairedHostReachabilityListOk { entries },
+                    Ok(entries) => {
+                        // The caller now waits for reachability events: refresh what it just read.
+                        crate::paired_host::client::request_probe();
+                        DaemonResponse::PairedHostReachabilityListOk { entries }
+                    }
                     Err(error) => DaemonResponse::PairedHostError { error },
                 },
                 Ok(DaemonRequest::PairedHostRouteList) => match self.paired_hosts.list().await {
@@ -10183,6 +10292,7 @@ impl DaemonServer {
                     }
                 }
                 Ok(DaemonRequest::SubscribeRemoteEvents) => {
+                    let _inventory_watch = PairedInventoryWatch::begin(&self.paired_inventory_watchers);
                     let mut events = self.remote_event_tx.subscribe();
                     // Watch retains epoch changes even when socket writes are delayed. Subscribe
                     // before open so every remaining desktop reconciles every presence boundary.
@@ -14845,6 +14955,13 @@ mod tests {
             serde_json::from_str::<DaemonResponse>(line.trim()).unwrap(),
             DaemonResponse::SubscribeRemoteEventsOk
         ));
+        // Counted before the Ok is written: the probe loop now runs at its watched cadence.
+        assert_eq!(
+            server
+                .paired_inventory_watchers
+                .load(std::sync::atomic::Ordering::Acquire),
+            1
+        );
 
         // Opening the desktop stream invalidates its sidebar snapshot before any
         // selection event. Assert that protocol event instead of mistaking it

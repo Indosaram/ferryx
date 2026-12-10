@@ -2836,8 +2836,31 @@ impl MachineClient {
         })
     }
 }
+/// How often the daemon probe loop checks paired hosts.
+#[derive(Clone, Copy, Debug)]
+pub struct ProbeCadence {
+    /// While a client watches the inventory or a paired session is live.
+    pub watched: Duration,
+    /// While nobody would see the result.
+    pub idle: Duration,
+}
 /// Daemon probe cadence for paired hosts.
-pub const PROBE_INTERVAL: Duration = Duration::from_secs(30);
+pub const PROBE_CADENCE: ProbeCadence = ProbeCadence {
+    watched: Duration::from_secs(30),
+    idle: Duration::from_secs(5 * 60),
+};
+/// Floor between two probe passes started by a wake rather than the cadence, so a burst of
+/// wakes (route flaps, clients reconnecting) costs one pass per second at most.
+const WAKE_PROBE_GAP: Duration = Duration::from_secs(1);
+/// Wakes the daemon probe loop for an immediate pass: an inventory watcher arrived, a client
+/// asked for reachability, or the relay control link came back.
+pub static PROBE_WAKE: std::sync::LazyLock<std::sync::Arc<tokio::sync::Notify>> =
+    std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Notify::new()));
+
+/// Asks the daemon probe loop for a pass now instead of at its next tick.
+pub fn request_probe() {
+    PROBE_WAKE.notify_one();
+}
 /// At most this many host probes run at once.
 pub const PROBE_CONCURRENCY: usize = 4;
 
@@ -2861,22 +2884,73 @@ pub async fn probe_paired_hosts(client: &MachineClient, service: &PairedHostServ
         .await;
 }
 
-/// Probes immediately, then on every `interval` tick (missed ticks are skipped), until
-/// `alive` reports false. The daemon passes [`PROBE_INTERVAL`]; tests inject a short one.
+/// Probes paired hosts on demand until `alive` reports false. While `watched` holds (a client
+/// subscribed to the inventory, or a paired session is live) a pass runs at start and then every
+/// `cadence.watched`; otherwise every `cadence.idle`. `wake` and a direct route coming up or
+/// going down start a pass at once, at most one per [`WAKE_PROBE_GAP`]. `watched` is re-read
+/// after every pass and wake, so whoever starts watching must also notify `wake`. The daemon
+/// passes [`PROBE_CADENCE`], [`PROBE_WAKE`] and the global route events; tests inject their own.
 pub async fn run_probe_loop(
     service: PairedHostService,
-    interval: Duration,
+    cadence: ProbeCadence,
+    wake: std::sync::Arc<tokio::sync::Notify>,
+    routes: tokio::sync::broadcast::Receiver<super::direct_route::RouteEvent>,
+    watched: impl Fn() -> bool,
     alive: impl Fn() -> bool,
 ) {
     let client = MachineClient::new();
-    let mut ticks = tokio::time::interval(interval);
-    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut routes = Some(routes);
+    let mut last_pass: Option<tokio::time::Instant> = None;
+    let mut due = watched();
     loop {
-        ticks.tick().await;
+        if !due {
+            let interval = if watched() { cadence.watched } else { cadence.idle };
+            let since = last_pass.unwrap_or_else(tokio::time::Instant::now);
+            let woken = tokio::select! {
+                _ = tokio::time::sleep_until(since + interval) => false,
+                _ = wake.notified() => true,
+                _ = next_route_change(&mut routes) => true,
+            };
+            if !alive() {
+                break;
+            }
+            if woken {
+                if let Some(last) = last_pass {
+                    tokio::time::sleep_until(last + WAKE_PROBE_GAP).await;
+                }
+            }
+        }
+        due = false;
         if !alive() {
             break;
         }
         probe_paired_hosts(&client, &service).await;
+        last_pass = Some(tokio::time::Instant::now());
+    }
+}
+
+/// Resolves on the next direct route that came up or went away. Attempts and relay fallbacks
+/// are skipped: a probe can start an attempt itself, and waking on that would loop. A closed
+/// channel never resolves again.
+async fn next_route_change(
+    routes: &mut Option<tokio::sync::broadcast::Receiver<super::direct_route::RouteEvent>>,
+) {
+    use super::direct_route::RouteState;
+    use tokio::sync::broadcast::error::RecvError;
+    loop {
+        let Some(receiver) = routes.as_mut() else {
+            return std::future::pending().await;
+        };
+        match receiver.recv().await {
+            Ok(event)
+                if matches!(event.state, RouteState::Direct { .. } | RouteState::Disconnected) =>
+            {
+                return
+            }
+            Ok(_) => {}
+            Err(RecvError::Lagged(_)) => return,
+            Err(RecvError::Closed) => *routes = None,
+        }
     }
 }
 
