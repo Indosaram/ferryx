@@ -1260,7 +1260,7 @@ describe("App notification coordinator wiring", () => {
       expect(view.getByTestId("desktop-supervisor-workspace")).toBeInTheDocument();
     });
 
-    it("follows panel decision events and ignores agent completions, which are not decisions", async () => {
+    it("counts waiting sessions like the Supervisor screen, never double-counts their decisions and ignores agent completions", async () => {
       currentActivityTargets = [{
         workspaceId: "default", workspaceLabel: "Project", sessionId: "sess-1", tabId: "tab-1",
         worktreePath: "/repo/main", worktreeLabel: "main", agentLabel: "Codex", terminalTitle: "Task", state: "done",
@@ -1272,16 +1272,19 @@ describe("App notification coordinator wiring", () => {
       nativeFocusChanged?.({ payload: false });
       act(() => { emitActivityTargets(); });
       collapse();
-      // A finished agent is a desktop notification, not a decision for the owner.
-      expect(view.queryByTestId("collapsed-attention-badge")).toBeNull();
+      // The rail counts what the Supervisor screen's Needs you counts: the two blocked sessions
+      // waiting on the owner. A finished agent is a desktop notification, never part of it.
+      const waiting = String(panelSnapshotFixture.sessions.filter((session) => session.state === "blocked").length);
+      expect(view.getByTestId("collapsed-attention-badge")).toHaveTextContent(waiting);
       expect(view.getByRole("tab", { name: "Supervisor" })).toBeInTheDocument();
 
+      // A decision on a waiting session is the same thing waiting, not one more.
       const [decision] = panelSnapshotFixture.decisions;
       act(() => { panel.handlers.forEach((handler) => handler({ type: "panel.decision", sessionRef: decision.sessionRef, decision })); });
-      expect(view.getByTestId("collapsed-attention-badge")).toHaveTextContent("1");
+      expect(view.getByTestId("collapsed-attention-badge")).toHaveTextContent(waiting);
 
       act(() => { panel.handlers.forEach((handler) => handler({ type: "panel.decision", sessionRef: decision.sessionRef, decision: null })); });
-      expect(view.queryByTestId("collapsed-attention-badge")).toBeNull();
+      expect(view.getByTestId("collapsed-attention-badge")).toHaveTextContent(waiting);
     });
 
     it("writes no per-desktop notification history to storage", async () => {

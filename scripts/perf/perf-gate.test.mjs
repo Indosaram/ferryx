@@ -8,6 +8,7 @@ import {
   defaultBin,
   guiPanesHeld,
   guiRestoreProven,
+  helperPtysHeld,
   liveSessionCount,
   main,
   guiSessionState,
@@ -173,6 +174,17 @@ describe('end-of-window workload check', () => {
     expect(liveSessionCount(described, ['a', 'b', 'c', 'd'])).toBe(3);
     expect(liveSessionCount(described, ['a', 'b', 'c', 'd'], (pid) => pid !== 13)).toBe(2);
     expect(liveSessionCount(null, ['a'])).toBe(0);
+  });
+
+  test('helper PTYs are matched by target value, not object identity', () => {
+    const spawned = [{ hostId: 'h', ownerId: 'o', sessionId: 's1' }, { hostId: 'h', ownerId: 'o', sessionId: 's2' }];
+    const listed = [
+      { target: { sessionId: 's1', ownerId: 'o', hostId: 'h' }, exited: false },
+      { target: { hostId: 'h', ownerId: 'o', sessionId: 's2' }, exited: true },
+      { target: { hostId: 'h', ownerId: 'o', sessionId: 'other' }, exited: false },
+    ];
+    expect(helperPtysHeld(listed, spawned)).toBe(1);
+    expect(helperPtysHeld(null, spawned)).toBe(0);
   });
 
   test('GUI panes still held in session_state.json', () => {

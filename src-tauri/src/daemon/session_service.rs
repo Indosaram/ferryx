@@ -842,17 +842,27 @@ impl Drop for MachineSocketLease {
 /// mutex per workspace it has ever seen.
 #[derive(Default)]
 pub(crate) struct SplitAdmission {
-    gates: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    gates: Arc<Mutex<HashMap<String, SplitGateEntry>>>,
+}
+
+/// A workspace gate and the number of live [`SplitGate`] handles on it. The count only changes
+/// under the map lock, so the handle that takes it to zero is the last one and evicts the entry
+/// whatever order concurrent handles drop in.
+struct SplitGateEntry {
+    gate: Arc<tokio::sync::Mutex<()>>,
+    handles: usize,
 }
 
 impl SplitAdmission {
     pub(crate) fn gate(&self, workspace: &str) -> SplitGate {
-        let gate = Arc::clone(
-            self.gates
-                .lock()
-                .entry(workspace.into())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-        );
+        let mut gates = self.gates.lock();
+        let entry = gates.entry(workspace.into()).or_insert_with(|| SplitGateEntry {
+            gate: Arc::new(tokio::sync::Mutex::new(())),
+            handles: 0,
+        });
+        entry.handles += 1;
+        let gate = Arc::clone(&entry.gate);
+        drop(gates);
         SplitGate { gates: Arc::clone(&self.gates), workspace: workspace.into(), gate }
     }
 
@@ -865,13 +875,13 @@ impl SplitAdmission {
 /// One create's or spawn's handle on its workspace gate, whether it holds the lock, waits for it
 /// or gave up.
 pub(crate) struct SplitGate {
-    gates: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    gates: Arc<Mutex<HashMap<String, SplitGateEntry>>>,
     workspace: String,
     gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// A held workspace gate that can move into a blocking spawn worker. The lock guard is declared
-/// first so it drops (and gives up its clone of the gate) before the handle checks for eviction.
+/// first so the gate is unlocked before its handle can evict it from the map.
 pub(crate) struct OwnedSplitGuard {
     _guard: tokio::sync::OwnedMutexGuard<()>,
     _gate: SplitGate,
@@ -892,15 +902,13 @@ impl SplitGate {
 impl Drop for SplitGate {
     fn drop(&mut self) {
         let mut gates = self.gates.lock();
-        // Every handle is cloned under this map lock; the only other clone, an owned lock guard's,
-        // is dropped before its handle. So two means the map and this handle, and no other create
-        // or spawn holds or waits on the gate; a guard still alive only delays the removal to the
-        // last handle.
-        if Arc::strong_count(&self.gate) == 2
-            && gates
-                .get(&self.workspace)
-                .is_some_and(|gate| Arc::ptr_eq(gate, &self.gate))
-        {
+        // Handles are counted under this map lock rather than read off the gate's strong count:
+        // an Arc released after the lock lets two last handles each see the other still alive.
+        let Some(entry) = gates.get_mut(&self.workspace) else {
+            return;
+        };
+        entry.handles -= 1;
+        if entry.handles == 0 {
             gates.remove(&self.workspace);
         }
     }
@@ -5370,6 +5378,35 @@ mod tests {
         }
         drop(admission.gate("never-locked"));
         assert_eq!(admission.len(), 0);
+    }
+
+    /// The last two handles of a gate dropped on two threads at once, one of them under a held
+    /// owned guard, still evict the entry: neither may read the other as alive once both are gone.
+    #[tokio::test]
+    async fn split_admission_evicts_when_last_handles_drop_concurrently() {
+        let admission = SplitAdmission::default();
+        for cycle in 0..2_000 {
+            let owned = admission.gate("ws");
+            let plain = admission.gate("ws");
+            let (owned, held) = if cycle % 2 == 0 {
+                (None, Some(owned.lock_owned().await))
+            } else {
+                (Some(owned), None)
+            };
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    drop(held);
+                    drop(owned);
+                });
+                scope.spawn(|| {
+                    barrier.wait();
+                    drop(plain);
+                });
+            });
+            assert_eq!(admission.len(), 0, "cycle {cycle} left an empty gate behind");
+        }
     }
 
     #[test]

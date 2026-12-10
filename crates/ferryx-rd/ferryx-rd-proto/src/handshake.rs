@@ -41,6 +41,8 @@ impl Capabilities {
     pub const CURSOR_METADATA: Self = Self(1 << 21);
     /// Moving tunneled media to a direct UDP path (`DirectPath*` control messages).
     pub const DIRECT_PATH: Self = Self(1 << 25);
+    /// Display mode list, change and restore (`DisplayMode*` control messages).
+    pub const DISPLAY_MODE: Self = Self(1 << 22);
 
     pub const fn empty() -> Self {
         Self(0)
@@ -72,6 +74,7 @@ impl Capabilities {
                 | Self::CLOCK_CORRELATION.0
                 | Self::CURSOR_METADATA.0
                 | Self::DIRECT_PATH.0
+                | Self::DISPLAY_MODE.0
                 | Self::INPUT_ECHO.0,
         )
     }

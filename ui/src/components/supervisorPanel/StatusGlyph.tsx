@@ -27,7 +27,17 @@ export function StatusGlyph({ state, className }: { state: GlyphState; className
         </>
       )}
       {state === 'working' && (
-        <circle cx="8" cy="8" r="6" stroke="currentColor" strokeWidth="2" fill="none" strokeDasharray="26 12" />
+        // A slow turn tells working from idle at a glance; reduced motion keeps it still.
+        <circle
+          cx="8"
+          cy="8"
+          r="6"
+          stroke="currentColor"
+          strokeWidth="2"
+          fill="none"
+          strokeDasharray="26 12"
+          className="origin-center motion-safe:animate-[spin_3s_linear_infinite]"
+        />
       )}
       {state === 'done' && (
         <>

@@ -97,12 +97,17 @@ export async function Q07(ctx, result) {
   // The B GUI registered the B generation job (supervisor_linux.rs reconcile_login_registration
   // enables the newest registered generation). Left behind, it starts whenever the lock frees and
   // becomes the next owner (run-9a5db442 Q13). Remove it by its recorded name only.
+  // The registration runs on a blocking task after the window is up and logs one line when it is
+  // done (lib.rs ensure_if_absent); listing before that line can miss a job that lands a moment
+  // later (run 20261210t054608z Q07: absent from `listed`, present in `remaining`).
+  const armed = await ctx.agent.call('waitLog', { file: hjoin(ctx.layout.logs, `gui-${gui.tag}.log`), pattern: 'Daemon supervisor armed|Could not arm the daemon supervisor', deadlineMs: DAEMON_READY_TIMEOUT_MS });
   const bJob = ctx.jobs.jobName(ctx.keys.B);
   const listed = await ctx.jobs.listQaJobs();
   const bInstalled = listed.some((j) => j === bJob || j === `${bJob}.service` || j === `${bJob}.plist`);
   if (bInstalled) await ctx.jobs.remove(bJob);
   const remaining = await ctx.jobs.listQaJobs();
-  await evidence(ctx, result, 'b-job-teardown.json', { bJob, bInstalled, listed, remaining });
+  await evidence(ctx, result, 'b-job-teardown.json', { bJob, armed, bInstalled, listed, remaining });
+  assertion(result, 'B GUI finished its supervisor registration before the job check', Boolean(armed?.matched), armed);
   assertion(result, 'B generation job removed by its recorded name after the replacement check', !remaining.some((j) => j === bJob || j === `${bJob}.service`), remaining);
   await ctx.state.conn.close().catch(() => {});
   ctx.state.conn = conn;

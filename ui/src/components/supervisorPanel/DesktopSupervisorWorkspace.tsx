@@ -1,24 +1,33 @@
-import { Ellipsis, Pause, Play } from "lucide-react";
+import { Ellipsis, PanelLeftClose, PanelLeftOpen, Pause, Play, RotateCw, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { cn } from "../../lib/cn";
 import type { ProjectMemoryActions } from "../../lib/projectMemory";
-import type { PanelActionResult, PanelActions } from "../../lib/supervisorPanel/actions";
-import { buildAllSessionsList, type SessionFilter } from "../../lib/supervisorPanel/allSessions";
+import type { PanelActions } from "../../lib/supervisorPanel/actions";
+import { buildAllSessionsList, type SessionFilter, type UnifiedSessionItem } from "../../lib/supervisorPanel/allSessions";
 import type { PanelSnapshot, PrLane, WorkOrigin } from "../../lib/supervisorPanel/contract";
-import { buildPanelView } from "../../lib/supervisorPanel/model";
+import { buildPanelView, needsYouCount } from "../../lib/supervisorPanel/model";
 import { buildPrLaneView, type WorktreeOnBranch } from "../../lib/supervisorPanel/prLane";
+import { elapsedLabel } from "../../lib/supervisorPanel/timeFormat";
+import type { TranscriptSource } from "../../lib/supervisorPanel/useTranscript";
 import type { SupervisorRunState, UnifiedSupervisorClient, UnifiedSupervisorView } from "../../lib/unifiedSupervisor";
 import type { VoiceCallPort } from "../../lib/voiceCall";
 import { ProjectMemorySwitches } from "../supervisor/ProjectMemorySwitches";
 import { SupervisorCallButton } from "../supervisor/SupervisorCallButton";
+import type { VoiceConversationProps } from "../supervisor/VoiceConversationButton";
+import { ActionLog } from "./ActionLog";
 import { BlockerSummary } from "./BlockerSummary";
+import { Composer } from "./Composer";
+import { toComposerResult } from "./composerResult";
+import { SUPERVISOR_COPY, supervisorSummary, undoneNotice } from "./copy";
+import { FeedbackLine, OverflowMenu, StopControl, useSupervisorControls } from "./controls";
 import { LiveDecision } from "./LiveDecision";
 import { localTimeLabel } from "./PanelSurface";
 import { PrSection } from "./PrSection";
 import { SetupCard } from "./SetupCard";
 import { StatusGlyph } from "./StatusGlyph";
 import { activeRuleCount, SupervisorRulesList } from "./SupervisorRulesList";
+import { TranscriptSection } from "./TranscriptSection";
 import type { GlyphState } from "./types";
 
 const WORK_GLYPH: Record<SupervisorRunState, GlyphState> = {
@@ -57,6 +66,24 @@ const WORK_ORIGIN_LABEL: Record<WorkOrigin, string> = {
   system: "Hub",
 };
 
+/** Below this width the right column folds under the main one. */
+const FOLD_RIGHT_PX = 1180;
+/** Below this width the session list starts hidden (the header button brings it back). */
+const FOLD_LEFT_PX = 860;
+
+// One type scale for the workspace: 13px for what a row is, 12px (xs) for everything about it.
+const PRIMARY = "text-[13px]";
+const SECONDARY = "text-xs";
+const SECTION_HEADING = "flex items-center justify-between px-0.5 text-xs font-medium uppercase tracking-wide text-muted-foreground";
+
+export interface SupervisorConnection {
+  /** When the panel last heard from the supervisor; null before the first read. */
+  readonly updatedAtMs: number | null;
+  /** The last read failed: what is on screen may be old. */
+  readonly error: string | null;
+  readonly onRetry?: () => void;
+}
+
 export interface DesktopSupervisorWorkspaceProps {
   readonly snapshot: PanelSnapshot | null;
   readonly actions: PanelActions;
@@ -73,7 +100,36 @@ export interface DesktopSupervisorWorkspaceProps {
     readonly projectId: string | null;
     readonly port?: (() => VoiceCallPort) | null;
   };
+  /** The stored owner/supervisor conversation; omitted, no Conversation section. */
+  readonly transcript?: Pick<TranscriptSource, "messages" | "exportFile">;
+  /** Free-form voice inside the composer; absent hides the talk button. */
+  readonly voiceConversation?: VoiceConversationProps;
+  readonly connection?: SupervisorConnection;
   readonly trafficLightClearancePx?: number;
+}
+
+function useElementWidth<T extends HTMLElement>() {
+  const ref = useRef<T>(null);
+  const [width, setWidth] = useState<number | null>(null);
+  useEffect(() => {
+    const element = ref.current;
+    if (!element || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver((entries) => {
+      const next = entries[0]?.contentRect.width;
+      if (typeof next === "number") setWidth(next);
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+  return { ref, width };
+}
+
+function connectionLabel(connection: SupervisorConnection | undefined, nowMs: number): string | null {
+  if (!connection) return null;
+  if (connection.error) return "Can't reach the supervisor";
+  if (connection.updatedAtMs === null) return null;
+  const age = nowMs - connection.updatedAtMs;
+  return age < 60_000 ? "Updated just now" : `Updated ${elapsedLabel(age)} ago`;
 }
 
 export function DesktopSupervisorWorkspace({
@@ -87,17 +143,23 @@ export function DesktopSupervisorWorkspace({
   worktrees,
   projectMemory,
   call,
+  transcript,
+  voiceConversation,
+  connection,
   trafficLightClearancePx = 0,
 }: DesktopSupervisorWorkspaceProps) {
   const [filter, setFilter] = useState<SessionFilter>("all");
-  const [menuOpen, setMenuOpen] = useState(false);
-  const [pausing, setPausing] = useState(false);
-  const [setupPending, setSetupPending] = useState(false);
-  const [setupError, setSetupError] = useState<string | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
+  const [selectedRef, setSelectedRef] = useState<string | null>(null);
+  const { ref: rootRef, width } = useElementWidth<HTMLDivElement>();
+  const narrow = width !== null && width < FOLD_LEFT_PX;
+  const foldRight = width !== null && width < FOLD_RIGHT_PX;
+  // null follows the width; a press on the toggle (or Mod+\) pins the owner's choice.
+  const [listPinned, setListPinned] = useState<boolean | null>(null);
+  const listOpen = listPinned ?? !narrow;
 
   const view = useMemo(() => (snapshot ? buildPanelView(snapshot, { nowMs }) : null), [snapshot, nowMs]);
+  const controls = useSupervisorControls(actions, view?.paused ?? false);
+  const { feedback } = controls;
   const allSessions = useMemo(
     () => (snapshot && view ? buildAllSessionsList(snapshot, view, nowMs) : []),
     [snapshot, view, nowMs],
@@ -106,86 +168,21 @@ export function DesktopSupervisorWorkspace({
     () => (prLane ? buildPrLaneView(prLane, worktrees ?? []) : null),
     [prLane, worktrees],
   );
+  const mentions = useMemo(
+    () => (snapshot?.sessions ?? []).map((s) => ({ sessionRef: s.sessionRef, title: s.title, computer: s.hostLabel })),
+    [snapshot],
+  );
 
   useEffect(() => {
-    if (!menuOpen) return;
-    const onClose = (event: Event) => {
-      if (event instanceof KeyboardEvent ? event.key === "Escape" : !menuRef.current?.contains(event.target as Node)) {
-        setMenuOpen(false);
-      }
-    };
-    document.addEventListener("pointerdown", onClose);
-    document.addEventListener("keydown", onClose);
-    return () => {
-      document.removeEventListener("pointerdown", onClose);
-      document.removeEventListener("keydown", onClose);
-    };
-  }, [menuOpen]);
-
-  useEffect(() => {
-    const first = view?.decisions[0];
-    if (!first || menuOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing) return;
-      const target = event.target instanceof HTMLElement ? event.target : null;
-      if (
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
-          target.tagName === "BUTTON" ||
-          target.isContentEditable ||
-          target.closest("[role='dialog']"))
-      ) {
-        return;
-      }
-      const recommended = first.options.find((opt) => opt.recommended);
-      if (!recommended) return;
-      if (event.key === "Enter" && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
-        event.preventDefault();
-        void report(
-          actions.answer(
-            { sessionRef: first.sessionRef, promptId: first.promptId, screenRevision: first.screenRevision },
-            recommended.index,
-          ),
-        );
-      } else if (event.key === "Backspace" && (event.metaKey || event.ctrlKey)) {
-        const alternate = first.options.find((opt) => !opt.recommended);
-        if (!alternate) return;
-        event.preventDefault();
-        void report(
-          actions.answer(
-            { sessionRef: first.sessionRef, promptId: first.promptId, screenRevision: first.screenRevision },
-            alternate.index,
-          ),
-        );
-      }
+      if (event.code !== "Backslash" || event.altKey || event.shiftKey) return;
+      if (!(event.metaKey || event.ctrlKey)) return;
+      event.preventDefault();
+      setListPinned((pinned) => !(pinned ?? !narrow));
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [actions, menuOpen, view]);
-
-  const report = async (resultPromise: Promise<PanelActionResult>) => {
-    const result = await resultPromise;
-    setActionError(result.ok ? null : result.message);
-  };
-
-  const togglePause = async () => {
-    if (!view || pausing) return;
-    setPausing(true);
-    setMenuOpen(false);
-    await report(actions.setPaused(!view.paused));
-    setPausing(false);
-  };
-
-  const turnOn = async () => {
-    if (setupPending) return;
-    setSetupPending(true);
-    setSetupError(null);
-    const result = await actions.turnOn();
-    setSetupPending(false);
-    if (!result.ok) setSetupError(result.message);
-  };
+  }, [narrow]);
 
   const waitingSessions = allSessions.filter((s) => s.bucket === "waiting");
   const runningSessions = allSessions.filter((s) => s.bucket === "running");
@@ -193,170 +190,201 @@ export function DesktopSupervisorWorkspace({
   const rulesOnCount = snapshot ? activeRuleCount(snapshot.rules) : 0;
   // An older hub sends no work list: the section stays out.
   const work = snapshot?.work ?? [];
-
-  const summaryLine = (() => {
-    if (!view) return "Loading supervisor…";
-    if (view.paused) return `Paused · watching ${allSessions.length} sessions`;
-    const needsTotal = view.decisions.length + view.waitingCount;
-    if (needsTotal > 0) {
-      const noun = needsTotal === 1 ? "question" : "questions";
-      return `${needsTotal} ${noun} for you · watching ${allSessions.length} sessions`;
-    }
-    return `Watching ${allSessions.length} ${allSessions.length === 1 ? "session" : "sessions"}`;
-  })();
+  const selected = selectedRef ? allSessions.find((s) => s.sessionRef === selectedRef) ?? null : null;
+  const summaryLine = supervisorSummary(view, allSessions.length);
+  const status = connectionLabel(connection, nowMs);
+  const ready = Boolean(snapshot && view && !snapshot.setupRequired);
 
   const callConverse = (text: string) =>
     actions.converse(text, []).then((result) => (result.ok && result.reply ? result.reply.text : ""));
 
-  const renderSidebarRow = (item: (typeof allSessions)[number]) => (
-    <button
-      key={item.sessionRef}
-      type="button"
-      data-testid="session-row"
-      data-state={item.glyph}
-      onClick={() => actions.openSession(item.sessionRef)}
-      className="flex min-h-9 w-full items-center gap-2 rounded-[7px] px-2.5 py-1 text-left transition-colors hover:bg-white/[0.06] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-    >
-      <StatusGlyph state={item.glyph} />
-      <span className="min-w-0 flex-1">
-        <span className="block truncate text-[12.5px] font-medium text-foreground">{item.title}</span>
-        <span className="block truncate text-[11px] text-muted-foreground">{item.detail}</span>
-      </span>
-      {item.age ? (
-        <span
-          className={cn(
-            "shrink-0 text-[11px] tabular-nums",
-            item.bucket === "waiting"
-              ? "text-status-warning"
-              : item.retrying
-                ? "text-status-working"
-                : "text-muted-foreground",
-          )}
-        >
-          {item.age}
+  const renderListRow = (item: UnifiedSessionItem) => {
+    const isSelected = item.sessionRef === selectedRef;
+    return (
+      <button
+        key={item.sessionRef}
+        type="button"
+        data-testid="session-row"
+        data-state={item.glyph}
+        aria-current={isSelected ? "true" : undefined}
+        title="Show details · double-click to open the terminal"
+        onClick={() => setSelectedRef(isSelected ? null : item.sessionRef)}
+        onDoubleClick={() => actions.openSession(item.sessionRef)}
+        className={cn(
+          "flex min-h-9 w-full items-center gap-2 rounded-[7px] px-2.5 py-1 text-left transition-colors hover:bg-white/[0.06] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+          isSelected && "bg-worktree-sidebar-accent",
+        )}
+      >
+        <StatusGlyph state={item.glyph} />
+        <span className="min-w-0 flex-1">
+          <span className={cn("block truncate font-medium text-foreground", PRIMARY)}>{item.title}</span>
+          <span className={cn("block truncate text-muted-foreground", SECONDARY)}>{item.detail}</span>
         </span>
-      ) : null}
-    </button>
-  );
+        {item.statusLabel ? (
+          <span className={cn("shrink-0 font-medium", SECONDARY, item.retrying ? "text-status-working" : "text-status-warning")}>
+            {item.statusLabel}
+          </span>
+        ) : null}
+      </button>
+    );
+  };
+
+  const listGroup = (label: string, items: UnifiedSessionItem[]) =>
+    items.length > 0 ? (
+      <section aria-label={label} className="mb-2">
+        <div className="flex items-center justify-between px-2 py-1 text-xs font-medium text-muted-foreground">
+          <span>{label}</span>
+          <span className="tabular-nums">{items.length}</span>
+        </div>
+        <div className="flex flex-col gap-0.5">{items.map(renderListRow)}</div>
+      </section>
+    ) : null;
+
+  const selectedDecision = selected && view ? view.decisions.find((d) => d.sessionRef === selected.sessionRef) ?? null : null;
+  const selectedHandling = selected && view ? view.handling.find((h) => h.sessionRef === selected.sessionRef) ?? null : null;
+
+  const sideSections =
+    snapshot && view ? (
+      <>
+        {view.log.total === 0 ? (
+          <section aria-label={SUPERVISOR_COPY.doneToday} className="flex flex-col gap-2">
+            <div className={SECTION_HEADING}>
+              <span>{SUPERVISOR_COPY.doneToday}</span>
+              <span className="tabular-nums">0</span>
+            </div>
+            <p className="rounded-[9px] bg-card px-3 py-3 text-xs text-muted-foreground">{SUPERVISOR_COPY.doneTodayEmpty}</p>
+          </section>
+        ) : (
+            <ActionLog
+              entries={view.log.all.map((entry) => ({
+                id: entry.id,
+                summary: entry.summary,
+                timeLabel: localTimeLabel(entry.createdAtMs),
+                basis: entry.basis,
+                unverified: entry.unverified,
+                undoable: entry.undoable,
+              }))}
+              onUndo={(id) => {
+                const entry = view.log.all.find((line) => line.id === id);
+                void feedback.report(actions.undo(id), entry ? undoneNotice(entry.summary) : undefined);
+              }}
+            />
+        )}
+
+        {transcript && transcript.messages.length > 0 ? (
+          <TranscriptSection messages={transcript.messages} onExport={transcript.exportFile} />
+        ) : null}
+
+        <section aria-label={SUPERVISOR_COPY.rules} className="flex flex-col gap-2">
+          <div className={SECTION_HEADING}>
+            <span>{SUPERVISOR_COPY.rules}</span>
+            <span className="tabular-nums">{rulesOnCount} on</span>
+          </div>
+          <SupervisorRulesList rules={snapshot.rules} onChangeRule={(instruction) => actions.converse(instruction, [])} />
+        </section>
+
+        {projectMemory ? <ProjectMemorySwitches actions={projectMemory} /> : null}
+      </>
+    ) : null;
 
   return (
     <div
+      ref={rootRef}
       data-testid="desktop-supervisor-workspace"
+      data-fold-right={foldRight ? "true" : "false"}
       className="flex h-full min-h-0 min-w-0 flex-1 overflow-hidden bg-background text-foreground"
     >
-      <aside className="flex w-[256px] shrink-0 flex-col border-r border-border bg-worktree-sidebar">
-        <div
-          data-tauri-drag-region="true"
-          className="flex h-11 shrink-0 items-center justify-between pr-2.5"
-          style={{ paddingLeft: `${trafficLightClearancePx + 16}px` }}
+      {listOpen ? (
+        <aside
+          aria-label={SUPERVISOR_COPY.allSessions}
+          data-testid="supervisor-session-list"
+          className="flex w-[256px] shrink-0 flex-col border-r border-border bg-worktree-sidebar"
         >
-          <span className="text-[13.5px] font-semibold text-foreground">All sessions</span>
-          {snapshot && !snapshot.setupRequired && view ? (
-            <div ref={menuRef} className="relative">
+          <div
+            data-tauri-drag-region="true"
+            className="flex h-11 shrink-0 items-center pr-2.5"
+            style={{ paddingLeft: `${trafficLightClearancePx + 16}px` }}
+          >
+            <span className="text-sm font-semibold text-foreground">{SUPERVISOR_COPY.allSessions}</span>
+          </div>
+
+          <div className="flex gap-1 px-2.5 pb-2 pt-0.5" role="tablist" aria-label="Filter sessions">
+            {(
+              [
+                ["all", `All ${allSessions.length}`],
+                ["waiting", `Waiting ${waitingSessions.length}`],
+                ["running", `Running ${runningSessions.length}`],
+              ] as const
+            ).map(([key, label]) => (
               <button
+                key={key}
                 type="button"
-                aria-label="More supervisor actions"
-                aria-haspopup="menu"
-                aria-expanded={menuOpen}
-                onClick={() => setMenuOpen((open) => !open)}
-                className="grid size-7 place-items-center rounded-[7px] text-muted-foreground transition-colors hover:bg-white/[0.08] hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                role="tab"
+                aria-selected={filter === key}
+                onClick={() => setFilter(key)}
+                className={cn(
+                  "inline-flex h-6 items-center rounded-md px-2 text-xs transition-colors",
+                  filter === key ? "bg-accent font-medium text-foreground" : "bg-card/60 text-muted-foreground hover:text-foreground",
+                )}
               >
-                <Ellipsis aria-hidden className="size-4" />
+                {label}
               </button>
-              {menuOpen ? (
-                <div
-                  role="menu"
-                  className="absolute right-0 top-full z-30 mt-1 min-w-[180px] rounded-[10px] border border-border bg-popover p-1 shadow-elevation-4"
-                >
-                  <button
-                    type="button"
-                    role="menuitem"
-                    disabled={pausing}
-                    onClick={() => void togglePause()}
-                    className="flex h-8 w-full items-center justify-between rounded-md px-2.5 text-left text-[12.5px] text-foreground hover:bg-surface-hover disabled:opacity-50"
-                  >
-                    <span>{view.paused ? "Resume supervisor" : "Pause supervisor"}</span>
-                    {view.paused ? <Play aria-hidden className="size-3.5" /> : <Pause aria-hidden className="size-3.5" />}
-                  </button>
-                </div>
-              ) : null}
-            </div>
-          ) : null}
-        </div>
+            ))}
+          </div>
 
-        <div className="flex gap-1 px-2.5 pb-2 pt-0.5" role="tablist" aria-label="Filter sessions">
-          {(
-            [
-              ["all", `All ${allSessions.length}`],
-              ["waiting", `Waiting ${waitingSessions.length}`],
-              ["running", `Running ${runningSessions.length}`],
-            ] as const
-          ).map(([key, label]) => (
-            <button
-              key={key}
-              type="button"
-              role="tab"
-              aria-selected={filter === key}
-              onClick={() => setFilter(key)}
-              className={cn(
-                "inline-flex h-6 items-center rounded-md px-2 text-[11.5px] transition-colors",
-                filter === key
-                  ? "bg-accent font-medium text-foreground"
-                  : "bg-card/60 text-muted-foreground hover:text-foreground",
-              )}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-
-        <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3 scrollbar-sleek">
-          {(filter === "all" || filter === "waiting") && waitingSessions.length > 0 ? (
-            <section aria-label="Waiting for you" className="mb-2">
-              <div className="flex items-center justify-between px-2 py-1 text-[11px] font-medium text-muted-foreground">
-                <span>Waiting for you</span>
-                <span className="tabular-nums">{waitingSessions.length}</span>
-              </div>
-              <div className="flex flex-col gap-0.5">{waitingSessions.map(renderSidebarRow)}</div>
-            </section>
-          ) : null}
-
-          {(filter === "all" || filter === "running") && runningSessions.length > 0 ? (
-            <section aria-label="Running" className="mb-2">
-              <div className="flex items-center justify-between px-2 py-1 text-[11px] font-medium text-muted-foreground">
-                <span>Running</span>
-                <span className="tabular-nums">{runningSessions.length}</span>
-              </div>
-              <div className="flex flex-col gap-0.5">{runningSessions.map(renderSidebarRow)}</div>
-            </section>
-          ) : null}
-
-          {filter === "all" && finishedSessions.length > 0 ? (
-            <section aria-label="Finished">
-              <div className="flex items-center justify-between px-2 py-1 text-[11px] font-medium text-muted-foreground">
-                <span>Finished</span>
-                <span className="tabular-nums">{finishedSessions.length}</span>
-              </div>
-              <div className="flex flex-col gap-0.5">{finishedSessions.map(renderSidebarRow)}</div>
-            </section>
-          ) : null}
-
-          {allSessions.length === 0 && snapshot && !snapshot.setupRequired ? (
-            <p className="px-2.5 py-4 text-xs text-muted-foreground">No active sessions yet.</p>
-          ) : null}
-        </div>
-      </aside>
+          <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3 scrollbar-sleek">
+            {filter === "all" || filter === "waiting" ? listGroup(SUPERVISOR_COPY.waitingForYou, waitingSessions) : null}
+            {filter === "all" || filter === "running" ? listGroup(SUPERVISOR_COPY.running, runningSessions) : null}
+            {filter === "all" ? listGroup(SUPERVISOR_COPY.finished, finishedSessions) : null}
+            {allSessions.length === 0 && ready ? (
+              <p className="px-2.5 py-4 text-xs text-muted-foreground">{SUPERVISOR_COPY.noSessions}</p>
+            ) : null}
+          </div>
+        </aside>
+      ) : null}
 
       <section className="flex min-h-0 min-w-0 flex-1 flex-col">
         <header
           data-tauri-drag-region="true"
           data-testid="supervisor-status-line"
-          className="flex h-11 shrink-0 items-center gap-2.5 border-b border-border px-5"
+          className="flex h-11 shrink-0 items-center gap-2.5 border-b border-border pr-5"
+          style={{ paddingLeft: listOpen ? "12px" : `${trafficLightClearancePx + 12}px` }}
         >
-          <h1 className="text-sm font-semibold text-foreground">Supervisor</h1>
-          <span className="truncate text-xs text-muted-foreground">{summaryLine}</span>
-          {snapshot && !snapshot.setupRequired ? (
-            <div className="ml-auto flex items-center gap-2">
+          <button
+            type="button"
+            aria-label={listOpen ? "Hide the session list" : "Show the session list"}
+            aria-keyshortcuts="Meta+\ Control+\"
+            aria-expanded={listOpen}
+            title={listOpen ? "Hide the session list (⌘\\)" : "Show the session list (⌘\\)"}
+            onClick={() => setListPinned(!listOpen)}
+            className="grid size-7 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          >
+            {listOpen ? <PanelLeftClose aria-hidden className="size-4" /> : <PanelLeftOpen aria-hidden className="size-4" />}
+          </button>
+          <h1 className="text-sm font-semibold text-foreground">{SUPERVISOR_COPY.title}</h1>
+          <span className="min-w-0 truncate text-xs text-muted-foreground">{summaryLine}</span>
+          {status ? (
+            <span
+              data-testid="supervisor-connection"
+              data-state={connection?.error ? "error" : "live"}
+              className={cn("flex shrink-0 items-center gap-1.5 text-xs", connection?.error ? "text-status-warning" : "text-muted-foreground")}
+            >
+              <span aria-hidden className={cn("size-1.5 rounded-full", connection?.error ? "bg-status-warning" : "bg-status-success")} />
+              {status}
+              {connection?.error && connection.onRetry ? (
+                <button
+                  type="button"
+                  onClick={connection.onRetry}
+                  className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 font-medium text-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                >
+                  <RotateCw aria-hidden className="size-3" />
+                  {SUPERVISOR_COPY.tryAgain}
+                </button>
+              ) : null}
+            </span>
+          ) : null}
+          {ready && view ? (
+            <div className="ml-auto flex items-center gap-1.5">
               <SupervisorCallButton
                 variant="pill"
                 view={call?.view ?? null}
@@ -364,6 +392,18 @@ export function DesktopSupervisorWorkspace({
                 projectId={call?.projectId ?? null}
                 port={call?.port !== undefined ? call.port : call?.client ? undefined : null}
                 onConverse={callConverse}
+              />
+              <OverflowMenu
+                label="More supervisor actions"
+                trigger={<Ellipsis aria-hidden className="size-4" />}
+                items={[
+                  {
+                    label: view.paused ? SUPERVISOR_COPY.resume : SUPERVISOR_COPY.pause,
+                    icon: view.paused ? <Play aria-hidden className="size-3.5" /> : <Pause aria-hidden className="size-3.5" />,
+                    disabled: controls.pausing,
+                    onSelect: () => void controls.togglePause(),
+                  },
+                ]}
               />
             </div>
           ) : null}
@@ -374,227 +414,260 @@ export function DesktopSupervisorWorkspace({
             <div className="max-w-lg">{standby}</div>
           </div>
         ) : !snapshot || !view ? (
-          <div className="flex flex-1 items-center justify-center text-xs text-muted-foreground">
-            Loading supervisor…
-          </div>
+          connection?.error ? (
+            <div className="flex flex-1 flex-col items-center justify-center gap-3 text-center" role="alert">
+              <p className="text-sm text-foreground">{connection.error}</p>
+              {connection.onRetry ? (
+                <button
+                  type="button"
+                  onClick={connection.onRetry}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-md bg-primary px-3 text-xs font-semibold text-primary-foreground hover:bg-primary/90"
+                >
+                  <RotateCw aria-hidden className="size-3.5" />
+                  {SUPERVISOR_COPY.tryAgain}
+                </button>
+              ) : null}
+            </div>
+          ) : (
+            <div data-testid="supervisor-loading" role="status" aria-label={SUPERVISOR_COPY.loading} className="flex flex-1 flex-col gap-3 px-5 py-4">
+              {[0, 1, 2].map((i) => (
+                <div key={i} className="h-20 animate-pulse rounded-xl bg-card motion-reduce:animate-none" />
+              ))}
+            </div>
+          )
         ) : view.setupRequired ? (
           <div className="flex-1 overflow-y-auto p-6 scrollbar-sleek">
             <div className="max-w-md">
               <SetupCard
                 computer={computerLabel ?? "this computer"}
-                onTurnOn={() => void turnOn()}
-                pending={setupPending}
-                error={setupError}
+                onTurnOn={() => void controls.turnOn()}
+                pending={controls.setupPending}
+                error={controls.setupError}
               />
             </div>
           </div>
         ) : (
           <div className="flex min-h-0 flex-1">
-            <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-4 overflow-y-auto border-r border-border px-5 py-4 scrollbar-sleek">
-              {lease}
-              {actionError ? (
-                <p role="alert" data-testid="supervisor-panel-error" className="text-xs text-status-warning">
-                  {actionError}
-                </p>
-              ) : null}
-              {view.paused ? (
-                <div className="flex items-center gap-3 rounded-xl border border-border bg-card px-3.5 py-2.5">
-                  <Pause aria-hidden className="size-4 shrink-0 text-muted-foreground" />
-                  <div className="min-w-0 flex-1">
-                    <p className="text-[13px] font-semibold text-foreground">Supervisor is paused</p>
-                    <p className="text-xs text-muted-foreground">Nothing is answered or retried until you resume.</p>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={pausing}
-                    onClick={() => void togglePause()}
-                    className="inline-flex h-7 items-center rounded-md bg-primary/15 px-3 text-xs font-semibold text-status-working disabled:opacity-50"
-                  >
-                    Resume
-                  </button>
-                </div>
-              ) : null}
-
-              <BlockerSummary blockers={view.blockers} onOpen={actions.openSession} />
-
-              <section aria-label="Needs you" className="flex flex-col gap-3">
-                <div className="flex items-center justify-between px-0.5 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
-                  <span>Needs you</span>
-                  <span className="tabular-nums">{view.decisions.length + view.waitingCount}</span>
-                </div>
-                {view.decisions.length > 0 ? (
-                  view.decisions.map((decision, idx) => (
-                    <LiveDecision
-                      key={decision.sessionRef}
-                      decision={decision}
-                      actions={actions}
-                      showShortcuts={idx === 0}
-                    />
-                  ))
-                ) : view.waitingCount > 0 ? (
-                  <div className="flex flex-col gap-1">
-                    {waitingSessions.map(renderSidebarRow)}
-                  </div>
-                ) : (
-                  <div className="flex flex-col items-center gap-1.5 rounded-xl border border-border bg-card px-5 py-7 text-center">
-                    <StatusGlyph state="done" className="size-6" />
-                    <p className="text-sm font-semibold text-foreground">Nothing needs you</p>
-                    <p className="text-xs text-muted-foreground">Questions will show up here.</p>
-                  </div>
-                )}
-              </section>
-
-              {work.length > 0 ? (
-                <section aria-label="Work" className="flex flex-col gap-2">
-                  <div className="flex items-center justify-between px-0.5 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
-                    <span>Work</span>
-                    <span className="tabular-nums">{work.length}</span>
-                  </div>
-                  {work.map((item) => (
-                    <div
-                      key={item.goalId}
-                      data-testid="work-row"
-                      data-origin={item.origin}
-                      className="flex items-start gap-2.5 rounded-[10px] border border-border bg-card px-3 py-2.5"
-                    >
-                      <StatusGlyph state={WORK_GLYPH[item.runState] ?? "idle"} className="mt-0.5" />
-                      <div className="min-w-0 flex-1">
-                        <span className="block truncate text-[13px] font-medium text-foreground">{item.title}</span>
-                        <span className="block truncate text-xs text-muted-foreground">
-                          {WORK_ORIGIN_LABEL[item.origin] ?? item.origin} ·{" "}
-                          {WORK_STATE_LABEL[item.runState] ?? item.runState.replace(/_/g, " ")}
-                        </span>
-                        {item.detail ? (
-                          <span className="block truncate text-[11.5px] text-muted-foreground">{item.detail}</span>
-                        ) : null}
-                        {item.doneMeans.length > 0 ? (
-                          <ul
-                            aria-label={`Done means for ${item.title}`}
-                            className="mt-1.5 flex list-disc flex-col gap-0.5 pl-4 text-[11.5px] leading-snug text-muted-foreground"
-                          >
-                            {item.doneMeans.map((text, index) => (
-                              <li key={index}>{text}</li>
-                            ))}
-                          </ul>
-                        ) : null}
-                      </div>
+            <div className={cn("flex min-h-0 min-w-0 flex-1 flex-col", !foldRight && "border-r border-border")}>
+              <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-5 py-4 scrollbar-sleek">
+                {lease}
+                <FeedbackLine feedback={feedback} />
+                {view.paused ? (
+                  <div className="flex items-center gap-3 rounded-xl border border-border bg-card px-3.5 py-2.5">
+                    <Pause aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+                    <div className="min-w-0 flex-1">
+                      <p className={cn("font-semibold text-foreground", PRIMARY)}>{SUPERVISOR_COPY.paused}</p>
+                      <p className={cn("text-muted-foreground", SECONDARY)}>{SUPERVISOR_COPY.pausedDetail}</p>
                     </div>
-                  ))}
-                </section>
-              ) : null}
-
-              {view.handling.length > 0 ? (
-                <section aria-label="In progress" className="flex flex-col gap-2">
-                  <div className="flex items-center justify-between px-0.5 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
-                    <span>In progress</span>
-                    <span className="tabular-nums">{view.handling.length}</span>
+                    <button
+                      type="button"
+                      disabled={controls.pausing}
+                      onClick={() => void controls.togglePause()}
+                      className="inline-flex h-7 items-center rounded-md bg-primary/15 px-3 text-xs font-semibold text-status-working disabled:opacity-50"
+                    >
+                      Resume
+                    </button>
                   </div>
-                  {view.handling.map((entry) => {
-                    const ref = entry.sessionRef;
-                    const session = ref ? snapshot.sessions.find((s) => s.sessionRef === ref) : undefined;
-                    return (
-                      <div
-                        key={entry.id}
-                        data-testid="handling-row"
-                        className="flex items-center gap-2.5 rounded-[10px] border border-border bg-card px-3 py-2.5"
+                ) : null}
+
+                {selected ? (
+                  <section
+                    aria-label={`Session ${selected.title}`}
+                    data-testid="supervisor-session-detail"
+                    className="flex flex-col gap-3 rounded-xl border border-border bg-card p-3.5"
+                  >
+                    <div className="flex items-start gap-2.5">
+                      <StatusGlyph state={selected.glyph} className="mt-0.5" />
+                      <div className="min-w-0 flex-1">
+                        <p className={cn("truncate font-semibold text-foreground", PRIMARY)}>{selected.title}</p>
+                        <p className={cn("truncate text-muted-foreground", SECONDARY)}>
+                          {[selected.statusLabel, selected.detail].filter(Boolean).join(" · ")}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => actions.openSession(selected.sessionRef)}
+                        className="inline-flex h-7 shrink-0 items-center rounded-md bg-primary px-3 text-xs font-semibold text-primary-foreground hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                       >
+                        {SUPERVISOR_COPY.openTerminal}
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="Close session details"
+                        onClick={() => setSelectedRef(null)}
+                        className="grid size-7 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      >
+                        <X aria-hidden className="size-4" />
+                      </button>
+                    </div>
+                    {selectedHandling ? (
+                      <div className="flex items-center gap-2.5 rounded-lg bg-muted/50 px-3 py-2">
                         <StatusGlyph state="working" />
+                        <span className={cn("min-w-0 flex-1 truncate text-muted-foreground", SECONDARY)}>{selectedHandling.summary}</span>
+                        <StopControl title={selected.title} onStop={() => actions.stop(selected.sessionRef)} feedback={feedback} />
+                      </div>
+                    ) : null}
+                    {selectedDecision ? <LiveDecision decision={selectedDecision} actions={actions} showShortcuts /> : null}
+                    {!selectedDecision && !selectedHandling ? (
+                      <p className={cn("text-muted-foreground", SECONDARY)}>Nothing is waiting on you here.</p>
+                    ) : null}
+                  </section>
+                ) : null}
+
+                <BlockerSummary
+                  blockers={view.blockers.filter((line) => line.kind === "stalled")}
+                  onOpen={(ref) => setSelectedRef(ref)}
+                />
+
+                <section aria-label={SUPERVISOR_COPY.needsYou} className="flex flex-col gap-3">
+                  <div className={SECTION_HEADING}>
+                    <span>{SUPERVISOR_COPY.needsYou}</span>
+                    <span className="tabular-nums">{needsYouCount(view)}</span>
+                  </div>
+                  {view.decisions
+                    // The selected session's question is shown in its details above, not twice.
+                    .filter((decision) => decision.sessionRef !== selectedDecision?.sessionRef)
+                    .map((decision) => (
+                      <LiveDecision key={decision.sessionRef} decision={decision} actions={actions} showShortcuts />
+                    ))}
+                  {view.sessions
+                    .filter((row) => row.glyph === "needsYou" || row.glyph === "failed")
+                    .map((row) => (
+                      <div
+                        key={row.sessionRef}
+                        data-testid="waiting-row"
+                        className="flex items-start gap-2.5 rounded-[10px] border border-border bg-card px-3 py-2.5"
+                      >
+                        <StatusGlyph state={row.glyph === "failed" ? "failed" : "needs"} className="mt-0.5" />
+                        <div className="min-w-0 flex-1">
+                          <p className={cn("truncate font-medium text-foreground", PRIMARY)}>
+                            {row.title}
+                            {row.hostLabel ? <span className="font-normal text-muted-foreground">{` · ${row.hostLabel}`}</span> : null}
+                          </p>
+                          <p className={cn("truncate text-muted-foreground", SECONDARY)}>
+                            {[row.reason ?? row.why, row.age].filter(Boolean).join(" · ")}
+                          </p>
+                        </div>
                         <button
                           type="button"
-                          onClick={() => {
-                            if (ref) actions.openSession(ref);
-                          }}
-                          className="min-w-0 flex-1 text-left"
+                          aria-label={`Open ${row.title} terminal`}
+                          onClick={() => actions.openSession(row.sessionRef)}
+                          className="inline-flex h-7 shrink-0 items-center rounded-md bg-secondary px-3 text-xs font-semibold text-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                         >
-                          <span className="block truncate text-[13px] font-medium text-foreground">
-                            {session?.title ?? entry.summary}
-                            {session?.hostLabel ? ` · ${session.hostLabel}` : ""}
-                          </span>
-                          <span className="block truncate text-xs text-muted-foreground">{entry.summary}</span>
+                          {SUPERVISOR_COPY.openTerminal}
                         </button>
-                        {ref ? (
+                      </div>
+                    ))}
+                  {needsYouCount(view) === 0 ? (
+                    <div className="flex flex-col items-center gap-1.5 rounded-xl border border-border bg-card px-5 py-7 text-center">
+                      <StatusGlyph state="done" className="size-6" />
+                      <p className="text-sm font-semibold text-foreground">{SUPERVISOR_COPY.nothingNeedsYou}</p>
+                      <p className="text-xs text-muted-foreground">{SUPERVISOR_COPY.questionsShowHere}</p>
+                    </div>
+                  ) : null}
+                </section>
+
+                {work.length > 0 ? (
+                  <section aria-label={SUPERVISOR_COPY.work} className="flex flex-col gap-2">
+                    <div className={SECTION_HEADING}>
+                      <span>{SUPERVISOR_COPY.work}</span>
+                      <span className="tabular-nums">{work.length}</span>
+                    </div>
+                    {work.map((item) => (
+                      <div
+                        key={item.goalId}
+                        data-testid="work-row"
+                        data-origin={item.origin}
+                        className="flex items-start gap-2.5 rounded-[10px] border border-border bg-card px-3 py-2.5"
+                      >
+                        <StatusGlyph state={WORK_GLYPH[item.runState] ?? "idle"} className="mt-0.5" />
+                        <div className="min-w-0 flex-1">
+                          <span className={cn("block truncate font-medium text-foreground", PRIMARY)}>{item.title}</span>
+                          <span className={cn("block truncate text-muted-foreground", SECONDARY)}>
+                            {WORK_ORIGIN_LABEL[item.origin] ?? item.origin} ·{" "}
+                            {WORK_STATE_LABEL[item.runState] ?? item.runState.replace(/_/g, " ")}
+                          </span>
+                          {item.detail ? (
+                            <span className={cn("block truncate text-muted-foreground", SECONDARY)}>{item.detail}</span>
+                          ) : null}
+                          {item.doneMeans.length > 0 ? (
+                            <ul
+                              aria-label={`Done means for ${item.title}`}
+                              className={cn("mt-1.5 flex list-disc flex-col gap-0.5 pl-4 leading-snug text-muted-foreground", SECONDARY)}
+                            >
+                              {item.doneMeans.map((text, index) => (
+                                <li key={index}>{text}</li>
+                              ))}
+                            </ul>
+                          ) : null}
+                        </div>
+                      </div>
+                    ))}
+                  </section>
+                ) : null}
+
+                {view.handling.length > 0 ? (
+                  <section aria-label={SUPERVISOR_COPY.inProgress} className="flex flex-col gap-2">
+                    <div className={SECTION_HEADING}>
+                      <span>{SUPERVISOR_COPY.inProgress}</span>
+                      <span className="tabular-nums">{view.handling.length}</span>
+                    </div>
+                    {view.handling.map((entry) => {
+                      const ref = entry.sessionRef;
+                      const session = ref ? snapshot.sessions.find((s) => s.sessionRef === ref) : undefined;
+                      const title = session?.title ?? entry.summary;
+                      return (
+                        <div
+                          key={entry.id}
+                          data-testid="handling-row"
+                          className="flex items-center gap-2.5 rounded-[10px] border border-border bg-card px-3 py-2.5"
+                        >
+                          <StatusGlyph state="working" />
                           <button
                             type="button"
-                            aria-label={`Stop ${session?.title ?? entry.summary}`}
-                            onClick={() => void report(actions.stop(ref))}
-                            className="inline-flex h-7 shrink-0 items-center rounded-md bg-secondary px-3 text-xs font-semibold text-foreground hover:bg-accent"
+                            onClick={() => {
+                              if (ref) setSelectedRef(ref);
+                            }}
+                            className="min-w-0 flex-1 text-left"
                           >
-                            Stop
+                            <span className={cn("block truncate font-medium text-foreground", PRIMARY)}>
+                              {title}
+                              {session?.hostLabel ? ` · ${session.hostLabel}` : ""}
+                            </span>
+                            <span className={cn("block truncate text-muted-foreground", SECONDARY)}>{entry.summary}</span>
                           </button>
-                        ) : null}
-                      </div>
-                    );
-                  })}
-                </section>
-              ) : null}
+                          {ref ? <StopControl title={title} onStop={() => actions.stop(ref)} feedback={feedback} /> : null}
+                        </div>
+                      );
+                    })}
+                  </section>
+                ) : null}
 
-              {prView ? <PrSection view={prView} actions={actions} /> : null}
+                {prView ? <PrSection view={prView} actions={actions} /> : null}
+
+                {foldRight ? (
+                  <div data-testid="supervisor-folded-side" className="flex flex-col gap-4 border-t border-border pt-4">
+                    {sideSections}
+                  </div>
+                ) : null}
+              </div>
+              <div className="shrink-0 border-t border-border px-5 py-3">
+                <Composer
+                  sessions={mentions}
+                  voiceConversation={voiceConversation}
+                  onSend={async (text, refs) => toComposerResult(await actions.converse(text, refs))}
+                />
+              </div>
             </div>
 
-            <aside className="flex w-[368px] shrink-0 flex-col gap-4 overflow-y-auto bg-worktree-sidebar px-4 py-4 scrollbar-sleek">
-              <section aria-label="Done automatically" className="flex flex-col gap-2">
-                <div className="flex items-center justify-between px-0.5 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
-                  <span>Done automatically · today</span>
-                  <span className="tabular-nums">{view.log.total}</span>
-                </div>
-                {view.log.all.length === 0 ? (
-                  <p className="rounded-[9px] bg-card px-3 py-3 text-xs text-muted-foreground">
-                    Nothing handled automatically today.
-                  </p>
-                ) : (
-                  <ul className="flex flex-col gap-2">
-                    {view.log.all.slice(0, 6).map((entry) => (
-                      <li
-                        key={entry.id}
-                        data-testid="action-log-line"
-                        className="flex flex-col gap-1 rounded-[9px] bg-card px-3 py-2"
-                      >
-                        <div className="flex items-center gap-1.5 text-[12.5px] text-foreground">
-                          <StatusGlyph state="done" className="size-3.5" />
-                          <span className="min-w-0 flex-1 truncate">
-                            {entry.summary}
-                            {entry.unverified ? (
-                              <span className="ml-1.5 rounded bg-muted px-1 py-0.5 text-[10px] text-muted-foreground">
-                                Unverified
-                              </span>
-                            ) : null}
-                          </span>
-                          <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
-                            {localTimeLabel(entry.createdAtMs)}
-                          </span>
-                        </div>
-                        <p className="text-[11.5px] leading-snug text-muted-foreground">{entry.basis}</p>
-                        {entry.undoable ? (
-                          <div className="pt-0.5">
-                            <button
-                              type="button"
-                              aria-label={`Undo: ${entry.summary}`}
-                              onClick={() => void report(actions.undo(entry.id))}
-                              className="inline-flex h-[22px] items-center rounded-[5px] bg-primary/15 px-2 text-[11.5px] font-semibold text-status-working hover:bg-primary/25"
-                            >
-                              Undo
-                            </button>
-                          </div>
-                        ) : null}
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </section>
-
-              <section aria-label="Rules" className="flex flex-col gap-2">
-                <div className="flex items-center justify-between px-0.5 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
-                  <span>Rules</span>
-                  <span className="tabular-nums">{rulesOnCount} on</span>
-                </div>
-                <SupervisorRulesList
-                  rules={snapshot.rules}
-                  onChangeRule={(instruction) => actions.converse(instruction, [])}
-                />
-              </section>
-
-              {projectMemory ? <ProjectMemorySwitches actions={projectMemory} /> : null}
-            </aside>
+            {foldRight ? null : (
+              <aside
+                data-testid="supervisor-side-column"
+                className="flex w-[368px] shrink-0 flex-col gap-4 overflow-y-auto bg-worktree-sidebar px-4 py-4 scrollbar-sleek"
+              >
+                {sideSections}
+              </aside>
+            )}
           </div>
         )}
       </section>

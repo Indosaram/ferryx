@@ -92,9 +92,9 @@ describe('macOS parsers', () => {
 
 describe('linux /proc parsers', () => {
   test('stat counts fields after the last paren, so a comm with spaces and parens parses', () => {
-    const fields = ['S', '1', '4242', '4242', '0', '-1', '4194560', '100', '0', '0', '0', '250', '75', '0', '0', '20', '0', '9', '0'];
+    const fields = ['S', '1', '4242', '4242', '0', '-1', '4194560', '100', '0', '0', '0', '250', '75', '7', '5', '20', '0', '9', '0'];
     const stat = `4243 (ferryx (daemon) x) ${fields.join(' ')} 12345 6789`;
-    expect(parseProcStat(stat)).toEqual({ ppid: 1, utimeTicks: 250, stimeTicks: 75, threads: 9 });
+    expect(parseProcStat(stat)).toEqual({ ppid: 1, utimeTicks: 250, stimeTicks: 75, childTicks: 12, threads: 9 });
     expect(parseProcStat('4243 (short) S 1')).toBeNull();
     expect(parseProcStat('no paren')).toBeNull();
   });

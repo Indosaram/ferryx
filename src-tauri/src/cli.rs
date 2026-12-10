@@ -5810,17 +5810,29 @@ pub fn run_rd_bridge_cli() -> i32 {
     }
 }
 
+/// Stack of every daemon runtime thread (async workers and the blocking pool). Tokio's 2 MiB
+/// default overflowed on Windows in an unoptimized build: a GUI's SupervisorRead polled on a
+/// client connection runs `handle_client_on_transport` (a 1,413,464-byte poll frame there) and
+/// then the supervisor panel's fleet observation down to the session snapshot, about 2.05 MiB in
+/// all, so the daemon died with STATUS_STACK_OVERFLOW and took every PTY with it (survival gate
+/// run 20261210t010626z, three crash dumps with the same chain). The reservation is virtual; only
+/// touched pages are committed.
+const DAEMON_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
+
 /// Blocking-pool ceiling of the daemon runtime (tokio's default is 512). Mostly short disk, git
 /// and keeper calls. The cap is shared with `block_in_place`, which hands its worker off through the
-/// same pool. When more than 64 jobs are stalled at once (for example keeper calls waiting out
-/// their ~60 s permit and verb deadlines), further blocking work queues until a slot frees.
+/// same pool. It does not leave room for every job to hang at once: when more than 64 jobs are
+/// stalled together (for example keeper-bound calls waiting out their ~30 s permit plus ~30 s verb
+/// deadlines), further blocking work queues for up to those deadlines until a slot frees.
 const DAEMON_MAX_BLOCKING_THREADS: usize = 64;
 
 /// The daemon's runtime: [`crate::runtime_worker_threads`] async workers instead of one per core,
-/// and a blocking pool of [`DAEMON_MAX_BLOCKING_THREADS`] whose idle threads exit after 10 s.
+/// [`DAEMON_WORKER_STACK_BYTES`] thread stacks, and a blocking pool of
+/// [`DAEMON_MAX_BLOCKING_THREADS`] whose idle threads exit after 10 s.
 fn daemon_runtime() -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(crate::runtime_worker_threads())
+        .thread_stack_size(DAEMON_WORKER_STACK_BYTES)
         .max_blocking_threads(DAEMON_MAX_BLOCKING_THREADS)
         .thread_keep_alive(std::time::Duration::from_secs(10))
         .enable_all()
@@ -6749,9 +6761,11 @@ mod tests {
         let runtime = daemon_runtime().expect("daemon runtime");
         assert_eq!(runtime.metrics().num_workers(), crate::runtime_worker_threads());
 
-        // Given: one more hung run_blocking job than the pool has threads. Each job reports, on
-        // entry, whether the release had already been sent.
-        let (started_tx, started_rx) = std::sync::mpsc::channel::<bool>();
+        // Given: one more hung blocking job than the pool has threads, all spawned before any is
+        // awaited (spawn_blocking enqueues and starts a thread synchronously, unlike a lazily
+        // polled run_blocking future). Each job reports, on entry, its thread and whether the
+        // release had already been sent.
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<(std::thread::ThreadId, bool)>();
         let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
         // A failed assertion must still free the jobs: dropping the runtime waits for every
         // blocking job, so without this the test would hang instead of failing. Declared after
@@ -6765,50 +6779,55 @@ mod tests {
             }
         }
         let _release_on_unwind = ReleaseOnDrop(Arc::clone(&release));
-        let jobs: Vec<_> = (0..=DAEMON_MAX_BLOCKING_THREADS)
-            .map(|_| {
-                let started_tx = started_tx.clone();
-                let release = Arc::clone(&release);
-                runtime.spawn(crate::ipc::run_blocking(move || {
-                    let (released, wake) = &*release;
-                    let mut released = released.lock().unwrap();
-                    started_tx.send(*released).expect("test is waiting for starts");
-                    while !*released {
-                        released = wake.wait(released).unwrap();
-                    }
-                    Ok(())
-                }))
-            })
-            .collect();
+        let jobs: Vec<_> = {
+            let _entered = runtime.enter();
+            (0..=DAEMON_MAX_BLOCKING_THREADS)
+                .map(|_| {
+                    let started_tx = started_tx.clone();
+                    let release = Arc::clone(&release);
+                    tokio::task::spawn_blocking(move || {
+                        let (released, wake) = &*release;
+                        let mut released = released.lock().unwrap();
+                        started_tx
+                            .send((std::thread::current().id(), *released))
+                            .expect("test is waiting for starts");
+                        while !*released {
+                            released = wake.wait(released).unwrap();
+                        }
+                    })
+                })
+                .collect()
+        };
         // Then: a full pool of them runs at once, all before the release.
+        let mut threads = std::collections::HashSet::new();
         for started in 0..DAEMON_MAX_BLOCKING_THREADS {
-            let saw_release = started_rx
+            let (thread, saw_release) = started_rx
                 .recv_timeout(std::time::Duration::from_secs(10))
                 .unwrap_or_else(|_| panic!("only {started} hung blocking jobs started"));
             assert!(!saw_release, "job {started} started after a release that was never sent");
+            threads.insert(thread);
         }
-        // With every slot taken the job past the cap stays queued. Without the cap it would start
-        // and report within this window; with it nothing can arrive, so the wait always runs out.
-        assert!(
-            started_rx.recv_timeout(std::time::Duration::from_secs(2)).is_err(),
-            "job {} started while every blocking slot was taken: the cap is not enforced",
-            DAEMON_MAX_BLOCKING_THREADS + 1
-        );
         let (released, wake) = &*release;
         *released.lock().unwrap() = true;
         wake.notify_all();
-        // And the job past the cap starts once the release frees a slot.
-        let last_saw_release = started_rx
+        // And the job past the cap starts only once the release frees a slot, on that slot's
+        // thread: with the cap gone it gets a thread of its own at spawn time and starts at once.
+        let (last_thread, last_saw_release) = started_rx
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("the job past the cap ran after a slot was freed");
         assert!(
             last_saw_release,
-            "job {} started before any slot was freed",
+            "job {} started before any slot was freed: the cap is not enforced",
+            DAEMON_MAX_BLOCKING_THREADS + 1
+        );
+        assert!(
+            threads.contains(&last_thread),
+            "job {} ran on a thread beyond the cap",
             DAEMON_MAX_BLOCKING_THREADS + 1
         );
         runtime.block_on(async {
             for job in jobs {
-                job.await.unwrap().expect("released job finishes");
+                job.await.expect("released job finishes");
             }
         });
     }

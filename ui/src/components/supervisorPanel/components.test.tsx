@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { panelSnapshotFixture } from '../../lib/supervisorPanel/fixtures';
@@ -28,17 +28,67 @@ function cardProps(overrides: Partial<DecisionCardProps> = {}): DecisionCardProp
 }
 
 describe('DecisionCard', () => {
-  it('puts the recommended option first and primary', () => {
+  it("keeps the prompt's own order and numbers, and marks the recommended option primary", () => {
     const onAnswer = vi.fn();
     render(<DecisionCard {...cardProps({ onAnswer })} />);
 
     const buttons = screen.getAllByRole('button').filter((b) => b.hasAttribute('data-primary'));
-    expect(buttons.map((b) => b.textContent)).toEqual(['Revert the physics change', 'Keep trying', 'Stop']);
-    expect(buttons[0]).toHaveAttribute('data-primary', 'true');
-    expect(buttons.slice(1).every((b) => b.getAttribute('data-primary') === 'false')).toBe(true);
+    expect(buttons.map((b) => b.textContent)).toEqual(['1Keep trying', '2Revert the physics change', '3Stop']);
+    expect(buttons.map((b) => b.getAttribute('data-primary'))).toEqual(['false', 'true', 'false']);
+    // The number is decoration: the accessible name is the option itself.
+    expect(screen.getByRole('button', { name: 'Revert the physics change' })).toBe(buttons[1]);
+    expect(screen.getByText(/Recommended: 2\./)).toBeInTheDocument();
 
-    fireEvent.click(buttons[0]);
+    fireEvent.click(buttons[1]);
     expect(onAnswer).toHaveBeenCalledWith(1);
+  });
+
+  it('answers from the keyboard only while the card itself has focus', () => {
+    const onAnswer = vi.fn();
+    render(<DecisionCard {...cardProps({ onAnswer })} />);
+    fireEvent.keyDown(window, { key: 'Enter' });
+    fireEvent.keyDown(document.body, { key: '3' });
+    expect(onAnswer).not.toHaveBeenCalled();
+
+    const card = screen.getByRole('article', { name: 'Decision for Roblox build' });
+    card.focus();
+    fireEvent.keyDown(card, { key: 'Enter' });
+    expect(onAnswer).toHaveBeenLastCalledWith(1);
+    fireEvent.keyDown(card, { key: '3' });
+    expect(onAnswer).toHaveBeenLastCalledWith(2);
+    fireEvent.keyDown(card, { key: 'Backspace', metaKey: true });
+    fireEvent.keyDown(card, { key: '9' });
+    expect(onAnswer).toHaveBeenCalledTimes(2);
+  });
+
+  it('shows a held answer with Cancel and Send now, and Escape cancels it', () => {
+    const onCancelQueued = vi.fn();
+    const onSendQueuedNow = vi.fn();
+    render(
+      <DecisionCard
+        {...cardProps({ queued: { index: 1, label: 'Revert the physics change', secondsLeft: 3 }, onCancelQueued, onSendQueuedNow })}
+      />,
+    );
+    expect(screen.getByTestId('decision-queued')).toHaveTextContent('Sending 2. Revert the physics change in 3s');
+    expect(screen.queryAllByRole('button').filter((b) => b.hasAttribute('data-primary'))).toHaveLength(0);
+    fireEvent.click(screen.getByRole('button', { name: 'Send now' }));
+    expect(onSendQueuedNow).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(screen.getByRole('article'), { key: 'Escape' });
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(onCancelQueued).toHaveBeenCalledTimes(2);
+  });
+
+  it('shows the whole command on press, for touch screens without tooltips', () => {
+    const command = 'git push --force-with-lease origin feature/a-very-long-branch-name-that-will-not-fit';
+    render(<DecisionCard {...cardProps({ command, touch: true })} />);
+    const toggle = screen.getByRole('button', { name: 'Show the full command' });
+    expect(toggle).toHaveClass('truncate');
+    fireEvent.click(toggle);
+    const expanded = screen.getByRole('button', { name: 'Collapse the command' });
+    expect(expanded).toHaveAttribute('aria-expanded', 'true');
+    expect(expanded).toHaveClass('whitespace-pre-wrap');
+    expect(expanded).toHaveTextContent(command);
+    expect(screen.getByRole('button', { name: 'Copy the command' })).toBeInTheDocument();
   });
 
   it('is not rendered without a recommendation', () => {
@@ -66,11 +116,32 @@ describe('DecisionCard', () => {
 });
 
 describe('HandlingRow', () => {
-  it('names its Stop button and calls the stop handler', () => {
-    const onStop = vi.fn();
+  it('names its Stop button and holds the stop with Cancel before calling the handler', async () => {
+    const onStop = vi.fn(async () => ({ ok: true }) as const);
     render(<HandlingRow title="Windows tests" detail="Proxy 502" onOpen={vi.fn()} onStop={onStop} />);
     fireEvent.click(screen.getByRole('button', { name: 'Stop Windows tests' }));
-    expect(onStop).toHaveBeenCalledTimes(1);
+    expect(onStop).not.toHaveBeenCalled();
+    expect(screen.getByTestId('stop-countdown')).toHaveTextContent('Stopping in 3s');
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel stopping Windows tests' }));
+    expect(onStop).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Stop Windows tests' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Stop Windows tests now' }));
+    await waitFor(() => expect(onStop).toHaveBeenCalledTimes(1));
+  });
+
+  it('runs the held stop by itself when the countdown ends', () => {
+    vi.useFakeTimers();
+    try {
+      const onStop = vi.fn(async () => ({ ok: true }) as const);
+      render(<HandlingRow title="Windows tests" detail="Proxy 502" onOpen={vi.fn()} onStop={onStop} />);
+      fireEvent.click(screen.getByRole('button', { name: 'Stop Windows tests' }));
+      act(() => {
+        vi.advanceTimersByTime(3100);
+      });
+      expect(onStop).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -249,12 +320,14 @@ describe('PanelSurface', () => {
     expect(document.querySelectorAll('[data-testid="session-row"] [data-glyph="done"]')).toHaveLength(0);
   });
 
-  it('summarises what is stuck on top and opens the session from its line', () => {
+  it('summarises only silent sessions on top (Needs you already lists the rest) and opens one from its line', () => {
     const openSession = vi.fn();
     const actions = { ...(inert as object), openSession } as never;
-    render(<PanelSurface snapshot={{ ...panelSnapshotFixture, decisions: [] }} actions={actions} nowMs={NOW} />);
+    // Without its live handling the Windows run is a plain working row whose screen went silent.
+    render(<PanelSurface snapshot={{ ...panelSnapshotFixture, decisions: [], handling: [] }} actions={actions} nowMs={NOW} />);
     const lines = within(screen.getByTestId('supervisor-blockers')).getAllByTestId('blocker-line');
-    expect(lines.map((line) => line.getAttribute('data-kind'))).toEqual(['waiting', 'waiting']);
+    expect(lines.length).toBeGreaterThan(0);
+    expect(lines.every((line) => line.getAttribute('data-kind') === 'stalled')).toBe(true);
     fireEvent.click(lines[0]);
     expect(openSession).toHaveBeenCalledTimes(1);
   });
@@ -329,7 +402,9 @@ describe('PanelSurface', () => {
 
   it('labels log times in local time, not UTC', () => {
     const ms = new Date(2026, 10, 2, 9, 5).getTime();
-    expect(localTimeLabel(ms)).toBe('09:05');
+    // The owner's own locale and hour cycle decide the shape; the local hour is what counts.
+    expect(localTimeLabel(ms)).toBe(new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' }).format(new Date(ms)));
+    expect(localTimeLabel(ms)).toMatch(/9.*05/);
   });
 });
 
