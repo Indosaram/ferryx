@@ -381,7 +381,7 @@ mod tests {
             .unwrap();
         let prompt = &model.prompts()[0];
         let attested = bundle.attested_refs();
-        assert_eq!(attested.len(), 4);
+        assert_eq!(attested.len(), 3);
         for reference in &attested {
             assert!(
                 prompt.contains(&format!("ref={reference} attested ")),
@@ -389,6 +389,7 @@ mod tests {
             );
         }
         assert!(prompt.contains(&format!("ref={CLAIM_REF} unattested ")));
+        assert!(prompt.contains("ref=screen:rev7 unattested "), "screen text is never evidence");
         assert!(!prompt.contains(&format!("ref={CLAIM_REF} attested ")));
         assert!(prompt.starts_with(&format!("<{OWNERSHIP_TAG}>")));
         assert!(prompt.contains("- id=r1 status=met"));

@@ -1,7 +1,7 @@
 id = "claude"
 display_name = "Claude Code"
 homepage = "https://www.anthropic.com/claude-code"
-version = "2026.08.27.1"
+version = "2026.12.10.1"
 min_engine_version = 1
 aliases = ["claude-code"]
 
@@ -34,6 +34,26 @@ priority = 980
 region = "whole_recent"
 visible_blocker = true
 contains = ["run a dynamic workflow?", "esc to cancel"]
+
+# The folder-trust dialog Claude Code draws before anything else in a folder it has not been
+# told to trust. Until it is answered no hook runs and the screen matches no other rule, so the
+# quiet timer would call the pane idle and a supervisor would type its brief into the menu.
+# Two generations: 2.1.x ("Quick safety check: ... ❯ No, exit / Yes, I trust this folder",
+# fixtures/screens/claude/trust.screen) and 1.x ("Do you trust the files in this folder? ...
+# 1. Yes, proceed / 2. No, exit", trust-legacy.screen). Both name Claude Code and end in the
+# "enter to confirm" hint, which keeps copilot's "Do you trust the files in this folder?"
+# (numbered "1. Yes", "Confirm with number keys") out.
+[[rules]]
+id = "trust_folder_blocked"
+state = "blocked"
+priority = 990
+region = "whole_recent"
+visible_blocker = true
+contains = ["enter to confirm", "no, exit"]
+any = [
+  { contains = ["quick safety check", "yes, i trust this folder"] },
+  { contains = ["do you trust the files in this folder?", "claude code"] },
+]
 
 [[rules]]
 id = "btw_overlay_working"

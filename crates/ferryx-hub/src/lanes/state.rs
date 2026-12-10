@@ -384,6 +384,26 @@ pub(crate) async fn transition_in(
     Ok(true)
 }
 
+/// Moves `key` to `working` inside the caller's write transaction when the lane is `queued`,
+/// `blocked` or `not_done` (a run started on it); a lane already working, or one whose status a
+/// start does not move (a claim under review, an ended lane), is left as it is. Errors only on
+/// storage failure or a missing lane.
+pub(crate) async fn project_working_in(
+    conn: &mut SqliteConnection,
+    key: &str,
+    reason: &str,
+) -> Result<(), LaneTransitionError> {
+    let Some(current) = status_of_in(conn, key).await? else {
+        return Err(LaneTransitionError::LaneNotFound(key.to_owned()));
+    };
+    if matches!(current, LaneStatus::Queued | LaneStatus::Blocked | LaneStatus::NotDone)
+        && LaneStatus::Working.allowed_from(Some(reason)).contains(&current)
+    {
+        transition_in(conn, key, LaneStatus::Working, Some(reason)).await?;
+    }
+    Ok(())
+}
+
 async fn illegal(
     pool: &SqlitePool,
     key: &str,
