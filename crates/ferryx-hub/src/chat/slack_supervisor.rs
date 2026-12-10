@@ -4013,4 +4013,157 @@ mod tests {
         assert!(shown.contains(&format!("refused ({})", refused.code)), "{shown}");
         assert_eq!(goal_of(&pool, &goal_id).await.unwrap().unwrap().revision, 2);
     }
+
+    async fn unanswered(pool: &SqlitePool) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM owner_answer_obligations WHERE answered_at IS NULL")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// The owner's message the supervisor owns but whose thread cannot be bound gets the bind
+    /// failure in its own thread; neither the engine nor the legacy persona answers it.
+    #[tokio::test]
+    async fn an_unbindable_owner_thread_gets_the_failure_in_its_thread() {
+        let (pool, _, _) = owner_pool().await;
+        sqlx::query(
+            "CREATE TRIGGER refuse_binding BEFORE INSERT ON supervisor_channel_bindings
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let config = slack_config(false);
+        let fake = FakeConversation::new(&pool, true, "On it.");
+        let admitted = admit(&config, &mention("UOWNER", "CNOBIND", "7931.000001", WORK), "UBOT", false)
+            .expect("owner mention");
+        assert!(matches!(route_owner(&pool, &admitted).await, SlackRoute::BindFailed { .. }));
+        assert_eq!(route(&pool, &admitted).await, None);
+        let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
+        let shown = with_test_api(base, "xoxb-test".into(), async {
+            try_handle(&config, &pool, &admitted, WORK, None, fake.as_ref()).await
+        })
+        .await;
+        assert_eq!(shown.as_deref(), Some(BIND_FAILED_NOTICE));
+        assert_eq!(fake.turns(), 0, "the engine never saw it");
+        assert_eq!(goals(&pool).await, 0);
+        let replies = posted(&calls);
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        assert_eq!(replies[0]["channel"], "CNOBIND");
+        assert_eq!(replies[0]["thread_ts"], "7931.000001");
+        assert_eq!(unanswered(&pool).await, 0, "the failure answered the owner");
+    }
+
+    /// Cataly's stop gate: a lead turn that settles without an answer is continued once with
+    /// the open request, and the request counts that continuation.
+    #[tokio::test]
+    async fn an_unanswered_lead_turn_is_continued_once_with_the_open_request() {
+        let (pool, _, _) = owner_pool().await;
+        let config = slack_config(false);
+        let fake = FakeConversation::new(&pool, false, "");
+        let conversation: Arc<dyn SupervisorConversation> = fake.clone();
+        let admitted = admit(&config, &dm("UOWNER", "D17", "7117.000001", "what is running?"), "UBOT", false)
+            .expect("the owner DM is admitted");
+        let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
+        let handled = with_test_api(base, "xoxb-test".into(), async {
+            TEST_CONVERSATION
+                .scope(conversation, async { handle(&config, &pool, admitted.clone()).await })
+                .await
+        })
+        .await;
+        assert!(handled);
+        assert_eq!(fake.turns(), 2, "the owner turn and one continuation");
+        assert!(fake.messages()[1].contains("what is running?"), "{:?}", fake.messages());
+        assert!(posted(&calls).is_empty(), "{:?}", posted(&calls));
+        let (continuations, status): (i64, String) = sqlx::query_as(
+            "SELECT continuations, turn_status FROM owner_answer_obligations",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(continuations, 1);
+        assert_eq!(status, crate::supervisor::obligations::UNANSWERED);
+        assert_eq!(unanswered(&pool).await, 1, "nothing answered it yet");
+    }
+
+    /// The owner's message a profile routes to a lane pane keeps that routing, and once the
+    /// unified intake is open it gets a read receipt, an obligation and an answer in its thread.
+    #[tokio::test]
+    async fn an_owner_message_routed_to_a_lane_is_acknowledged_and_answered() {
+        let (pool, _, _) = owner_pool().await;
+        let frame = json!({"payload": {"team_id": "T1", "event": {
+            "type": "message", "team": "T1", "user": "UOWNER", "channel": "CLANE",
+            "ts": "7941.000001", "text": "run the tests"}}});
+        let inbound = |user: &str| super::super::router::Inbound {
+            platform: "slack".into(),
+            guild_id: None,
+            channel_id: "CLANE".into(),
+            thread_id: None,
+            user_id: user.into(),
+            text: "run the tests".into(),
+            parent_chat_id: None,
+            reply_to_message_id: None,
+            event_id: None,
+        };
+        let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
+        let (stranger, failed) = with_test_api(base, "xoxb-test".into(), async {
+            let stranger = begin_lane_message(&pool, &frame, &inbound("UOTHER"), "lane-1").await;
+            let lane = begin_lane_message(&pool, &frame, &inbound("UOWNER"), "lane-1")
+                .await
+                .expect("the owner's lane message");
+            assert_eq!(unanswered(&pool).await, 1, "an obligation is open while it is routed");
+            finish_lane_message(&pool, &lane, Some("pane gone")).await;
+            (stranger.is_none(), unanswered(&pool).await)
+        })
+        .await;
+        assert!(stranger, "another author gets nothing");
+        assert_eq!(failed, 0, "the answer settled the obligation");
+        let replies = posted(&calls);
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        assert_eq!(replies[0]["thread_ts"], "7941.000001");
+        assert!(replies[0]["text"].as_str().unwrap().contains("pane gone"), "{replies:?}");
+        let reactions: Vec<String> = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(method, _)| method == "reactions.add")
+            .filter_map(|(_, body)| body["name"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(reactions, ["eyes", "x"]);
+
+        // Before a cutover the lane routing stays exactly as it was.
+        crate::supervisor::cutover::note_import(&pool).await.unwrap();
+        assert!(begin_lane_message(&pool, &frame, &inbound("UOWNER"), "lane-1").await.is_none());
+    }
+
+    /// Before a cutover the dashboard chat keeps the legacy session turn.
+    #[tokio::test]
+    async fn before_cutover_the_dashboard_chat_keeps_the_legacy_turn() {
+        let (pool, _, _) = owner_pool().await;
+        crate::supervisor::cutover::note_import(&pool).await.unwrap();
+        let key = crate::chat::session::SessionKey::new("slack", "C1", None, "UOWNER");
+        assert_eq!(try_dashboard(&pool, &key, "status?").await, None);
+        assert_eq!(unanswered(&pool).await, 0);
+    }
+
+    /// After a cutover the dashboard chat is a supervisor turn with an obligation, answered
+    /// into the session transcript.
+    #[tokio::test]
+    async fn after_cutover_the_dashboard_chat_is_a_supervisor_turn() {
+        let (pool, _, _) = owner_pool().await;
+        let fake = FakeConversation::new(&pool, false, "Two goals are running.");
+        let conversation: Arc<dyn SupervisorConversation> = fake.clone();
+        let key = crate::chat::session::SessionKey::new("web", "dash", None, "UOWNER");
+        let reply = TEST_CONVERSATION
+            .scope(conversation, async { try_dashboard(&pool, &key, "status?").await })
+            .await;
+        assert_eq!(reply.as_deref(), Some("Two goals are running."));
+        assert_eq!(fake.turns(), 1);
+        assert_eq!(unanswered(&pool).await, 0, "the transcript reply answered the owner");
+        let adapter: String = sqlx::query_scalar("SELECT adapter FROM owner_answer_obligations")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(adapter, ChannelProvider::Desktop.as_str());
+    }
 }
