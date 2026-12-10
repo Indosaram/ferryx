@@ -17,10 +17,10 @@ use ferryx_rd_net::{
 };
 use ferryx_rd_proto::{
     AudioFragment, BitrateAdjust, Capabilities, ClipboardSyncDirection, ClipboardSyncOrigin,
-    ClipboardSyncUpdate, ControlMessage, CursorUpdate, FrameChunk, FrameHeader, Handshake,
-    HostDisplay, HostPolicy, InputEvent, PacketHeader, PacketType, PairingGrant, PairingReject,
-    PairingRejectReason, PairingRequest, StreamOptionsActive, StreamOptionsRequest, WireCodec,
-    PROTOCOL_VERSION,
+    ClipboardSyncUpdate, ControlMessage, CursorUpdate, DisplayModeList, DisplayModeRequest,
+    DisplayModeResult, FrameChunk, FrameHeader, Handshake, HostDisplay, HostPolicy, InputEvent,
+    PacketHeader, PacketType, PairingGrant, PairingReject, PairingRejectReason, PairingRequest,
+    StreamOptionsActive, StreamOptionsRequest, WireCodec, PROTOCOL_VERSION,
 };
 use rand::{rngs::OsRng, RngCore};
 use thiserror::Error;
@@ -96,6 +96,7 @@ impl SessionConfig {
             | Capabilities::UDP_INPUT
             | Capabilities::CURSOR_SHAPE
             | Capabilities::DIRECT_PATH
+            | Capabilities::DISPLAY_MODE
     }
 
     pub fn direct(host: impl Into<String>, client_name: impl Into<String>) -> Self {
@@ -126,6 +127,10 @@ pub struct StreamState {
     pub displays: Vec<HostDisplay>,
     pub policy: Option<HostPolicy>,
     pub last_reject: Option<String>,
+    /// The latest `DisplayModeList` per display index, from hosts that can switch modes.
+    pub display_modes: Vec<DisplayModeList>,
+    /// The host's answer to the latest display mode request.
+    pub display_mode_result: Option<DisplayModeResult>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1272,6 +1277,11 @@ impl ClientSession {
         options: StreamOptionsRequest,
     ) -> Result<(), SessionError> {
         self.send_control(ControlMessage::StreamOptionsRequest(options))
+    }
+
+    /// Asks the host to switch a display's mode; [`ferryx_rd_proto::DisplayMode::RESTORE`] puts its original back.
+    pub fn request_display_mode(&self, request: DisplayModeRequest) -> Result<(), SessionError> {
+        self.send_control(ControlMessage::DisplayModeRequest(request))
     }
 
     /// Cached host cursor image announced over the reliable control stream.
@@ -2618,6 +2628,20 @@ impl ClientSession {
                         Ok(SessionEvent::StreamConfig(
                             ControlMessage::StreamOptionsActive(active),
                         ))
+                    }
+                    ControlMessage::DisplayModeList(list) => {
+                        let modes = &mut state.stream_state.display_modes;
+                        match modes.iter_mut().find(|m| m.display_index == list.display_index) {
+                            Some(slot) => *slot = list.clone(),
+                            None => modes.push(list.clone()),
+                        }
+                        Ok(SessionEvent::StreamConfig(ControlMessage::DisplayModeList(list)))
+                    }
+                    ControlMessage::DisplayModeResult(result) => {
+                        state.stream_state.display_mode_result = Some(result.clone());
+                        Ok(SessionEvent::StreamConfig(ControlMessage::DisplayModeResult(
+                            result,
+                        )))
                     }
                     ControlMessage::HostDisplayList(list) => {
                         state.stream_state.displays = list.displays.clone();

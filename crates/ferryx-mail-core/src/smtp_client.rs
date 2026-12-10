@@ -198,6 +198,38 @@ pub fn send_email(
     attachments: &[ComposeAttachment],
     calendar_alternative: Option<&CalendarAlternativePart>,
 ) -> Result<(), AppError> {
+    send_email_returning_message(
+        smtp_host, smtp_port, encryption, username, password, use_xoauth2, from, to, cc, bcc,
+        subject, body_text, body_html, in_reply_to, references, read_receipt_to, attachments,
+        calendar_alternative,
+    )
+    .map(|_| ())
+}
+
+/// [`send_email`], returning the exact RFC 5322 bytes the server accepted (no
+/// `Bcc` header) so the caller can APPEND the same message to the Sent folder
+/// of providers that do not file sent mail themselves.
+#[allow(clippy::too_many_arguments)]
+pub fn send_email_returning_message(
+    smtp_host: &str,
+    smtp_port: u16,
+    encryption: &Encryption,
+    username: &str,
+    password: &str,
+    use_xoauth2: bool,
+    from: &str,
+    to: &[String],
+    cc: &[String],
+    bcc: &[String],
+    subject: &str,
+    body_text: Option<&str>,
+    body_html: Option<&str>,
+    in_reply_to: Option<&str>,
+    references: Option<&str>,
+    read_receipt_to: Option<&str>,
+    attachments: &[ComposeAttachment],
+    calendar_alternative: Option<&CalendarAlternativePart>,
+) -> Result<Vec<u8>, AppError> {
     let from_mailbox: Mailbox = from
         .parse()
         .map_err(|e: lettre::address::AddressError| AppError::Validation(e.to_string()))?;
@@ -282,8 +314,9 @@ pub fn send_email(
                 AppError::Auth(error.to_string())
             }
         })?;
-    connection.0.send(message.envelope(), &message.formatted())
-        .map(|_| ())
+    let formatted = message.formatted();
+    connection.0.send(message.envelope(), &formatted)
+        .map(|_| formatted)
         .map_err(|error| {
             if error.is_permanent() || error.is_client() {
                 AppError::Validation(error.to_string())

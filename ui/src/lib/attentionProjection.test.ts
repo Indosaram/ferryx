@@ -11,7 +11,7 @@ describe("unified attention projection", () => {
     const items = selectUnifiedInboxItems({ snapshot: panelSnapshotFixture });
     expect(items).toHaveLength(2);
     expect(items.every((item) => item.decision !== null)).toBe(true);
-    expect(selectUnifiedAttentionCounts(items)).toEqual({ inboxCount: 2, worktreesBadge: 2, dockBadge: 2, supervisorDecisionCount: 2 });
+    expect(selectUnifiedAttentionCounts(items)).toEqual({ inboxCount: 2, worktreesBadge: 2, dockBadge: 2, supervisorDecisionCount: 2, supervisorNeedsYouCount: 2 });
   });
 
   it("retains prompt dismissal watermarks across repeated frames but admits a new prompt", () => {

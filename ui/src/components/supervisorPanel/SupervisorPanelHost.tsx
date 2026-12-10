@@ -59,6 +59,8 @@ export type SupervisorPanelHostProps = {
   trafficLightClearancePx?: number;
 };
 
+const READ_ERROR = "Couldn't read the supervisor.";
+
 async function adoptResult(call: Promise<SupervisorCallResult>): Promise<LeaseAdoptResult> {
   const result = await call;
   return result.kind === 'ok' ? { kind: 'ok' } : { kind: 'error', message: result.message };
@@ -93,6 +95,11 @@ export function SupervisorPanelHost({
   const [prLane, setPrLane] = useState<PrLane | null>(null);
   const [worktrees, setWorktrees] = useState<readonly WorktreeOnBranch[]>([]);
   const [tick, setTick] = useState(() => now());
+  // When the panel last heard from the supervisor, and whether the last read failed.
+  const [heardAtMs, setHeardAtMs] = useState<number | null>(null);
+  const [readError, setReadError] = useState<string | null>(null);
+  const nowRef = useRef(now);
+  nowRef.current = now;
   const loadRef = useRef(load);
   loadRef.current = load;
   const reloadSeq = useRef(0);
@@ -112,7 +119,10 @@ export function SupervisorPanelHost({
         return;
       }
       if (!loaded) early.push(event);
-      else setSnapshot((current) => (current ? applyPanelEvent(current, event) : current));
+      else {
+        setSnapshot((current) => (current ? applyPanelEvent(current, event) : current));
+        setHeardAtMs(nowRef.current());
+      }
     })
       .then((dispose) => {
         if (disposed) dispose();
@@ -121,7 +131,19 @@ export function SupervisorPanelHost({
       .catch(() => undefined);
 
     load()
-      .catch(() => emptyPanelSnapshot())
+      .then(
+        (initial) => {
+          if (!disposed) {
+            setReadError(null);
+            setHeardAtMs(nowRef.current());
+          }
+          return initial;
+        },
+        () => {
+          if (!disposed) setReadError(READ_ERROR);
+          return emptyPanelSnapshot();
+        },
+      )
       .then((initial) => {
         if (disposed) return;
         loaded = true;
@@ -206,9 +228,14 @@ export function SupervisorPanelHost({
     const seq = (reloadSeq.current += 1);
     loadRef.current().then(
       (next) => {
-        if (reloadSeq.current === seq) setSnapshot(next);
+        if (reloadSeq.current !== seq) return;
+        setSnapshot(next);
+        setReadError(null);
+        setHeardAtMs(nowRef.current());
       },
-      () => undefined,
+      () => {
+        if (reloadSeq.current === seq) setReadError(READ_ERROR);
+      },
     );
     refreshPrs();
   }, [refreshPrs]);
@@ -286,6 +313,9 @@ export function SupervisorPanelHost({
               }
             : undefined
         }
+        transcript={transcript}
+        voiceConversation={voiceConversation}
+        connection={{ updatedAtMs: heardAtMs, error: readError, onRetry: reload }}
         trafficLightClearancePx={trafficLightClearancePx}
       />
     );
@@ -307,6 +337,18 @@ export function SupervisorPanelHost({
         />
       ) : snapshot ? (
         <div className="flex flex-col gap-3">
+          {readError ? (
+            <p role="alert" data-testid="supervisor-read-error" className="flex items-center gap-2 text-status-warning">
+              <span className="min-w-0 flex-1">{readError}</span>
+              <button
+                type="button"
+                onClick={reload}
+                className="shrink-0 rounded-md px-2 py-1 font-medium text-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              >
+                Try again
+              </button>
+            </p>
+          ) : null}
           <LeaseNotices hub={hub.hub} here="This computer" />
           {lastUnified ? (
             <div data-testid="supervisor-call" className="flex min-h-9 items-center gap-2">

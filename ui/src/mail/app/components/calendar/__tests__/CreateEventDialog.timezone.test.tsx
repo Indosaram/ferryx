@@ -10,6 +10,9 @@ vi.mock("react-i18next", () => ({
       if (key === "calendar.createEvent") return "Create Event";
       if (key === "calendar.details") return "Details";
       if (key === "calendar.findTime") return "Find a Time";
+      if (key === "calendar.dialog.busy") return "Busy";
+      if (key === "calendar.dialog.free") return "Free";
+      if (key === "calendar.dialog.timeZone") return "Event Time Zone";
       return key;
     },
   }),

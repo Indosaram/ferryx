@@ -389,9 +389,10 @@ test('the daemon is given a retained-scrollback budget derived from the session 
 });
 
 test('isInside does not accept a sibling that merely shares a prefix', () => {
-  assert.equal(isInside('/tmp/root/data', '/tmp/root'), true);
-  assert.equal(isInside('/tmp/root', '/tmp/root'), true);
-  assert.equal(isInside('/tmp/root-evil/x', '/tmp/root'), false);
+  const root = path.resolve('/tmp/root');
+  assert.equal(isInside(path.join(root, 'data'), root), true);
+  assert.equal(isInside(root, root), true);
+  assert.equal(isInside(path.resolve('/tmp/root-evil/x'), root), false);
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -1063,7 +1064,7 @@ test('pane accounting is a pure read: it never signals and never mutates its inp
 // B3 + keeper Shutdown: only the run-owned keeper may be asked, and only when isolation is proved
 // ---------------------------------------------------------------------------------------------
 
-const LAYOUT = makeLayout('/private/tmp/ferryx-soak-abc');
+const LAYOUT = makeLayout(path.resolve('/private/tmp/ferryx-soak-abc'));
 const GOOD_PROOF = { pid: 4321, spawnedPid: 4321, socketPath: LAYOUT.keeperSocket };
 
 test('Shutdown is allowed only for the run-owned keeper on a socket inside the run root', () => {

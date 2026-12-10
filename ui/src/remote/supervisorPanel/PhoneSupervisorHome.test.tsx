@@ -41,24 +41,88 @@ function renderHome(overrides: Partial<PhoneSupervisorHomeProps> = {}) {
 afterEach(cleanup);
 
 describe("PhoneSupervisorHome (v10 iOS-native redesign)", () => {
-  it("shows one decision card at a time with recommended option first and a pager for the rest", () => {
+  it("shows one decision card at a time in the prompt's order, with a pager that says where you are", () => {
     renderHome();
     const cards = screen.getAllByTestId("decision-card");
     expect(cards).toHaveLength(1);
     const options = within(cards[0]).getAllByRole("button").filter((b) => b.hasAttribute("data-recommended"));
-    expect(options[0]).toHaveAttribute("data-recommended", "true");
-    expect(options.slice(1).every((option) => option.getAttribute("data-recommended") === "false")).toBe(true);
-    expect(screen.getByTestId("supervisor-status-line")).toHaveTextContent("2 questions for you");
-    expect(screen.getByTestId("decision-pager")).toBeInTheDocument();
+    expect(options.map((option) => option.getAttribute("data-option-number"))).toEqual(["1", "2"]);
+    expect(options.filter((option) => option.getAttribute("data-recommended") === "true")).toHaveLength(1);
+    expect(screen.getByTestId("supervisor-status-line")).toHaveTextContent("2 need you");
+    expect(screen.getByTestId("decision-pager")).toHaveTextContent("Question 1 of 2");
 
     fireEvent.click(screen.getByRole("button", { name: "Next question" }));
     expect(screen.getByRole("article", { name: "Decision for Roblox build" })).toBeInTheDocument();
+    expect(screen.getByTestId("decision-pager")).toHaveTextContent("Question 2 of 2");
   });
 
-  it("omits the permanent bottom composer on the Supervisor home screen", () => {
+  it("moves between questions with a horizontal swipe, not a vertical scroll", () => {
     renderHome();
-    expect(screen.queryByTestId("phone-panel-composer")).toBeNull();
+    const area = screen.getByTestId("decision-swipe-area");
+    fireEvent.touchStart(area, { touches: [{ clientX: 300, clientY: 200 }] });
+    fireEvent.touchEnd(area, { changedTouches: [{ clientX: 290, clientY: 40 }] });
+    expect(screen.getByRole("article", { name: "Decision for Fix relay reconnect" })).toBeInTheDocument();
+    fireEvent.touchStart(area, { touches: [{ clientX: 300, clientY: 200 }] });
+    fireEvent.touchEnd(area, { changedTouches: [{ clientX: 120, clientY: 210 }] });
+    expect(screen.getByRole("article", { name: "Decision for Roblox build" })).toBeInTheDocument();
+    fireEvent.touchStart(screen.getByTestId("decision-swipe-area"), { touches: [{ clientX: 100, clientY: 200 }] });
+    fireEvent.touchEnd(screen.getByTestId("decision-swipe-area"), { changedTouches: [{ clientX: 300, clientY: 200 }] });
+    expect(screen.getByRole("article", { name: "Decision for Fix relay reconnect" })).toBeInTheDocument();
+  });
+
+  it("pins a composer above the tab bar that talks to the supervisor", async () => {
+    const actions = actionsMock({ converse: vi.fn(async () => ({ ok: true, reply: { text: "Sure.", evidence: [] } }) as const) });
+    renderHome({ actions });
+    const composer = screen.getByTestId("phone-panel-composer");
+    const input = within(composer).getByRole("combobox", { name: "Tell the supervisor anything" });
+    fireEvent.change(input, { target: { value: "how is it going", selectionStart: 15 } });
+    await act(async () => fireEvent.click(within(composer).getByRole("button", { name: "Send" })));
+    expect(actions.converse).toHaveBeenCalledWith("how is it going", []);
+    expect(await within(composer).findByTestId("supervisor-reply")).toHaveTextContent("Sure.");
     expect(screen.getByTestId("supervisor-call")).toBeInTheDocument();
+  });
+
+  it("previews the running sessions on home", () => {
+    renderHome();
+    const preview = screen.getByTestId("phone-running-preview");
+    expect(within(preview).getAllByTestId("session-row").length).toBeGreaterThan(0);
+    expect(within(preview).getAllByTestId("session-row").length).toBeLessThanOrEqual(3);
+  });
+
+  it("opens the conversation as its own screen when there is one", () => {
+    const transcript = {
+      messages: [{ id: 1, role: "supervisor" as const, text: "Relay is green.", evidence: [], requestId: "r", createdAtMs: NOW }],
+      refresh: vi.fn(async () => undefined),
+      exportFile: vi.fn(),
+    };
+    renderHome({ transcript });
+    fireEvent.click(screen.getByTestId("phone-supervisor-open-conversation"));
+    expect(screen.getByRole("heading", { level: 1, name: "Conversation" })).toBeInTheDocument();
+    expect(screen.getByTestId("transcript-row")).toHaveTextContent("Relay is green.");
+  });
+
+  it("gives each subview a history entry, so the back gesture returns home", async () => {
+    renderHome();
+    const before = window.history.length;
+    fireEvent.click(screen.getByTestId("phone-supervisor-open-rules"));
+    expect(window.history.length).toBe(before + 1);
+    await act(async () => {
+      window.dispatchEvent(new PopStateEvent("popstate", { state: null }));
+    });
+    expect(screen.getByTestId("phone-supervisor-home")).toHaveAttribute("data-subview", "home");
+  });
+
+  it("keeps the app's settings behind the profile button, apart from the supervisor's actions", () => {
+    const onOpenAccount = vi.fn();
+    const onOpenAppearance = vi.fn();
+    renderHome({ onOpenAccount, onOpenAppearance, onStartSession: vi.fn() });
+    fireEvent.click(screen.getByTestId("phone-supervisor-more"));
+    expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual(["Pause supervisor", "New session"]);
+    fireEvent.keyDown(document, { key: "Escape" });
+    fireEvent.click(screen.getByTestId("phone-profile-menu"));
+    expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual(["Appearance", "Account"]);
+    fireEvent.click(screen.getByTestId("account-open"));
+    expect(onOpenAccount).toHaveBeenCalled();
   });
 
   it("answers with the prompt's id and screen revision, then re-enables the buttons", async () => {
@@ -66,6 +130,8 @@ describe("PhoneSupervisorHome (v10 iOS-native redesign)", () => {
     renderHome({ actions });
     const card = screen.getByRole("article", { name: "Decision for Fix relay reconnect" });
     await act(async () => fireEvent.click(within(card).getByRole("button", { name: "Allow" })));
+    expect(actions.answer).not.toHaveBeenCalled();
+    await act(async () => fireEvent.click(within(card).getByRole("button", { name: "Send now" })));
     expect(actions.answer).toHaveBeenCalledWith(
       { sessionRef: "mac:relay", promptId: "prompt-relay-1", screenRevision: "rev-relay-41" },
       0,
@@ -80,8 +146,9 @@ describe("PhoneSupervisorHome (v10 iOS-native redesign)", () => {
     renderHome({ actions });
     const card = screen.getByTestId("decision-card");
     await act(async () =>
-      fireEvent.click(within(card).getAllByRole("button").find((b) => b.hasAttribute("data-recommended"))!),
+      fireEvent.click(within(card).getAllByRole("button").find((b) => b.getAttribute("data-recommended") === "true")!),
     );
+    await act(async () => fireEvent.click(within(card).getByRole("button", { name: "Send now" })));
     expect(within(card).getByRole("alert")).toHaveTextContent("only view");
   });
 
@@ -128,17 +195,20 @@ describe("PhoneSupervisorHome (v10 iOS-native redesign)", () => {
       state: { kind: "ready", snapshot: { ...panelSnapshotFixture, log: [entry] } },
     });
     fireEvent.click(screen.getByTestId("phone-supervisor-open-activity"));
-    expect(screen.getByRole("heading", { name: "Done automatically" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Done automatically today" })).toBeInTheDocument();
     expect(screen.getByText("Unverified")).toBeInTheDocument();
     expect(screen.getByText(/You picked the stable tag the last 4 times/)).toBeInTheDocument();
 
-    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Stop Windows installer tests" })));
+    fireEvent.click(screen.getByRole("button", { name: "Stop Windows installer tests" }));
+    expect(actions.stop).not.toHaveBeenCalled();
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Stop Windows installer tests now" })));
     expect(actions.stop).toHaveBeenCalledWith("win:wintests");
 
     await act(async () =>
       fireEvent.click(screen.getByRole("button", { name: "Undo: Answered Release notes: v2026.1102.1" })),
     );
     expect(actions.undo).toHaveBeenCalledWith(4);
+    expect(screen.getByTestId("supervisor-panel-notice")).toHaveTextContent("Undone: Answered Release notes");
   });
 
   it("opens Rules subview with toggle switches and dispatches rule changes via converse", async () => {
@@ -188,12 +258,15 @@ describe("PhoneSupervisorHome (v10 iOS-native redesign)", () => {
     expect(screen.queryByText(/Watching 0 sessions/)).toBeNull();
   });
 
-  it("shows the loading and error states with the pull hint", () => {
+  it("shows the loading state and an error with a Try again button", () => {
     const { unmount } = renderHome({ state: { kind: "loading" } });
     expect(screen.getByTestId("phone-panel-loading")).toBeInTheDocument();
     unmount();
-    renderHome({ state: { kind: "error", message: "Couldn't read the supervisor panel." } });
-    expect(screen.getByTestId("phone-panel-error")).toHaveTextContent("Pull down to try again.");
+    const onRefresh = vi.fn();
+    renderHome({ state: { kind: "error", message: "Couldn't read the supervisor panel." }, onRefresh });
+    expect(screen.getByTestId("phone-panel-error")).toHaveTextContent("Couldn't read the supervisor panel.");
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(onRefresh).toHaveBeenCalledTimes(1);
   });
 
   it("renders the bottom Supervisor | Worktrees tab bar with pending decision badge in PhoneHomeView", () => {

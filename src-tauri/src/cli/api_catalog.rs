@@ -31,6 +31,7 @@ pub const CLI_GROUPS: &[&str] = &[
     "exec",
     "tunnel",
     "theme",
+    "mail",
     "capabilities",
     "api",
 ];
@@ -614,6 +615,41 @@ pub const CATALOG: &[Command] = &[
         exit_codes: &[("0", "ok"), ("1", "theme error"), ("2", "usage error")],
     },
     Command {
+        name: "mail",
+        summary: "Read the owner's mail (accounts kept from the assistant are skipped) and send through the cancellable agent queue",
+        output: "json on stdout; a failure is {ok:false,code,message,details} on stderr",
+        subcommands: &[
+            sub!("list", &[], &[value!("--limit"), value!("--offset")]),
+            sub!("search", &[arg!("query", "string")], &[value!("--account"), value!("--limit")]),
+            sub!("read", &[arg!("email-id", "string")], &[]),
+            sub!(
+                "send",
+                &[],
+                &[
+                    required!("--account"),
+                    required!("--to"),
+                    required!("--subject"),
+                    value!("--body"),
+                    value!("--body-file"),
+                    value!("--cc"),
+                    value!("--bcc"),
+                    value!("--in-reply-to"),
+                    value!("--delay"),
+                ],
+            ),
+            sub!("queue", &[], &[]),
+            sub!("cancel", &[arg!("id", "string")], &[]),
+            sub!("import-maho", &[], &[value!("--from")]),
+        ],
+        exit_codes: &[
+            ("0", "ok (a send is queued, not yet delivered)"),
+            ("2", "invalid request (usage error or rejected argument); nothing was sent"),
+            ("3", "not found (no daemon, unknown message or no Maho store)"),
+            ("4", "refused (account kept from the assistant, owner-only method, or missing tool)"),
+            ("5", "other failure (backend error, timeout, internal)"),
+        ],
+    },
+    Command {
         name: "capabilities",
         summary: "Read what a paired host advertises it can do",
         output: "json",
@@ -769,6 +805,19 @@ mod tests {
             events["flags"].as_array().unwrap().contains(&epoch),
             "events must accept --instance: {events}"
         );
+        assert_eq!(entry["exitCodes"].as_object().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn describe_mail_lists_the_agent_command_set() {
+        let entry = describe_json("mail").unwrap();
+        let names: Vec<&str> = entry["subcommands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|sub| sub["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["list", "search", "read", "send", "queue", "cancel", "import-maho"]);
         assert_eq!(entry["exitCodes"].as_object().unwrap().len(), 5);
     }
 

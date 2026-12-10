@@ -136,3 +136,25 @@ describe("storageKeys unification and migration", () => {
     expect(Object.values(storageKeys)).not.toContain("ferryx.notifications.history:v1");
   });
 });
+
+describe("mail pane storage keys", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it("names every mail key ferryx.mail.* and moves each maho-* value forward once", () => {
+    for (const [key, legacyKeys] of Object.entries(storageKeys.MAIL_LEGACY_STORAGE_KEY_MAP)) {
+      expect(key.startsWith("ferryx.mail.")).toBe(true);
+      for (const legacy of legacyKeys) expect(legacy.startsWith("maho-")).toBe(true);
+    }
+    localStorage.setItem("maho-density", "compact");
+    expect(storageKeys.getMailItem(storageKeys.MAIL_DENSITY_STORAGE_KEY)).toBe("compact");
+    expect(localStorage.getItem(storageKeys.MAIL_DENSITY_STORAGE_KEY)).toBe("compact");
+    expect(localStorage.getItem("maho-density")).toBeNull();
+  });
+
+  it("keeps the retired plaintext mail list snapshot out of the live keys", () => {
+    expect(storageKeys.MAIL_RETIRED_STORAGE_KEYS).toContain("maho-mail-list-snapshot-v1");
+    expect(Object.values(storageKeys.MAIL_LEGACY_STORAGE_KEY_MAP).flat()).not.toContain("maho-mail-list-snapshot-v1");
+  });
+});

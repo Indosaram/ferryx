@@ -21,6 +21,9 @@ export function SetupCard({ computer, touch, onTurnOn, pending, error }: SetupCa
       <p className={cn(touch ? 'text-[15px] leading-[20px] text-chat-foreground-secondary' : 'text-xs text-muted-foreground')}>
         It answers routine questions, retries errors and brings you only the decisions that need you.
       </p>
+      <p className={cn(touch ? 'text-[15px] leading-[20px] text-chat-foreground-secondary' : 'text-xs text-muted-foreground')}>
+        It never does anything irreversible on its own: deleting, pushing or migrating a database always waits for you.
+      </p>
       <button
         type="button"
         onClick={onTurnOn}

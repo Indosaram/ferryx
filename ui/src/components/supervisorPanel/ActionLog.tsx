@@ -1,6 +1,7 @@
 import { useState } from 'react';
 
 import { cn } from '../../lib/cn';
+import { SUPERVISOR_COPY } from './copy';
 import { StatusGlyph } from './StatusGlyph';
 import type { ActionLogLine, ActionLogProps } from './types';
 
@@ -54,7 +55,7 @@ export function ActionLog({ entries, touch, onUndo }: ActionLogProps) {
     <section aria-labelledby="supervisor-log-heading" className="flex flex-col gap-2.5">
       <div className="flex items-center gap-1.5">
         <h2 id="supervisor-log-heading" className={cn('flex-1 font-medium text-muted-foreground', touch ? 'text-sm' : 'text-xs')}>
-          Done for you today
+          {SUPERVISOR_COPY.doneToday}
         </h2>
         {entries.length > 2 ? (
           <button

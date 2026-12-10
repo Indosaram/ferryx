@@ -7,7 +7,7 @@ use std::os::raw::c_char;
 use serde_json::json;
 use rusqlite::OptionalExtension;
 
-use crate::account::{connect_imap, resolve_account_auth, safe_logout};
+use crate::account::{connect_imap, safe_logout};
 use crate::error::{MailFfiError, Result};
 
 use super::read_api::{accept_read, accept_read_call, blocking_json, MahoMailReadCallback};
@@ -28,21 +28,117 @@ mod delete_semantics_tests;
 #[path = "memory_thread_batch_tests.rs"]
 mod memory_thread_batch_tests;
 
-fn connect_email_imap(
-    conn: &rusqlite::Connection,
-    resolved: &crate::account::AccountAuth,
-    folder_path: &str,
-) -> Result<ferryx_mail_core::imap_client::ImapClient> {
-    let epoch: u32 = conn.query_row(
-        "SELECT uid_validity FROM folders WHERE account_id=?1 AND path=?2",
-        rusqlite::params![resolved.account.id, folder_path], |row| row.get(0),
-    )?;
-    let mut client = connect_imap(resolved)?;
-    if let Err(error) = client.validate_uid_validity(folder_path, epoch) {
-        safe_logout(client);
-        return Err(error.into());
+/// Wire code of the refusal a plain delete returns when the account has no
+/// Trash folder: deleting would erase the message on the server for good, so
+/// the UI must ask and then call `PermanentDeleteEmail` /
+/// `BatchPermanentDelete` (B10).
+pub(crate) const MAIL_NO_TRASH: &str = "MAIL_NO_TRASH";
+
+fn no_trash_error() -> MailFfiError {
+    MailFfiError::Core(ferryx_mail_core::error::AppError::Validation(format!(
+        "{MAIL_NO_TRASH}: this account has no Trash folder, so deleting would erase the message permanently; confirm and use PermanentDeleteEmail"
+    )))
+}
+
+fn lease(ctx: &crate::state::AppCtx) -> Result<ferryx_mail_core::db::DbConnection<'_>> {
+    ctx.pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))
+}
+
+/// Flag operations that cancel each other: queueing one drops a still-pending
+/// opposite so a later replay cannot undo the newer intent.
+fn opposite_flag_op(kind: &str) -> Option<&'static str> {
+    match kind {
+        "mark_read" => Some("mark_unread"),
+        "mark_unread" => Some("mark_read"),
+        "star" => Some("unstar"),
+        "unstar" => Some("star"),
+        _ => None,
     }
-    Ok(client)
+}
+
+/// Persists one server intent inside the caller's transaction and returns the
+/// queued row, so the caller can deliver it once the transaction committed and
+/// the connection lease is released.
+fn queue_intent(
+    conn: &rusqlite::Connection,
+    account_id: &str,
+    uid: i64,
+    folder_path: &str,
+    kind: &str,
+    target_path: Option<&str>,
+    extra: Option<&serde_json::Value>,
+) -> Result<ferryx_mail_core::services::offline_queue::PendingMutation> {
+    if let Some(opposite) = opposite_flag_op(kind) {
+        conn.execute(
+            "DELETE FROM pending_mutations WHERE account_id = ?1 AND folder_path = ?2 AND email_uid = ?3
+               AND mutation_type = ?4 AND calendar_event_id IS NULL",
+            rusqlite::params![account_id, folder_path, uid, opposite],
+        )?;
+    }
+    ferryx_mail_core::services::offline_queue::queue_mutation_with_payload(
+        conn, account_id, uid, folder_path, kind, target_path, extra,
+    )?;
+    ferryx_mail_core::services::offline_queue::list_pending_mutations(conn, account_id)?
+        .into_iter()
+        .find(|row| {
+            row.folder_path.as_deref() == Some(folder_path)
+                && row.email_uid == Some(uid)
+                && row.mutation_type == kind
+        })
+        .ok_or_else(|| MailFfiError::Internal("queued mutation missing".into()))
+}
+
+/// Delivers intents queued by a committed transaction. Runs with no lease
+/// held; whatever does not go through stays queued for the next flush.
+fn deliver_queued(ctx: &crate::state::AppCtx, queued: &[ferryx_mail_core::services::offline_queue::PendingMutation]) {
+    for pending in queued {
+        if let Err(error) = mail_replay::deliver_and_ack(&ctx.pool, &ctx.credential_key, pending) {
+            log::warn!("{} retained for retry ({}): {error}", pending.mutation_type, pending.id);
+        }
+    }
+}
+
+/// Applies a local flag change and records its server intent in one
+/// transaction, then delivers the intent with the connection released (B6).
+fn apply_flag_change(
+    ctx: &crate::state::AppCtx,
+    email_ids: &[String],
+    change: impl Fn(&rusqlite::Connection, &str) -> Result<&'static str>,
+) -> Result<()> {
+    let queued = {
+        let conn = lease(ctx)?;
+        let transaction = conn.unchecked_transaction()?;
+        let mut queued = Vec::new();
+        for email_id in email_ids {
+            let tx: &rusqlite::Connection = &transaction;
+            let kind = change(tx, email_id)?;
+            if let Some((account_id, folder_path, uid)) = get_email_imap_info(&transaction, email_id)? {
+                queued.push(queue_intent(&transaction, &account_id, i64::from(uid), &folder_path, kind, None, None)?);
+            }
+        }
+        transaction.commit()?;
+        queued
+    };
+    deliver_queued(ctx, &queued);
+    Ok(())
+}
+
+fn mark_read_change(conn: &rusqlite::Connection, email_id: &str) -> Result<&'static str> {
+    ferryx_mail_core::services::email::mark_read(conn, email_id)?;
+    Ok("mark_read")
+}
+
+fn mark_unread_change(conn: &rusqlite::Connection, email_id: &str) -> Result<&'static str> {
+    ferryx_mail_core::services::email::mark_unread(conn, email_id)?;
+    Ok("mark_unread")
+}
+
+fn toggle_star_change(conn: &rusqlite::Connection, email_id: &str) -> Result<&'static str> {
+    ferryx_mail_core::services::email::toggle_star(conn, email_id)?;
+    let is_starred: bool = conn
+        .query_row("SELECT is_starred FROM emails WHERE id = ?1", [email_id], |row| row.get(0))
+        .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e)))?;
+    Ok(if is_starred { "star" } else { "unstar" })
 }
 
 fn get_email_imap_info(
@@ -82,44 +178,7 @@ pub extern "C" fn MahoMailMarkRead(
         };
         accept_read(callback, user_data, move |ctx| {
             blocking_json(move || {
-                let conn = ctx
-                    .pool
-                    .get()
-                    .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                let remote = get_email_imap_info(&conn, &email_id)?.map(|identity| {
-                    resolve_account_auth(&conn, &ctx.credential_key, &identity.0)
-                        .map(|auth| (identity, auth))
-                }).transpose()?;
-                let transaction = conn.unchecked_transaction()?;
-                let conn = &transaction;
-                ferryx_mail_core::services::email::mark_read(conn, &email_id)?;
-
-                if let Some(((account_id, folder_path, uid), resolved)) = remote {
-                    if let Ok(mut client) = connect_email_imap(conn, &resolved, &folder_path) {
-                        let res = client.set_flags(&folder_path, uid, "\\Seen");
-                        safe_logout(client);
-                        if res.is_err() {
-                            ferryx_mail_core::services::offline_queue::queue_mutation(
-                                conn,
-                                &account_id,
-                                uid as i64,
-                                &folder_path,
-                                "mark_read",
-                                None,
-                            )?;
-                        }
-                    } else {
-                        ferryx_mail_core::services::offline_queue::queue_mutation(
-                            conn,
-                            &account_id,
-                            uid as i64,
-                            &folder_path,
-                            "mark_read",
-                            None,
-                        )?;
-                    }
-                }
-                transaction.commit()?;
+                apply_flag_change(&ctx, std::slice::from_ref(&email_id), mark_read_change)?;
                 Ok("{}".to_string())
             })
         })
@@ -138,44 +197,7 @@ pub extern "C" fn MahoMailMarkUnread(
         };
         accept_read(callback, user_data, move |ctx| {
             blocking_json(move || {
-                let conn = ctx
-                    .pool
-                    .get()
-                    .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                let remote = get_email_imap_info(&conn, &email_id)?.map(|identity| {
-                    resolve_account_auth(&conn, &ctx.credential_key, &identity.0)
-                        .map(|auth| (identity, auth))
-                }).transpose()?;
-                let transaction = conn.unchecked_transaction()?;
-                let conn = &transaction;
-                ferryx_mail_core::services::email::mark_unread(conn, &email_id)?;
-
-                if let Some(((account_id, folder_path, uid), resolved)) = remote {
-                    if let Ok(mut client) = connect_email_imap(conn, &resolved, &folder_path) {
-                        let res = client.remove_flags(&folder_path, uid, "\\Seen");
-                        safe_logout(client);
-                        if res.is_err() {
-                            ferryx_mail_core::services::offline_queue::queue_mutation(
-                                conn,
-                                &account_id,
-                                uid as i64,
-                                &folder_path,
-                                "mark_unread",
-                                None,
-                            )?;
-                        }
-                    } else {
-                        ferryx_mail_core::services::offline_queue::queue_mutation(
-                            conn,
-                            &account_id,
-                            uid as i64,
-                            &folder_path,
-                            "mark_unread",
-                            None,
-                        )?;
-                    }
-                }
-                transaction.commit()?;
+                apply_flag_change(&ctx, std::slice::from_ref(&email_id), mark_unread_change)?;
                 Ok("{}".to_string())
             })
         })
@@ -246,7 +268,7 @@ fn batch_mark_read_impl(
     }
 
     // account_id -> folder_path -> grouped uids; plus this batch's outbox ids.
-    let (groups, resolved_by_account, outbox_ids_by_account) = {
+    let (groups, outbox_ids_by_account) = {
         let conn = ctx
             .pool
             .get()
@@ -266,14 +288,6 @@ fn batch_mark_read_impl(
             planned.push(PlannedEmail { account_id, folder_path, uid, epoch, folder_id });
         }
 
-        // Token rotation must commit independently of the local mutation.
-        let mut resolved_by_account = BTreeMap::new();
-        for email in &planned {
-            if !resolved_by_account.contains_key(&email.account_id) {
-                let resolved = resolve_account_auth(&conn, &ctx.credential_key, &email.account_id)?;
-                resolved_by_account.insert(email.account_id.clone(), resolved);
-            }
-        }
         let transaction = conn.unchecked_transaction()?;
         let conn = &transaction;
 
@@ -331,9 +345,22 @@ fn batch_mark_read_impl(
         }
 
         transaction.commit()?;
-        (groups, resolved_by_account, outbox_ids_by_account)
+        (groups, outbox_ids_by_account)
     };
     // The pool connection is released here — before any credential/network wait.
+    // Credentials resolve after it: an OAuth2 refresh is an HTTP round trip and
+    // takes its own short leases only to read and to store the rotated token.
+    let mut resolved_by_account = BTreeMap::new();
+    for account_id in groups.keys() {
+        match crate::account::resolve_account_auth_pooled(&ctx.pool, &ctx.credential_key, account_id) {
+            Ok(resolved) => {
+                resolved_by_account.insert(account_id.clone(), resolved);
+            }
+            Err(error) => {
+                log::warn!("batch mark-read for {account_id} stays queued: {error}");
+            }
+        }
+    }
 
     // ---------- Phase B: network per account ----------
     let mut succeeded_accounts: Vec<String> = Vec::new();
@@ -402,56 +429,7 @@ pub extern "C" fn MahoMailToggleStar(
         };
         accept_read(callback, user_data, move |ctx| {
             blocking_json(move || {
-                let conn = ctx
-                    .pool
-                    .get()
-                    .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                let remote = get_email_imap_info(&conn, &email_id)?.map(|identity| {
-                    resolve_account_auth(&conn, &ctx.credential_key, &identity.0)
-                        .map(|auth| (identity, auth))
-                }).transpose()?;
-                let transaction = conn.unchecked_transaction()?;
-                let conn = &transaction;
-                ferryx_mail_core::services::email::toggle_star(conn, &email_id)?;
-
-                let is_starred: bool = conn
-                    .query_row(
-                        "SELECT is_starred FROM emails WHERE id = ?1",
-                        [&email_id],
-                        |row| row.get(0),
-                    )
-                    .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e)))?;
-
-                if let Some(((account_id, folder_path, uid), resolved)) = remote {
-                    if let Ok(mut client) = connect_email_imap(conn, &resolved, &folder_path) {
-                        let res = if is_starred {
-                            client.set_flags(&folder_path, uid, "\\Flagged")
-                        } else {
-                            client.remove_flags(&folder_path, uid, "\\Flagged")
-                        };
-                        safe_logout(client);
-                        if res.is_err() {
-                            ferryx_mail_core::services::offline_queue::queue_mutation(
-                                conn,
-                                &account_id,
-                                uid as i64,
-                                &folder_path,
-                                if is_starred { "star" } else { "unstar" },
-                                None,
-                            )?;
-                        }
-                    } else {
-                        ferryx_mail_core::services::offline_queue::queue_mutation(
-                            conn,
-                            &account_id,
-                            uid as i64,
-                            &folder_path,
-                            if is_starred { "star" } else { "unstar" },
-                            None,
-                        )?;
-                    }
-                }
-                transaction.commit()?;
+                apply_flag_change(&ctx, std::slice::from_ref(&email_id), toggle_star_change)?;
                 Ok("{}".to_string())
             })
         })
@@ -513,41 +491,102 @@ fn get_email_location(
     Ok(Some((account_id, folder_path, uid, message_id)))
 }
 
-fn mutate_location(
-    ctx: &crate::state::AppCtx,
-    conn: &rusqlite::Connection,
-    email_id: &str,
-    target: Option<&str>,
-) -> Result<()> {
-    let tx = conn.unchecked_transaction()?;
-    let location = get_email_location(&tx, email_id)?;
-    let target = match target {
-        Some(id) => Some(id.to_string()),
-        None => trash_folder_for(&tx, email_id)?,
-    };
-    let target_path = target.as_deref().map(|id| tx.query_row("SELECT path FROM folders WHERE id=?1", [id], |r| r.get::<_, String>(0))).transpose()?;
-    let kind = if target.is_some() { "move" } else { "delete" };
-    let pending = if let Some((account, folder, uid, message_id)) = location {
-        let extra = message_id.as_deref().map(|value| json!({ "message_id": value }));
-        ferryx_mail_core::services::offline_queue::queue_mutation_with_payload(&tx, &account, uid, &folder, kind, target_path.as_deref(), extra.as_ref())?;
-        Some(ferryx_mail_core::services::offline_queue::list_pending_mutations(&tx, &account)?.into_iter()
-            .find(|row| row.folder_path.as_deref() == Some(folder.as_str()) && row.email_uid == Some(uid) && row.mutation_type == kind)
-            .ok_or_else(|| MailFfiError::Internal("queued mutation missing".into()))?)
-    } else { None };
-    if let Some(target) = target {
-        ferryx_mail_core::services::email::move_email(&tx, email_id, &target)?;
-    } else {
-        ferryx_mail_core::services::email::delete_email(&tx, email_id)?;
+/// Where a plain delete sends a message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DeleteTarget {
+    /// Move into this Trash folder id.
+    Trash(String),
+    /// The message already is in Trash: deleting it again is the explicit,
+    /// permanent removal the user asked for.
+    AlreadyInTrash,
+    /// No Trash folder is known for the account.
+    NoTrash,
+}
+
+fn delete_target(conn: &rusqlite::Connection, email_id: &str) -> Result<DeleteTarget> {
+    if let Some(trash) = trash_folder_for(conn, email_id)? {
+        return Ok(DeleteTarget::Trash(trash));
     }
-    tx.commit()?;
-    if let Some(pending) = pending {
-        if let Err(error) = mail_replay::deliver_and_ack(conn, &ctx.credential_key, &pending) {
-            log::warn!("{kind} retained for retry ({}): {error}", pending.id);
+    let own_type: Option<String> = conn
+        .query_row(
+            "SELECT f.folder_type FROM emails e JOIN folders f ON f.id = e.folder_id WHERE e.id = ?1",
+            [email_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(if own_type.as_deref() == Some("trash") {
+        DeleteTarget::AlreadyInTrash
+    } else {
+        DeleteTarget::NoTrash
+    })
+}
+
+/// How [`mutate_location`] treats a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Relocation<'a> {
+    /// Move to this folder id.
+    MoveTo(&'a str),
+    /// Move to Trash; permanent only when already in Trash. Refused with
+    /// [`MAIL_NO_TRASH`] when the account has no Trash folder.
+    Delete,
+    /// Remove for good (UID EXPUNGE), after the user confirmed.
+    PermanentDelete,
+}
+
+/// Refuses a plain delete of any of `email_ids` that would turn into a
+/// permanent one, before anything is changed.
+fn ensure_trash_for_all(ctx: &crate::state::AppCtx, email_ids: &[String]) -> Result<()> {
+    let conn = lease(ctx)?;
+    for email_id in email_ids {
+        if delete_target(&conn, email_id)? == DeleteTarget::NoTrash {
+            return Err(no_trash_error());
         }
     }
     Ok(())
 }
 
+fn mutate_location(
+    ctx: &crate::state::AppCtx,
+    email_id: &str,
+    relocation: Relocation<'_>,
+) -> Result<()> {
+    let pending = {
+        let conn = lease(ctx)?;
+        let tx = conn.unchecked_transaction()?;
+        let location = get_email_location(&tx, email_id)?;
+        let target = match relocation {
+            Relocation::MoveTo(id) => Some(id.to_string()),
+            Relocation::PermanentDelete => None,
+            Relocation::Delete => match delete_target(&tx, email_id)? {
+                DeleteTarget::Trash(id) => Some(id),
+                DeleteTarget::AlreadyInTrash => None,
+                DeleteTarget::NoTrash => return Err(no_trash_error()),
+            },
+        };
+        let target_path = target.as_deref().map(|id| tx.query_row("SELECT path FROM folders WHERE id=?1", [id], |r| r.get::<_, String>(0))).transpose()?;
+        let kind = if target.is_some() { "move" } else { "delete" };
+        let pending = if let Some((account, folder, uid, message_id)) = location {
+            let extra = message_id.as_deref().map(|value| json!({ "message_id": value }));
+            Some(queue_intent(&tx, &account, uid, &folder, kind, target_path.as_deref(), extra.as_ref())?)
+        } else { None };
+        if let Some(target) = target {
+            ferryx_mail_core::services::email::move_email(&tx, email_id, &target)?;
+        } else {
+            ferryx_mail_core::services::email::delete_email(&tx, email_id)?;
+        }
+        tx.commit()?;
+        pending
+    };
+    // The lease is released: delivery resolves credentials and talks IMAP.
+    if let Some(pending) = pending {
+        deliver_queued(ctx, std::slice::from_ref(&pending));
+    }
+    Ok(())
+}
+
+/// Moves the message to Trash. When the account has no Trash folder the call
+/// fails with [`MAIL_NO_TRASH`] and changes nothing; the UI then asks and calls
+/// [`MahoMailPermanentDeleteEmail`].
 #[no_mangle]
 pub extern "C" fn MahoMailDeleteEmail(
     email_id: *const c_char,
@@ -560,11 +599,28 @@ pub extern "C" fn MahoMailDeleteEmail(
         };
         accept_read(callback, user_data, move |ctx| {
             blocking_json(move || {
-                let conn = ctx
-                    .pool
-                    .get()
-                    .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                mutate_location(&ctx, &conn, &email_id, None)?;
+                mutate_location(&ctx, &email_id, Relocation::Delete)?;
+                Ok("{}".to_string())
+            })
+        })
+    })
+}
+
+/// Removes the message for good (UID EXPUNGE on the server), whatever folder
+/// it is in. Only for after the user confirmed a permanent delete.
+#[no_mangle]
+pub extern "C" fn MahoMailPermanentDeleteEmail(
+    email_id: *const c_char,
+    callback: MahoMailReadCallback,
+    user_data: *mut c_void,
+) -> bool {
+    accept_read_call(move || {
+        let Ok(email_id) = non_empty(email_id, "email_id") else {
+            return false;
+        };
+        accept_read(callback, user_data, move |ctx| {
+            blocking_json(move || {
+                mutate_location(&ctx, &email_id, Relocation::PermanentDelete)?;
                 Ok("{}".to_string())
             })
         })
@@ -587,11 +643,7 @@ pub extern "C" fn MahoMailMoveEmail(
         };
         accept_read(callback, user_data, move |ctx| {
             blocking_json(move || {
-                let conn = ctx
-                    .pool
-                    .get()
-                    .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                mutate_location(&ctx, &conn, &email_id, Some(&target_folder_id))?;
+                mutate_location(&ctx, &email_id, Relocation::MoveTo(&target_folder_id))?;
                 Ok("{}".to_string())
             })
         })
@@ -617,36 +669,16 @@ pub extern "C" fn MahoMailBatchMarkUnread(
         };
         accept_read(callback, user_data, move |ctx| {
             blocking_json(move || {
-                let conn = ctx
-                    .pool
-                    .get()
-                    .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                for id in &req.email_ids {
-                    ferryx_mail_core::services::email::mark_unread(&conn, id)?;
-                    if let Some((account_id, folder_path, uid)) = get_email_imap_info(&conn, id)? {
-                        let resolved =
-                            resolve_account_auth(&conn, &ctx.credential_key, &account_id)?;
-                        if let Ok(mut client) = connect_email_imap(&conn, &resolved, &folder_path) {
-                            let _ = client.remove_flags(&folder_path, uid, "\\Seen");
-                            safe_logout(client);
-                        } else {
-                            let _ = ferryx_mail_core::services::offline_queue::queue_mutation(
-                                &conn,
-                                &account_id,
-                                uid as i64,
-                                &folder_path,
-                                "mark_unread",
-                                None,
-                            );
-                        }
-                    }
-                }
+                apply_flag_change(&ctx, &req.email_ids, mark_unread_change)?;
                 Ok("{}".to_string())
             })
         })
     })
 }
 
+/// Moves every message to Trash. If any of them has no Trash folder to go to,
+/// nothing is changed and the call fails with [`MAIL_NO_TRASH`]; the UI then
+/// asks and calls [`MahoMailBatchPermanentDelete`].
 #[no_mangle]
 pub extern "C" fn MahoMailBatchDelete(
     request_json: *const c_char,
@@ -666,11 +698,35 @@ pub extern "C" fn MahoMailBatchDelete(
         };
         accept_read(callback, user_data, move |ctx| {
             blocking_json(move || {
-                let conn = ctx
-                    .pool
-                    .get()
-                    .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                for id in &req.email_ids { mutate_location(&ctx, &conn, id, None)?; }
+                ensure_trash_for_all(&ctx, &req.email_ids)?;
+                for id in &req.email_ids { mutate_location(&ctx, id, Relocation::Delete)?; }
+                Ok("{}".to_string())
+            })
+        })
+    })
+}
+
+/// [`MahoMailPermanentDeleteEmail`] for a selection (`{"email_ids":[..]}`).
+#[no_mangle]
+pub extern "C" fn MahoMailBatchPermanentDelete(
+    request_json: *const c_char,
+    callback: MahoMailReadCallback,
+    user_data: *mut c_void,
+) -> bool {
+    accept_read_call(move || {
+        let Ok(raw) = c_string(request_json, "request_json") else {
+            return false;
+        };
+        #[derive(serde::Deserialize)]
+        struct Req {
+            email_ids: Vec<String>,
+        }
+        let Ok(req) = serde_json::from_str::<Req>(&raw) else {
+            return false;
+        };
+        accept_read(callback, user_data, move |ctx| {
+            blocking_json(move || {
+                for id in &req.email_ids { mutate_location(&ctx, id, Relocation::PermanentDelete)?; }
                 Ok("{}".to_string())
             })
         })
@@ -697,11 +753,7 @@ pub extern "C" fn MahoMailBatchMove(
         };
         accept_read(callback, user_data, move |ctx| {
             blocking_json(move || {
-                let conn = ctx
-                    .pool
-                    .get()
-                    .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                for id in &req.email_ids { mutate_location(&ctx, &conn, id, Some(&req.target_folder_id))?; }
+                for id in &req.email_ids { mutate_location(&ctx, id, Relocation::MoveTo(&req.target_folder_id))?; }
                 Ok("{}".to_string())
             })
         })
@@ -727,40 +779,7 @@ pub extern "C" fn MahoMailBatchToggleStar(
         };
         accept_read(callback, user_data, move |ctx| {
             blocking_json(move || {
-                let conn = ctx
-                    .pool
-                    .get()
-                    .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                for id in &req.email_ids {
-                    ferryx_mail_core::services::email::toggle_star(&conn, id)?;
-                    let is_starred: bool = conn
-                        .query_row("SELECT is_starred FROM emails WHERE id = ?1", [id], |row| {
-                            row.get(0)
-                        })
-                        .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e)))?;
-
-                    if let Some((account_id, folder_path, uid)) = get_email_imap_info(&conn, id)? {
-                        let resolved =
-                            resolve_account_auth(&conn, &ctx.credential_key, &account_id)?;
-                        if let Ok(mut client) = connect_email_imap(&conn, &resolved, &folder_path) {
-                            let _ = if is_starred {
-                                client.set_flags(&folder_path, uid, "\\Flagged")
-                            } else {
-                                client.remove_flags(&folder_path, uid, "\\Flagged")
-                            };
-                            safe_logout(client);
-                        } else {
-                            let _ = ferryx_mail_core::services::offline_queue::queue_mutation(
-                                &conn,
-                                &account_id,
-                                uid as i64,
-                                &folder_path,
-                                if is_starred { "star" } else { "unstar" },
-                                None,
-                            );
-                        }
-                    }
-                }
+                apply_flag_change(&ctx, &req.email_ids, toggle_star_change)?;
                 Ok("{}".to_string())
             })
         })
@@ -796,6 +815,20 @@ pub extern "C" fn MahoMailSyncFolder(
     MahoMailSyncFolders(account_id, callback, user_data)
 }
 
+/// Runs one folder command on the server with no database lease held: the
+/// credential lookup and any OAuth2 refresh take their own short leases (B6).
+fn remote_folder_op(
+    ctx: &crate::state::AppCtx,
+    account_id: &str,
+    op: impl FnOnce(&mut ferryx_mail_core::imap_client::ImapClient) -> std::result::Result<(), ferryx_mail_core::error::AppError>,
+) -> Result<()> {
+    let mut resolved = crate::account::resolve_account_auth_pooled(&ctx.pool, &ctx.credential_key, account_id)?;
+    let mut client = crate::account::connect_imap_with_retry_pooled(&ctx.pool, &ctx.credential_key, &mut resolved)?;
+    let outcome = op(&mut client).map_err(MailFfiError::Core);
+    safe_logout(client);
+    outcome
+}
+
 #[no_mangle]
 pub extern "C" fn MahoMailCreateFolder(
     account_id: *const c_char,
@@ -812,17 +845,8 @@ pub extern "C" fn MahoMailCreateFolder(
         };
         accept_read(callback, user_data, move |ctx| {
             blocking_json(move || {
-                let conn = ctx
-                    .pool
-                    .get()
-                    .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                let resolved = resolve_account_auth(&conn, &ctx.credential_key, &account_id)?;
-                let mut client = connect_imap(&resolved)?;
-                client
-                    .create_folder(&folder_name)
-                    .map_err(MailFfiError::Core)?;
-                safe_logout(client);
-
+                remote_folder_op(&ctx, &account_id, |client| client.create_folder(&folder_name))?;
+                let conn = lease(&ctx)?;
                 let id = uuid::Uuid::new_v4().to_string();
                 let display_name = folder_name
                     .rsplit_once('/')
@@ -886,13 +910,9 @@ pub extern "C" fn MahoMailRenameFolder(
                     new_name.clone()
                 };
 
-                let resolved = resolve_account_auth(&conn, &ctx.credential_key, &account_id)?;
-                let mut client = connect_imap(&resolved)?;
-                client
-                    .rename_folder(&old_path, &new_path)
-                    .map_err(MailFfiError::Core)?;
-                safe_logout(client);
-
+                drop(conn);
+                remote_folder_op(&ctx, &account_id, |client| client.rename_folder(&old_path, &new_path))?;
+                let conn = lease(&ctx)?;
                 conn.execute(
                     "UPDATE folders SET name = ?1, path = ?2 WHERE id = ?3 AND account_id = ?4",
                     rusqlite::params![new_name, new_path, folder_id, account_id],
@@ -941,13 +961,9 @@ pub extern "C" fn MahoMailDeleteFolder(
                     )));
                 }
 
-                let resolved = resolve_account_auth(&conn, &ctx.credential_key, &account_id)?;
-                let mut client = connect_imap(&resolved)?;
-                client
-                    .delete_folder(&folder_path)
-                    .map_err(MailFfiError::Core)?;
-                safe_logout(client);
-
+                drop(conn);
+                remote_folder_op(&ctx, &account_id, |client| client.delete_folder(&folder_path))?;
+                let conn = lease(&ctx)?;
                 conn.execute(
                     "DELETE FROM folders WHERE id = ?1 AND account_id = ?2",
                     rusqlite::params![folder_id, account_id],
@@ -987,6 +1003,12 @@ pub extern "C" fn MahoMailGetFolderCounts(
             })
         })
     })
+}
+
+/// Delivers queued mail intents of `account_id` (the sync pass runs this
+/// before fetching). Dead-lettered intents are skipped and reported by event.
+pub(crate) async fn flush_pending_mail(ctx: &crate::state::AppCtx, account_id: &str) -> Result<usize> {
+    mail_replay::flush(ctx, account_id).await
 }
 
 #[no_mangle]
