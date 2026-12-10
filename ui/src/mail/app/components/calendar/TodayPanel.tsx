@@ -2,6 +2,7 @@ import { useEffect, useState, useMemo } from "react";
 import type { CalendarEvent } from "../../types";
 import { format } from "date-fns";
 import { Clock, MapPin } from "lucide-react";
+import { useTranslation } from "react-i18next";
 
 interface TodayPanelProps {
   events: CalendarEvent[];
@@ -9,6 +10,7 @@ interface TodayPanelProps {
 }
 
 export function TodayPanel({ events, onNavigateDate }: TodayPanelProps) {
+  const { t } = useTranslation();
   const [now, setNow] = useState(new Date());
 
   useEffect(() => {
@@ -51,7 +53,7 @@ export function TodayPanel({ events, onNavigateDate }: TodayPanelProps) {
   return (
     <div className="space-y-3 p-3 bg-muted/20 border border-border/40 rounded-lg text-xs">
       <h3 className="font-semibold text-[11px] text-muted-foreground uppercase tracking-wider">
-        Schedule
+        {t("calendar.todayPanel.schedule")}
       </h3>
       <div className="space-y-2">
         {todayEvents.map(e => {
@@ -63,7 +65,7 @@ export function TodayPanel({ events, onNavigateDate }: TodayPanelProps) {
               className="w-full text-left px-2.5 py-2 hover:bg-surface-hover rounded-lg border border-transparent hover:border-border/40 transition-colors flex flex-col gap-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               <div className="flex items-center justify-between font-medium">
-                <span className="truncate text-foreground font-semibold">{e.summary || "(No Title)"}</span>
+                <span className="truncate text-foreground font-semibold">{e.summary || t("calendar.untitled")}</span>
                 <span className="text-[10px] text-primary shrink-0 flex items-center gap-0.5">
                   <Clock size={10} /> {format(d, "HH:mm")}
                 </span>
@@ -80,14 +82,14 @@ export function TodayPanel({ events, onNavigateDate }: TodayPanelProps) {
         {tomorrowEvent && (
           <div className="mt-3 pt-3 border-t border-border/40">
             <span className="text-[10px] text-muted-foreground font-semibold uppercase block mb-1">
-              Tomorrow
+              {t("calendar.todayPanel.tomorrow")}
             </span>
             <button
               onClick={() => handleEventClick(tomorrowEvent.dtstart)}
               className="w-full text-left px-2.5 py-2 hover:bg-surface-hover rounded-lg border border-transparent hover:border-border/40 transition-colors flex flex-col gap-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               <div className="flex items-center justify-between font-medium">
-                <span className="truncate text-foreground font-semibold">{tomorrowEvent.summary || "(No Title)"}</span>
+                <span className="truncate text-foreground font-semibold">{tomorrowEvent.summary || t("calendar.untitled")}</span>
                 <span className="text-[10px] text-muted-foreground shrink-0 flex items-center gap-0.5">
                   <Clock size={10} /> {format(new Date(tomorrowEvent.dtstart), "HH:mm")}
                 </span>

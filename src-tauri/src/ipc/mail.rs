@@ -12,32 +12,73 @@ use crate::ipc::{IpcError, IpcErrorCode};
 /// The Tauri event carrying one `ferryx_mail::host::MailEvent`.
 pub const MAIL_EVENT: &str = "mail://event";
 
+/// Wire code of an attachment the app refuses to hand to the system opener.
+pub const MAIL_ATTACHMENT_BLOCKED: &str = "MAIL_ATTACHMENT_BLOCKED";
+
 /// Runs one mail UI method (`method` with its positional `args` array) in the daemon.
-/// Refusals keep their wire code (`MAIL_UNKNOWN_METHOD`, `MAIL_FAILED`, `MAIL_UNAVAILABLE`, ...).
+///
+/// Refusals keep their wire code (`MAIL_UNKNOWN_METHOD`, `MAIL_FAILED`, `MAIL_UNAVAILABLE`,
+/// `MAIL_OWNER_ONLY`, ...) and details. Each call runs on its own daemon connection, so a
+/// two-minute SMTP send never holds up the app's other daemon requests, and a call the daemon
+/// never received is retried once on a fresh connection.
 #[tauri::command]
 pub async fn cmd_mail_call(
     daemon_client: State<'_, Arc<DaemonClient>>,
     method: String,
     args: serde_json::Value,
 ) -> Result<serde_json::Value, IpcError> {
-    match daemon_client.send_request(DaemonRequest::Mail { method, args }).await? {
+    match daemon_client.send_request_one_shot(DaemonRequest::Mail { method, args }).await? {
         DaemonResponse::MailOk { value } => Ok(value),
-        DaemonResponse::Error { message, code, details } => {
-            let mut error = IpcError::new(
-                code.as_deref().map(IpcErrorCode::from_code_str).unwrap_or(IpcErrorCode::DaemonUpgradeRequired),
-                message,
-            );
+        DaemonResponse::Error { message, code: Some(code), details } => {
+            let mut error = IpcError::new(IpcErrorCode::from_code_str(&code), message);
             error.details = details;
             Err(error)
+        }
+        DaemonResponse::Error { message, code: None, details } => {
+            Err(codeless_mail_error(&daemon_client, message, details).await)
         }
         _ => Err(IpcError::internal("Unexpected daemon mail response")),
     }
 }
 
+/// A refusal without a wire code. Every mail path of a daemon that serves mail answers with a
+/// code, so a code-less answer is either a daemon that predates mail (it cannot parse the
+/// request: upgrade required) or a generic daemon failure. The daemon's capabilities tell the
+/// two apart; nothing is inferred from the message text.
+async fn codeless_mail_error(
+    daemon_client: &DaemonClient,
+    message: String,
+    details: Option<serde_json::Value>,
+) -> IpcError {
+    let serves_mail = match daemon_client.send_request_one_shot(DaemonRequest::GetCapabilities).await {
+        Ok(DaemonResponse::CapabilitiesOk { capabilities }) => {
+            Some(capabilities.iter().any(|c| c == crate::daemon::mail_service::MAIL_CAPABILITY))
+        }
+        _ => None,
+    };
+    mail_error_without_code(serves_mail, message, details)
+}
+
+/// [`codeless_mail_error`]'s decision: `serves_mail` is whether the daemon advertises
+/// `mailV1` (`None`: its capabilities could not be read).
+fn mail_error_without_code(
+    serves_mail: Option<bool>,
+    message: String,
+    details: Option<serde_json::Value>,
+) -> IpcError {
+    let code = match serves_mail {
+        Some(false) => IpcErrorCode::DaemonUpgradeRequired,
+        Some(true) | None => IpcErrorCode::Custom("MAIL_FAILED".into()),
+    };
+    let mut error = IpcError::new(code, message);
+    error.details = Some(details.unwrap_or_else(|| serde_json::json!({ "daemonCode": null })));
+    error
+}
+
 /// The folder the mail backend writes fetched attachments to (`<data>/mail/AttachmentCache`).
 fn attachment_cache() -> Result<std::path::PathBuf, IpcError> {
     crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key))
-        .map(|dir| dir.join("mail").join("AttachmentCache"))
+        .map(|dir| ferryx_mail::host::attachment_cache_dir(&dir))
         .ok_or_else(|| IpcError::new(IpcErrorCode::IoError, "no Ferryx data directory"))
 }
 
@@ -54,11 +95,66 @@ fn cached_attachment(path: &str) -> Result<std::path::PathBuf, IpcError> {
     }
 }
 
+/// Extensions whose default handler runs code, installs something, or opens a page that can
+/// script: the same list as `ui/src/mail/app/utils/attachmentSafety.ts` (keep them in step).
+const DANGEROUS_EXTENSIONS: &[&str] = &[
+    // Windows native executables and installers
+    "exe", "scr", "com", "pif", "msi", "bat", "cmd", "lnk", "gadget", "url", "cpl", "msc", "scf",
+    // Windows script hosts
+    "ps1", "ps1xml", "psc1", "vbs", "vbe", "js", "jse", "wsf", "ws", "wsh", "hta", "reg",
+    // macOS native packages and scripts
+    "app", "dmg", "pkg", "command", "workflow", "scpt", "applescript", "terminal",
+    // Linux native packages and scripts
+    "deb", "rpm", "appimage", "sh", "bash", "run",
+    // Cross-platform runtimes
+    "jar", "py", "pyw",
+    // HTML-style content
+    "html", "htm",
+    // Disk images
+    "iso", "img",
+    // Office macro formats
+    "docm", "dotm", "xlsm", "xltm", "xlam", "pptm", "potm", "ppam", "ppsm",
+    // Windows packages and diagnostics
+    "msix", "msixbundle", "appx", "appxbundle", "diagcab", "application", "appref-ms",
+    "library-ms", "settingcontent-ms", "searchconnector-ms", "chm", "hlp", "xll", "one",
+    "onepkg", "vhd", "vhdx", "mht", "mhtml", "svg", "xhtml", "shtml", "xht",
+    // Linux desktop launchers
+    "desktop",
+    // macOS internet / file locations
+    "webloc", "inetloc", "fileloc",
+];
+
+/// The first dangerous extension among every dotted segment of `file_name` (so
+/// `invoice.pdf.exe` and `report.exe.pdf` both match), case-insensitively, with surrounding
+/// whitespace, control characters and Windows' ignored trailing dots stripped.
+fn dangerous_extension(file_name: &str) -> Option<String> {
+    let trimmed = file_name.trim_end_matches(|c: char| c == '.' || c.is_whitespace() || c.is_control());
+    trimmed.split('.').skip(1).find_map(|segment| {
+        let segment = segment
+            .trim_matches(|c: char| c.is_whitespace() || c.is_control())
+            .to_ascii_lowercase();
+        DANGEROUS_EXTENSIONS.contains(&segment.as_str()).then_some(segment)
+    })
+}
+
 /// Opens a fetched attachment in the system's default app.
+///
+/// A file whose extension would run code when opened (see [`DANGEROUS_EXTENSIONS`]) is never
+/// handed to the system opener, whatever the webview asked: the call fails with
+/// `MAIL_ATTACHMENT_BLOCKED` (details `{ extension, saveInstead: true }`) and the UI offers
+/// to save it to Downloads instead (`cmd_mail_save_attachment`).
 #[tauri::command]
 pub async fn cmd_mail_open_attachment(path: String) -> Result<(), IpcError> {
     crate::ipc::run_blocking(move || {
         let file = cached_attachment(&path)?;
+        let name = file.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        if let Some(extension) = dangerous_extension(&name) {
+            return Err(IpcError::new(
+                IpcErrorCode::Custom(MAIL_ATTACHMENT_BLOCKED.into()),
+                format!("Ferryx does not open .{extension} attachments directly; save it and open it yourself if you trust it"),
+            )
+            .with_details(serde_json::json!({ "extension": extension, "saveInstead": true })));
+        }
         crate::ipc::browser::open_system_target(file.as_os_str())
     })
     .await
@@ -89,9 +185,24 @@ pub async fn cmd_mail_save_attachment<R: tauri::Runtime>(
     .await
 }
 
+/// Delay before the next subscription attempt after `failures` consecutive failed ones:
+/// 1 s doubling to 30 s.
+fn resubscribe_delay(failures: u32) -> std::time::Duration {
+    let shift = failures.saturating_sub(1).min(5);
+    std::time::Duration::from_secs(1u64 << shift).min(std::time::Duration::from_secs(30))
+}
+
 /// Starts forwarding the daemon's mail events to every window as `mail://event`. Idempotent:
-/// one forwarder runs per app, and it restarts after the daemon connection drops (handover,
-/// daemon restart) once a window calls this again.
+/// one forwarder runs per app for the app's life.
+///
+/// The forwarder re-subscribes by itself whenever the daemon stream ends (handover, daemon
+/// restart, a failed subscription), backing off from 1 s to 30 s, so windows keep receiving
+/// new mail without calling this again. After a re-subscription it emits
+/// `accountsChanged` with an empty `accountId` ("everything may have changed"), so windows
+/// reload what they missed while the stream was down.
+///
+/// The first call answers with the first subscription's outcome: `true` subscribed, `false`
+/// the daemon predates the mail backend, or its error. The forwarder keeps retrying either way.
 #[tauri::command]
 pub async fn cmd_mail_watch<R: tauri::Runtime>(
     app: AppHandle<R>,
@@ -102,24 +213,124 @@ pub async fn cmd_mail_watch<R: tauri::Runtime>(
     if WATCHING.swap(true, Ordering::SeqCst) {
         return Ok(true);
     }
-    let mut events = match daemon_client.subscribe_mail().await {
-        Ok(Some(events)) => events,
-        Ok(None) => {
-            WATCHING.store(false, Ordering::SeqCst);
-            return Ok(false);
-        }
-        Err(error) => {
-            WATCHING.store(false, Ordering::SeqCst);
-            return Err(error);
-        }
-    };
+    let client = Arc::clone(daemon_client.inner());
+    let (first_tx, first_rx) = tokio::sync::oneshot::channel::<Result<bool, IpcError>>();
     tauri::async_runtime::spawn(async move {
-        while let Some(event) = events.recv().await {
-            if let Err(error) = app.emit(MAIL_EVENT, &event) {
-                tracing::debug!(%error, "mail event was not emitted");
+        let mut first = Some(first_tx);
+        let mut failures: u32 = 0;
+        let mut subscribed_before = false;
+        loop {
+            let outcome = client.subscribe_mail().await;
+            let report = match &outcome {
+                Ok(Some(_)) => Ok(true),
+                Ok(None) => Ok(false),
+                Err(error) => Err(error.clone()),
+            };
+            if let Some(first) = first.take() {
+                let _ = first.send(report);
             }
+            match outcome {
+                Ok(Some(mut events)) => {
+                    failures = 0;
+                    if subscribed_before {
+                        let refresh = ferryx_mail::host::MailEvent::AccountsChanged { account_id: String::new() };
+                        if let Err(error) = app.emit(MAIL_EVENT, &refresh) {
+                            tracing::debug!(%error, "mail refresh event was not emitted");
+                        }
+                    }
+                    subscribed_before = true;
+                    while let Some(event) = events.recv().await {
+                        if let Err(error) = app.emit(MAIL_EVENT, &event) {
+                            tracing::debug!(%error, "mail event was not emitted");
+                        }
+                    }
+                    tracing::debug!("mail event stream ended; re-subscribing");
+                    failures = 1;
+                }
+                Ok(None) => failures = failures.saturating_add(1).max(6),
+                Err(error) => {
+                    failures = failures.saturating_add(1);
+                    tracing::debug!(%error, failures, "mail subscription failed; retrying");
+                }
+            }
+            tokio::time::sleep(resubscribe_delay(failures)).await;
         }
-        WATCHING.store(false, Ordering::SeqCst);
     });
-    Ok(true)
+    first_rx
+        .await
+        .unwrap_or_else(|_| Err(IpcError::internal("mail event forwarder ended before subscribing")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn executable_and_scriptable_attachments_are_never_opened() {
+        for name in [
+            "a1b2_invoice.exe",
+            "a1b2_Invoice.PDF.EXE",
+            "a1b2_report.exe.pdf",
+            "a1b2_setup.msi ",
+            "a1b2_run.sh.",
+            "a1b2_launcher.desktop",
+            "a1b2_help.chm",
+            "a1b2_addin.xll",
+            "a1b2_notes.one",
+            "a1b2_deploy.application",
+            "a1b2_x.appref-ms",
+            "a1b2_x.library-ms",
+            "a1b2_x.settingcontent-ms",
+            "a1b2_logo.svg",
+            "a1b2_page.xhtml",
+            "a1b2_archive.mht",
+            "a1b2_site.webloc",
+            "a1b2_site.inetloc",
+            "a1b2_file.fileloc",
+            "a1b2_tool.command",
+        ] {
+            assert!(dangerous_extension(name).is_some(), "{name} must be blocked");
+        }
+        for name in ["a1b2_report.pdf", "a1b2_photo.jpeg", "a1b2_notes.txt", "a1b2_noextension", "a1b2_data.csv"] {
+            assert_eq!(dangerous_extension(name), None, "{name} opens normally");
+        }
+        assert_eq!(dangerous_extension("a1b2_Invoice.PDF.EXE").as_deref(), Some("exe"));
+    }
+
+    #[test]
+    fn the_rust_list_mirrors_the_ui_list() {
+        let ui = include_str!("../../../ui/src/mail/app/utils/attachmentSafety.ts");
+        let start = ui.find("DANGEROUS_EXTENSIONS").expect("ui list");
+        let end = start + ui[start..].find("]);").expect("ui list end");
+        let ui_extensions: std::collections::BTreeSet<String> = ui[start..end]
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .map(|quoted| quoted.trim_start_matches('.').to_owned())
+            .collect();
+        let rust: std::collections::BTreeSet<String> = DANGEROUS_EXTENSIONS.iter().map(|ext| (*ext).to_owned()).collect();
+        assert_eq!(rust, ui_extensions, "keep the two attachment lists in step");
+    }
+
+    #[test]
+    fn a_codeless_refusal_is_an_upgrade_only_when_the_daemon_lacks_mail() {
+        let old = mail_error_without_code(Some(false), "Malformed request".into(), None);
+        assert_eq!(old.code, IpcErrorCode::DaemonUpgradeRequired);
+        let current = mail_error_without_code(Some(true), "boom".into(), None);
+        assert_eq!(current.code.to_string(), "MAIL_FAILED");
+        assert!(current.details.is_some());
+        let unknown = mail_error_without_code(None, "boom".into(), Some(serde_json::json!({"x": 1})));
+        assert_eq!(unknown.code.to_string(), "MAIL_FAILED");
+        assert_eq!(unknown.details, Some(serde_json::json!({"x": 1})));
+    }
+
+    #[test]
+    fn resubscription_backs_off_from_one_second_to_thirty() {
+        assert_eq!(resubscribe_delay(0), std::time::Duration::from_secs(1));
+        assert_eq!(resubscribe_delay(1), std::time::Duration::from_secs(1));
+        assert_eq!(resubscribe_delay(2), std::time::Duration::from_secs(2));
+        assert_eq!(resubscribe_delay(5), std::time::Duration::from_secs(16));
+        assert_eq!(resubscribe_delay(6), std::time::Duration::from_secs(30));
+        assert_eq!(resubscribe_delay(u32::MAX), std::time::Duration::from_secs(30));
+    }
 }

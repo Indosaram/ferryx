@@ -1,12 +1,20 @@
 //! The host side of the mail backend: open the store, receive its events, and stop it.
 //!
-//! The daemon calls [`open`] once at start with its data directory and the store's credential
-//! key, then [`crate::dispatch::dispatch`] for every UI call. Events (new mail, accounts
-//! changed, re-authentication required) arrive on the channel [`open`] returns.
+//! The daemon calls [`open`] with its data directory and the store's credential key before the
+//! first mail call, then [`crate::dispatch::dispatch`] for every UI call. Events (new mail,
+//! accounts changed, re-authentication required, scheduler, sync and dead-lettered offline
+//! mutations) arrive on the channel [`open`] returns.
+//!
+//! The store is a SQLCipher database keyed with a passphrase derived from the credential key
+//! ([`store_passphrase`]); the mail directory is private to the user on Unix (0700, store files
+//! 0600). Neither is a boundary against code running as the same user: such code can read the
+//! OS keystore entry the daemon reads. Encryption protects the store at rest (backups, another
+//! account, a lost disk), and the daemon refuses send/export/settings methods from processes
+//! inside Ferryx panes (see the daemon's mail gate).
 
 use std::ffi::{c_char, CStr};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::error::{MailFfiError, Result};
 use crate::state::{self, AppCtx};
@@ -37,25 +45,133 @@ pub enum MailEvent {
         cursor: u64,
         epoch: u64,
     },
+    /// A scheduler transition (contract C1). `event` is one of `sendLaterSent`,
+    /// `sendLaterFailed`, `sendLaterUncertain`, `reminderTriggered`, `snoozeTriggered`,
+    /// `agentSendQueued`, `agentSendSent`, `agentSendCancelled`, `agentSendFailed`.
+    #[serde(rename_all = "camelCase")]
+    Scheduler {
+        event: String,
+        item_id: String,
+        account_id: Option<String>,
+        email_id: Option<String>,
+        error: Option<String>,
+    },
+    /// One account's sync pass: `state` is `started`, `finished` or `error`.
+    #[serde(rename_all = "camelCase")]
+    Sync {
+        account_id: String,
+        state: String,
+        error: Option<String>,
+    },
+    /// An offline mutation was dead-lettered: it will never be replayed (contract C1, B5).
+    #[serde(rename_all = "camelCase")]
+    MutationFailed {
+        account_id: String,
+        email_ids: Vec<String>,
+        op: String,
+        error: String,
+    },
 }
 
 pub type EventSender = tokio::sync::broadcast::Sender<MailEvent>;
 
 static EVENTS: OnceLock<EventSender> = OnceLock::new();
+/// Set once, at the end of a successful [`open`]; a failed open leaves it unset so the next
+/// call retries.
+static OPENED: OnceLock<EventSender> = OnceLock::new();
+/// Serializes [`open`]: two first callers must not both open the store, install the context
+/// and re-arm the agent send queue.
+static OPEN_LOCK: Mutex<()> = Mutex::new(());
 
 /// Where the store lives under `data_dir`.
 pub fn db_path(data_dir: &Path) -> PathBuf {
     data_dir.join("mail").join("mail.db")
 }
 
-/// Opens (creating and migrating) the store under `data_dir`, makes it the backend's store,
-/// re-arms agent sends still inside their undo window, and starts sync for every account.
+/// Where fetched attachments are cached under `data_dir` (the backend writes there).
+pub fn attachment_cache_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("mail").join("AttachmentCache")
+}
+
+/// Whether [`open`] has completed in this process.
+pub fn is_open() -> bool {
+    OPENED.get().is_some()
+}
+
+/// The SQLCipher passphrase of the store: 64 hex characters derived from the credential key
+/// with a fixed domain label, so the store key and the per-secret key are never the same bytes
+/// while both still come from the one key the OS keystore holds.
+pub fn store_passphrase(credential_key: &[u8; 32]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"ferryx-mail sqlcipher store key v1\0");
+    hasher.update(credential_key);
+    hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Makes `path` private to the user: 0700 for a directory, 0600 for a file. Unix only; on
+/// Windows the per-user profile ACL already keeps other users out. Best effort: a failure is
+/// logged, never fatal.
+pub fn restrict_to_owner(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let Ok(metadata) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        if metadata.file_type().is_symlink() {
+            return;
+        }
+        let mode = if metadata.is_dir() { 0o700 } else { 0o600 };
+        if metadata.permissions().mode() & 0o777 != mode {
+            if let Err(error) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)) {
+                log::warn!("could not restrict {} to its owner: {error}", path.display());
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+/// The store, its sidecars and the attachment cache (and every cached file) made private.
+fn restrict_store(data_dir: &Path, db_path: &Path) {
+    if let Some(mail_dir) = db_path.parent() {
+        restrict_to_owner(mail_dir);
+    }
+    restrict_to_owner(db_path);
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = db_path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        restrict_to_owner(Path::new(&sidecar));
+    }
+    let cache = attachment_cache_dir(data_dir);
+    if std::fs::create_dir_all(&cache).is_ok() {
+        restrict_to_owner(&cache);
+        if let Ok(entries) = std::fs::read_dir(&cache) {
+            for entry in entries.flatten() {
+                restrict_to_owner(&entry.path());
+            }
+        }
+    }
+}
+
+/// Opens (creating, migrating and, if it is still plaintext, encrypting) the store under
+/// `data_dir`, makes it the backend's store, re-arms agent sends still inside their undo
+/// window, starts the scheduler (the daemon owns it: contract C2) and starts sync for every
+/// account.
 ///
-/// `credential_key` encrypts each stored secret (AES-256-GCM); it never touches the disk
-/// next to the store. Returns the event channel; a second call returns the same channel and
-/// keeps the store that is already open.
+/// `credential_key` encrypts each stored secret (AES-256-GCM) and, through
+/// [`store_passphrase`], the whole store (SQLCipher); it never touches the disk next to the
+/// store. Returns the event channel. Calls are serialized: a second call after a success
+/// returns the same channel and keeps the store that is already open; a call after a failure
+/// tries again.
+///
+/// Blocking (disk, SQLCipher key derivation): call it off the async runtime.
 pub fn open(data_dir: &Path, credential_key: [u8; 32]) -> Result<EventSender> {
-    if let Some(events) = EVENTS.get() {
+    let _serialized = OPEN_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(events) = OPENED.get() {
         return Ok(events.clone());
     }
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -63,12 +179,17 @@ pub fn open(data_dir: &Path, credential_key: [u8; 32]) -> Result<EventSender> {
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| MailFfiError::Internal(format!("mail store directory: {e}")))?;
+        restrict_to_owner(parent);
     }
-    let pool = ferryx_mail_core::db::init_database_pool(&db_path)?;
+    let passphrase = store_passphrase(&credential_key);
+    let opened = ferryx_mail_core::db::init_encrypted_database_pool(&db_path, &passphrase)?;
+    restrict_store(data_dir, &db_path);
     let ctx = Arc::new(AppCtx {
-        pool,
+        pool: opened.pool,
         db_path,
-        sqlcipher_key: String::new(),
+        // The transfer artifact keys its database copy with this; empty while the store is
+        // still plaintext (a conversion that failed this run is retried at the next open).
+        sqlcipher_key: if opened.encrypted { passphrase } else { String::new() },
         credential_key,
     });
     state::set_ctx(Arc::clone(&ctx))?;
@@ -81,9 +202,13 @@ pub fn open(data_dir: &Path, credential_key: [u8; 32]) -> Result<EventSender> {
     if let Err(e) = crate::ffi::agent_send_delay::resume_pending(&ctx) {
         log::error!("agent send queue recovery failed: {e}");
     }
+    // Scheduled sends, snoozes, reminders and the agent send backstop run while the daemon
+    // does, whether or not a mail window is open.
+    crate::ffi::organize_api::start_scheduler(Arc::clone(&ctx));
     if !crate::ffi::MahoMailStartAllAccountSync() {
         log::error!("mail sync did not start for the stored accounts");
     }
+    let _ = OPENED.set(events.clone());
     Ok(events)
 }
 
@@ -110,27 +235,75 @@ fn text(ptr: *const c_char) -> String {
         .into_owned()
 }
 
+/// Maps one call of the backend's 4-string event callback to a [`MailEvent`].
+///
+/// Wire encoding per `event_type`:
+/// - `accounts-changed`, `auth-reauth-required` (`provider`, `reason`), `auth-refresh-succeeded`;
+/// - `scheduler`: `account_id` may be empty, `provider` is the event name, `reason` is JSON
+///   `{"itemId": String, "emailId": String|null, "error": String|null}`;
+/// - `sync`: `provider` is the state (`started` | `finished` | `error`), `reason` the error
+///   text (empty for none);
+/// - `mutationFailed`: `provider` is the operation, `reason` is JSON
+///   `{"emailIds": [String], "error": String}`.
+fn map_event(event_type: &str, account_id: String, provider: String, reason: String) -> Option<MailEvent> {
+    let non_empty = |text: String| Some(text).filter(|text| !text.is_empty());
+    Some(match event_type {
+        "accounts-changed" => MailEvent::AccountsChanged { account_id },
+        "auth-reauth-required" => MailEvent::AuthRequired {
+            account_id,
+            provider,
+            reason,
+        },
+        "auth-refresh-succeeded" => MailEvent::AuthRefreshSucceeded { account_id },
+        "scheduler" => {
+            let detail: serde_json::Value = serde_json::from_str(&reason).unwrap_or_default();
+            let field = |name: &str| detail.get(name).and_then(|value| value.as_str()).map(str::to_owned);
+            MailEvent::Scheduler {
+                event: provider,
+                item_id: field("itemId").unwrap_or_default(),
+                account_id: non_empty(account_id),
+                email_id: field("emailId"),
+                error: field("error"),
+            }
+        }
+        "sync" => MailEvent::Sync {
+            account_id,
+            state: provider,
+            error: non_empty(reason),
+        },
+        "mutationFailed" => {
+            let detail: serde_json::Value = serde_json::from_str(&reason).unwrap_or_default();
+            MailEvent::MutationFailed {
+                account_id,
+                email_ids: detail
+                    .get("emailIds")
+                    .and_then(|ids| ids.as_array())
+                    .map(|ids| ids.iter().filter_map(|id| id.as_str().map(str::to_owned)).collect())
+                    .unwrap_or_default(),
+                op: provider,
+                error: detail
+                    .get("error")
+                    .and_then(|error| error.as_str())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| reason.clone()),
+            }
+        }
+        other => {
+            log::warn!("mail event {other} has no host mapping");
+            return None;
+        }
+    })
+}
+
 unsafe extern "C" fn on_event(
     event_type: *const c_char,
     account_id: *const c_char,
     provider: *const c_char,
     reason: *const c_char,
 ) {
-    let account_id = text(account_id);
-    let event = match text(event_type).as_str() {
-        "accounts-changed" => MailEvent::AccountsChanged { account_id },
-        "auth-reauth-required" => MailEvent::AuthRequired {
-            account_id,
-            provider: text(provider),
-            reason: text(reason),
-        },
-        "auth-refresh-succeeded" => MailEvent::AuthRefreshSucceeded { account_id },
-        other => {
-            log::warn!("mail event {other} has no host mapping");
-            return;
-        }
-    };
-    send(event);
+    if let Some(event) = map_event(&text(event_type), text(account_id), text(provider), text(reason)) {
+        send(event);
+    }
 }
 
 unsafe extern "C" fn on_new_mail(
@@ -177,5 +350,90 @@ mod tests {
     #[test]
     fn the_store_lives_in_a_mail_directory() {
         assert_eq!(db_path(Path::new("/d")), PathBuf::from("/d/mail/mail.db"));
+        assert_eq!(attachment_cache_dir(Path::new("/d")), PathBuf::from("/d/mail/AttachmentCache"));
+    }
+
+    #[test]
+    fn the_store_passphrase_is_derived_not_the_credential_key() {
+        let key = [7u8; 32];
+        let passphrase = store_passphrase(&key);
+        assert_eq!(passphrase.len(), 64);
+        assert!(passphrase.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(passphrase, store_passphrase(&key), "stable across opens");
+        let raw: String = key.iter().map(|b| format!("{b:02x}")).collect();
+        assert_ne!(passphrase, raw);
+        assert_ne!(passphrase, store_passphrase(&[8u8; 32]));
+    }
+
+    #[test]
+    fn scheduler_events_map_to_the_c1_shape() {
+        let event = map_event(
+            "scheduler",
+            "acct".into(),
+            "sendLaterFailed".into(),
+            r#"{"itemId":"s1","emailId":null,"error":"smtp down"}"#.into(),
+        )
+        .unwrap();
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "kind": "scheduler",
+                "event": "sendLaterFailed",
+                "itemId": "s1",
+                "accountId": "acct",
+                "emailId": null,
+                "error": "smtp down",
+            })
+        );
+        let no_account = map_event("scheduler", String::new(), "reminderTriggered".into(), r#"{"itemId":"e1","emailId":"e1"}"#.into()).unwrap();
+        assert!(matches!(no_account, MailEvent::Scheduler { account_id: None, email_id: Some(_), error: None, .. }));
+    }
+
+    #[test]
+    fn sync_and_mutation_events_map_to_the_c1_shape() {
+        let sync = serde_json::to_value(map_event("sync", "a".into(), "error".into(), "timeout".into()).unwrap()).unwrap();
+        assert_eq!(sync, serde_json::json!({"kind": "sync", "accountId": "a", "state": "error", "error": "timeout"}));
+        let done = serde_json::to_value(map_event("sync", "a".into(), "finished".into(), String::new()).unwrap()).unwrap();
+        assert_eq!(done["error"], serde_json::Value::Null);
+        let failed = map_event(
+            "mutationFailed",
+            "a".into(),
+            "move".into(),
+            r#"{"emailIds":["e1","e2"],"error":"UIDVALIDITY changed"}"#.into(),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(failed).unwrap(),
+            serde_json::json!({
+                "kind": "mutationFailed",
+                "accountId": "a",
+                "emailIds": ["e1", "e2"],
+                "op": "move",
+                "error": "UIDVALIDITY changed",
+            })
+        );
+        assert!(map_event("something-new", "a".into(), String::new(), String::new()).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restrict_to_owner_makes_directories_0700_and_files_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "ferryx-mail-perm-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("mail.db");
+        std::fs::write(&file, b"x").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        restrict_to_owner(&dir);
+        restrict_to_owner(&file);
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -81,9 +81,11 @@ impl DaemonWorkspaceService {
     }
 
     /// Loads the catalog without probing any workspace root: rows keep the availability they
-    /// were last persisted with and nothing is published to the mirror registry until
-    /// [`Self::resolve_boot_availability`] runs. Requests in between resolve managers from the
-    /// catalog row (`worktree_manager`), and inventory reads probe roots themselves.
+    /// were last persisted with until [`Self::resolve_boot_availability`] runs. Mirror rows last
+    /// persisted Ready are published at once with unprobed managers, so the remote project list
+    /// during the scan is the one the daemon served before it stopped; the scan withdraws those
+    /// that no longer resolve. Requests in between resolve managers from the catalog row
+    /// (`worktree_manager`), and inventory reads probe roots themselves.
     pub(crate) fn load(registry: WorkspaceRegistry, catalog_path: PathBuf) -> Self {
         let mut catalog = workspace_catalog::load(&catalog_path);
         let journal = crate::remote::machine_operation_journal::MachineOperationJournal::open(
@@ -97,6 +99,14 @@ impl DaemonWorkspaceService {
             }
         }
         let boot_scan_pending = catalog.as_ref().is_ok_and(|c| !c.workspaces.is_empty());
+        if let Ok(c) = &catalog {
+            for (id, row) in &c.workspaces {
+                if row.mirror_exposed && row.availability == Availability::Ready {
+                    let manager = WorktreeManager::from_catalog_root(row.repo_root.clone());
+                    registry.publish(id.clone(), manager);
+                }
+            }
+        }
         Self {
             boot_scan_pending: std::sync::atomic::AtomicBool::new(boot_scan_pending),
             machine_events: std::sync::Arc::new(Default::default()),
@@ -126,8 +136,9 @@ impl DaemonWorkspaceService {
     /// Probes every catalog row loaded by [`Self::load`] once and applies each result as it
     /// lands. Probes hold no lock; a result is applied under the mutation gate only while the
     /// row is still the one probed, so a registration or removal that raced the scan wins, and
-    /// a workspace a registration already published is left alone. Only mirror-exposed rows
-    /// reach the legacy mirror registry. Blocking: call it through `run_blocking`.
+    /// a workspace already published for the probed root is left alone. Only mirror-exposed rows
+    /// reach the legacy mirror registry, and a mirror row [`Self::load`] published that no
+    /// longer resolves is withdrawn from it. Blocking: call it through `run_blocking`.
     pub(crate) fn resolve_boot_availability(&self) {
         if !self
             .boot_scan_pending
@@ -167,10 +178,20 @@ impl DaemonWorkspaceService {
                 }
                 row.availability = availability;
             }
-            if let Some(manager) = manager {
-                if !self.registry.contains(&id) {
+            match manager {
+                Some(manager) if !self.registry.contains(&id) => {
                     self.registry.publish(id, manager);
                 }
+                Some(_) => {}
+                None if probed.mirror_exposed
+                    && self
+                        .registry
+                        .manager(&id)
+                        .is_ok_and(|published| published.repo_root() == probed.repo_root) =>
+                {
+                    self.registry.unregister(&id);
+                }
+                None => {}
             }
         }
         tracing::info!(
@@ -601,10 +622,58 @@ impl DaemonWorkspaceService {
 mod catalog_tests {
     use super::*;
 
-    /// The daemon boot loads 30 catalog workspaces without probing a root: no `git` runs and no
-    /// workspace reaches the mirror registry before the listener binds. The scan afterwards
-    /// resolves every row and publishes the mirror rows; a removal that raced the scan wins, and
-    /// a root that vanished while the daemon was down resolves to Missing.
+    /// Verifier (todo 12): right after a deferred boot the remote gateway serves its project
+    /// list (`get_workspace_state` -> `WorkspaceSnapshotCache::build`) from the mirror registry.
+    /// A mirror-exposed, persisted-Ready catalog workspace must be listed there before the
+    /// post-bind scan, as the pre-change boot did.
+    #[tokio::test]
+    async fn verify12_mirror_workspace_is_listed_before_the_boot_scan() {
+        crate::ipc::run_blocking(|| {
+            let root = tempfile::tempdir().unwrap();
+            let home = fs::canonicalize(root.path()).unwrap();
+            let path = home.join("data/machine-workspaces.v1.json");
+            let repo = home.join("ws-m");
+            fs::create_dir(&repo).unwrap();
+            let status = std::process::Command::new("git")
+                .args(["init", "--quiet"])
+                .arg(&repo)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let mut catalog = Catalog::default();
+            catalog.workspaces.insert(
+                "ws-m".into(),
+                CatalogRow {
+                    repo_root: repo.clone(),
+                    mirror_exposed: true,
+                    availability: Availability::Ready,
+                },
+            );
+            workspace_catalog::persist(&path, &catalog).unwrap();
+            let registry = WorkspaceRegistry::new();
+            let service = DaemonWorkspaceService::load(registry.clone(), path);
+            let listed: Vec<String> = registry.list().into_iter().map(|(id, _)| id).collect();
+            assert_eq!(
+                listed,
+                vec!["ws-m".to_string()],
+                "remote project list during the boot window"
+            );
+            let manager = registry.manager("ws-m").unwrap();
+            assert_eq!(manager.repo_root(), repo);
+            assert!(manager.is_git_backed(), "the unprobed manager probes Git on first use");
+            service.resolve_boot_availability();
+            assert!(registry.contains("ws-m"), "the scan keeps a root that still resolves");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// The daemon boot loads 30 catalog workspaces without probing a root: no `git` runs and only
+    /// the mirror rows last persisted Ready reach the mirror registry before the listener binds.
+    /// The scan afterwards resolves every row and publishes the mirror rows; a removal that raced
+    /// the scan wins, and a root that vanished while the daemon was down resolves to Missing and
+    /// is withdrawn from the mirror registry.
     #[tokio::test]
     async fn boot_load_defers_the_workspace_scan_until_resolved() {
         crate::ipc::run_blocking(|| {
@@ -652,7 +721,12 @@ mod catalog_tests {
                 "loading 31 catalog workspaces took {elapsed:?}"
             );
             assert!(service.boot_scan_pending());
-            assert!(registry.list().is_empty(), "nothing is published before the scan");
+            let listed: Vec<String> = registry.list().into_iter().map(|(id, _)| id).collect();
+            assert_eq!(
+                listed,
+                vec!["gone".to_string()],
+                "only persisted-Ready mirror rows are listed"
+            );
             let loaded = service.catalog().unwrap();
             assert_eq!(loaded.workspaces["ws-0"].availability, Availability::Invalid);
             assert_eq!(loaded.workspaces["gone"].availability, Availability::Ready);

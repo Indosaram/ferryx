@@ -221,12 +221,15 @@ pub extern "C" fn MahoMailOAuthComplete(
             return false;
         };
         accept_read(callback, user_data, move |ctx| {
+            // The token exchange runs with no database connection held.
             blocking_json(move || {
-                let mut conn = ctx
-                    .pool
-                    .get()
-                    .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                oauth::complete_oauth(&mut conn, &ctx.credential_key, &state, &code)
+                oauth::complete_oauth_from_pool(
+                    &ctx.pool,
+                    &ctx.credential_key,
+                    &state,
+                    &code,
+                    oauth::CompleteOAuthOptions::default(),
+                )
             })
         })
     })
@@ -255,12 +258,8 @@ pub extern "C" fn MahoMailOAuthCompleteWithOptions(
         };
         accept_read(callback, user_data, move |ctx| {
             blocking_json(move || {
-                let mut conn = ctx
-                    .pool
-                    .get()
-                    .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                oauth::complete_oauth_with_options(
-                    &mut conn,
+                oauth::complete_oauth_from_pool(
+                    &ctx.pool,
                     &ctx.credential_key,
                     &state,
                     &code,
@@ -371,6 +370,57 @@ pub extern "C" fn MahoMailGetAccount(
     })
 }
 
+/// Wire code of the refusal to point an account at a different server while keeping its
+/// stored secret (B14). The UI asks for the password (or a new sign-in for OAuth accounts)
+/// and resubmits with `password` set.
+pub(crate) const MAIL_CREDENTIALS_REQUIRED: &str = "MAIL_CREDENTIALS_REQUIRED";
+
+/// The server endpoints a stored secret was entered for.
+#[derive(Debug, Clone)]
+pub(crate) struct StoredEndpoints {
+    pub auth_type: String,
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+}
+
+/// Refuses an update that would send the stored password or OAuth token to another server:
+/// any IMAP/SMTP host or port change needs a new password in the same request, and an OAuth
+/// account cannot be moved at all (it signs in again instead).
+pub(crate) fn check_endpoint_change(
+    current: &StoredEndpoints,
+    request: &ferryx_mail_core::models::account::UpdateAccountRequest,
+) -> Result<(), MailFfiError> {
+    let host_changed = |new: &Option<String>, old: &str| {
+        new.as_deref()
+            .is_some_and(|new| !new.trim().eq_ignore_ascii_case(old.trim()))
+    };
+    let port_changed = |new: Option<u16>, old: u16| new.is_some_and(|new| new != old);
+    let moved = host_changed(&request.imap_host, &current.imap_host)
+        || host_changed(&request.smtp_host, &current.smtp_host)
+        || port_changed(request.imap_port, current.imap_port)
+        || port_changed(request.smtp_port, current.smtp_port);
+    if !moved {
+        return Ok(());
+    }
+    if current.auth_type.starts_with("oauth2") {
+        return Err(MailFfiError::InvalidRequest(format!(
+            "{MAIL_CREDENTIALS_REQUIRED}: an OAuth account cannot change its mail servers; sign in again instead"
+        )));
+    }
+    let new_password = request
+        .password
+        .as_deref()
+        .is_some_and(|password| !password.is_empty());
+    if !new_password {
+        return Err(MailFfiError::InvalidRequest(format!(
+            "{MAIL_CREDENTIALS_REQUIRED}: changing the IMAP/SMTP server or port needs the password again"
+        )));
+    }
+    Ok(())
+}
+
 #[no_mangle]
 pub extern "C" fn MahoMailUpdateAccount(
     request_json: *const c_char,
@@ -393,16 +443,30 @@ pub extern "C" fn MahoMailUpdateAccount(
                     .get()
                     .map_err(|e| MailFfiError::Pool(e.to_string()))?;
 
-                let exists: bool = db
-                    .query_row(
-                        "SELECT COUNT(*) > 0 FROM accounts WHERE id = ?1",
+                let current: Option<StoredEndpoints> = {
+                    use rusqlite::OptionalExtension;
+                    db.query_row(
+                        "SELECT auth_type, imap_host, imap_port, smtp_host, smtp_port FROM accounts WHERE id = ?1",
                         [&request.id],
-                        |row| row.get(0),
+                        |row| {
+                            Ok(StoredEndpoints {
+                                auth_type: row
+                                    .get::<_, Option<String>>(0)?
+                                    .unwrap_or_else(|| "password".to_string()),
+                                imap_host: row.get(1)?,
+                                imap_port: row.get::<_, i64>(2)? as u16,
+                                smtp_host: row.get(3)?,
+                                smtp_port: row.get::<_, i64>(4)? as u16,
+                            })
+                        },
                     )
-                    .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e)))?;
-                if !exists {
+                    .optional()
+                    .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e)))?
+                };
+                let Some(current) = current else {
                     return Err(MailFfiError::AccountNotFound(request.id));
-                }
+                };
+                check_endpoint_change(&current, &request)?;
 
                 let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
                 let mut set_clauses = Vec::new();

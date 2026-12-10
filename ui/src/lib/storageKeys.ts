@@ -97,7 +97,7 @@ export function getMigratedItem(
   const value = storage.getItem(key);
   if (value !== null) return value;
 
-  const legacyKeys = LEGACY_STORAGE_KEY_MAP[key] ?? [];
+  const legacyKeys = LEGACY_STORAGE_KEY_MAP[key] ?? MAIL_LEGACY_STORAGE_KEY_MAP[key] ?? [];
   for (const legacyKey of legacyKeys) {
     const legacyVal = storage.getItem(legacyKey);
     if (legacyVal !== null) {
@@ -212,3 +212,66 @@ export const STAR_NAG_DISABLED_STORAGE_KEY = "ferryx.starNag.disabled";
 
 
 
+/** Mail UI language chosen explicitly by the user ("en" | "ko"); absent means mail follows the app language. */
+export const MAIL_LANGUAGE_OVERRIDE_STORAGE_KEY = "ferryx.mail.language";
+
+// Mail pane UI state. Each key replaces a `maho-*` key of the Maho mail UI; `getMigratedItem`
+// copies the old value forward once (MAIL_LEGACY_STORAGE_KEY_MAP below).
+/** Calendar week start ("0" Sunday ... "6"), mirrored from the backend `calendar.week_start` setting. */
+export const MAIL_CALENDAR_WEEK_START_STORAGE_KEY = "ferryx.mail.calendar.weekStart";
+/** Mail list density: "comfortable" | "compact". */
+export const MAIL_DENSITY_STORAGE_KEY = "ferryx.mail.density";
+/** Expanded folder-tree node ids as a JSON array. */
+export const MAIL_FOLDER_TREE_EXPANDED_STORAGE_KEY = "ferryx.mail.folderTreeExpanded";
+/** Last behavior prefs the backend answered, painted before it answers again. */
+export const MAIL_BEHAVIOR_PREFS_CACHE_STORAGE_KEY = "ferryx.mail.behaviorPrefsCache:v1";
+/** Set once the mail onboarding tour finished. */
+export const MAIL_ONBOARDING_COMPLETED_STORAGE_KEY = "ferryx.mail.onboardingCompleted";
+/** Set once the HTML-translation hint was shown. */
+export const MAIL_HTML_TRANSLATION_HINT_STORAGE_KEY = "ferryx.mail.htmlTranslationHintShown";
+/** Recent search queries (JSON array). */
+export const MAIL_SEARCH_HISTORY_STORAGE_KEY = "ferryx.mail.searchHistory";
+/** Mail sidebar collapsed: "true" | "false". */
+export const MAIL_SIDEBAR_COLLAPSED_STORAGE_KEY = "ferryx.mail.sidebarCollapsed";
+/** Toolbar layout cache (JSON). */
+export const MAIL_TOOLBAR_CONFIG_CACHE_STORAGE_KEY = "ferryx.mail.toolbarConfigCache";
+/** Translation provider config (JSON). */
+export const MAIL_TRANSLATION_CONFIG_STORAGE_KEY = "ferryx.mail.translationConfig";
+
+/** `maho-*` keys of the Maho mail UI, read once and moved to their `ferryx.mail.*` key. */
+export const MAIL_LEGACY_STORAGE_KEY_MAP: Record<string, string[]> = {
+  [MAIL_CALENDAR_WEEK_START_STORAGE_KEY]: ["maho-calendar.week_start"],
+  [MAIL_DENSITY_STORAGE_KEY]: ["maho-density"],
+  [MAIL_FOLDER_TREE_EXPANDED_STORAGE_KEY]: ["maho-folder-tree-expanded"],
+  [MAIL_BEHAVIOR_PREFS_CACHE_STORAGE_KEY]: ["maho-mail-behavior-prefs-cache-v1"],
+  [MAIL_ONBOARDING_COMPLETED_STORAGE_KEY]: ["maho-onboarding-completed"],
+  [MAIL_HTML_TRANSLATION_HINT_STORAGE_KEY]: ["maho-qwen-html-translation-hint-shown"],
+  [MAIL_SEARCH_HISTORY_STORAGE_KEY]: ["maho-search-history"],
+  [MAIL_SIDEBAR_COLLAPSED_STORAGE_KEY]: ["maho-sidebar-collapsed"],
+  [MAIL_TOOLBAR_CONFIG_CACHE_STORAGE_KEY]: ["maho-toolbar-config-cache"],
+  [MAIL_TRANSLATION_CONFIG_STORAGE_KEY]: ["maho-translation-config"],
+};
+
+/**
+ * Retired mail keys. `maho-mail-list-snapshot-v1` held the subjects, senders and snippets of the
+ * last 50 inbox emails in plain localStorage; mail content must not persist outside the store.
+ */
+export const MAIL_RETIRED_STORAGE_KEYS: readonly string[] = ["maho-mail-list-snapshot-v1"];
+
+/** A mail pane key's value, migrated from its `maho-*` key on first read. */
+export function getMailItem(key: string): string | null {
+  try {
+    return getMigratedItem(key);
+  } catch {
+    return null;
+  }
+}
+
+/** Writes a mail pane key; storage being full or disabled is not an error. */
+export function setMailItem(key: string, value: string): void {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // ignore quota or disabled storage
+  }
+}
