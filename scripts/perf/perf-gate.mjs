@@ -699,6 +699,20 @@ async function settleHelperPty(connection, token, target, timeoutMs = 30_000) {
 }
 
 /**
+ * WKWebView keeps the devUrl origin's localStorage per user, not per HOME, so on macOS a debug GUI
+ * inherits the project list any earlier debug run stored there, and a stored list wins over the
+ * seeded session_state.json (App.tsx mergeRecoveredProjectBootstrap). Dropping the stored projects
+ * (and their pre-rename keys) makes the GUI restore the seeded workspace, as it does on a fresh
+ * Linux/Windows profile.
+ */
+export function forgetStoredProjects(html) {
+  const keys = ['projects', 'active-project'].flatMap((key) => ['ferryx', 'rorca', 'orca'].map((prefix) => `${prefix}.${key}`));
+  const script = `<script>try{for(const k of ${JSON.stringify(keys)})localStorage.removeItem(k)}catch(e){}</script>`;
+  const head = html.indexOf('<head>');
+  return head === -1 ? script + html : html.slice(0, head + 6) + script + html.slice(head + 6);
+}
+
+/**
  * Serves a built frontend at the debug GUI's devUrl (127.0.0.1:5173) with SPA fallback. The index
  * carries the dismissed first-run state, as in every native QA run: off macOS the auto-opened
  * welcome wizard is a yielding dialog, so no restored pane would ever attach a native surface.
@@ -706,7 +720,7 @@ async function settleHelperPty(connection, token, target, timeoutMs = 30_000) {
 function serveDist(dir) {
   const root = path.resolve(dir);
   const index = path.join(root, 'index.html');
-  const seededIndex = seedFirstRunState(readFileSync(index, 'utf8'));
+  const seededIndex = forgetStoredProjects(seedFirstRunState(readFileSync(index, 'utf8')));
   return Bun.serve({
     hostname: '127.0.0.1',
     port: 5173,
