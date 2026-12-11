@@ -4450,6 +4450,66 @@ struct StreamOptions {
     control_only: bool,
     /// Write binary frames instead of JSON lines; set only for an attach whose `AttachOk` said so.
     binary_output: bool,
+    /// Screen readings for a pane that renders the stream (see [`ScreenReadings`]).
+    screen: Option<ScreenReadings>,
+}
+
+/// The daemon's agent screen detection for one attach stream that renders the session.
+///
+/// The GUI runs no detection of its own: every reading the agent observer publishes for the
+/// session (debounced output, its quiet timer, heartbeats) wakes this stream, which reads the
+/// verdict from the daemon's screen mirror and sends it as an `AgentScreen` frame. The pane drops
+/// repeats and any reading while the agent reports its own state, as it did for its own detection.
+struct ScreenReadings {
+    readings: broadcast::Receiver<crate::agent_control::events::AgentObservation>,
+    /// The last detected activity, the detector's hysteresis input.
+    last: Option<crate::agent_detect::AgentActivity>,
+}
+
+impl ScreenReadings {
+    fn new(readings: broadcast::Receiver<crate::agent_control::events::AgentObservation>) -> Self {
+        Self { readings, last: None }
+    }
+
+    fn detect(&self, hub: &TerminalOutputHub, session_id: &str) -> Option<crate::agent_detect::Detection> {
+        let screen = hub.visible_screen_text(session_id)?;
+        let input = crate::agent_detect::ScreenInput {
+            rows: screen.text.lines().map(str::to_string).collect(),
+            title: screen.title,
+        };
+        crate::agent_detect::default_engine().detect(&input, self.last)
+    }
+
+    /// The screen's activity and agent now, or `None` when no agent rule matches the screen.
+    fn reading<'s>(&mut self, hub: &TerminalOutputHub, session_id: &'s str) -> Option<DaemonStreamMessage<'s>> {
+        let found = self.detect(hub, session_id)?;
+        self.last = Some(found.state);
+        Some(DaemonStreamMessage::AgentScreen {
+            session_id: Cow::Borrowed(session_id),
+            state: Some(Cow::Borrowed(found.state.as_str())),
+            agent: Some(Cow::Owned(found.manifest_id)),
+            rule_id: Some(Cow::Owned(found.rule_id)),
+        })
+    }
+
+    /// The agent the screen names, sent ahead of a report whose own agent is an engine or absent,
+    /// so the pane resolves the identity from the screen as of this report.
+    fn identity<'s>(
+        &self,
+        hub: &TerminalOutputHub,
+        session_id: &'s str,
+        reported_agent: Option<&str>,
+    ) -> Option<DaemonStreamMessage<'s>> {
+        if !reported_agent.is_none_or(crate::agent_detect::is_engine_owned_identity) {
+            return None;
+        }
+        Some(DaemonStreamMessage::AgentScreen {
+            session_id: Cow::Borrowed(session_id),
+            state: None,
+            agent: self.detect(hub, session_id).map(|found| Cow::Owned(found.manifest_id)),
+            rule_id: None,
+        })
+    }
 }
 
 /// Live local attach streams per session, split by whether they carry output. `DescribeSession`
@@ -12083,6 +12143,10 @@ impl DaemonServer {
         } else {
             None
         };
+        // Only a stream that renders the session carries screen readings: a control-only stream
+        // feeds no terminal, and a stream without agent state is not a pane's.
+        let screen = (agent_rx.is_some() && !mode.control_only)
+            .then(|| ScreenReadings::new(self.remote_state.agent_events.subscribe()));
         Self::pump_sequenced_stream_inner(
             SequencedStream { session_id, rx, hub },
             writer,
@@ -12094,6 +12158,7 @@ impl DaemonServer {
                 status_source,
                 control_only: mode.control_only,
                 binary_output: mode.binary_output,
+                screen,
             },
         )
         .await;
@@ -12121,6 +12186,7 @@ impl DaemonServer {
                 status_source: None,
                 control_only: false,
                 binary_output: false,
+                screen: None,
             },
         )
         .await
@@ -12137,7 +12203,7 @@ impl DaemonServer {
         R: tokio::io::AsyncRead + Unpin + Send,
     {
         use crate::daemon::protocol::encode_daemon_stream_message as encode_stream_message;
-        let StreamOptions { incarnation, exit_status, mut status_source, control_only, binary_output } =
+        let StreamOptions { incarnation, exit_status, mut status_source, control_only, binary_output, mut screen } =
             options;
         let SequencedStream { session_id, mut rx, hub } = stream;
         let mut writer = BufWriter::new(writer);
@@ -12193,6 +12259,31 @@ impl DaemonServer {
             }
             reset_frame_buf(&mut frame_buf);
         }
+        /// Writes and flushes one non-output frame. False once the client is gone.
+        async fn write_frame<W: tokio::io::AsyncWrite + Unpin>(
+            writer: &mut BufWriter<W>,
+            frame_buf: &mut Vec<u8>,
+            msg: &DaemonStreamMessage<'_>,
+            binary: bool,
+        ) -> bool {
+            frame_buf.clear();
+            let written = encode_stream_message(msg, binary, frame_buf).is_ok()
+                && writer.write_all(frame_buf).await.is_ok()
+                && writer.flush().await.is_ok();
+            reset_frame_buf(frame_buf);
+            written
+        }
+        let snapshot_agent = agent_state_rx
+            .as_ref()
+            .and_then(|subscription| subscription.snapshot.as_ref())
+            .map(|snapshot| snapshot.agent.as_deref());
+        if let (Some(screen), Some(agent)) = (screen.as_ref(), snapshot_agent) {
+            if let Some(msg) = screen.identity(&hub, &session_id, agent) {
+                if !write_frame(&mut writer, &mut frame_buf, &msg, binary_output).await {
+                    return;
+                }
+            }
+        }
         if let Some(snapshot) = agent_state_rx
             .as_ref()
             .and_then(|subscription| subscription.snapshot.as_ref())
@@ -12216,6 +12307,12 @@ impl DaemonServer {
                 return;
             }
             reset_frame_buf(&mut frame_buf);
+        }
+        // The screen as the pane attaches, so an agent already on screen is shown at once.
+        if let Some(msg) = screen.as_mut().and_then(|screen| screen.reading(&hub, &session_id)) {
+            if !write_frame(&mut writer, &mut frame_buf, &msg, binary_output).await {
+                return;
+            }
         }
         let mut last_seen_sequence: Option<u64> = None;
         // A signal drained from `rx` (lag or close) that must be processed by the main
@@ -12286,6 +12383,14 @@ impl DaemonServer {
                         } => {
                             match report {
                                 Ok(report) if report.state.session_id == session_id => {
+                                    if let Some(msg) = screen
+                                        .as_ref()
+                                        .and_then(|screen| screen.identity(&hub, &session_id, report.state.agent.as_deref()))
+                                    {
+                                        if !write_frame(&mut writer, &mut frame_buf, &msg, binary_output).await {
+                                            break;
+                                        }
+                                    }
                                     let msg = DaemonStreamMessage::AgentState {
                                         session_id: Cow::Borrowed(&session_id),
                                         state: Cow::Borrowed(&report.state.state),
@@ -12314,6 +12419,14 @@ impl DaemonServer {
                                 Err(broadcast::error::RecvError::Lagged(_)) => {
                                     if let Some(subscription) = agent_state_rx.as_mut() {
                                         if let Some(current) = subscription.resynchronize(&session_id) {
+                                            if let Some(msg) = screen
+                                                .as_ref()
+                                                .and_then(|screen| screen.identity(&hub, &session_id, current.agent.as_deref()))
+                                            {
+                                                if !write_frame(&mut writer, &mut frame_buf, &msg, binary_output).await {
+                                                    break;
+                                                }
+                                            }
                                             let msg = DaemonStreamMessage::AgentState {
                                                 session_id: Cow::Borrowed(&session_id),
                                                 state: Cow::Borrowed(&current.state),
@@ -12334,6 +12447,28 @@ impl DaemonServer {
                                     }
                                 }
                                 Err(broadcast::error::RecvError::Closed) => break,
+                            }
+                            continue;
+                        }
+                        reading = async {
+                            match screen.as_mut() {
+                                Some(screen) => screen.readings.recv().await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            match reading {
+                                Ok(reading) if reading.session_id != session_id => continue,
+                                // A lagged receiver missed only wake-ups; the mirror is current.
+                                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                                Err(broadcast::error::RecvError::Closed) => {
+                                    screen = None;
+                                    continue;
+                                }
+                            }
+                            if let Some(msg) = screen.as_mut().and_then(|screen| screen.reading(&hub, &session_id)) {
+                                if !write_frame(&mut writer, &mut frame_buf, &msg, binary_output).await {
+                                    break;
+                                }
                             }
                             continue;
                         }
@@ -14343,6 +14478,7 @@ mod tests {
                 status_source: None,
                 control_only: false,
                 binary_output: true,
+                screen: None,
             },
         ));
         hub.publish("binary-pump", b"before".to_vec());
@@ -17351,6 +17487,171 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), server_task)
                 .await.expect("attach task ends").expect("attach task succeeds");
         }
+    }
+
+    /// Todo 27: the pane's agent state comes from the daemon. A scripted fake agent on a real PTY,
+    /// attached through the real `handle_client`: the attach stream carries the daemon's screen
+    /// readings (`AgentScreen`, working then blocked), and a report that names only the engine
+    /// (`omo`) is preceded by the agent the screen names. The blocked reading must reach the
+    /// stream within 500 ms of the program drawing its approval card.
+    #[tokio::test]
+    async fn attach_stream_carries_the_daemons_screen_readings() {
+        use crate::daemon::protocol::{read_daemon_stream_message, DaemonStreamRead};
+        const APPROVAL_SCREEN: &str =
+            include_str!("../remote/reference_chat/fixtures/claude/prompt/approval-command.screen");
+        let (directory, script) = crate::ipc::run_blocking(|| {
+            let directory = tempfile::tempdir().unwrap();
+            let script = directory.path().join("fake-agent");
+            std::fs::write(
+                &script,
+                format!(
+                    concat!(
+                        "printf '\\033]2;⠋ Claude Code\\007\\033[2J\\033[HWorking on task...\\r\\n'\n",
+                        "read step\n",
+                        "printf '\\033]2;Claude Code\\007\\033[2J\\033[H'\n",
+                        "cat <<'__FERRYX_APPROVAL__'\n{approval}\n__FERRYX_APPROVAL__\n",
+                        "read answer\n",
+                    ),
+                    approval = APPROVAL_SCREEN.trim_end(),
+                ),
+            )
+            .unwrap();
+            Ok((directory, script))
+        })
+        .await
+        .unwrap();
+        let server = Arc::new(DaemonServer::new());
+        let repo = init_test_git_repo();
+        server
+            .handle_register_workspace("default", repo.path().to_str().unwrap())
+            .unwrap();
+        let session_id = server
+            .handle_spawn(
+                "req-agent-screen",
+                "default",
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None, cwd: None, cols: 120, rows: 40,
+                    shell: Some("/bin/sh".to_string()),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        server.remote_state.agent_observers.watch(&session_id);
+
+        let (client_stream, server_stream) = UnixStream::pair().expect("isolated UDS pair");
+        let server_clone = Arc::clone(&server);
+        let server_task = tokio::spawn(async move {
+            server_clone.handle_client(server_stream).await;
+        });
+        let (read_half, mut write_half) = tokio::io::split(client_stream);
+        let mut reader = BufReader::new(read_half);
+        let mut line = String::new();
+        for request in [
+            DaemonRequest::Handshake { version: DAEMON_PROTOCOL_VERSION, token: None },
+            DaemonRequest::Attach {
+                session_id: session_id.clone(),
+                after_sequence: None,
+                control_only: false,
+                binary_output: false,
+            },
+        ] {
+            let mut json = serde_json::to_string(&request).unwrap();
+            json.push('\n');
+            write_half.write_all(json.as_bytes()).await.unwrap();
+            write_half.flush().await.unwrap();
+            line.clear();
+            tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+                .await.expect("response within bound").unwrap();
+        }
+        assert!(line.contains("attachOk"), "{line}");
+
+        // Reads frames until `wanted` picks one, returning it with every agent frame before it.
+        async fn next_agent_frame<R: tokio::io::AsyncBufRead + Unpin>(
+            reader: &mut R,
+            session_id: &str,
+            line: &mut String,
+            wanted: impl Fn(&DaemonStreamMessage<'static>) -> bool,
+        ) -> (DaemonStreamMessage<'static>, Vec<DaemonStreamMessage<'static>>) {
+            let mut seen = Vec::new();
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    match read_daemon_stream_message(reader, false, session_id, line)
+                        .await
+                        .expect("read stream frame")
+                    {
+                        DaemonStreamRead::Message(message) if wanted(&message) => return (message, seen),
+                        DaemonStreamRead::Message(
+                            message @ (DaemonStreamMessage::AgentScreen { .. }
+                            | DaemonStreamMessage::AgentState { .. }),
+                        ) => seen.push(message),
+                        DaemonStreamRead::Message(_) => {}
+                        DaemonStreamRead::Unrecognized => panic!("a frame this build cannot decode: {line}"),
+                        DaemonStreamRead::End => panic!("stream ended"),
+                    }
+                }
+            })
+            .await
+            .expect("agent frame within bound")
+        }
+        let screen_state = |wanted: &'static str| {
+            move |message: &DaemonStreamMessage<'static>| {
+                matches!(message, DaemonStreamMessage::AgentScreen { state: Some(state), .. } if state == wanted)
+            }
+        };
+
+        server
+            .terminal_service()
+            .write_input(&session_id, format!("/bin/sh '{}'\n", script.display()).as_bytes())
+            .expect("start the fake agent");
+        let (working, _) = next_agent_frame(&mut reader, &session_id, &mut line, screen_state("working")).await;
+        let screen_agent = match &working {
+            DaemonStreamMessage::AgentScreen { agent: Some(agent), .. } => agent.to_string(),
+            other => panic!("a working reading names its agent: {other:?}"),
+        };
+
+        // The extension names only the engine hosting it; the screen's agent rides just ahead.
+        server.agent_states.publish_canonical(AgentState {
+            session_id: session_id.clone(),
+            state: "working".into(),
+            agent: Some("omo".into()),
+            provider_session: None,
+            detail: None,
+            origin: crate::daemon::protocol::AgentStateOrigin::Agent,
+            outcome: None,
+            kind: None,
+        });
+        let (report, before) = next_agent_frame(&mut reader, &session_id, &mut line, |message| {
+            matches!(message, DaemonStreamMessage::AgentState { .. })
+        })
+        .await;
+        assert!(
+            matches!(&report, DaemonStreamMessage::AgentState { agent: Some(agent), .. } if agent == "omo"),
+            "{report:?}"
+        );
+        assert!(
+            matches!(
+                before.last(),
+                Some(DaemonStreamMessage::AgentScreen { state: None, agent: Some(agent), .. }) if *agent == screen_agent
+            ),
+            "the screen's agent precedes an engine-only report: {before:?}"
+        );
+
+        let stepped = std::time::Instant::now();
+        server
+            .terminal_service()
+            .write_input(&session_id, b"\n")
+            .expect("advance the fake agent");
+        let (blocked, _) = next_agent_frame(&mut reader, &session_id, &mut line, screen_state("blocked")).await;
+        let blocked_ms = stepped.elapsed().as_millis();
+        eprintln!("L27_DAEMON_BLOCKED_FRAME_MS={blocked_ms} screen_agent={screen_agent} frame={blocked:?}");
+        assert!(blocked_ms < 500, "the blocked reading took {blocked_ms} ms");
+
+        drop(reader);
+        drop(write_half);
+        tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await.expect("attach task ends").expect("attach task succeeds");
+        drop(directory);
     }
 
     #[tokio::test]

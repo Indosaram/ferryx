@@ -42,14 +42,6 @@ pub const AGENT_EXTENSION_MANIFEST_ID: &str = "ferryx-extension";
 /// routinely parks the viewport 1-2 rows short of `.active`, and a resize there must
 /// re-lock to the bottom rather than pin the near-bottom row.
 const BOTTOM_LOCK_TOLERANCE_ROWS: u64 = 2;
-/// Minimum spacing between agent screen detections while a pane is attached and streaming.
-const AGENT_DETECT_INTERVAL_ATTACHED: std::time::Duration = std::time::Duration::from_millis(50);
-/// Backgrounded panes only need state transitions (not frames), so detection can be coarser
-/// while still bounding CPU under a chatty background pane (perf audit finding NT-02).
-const AGENT_DETECT_INTERVAL_DETACHED: std::time::Duration = std::time::Duration::from_millis(250);
-/// How long the pump waits for the next output chunk before treating a burst as drained and
-/// re-running any detection the throttle skipped (trailing-edge detect).
-const AGENT_DETECT_TRAILING_IDLE: std::time::Duration = std::time::Duration::from_millis(60);
 /// A remote session refills its local output hub *after* attach, so its retained scrollback
 /// arrives as a burst of streamed frames instead of the single history blob a local attach feeds
 /// through `feed_attachment_history`. Painting each frame makes the pane visibly scroll from the
@@ -73,17 +65,15 @@ const OUTPUT_BATCH_MAX: usize = 64;
 /// back within this window finds everything warm.
 const HIDDEN_PANE_RELEASE_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// The pump wakes on an idle stream only for timed work: a skipped trailing agent detection, an
-/// armed replay/redraw absorb window, or a due scrollback-compression step. It waits for the
-/// soonest of them; with none armed it blocks on the stream.
+/// The pump wakes on an idle stream only for timed work: the end of an armed replay/redraw absorb
+/// window or a due scrollback-compression step. It waits for the soonest of them; with none armed
+/// it blocks on the stream. Agent state arms nothing here: the daemon reads the screen and sends
+/// its verdict on the stream (`AgentScreen`).
 fn pump_idle_wakeup(
-    agent_detect_maybe_pending: bool,
-    replay_absorb_armed: bool,
+    absorb_ends_in: Option<std::time::Duration>,
     compression_due: Option<std::time::Duration>,
 ) -> Option<std::time::Duration> {
-    let trailing = (agent_detect_maybe_pending || replay_absorb_armed)
-        .then_some(AGENT_DETECT_TRAILING_IDLE);
-    match (trailing, compression_due) {
+    match (absorb_ends_in, compression_due) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     }
@@ -114,6 +104,16 @@ fn replay_absorb_continues(
     max: std::time::Duration,
 ) -> bool {
     since_start < max && since_last_output < REPLAY_ABSORB_IDLE
+}
+
+/// How long until [`replay_absorb_continues`] turns false if no more output arrives.
+fn replay_absorb_remaining(
+    since_start: std::time::Duration,
+    since_last_output: std::time::Duration,
+    max: std::time::Duration,
+) -> std::time::Duration {
+    max.saturating_sub(since_start)
+        .min(REPLAY_ABSORB_IDLE.saturating_sub(since_last_output))
 }
 
 /// Whether a session's Kitty animations may run: only for a pane that owns a surface the last
@@ -763,10 +763,9 @@ pub struct NativeTerminalSession {
     /// below has to see it; otherwise the corrected identity is swallowed here and the pane keeps
     /// the stale one for the rest of its life.
     pub last_agent_identity: Option<String>,
-    pub last_agent_detect_at: Option<std::time::Instant>,
-    /// Set when the throttle skipped detection on an output chunk; the pump re-runs a forced
-    /// detection once the burst drains so the trailing frame still produces transitions.
-    pub agent_detect_pending: bool,
+    /// The agent the daemon last read on this session's screen (`AgentScreen`). A report that
+    /// names only the engine hosting the extension (`omo`, `pi`) or nobody resolves to it.
+    pub screen_agent: Option<String>,
     pub last_scrollbar: Option<NativeTerminalScrollbarPayload>,
     pub scrollbar_overlay: ScrollbarOverlayState,
     pub attention_frame: bool,
@@ -801,18 +800,11 @@ impl NativeTerminalSession {
     }
 
     pub fn publish_frame(&self) {
-        let _ = self.publish_frame_returning_snapshot();
-    }
-
-    pub(crate) fn publish_frame_returning_snapshot(&self) -> Option<Arc<RenderSnapshot>> {
-        let (layout, logical_bounds) = (self.layout?, self.logical_bounds?);
-        let input = session_render_snapshot(self).ok()?;
-        let snapshot = if self.focused
-            && self.preedit.as_deref().is_some_and(|p| !p.is_empty())
-        {
-            None
-        } else {
-            Some(Arc::clone(&input.snapshot))
+        let (Some(layout), Some(logical_bounds)) = (self.layout, self.logical_bounds) else {
+            return;
+        };
+        let Ok(input) = session_render_snapshot(self) else {
+            return;
         };
         // The frame covers exactly the output this session had already
         // applied; that is the coverage the private QA frame evidence
@@ -824,7 +816,6 @@ impl NativeTerminalSession {
             self.active_attach_tuple.clone(),
             self.last_sequence,
         );
-        snapshot
     }
 }
 
@@ -3061,29 +3052,9 @@ impl Default for NativeTerminalSurfaceHostState {
     }
 }
 
-/// The agent that this session's own screen names, if any.
-///
-/// The shared senpi-family extension can only report the engine hosting it (`omo`, `pi`) or,
-/// when it reports no name at all, the extension manifest id. In those cases the screen is the
-/// only remaining evidence of which agent is actually running, so the identity is read from it
-/// here — once per report, never once per output chunk.
-fn detect_agent_on_screen(session: &mut NativeTerminalSession) -> Option<String> {
-    let snapshot = session.terminal.render_snapshot().ok()?;
-    let rows = (0..snapshot.rows as usize)
-        .map(|row| snapshot.row_text(row))
-        .collect();
-    let title = session.terminal.title().unwrap_or_default();
-    let input = crate::agent_detect::ScreenInput { rows, title };
-    crate::agent_detect::default_engine()
-        .detect(&input, session.last_agent_activity)
-        .map(|found| found.manifest_id)
-}
-
 fn take_native_terminal_events(
     session: &mut NativeTerminalSession,
     session_id: &str,
-    force_detect: bool,
-    captured_snapshot: Option<&RenderSnapshot>,
 ) -> Vec<NativeTerminalEvent> {
     let mut events = Vec::with_capacity(3);
     if session.terminal.take_title_changed() {
@@ -3108,83 +3079,6 @@ fn take_native_terminal_events(
     }
     if let Some(event) = take_native_terminal_scrollbar_event(session, session_id) {
         events.push(event);
-    }
-
-    if session.agent_reports_own_state {
-        return events;
-    }
-
-    // Agent screen detection: throttled on streaming output chunks to avoid expensive
-    // O(rows × cols) snapshot allocations and regex evaluation on every rapid burst chunk.
-    // Attached panes re-run a skipped detection once the burst drains (trailing-edge detect
-    // in the pump task, keyed on agent_detect_pending); backgrounded panes use a coarser
-    // interval because they only need state transitions, not frames.
-    let detect_interval = if session.surface_attached {
-        AGENT_DETECT_INTERVAL_ATTACHED
-    } else {
-        AGENT_DETECT_INTERVAL_DETACHED
-    };
-    let should_detect = force_detect
-        || match session.last_agent_detect_at {
-            None => true,
-            Some(last) => last.elapsed() >= detect_interval,
-        };
-    session.agent_detect_pending = !should_detect;
-
-    if should_detect {
-        session.last_agent_detect_at = Some(std::time::Instant::now());
-        let owned_snapshot;
-        let snapshot = match captured_snapshot {
-            Some(snapshot) => Some(snapshot),
-            None => match session.terminal.render_snapshot() {
-                Ok(snapshot) => {
-                    owned_snapshot = snapshot;
-                    Some(&owned_snapshot)
-                }
-                Err(_) => None,
-            },
-        };
-        if let Some(snapshot) = snapshot {
-            let rows = (0..snapshot.rows as usize)
-                .map(|r| snapshot.row_text(r))
-                .collect();
-            let title = session.terminal.title().unwrap_or_default();
-            let input = crate::agent_detect::ScreenInput { rows, title };
-            let engine = crate::agent_detect::default_engine();
-            if let Some(detection) = engine.detect(&input, session.last_agent_activity) {
-                if session.last_agent_activity != Some(detection.state) {
-                    session.last_agent_activity = Some(detection.state);
-                    let state_str = match detection.state {
-                        crate::agent_detect::AgentActivity::Working => "working",
-                        crate::agent_detect::AgentActivity::Blocked => "blocked",
-                        crate::agent_detect::AgentActivity::Idle => "idle",
-                    };
-                    tracing::info!(
-                        session_id,
-                        state = state_str,
-                        rule_id = %detection.rule_id,
-                        manifest_id = %detection.manifest_id,
-                        "agent screen detection state change"
-                    );
-                    events.push(NativeTerminalEvent::AgentState(
-                        NativeTerminalAgentStatePayload {
-                            session_id: session_id.to_string(),
-                            state: state_str.to_string(),
-                            rule_id: detection.rule_id,
-                            manifest_id: detection.manifest_id,
-                            agent: None,
-                            provider_session: None,
-                            detail: None,
-                            is_snapshot: false,
-                            state_source: None,
-                            outcome: None,
-                            kind: None,
-                            authoritative_identity: false,
-                        },
-                    ));
-                }
-            }
-        }
     }
 
     events
@@ -4443,8 +4337,7 @@ impl NativeTerminalSurfaceHostState {
                         last_agent_activity: None,
                         last_provider_session: None,
                         last_agent_identity: None,
-                        last_agent_detect_at: None,
-                        agent_detect_pending: false,
+                        screen_agent: None,
                         last_scrollbar: None,
                         scrollbar_overlay: ScrollbarOverlayState::default(),
                         attention_frame: false,
@@ -4928,7 +4821,6 @@ impl NativeTerminalSurfaceHostState {
             // full-screen or inline TUI. The PTY is usually already at the pane size, so nothing
             // sends SIGWINCH; ask the program to repaint once the grid has been rebuilt.
             let mut redraw_dims = None;
-            let mut published_snapshot = None;
             let mut session = if let Some(mut session) = existing {
                 let is_fresh_startup = self.consume_pending_startup(session_id);
                 if let Some(ref token) = token {
@@ -5080,7 +4972,7 @@ impl NativeTerminalSurfaceHostState {
                 // The re-fed history is the session's whole visible state. Cancelling the
                 // scheduled render without republishing would leave the slot holding the
                 // pre-attach frame, so the first paint after attach shows stale content.
-                published_snapshot = session.publish_frame_returning_snapshot();
+                session.publish_frame();
                 session.render_coordinator.consume_render();
                 session
             } else {
@@ -5169,8 +5061,7 @@ impl NativeTerminalSurfaceHostState {
                         last_agent_activity: None,
                         last_provider_session: None,
                         last_agent_identity: None,
-                        last_agent_detect_at: None,
-                        agent_detect_pending: false,
+                        screen_agent: None,
                         last_scrollbar: None,
                         scrollbar_overlay: ScrollbarOverlayState::default(),
                         attention_frame: false,
@@ -5197,12 +5088,7 @@ impl NativeTerminalSurfaceHostState {
             };
             let update_sender = session.update_sender.clone();
             let render_coordinator = Arc::clone(&session.render_coordinator);
-            let events = take_native_terminal_events(
-                &mut session,
-                session_id,
-                true,
-                published_snapshot.as_deref(),
-            );
+            let events = take_native_terminal_events(&mut session, session_id);
             // Captured from the SAME transaction that mutated the session. Re-reading these under
             // a fresh lock would sample state a newer attach may already own, so the pump would
             // run with a generation that never fences it.
@@ -5297,12 +5183,11 @@ impl NativeTerminalSurfaceHostState {
                 let now = std::time::Instant::now();
                 (now, now, REPLAY_ABSORB_MAX, true)
             });
-            // Only this task feeds the terminal or defers agent detection once it runs, so idle
-            // ticks skip the session lock unless a handled message may have changed either.
+            // Only this task feeds the terminal once it runs, so idle ticks skip the session lock
+            // unless a handled message may have changed it.
             let mut deadline = None;
             let mut animation_deadline = None;
             let mut refresh_deadline = true;
-            let mut agent_detect_maybe_pending = false;
             // Idle scrollback compression. Output restarts its idle delay; steps run only from
             // the idle-timeout branch below, under the session lock, never while a replay or
             // redraw burst is being absorbed.
@@ -5447,12 +5332,25 @@ impl NativeTerminalSurfaceHostState {
                         continue;
                     }
                     result = async {
+                        let now = std::time::Instant::now();
+                        let absorb_ends_in = replay_absorb.map(|(started_at, last_output_at, max, _)| {
+                            replay_absorb_remaining(
+                                now.duration_since(started_at),
+                                now.duration_since(last_output_at),
+                                max,
+                            )
+                        });
                         let compression_due = if replay_absorb.is_some() {
                             None
                         } else {
-                            compression.next_wakeup(std::time::Instant::now())
+                            compression.next_wakeup(now)
                         };
-                        match pump_idle_wakeup(agent_detect_maybe_pending, replay_absorb.is_some(), compression_due) {
+                        let wakeup = pump_idle_wakeup(absorb_ends_in, compression_due);
+                        #[cfg(test)]
+                        if let Some(wakeup) = wakeup {
+                            slot.note_idle_wakeup(wakeup);
+                        }
+                        match wakeup {
                             Some(idle) => tokio::time::timeout(idle, messages.recv()).await,
                             None => Ok(messages.recv().await),
                         }
@@ -5485,28 +5383,6 @@ impl NativeTerminalSurfaceHostState {
                     }
                     Err(_) => {
                         refresh_deadline = false;
-                        // Burst went quiet: re-run any detection the throttle skipped so the
-                        // final frame of a burst (often the agent's last word before it blocks
-                        // on input) still produces a state transition.
-                        let (detected, events) = if !agent_detect_maybe_pending {
-                            (false, Vec::new())
-                        } else {
-                            agent_detect_maybe_pending = false;
-                            with_session_owned_by(&sessions, &session_id_owned, (pump_generation, &slot), |sess| {
-                                if sess.agent_detect_pending {
-                                    (true, take_native_terminal_events(sess, &session_id_owned, true, None))
-                                } else {
-                                    (false, Vec::new())
-                                }
-                            })
-                            .unwrap_or((false, Vec::new()))
-                        };
-                        for event in events {
-                            emit_native_terminal_event(app_handle.as_ref(), &event_sink, event);
-                        }
-                        if detected {
-                            update_sender.send_replace(());
-                        }
                         if let Some((started_at, last_output_at, max, locks_bottom)) = replay_absorb {
                             let now = std::time::Instant::now();
                             if !replay_absorb_continues(
@@ -5562,15 +5438,11 @@ impl NativeTerminalSurfaceHostState {
                             // builds one from the grid when it actually runs, so a burst between
                             // two renders costs one snapshot (see `SnapshotSlot::build_stale_frame`).
                             sess.snapshot_slot.mark_stale();
-                            (
-                                true,
-                                take_native_terminal_events(sess, &session_id_owned, false, None),
-                            )
+                            (true, take_native_terminal_events(sess, &session_id_owned))
                         })
                         .unwrap_or((false, Vec::new()));
 
                         if session_exists {
-                            agent_detect_maybe_pending = true;
                             note_output_activity(&mut compression, &mut hidden_released, || {
                                 read_session(&sessions, &session_id_owned, |session| session.surface_attached)
                                     .unwrap_or(true)
@@ -5737,10 +5609,7 @@ impl NativeTerminalSurfaceHostState {
                                         crate::native_terminal::ScrollViewport::Bottom,
                                     );
                                 }
-                                (
-                                    true,
-                                    take_native_terminal_events(sess, &session_id_owned, true, None),
-                                )
+                                (true, take_native_terminal_events(sess, &session_id_owned))
                             } else {
                                 (false, Vec::new())
                             }
@@ -5813,16 +5682,8 @@ impl NativeTerminalSurfaceHostState {
                                             last.max(available_from_sequence.saturating_sub(1))
                                         }),
                                 );
-                                let published = sess.publish_frame_returning_snapshot();
-                                (
-                                    true,
-                                    take_native_terminal_events(
-                                        sess,
-                                        &session_id_owned,
-                                        true,
-                                        published.as_deref(),
-                                    ),
-                                )
+                                sess.publish_frame();
+                                (true, take_native_terminal_events(sess, &session_id_owned))
                             } else {
                                 (false, Vec::new())
                             }
@@ -5848,13 +5709,7 @@ impl NativeTerminalSurfaceHostState {
                         ..
                     } => {
                         let origin = crate::daemon::protocol::AgentStateOrigin::from_wire(origin, state_source);
-                        let reported = match state.as_ref() {
-                            "working" => Some(crate::agent_detect::AgentActivity::Working),
-                            "blocked" => Some(crate::agent_detect::AgentActivity::Blocked),
-                            "idle" => Some(crate::agent_detect::AgentActivity::Idle),
-                            _ => None,
-                        };
-                        if let Some(reported) = reported {
+                        if let Some(reported) = crate::agent_detect::AgentActivity::from_wire(&state) {
                             let (changed, resolved_agent) = {
                                 let handle = session_handle(&sessions, &session_id_owned);
                                 let mut session_guard = handle.as_ref().map(|handle| handle.lock());
@@ -5903,18 +5758,11 @@ impl NativeTerminalSurfaceHostState {
                                         sess.last_agent_activity = Some(reported);
                                         // The reporting extension names the engine that hosts it,
                                         // never the agent running on top of it, so its id is only
-                                        // usable once the screen has nothing to say.
-                                        let needs_screen_identity = agent
-                                            .as_deref()
-                                            .is_none_or(crate::agent_detect::is_engine_owned_identity);
-                                        let detected = if needs_screen_identity {
-                                            detect_agent_on_screen(sess)
-                                        } else {
-                                            None
-                                        };
+                                        // usable once the screen has nothing to say. The daemon
+                                        // sends the screen's agent just ahead of such a report.
                                         let resolved = crate::agent_detect::resolve_agent_identity(
                                             agent.as_deref(),
-                                            detected.as_deref(),
+                                            sess.screen_agent.as_deref(),
                                         );
                                         (
                                             agent_state_report_is_news(
@@ -5957,6 +5805,41 @@ impl NativeTerminalSurfaceHostState {
                                     ),
                                 );
                             }
+                        }
+                    }
+                    DaemonStreamMessage::AgentScreen { state, agent, rule_id, .. } => {
+                        // The daemon's screen detection is the fallback inference: it never
+                        // overrides a session whose agent (or a process release) owns its state,
+                        // and only a changed activity is news, as with the pane's old detection.
+                        let event = with_session_owned_by(&sessions, &session_id_owned, (pump_generation, &slot), |sess| {
+                            sess.screen_agent = agent.as_deref().map(str::to_owned);
+                            let state = state.as_deref().and_then(crate::agent_detect::AgentActivity::from_wire)?;
+                            if sess.agent_reports_own_state || sess.last_agent_activity == Some(state) {
+                                return None;
+                            }
+                            sess.last_agent_activity = Some(state);
+                            Some(NativeTerminalAgentStatePayload {
+                                session_id: session_id_owned.clone(),
+                                state: state.as_str().to_string(),
+                                rule_id: rule_id.as_deref().unwrap_or_default().to_string(),
+                                manifest_id: agent.as_deref().unwrap_or_default().to_string(),
+                                agent: None,
+                                provider_session: None,
+                                detail: None,
+                                is_snapshot: false,
+                                state_source: None,
+                                outcome: None,
+                                kind: None,
+                                authoritative_identity: false,
+                            })
+                        })
+                        .flatten();
+                        if let Some(payload) = event {
+                            emit_native_terminal_event(
+                                app_handle.as_ref(),
+                                &event_sink,
+                                NativeTerminalEvent::AgentState(payload),
+                            );
                         }
                     }
                     DaemonStreamMessage::RemoteStatus {
@@ -6255,7 +6138,6 @@ impl NativeTerminalSurfaceHostState {
         session.logical_bounds = None;
         session.surface_attached = false;
         session.snapshot_slot.set_attached(false);
-        session.last_agent_detect_at = None;
         session.render_coordinator.consume_render();
         session.detach_sender.send_replace(());
         hosts.remove(session_id);
@@ -6825,8 +6707,7 @@ impl NativeTerminalSurfaceHostState {
             last_agent_activity: None,
             last_provider_session: None,
             last_agent_identity: None,
-            last_agent_detect_at: None,
-            agent_detect_pending: false,
+            screen_agent: None,
             last_scrollbar: None,
             scrollbar_overlay: ScrollbarOverlayState::default(),
             attention_frame: false,
@@ -7071,8 +6952,7 @@ impl NativeTerminalSurfaceHostState {
                         last_agent_activity: None,
                         last_provider_session: None,
                         last_agent_identity: None,
-                        last_agent_detect_at: None,
-                        agent_detect_pending: false,
+                        screen_agent: None,
                         last_scrollbar: None,
                         scrollbar_overlay: ScrollbarOverlayState::default(),
                         attention_frame: false,
@@ -8462,22 +8342,30 @@ mod tests {
 
     #[test]
     fn idle_pump_blocks_without_pending_timed_work() {
-        assert_eq!(pump_idle_wakeup(false, false, None), None);
-        assert_eq!(pump_idle_wakeup(true, false, None), Some(AGENT_DETECT_TRAILING_IDLE));
-        assert_eq!(pump_idle_wakeup(false, true, None), Some(AGENT_DETECT_TRAILING_IDLE));
-        assert_eq!(pump_idle_wakeup(true, true, None), Some(AGENT_DETECT_TRAILING_IDLE));
+        assert_eq!(pump_idle_wakeup(None, None), None);
+        let absorb = std::time::Duration::from_millis(40);
+        assert_eq!(pump_idle_wakeup(Some(absorb), None), Some(absorb));
     }
 
     #[test]
-    fn idle_pump_waits_for_the_soonest_armed_compression_or_trailing_work() {
+    fn idle_pump_waits_for_the_soonest_armed_compression_or_absorb_end() {
         let compression = crate::native_terminal::compression::COMPRESSION_IDLE_DELAY;
-        assert_eq!(pump_idle_wakeup(false, false, Some(compression)), Some(compression));
-        assert_eq!(
-            pump_idle_wakeup(true, false, Some(compression)),
-            Some(AGENT_DETECT_TRAILING_IDLE)
-        );
+        assert_eq!(pump_idle_wakeup(None, Some(compression)), Some(compression));
+        let absorb = std::time::Duration::from_millis(40);
+        assert_eq!(pump_idle_wakeup(Some(absorb), Some(compression)), Some(absorb));
         let overdue = std::time::Duration::ZERO;
-        assert_eq!(pump_idle_wakeup(false, true, Some(overdue)), Some(overdue));
+        assert_eq!(pump_idle_wakeup(Some(absorb), Some(overdue)), Some(overdue));
+    }
+
+    #[test]
+    fn replay_absorb_wakes_when_its_window_closes() {
+        let ms = std::time::Duration::from_millis;
+        // A quiet gap ends the window first, unless the cap is nearer.
+        assert_eq!(replay_absorb_remaining(ms(10), ms(30), ms(3000)), REPLAY_ABSORB_IDLE - ms(30));
+        assert_eq!(replay_absorb_remaining(ms(2990), ms(0), ms(3000)), ms(10));
+        let remaining = replay_absorb_remaining(ms(10), ms(30), ms(3000));
+        assert!(replay_absorb_continues(ms(10), ms(30), ms(3000)));
+        assert!(!replay_absorb_continues(ms(10) + remaining, ms(30) + remaining, ms(3000)));
     }
 
     fn output_message(sequence: u64, data: &'static [u8]) -> DaemonStreamMessage<'static> {
@@ -12010,94 +11898,113 @@ mod tests {
         assert!(coordinator.consume_render());
     }
 
+    fn screen_test_attachment(
+        session_id: &str,
+        history: &'static [u8],
+        messages: tokio::sync::mpsc::Receiver<DaemonStreamMessage<'static>>,
+    ) -> DaemonAttachment {
+        DaemonAttachment {
+            session_id: session_id.to_string(),
+            epoch: 1,
+            start_sequence: Some(1),
+            end_sequence: Some(1),
+            gap: None,
+            history: bytes::Bytes::from_static(history),
+            history_segments: Vec::new(),
+            pty_cols: None,
+            pty_rows: None,
+            remote_generation: None,
+            messages,
+            stream_task: tokio::spawn(std::future::pending()),
+        }
+    }
+
+    /// The daemon's screen reading for a session (`AgentScreen`).
+    fn screen_reading(
+        session_id: &str,
+        state: Option<&'static str>,
+        agent: Option<&'static str>,
+    ) -> DaemonStreamMessage<'static> {
+        DaemonStreamMessage::AgentScreen {
+            session_id: session_id.to_string().into(),
+            state: state.map(Into::into),
+            agent: agent.map(Into::into),
+            rule_id: state.map(|_| "test-rule".into()),
+        }
+    }
+
+    /// Sends one output frame and waits until the pump applied it: the pump handles messages in
+    /// order, so every frame sent before it has been handled too.
+    async fn output_barrier(
+        state: &NativeTerminalSurfaceHostState,
+        session_id: &str,
+        tx: &tokio::sync::mpsc::Sender<DaemonStreamMessage<'static>>,
+        sequence: u64,
+    ) {
+        let mut updates = state.test_session(session_id).lock().update_sender.subscribe();
+        tx.send(DaemonStreamMessage::Output {
+            session_id: session_id.to_string().into(),
+            sequence,
+            data: b"barrier\r\n".to_vec().into(),
+            metrics_read_unix_micros: None,
+        })
+        .await
+        .expect("send barrier output");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if state.test_session(session_id).lock().last_sequence == Some(sequence) {
+                    break;
+                }
+                updates.changed().await.expect("native pump alive");
+            }
+        })
+        .await
+        .expect("barrier output applied");
+    }
+
     #[tokio::test]
-    async fn driver_edge_triggered_agent_state_emission() {
+    async fn daemon_screen_readings_reach_the_pane_only_on_a_changed_activity() {
         let state = NativeTerminalSurfaceHostState::default();
         let session_id = "edge-triggered-session";
-        let observed_states = Arc::new(Mutex::new(Vec::new()));
-        let observed_for_sink = Arc::clone(&observed_states);
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let observed_for_sink = Arc::clone(&observed);
         state.set_event_sink(Arc::new(move |event| {
             if let NativeTerminalEvent::AgentState(payload) = event {
-                observed_for_sink.lock().push(payload);
+                observed_for_sink
+                    .lock()
+                    .push((payload.state, payload.manifest_id, payload.rule_id));
             }
         }));
+        let (tx, messages) = tokio::sync::mpsc::channel(8);
+        // An agent-looking history: the pane infers nothing from its own grid any more.
+        state
+            .attach_daemon_attachment::<tauri::Wry>(
+                session_id,
+                screen_test_attachment(session_id, b"Working (esc to interrupt)\r\n", messages),
+                None,
+            )
+            .expect("attach");
+        output_barrier(&state, session_id, &tx, 2).await;
+        assert!(observed.lock().is_empty(), "the pane runs no screen detection of its own");
 
-        // First feed: triggers 'working'
-        {
-            let (_tx, messages) = tokio::sync::mpsc::channel(1);
-            let attachment = DaemonAttachment {
-                session_id: session_id.to_string(),
-                epoch: 1,
-                start_sequence: Some(1),
-                end_sequence: Some(1),
-                gap: None,
-                history: bytes::Bytes::from(b"Working (esc to interrupt)\r\n".to_vec()),
-                history_segments: Vec::new(),
-                pty_cols: None,
-                pty_rows: None,
-                remote_generation: None,
-                messages,
-                stream_task: tokio::spawn(std::future::pending()),
-            };
-            state
-                .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
-                .expect("attach first daemon history");
+        for reading in [
+            screen_reading(session_id, Some("working"), Some("claude")),
+            screen_reading(session_id, Some("working"), Some("claude")),
+            screen_reading(session_id, None, Some("claude")),
+            screen_reading(session_id, Some("blocked"), Some("claude")),
+        ] {
+            tx.send(reading).await.expect("send screen reading");
         }
-
-        // Check first emission
-        assert_eq!(observed_states.lock().len(), 1);
-        assert_eq!(observed_states.lock()[0].state, "working");
-
-        // Second feed with same 'working' state: must NOT emit duplicate event
-        {
-            let (_tx, messages) = tokio::sync::mpsc::channel(1);
-            let attachment = DaemonAttachment {
-                session_id: session_id.to_string(),
-                epoch: 1,
-                start_sequence: Some(2),
-                end_sequence: Some(2),
-                gap: None,
-                history: bytes::Bytes::from(b"Still Working (esc to interrupt)\r\n".to_vec()),
-                history_segments: Vec::new(),
-                pty_cols: None,
-                pty_rows: None,
-                remote_generation: None,
-                messages,
-                stream_task: tokio::spawn(std::future::pending()),
-            };
-            state
-                .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
-                .expect("attach second daemon history");
-        }
-
-        // Count should still be 1 (edge-triggered)
-        assert_eq!(observed_states.lock().len(), 1);
-
-        // Third feed: triggers state transition to 'blocked'
-        {
-            let (_tx, messages) = tokio::sync::mpsc::channel(1);
-            let attachment = DaemonAttachment {
-                session_id: session_id.to_string(),
-                epoch: 1,
-                start_sequence: Some(3),
-                end_sequence: Some(3),
-                gap: None,
-                history: bytes::Bytes::from(b"\x1b[2J\x1b[HAction Required: allow command?\r\npress enter to confirm or esc to cancel\r\n".to_vec()),
-                history_segments: Vec::new(),
-                pty_cols: None,
-                pty_rows: None, remote_generation: None,
-                messages,
-                stream_task: tokio::spawn(std::future::pending()),
-            };
-            state
-                .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
-                .expect("attach third daemon history");
-        }
-
-        // Now count should be 2, with new state 'blocked'
-        assert_eq!(observed_states.lock().len(), 2);
-        assert_eq!(observed_states.lock()[1].state, "blocked");
-
+        output_barrier(&state, session_id, &tx, 3).await;
+        let rule = || "test-rule".to_string();
+        assert_eq!(
+            observed.lock().clone(),
+            vec![
+                ("working".to_string(), "claude".to_string(), rule()),
+                ("blocked".to_string(), "claude".to_string(), rule()),
+            ],
+            "a repeat or an identity-only reading is not news"
+        );
         state.teardown();
     }
 
@@ -12107,51 +12014,37 @@ mod tests {
         let session_id = "backgrounded-session";
         let observed_states = Arc::new(Mutex::new(Vec::new()));
         let observed_for_sink = Arc::clone(&observed_states);
+        let (reported, mut reports) = tokio::sync::mpsc::unbounded_channel();
         state.set_event_sink(Arc::new(move |event| {
             if let NativeTerminalEvent::AgentState(payload) = event {
                 observed_for_sink.lock().push(payload.state);
+                reported.send(()).expect("report receiver alive");
             }
         }));
 
         let (tx, messages) = tokio::sync::mpsc::channel(4);
-        let attachment = DaemonAttachment {
-            session_id: session_id.to_string(),
-            epoch: 1,
-            start_sequence: Some(1),
-            end_sequence: Some(1),
-            gap: None,
-            history: bytes::Bytes::from(b"Working (esc to interrupt)\r\n".to_vec()),
-            history_segments: Vec::new(),
-            pty_cols: None,
-            pty_rows: None,
-            remote_generation: None,
-            messages,
-            stream_task: tokio::spawn(std::future::pending()),
-        };
         state
-            .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
+            .attach_daemon_attachment::<tauri::Wry>(session_id, screen_test_attachment(session_id, b"", messages), None)
             .expect("attach daemon history");
-        assert_eq!(observed_states.lock().clone(), vec!["working".to_string()]);
+        tx.send(screen_reading(session_id, Some("working"), Some("claude")))
+            .await
+            .expect("send working reading");
+        tokio::time::timeout(std::time::Duration::from_secs(5), reports.recv())
+            .await
+            .expect("working reading delivered")
+            .expect("event sink alive");
 
         // The pane scrolls off screen: React unmounts it and the UI detaches the surface.
         state.detach_session(session_id);
 
         // The agent keeps running in the daemon and now blocks for input.
-        tx.send(DaemonStreamMessage::Output {
-            session_id: session_id.into(),
-            sequence: 2,
-            data: b"\x1b[2J\x1b[HAction Required: allow command?\r\npress enter to confirm or esc to cancel\r\n"
-                .to_vec()
-                .into(),
-            metrics_read_unix_micros: None,
-        })
-        .await
-        .expect("send daemon output to a detached session");
-
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while observed_states.lock().len() < 2 && std::time::Instant::now() < deadline {
-            tokio::task::yield_now().await;
-        }
+        tx.send(screen_reading(session_id, Some("blocked"), Some("claude")))
+            .await
+            .expect("send blocked reading to a detached session");
+        tokio::time::timeout(std::time::Duration::from_secs(5), reports.recv())
+            .await
+            .expect("blocked reading delivered while detached")
+            .expect("event sink alive");
 
         assert_eq!(
             observed_states.lock().clone(),
@@ -12161,6 +12054,7 @@ mod tests {
 
         state.teardown();
     }
+
     #[tokio::test]
     async fn extension_reported_state_wins_over_screen_inference() {
         let state = NativeTerminalSurfaceHostState::default();
@@ -12220,26 +12114,10 @@ mod tests {
             vec![("blocked".to_string(), "omo".to_string())]
         );
 
-        let mut updates = state.test_session(session_id).lock().update_sender.subscribe();
-        tx.send(DaemonStreamMessage::Output {
-            session_id: session_id.into(),
-            sequence: 2,
-            data: b"  Working (esc to interrupt)\r\n".to_vec().into(),
-            metrics_read_unix_micros: None,
-        })
-        .await
-        .expect("send screen output");
-
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                updates.changed().await.expect("native pump alive");
-                if state.test_session(session_id).lock().last_sequence == Some(2) {
-                    break;
-                }
-            }
-        })
-        .await
-        .expect("screen output processed");
+        tx.send(screen_reading(session_id, Some("working"), Some("claude")))
+            .await
+            .expect("send screen reading");
+        output_barrier(&state, session_id, &tx, 2).await;
         assert_eq!(
             observed.lock().len(),
             1,
@@ -12314,30 +12192,11 @@ mod tests {
             vec!["working".to_string(), "idle".to_string()]
         );
 
-        // The agent's own leftover frame arrives after its idle report. The barrier is the
-        // detection pass itself: `agent_detect_pending` clears only once this screen has been
-        // through a detection attempt, whether inline or on the pump's trailing edge.
-        let mut updates = state.test_session(session_id).lock().update_sender.subscribe();
-        tx.send(DaemonStreamMessage::Output {
-            session_id: session_id.into(),
-            sequence: 2,
-            data: b"  Working (esc to interrupt)\r\n".to_vec().into(),
-            metrics_read_unix_micros: None,
-        })
-        .await
-        .expect("send stale screen output");
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                updates.changed().await.expect("native pump alive");
-                let handle = state.test_session(session_id);
-                let session = handle.lock();
-                if session.last_sequence == Some(2) && !session.agent_detect_pending {
-                    break;
-                }
-            }
-        })
-        .await
-        .expect("stale screen went through a detection pass");
+        // The daemon still reads the agent's own leftover frame as working after its idle report.
+        tx.send(screen_reading(session_id, Some("working"), Some("claude")))
+            .await
+            .expect("send stale screen reading");
+        output_barrier(&state, session_id, &tx, 2).await;
 
         assert_eq!(
             observed.lock().clone(),
@@ -12419,30 +12278,12 @@ mod tests {
         );
 
         // THE stale frame that causes the reported bug: the exited agent's own spinner footer is
-        // still the visible screen after the release. Inference is armed again here, so this is
-        // exactly the content that would re-promote the pane to "working" with no agent alive.
-        // The detection pass over this screen is the barrier, not elapsed time.
-        let mut updates = state.test_session(session_id).lock().update_sender.subscribe();
-        tx.send(DaemonStreamMessage::Output {
-            session_id: session_id.into(),
-            sequence: 2,
-            data: b"  Working (esc to interrupt)\r\n".to_vec().into(),
-            metrics_read_unix_micros: None,
-        })
-        .await
-        .expect("send stale agent screen");
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                updates.changed().await.expect("native pump alive");
-                let handle = state.test_session(session_id);
-                let session = handle.lock();
-                if session.last_sequence == Some(2) && !session.agent_detect_pending {
-                    break;
-                }
-            }
-        })
-        .await
-        .expect("stale agent screen went through a detection pass");
+        // still the visible screen after the release, and the daemon reads it as working. It must
+        // not re-promote the pane to "working" with no agent alive.
+        tx.send(screen_reading(session_id, Some("working"), Some("claude")))
+            .await
+            .expect("send stale agent screen reading");
+        output_barrier(&state, session_id, &tx, 2).await;
         assert_eq!(
             observed.lock().clone(),
             vec!["working".to_string(), "idle".to_string()],
@@ -12468,16 +12309,9 @@ mod tests {
 
         // The new agent then paints its own working screen. Screen inference must still be armed
         // for it, which is what proves the release did not disable detection permanently.
-        tx.send(DaemonStreamMessage::Output {
-            session_id: session_id.into(),
-            sequence: 3,
-            data: b"\x1b[2J\x1b[HThinking through the next step...\r\nesc to interrupt\r\n"
-                .to_vec()
-                .into(),
-            metrics_read_unix_micros: None,
-        })
-        .await
-        .expect("send new agent screen");
+        tx.send(screen_reading(session_id, Some("working"), Some("claude")))
+            .await
+            .expect("send new agent screen reading");
         tokio::time::timeout(std::time::Duration::from_secs(5), reports.recv())
             .await
             .expect("screen inference re-armed after release")
@@ -13045,71 +12879,67 @@ mod tests {
         drop(dispatched);
     }
 
+    /// Todo 27 test hook: the session pump arms no timer of its own for agent state. A burst of
+    /// agent-looking output (the old pane re-ran a skipped detection 60 ms after every burst)
+    /// leaves at most the scrollback-compression idle timer armed, and a blocked reading from the
+    /// daemon reaches the pane's event sink without any timer.
     #[tokio::test]
-    async fn attached_throttled_burst_still_emits_trailing_state_transition() {
+    async fn a_burst_arms_no_agent_timer_and_a_blocked_reading_is_emitted_at_once() {
         let state = NativeTerminalSurfaceHostState::default();
-        let session_id = "throttled-attached-session";
-        let observed_states = Arc::new(Mutex::new(Vec::new()));
-        let observed_for_sink = Arc::clone(&observed_states);
+        let session_id = "burst-no-timer-session";
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let observed_for_sink = Arc::clone(&observed);
+        let (reported, mut reports) = tokio::sync::mpsc::unbounded_channel();
         state.set_event_sink(Arc::new(move |event| {
             if let NativeTerminalEvent::AgentState(payload) = event {
                 observed_for_sink.lock().push(payload.state);
+                reported.send(std::time::Instant::now()).expect("report receiver alive");
             }
         }));
-
-        let (tx, messages) = tokio::sync::mpsc::channel(4);
-        let attachment = DaemonAttachment {
-            session_id: session_id.to_string(),
-            epoch: 1,
-            start_sequence: Some(1),
-            end_sequence: Some(1),
-            gap: None,
-            history: bytes::Bytes::from(b"Working (esc to interrupt)\r\n".to_vec()),
-            history_segments: Vec::new(),
-            pty_cols: None,
-            pty_rows: None,
-            remote_generation: None,
-            messages,
-            stream_task: tokio::spawn(std::future::pending()),
-        };
+        let (tx, messages) = tokio::sync::mpsc::channel(64);
         state
-            .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
-            .expect("attach daemon history");
-        assert_eq!(observed_states.lock().clone(), vec!["working".to_string()]);
+            .attach_daemon_attachment::<tauri::Wry>(session_id, screen_test_attachment(session_id, b"", messages), None)
+            .expect("attach");
+        let slot = state.session_snapshot_slot(session_id).expect("snapshot slot");
 
-        // Burst: two chunks inside the throttle window; the second carries the blocked frame.
-        tx.send(DaemonStreamMessage::Output {
-            session_id: session_id.into(),
-            sequence: 2,
-            data: b"more output\r\n".to_vec().into(),
-            metrics_read_unix_micros: None,
-        })
-        .await
-        .expect("send burst chunk 1");
-        tx.send(DaemonStreamMessage::Output {
-            session_id: session_id.into(),
-            sequence: 3,
-            data: b"\x1b[2J\x1b[HAction Required: allow command?\r\npress enter to confirm or esc to cancel\r\n"
-                .to_vec()
-                .into(),
-            metrics_read_unix_micros: None,
-        })
-        .await
-        .expect("send burst chunk 2");
-
-        // The throttle skips both chunks; the pump's trailing-edge detect must still emit
-        // the blocked transition once the burst drains.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while observed_states.lock().len() < 2 && std::time::Instant::now() < deadline {
-            tokio::task::yield_now().await;
+        for sequence in 2..40 {
+            tx.send(DaemonStreamMessage::Output {
+                session_id: session_id.into(),
+                sequence,
+                data: b"\x1b[2J\x1b[H  Working (esc to interrupt)\r\nAction Required: allow command?\r\n"
+                    .to_vec()
+                    .into(),
+                metrics_read_unix_micros: None,
+            })
+            .await
+            .expect("send burst chunk");
         }
-
-        assert_eq!(
-            observed_states.lock().clone(),
-            vec!["working".to_string(), "blocked".to_string()],
-            "an attached pane's final burst frame must still produce a state transition"
+        output_barrier(&state, session_id, &tx, 40).await;
+        let compression = crate::native_terminal::compression::COMPRESSION_IDLE_DELAY;
+        // Let the pump reach its idle wait after the burst: a timer it arms is recorded before it
+        // parks, and the next message proves it parked.
+        output_barrier(&state, session_id, &tx, 41).await;
+        let armed = slot.idle_wakeups();
+        eprintln!("L27_PUMP_IDLE_WAKEUPS armed={armed:?}");
+        assert!(
+            armed.iter().all(|wakeup| *wakeup > compression / 2),
+            "only the scrollback-compression idle timer may be armed after a burst: {armed:?}"
         );
+        assert!(observed.lock().is_empty(), "output alone produces no agent state in the pane");
 
+        let sent = std::time::Instant::now();
+        tx.send(screen_reading(session_id, Some("blocked"), Some("claude")))
+            .await
+            .expect("send blocked reading");
+        let emitted = tokio::time::timeout(std::time::Duration::from_secs(5), reports.recv())
+            .await
+            .expect("blocked reading delivered")
+            .expect("event sink alive");
+        eprintln!(
+            "L27_PANE_BLOCKED_EMIT_US={}",
+            emitted.duration_since(sent).as_micros()
+        );
+        assert_eq!(observed.lock().clone(), vec!["blocked".to_string()]);
         state.teardown();
     }
 
