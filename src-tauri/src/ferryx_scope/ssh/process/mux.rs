@@ -1,9 +1,11 @@
 //! `bridge --mux`: many helper connections over one SSH stdio channel.
 //!
 //! One desktop daemon keeps a single SSH connection per host and carries every pane, DAG watcher
-//! and control RPC inside it. Each mux channel is an ordinary helper connection to the daemon's
-//! IPC endpoint, opened and authenticated exactly like `bridge --stdio` does, so the daemon needs
-//! no change and a long `pty.read` on one channel never blocks another channel.
+//! and control RPC inside it. The bridge holds one connection to the helper daemon, switches it to
+//! mux framing with `mux.attach`, and from then on relays frames both ways unchanged: the daemon's
+//! event loop treats every channel as its own helper connection, authenticates it with the
+//! attaching token and serves it in order, so a long `pty.read` on one channel never blocks
+//! another channel.
 //!
 //! Wire format, both directions:
 //!
@@ -20,17 +22,17 @@
 //! - The mux owns no PTY. Every PTY belongs to the helper daemon, so the mux ending (client gone,
 //!   transport loss, idle bound) never ends a terminal; the client reconnects and resumes from
 //!   its cursor.
-//! - A channel's daemon connection is closed when its `CLOSE` arrives or the mux ends, which is
-//!   what lets the daemon release that connection's DAG subscriptions.
+//! - A channel is released when its `CLOSE` arrives or the mux connection ends, which is what lets
+//!   the daemon release that channel's DAG subscriptions.
 //! - The idle bound is on received frames of any kind. The client pings well inside it, so a quiet
 //!   but live host is never reaped; a client that vanished without closing the SSH channel is.
 
-use super::{connect_helper_ipc, endpoint, HelperIpc};
-use serde_json::json;
+use super::{connect_helper_ipc, endpoint};
+use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 pub const MUX_HELLO_MAGIC: &str = "ferryx-mux";
@@ -39,11 +41,14 @@ pub const MUX_PROTOCOL: u32 = 1;
 /// large output burst, large enough that a 1 MiB helper frame costs only 16 segments.
 pub const MUX_SEGMENT: usize = 64 * 1024;
 /// Largest whole mux frame accepted: header plus one segment, with room for a hello.
-const MAX_MUX_FRAME: usize = MUX_SEGMENT + 64;
+pub(crate) const MAX_MUX_FRAME: usize = MUX_SEGMENT + 64;
 /// The mux exits after this long without any frame from the client.
 pub const MUX_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 /// Most channels one mux will hold open at a time.
 pub const MUX_MAX_CHANNELS: usize = 1024;
+/// Helper op that turns a daemon connection into a mux connection. Not in the bridge
+/// allowlist: only the bridge itself sends it, with the endpoint token.
+pub(crate) const MUX_ATTACH_OP: &str = "mux.attach";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -96,186 +101,90 @@ pub fn read_mux_frame(reader: &mut impl Read) -> Result<Option<MuxFrame>, String
         Err(error) => return Err(error.to_string()),
     }
     reader.read_exact(&mut len[1..]).map_err(|e| e.to_string())?;
-    let len = u32::from_be_bytes(len) as usize;
+    let len = checked_mux_len(len)?;
+    let mut body = vec![0u8; len];
+    reader.read_exact(&mut body).map_err(|e| e.to_string())?;
+    frame_from_body(&body).map(Some)
+}
+
+fn checked_mux_len(header: [u8; 4]) -> Result<usize, String> {
+    let len = u32::from_be_bytes(header) as usize;
     if !(5..=MAX_MUX_FRAME).contains(&len) {
         return Err(format!("PROTOCOL_ERROR: mux frame length {len} out of range"));
     }
-    let mut body = vec![0u8; len];
-    reader.read_exact(&mut body).map_err(|e| e.to_string())?;
+    Ok(len)
+}
+
+fn frame_from_body(body: &[u8]) -> Result<MuxFrame, String> {
     let channel = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
     let kind = Kind::from_u8(body[4])
         .ok_or_else(|| format!("PROTOCOL_ERROR: unknown mux frame kind {}", body[4]))?;
-    body.drain(..5);
-    Ok(Some(MuxFrame { channel, kind, payload: body }))
+    Ok(MuxFrame { channel, kind, payload: body[5..].to_vec() })
 }
 
-struct Outbox {
+/// Splits one mux frame off the front of `buf`: the frame and the bytes it used.
+pub(crate) fn decode_mux_frame(buf: &[u8]) -> Result<Option<(MuxFrame, usize)>, String> {
+    if buf.len() < 4 {
+        return Ok(None);
+    }
+    let len = checked_mux_len([buf[0], buf[1], buf[2], buf[3]])?;
+    if buf.len() < 4 + len {
+        return Ok(None);
+    }
+    Ok(Some((frame_from_body(&buf[4..4 + len])?, 4 + len)))
+}
+
+/// Frames waiting to be written, served one per channel in turn so one channel's 1 MiB reply
+/// cannot hold back another channel's small reply for more than one segment.
+#[derive(Default)]
+pub(crate) struct Outbox {
     queues: HashMap<u32, VecDeque<MuxFrame>>,
     /// Channels with queued frames, in round-robin service order.
     ready: VecDeque<u32>,
-    closed: bool,
 }
 
-struct Shared {
-    outbox: Mutex<Outbox>,
-    outbox_changed: Condvar,
-    state: Mutex<MuxState>,
-    state_changed: Condvar,
-}
-
-struct MuxState {
-    last_frame: Instant,
-    end: Option<Result<(), String>>,
-    /// Each open channel's daemon connection, tagged with the open that created it so a pump
-    /// finishing late cannot remove a channel id the client has since reopened.
-    channels: HashMap<u32, (u64, HelperIpc)>,
-    next_open: u64,
-}
-
-impl Shared {
-    fn outbox(&self) -> MutexGuard<'_, Outbox> {
-        self.outbox.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    fn state(&self) -> MutexGuard<'_, MuxState> {
-        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    fn send(&self, frame: MuxFrame) {
-        let mut outbox = self.outbox();
-        if outbox.closed {
-            return;
-        }
+impl Outbox {
+    pub(crate) fn push(&mut self, frame: MuxFrame) {
         let channel = frame.channel;
-        let queue = outbox.queues.entry(channel).or_default();
-        let was_empty = queue.is_empty();
+        let queue = self.queues.entry(channel).or_default();
+        if queue.is_empty() {
+            self.ready.push_back(channel);
+        }
         queue.push_back(frame);
-        if was_empty {
-            outbox.ready.push_back(channel);
-        }
-        self.outbox_changed.notify_all();
     }
 
-    fn send_data(&self, channel: u32, bytes: &[u8]) {
+    pub(crate) fn push_data(&mut self, channel: u32, bytes: &[u8]) {
         for segment in bytes.chunks(MUX_SEGMENT) {
-            self.send(MuxFrame { channel, kind: Kind::Data, payload: segment.to_vec() });
+            self.push(MuxFrame { channel, kind: Kind::Data, payload: segment.to_vec() });
         }
     }
 
-    fn finish(&self, result: Result<(), String>) {
-        let mut state = self.state();
-        if state.end.is_none() {
-            state.end = Some(result);
+    pub(crate) fn pop(&mut self) -> Option<MuxFrame> {
+        let channel = self.ready.pop_front()?;
+        let queue = self.queues.get_mut(&channel)?;
+        let frame = queue.pop_front();
+        if queue.is_empty() {
+            self.queues.remove(&channel);
+        } else {
+            self.ready.push_back(channel);
         }
-        self.state_changed.notify_all();
-        drop(state);
-        let mut outbox = self.outbox();
-        outbox.closed = true;
-        self.outbox_changed.notify_all();
+        frame
     }
 
-    fn close_channel(&self, channel: u32) {
-        if let Some((_, stream)) = self.state().channels.remove(&channel) {
-            let _ = stream.shutdown(std::net::Shutdown::Both);
-        }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ready.is_empty()
     }
 }
 
-fn write_loop(output: &mut impl Write, shared: &Shared) -> Result<(), String> {
-    loop {
-        let frame = {
-            let mut outbox = shared.outbox();
-            loop {
-                if let Some(channel) = outbox.ready.pop_front() {
-                    let queue = outbox.queues.get_mut(&channel).expect("ready channel has a queue");
-                    let frame = queue.pop_front().expect("ready channel has a frame");
-                    if queue.is_empty() {
-                        outbox.queues.remove(&channel);
-                    } else {
-                        outbox.ready.push_back(channel);
-                    }
-                    break frame;
-                }
-                if outbox.closed {
-                    return Ok(());
-                }
-                outbox = shared
-                    .outbox_changed
-                    .wait(outbox)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-            }
-        };
-        write_mux_frame(output, &frame).map_err(|e| format!("MUX_OUTPUT: {e}"))?;
-        // Flush per frame: a reply must not wait for the next frame to leave the buffer.
-        output.flush().map_err(|e| format!("MUX_OUTPUT: {e}"))?;
-    }
-}
-
-fn pump_daemon(channel: u32, open: u64, mut from_daemon: HelperIpc, shared: Arc<Shared>) {
-    loop {
-        let mut header = [0u8; 4];
-        if from_daemon.read_exact(&mut header).is_err() {
-            break;
-        }
-        let len = u32::from_be_bytes(header) as usize;
-        if len > super::super::helper::MAX_FRAME {
-            break;
-        }
-        let mut frame = Vec::with_capacity(4 + len);
-        frame.extend_from_slice(&header);
-        frame.resize(4 + len, 0);
-        if from_daemon.read_exact(&mut frame[4..]).is_err() {
-            break;
-        }
-        shared.send_data(channel, &frame);
-    }
-    // The daemon ended this connection (or the mux closed it): tell the client, unless the
-    // client already closed the channel itself.
-    let mut state = shared.state();
-    if state.channels.get(&channel).is_some_and(|(current, _)| *current == open) {
-        state.channels.remove(&channel);
-        drop(state);
-        shared.send(MuxFrame { channel, kind: Kind::Close, payload: Vec::new() });
-    }
-}
-
-fn open_channel(root: &Path, channel: u32, shared: &Arc<Shared>) -> Result<(), String> {
-    if channel == 0 {
-        return Err("PROTOCOL_ERROR: channel 0 is reserved".into());
-    }
-    {
-        let state = shared.state();
-        if state.channels.contains_key(&channel) {
-            return Err(format!("PROTOCOL_ERROR: channel {channel} already open"));
-        }
-        if state.channels.len() >= MUX_MAX_CHANNELS {
-            return Err("RESOURCE_EXHAUSTED: too many mux channels".into());
-        }
-    }
-    let endpoint = endpoint(root)?;
-    let stream = connect_helper_ipc(&endpoint.address)?;
-    let from_daemon = stream.try_clone().map_err(|e| e.to_string())?;
-    let open = {
-        let mut state = shared.state();
-        state.next_open += 1;
-        let open = state.next_open;
-        state.channels.insert(channel, (open, stream));
-        open
-    };
-    let pump_shared = Arc::clone(shared);
-    std::thread::spawn(move || pump_daemon(channel, open, from_daemon, pump_shared));
-    Ok(())
-}
-
-/// Per-channel reassembly of helper frames from `DATA` segments, so the token can be injected
-/// into each complete request before it reaches the daemon.
+/// Per-channel reassembly of helper frames from `DATA` segments, so each complete request can
+/// be authenticated and dispatched on its own.
 #[derive(Default)]
-struct Inbound {
+pub(crate) struct Inbound {
     pending: Vec<u8>,
 }
 
 impl Inbound {
-    fn push(&mut self, segment: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    pub(crate) fn push(&mut self, segment: &[u8]) -> Result<Vec<Vec<u8>>, String> {
         self.pending.extend_from_slice(segment);
         let mut frames = Vec::new();
         loop {
@@ -301,96 +210,47 @@ impl Inbound {
     }
 }
 
-/// Same token injection and op allowlist as `bridge --stdio`.
-fn forward_request(
-    channel: u32,
-    body: &[u8],
-    token: &str,
-    shared: &Arc<Shared>,
-) -> Result<(), String> {
-    let mut request: serde_json::Value =
-        serde_json::from_slice(body).map_err(|e| format!("INVALID_REQUEST: {e}"))?;
-    let op = request.get("op").and_then(serde_json::Value::as_str).unwrap_or("");
-    if !super::BRIDGE_OPS.contains(&op) {
-        let mut reply = Vec::new();
-        super::super::helper::write_frame(
-            &mut reply,
-            &json!({"ok":false,"error":"UNSUPPORTED: operation not allowlisted"}),
-        )?;
-        shared.send_data(channel, &reply);
-        return Ok(());
-    }
-    request["token"] = json!(token);
-    // Write through a clone so a slow daemon socket never holds the lock other channels need.
-    let stream = shared.state().channels.get(&channel).map(|(_, stream)| stream.try_clone());
-    let Some(stream) = stream else {
-        // Closed by the daemon side while the request was in flight; the client already got
-        // (or will get) the CLOSE.
-        return Ok(());
-    };
-    let written = stream
-        .map_err(|e| e.to_string())
-        .and_then(|mut stream| super::super::helper::write_frame(&mut stream, &request));
-    if written.is_err() {
-        shared.close_channel(channel);
-        shared.send(MuxFrame { channel, kind: Kind::Close, payload: Vec::new() });
-    }
-    Ok(())
+struct MuxState {
+    last_frame: Instant,
+    end: Option<Result<(), String>>,
 }
 
-fn read_loop(
-    root: &Path,
-    input: &mut impl Read,
-    token: &str,
-    shared: &Arc<Shared>,
-) -> Result<(), String> {
-    let mut inbound: HashMap<u32, Inbound> = HashMap::new();
-    while let Some(frame) = read_mux_frame(input)? {
-        shared.state().last_frame = Instant::now();
-        match frame.kind {
-            Kind::Ping => {
-                shared.send(MuxFrame { channel: 0, kind: Kind::Pong, payload: frame.payload });
-            }
-            Kind::Pong | Kind::Hello => {}
-            Kind::Open => {
-                if let Err(error) = open_channel(root, frame.channel, shared) {
-                    shared.send(MuxFrame {
-                        channel: frame.channel,
-                        kind: Kind::Close,
-                        payload: error.into_bytes(),
-                    });
-                } else {
-                    inbound.insert(frame.channel, Inbound::default());
-                }
-            }
-            Kind::Data => {
-                let Some(buffer) = inbound.get_mut(&frame.channel) else {
-                    continue;
-                };
-                match buffer.push(&frame.payload) {
-                    Ok(requests) => {
-                        for body in requests {
-                            forward_request(frame.channel, &body, token, shared)?;
-                        }
-                    }
-                    Err(error) => {
-                        inbound.remove(&frame.channel);
-                        shared.close_channel(frame.channel);
-                        shared.send(MuxFrame {
-                            channel: frame.channel,
-                            kind: Kind::Close,
-                            payload: error.into_bytes(),
-                        });
-                    }
-                }
-            }
-            Kind::Close => {
-                inbound.remove(&frame.channel);
-                shared.close_channel(frame.channel);
-            }
-        }
+struct Shared {
+    state: Mutex<MuxState>,
+    changed: Condvar,
+}
+
+impl Shared {
+    fn state(&self) -> MutexGuard<'_, MuxState> {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
-    Ok(())
+
+    /// Records the first reason the mux ends; later reasons are consequences of it.
+    fn finish(&self, result: Result<(), String>) {
+        let mut state = self.state();
+        if state.end.is_none() {
+            state.end = Some(result);
+        }
+        self.changed.notify_all();
+    }
+}
+
+/// Switches a fresh daemon connection to mux framing.
+fn attach(daemon: &mut (impl Read + Write), token: &str) -> Result<(), String> {
+    let request = json!({"protocol":1,"token":token,"op":MUX_ATTACH_OP,"params":{}});
+    super::super::helper::write_frame(daemon, &request)
+        .map_err(|e| format!("REMOTE_UNAVAILABLE: {e}"))?;
+    let reply = super::super::helper::read_frame(daemon)
+        .map_err(|e| format!("REMOTE_UNAVAILABLE: {e}"))?
+        .ok_or_else(|| "REMOTE_UNAVAILABLE: daemon EOF".to_string())?;
+    if reply.get("ok").and_then(Value::as_bool) == Some(true) {
+        return Ok(());
+    }
+    Err(reply
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or("PROTOCOL_ERROR: mux attach refused")
+        .to_string())
 }
 
 pub fn bridge_mux<I, O>(root: &Path, input: I, output: O) -> Result<(), String>
@@ -413,19 +273,18 @@ where
 {
     // Fail before saying hello when there is no daemon, so the client sees a plain error
     // instead of a mux it cannot use.
-    let token = endpoint(root)?.token;
+    let endpoint = endpoint(root)?;
+    let mut daemon = connect_helper_ipc(&endpoint.address)?;
+    attach(&mut daemon, &endpoint.token)?;
+    let mut to_daemon = daemon.try_clone().map_err(|e| e.to_string())?;
+    let mut from_daemon = daemon.try_clone().map_err(|e| e.to_string())?;
     let shared = Arc::new(Shared {
-        outbox: Mutex::new(Outbox { queues: HashMap::new(), ready: VecDeque::new(), closed: false }),
-        outbox_changed: Condvar::new(),
-        state: Mutex::new(MuxState {
-            last_frame: Instant::now(),
-            end: None,
-            channels: HashMap::new(),
-            next_open: 0,
-        }),
-        state_changed: Condvar::new(),
+        state: Mutex::new(MuxState { last_frame: Instant::now(), end: None }),
+        changed: Condvar::new(),
     });
 
+    // `None` tells the writer to stop once every frame queued before it is out.
+    let (outgoing, frames) = mpsc::channel::<Option<MuxFrame>>();
     let hello = json!({
         "magic": MUX_HELLO_MAGIC,
         "protocol": MUX_PROTOCOL,
@@ -433,27 +292,73 @@ where
         "idleTimeoutMs": idle_timeout.as_millis() as u64,
         "helperVersion": super::HELPER_VERSION,
     });
-    shared.send(MuxFrame {
+    let _ = outgoing.send(Some(MuxFrame {
         channel: 0,
         kind: Kind::Hello,
         payload: serde_json::to_vec(&hello).map_err(|e| e.to_string())?,
-    });
+    }));
 
     let writer_shared = Arc::clone(&shared);
-    let (writer_done, writer_finished) = std::sync::mpsc::channel::<()>();
+    let (writer_done, writer_finished) = mpsc::channel::<()>();
     std::thread::spawn(move || {
-        let result = write_loop(&mut output, &writer_shared);
-        writer_shared.finish(result);
+        for frame in frames.iter().map_while(|frame| frame) {
+            // Flush per frame: a reply must not wait for the next frame to leave the buffer.
+            let written = write_mux_frame(&mut output, &frame).and_then(|_| output.flush());
+            if let Err(error) = written {
+                writer_shared.finish(Err(format!("MUX_OUTPUT: {error}")));
+                break;
+            }
+        }
         let _ = writer_done.send(());
     });
 
+    // The daemon already interleaves channels, so its frames go out in arrival order.
+    let daemon_shared = Arc::clone(&shared);
+    let daemon_frames = outgoing.clone();
+    std::thread::spawn(move || {
+        let end = loop {
+            match read_mux_frame(&mut from_daemon) {
+                Ok(Some(frame)) => {
+                    if daemon_frames.send(Some(frame)).is_err() {
+                        break Ok(());
+                    }
+                }
+                Ok(None) => break Err("REMOTE_UNAVAILABLE: daemon EOF".to_string()),
+                Err(error) => break Err(format!("REMOTE_UNAVAILABLE: {error}")),
+            }
+        };
+        daemon_shared.finish(end);
+    });
+
     let reader_shared = Arc::clone(&shared);
-    let reader_root = root.to_path_buf();
+    let pongs = outgoing.clone();
     // A blocking stdin read cannot be interrupted portably, so this thread is never joined; the
     // binary exits when this function returns.
     std::thread::spawn(move || {
-        let result = read_loop(&reader_root, &mut input, &token, &reader_shared);
-        reader_shared.finish(result);
+        let end = loop {
+            let frame = match read_mux_frame(&mut input) {
+                Ok(Some(frame)) => frame,
+                Ok(None) => break Ok(()),
+                Err(error) => break Err(error),
+            };
+            reader_shared.state().last_frame = Instant::now();
+            match frame.kind {
+                Kind::Ping => {
+                    let _ = pongs.send(Some(MuxFrame {
+                        channel: 0,
+                        kind: Kind::Pong,
+                        payload: frame.payload,
+                    }));
+                }
+                Kind::Pong | Kind::Hello => {}
+                Kind::Open | Kind::Data | Kind::Close => {
+                    if let Err(error) = write_mux_frame(&mut to_daemon, &frame) {
+                        break Err(format!("REMOTE_UNAVAILABLE: {error}"));
+                    }
+                }
+            }
+        };
+        reader_shared.finish(end);
     });
 
     let mut state = shared.state();
@@ -469,17 +374,15 @@ where
             ));
         }
         state = shared
-            .state_changed
+            .changed
             .wait_timeout(state, idle_timeout - idle_for)
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .0;
     };
-    let channels: Vec<HelperIpc> = state.channels.drain().map(|(_, (_, stream))| stream).collect();
     drop(state);
-    for stream in channels {
-        let _ = stream.shutdown(std::net::Shutdown::Both);
-    }
-    shared.finish(Ok(()));
+    // Closing the daemon side releases every channel's subscriptions there.
+    let _ = daemon.shutdown(std::net::Shutdown::Both);
+    let _ = outgoing.send(None);
     // Bounded: a client that stopped reading leaves the writer blocked on stdout, and the mux
     // must still exit so the process ends.
     let _ = writer_finished.recv_timeout(Duration::from_secs(2));
