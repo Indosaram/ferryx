@@ -158,6 +158,19 @@ pub struct NativeTerminal {
 // All access across threads is serialized by Mutex or ownership transfer. No thread-local C state is used.
 unsafe impl Send for NativeTerminal {}
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only libghostty instance counter: terminals created on this thread.
+    static CREATED_ON_THREAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Test-only: how many libghostty terminals were created on the calling thread so far. A
+/// current-thread test reads it before and after a scenario to count the engines it built.
+#[cfg(test)]
+pub(crate) fn instances_created_on_this_thread() -> usize {
+    CREATED_ON_THREAD.with(std::cell::Cell::get)
+}
+
 impl Drop for NativeTerminal {
     fn drop(&mut self) {
         // CRITICAL: Free cached render handles before tearing down the terminal,
@@ -180,6 +193,8 @@ impl NativeTerminal {
     /// Creates a new native virtual terminal with the specified cell dimensions.
     pub fn new(cols: u16, rows: u16) -> Result<Self, NativeTerminalError> {
         let (handle, context) = create_native_terminal(cols, rows)?;
+        #[cfg(test)]
+        CREATED_ON_THREAD.with(|created| created.set(created.get() + 1));
         let gesture = match create_selection_gesture() {
             Ok(g) => g,
             Err(e) => {

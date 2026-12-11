@@ -100,6 +100,8 @@ pub use snapshot_codec::{
     SNAPSHOT_VERSION_CURRENT,
 };
 pub use terminal::NativeTerminal;
+#[cfg(test)]
+pub(crate) use terminal::instances_created_on_this_thread;
 pub use viewport::{ScrollViewport, ScrollbarState};
 #[cfg(feature = "native-terminal")]
 pub use wheel::{compute_wheel_outcome, TerminalWheelOutcome};
