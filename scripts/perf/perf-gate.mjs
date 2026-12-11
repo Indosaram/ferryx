@@ -163,6 +163,7 @@ import {
   validateResult,
 } from './perf-metrics.mjs';
 import { forkSummary, startChildWatch } from './child-watch.mjs';
+import { seedFirstRunState } from '../lib/qa-scenarios/frontend-server.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const EXE = process.platform === 'win32' ? '.exe' : '';
@@ -651,17 +652,23 @@ async function helperCall(connection, token, op, params = {}, timeoutMs) {
   return reply.data;
 }
 
-/** Serves a built frontend at the debug GUI's devUrl (127.0.0.1:5173) with SPA fallback. */
+/**
+ * Serves a built frontend at the debug GUI's devUrl (127.0.0.1:5173) with SPA fallback. The index
+ * carries the dismissed first-run state, as in every native QA run: off macOS the auto-opened
+ * welcome wizard is a yielding dialog, so no restored pane would ever attach a native surface.
+ */
 function serveDist(dir) {
   const root = path.resolve(dir);
+  const index = path.join(root, 'index.html');
+  const seededIndex = seedFirstRunState(readFileSync(index, 'utf8'));
   return Bun.serve({
     hostname: '127.0.0.1',
     port: 5173,
     fetch(request) {
       const pathname = decodeURIComponent(new URL(request.url).pathname);
       const file = path.resolve(root, `.${pathname}`);
-      if (isInside(file, root) && existsSync(file) && statSync(file).isFile()) return new Response(Bun.file(file));
-      return new Response(Bun.file(path.join(root, 'index.html')));
+      if (file !== index && isInside(file, root) && existsSync(file) && statSync(file).isFile()) return new Response(Bun.file(file));
+      return new Response(seededIndex, { headers: { 'content-type': 'text/html; charset=utf-8' } });
     },
   });
 }
