@@ -1875,7 +1875,7 @@ impl TerminalOutputHub {
         &self,
         session_id: &str,
         log_offset: u64,
-        chunk_bytes: Vec<u8>,
+        chunk_bytes: impl Into<Bytes>,
         metrics_read_unix_micros: Option<u64>,
     ) -> Option<(OutputChunk, Vec<Vec<u8>>)> {
         self.publish_chunk(session_id, chunk_bytes, metrics_read_unix_micros, Some(log_offset))
@@ -1884,7 +1884,7 @@ impl TerminalOutputHub {
     fn publish_chunk(
         &self,
         session_id: &str,
-        chunk_bytes: Vec<u8>,
+        chunk_bytes: impl Into<Bytes>,
         metrics_read_unix_micros: Option<u64>,
         log_offset: Option<u64>,
     ) -> Option<(OutputChunk, Vec<Vec<u8>>)> {
