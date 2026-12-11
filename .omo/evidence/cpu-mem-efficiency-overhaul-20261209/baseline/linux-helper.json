@@ -1,0 +1,86 @@
+{
+  "schemaVersion": 1,
+  "scenario": "helper",
+  "platform": "linux-x64",
+  "gitSha": "229fbc47a391428ced004a1f55359edd3f57aca6",
+  "harnessGitSha": "8113dbff5dc8eb42450427f033baedb4016dcffc",
+  "params": {
+    "sessions": 20,
+    "minutes": 10,
+    "bytesPerTick": 0,
+    "keeper": "off",
+    "ptys": 40,
+    "dagSubs": 4,
+    "sampleMs": 1000,
+    "binSourceDir": "/home/ubuntu/code/ferryx-wt/cpu-mem-t2-base-20261210",
+    "bins": {
+      "helper": {
+        "path": "/home/ubuntu/code/ferryx-wt/.target/debug/ferryx-remote-helper",
+        "sha256": "bb295a9dfdf3df59d9a048df628343a4331205503f0a3ed6b86850d03decdf10"
+      }
+    },
+    "helperPtys": 40,
+    "helperDagSubs": 4,
+    "settleS": 10,
+    "workloadAtEnd": {
+      "helperPtys": 40
+    }
+  },
+  "processes": {
+    "helper": {
+      "cpuPctAvg": 2.2417,
+      "cpuSecPerMiBOut": null,
+      "threadsMax": 54,
+      "footprintMiBP50": 5,
+      "footprintMiBMax": 5.25,
+      "wakeupsPerSec": 231.482,
+      "childForks": 37706,
+      "childSpawnsLongLived": 0,
+      "pid": 3737438
+    }
+  },
+  "tunnelSidecarWrites": null,
+  "outBytes": 0,
+  "coverage": {
+    "helper": {
+      "samples": 601,
+      "cpuObservations": 601,
+      "footprintObservations": 601,
+      "wakeupObservations": 601,
+      "forkWatchScans": 242945,
+      "forkWatchMaxGapMs": 5,
+      "samplerTimeouts": 0
+    }
+  },
+  "verdict": "pass",
+  "exitCode": 0,
+  "errors": [],
+  "notes": [],
+  "startedAt": "2026-12-10T10:52:43.801Z",
+  "endedAt": "2026-12-10T11:02:55.291Z",
+  "output": {
+    "requestedBytes": 0,
+    "observedBytes": 0,
+    "gaps": 0,
+    "readerErrors": 0
+  },
+  "childWatch": {
+    "helper": {
+      "forks": 37706,
+      "longLived": [],
+      "byName": {
+        "systemctl": 9424,
+        "loginctl": 28274,
+        "ferryx-hygiene": 7,
+        "pid": 1
+      },
+      "baselineChildren": 41,
+      "scans": 242945,
+      "maxGapMs": 5,
+      "method": "proc-task-children",
+      "reapedChildCpuTicks": 10456
+    }
+  },
+  "comparison": null,
+  "gates": null
+}

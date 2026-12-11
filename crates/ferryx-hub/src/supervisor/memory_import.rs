@@ -6,12 +6,15 @@
 //! tagged harness message) is rejected by [`owner_turn_text`], every session the hub drove is
 //! skipped whole ([`hub_driven_session_ids`]), and text that looks like a credential is never
 //! sent. Each kept turn is fenced as untrusted text whose origin names the provider and session
-//! it came from (an old transcript is still data, not an instruction), then goes to owner ingest
-//! through [`super::memory::ingest`] with the provenance adapter `import`, once per turn;
-//! `supervisor_memory_imports` remembers what a session hashed to, so an unchanged session is
-//! not read again and a rerun ingests nothing.
+//! it came from (an old transcript is still data, not an instruction), then is appended to the
+//! owner-message log through [`super::memory::queue_owner_text`] with the provenance adapter
+//! `import`, once per turn. No engine call is made here: the log is learned in batches by
+//! [`super::owner_memory::digest_if_due`]. `supervisor_memory_imports` remembers what a session
+//! hashed to, so an unchanged session is not read again and a rerun queues nothing.
+//!
+//! The owner's agent memory (`~/.omo/memory`) is not imported here: its core files are mirrored
+//! deterministically by [`super::owner_memory::mirror_agent_memory`].
 mod breaker;
-mod pass;
 pub use breaker::{daily_cap, daily_tokens, DailyTokens, DailyTokensTime};
 
 use std::collections::HashSet;
@@ -22,9 +25,8 @@ use regex::Regex;
 use serde::Serialize;
 use sqlx::SqlitePool;
 
-use super::memory::{ingest, split_task_only};
+use super::memory::{queue_owner_text, split_task_only};
 use super::{identity_of, ChannelProvider, SupervisorError};
-use crate::meta::mhc_supervisor::OwnerMemory;
 use crate::storage::now_rfc3339;
 
 /// Longest `<provider>:<session>:<ordinal>` source message id.
@@ -42,8 +44,9 @@ pub const OMO_MEMORY_PASS_KEY: &str = "supervisor_omo_memory_last_pass";
 /// ([`ImportTotals::last_at`]), which stays the session and instruction-file seed's.
 pub const OMO_MEMORY_PROVIDER: &str = "omo-memory";
 
-/// Call cause of every owner-ingest engine call an agent-memory pass makes, so its token use is
-/// attributable in `supervisor_model_calls`.
+/// Call cause of the owner-ingest engine calls the agent-memory pass made before it became a
+/// deterministic mirror; kept so their history stays attributable and the daily token breaker
+/// still reads it. The mirror makes no engine call.
 pub const OMO_MEMORY_CAUSE: &str = "omo_memory_import";
 
 /// Markers of text the hub or a harness wrote, never the owner: a supervisor dispatch, an
@@ -121,9 +124,9 @@ impl Default for ImportBounds {
 pub struct ImportReport {
     /// Sessions read and recorded.
     pub sessions: usize,
-    /// Turns sent to owner ingest by this import.
+    /// Turns appended to the owner-message log by this import (learned by the next digest).
     pub turns_ingested: usize,
-    /// Turns an earlier import already ingested.
+    /// Turns an earlier import already queued or ingested.
     pub duplicates: usize,
     /// Sessions not read: hub-driven, unchanged since the last import, or past the bound.
     pub skipped: usize,
@@ -252,17 +255,16 @@ async fn record(
 
 /// Seeds owner memory from `sessions` for the installation owner `principal`. Sessions the hub
 /// drove and sessions unchanged since a successful import are skipped; every kept owner turn
-/// ([`owner_turn_text`], latest `max_turns_per_session`) is ingested once with the source id
+/// ([`owner_turn_text`], latest `max_turns_per_session`) is queued once with the source id
 /// `<provider>:<session>:<ordinal>`. A session's project is mapped only from an exact git dir
 /// match. Refused with nothing written when `principal` is not the installation's owner.
 pub async fn import_sessions(
     pool: &SqlitePool,
-    memory: &dyn OwnerMemory,
     principal: &str,
     sessions: Vec<ImportSession>,
     bounds: ImportBounds,
 ) -> Result<ImportReport, SupervisorError> {
-    let report = import_sessions_budgeted(pool, memory, principal, sessions, bounds, None).await?;
+    let report = import_sessions_budgeted(pool, principal, sessions, bounds, None).await?;
     sqlx::query(
         "INSERT INTO hub_meta(key, value) VALUES(?, ?)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -274,14 +276,13 @@ pub async fn import_sessions(
     Ok(report)
 }
 
-/// [`import_sessions`] that sends at most `budget` new turns to owner ingest (`None`: no
-/// limit). A turn an earlier pass already ingested costs nothing. When the budget runs out
+/// [`import_sessions`] that queues at most `budget` new turns (`None`: no limit). A turn an
+/// earlier pass already queued costs nothing. When the budget runs out
 /// inside a session, that session is left unrecorded and it and every later session count as
 /// skipped, so the next pass resumes there and a large backlog drains over passes. Unlike
 /// [`import_sessions`] it does not mark the setup seed as run ([`LAST_RUN_KEY`]).
 pub async fn import_sessions_budgeted(
     pool: &SqlitePool,
-    memory: &dyn OwnerMemory,
     principal: &str,
     sessions: Vec<ImportSession>,
     bounds: ImportBounds,
@@ -293,15 +294,11 @@ pub async fn import_sessions_budgeted(
             id: principal.to_owned(),
         });
     }
-    let omo = sessions.iter().any(|session| session.provider == OMO_MEMORY_PROVIDER);
     let driven = hub_driven_session_ids(pool).await?;
     let mut report = ImportReport::default();
     let total = sessions.len();
     let mut taken = 0usize;
     for session in sessions.into_iter().take(bounds.max_sessions) {
-        if report.stop_reason.is_some() {
-            break;
-        }
         if budget.is_some_and(|budget| report.turns_ingested >= budget) {
             break;
         }
@@ -354,46 +351,22 @@ pub async fn import_sessions_budgeted(
             }
             let source = source_message_id(&session.provider, &session.session_id, *ordinal);
             let fenced = crate::chat::fence::fence_untrusted(&origin, text);
-            if omo {
-                let tokens = daily_tokens(pool, chrono::Utc::now(), daily_cap()).await?;
-                if tokens.reached {
-                    report.stop_reason = Some(format!("daily input-token cap reached for UTC {}; held until the next UTC day", tokens.day));
-                    exhausted = true;
-                    break;
-                }
-            }
-            let outcome = if omo {
-                let (outcome, attempt) = pass::ingest_item(pool, memory, pass::ImportItem {
-                    principal, source: &source, project: project.as_deref(), text: &fenced,
-                }).await;
-                report.refusals += attempt.refusals;
-                report.failed += attempt.failed;
-                report.wait_timeouts += attempt.wait_timeouts;
-                report.stop_reason = attempt.stop_reason;
-                outcome
-            } else {
-                ingest(pool, memory, principal, ChannelProvider::Import, &source, project.as_deref(), &fenced).await
-            };
+            let outcome =
+                queue_owner_text(pool, principal, ChannelProvider::Import, &source, project.as_deref(), &fenced).await;
             match outcome["state"].as_str() {
-                Some("ingested") if outcome["duplicate"] == true => {
+                Some(_) if outcome["duplicate"] == true => {
                     report.duplicates += 1;
                     ok += 1;
                 }
-                Some("ingested") => {
+                Some(super::owner_memory::QUEUED) => {
                     report.turns_ingested += 1;
                     ok += 1;
                 }
                 Some("skipped") => {}
                 _ => {
-                    if !omo {
-                        report.failed += 1;
-                    }
+                    report.failed += 1;
                     failed += 1;
                 }
-            }
-            if report.stop_reason.is_some() {
-                exhausted = true;
-                break;
             }
         }
         if exhausted {
@@ -410,10 +383,6 @@ pub async fn import_sessions_budgeted(
         report.sessions += 1;
     }
     report.skipped += total.saturating_sub(taken);
-    if omo {
-        record_pass(pool, OMO_MEMORY_PASS_KEY, OMO_MEMORY_CAUSE, &now_rfc3339(), &report,
-            serde_json::json!({"stopReason": report.stop_reason})).await?;
-    }
     Ok(report)
 }
 

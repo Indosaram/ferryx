@@ -2,29 +2,29 @@
 //! under `agents/*/repo` are read, never written; `.git`, `transient-runs` and `runtime`
 //! directories and symlinks are skipped. Two classes:
 //!
-//! - core memory (`system/**/*.md`, `people/**/card.md`, `people/**/observations.md`) goes to
-//!   owner ingest through [`memory_import`]: one import session per distinct file content
-//!   (provider `omo-memory`, id `omo-memory:<sha256>`; identical files of several agents are
-//!   sent once), one paragraph per turn, frontmatter and credential-shaped paragraphs dropped.
-//!   An unchanged file is not sent again, a changed one is. At most [`ingest_budget`] new turns
-//!   are sent per pass, so a large backlog drains over passes;
+//! - core memory (`system/**/*.md`, `people/**/card.md`, `people/**/observations.md`) is
+//!   mirrored paragraph by paragraph into the hub's owner memory
+//!   ([`owner_memory::mirror_agent_memory`]): frontmatter, heading-only and credential-shaped
+//!   paragraphs dropped, identical paragraphs of several agents stored once. It is already
+//!   distilled memory, so no engine call is ever made for it, and a pass whose files did not
+//!   change writes nothing. (Until 2026-12-10 every paragraph was one owner-ingest engine turn:
+//!   up to 200 an hour, thousands of failed calls a day.)
 //! - notes and reference files (`notes/**`, `reference/**`) are never sent to the engine: they
 //!   are indexed for retrieval ([`ferryx_hub::supervisor::reference_docs`]).
 //!
 //! A pass runs on every engine transition to Ready and hourly while the generation runs, only
-//! when an owner exists and the owner turned memory import on.
+//! when an owner exists. The mirror runs when the owner turned memory import on; the same pass
+//! then lets the owner-memory digest learn the queued owner messages when one is due
+//! ([`owner_memory::digest_if_due`]: nothing queued or not due makes no engine call).
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
-use ferryx_hub::meta::mhc_supervisor::{HealthState, OwnerMemory, SupervisorHealth};
-use ferryx_hub::supervisor::memory_import::{self, ImportBounds, ImportReport, ImportSession};
+use ferryx_hub::meta::mhc_supervisor::{HealthState, SupervisorHealth};
+use ferryx_hub::supervisor::memory_import::{self, ImportReport};
+use ferryx_hub::supervisor::owner_memory::{self, MemoryKind, MirrorFile, MirrorReport};
 use ferryx_hub::supervisor::reference_docs::{self, IndexReport, ReferenceDoc};
 use ferryx_hub::supervisor::SupervisorError;
 use serde_json::json;
-
-/// Import provider of core memory files.
-const PROVIDER: &str = memory_import::OMO_MEMORY_PROVIDER;
 
 /// Largest file read.
 const MAX_FILE_BYTES: u64 = 64 * 1024;
@@ -35,24 +35,17 @@ const INDEX_BODY_BYTES: usize = 2 * 1024;
 /// Directory names never entered.
 const SKIPPED_DIRS: [&str; 3] = [".git", "transient-runs", "runtime"];
 
-/// Env key of the per-pass owner-ingest turn budget, and its default.
-const BUDGET_KEY: &str = "FERRYX_HUB_OMO_MEMORY_INGEST_BUDGET";
-const DEFAULT_BUDGET: usize = 200;
-
 /// Time between passes while the engine stays Ready.
 const PASS_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
-/// Bounds of one core-memory import: many small files, each up to 30 paragraphs.
-const BOUNDS: ImportBounds = ImportBounds {
-    max_sessions: 400,
-    max_turns_per_session: 30,
-    max_chars: 2000,
-};
+/// Paragraphs mirrored of one core file, and characters kept of one paragraph.
+const MAX_PARAGRAPHS_PER_FILE: usize = 60;
+const MAX_PARAGRAPH_CHARS: usize = 2000;
 
 /// What one scan of the memory tree found.
 #[derive(Debug, Default)]
 struct Scan {
-    sessions: Vec<ImportSession>,
+    files: Vec<MirrorFile>,
     docs: Vec<ReferenceDoc>,
     /// Core files read, before identical contents were merged.
     core_files: usize,
@@ -61,17 +54,8 @@ struct Scan {
 /// What one pass did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct OmoMemoryReport {
-    pub ingest: ImportReport,
+    pub mirror: MirrorReport,
     pub index: IndexReport,
-}
-
-/// The per-pass owner-ingest turn budget: `FERRYX_HUB_OMO_MEMORY_INGEST_BUDGET` when it is a
-/// number, else 200.
-fn ingest_budget() -> usize {
-    ferryx_hub::hub_env::var(BUDGET_KEY)
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(DEFAULT_BUDGET)
 }
 
 /// Where a file under `agents/<agent>/repo` belongs, by its path relative to the repo.
@@ -163,6 +147,18 @@ fn head(text: &str, max_bytes: usize) -> &str {
     &text[..end]
 }
 
+/// The paragraphs of a core file's body worth mirroring: owner-memory text
+/// ([`memory_import::owner_turn_text`]: no wrappers, no credential-shaped text), not a bare
+/// heading, at most [`MAX_PARAGRAPHS_PER_FILE`].
+fn core_paragraphs(body: &str) -> Vec<String> {
+    super::seed::paragraphs(body, usize::MAX)
+        .into_iter()
+        .filter(|turn| !turn.text.lines().all(|line| line.trim_start().starts_with('#')))
+        .filter_map(|turn| memory_import::owner_turn_text(&turn.text, MAX_PARAGRAPH_CHARS))
+        .take(MAX_PARAGRAPHS_PER_FILE)
+        .collect()
+}
+
 /// Reads `<home>/.omo/memory/agents/*/repo`. Core files are merged by content; the first path
 /// in name order keeps a shared content.
 fn scan(home: &Path) -> Scan {
@@ -195,16 +191,14 @@ fn scan(home: &Path) -> Scan {
                         continue;
                     }
                     let (_, body) = split_frontmatter(&text);
-                    let turns = super::seed::paragraphs(body, BOUNDS.max_turns_per_session);
-                    if turns.is_empty() {
+                    let paragraphs = core_paragraphs(body);
+                    if paragraphs.is_empty() {
                         continue;
                     }
-                    scan.sessions.push(ImportSession {
-                        provider: PROVIDER.to_owned(),
-                        session_id: format!("{PROVIDER}:{sha}"),
-                        cwd: None,
-                        turns,
-                    });
+                    let first = relative.components().next().and_then(|part| part.as_os_str().to_str());
+                    let kind = if first == Some("people") { MemoryKind::Person } else { MemoryKind::System };
+                    let shown = Path::new("agents").join(&agent_name).join("repo").join(relative);
+                    scan.files.push(MirrorFile { path: shown.to_string_lossy().into_owned(), kind, paragraphs });
                 }
                 Class::Reference => {
                     let (frontmatter, body) = split_frontmatter(&text);
@@ -226,15 +220,12 @@ fn scan(home: &Path) -> Scan {
     scan
 }
 
-/// One pass: indexes the reference files and sends at most `budget` new core-memory turns to
-/// owner ingest, attributed to [`memory_import::OMO_MEMORY_CAUSE`]; the pass summary (report,
-/// engine calls and token sums) is recorded in `hub_meta`. Only counts are logged.
+/// One pass: indexes the reference files and mirrors the core files into owner memory, with no
+/// engine call; the pass summary (mirror and index counts) is recorded in `hub_meta`. Only
+/// counts are logged.
 pub(crate) async fn seed_omo_memory(
     pool: &ferryx_hub::goals::SqlitePool,
-    memory: Arc<dyn OwnerMemory>,
-    principal: &str,
     home: PathBuf,
-    budget: usize,
 ) -> Result<OmoMemoryReport, SupervisorError> {
     let started_at = ferryx_hub::storage::now_rfc3339();
     let scan = tokio::task::spawn_blocking(move || scan(&home)).await.map_err(|error| {
@@ -242,48 +233,38 @@ pub(crate) async fn seed_omo_memory(
         SupervisorError::Invalid(format!("reading the agent memory failed: {error}"))
     })?;
     let index = reference_docs::index_reference_docs(pool, &scan.docs).await?;
-    let distinct = scan.sessions.len();
-    let ingest = ferryx_hub::usage::with_cause(
-        ferryx_hub::usage::CallCause::new(memory_import::OMO_MEMORY_CAUSE),
-        memory_import::import_sessions_budgeted(pool, memory.as_ref(), principal, scan.sessions, BOUNDS, Some(budget)),
-    )
-    .await?;
+    let distinct = scan.files.len();
+    let mirror = owner_memory::mirror_agent_memory(pool, &scan.files).await?;
     let extra = json!({
         "coreFiles": scan.core_files,
         "distinctCoreFiles": distinct,
         "referenceDocs": scan.docs.len(),
         "indexed": index,
-        "budget": budget,
-        "stopReason": ingest.stop_reason,
-        "dailyTokens": memory_import::daily_tokens(pool, ferryx_hub::storage::now_rfc3339(), memory_import::daily_cap()).await?,
+        "mirror": mirror,
     });
-    let pass = memory_import::record_pass(
+    memory_import::record_pass(
         pool,
         memory_import::OMO_MEMORY_PASS_KEY,
         memory_import::OMO_MEMORY_CAUSE,
         &started_at,
-        &ingest,
+        &ImportReport::default(),
         extra,
     )
     .await?;
     tracing::info!(
         core_files = scan.core_files,
         distinct,
-        sessions = ingest.sessions,
-        ingested = ingest.turns_ingested,
-        duplicates = ingest.duplicates,
-        skipped = ingest.skipped,
-        failed = ingest.failed,
+        added = mirror.added,
+        removed = mirror.removed,
+        unchanged = mirror.unchanged,
         indexed = index.indexed,
-        unchanged = index.unchanged,
-        input_tokens = ?pass["inputTokens"].as_i64(),
-        output_tokens = ?pass["outputTokens"].as_i64(),
         "agent memory pass"
     );
-    Ok(OmoMemoryReport { ingest, index })
+    Ok(OmoMemoryReport { mirror, index })
 }
 
-/// Runs a pass when an owner exists and memory import is on; otherwise nothing.
+/// Runs a pass when an owner exists: the agent-memory mirror when memory import is on, then the
+/// owner-memory digest when one is due.
 pub(crate) async fn pass_if_wanted(
     engine: &ferryx_hub::meta::mhc_supervisor::MhcSupervisor,
     pool: &ferryx_hub::goals::SqlitePool,
@@ -296,16 +277,29 @@ pub(crate) async fn pass_if_wanted(
             return;
         }
     };
-    let (Some(owner), true) = (status.owner, status.memory_import.enabled) else { return };
-    let memory: Arc<dyn OwnerMemory> = Arc::new(engine.clone());
-    match seed_omo_memory(pool, memory, &owner.owner_principal, home, ingest_budget()).await {
-        Ok(report) => tracing::debug!(
-            ingested = report.ingest.turns_ingested,
-            duplicates = report.ingest.duplicates,
-            indexed = report.index.indexed,
-            "agent memory pass finished"
+    if status.owner.is_none() {
+        return;
+    }
+    if status.memory_import.enabled {
+        match seed_omo_memory(pool, home).await {
+            Ok(report) => tracing::debug!(
+                added = report.mirror.added,
+                unchanged = report.mirror.unchanged,
+                indexed = report.index.indexed,
+                "agent memory pass finished"
+            ),
+            Err(error) => tracing::warn!(code = error.code(), "agent memory pass failed"),
+        }
+    }
+    match owner_memory::digest_now(pool, engine).await {
+        Ok(report) if report.ran => tracing::info!(
+            items = report.items,
+            stored = report.stored,
+            error = ?report.error,
+            "owner-memory digest"
         ),
-        Err(error) => tracing::warn!(code = error.code(), "agent memory pass failed"),
+        Ok(_) => {}
+        Err(error) => tracing::warn!(code = error.code(), "owner-memory digest failed"),
     }
 }
 
@@ -345,33 +339,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use async_trait::async_trait;
-    use ferryx_hub::meta::mhc_fault::SupervisorFault;
-    use ferryx_hub::meta::mhc_supervisor::{IngestOutcome, MemoryRequestError};
-    use serde_json::Value;
 
-    #[derive(Default)]
-    struct Learner {
-        seen: std::sync::Mutex<std::collections::HashSet<String>>,
-        texts: std::sync::Mutex<Vec<(String, String)>>,
-    }
-
-    #[async_trait]
-    impl OwnerMemory for Learner {
-        async fn memory_request(&self, name: &str, _data: Value) -> Result<Value, MemoryRequestError> {
-            panic!("the agent memory pass sends no memory request ({name})")
-        }
-        async fn ingest_owner_text(&self, source: &str, text: &str) -> Result<IngestOutcome, SupervisorFault> {
-            self.texts.lock().unwrap().push((source.to_owned(), text.to_owned()));
-            let fresh = self.seen.lock().unwrap().insert(source.to_owned());
-            Ok(if fresh { IngestOutcome::Learned { reply: String::new() } } else { IngestOutcome::Duplicate })
-        }
-    }
-
-    impl Learner {
-        fn sent(&self) -> Vec<String> {
-            self.texts.lock().unwrap().iter().map(|(_, text)| text.clone()).collect()
-        }
+    /// The owner-memory rows: `(kind, text, source_ref)`, by text.
+    async fn rows(pool: &ferryx_hub::goals::SqlitePool) -> Vec<(String, String, String)> {
+        owner_memory::list(pool, 1000).await.unwrap()
     }
 
     fn write(path: &Path, text: &str) {
@@ -419,21 +390,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn core_memory_is_ingested_once_and_notes_are_only_indexed() {
+    async fn core_memory_is_mirrored_without_an_engine_call_and_notes_are_only_indexed() {
         let home = tree();
         let pool = store().await;
-        let learner = Arc::new(Learner::default());
-        let first = seed_omo_memory(&pool, learner.clone(), "local:tester", home.path().to_path_buf(), 200).await.unwrap();
-        assert_eq!((first.ingest.sessions, first.ingest.turns_ingested, first.ingest.failed), (3, 3, 0), "{first:?}");
+        let first = seed_omo_memory(&pool, home.path().to_path_buf()).await.unwrap();
+        assert_eq!((first.mirror.files, first.mirror.added, first.mirror.unchanged), (3, 3, false), "{first:?}");
         assert_eq!(first.index, IndexReport { indexed: 2, unchanged: 0 });
-        let sent = learner.sent().join("\n");
-        for wanted in ["Prefer small focused commits.", "Answer in Korean when I write Korean.", "Kim reviews the mobile builds."] {
-            assert!(sent.contains(wanted), "{wanted} missing from {sent}");
-        }
+        assert_eq!(
+            rows(&pool).await,
+            [
+                ("system".to_owned(), "Answer in Korean when I write Korean.".to_owned(), "agents/alpha/repo/system/human/preferences.md".to_owned()),
+                ("person".to_owned(), "Kim reviews the mobile builds.".to_owned(), "agents/alpha/repo/people/kim/card.md".to_owned()),
+                ("system".to_owned(), "Prefer small focused commits.".to_owned(), "agents/alpha/repo/system/human.md".to_owned()),
+            ]
+        );
+        let stored = format!("{:?}", rows(&pool).await);
         for unwanted in ["never read", "sk-test", "ghp_", "description:", "maho-mac", "pasta"] {
-            assert!(!sent.contains(unwanted), "{unwanted} was sent: {sent}");
+            assert!(!stored.contains(unwanted), "{unwanted} was stored: {stored}");
         }
-        assert!(learner.texts.lock().unwrap().iter().all(|(source, _)| source.starts_with("import:omo-memory:omo-memory:")));
+        // The mirror queues nothing for an engine turn (and makes none: `engineCalls` below).
+        assert!(ferryx_hub::supervisor::memory::queued_owner_text(&pool).await.unwrap().is_empty());
 
         let hits = reference_docs::search_reference(&pool, "maho-mac build", 5).await.unwrap();
         assert_eq!(hits[0].path, "agents/alpha/repo/notes/ferryx/build-host.md");
@@ -441,50 +417,30 @@ mod tests {
         assert!(reference_docs::search_reference(&pool, "ghp_abcdefghijklmnop", 5).await.unwrap().is_empty());
         assert!(reference_docs::search_reference(&pool, "never", 5).await.unwrap().is_empty());
 
-        // Unchanged: nothing is sent or rewritten.
-        let again = seed_omo_memory(&pool, learner.clone(), "local:tester", home.path().to_path_buf(), 200).await.unwrap();
-        assert_eq!((again.ingest.turns_ingested, again.ingest.skipped), (0, 3), "{again:?}");
+        // Unchanged: nothing is rewritten.
+        let again = seed_omo_memory(&pool, home.path().to_path_buf()).await.unwrap();
+        assert!(again.mirror.unchanged, "{again:?}");
         assert_eq!(again.index, IndexReport { indexed: 0, unchanged: 2 });
-        let sent_before = learner.texts.lock().unwrap().len();
-        assert_eq!(sent_before, 3);
 
-        // A changed file is learned again; a changed note is re-indexed.
+        // A changed card adds its new paragraph; a changed note is re-indexed.
         let repo = home.path().join(".omo/memory/agents/alpha/repo");
-        write(&repo.join("people/kim/card.md"), "Kim reviews the mobile builds.\n\nKim prefers Slack threads.\n");
+        write(&repo.join("people/kim/card.md"), "# Kim\n\nKim reviews the mobile builds.\n\nKim prefers Slack threads.\n");
         write(&repo.join("notes/ferryx/build-host.md"), "---\ndescription: Builds\n---\nmaho-mac only\n");
-        let changed = seed_omo_memory(&pool, learner.clone(), "local:tester", home.path().to_path_buf(), 200).await.unwrap();
-        assert_eq!(changed.ingest.turns_ingested, 2, "{changed:?}");
+        let changed = seed_omo_memory(&pool, home.path().to_path_buf()).await.unwrap();
+        assert_eq!((changed.mirror.added, changed.mirror.removed), (1, 0), "{changed:?}");
         assert_eq!(changed.index, IndexReport { indexed: 1, unchanged: 1 });
-        assert!(learner.sent().join("\n").contains("Kim prefers Slack threads."));
+        let texts: Vec<String> = rows(&pool).await.into_iter().map(|(_, text, _)| text).collect();
+        assert!(texts.contains(&"Kim prefers Slack threads.".to_owned()), "{texts:?}");
+        assert!(!texts.contains(&"# Kim".to_owned()), "a heading alone is not memory: {texts:?}");
 
         // The agent-memory pass never counts as the session seed having run.
         assert_eq!(memory_import::import_totals(&pool).await.unwrap().last_at, None);
 
         let pass = memory_import::last_pass(&pool, memory_import::OMO_MEMORY_PASS_KEY).await.unwrap().unwrap();
-        assert_eq!(pass["report"]["turnsIngested"], 2);
+        assert_eq!(pass["mirror"]["added"], 1);
+        assert_eq!(pass["engineCalls"], 0);
         assert_eq!(pass["coreFiles"], 4);
         assert_eq!(pass["distinctCoreFiles"], 3);
-    }
-
-    #[tokio::test]
-    async fn the_budget_drains_a_backlog_over_passes() {
-        let home = tempfile::tempdir().unwrap();
-        let repo = home.path().join(".omo/memory/agents/alpha/repo");
-        write(&repo.join("system/a.md"), "one\n\ntwo\n\nthree\n");
-        write(&repo.join("system/b.md"), "four\n");
-        let pool = store().await;
-        let learner = Arc::new(Learner::default());
-        let mut drained = Vec::new();
-        for _ in 0..4 {
-            let pass = seed_omo_memory(&pool, learner.clone(), "local:tester", home.path().to_path_buf(), 2).await.unwrap();
-            drained.push(pass.ingest.turns_ingested);
-        }
-        assert_eq!(drained, [2, 2, 0, 0]);
-        let sent = learner.sent();
-        assert_eq!(sent.len(), 4, "every paragraph is sent exactly once: {sent:?}");
-        for paragraph in ["one", "two", "three", "four"] {
-            assert_eq!(sent.iter().filter(|text| text.contains(&format!("\n{paragraph}\n"))).count(), 1, "{paragraph}: {sent:?}");
-        }
     }
 
     #[test]

@@ -1,0 +1,82 @@
+{
+  "schemaVersion": 1,
+  "scenario": "idle",
+  "platform": "win32-x64",
+  "gitSha": "229fbc47a391428ced004a1f55359edd3f57aca6",
+  "harnessGitSha": "bf3996b610a0e69ea16229f17cfeebcfdfb8c960",
+  "params": {
+    "sessions": 20,
+    "minutes": 10,
+    "bytesPerTick": 0,
+    "keeper": "off",
+    "sampleMs": 1000,
+    "binSourceDir": "C:\\Users\\sook\\ferryx-wt\\cpu-mem-t2-base-20261210",
+    "bins": {
+      "daemon": {
+        "path": "C:\\Users\\sook\\ferryx-wt\\.target\\debug\\ferryx.exe",
+        "sha256": "f88dad1bccd80f4815de9735e181ef3a81534c872586ed036cb3b8dd5179b6b5"
+      }
+    },
+    "liveSessions": 20,
+    "settleS": 10,
+    "workloadAtEnd": {
+      "liveSessions": 20
+    }
+  },
+  "processes": {
+    "daemon": {
+      "cpuPctAvg": 6.3804,
+      "cpuSecPerMiBOut": null,
+      "threadsMax": 65,
+      "footprintMiBP50": 86.51,
+      "footprintMiBMax": 126.64,
+      "wakeupsPerSec": 105.419,
+      "childForks": 282,
+      "childSpawnsLongLived": 0,
+      "pid": 14260
+    }
+  },
+  "tunnelSidecarWrites": 0,
+  "outBytes": 0,
+  "coverage": {
+    "daemon": {
+      "samples": 601,
+      "cpuObservations": 600,
+      "footprintObservations": 600,
+      "wakeupObservations": 582,
+      "forkWatchScans": 114634,
+      "forkWatchMaxGapMs": 14,
+      "samplerTimeouts": 1
+    }
+  },
+  "verdict": "pass",
+  "exitCode": 0,
+  "errors": [],
+  "notes": [
+    "teardown: swept 40 descendant process(es) of the spawned roots"
+  ],
+  "startedAt": "2026-12-10T23:37:16.699Z",
+  "endedAt": "2026-12-10T23:47:29.653Z",
+  "output": {
+    "requestedBytes": 0,
+    "observedBytes": 0,
+    "gaps": 0,
+    "readerErrors": 0,
+    "cursorReports": 20
+  },
+  "childWatch": {
+    "daemon": {
+      "forks": 282,
+      "longLived": [],
+      "byName": {
+        "powershell.exe": 282
+      },
+      "baselineChildren": 40,
+      "scans": 114634,
+      "maxGapMs": 14,
+      "method": "toolhelp32-snapshot-1ms"
+    }
+  },
+  "comparison": null,
+  "gates": null
+}

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { StickyNote } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import * as api from "../../api";
 import { getErrorMessage } from "../../lib/utils";
 
@@ -8,6 +9,7 @@ import { getErrorMessage } from "../../lib/utils";
  * this device's mail store and never reach the mail server.
  */
 export function EmailNote({ emailId }: { emailId: string }) {
+  const { t } = useTranslation();
   const [note, setNote] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -26,7 +28,7 @@ export function EmailNote({ emailId }: { emailId: string }) {
         setOpen(saved.current !== "");
       },
       (err: unknown) => {
-        if (current) setError(getErrorMessage(err, "The note did not load"));
+        if (current) setError(getErrorMessage(err, t("email.note.loadFailed")));
       },
     );
     return () => {
@@ -42,7 +44,7 @@ export function EmailNote({ emailId }: { emailId: string }) {
       setError(null);
       if (!stored) setOpen(false);
     } catch (err) {
-      setError(getErrorMessage(err, "The note was not saved"));
+      setError(getErrorMessage(err, t("email.note.saveFailed")));
     }
   };
 
@@ -54,12 +56,12 @@ export function EmailNote({ emailId }: { emailId: string }) {
         <label className="block">
           <span className="mb-1 flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
             <StickyNote size={12} aria-hidden="true" />
-            Private note
+            {t("email.note.label")}
           </span>
         <textarea
           className="w-full resize-y rounded-md border border-status-warning-border/30 bg-status-warning-container px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-status-warning-border/40"
           rows={2}
-          placeholder="Private note, only on this device"
+          placeholder={t("email.note.placeholder")}
           value={note ?? ""}
           autoFocus={saved.current === ""}
           onChange={(event) => setNote(event.target.value)}
@@ -73,7 +75,7 @@ export function EmailNote({ emailId }: { emailId: string }) {
           onClick={() => setOpen(true)}
         >
           <StickyNote size={13} aria-hidden="true" />
-          Add note
+          {t("email.note.add")}
         </button>
       )}
       {error && <p role="alert" className="mt-1 text-xs text-destructive">{error}</p>}

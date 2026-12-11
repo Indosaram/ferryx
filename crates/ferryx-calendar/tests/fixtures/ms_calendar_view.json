@@ -1,0 +1,17 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#users('owner')/calendarView",
+  "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/calendarView/next?$skip=2",
+  "value": [
+    {"id": "AAMkA1", "subject": "1:1 with Kim", "isAllDay": false, "isCancelled": false, "showAs": "busy",
+     "start": {"dateTime": "2026-12-10T01:00:00.0000000", "timeZone": "UTC"},
+     "end": {"dateTime": "2026-12-10T01:30:00.0000000", "timeZone": "UTC"},
+     "location": {"displayName": "Teams"}},
+    {"id": "AAMkA2", "subject": "Lunch block", "isAllDay": false, "isCancelled": false, "showAs": "free",
+     "start": {"dateTime": "2026-12-10T03:00:00.0000000", "timeZone": "UTC"},
+     "end": {"dateTime": "2026-12-10T04:00:00.0000000", "timeZone": "UTC"},
+     "location": {"displayName": ""}},
+    {"id": "AAMkA3", "subject": "Cancelled sync", "isAllDay": false, "isCancelled": true, "showAs": "busy",
+     "start": {"dateTime": "2026-12-10T05:00:00.0000000", "timeZone": "UTC"},
+     "end": {"dateTime": "2026-12-10T06:00:00.0000000", "timeZone": "UTC"}}
+  ]
+}

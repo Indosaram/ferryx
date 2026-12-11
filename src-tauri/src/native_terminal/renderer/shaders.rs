@@ -112,7 +112,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // channels. A linear ramp therefore lands edge pixels far darker than their
         // photometric share (0.5 coverage -> 21% light), thinning every stroke. The
         // exponent pre-compensates that encoding.
-        let coverage = pow(cov.a, 0.7142857) * in.color.a;
+        let coverage = pow(cov.r, 0.7142857) * in.color.a;
         return vec4<f32>(in.color.rgb, coverage);
     }
 }

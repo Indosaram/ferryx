@@ -1039,6 +1039,22 @@ fn ssh_helper_setup_qualified_location_coexists_with_default_and_predecessor() {
 }
 
 #[test]
+fn ssh_helper_setup_qualified_location_keeps_stable_executable_on_macos() {
+    let host = sample_host("qa-mac-1");
+    let mut env_mac = sample_posix_env("/Users/testuser");
+    env_mac.os = Some(crate::remote::machine_protocol::Platform::Macos);
+    env_mac.version = "Darwin".to_string();
+
+    let v1 = qualified_location(&host, &env_mac, "2026.1207.1").expect("v1 location");
+    let v2 = qualified_location(&host, &env_mac, "2026.1209.1").expect("v2 location");
+    assert_eq!(v1.executable, "/Users/testuser/.ferryx/bin/ferryx-remote-helper");
+    assert_eq!(v2.executable, v1.executable);
+    assert_ne!(v1.root, v2.root);
+    assert!(v1.root.contains("/.ferryx/r/2026.1207.1/"));
+    assert!(v2.root.contains("/.ferryx/r/2026.1209.1/"));
+}
+
+#[test]
 fn ssh_helper_setup_qualified_runtime_root_fits_unix_socket_limit() {
     // macOS rejects a Unix socket path at 104 bytes, so the qualified runtime root is
     // host-digest compact instead of slug-shaped; these homes (in bytes) must all

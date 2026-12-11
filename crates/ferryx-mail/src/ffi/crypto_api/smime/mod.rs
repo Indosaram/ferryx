@@ -362,6 +362,22 @@ mod tests {
             .expect("fixed body signs");
         let verified = backend().verify(&signed);
         assert!(verified.valid, "fixed signature must verify: {verified:?}");
+
+        // The signer is the sender only when From names one of the certificate's addresses.
+        if let Some(address) = verified
+            .signer_addresses
+            .first()
+            .cloned()
+            .or_else(|| verified.signer_email.clone())
+            .filter(|address| address.contains('@'))
+        {
+            let from = format!("Signer <{}>", address.to_uppercase());
+            assert!(crate::ffi::crypto_api::verify_smime_from(&signed, &from).signer_matches_from);
+        }
+        assert!(
+            !crate::ffi::crypto_api::verify_smime_from(&signed, "mallory@attacker.example")
+                .signer_matches_from
+        );
     }
 
     #[cfg(not(windows))]

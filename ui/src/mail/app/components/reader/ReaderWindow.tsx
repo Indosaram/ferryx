@@ -8,6 +8,7 @@ import {
   Send,
 } from "lucide-react";
 import * as api from "../../api";
+import { deleteOrConfirmPermanent } from "../../delete_flow";
 import type { EmailDetail, ComposeEmailRequest } from "../../types";
 import { useToast } from "../ui/Toast";
 import { useConfirm } from "../ui/ConfirmDialog";
@@ -24,7 +25,16 @@ import type { ComposeInitPayload } from "../../events";
 import { useSettings } from "../../hooks/useSettings";
 import { EmailBodyView } from "../layout/EmailBodyView";
 import { UndoSendToast } from "../common/UndoSendToast";
+import { queueUndoableSend, undoQueuedSend } from "../../undo_send";
+import { mailErrorMessage } from "../../mail_errors";
 import { useTranslation } from "react-i18next";
+
+/** A quick reply held as a backend ScheduleSend row during the undo window. */
+interface PendingQuickReply {
+  id: string;
+  accountId: string;
+  text: string;
+}
 
 interface ReaderWindowProps {
   emailId: string;
@@ -42,39 +52,8 @@ export function ReaderWindow({ emailId }: ReaderWindowProps) {
 
   const [quickReplyText, setQuickReplyText] = useState("");
   const [quickReplySending, setQuickReplySending] = useState(false);
-  const [pendingSend, setPendingSend] = useState<ComposeEmailRequest | null>(null);
+  const [pendingSend, setPendingSend] = useState<PendingQuickReply | null>(null);
   const quickReplyRef = useRef<HTMLTextAreaElement>(null);
-  const pendingSendRef = useRef<ComposeEmailRequest | null>(null);
-  const emailDetailRef = useRef<EmailDetail | null>(null);
-
-  useEffect(() => {
-    pendingSendRef.current = pendingSend;
-  }, [pendingSend]);
-
-  useEffect(() => {
-    emailDetailRef.current = emailDetail;
-  }, [emailDetail]);
-
-  useEffect(() => {
-    const flushPendingSend = () => {
-      const toSend = pendingSendRef.current;
-      if (!toSend) return;
-      pendingSendRef.current = null;
-      setPendingSend(null);
-      void api.sendEmail(toSend).catch((err) => {
-        console.error("Failed to flush pending email on close:", err);
-      });
-      if (emailDetailRef.current) {
-        void emitMailUpdated(emailDetailRef.current.email.id, "send");
-      }
-    };
-
-    window.addEventListener("beforeunload", flushPendingSend);
-    return () => {
-      window.removeEventListener("beforeunload", flushPendingSend);
-      flushPendingSend();
-    };
-  }, []);
 
   const autoResizeTextarea = useCallback(() => {
     const el = quickReplyRef.current;
@@ -98,7 +77,7 @@ export function ReaderWindow({ emailId }: ReaderWindowProps) {
         void emitMailUpdated(emailId, "markRead");
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load email");
+      setError(err instanceof Error ? err.message : t("reader.loadFailed"));
     } finally {
       setLoading(false);
     }
@@ -133,7 +112,7 @@ export function ReaderWindow({ emailId }: ReaderWindowProps) {
       };
       void openCompose(payload);
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : "Failed to open reply");
+      toast("error", err instanceof Error ? err.message : t("reader.replyFailed"));
     }
   };
 
@@ -158,7 +137,7 @@ export function ReaderWindow({ emailId }: ReaderWindowProps) {
       };
       void openCompose(payload as any);
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : "Failed to forward");
+      toast("error", err instanceof Error ? err.message : t("reader.forwardFailed"));
     }
   };
 
@@ -172,11 +151,18 @@ export function ReaderWindow({ emailId }: ReaderWindowProps) {
     });
     if (!ok) return;
     try {
-      await api.deleteEmail(emailDetail.email.id);
+      await deleteOrConfirmPermanent(api, [emailDetail.email.id], (count) =>
+        confirm({
+          title: t("app.deleteEmailTitle"),
+          message: t("app.noTrashDeleteConfirm", { count }),
+          confirmLabel: t("app.deletePermanently"),
+          danger: true,
+        }),
+      );
       void emitMailUpdated(emailDetail.email.id, "delete");
       closeSelf();
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : "Failed to delete email");
+      toast("error", err instanceof Error ? err.message : t("reader.deleteFailed"));
     }
   };
 
@@ -191,7 +177,7 @@ export function ReaderWindow({ emailId }: ReaderWindowProps) {
       );
       void emitMailUpdated(emailDetail.email.id, "toggleStar");
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : "Failed to update star");
+      toast("error", err instanceof Error ? err.message : t("reader.starFailed"));
     }
   };
 
@@ -204,28 +190,50 @@ export function ReaderWindow({ emailId }: ReaderWindowProps) {
       subject: email.subject.startsWith("Re:") ? email.subject : `Re: ${email.subject}`,
       body_text: quickReplyText,
     };
-    pendingSendRef.current = request;
-    setPendingSend(request);
-  };
-
-  async function handleUndoSendComplete() {
-    const toSend = pendingSendRef.current;
-    if (!toSend || !emailDetail) return;
-    pendingSendRef.current = null;
     try {
       setQuickReplySending(true);
-      await api.sendEmail(toSend);
+      if (undoSendDelay && undoSendDelay > 0) {
+        // The backend scheduler owns the delayed send (contract C5): closing the reader during
+        // the undo window still delivers it, and Undo cancels the scheduled row.
+        const id = await queueUndoableSend(api, request, undoSendDelay);
+        setPendingSend({ id, accountId: email.account_id, text: quickReplyText });
+        setQuickReplyText("");
+        return;
+      }
+      await api.sendEmail(request);
       setQuickReplyText("");
-      toast("success", "Reply sent");
-      void emitMailUpdated(emailDetail.email.id, "send");
+      toast("success", t("reader.replySent"));
+      void emitMailUpdated(email.id, "send");
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : "Failed to send reply");
+      toast("error", err instanceof Error ? err.message : t("reader.sendReplyFailed"));
     } finally {
       setQuickReplySending(false);
-      setPendingSend(null);
     }
+  };
+
+  /** The undo window closed: the daemon delivers the scheduled row. */
+  function handleUndoSendComplete() {
+    if (!pendingSend) return;
+    setPendingSend(null);
+    void emitMailUpdated(emailId, "send");
   }
 
+  async function handleUndoQuickReply() {
+    const pending = pendingSend;
+    if (!pending) return;
+    setPendingSend(null);
+    try {
+      const outcome = await undoQueuedSend(api, pending.id, pending.accountId);
+      if (outcome === "tooLate") {
+        toast("warning", t("app.undoTooLate"));
+        return;
+      }
+      setQuickReplyText(pending.text);
+      toast("success", t("reader.sendCancelled"));
+    } catch (err) {
+      toast("error", mailErrorMessage(err, t("reader.undoFailed")));
+    }
+  }
 
 
   if (loading) {
@@ -241,7 +249,7 @@ export function ReaderWindow({ emailId }: ReaderWindowProps) {
     return (
       <div className="flex h-screen flex-col items-center justify-center bg-background text-foreground">
         <div className="absolute inset-x-0 top-0 h-8" data-tauri-drag-region />
-        <p className="text-sm text-destructive">{error ?? "Email not found"}</p>
+        <p className="text-sm text-destructive">{error ?? t("reader.notFound")}</p>
       </div>
     );
   }
@@ -286,8 +294,8 @@ export function ReaderWindow({ emailId }: ReaderWindowProps) {
                 type="button"
                 onClick={() => void handleToggleStar()}
                 className="mail-pressable flex h-9 w-9 items-center justify-center rounded-lg border border-border bg-background/70 text-muted-foreground hover:border-foreground/20 hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                aria-label={email.is_starred ? "Unstar" : "Star"}
-                title={email.is_starred ? "Unstar" : "Star"}
+                aria-label={email.is_starred ? t("email.actions.star.active") : t("email.actions.star")}
+                title={email.is_starred ? t("email.actions.star.active") : t("email.actions.star")}
               >
                 <Star
                   size={18}
@@ -310,7 +318,7 @@ export function ReaderWindow({ emailId }: ReaderWindowProps) {
             ref={quickReplyRef}
             value={quickReplyText}
             onChange={(e) => setQuickReplyText(e.target.value)}
-            placeholder="Quick reply..."
+            placeholder={t("reader.quickReplyPlaceholder")}
             rows={2}
             className="flex-1 resize-none rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none"
             onKeyDown={(e) => {
@@ -325,7 +333,7 @@ export function ReaderWindow({ emailId }: ReaderWindowProps) {
             onClick={() => void handleQuickReply()}
             disabled={quickReplySending || !quickReplyText.trim()}
             className="flex h-9 w-9 shrink-0 items-center justify-center mail-pressable rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
-            aria-label="Send reply"
+            aria-label={t("reader.sendReply")}
           >
             {quickReplySending ? (
               <Loader2 size={16} className="animate-spin" />
@@ -343,7 +351,7 @@ export function ReaderWindow({ emailId }: ReaderWindowProps) {
           className="mail-pressable flex h-9 items-center gap-2 rounded-lg px-4 text-sm text-foreground hover:bg-surface-hover"
         >
           <Reply size={16} />
-          Reply
+          {t("email.actions.reply")}
         </button>
         <button
           type="button"
@@ -351,7 +359,7 @@ export function ReaderWindow({ emailId }: ReaderWindowProps) {
           className="mail-pressable flex h-9 items-center gap-2 rounded-lg px-4 text-sm text-foreground hover:bg-surface-hover"
         >
           <Forward size={16} />
-          Forward
+          {t("email.actions.forward")}
         </button>
         <div className="flex-1" />
         <button
@@ -360,18 +368,14 @@ export function ReaderWindow({ emailId }: ReaderWindowProps) {
           className="mail-pressable flex h-9 items-center gap-2 rounded-lg px-4 text-sm text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
         >
           <Trash2 size={16} />
-          Delete
+          {t("common.delete")}
         </button>
       </div>
 
       {pendingSend && (
         <UndoSendToast
-          delaySeconds={undoSendDelay ?? 5}
-          onUndo={() => {
-            pendingSendRef.current = null;
-            setPendingSend(null);
-            toast("success", "Send cancelled");
-          }}
+          delaySeconds={undoSendDelay}
+          onUndo={() => void handleUndoQuickReply()}
           onComplete={handleUndoSendComplete}
         />
       )}

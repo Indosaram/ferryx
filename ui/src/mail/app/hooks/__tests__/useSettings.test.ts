@@ -46,7 +46,7 @@ describe("useSettings", () => {
   });
 
   it("reads saved syncInterval from localStorage", () => {
-    localStorageMock.setItem("maho-mail-behavior-prefs-cache-v1", JSON.stringify({ sync_interval: 300 }));
+    localStorageMock.setItem("ferryx.mail.behaviorPrefsCache:v1", JSON.stringify({ sync_interval: 300 }));
 
     const { result } = renderHook(() => useSettings());
 
@@ -54,7 +54,7 @@ describe("useSettings", () => {
   });
 
   it("replaces a conflicting startup cache with backend settings", async () => {
-    localStorageMock.setItem("maho-mail-behavior-prefs-cache-v1", JSON.stringify({
+    localStorageMock.setItem("ferryx.mail.behaviorPrefsCache:v1", JSON.stringify({
       sync_interval: 300,
       block_remote_images: true,
     }));
@@ -84,13 +84,13 @@ describe("useSettings", () => {
     await act(async () => {
       await Promise.resolve();
     });
-    expect(localStorageMock.getItem("maho-mail-behavior-prefs-cache-v1")).not.toBeNull();
+    expect(localStorageMock.getItem("ferryx.mail.behaviorPrefsCache:v1")).not.toBeNull();
     expect(localStorageMock.getItem("maho-sync-interval")).toBeNull();
     expect(localStorageMock.getItem("maho-block-remote-images")).toBeNull();
   });
 
   it("reads saved sidebarWidth from localStorage when within valid range", () => {
-    localStorageMock.setItem("maho-mail-behavior-prefs-cache-v1", JSON.stringify({ sidebar_width: 300 }));
+    localStorageMock.setItem("ferryx.mail.behaviorPrefsCache:v1", JSON.stringify({ sidebar_width: 300 }));
 
     const { result } = renderHook(() => useSettings());
 
@@ -98,7 +98,7 @@ describe("useSettings", () => {
   });
 
   it("falls back to 240 when sidebarWidth is outside 200-400 range", () => {
-    localStorageMock.setItem("maho-mail-behavior-prefs-cache-v1", JSON.stringify({ sidebar_width: 150 }));
+    localStorageMock.setItem("ferryx.mail.behaviorPrefsCache:v1", JSON.stringify({ sidebar_width: 150 }));
 
     const { result } = renderHook(() => useSettings());
 
@@ -106,7 +106,7 @@ describe("useSettings", () => {
   });
 
   it("reads saved sidebarCollapsed from localStorage", () => {
-    localStorageMock.setItem("maho-sidebar-collapsed", "false");
+    localStorageMock.setItem("ferryx.mail.sidebarCollapsed", "false");
 
     const { result } = renderHook(() => useSettings());
 
@@ -114,7 +114,7 @@ describe("useSettings", () => {
   });
 
   it("reads saved fontSize from localStorage when within valid range", () => {
-    localStorageMock.setItem("maho-mail-behavior-prefs-cache-v1", JSON.stringify({ font_size: 16 }));
+    localStorageMock.setItem("ferryx.mail.behaviorPrefsCache:v1", JSON.stringify({ font_size: 16 }));
 
     const { result } = renderHook(() => useSettings());
 
@@ -122,7 +122,7 @@ describe("useSettings", () => {
   });
 
   it("falls back to 14 when fontSize is outside 12-20 range", () => {
-    localStorageMock.setItem("maho-mail-behavior-prefs-cache-v1", JSON.stringify({ font_size: 25 }));
+    localStorageMock.setItem("ferryx.mail.behaviorPrefsCache:v1", JSON.stringify({ font_size: 25 }));
 
     const { result } = renderHook(() => useSettings());
 
@@ -130,7 +130,7 @@ describe("useSettings", () => {
   });
 
   it("reads saved density from localStorage", () => {
-    localStorageMock.setItem("maho-density", "compact");
+    localStorageMock.setItem("ferryx.mail.density", "compact");
 
     const { result } = renderHook(() => useSettings());
 
@@ -138,7 +138,7 @@ describe("useSettings", () => {
   });
 
   it("falls back to comfortable when density value is invalid", () => {
-    localStorageMock.setItem("maho-density", "invalid");
+    localStorageMock.setItem("ferryx.mail.density", "invalid");
 
     const { result } = renderHook(() => useSettings());
 
@@ -146,7 +146,7 @@ describe("useSettings", () => {
   });
 
   it("reads desktopNotifications true from localStorage", () => {
-    localStorageMock.setItem("maho-mail-behavior-prefs-cache-v1", JSON.stringify({ desktop_notifications: true }));
+    localStorageMock.setItem("ferryx.mail.behaviorPrefsCache:v1", JSON.stringify({ desktop_notifications: true }));
 
     const { result } = renderHook(() => useSettings());
 
@@ -160,7 +160,7 @@ describe("useSettings", () => {
   });
 
   it("reads soundEnabled false from localStorage", () => {
-    localStorageMock.setItem("maho-mail-behavior-prefs-cache-v1", JSON.stringify({ sound_enabled: false }));
+    localStorageMock.setItem("ferryx.mail.behaviorPrefsCache:v1", JSON.stringify({ sound_enabled: false }));
 
     const { result } = renderHook(() => useSettings());
 
@@ -175,7 +175,7 @@ describe("useSettings", () => {
     });
 
     expect(result.current.syncInterval).toBe(15);
-    expect(JSON.parse(localStorageMock.getItem("maho-mail-behavior-prefs-cache-v1") ?? "{}").sync_interval).toBe(15);
+    expect(JSON.parse(localStorageMock.getItem("ferryx.mail.behaviorPrefsCache:v1") ?? "{}").sync_interval).toBe(15);
   });
 
   it("setSidebarWidth updates state and immediately persists to localStorage", () => {
@@ -186,7 +186,7 @@ describe("useSettings", () => {
     });
 
     expect(result.current.sidebarWidth).toBe(320);
-    expect(JSON.parse(localStorageMock.getItem("maho-mail-behavior-prefs-cache-v1") ?? "{}").sidebar_width).toBe(320);
+    expect(JSON.parse(localStorageMock.getItem("ferryx.mail.behaviorPrefsCache:v1") ?? "{}").sidebar_width).toBe(320);
   });
 
   it("setSidebarCollapsed updates state and immediately persists to localStorage", () => {
@@ -197,7 +197,7 @@ describe("useSettings", () => {
     });
 
     expect(result.current.sidebarCollapsed).toBe(false);
-    expect(localStorageMock.getItem("maho-sidebar-collapsed")).toBe("false");
+    expect(localStorageMock.getItem("ferryx.mail.sidebarCollapsed")).toBe("false");
   });
 
   it("setFontSize updates state, persists via useEffect, and injects CSS property", () => {
@@ -208,8 +208,8 @@ describe("useSettings", () => {
     });
 
     expect(result.current.fontSize).toBe(18);
-    expect(JSON.parse(localStorageMock.getItem("maho-mail-behavior-prefs-cache-v1") ?? "{}").font_size).toBe(18);
-    expect(document.documentElement.style.getPropertyValue("--maho-base-font-size")).toBe("18px");
+    expect(JSON.parse(localStorageMock.getItem("ferryx.mail.behaviorPrefsCache:v1") ?? "{}").font_size).toBe(18);
+    expect(document.documentElement.style.getPropertyValue("--mail-base-font-size")).toBe("18px");
   });
 
   it("openSettings and closeSettings toggle showSettings", () => {
@@ -238,7 +238,7 @@ describe("useSettings", () => {
     });
 
     expect(result.current.density).toBe("compact");
-    expect(localStorageMock.getItem("maho-density")).toBe("compact");
+    expect(localStorageMock.getItem("ferryx.mail.density")).toBe("compact");
   });
 
   describe("emailListWidth", () => {
@@ -248,19 +248,19 @@ describe("useSettings", () => {
     });
 
     it("reads a saved emailListWidth within the 280-600 range", () => {
-      localStorageMock.setItem("maho-mail-behavior-prefs-cache-v1", JSON.stringify({ email_list_width: 420 }));
+      localStorageMock.setItem("ferryx.mail.behaviorPrefsCache:v1", JSON.stringify({ email_list_width: 420 }));
       const { result } = renderHook(() => useSettings());
       expect(result.current.emailListWidth).toBe(420);
     });
 
     it("falls back to 350 when emailListWidth is below 280", () => {
-      localStorageMock.setItem("maho-mail-behavior-prefs-cache-v1", JSON.stringify({ email_list_width: 100 }));
+      localStorageMock.setItem("ferryx.mail.behaviorPrefsCache:v1", JSON.stringify({ email_list_width: 100 }));
       const { result } = renderHook(() => useSettings());
       expect(result.current.emailListWidth).toBe(350);
     });
 
     it("falls back to 350 when emailListWidth is above 600", () => {
-      localStorageMock.setItem("maho-mail-behavior-prefs-cache-v1", JSON.stringify({ email_list_width: 900 }));
+      localStorageMock.setItem("ferryx.mail.behaviorPrefsCache:v1", JSON.stringify({ email_list_width: 900 }));
       const { result } = renderHook(() => useSettings());
       expect(result.current.emailListWidth).toBe(350);
     });
@@ -273,7 +273,7 @@ describe("useSettings", () => {
       });
 
       expect(result.current.emailListWidth).toBe(480);
-      expect(JSON.parse(localStorageMock.getItem("maho-mail-behavior-prefs-cache-v1") ?? "{}").email_list_width).toBe(480);
+      expect(JSON.parse(localStorageMock.getItem("ferryx.mail.behaviorPrefsCache:v1") ?? "{}").email_list_width).toBe(480);
     });
 
     it("exposes a handleEmailListResizeMouseDown callback and an isEmailListResizing flag", () => {
@@ -314,5 +314,22 @@ describe("useSettings", () => {
       act(() => { document.dispatchEvent(new Event("lostpointercapture")); });
       expect(result.current.isResizing).toBe(false);
     });
+  });
+});
+
+describe("applyMailFontSize", () => {
+  it("styles mail panes only, not the Ferryx document, when a pane exists", async () => {
+    const { applyMailFontSize } = await import("../useSettings");
+    document.documentElement.style.removeProperty("--mail-base-font-size");
+    const pane = document.createElement("div");
+    pane.className = "mail-root";
+    document.body.append(pane);
+    try {
+      applyMailFontSize(17);
+      expect(pane.style.getPropertyValue("--mail-base-font-size")).toBe("17px");
+      expect(document.documentElement.style.getPropertyValue("--mail-base-font-size")).toBe("");
+    } finally {
+      pane.remove();
+    }
   });
 });

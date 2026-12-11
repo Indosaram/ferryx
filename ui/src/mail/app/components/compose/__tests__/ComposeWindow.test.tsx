@@ -5,9 +5,16 @@ import { ComposeWindow } from "../ComposeWindow";
 import { TestProviders } from "../../../test/mocks";
 import type { AccountSummary } from "../../../types";
 
-const { toastMock, sendEmailMock, listAccountsMock, composeInitPayload, closeSelfMock } = vi.hoisted(() => ({
+const {
+  toastMock, sendEmailMock, scheduleSendMock, cancelScheduledSendMock, listScheduledSendsMock,
+  listAccountsMock, composeInitPayload, closeSelfMock,
+} = vi.hoisted(() => ({
   toastMock: vi.fn(),
   sendEmailMock: vi.fn().mockResolvedValue(undefined),
+  // The popout's undo send is a backend ScheduleSend row (contract C5), cancelled on Undo.
+  scheduleSendMock: vi.fn(),
+  cancelScheduledSendMock: vi.fn(),
+  listScheduledSendsMock: vi.fn(),
   listAccountsMock: vi.fn(),
   composeInitPayload: {
     to: "friend@example.com",
@@ -35,6 +42,9 @@ vi.mock("../../../events", () => ({
 vi.mock("../../../api", () => ({
   listAccounts: listAccountsMock,
   sendEmail: sendEmailMock,
+  scheduleSend: scheduleSendMock,
+  cancelScheduledSend: cancelScheduledSendMock,
+  listScheduledSends: listScheduledSendsMock,
   adjustTone: vi.fn().mockResolvedValue({ adjusted_text: "" }),
   encryptEmailPgp: vi.fn().mockResolvedValue("encrypted body"),
   listSignatures: vi.fn().mockResolvedValue([]),
@@ -114,8 +124,11 @@ vi.mock("../ContactAutocomplete", () => ({
 }));
 
 vi.mock("../../common/UndoSendToast", () => ({
-  UndoSendToast: ({ onComplete }: { onComplete: () => void }) => (
-    <button type="button" onClick={onComplete}>Complete send</button>
+  UndoSendToast: ({ onComplete, onUndo }: { onComplete: () => void; onUndo: () => void }) => (
+    <>
+      <button type="button" onClick={onComplete}>Complete send</button>
+      <button type="button" onClick={onUndo}>Undo send</button>
+    </>
   ),
 }));
 
@@ -129,7 +142,31 @@ describe("ComposeWindow", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     listAccountsMock.mockResolvedValue(accounts);
+    scheduleSendMock.mockResolvedValue({ id: "row-1", status: "pending" });
+    cancelScheduledSendMock.mockResolvedValue({ changed: true, cancelled: true, status: "cancelled" });
+    listScheduledSendsMock.mockResolvedValue([]);
   });
+
+  /** Fills the form and clicks Send; answers the clock window around the click. */
+  async function composeAndSend(): Promise<{ before: number; after: number }> {
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /^send$/i })).toBeInTheDocument();
+    });
+    fireEvent.change(screen.getByLabelText("compose-to"), { target: { value: "friend@example.com" } });
+    fireEvent.change(screen.getByPlaceholderText("Subject"), { target: { value: "Hello" } });
+    fireEvent.change(screen.getByLabelText("compose-body"), { target: { value: "Plain text" } });
+    await waitFor(() => {
+      expect(screen.getByLabelText("compose-to")).toHaveValue("friend@example.com");
+      expect(screen.getByPlaceholderText("Subject")).toHaveValue("Hello");
+      expect(screen.getByLabelText("compose-body")).toHaveValue("<p>Plain text</p>");
+    });
+    const before = Date.now();
+    fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /complete send/i })).toBeInTheDocument();
+    });
+    return { before, after: Date.now() };
+  }
 
   it("renders the compose window after initialization", async () => {
     render(<ComposeWindow />, { wrapper: TestProviders });
@@ -157,42 +194,51 @@ describe("ComposeWindow", () => {
     });
   });
 
-  it("sends the composed message after confirming the undo toast", async () => {
+  it("hands the composed message to the backend scheduler for the undo window", async () => {
     render(<ComposeWindow />, { wrapper: TestProviders });
 
-    await waitFor(() => {
-      expect(screen.getByRole("button", { name: /send/i })).toBeInTheDocument();
-    });
+    const { before, after } = await composeAndSend();
 
-    fireEvent.change(screen.getByLabelText("compose-to"), { target: { value: "friend@example.com" } });
-    fireEvent.change(screen.getByPlaceholderText("Subject"), { target: { value: "Hello" } });
-    fireEvent.change(screen.getByLabelText("compose-body"), { target: { value: "Plain text" } });
+    // Queued as a ScheduleSend row due undoSendDelay (1 s here) after the click.
+    expect(scheduleSendMock).toHaveBeenCalledTimes(1);
+    const scheduled = scheduleSendMock.mock.calls[0][0];
+    expect(scheduled).toEqual(
+      expect.objectContaining({
+        account_id: "acc-1",
+        to: ["friend@example.com"],
+        subject: "Hello",
+        body_text: "Plain text",
+        body_html: "<p>Plain text</p>",
+      }),
+    );
+    const dueAt = Date.parse(scheduled.scheduled_at);
+    expect(dueAt).toBeGreaterThanOrEqual(before + 1000);
+    expect(dueAt).toBeLessThanOrEqual(after + 1000);
 
-    await waitFor(() => {
-      expect(screen.getByLabelText("compose-to")).toHaveValue("friend@example.com");
-      expect(screen.getByPlaceholderText("Subject")).toHaveValue("Hello");
-      expect(screen.getByLabelText("compose-body")).toHaveValue("<p>Plain text</p>");
-    });
-
-    fireEvent.click(screen.getByRole("button", { name: /send/i }));
-
-    await waitFor(() => {
-      expect(screen.getByRole("button", { name: /complete send/i })).toBeInTheDocument();
-    });
-
+    // The undo window closing leaves delivery to the daemon: the popout only closes.
     fireEvent.click(screen.getByRole("button", { name: /complete send/i }));
+    await waitFor(() => {
+      expect(closeSelfMock).toHaveBeenCalledTimes(1);
+    });
+    expect(sendEmailMock).not.toHaveBeenCalled();
+    expect(cancelScheduledSendMock).not.toHaveBeenCalled();
+  });
+
+  it("cancels the scheduled row when Undo is clicked and keeps the composition open", async () => {
+    render(<ComposeWindow />, { wrapper: TestProviders });
+
+    await composeAndSend();
+    fireEvent.click(screen.getByRole("button", { name: /undo send/i }));
 
     await waitFor(() => {
-      expect(sendEmailMock).toHaveBeenCalledWith(
-        expect.objectContaining({
-          account_id: "acc-1",
-          to: ["friend@example.com"],
-          subject: "Hello",
-          body_text: "Plain text",
-          body_html: "<p>Plain text</p>",
-        }),
-      );
+      expect(cancelScheduledSendMock).toHaveBeenCalledWith("row-1");
     });
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: /complete send/i })).not.toBeInTheDocument();
+    });
+    expect(sendEmailMock).not.toHaveBeenCalled();
+    expect(closeSelfMock).not.toHaveBeenCalled();
+    expect(screen.getByPlaceholderText("Subject")).toHaveValue("Hello");
   });
 
   describe("P2-a: attachment limits", () => {
@@ -236,6 +282,7 @@ describe("ComposeWindow", () => {
       });
 
       expect(sendEmailMock).not.toHaveBeenCalled();
+      expect(scheduleSendMock).not.toHaveBeenCalled();
       composeInitPayload.to = "friend@example.com";
     });
   });

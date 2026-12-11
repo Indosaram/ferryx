@@ -98,22 +98,39 @@ describe("processLinksForSafety (IDN homograph protection)", () => {
   });
 
   describe("prepareIframeHtml integration", () => {
-    it('keeps a light canvas behind authored black text in dark mode', () => {
-      const result = prepareIframeHtml('<span style="color:#000">Readable text</span>', { blockImages: true, blockTrackers: false, isDark: true });
+    function renderFrame(html: string, check: (win: Window, doc: Document) => void) {
       const frame = document.createElement('iframe');
       document.body.appendChild(frame);
       try {
         const doc = frame.contentDocument!;
         doc.open();
-        doc.write(result.html);
+        doc.write(html);
         doc.close();
-        const styles = frame.contentWindow!.getComputedStyle(doc.documentElement);
-        expect(styles.backgroundColor).toBe('rgb(255, 255, 255)');
-        expect(styles.colorScheme).toBe('light');
-        expect(frame.contentWindow!.getComputedStyle(doc.querySelector('span')!).color).toBe('rgb(0, 0, 0)');
+        check(frame.contentWindow!, doc);
       } finally {
         frame.remove();
       }
+    }
+    it('keeps a light canvas behind authored black text in light mode', () => {
+      const result = prepareIframeHtml('<span style="color:#000">Readable text</span>', { blockImages: true, blockTrackers: false, isDark: false });
+      renderFrame(result.html, (win, doc) => {
+        const styles = win.getComputedStyle(doc.documentElement);
+        expect(styles.backgroundColor).toBe('rgb(255, 255, 255)');
+        expect(styles.colorScheme).toBe('light');
+        expect(styles.filter === '' || styles.filter === 'none').toBe(true);
+      });
+    });
+    it('dark mode inverts the whole light page so authored black text stays readable', () => {
+      const result = prepareIframeHtml('<span style="color:#000">Readable text</span><img src="data:image/png;base64,AA==">', { blockImages: true, blockTrackers: false, isDark: true });
+      renderFrame(result.html, (win, doc) => {
+        const styles = win.getComputedStyle(doc.documentElement);
+        // The page under the filter stays light, with the email's own black text on it ...
+        expect(styles.backgroundColor).toBe('rgb(231, 231, 228)');
+        expect(win.getComputedStyle(doc.querySelector('span')!).color).toBe('rgb(0, 0, 0)');
+        // ... and the filter flips both together; pictures are flipped back.
+        expect(styles.filter).toContain('invert(1)');
+        expect(win.getComputedStyle(doc.querySelector('img')!).filter).toContain('invert(1)');
+      });
     });
     it("removes message-controlled refresh and base navigation", () => {
       const result = prepareIframeHtml(
@@ -148,7 +165,8 @@ describe("processLinksForSafety (IDN homograph protection)", () => {
       );
 
       expect(result.html).toContain('src="https://images.example.com/newsletter.png"');
-      expect(result.html).toContain("img-src https: http: data: blob: cid:");
+      expect(result.html).toContain("img-src https: data: blob: cid:");
+      expect(result.html).not.toContain("img-src https: http:");
       expect(result.blockedCount).toBe(0);
     });
 
@@ -161,5 +179,32 @@ describe("processLinksForSafety (IDN homograph protection)", () => {
       expect(result.html).not.toContain("HTTPS://images.example.com/newsletter.png");
       expect(result.blockedCount).toBe(1);
     });
+  });
+});
+
+describe("prepareIframeHtml sanitizes before the sandbox (F0)", () => {
+  it("removes scripts, handlers, javascript: links, frames and forms but keeps email layout", () => {
+    const result = prepareIframeHtml(
+      [
+        "<html><head><style>.x{color:red}</style></head><body>",
+        '<table bgcolor="#fff" width="600"><tr><td><font color="red">Hi</font></td></tr></table>',
+        '<img src="x" onerror="alert(1)">',
+        "<script>alert(2)</script>",
+        '<a href="javascript:alert(3)">bad</a>',
+        '<iframe src="https://evil.example"></iframe>',
+        '<form action="https://evil.example"><input name="password"></form>',
+        "</body></html>",
+      ].join(""),
+      { blockImages: true, blockTrackers: false, isDark: false },
+    );
+    expect(result.html).not.toMatch(/<script>alert/);
+    expect(result.html).not.toContain("onerror");
+    expect(result.html).not.toContain("javascript:");
+    expect(result.html).not.toContain("<iframe");
+    expect(result.html).not.toContain("<form");
+    expect(result.html).not.toContain('name="password"');
+    expect(result.html).toContain("<table");
+    expect(result.html).toContain("<font");
+    expect(result.html).toContain(".x{color:red}");
   });
 });

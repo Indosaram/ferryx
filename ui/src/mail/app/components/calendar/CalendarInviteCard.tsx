@@ -7,6 +7,7 @@ import { Button } from "../ui/Button";
 import { Badge } from "../ui/Badge";
 import { useToast } from "../ui/Toast";
 import { parseAllDayDate } from "../../utils/calendarDate";
+import { mailIntlLocale } from "../ui/utils";
 
 interface CalendarInviteCardProps {
   emailId: string;
@@ -36,7 +37,7 @@ function formatDateTime(iso: string, allDay: boolean): string {
   const date = parseAllDayDate(iso);
 
   if (allDay) {
-    return date.toLocaleDateString(undefined, {
+    return date.toLocaleDateString(mailIntlLocale(), {
       weekday: "short",
       year: "numeric",
       month: "short",
@@ -44,12 +45,12 @@ function formatDateTime(iso: string, allDay: boolean): string {
     });
   }
 
-  return `${date.toLocaleDateString(undefined, {
+  return `${date.toLocaleDateString(mailIntlLocale(), {
     weekday: "short",
     year: "numeric",
     month: "short",
     day: "numeric",
-  })} ${date.toLocaleTimeString(undefined, {
+  })} ${date.toLocaleTimeString(mailIntlLocale(), {
     hour: "2-digit",
     minute: "2-digit",
   })}`;

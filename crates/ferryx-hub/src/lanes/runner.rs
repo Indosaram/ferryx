@@ -1,17 +1,18 @@
-//! Drives a lane by launching a pane and reading it through agent control.
-//! A `[CLAIM_DONE]` line claims the lane. A `[REPORT]` line does not.
+//! Drives a lane by launching a pane and sending it its brief through agent control.
+//! Screen text is never evidence: nothing on the pane's screen or in its history claims the
+//! lane. A worker claims done through a typed hub tool, and an interrupted claim recorded that
+//! way is settled here after its objection window.
 use std::sync::Arc;
 
 use serde_json::json;
 use sqlx::SqlitePool;
 
 use super::guard::{GuardThresholds, HostLoad};
-use super::settle::{claim_done, ClaimRequest, SettleTarget, Settler};
+use super::settle::{SettleTarget, Settler};
 use super::settle_stop::AgentControlStopper;
-use super::state::{self, set_claim, set_host, transition, LaneStatus};
+use super::state::{self, set_host, transition, LaneStatus};
 use crate::agent_control::{AgentControl, AgentOp, TaskLauncher};
 use crate::error::{HubError, Result};
-use crate::judge::Judge;
 
 /// Code of a refused drive of an owner-supervised legacy lane after a cutover stopped the
 /// legacy intake.
@@ -27,27 +28,11 @@ pub struct LaneRunner {
     pub pool: SqlitePool,
     pub control: Arc<dyn AgentControl>,
     pub launcher: Arc<dyn TaskLauncher>,
-    pub judge: Judge,
     pub load: HostLoad,
     pub thresholds: GuardThresholds,
 }
 
 impl LaneRunner {
-    /// The model's opinion of a claim's evidence. Recorded with the claim for the lead; it is
-    /// never a reason to settle, so a failure here is no reason to refuse the claim either.
-    async fn advisory_grade(&self, evidence: &str) -> Option<String> {
-        self.judge
-            .choice(
-                crate::judge::Purpose::DoneDiff,
-                evidence,
-                "Does the claim evidence show the lane is done? Reply yes or no.",
-                &["yes", "no"],
-            )
-            .await
-            .ok()
-            .map(|choice| choice.as_str().to_owned())
-    }
-
     pub async fn drive(&self, key: &str) -> Result<DriveReport> {
         let row: Option<(String, String, String, String, Option<String>, String)> = sqlx::query_as(
             "SELECT status, cwd, title, done_signals, omo_thread_id, brief_path FROM lanes WHERE key = ?",
@@ -129,7 +114,6 @@ impl LaneRunner {
                 set_host(&self.pool, key, &target).await?;
                 tracing::info!(lane = key, host = %target, "lane placed on a paired host");
                 session_id = remote.session_id;
-                cwd = remote.cwd;
                 host = Some(target);
             }
             // The attach refuses a lane the supervisor adopted while this launch ran, in the
@@ -166,60 +150,6 @@ impl LaneRunner {
             let current = tokio::fs::read_to_string(brief_path.trim()).await.ok().map(|c| brief_sha256(&c));
             if ack.0.as_deref() != Some(brief_path.trim()) || current.is_none() || ack.1 != current {
                 self.send_brief(key, host.as_deref(), &session_id, &title, &done_signals, &brief_path)
-                    .await?;
-            }
-        }
-        let reading = self
-            .control
-            .execute(
-                host.as_deref(),
-                AgentOp::Read {
-                    session_id: session_id.clone(),
-                },
-            )
-            .await?;
-        let screen = reading
-            .pointer("/session/screen/text")
-            .and_then(|value| value.as_str())
-            .unwrap_or("");
-        let history = reading
-            .pointer("/session/history")
-            .and_then(|value| value.as_array())
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| item.as_str().map(str::to_owned))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-            .unwrap_or_default();
-        let source = if history.is_empty() {
-            screen.to_owned()
-        } else {
-            history
-        };
-        if let Some(evidence) = claim_from_text(key, &source) {
-            let current = state::status_of(&self.pool, key).await?;
-            if matches!(
-                current,
-                Some(LaneStatus::Working | LaneStatus::Blocked | LaneStatus::NotDone)
-            ) && (current != Some(LaneStatus::NotDone)
-                || reserve_reclaim(&self.pool, key, &evidence).await?) {
-                accept_claim(&self.pool, key, &evidence, current == Some(LaneStatus::NotDone)).await?;
-                // The claim opens its objection window; nothing is settled on the spot.
-                let advisory = self.advisory_grade(&evidence).await;
-                claim_done(
-                    &self.pool,
-                    ClaimRequest {
-                        target: SettleTarget { key, cwd: &cwd },
-                        evidence: &evidence,
-                        advisory: advisory.as_deref(),
-                    },
-                    chrono::Utc::now(),
-                )
-                .await?;
-                Settler { pool: &self.pool, stopper: Some(&AgentControlStopper(self.control.clone())) }
-                    .settle_claim(SettleTarget { key, cwd: &cwd }, chrono::Utc::now())
                     .await?;
             }
         }
@@ -376,80 +306,10 @@ async fn supervised_by_legacy_goal(pool: &SqlitePool, key: &str) -> Result<bool>
     .await?)
 }
 
-const RECLAIM_LIMIT: i64 = 3;
-const RECLAIM_LIMIT_REASON: &str = "claim_retry_limit";
-
-/// Reserve a bounded retry in the dedicated claim_retries counter. No status writes:
-/// accepted claims still use transition and its allowed_from guard.
-async fn reserve_reclaim(pool: &SqlitePool, key: &str, evidence: &str) -> Result<bool> {
-    let reserved = sqlx::query(
-        "UPDATE lanes SET claim_retries = claim_retries + 1 WHERE key = ? AND status = 'not_done' AND claim_evidence IS NOT ? AND claim_retries < ?",
-    )
-    .bind(key)
-    .bind(evidence)
-    .bind(RECLAIM_LIMIT)
-    .execute(pool)
-    .await?;
-    if reserved.rows_affected() > 0 {
-        return Ok(true);
-    }
-    // A refusal is an audit note, not a lifecycle transition. Persist it only once so
-    // later drives neither grow history nor call the judge after the cap is reached.
-    sqlx::query(
-        "INSERT INTO lane_history(lane_key, at, from_status, to_status, reason)
-         SELECT key, ?, status, status, ? FROM lanes
-         WHERE key = ? AND status = 'not_done' AND claim_retries >= ?
-         AND NOT EXISTS(SELECT 1 FROM lane_history WHERE lane_key = lanes.key AND reason = ?)",
-    )
-    .bind(crate::storage::now_rfc3339())
-    .bind(RECLAIM_LIMIT_REASON)
-    .bind(key)
-    .bind(RECLAIM_LIMIT)
-    .bind(RECLAIM_LIMIT_REASON)
-    .execute(pool)
-    .await?;
-    Ok(false)
-}
-
-/// Release a reservation when the guarded claim transition fails.
-async fn accept_claim(pool: &SqlitePool, key: &str, evidence: &str, reserved: bool) -> Result<()> {
-    let result: Result<()> = async {
-        set_claim(pool, key, evidence).await?;
-        transition(pool, key, LaneStatus::DoneClaimed, Some("claim")).await?;
-        Ok(())
-    }.await;
-    if reserved && result.is_err() {
-        sqlx::query("UPDATE lanes SET claim_retries = MAX(0, claim_retries - 1) WHERE key = ?")
-            .bind(key)
-            .execute(pool)
-            .await?;
-    }
-    result
-}
-
-/// The last `[CLAIM_DONE] {key} | evidence` line wins. A `[REPORT]` line is not a claim.
-pub fn claim_from_text(key: &str, text: &str) -> Option<String> {
-    let prefix = format!("[CLAIM_DONE] {key} | ");
-    for line in text.lines().rev() {
-        let line = line.trim();
-        if line.starts_with("[REPORT]") {
-            continue;
-        }
-        if let Some(evidence) = line.strip_prefix(&prefix) {
-            let evidence = evidence.trim();
-            if !evidence.is_empty() {
-                return Some(evidence.to_owned());
-            }
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::agent_control::{FixedLauncher, RecordingControl};
-    use crate::judge::Judge;
     use crate::lanes::settle::{settle_claim, SettleTarget};
     use crate::lanes::state::set_claim;
     use serde_json::json;
@@ -472,18 +332,8 @@ mod tests {
         state::status_of(pool, key).await.unwrap().unwrap()
     }
 
-    #[test]
-    fn a_report_line_is_not_a_claim() {
-        let text = "[REPORT] done\n[CLAIM_DONE] lane-g4 | marker exists";
-        assert_eq!(
-            claim_from_text("lane-g4", text).as_deref(),
-            Some("marker exists")
-        );
-        assert!(claim_from_text("lane-g4", "[REPORT] [CLAIM_DONE] lane-g4 | nope").is_none());
-    }
-
     #[tokio::test]
-    async fn a_lane_claims_done_and_waits_out_its_window() {
+    async fn a_claim_line_on_the_screen_or_in_history_never_claims_the_lane() {
         let dir = std::env::temp_dir().join(format!("ferryx-hub-lane-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -507,7 +357,6 @@ mod tests {
             pool: pool.clone(),
             control: control.clone(),
             launcher: Arc::new(FixedLauncher::new("pane-g4")),
-            judge: Judge::fallback_yes(),
             load: HostLoad {
                 load: 0.1,
                 mem_free_pct: 50,
@@ -530,13 +379,21 @@ mod tests {
         crate::lanes::pause::resume(&pool, "lane-g4").await.unwrap();
         let report = runner.drive("lane-g4").await.unwrap();
         assert_eq!(report.session_id, "pane-g4");
-        // A claim is a claim: the lane waits out its objection window before it closes.
-        assert_eq!(report.status, LaneStatus::DoneClaimed);
-        let settled = settle_after_the_window(&pool, "lane-g4", dir.to_str().unwrap()).await;
-        assert_eq!(settled, LaneStatus::VerifiedDone);
+        // Screen text is never evidence: a claim line on the pane claims nothing.
+        assert_eq!(report.status, LaneStatus::Working);
+        let claim: Option<String> = sqlx::query_scalar("SELECT claim_evidence FROM lanes WHERE key = 'lane-g4'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(claim, None);
         let ops = control.ops();
         assert!(ops.iter().any(|(_, op)| matches!(op, AgentOp::Send { .. })));
-        assert!(ops.iter().any(|(_, op)| matches!(op, AgentOp::Read { .. })));
+        assert!(!ops.iter().any(|(_, op)| matches!(op, AgentOp::Read { .. })), "the pane is never read for a claim");
+        // Nor does a claim line in the pane's history.
+        *control.result.lock().unwrap() = json!({
+            "session": {"history": ["[CLAIM_DONE] lane-g4 | marker exists"]}
+        });
+        assert_eq!(runner.drive("lane-g4").await.unwrap().status, LaneStatus::Working);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -585,120 +442,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[tokio::test]
-    async fn a_not_done_lane_can_settle_a_new_claim() {
-        let dir = std::env::temp_dir().join(format!(
-            "ferryx-hub-reclaim-{}", std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("marker"), "ok").unwrap();
-        let pool = crate::storage::memory().await.unwrap();
-        state::insert_lane(&pool, "reclaim", "check", "lead", dir.to_str().unwrap(), "file marker")
-            .await.unwrap();
-        for status in [LaneStatus::Working, LaneStatus::DoneClaimed, LaneStatus::NotDone] {
-            transition(&pool, "reclaim", status, None).await.unwrap();
-        }
-        sqlx::query("UPDATE lanes SET turns_run = 99, claim_retries = 0 WHERE key = 'reclaim'")
-            .execute(&pool).await.unwrap();
-        let control = Arc::new(RecordingControl::default());
-        *control.result.lock().unwrap() = json!({
-            "session": {"screen": {"text": "[CLAIM_DONE] reclaim | marker exists"}}
-        });
-        let runner = full_runner(pool.clone(), control, Arc::new(RemoteLauncher::default()));
-        assert_eq!(runner.drive("reclaim").await.unwrap().status, LaneStatus::DoneClaimed);
-        assert_eq!(
-            settle_after_the_window(&pool, "reclaim", dir.to_str().unwrap()).await,
-            LaneStatus::VerifiedDone
-        );
-        let stored: (Option<String>, i64, i64) = sqlx::query_as(
-            "SELECT claim_evidence, turns_run, claim_retries FROM lanes WHERE key = 'reclaim'",
-        ).fetch_one(&pool).await.unwrap();
-        assert_eq!(stored, (Some("marker exists".into()), 99, 0));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn a_newer_claim_line_wins_over_a_stale_one() {
-        assert_eq!(
-            claim_from_text("retry", "[CLAIM_DONE] retry | stale\n[CLAIM_DONE] retry | newer\n[REPORT] [CLAIM_DONE] retry | ignored").as_deref(),
-            Some("newer")
-        );
-    }
-
-    async fn rejected_claim_runner() -> (SqlitePool, LaneRunner, Arc<RecordingControl>) {
-        let pool = crate::storage::memory().await.unwrap();
-        state::insert_lane(&pool, "retry", "check", "lead", "/", "file /dev/null/marker")
-            .await.unwrap();
-        transition(&pool, "retry", LaneStatus::Working, None).await.unwrap();
-        set_claim(&pool, "retry", "old evidence").await.unwrap();
-        transition(&pool, "retry", LaneStatus::DoneClaimed, Some("claim")).await.unwrap();
-        transition(&pool, "retry", LaneStatus::NotDone, Some("signals failed")).await.unwrap();
-        let control = Arc::new(RecordingControl::default());
-        let runner = full_runner(pool.clone(), control.clone(), Arc::new(RemoteLauncher::default()));
-        (pool, runner, control)
-    }
-
-    #[tokio::test]
-    async fn identical_evidence_does_not_reclaim_from_not_done() {
-        let (pool, runner, control) = rejected_claim_runner().await;
-        *control.result.lock().unwrap() = json!({
-            "session": {"history": ["[CLAIM_DONE] retry | old evidence"]}
-        });
-        for _ in 0..3 {
-            assert_eq!(runner.drive("retry").await.unwrap().status, LaneStatus::NotDone);
-        }
-        let stored: (Option<String>, i64) = sqlx::query_as(
-            "SELECT claim_evidence, claim_retries FROM lanes WHERE key = 'retry'",
-        ).fetch_one(&pool).await.unwrap();
-        assert_eq!(stored, (Some("old evidence".into()), 0));
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lane_history WHERE lane_key = 'retry'")
-            .fetch_one(&pool).await.unwrap();
-        assert_eq!(count, 3);
-    }
-
-    #[tokio::test]
-    async fn reclaim_cap_stops_the_loop_and_persists_a_reason() {
-        let (pool, _, _) = rejected_claim_runner().await;
-        for attempt in 0..RECLAIM_LIMIT + 3 {
-            assert_eq!(reserve_reclaim(&pool, "retry", &format!("evidence {attempt}")).await.unwrap(), attempt < RECLAIM_LIMIT);
-            let retries: i64 = sqlx::query_scalar("SELECT claim_retries FROM lanes WHERE key = 'retry'")
-                .fetch_one(&pool).await.unwrap();
-            assert_eq!(retries, (attempt + 1).min(RECLAIM_LIMIT));
-        }
-        let reasons: Vec<Option<String>> = sqlx::query_scalar(
-            "SELECT reason FROM lane_history WHERE lane_key = 'retry' ORDER BY id",
-        ).fetch_all(&pool).await.unwrap();
-        assert_eq!(reasons.len(), 4);
-        assert_eq!(reasons.last().and_then(|reason| reason.as_deref()), Some(RECLAIM_LIMIT_REASON));
-    }
-
-    #[tokio::test]
-    async fn successful_claim_resets_claim_retries() {
-        let (pool, _, _) = rejected_claim_runner().await;
-        for _ in 0..RECLAIM_LIMIT {
-            assert!(reserve_reclaim(&pool, "retry", "new evidence").await.unwrap());
-        }
-        accept_claim(&pool, "retry", "new evidence", true).await.unwrap();
-        let retries: i64 = sqlx::query_scalar("SELECT claim_retries FROM lanes WHERE key = 'retry'")
-            .fetch_one(&pool).await.unwrap();
-        assert_eq!(retries, 0);
-        transition(&pool, "retry", LaneStatus::NotDone, None).await.unwrap();
-        assert!(reserve_reclaim(&pool, "retry", "next evidence").await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn lost_claim_transition_releases_reservation() {
-        let (pool, _, _) = rejected_claim_runner().await;
-        assert!(reserve_reclaim(&pool, "retry", "new evidence").await.unwrap());
-        transition(&pool, "retry", LaneStatus::Working, None).await.unwrap();
-        transition(&pool, "retry", LaneStatus::Failed, None).await.unwrap();
-        assert!(accept_claim(&pool, "retry", "new evidence", true).await.is_err());
-        let retries: i64 = sqlx::query_scalar("SELECT claim_retries FROM lanes WHERE key = 'retry'")
-            .fetch_one(&pool).await.unwrap();
-        assert_eq!(retries, 0);
-        assert_eq!(state::status_of(&pool, "retry").await.unwrap(), Some(LaneStatus::Failed));
-    }
-
     /// Opens remote panes on whichever host it is asked for and records the requests.
     #[derive(Default)]
     struct RemoteLauncher {
@@ -732,7 +475,6 @@ mod tests {
             pool,
             control,
             launcher,
-            judge: Judge::fallback_yes(),
             load: HostLoad { load: 0.1, mem_free_pct: 50, disk_free_gb: 100, active_lanes: 4 },
             thresholds: GuardThresholds { load_alert: 10.0, mem_free_min_pct: 10, disk_free_min_gb: 1, lanes_max: 4 },
         }
@@ -754,7 +496,7 @@ mod tests {
         assert_eq!(report.status, LaneStatus::Working);
         assert_eq!(*launcher.remote.lock().unwrap(), vec![("linux".to_owned(), "lane-r".to_owned())]);
         assert_eq!(state::lane_host(&pool, "lane-r").await.unwrap().as_deref(), Some("linux"));
-        // The brief and the read both go to the host the lane runs on.
+        // The brief goes to the host the lane runs on; the pane is never read for a claim.
         let ops = control.ops();
         for (host, op) in &ops {
             if matches!(op, AgentOp::Send { .. } | AgentOp::Read { .. }) {
@@ -762,7 +504,6 @@ mod tests {
             }
         }
         assert!(ops.iter().any(|(_, op)| matches!(op, AgentOp::Send { .. })));
-        assert!(ops.iter().any(|(_, op)| matches!(op, AgentOp::Read { .. })));
         assert_eq!(state::local_active_lanes(&pool).await.unwrap(), 0);
     }
 
@@ -820,7 +561,6 @@ mod tests {
             pool: pool.clone(),
             control: control.clone(),
             launcher: Arc::new(FixedLauncher::new("pane-x")),
-            judge: Judge::fallback_yes(),
             load: HostLoad { load: 0.1, mem_free_pct: 50, disk_free_gb: 100, active_lanes: 0 },
             thresholds: GuardThresholds { load_alert: 10.0, mem_free_min_pct: 10, disk_free_min_gb: 1, lanes_max: 4 },
         };
@@ -853,7 +593,6 @@ mod tests {
             pool: pool.clone(),
             control: control.clone(),
             launcher: Arc::new(FixedLauncher::new("pane-b")),
-            judge: Judge::fallback_yes(),
             load: HostLoad { load: 0.1, mem_free_pct: 50, disk_free_gb: 100, active_lanes: 0 },
             thresholds: GuardThresholds { load_alert: 10.0, mem_free_min_pct: 10, disk_free_min_gb: 1, lanes_max: 4 },
         };

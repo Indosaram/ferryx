@@ -82,6 +82,80 @@ fn extended_to_macos(key_code: u16) -> Option<u16> {
     }
 }
 
+#[cfg(target_os = "macos")]
+const NX_SUBTYPE_AUX_CONTROL_BUTTONS: std::ffi::c_short = 8;
+
+/// IOKit `NX_KEYTYPE_*` code for a MahoRD media key, where macOS defines one.
+/// `MEDIA_STOP`, `BROWSER_*`, and `F21..=F24` have no standard macOS equivalent
+/// and return `None`.
+fn extended_to_nx_media_key(key_code: u16) -> Option<u32> {
+    use ferryx_rd_proto::extended_keys::*;
+    match key_code {
+        MEDIA_PLAY_PAUSE => Some(16), // NX_KEYTYPE_PLAY
+        MEDIA_NEXT => Some(17),       // NX_KEYTYPE_NEXT
+        MEDIA_PREVIOUS => Some(18),   // NX_KEYTYPE_PREVIOUS
+        _ => None,
+    }
+}
+
+/// Encodes AppKit's `NSEventTypeSystemDefined` (`NX_SUBTYPE_AUX_CONTROL_BUTTONS`)
+/// `data1` payload for an auxiliary media key press (`0x0a`) or release (`0x0b`).
+fn nx_media_key_data1(nx_key: u32, key_down: bool) -> isize {
+    ((nx_key as isize) << 16) | ((if key_down { 0x0a } else { 0x0b }) << 8)
+}
+
+/// Posts a macOS `NSEventType::SystemDefined` auxiliary key event when `event`
+/// is a `KeyDown` or `KeyUp` for a supported media key, returning `Ok(true)` if
+/// handled. Calls `CGEventPost` directly because `ferryx-rd-host` enables only
+/// `CGEventTypes` (not `CGEvent`) on `objc2-core-graphics`.
+#[cfg(target_os = "macos")]
+fn try_post_nx_media_key(event: &InputEvent) -> Result<bool, InputError> {
+    use core_graphics::event::CGEventTapLocation;
+    use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
+    use objc2_core_graphics::CGEvent;
+    use objc2_foundation::NSPoint;
+    use std::ffi::c_void;
+
+    let is_down = match event.event_type {
+        InputEventType::KeyDown => true,
+        InputEventType::KeyUp => false,
+        _ => return Ok(false),
+    };
+    let Some(nx_key) = extended_to_nx_media_key(event.key_code) else {
+        return Ok(false);
+    };
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventPost(tap: CGEventTapLocation, event: *const c_void);
+    }
+
+    objc2::rc::autoreleasepool(|_| {
+        let flags = NSEventModifierFlags(if is_down { 0xa00 } else { 0xb00 });
+        let data1 = nx_media_key_data1(nx_key, is_down);
+        let ns_event = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+            NSEventType::SystemDefined,
+            NSPoint::ZERO,
+            flags,
+            0.0,
+            0,
+            None,
+            NX_SUBTYPE_AUX_CONTROL_BUTTONS,
+            data1,
+            -1,
+        )
+        .ok_or(InputError::EventCreation)?;
+        let cg_event = ns_event.CGEvent().ok_or(InputError::EventCreation)?;
+        let cg_ptr = (&*cg_event as *const CGEvent).cast::<c_void>();
+        // SAFETY: `cg_event` (and `ns_event`) stay alive across the synchronous
+        // `CGEventPost` call within this autorelease pool.
+        unsafe {
+            CGEventPost(CGEventTapLocation::HID, cg_ptr);
+        }
+        Ok(true)
+    })
+}
+
 #[derive(Debug, Error)]
 pub enum InputError {
     #[error("Accessibility access is not granted")]
@@ -260,6 +334,9 @@ impl InputInjector {
         if is_throttled(event.event_type) && !releases_hold && !self.allow_event() {
             return Err(InputError::RateLimited);
         }
+        if try_post_nx_media_key(event)? {
+            return Ok(());
+        }
         if let Some(cg_event) = self.create_event(event)? {
             cg_event.post(core_graphics::event::CGEventTapLocation::HID);
             // The UnicodeChar event is a key-down on virtual key 0. Nothing
@@ -293,8 +370,9 @@ impl InputInjector {
         Ok(created)
     }
 
-    /// Key-up partner for a `UnicodeChar` key-down, carrying the same string so
-    /// the release is attributed to the character that was typed.
+    /// Key-up partner for a `UnicodeChar` key-down on virtual key 0. Intentionally
+    /// sets `""` to end the key-down without duplicating the character, and clears
+    /// inherited modifier flags.
     #[cfg(target_os = "macos")]
     fn create_unicode_release(
         &self,
@@ -304,6 +382,7 @@ impl InputInjector {
             core_graphics::event::CGEvent::new_keyboard_event(self.shared_source()?, 0, false)
                 .map_err(|_| InputError::EventCreation)?;
         release.set_string("");
+        release.set_flags(core_graphics::event::CGEventFlags::empty());
         Ok(release)
     }
 
@@ -513,6 +592,7 @@ impl InputInjector {
                 let cg_event = CGEvent::new_keyboard_event(source()?, 0, true)
                     .map_err(|_| InputError::EventCreation)?;
                 cg_event.set_string(&unicode_str);
+                cg_event.set_flags(core_graphics::event::CGEventFlags::empty());
                 return Ok(Some(cg_event));
             }
             InputEventType::RelativeMove => {
@@ -1294,5 +1374,67 @@ mod tests {
         };
         let res_bmp = injector.create_event(&bmp).unwrap();
         assert!(res_bmp.is_some());
+    }
+
+    #[test]
+    fn extended_to_nx_media_key_maps_supported_media_keys_only() {
+        use ferryx_rd_proto::extended_keys::*;
+        assert_eq!(extended_to_nx_media_key(MEDIA_PLAY_PAUSE), Some(16));
+        assert_eq!(extended_to_nx_media_key(MEDIA_NEXT), Some(17));
+        assert_eq!(extended_to_nx_media_key(MEDIA_PREVIOUS), Some(18));
+        for unsupported in [
+            MEDIA_STOP,
+            BROWSER_BACK,
+            BROWSER_FORWARD,
+            BROWSER_REFRESH,
+            BROWSER_STOP,
+            BROWSER_SEARCH,
+            BROWSER_FAVORITES,
+            BROWSER_HOME,
+            F21,
+            F22,
+            F23,
+            F24,
+            PRINT_SCREEN,
+            0,
+        ] {
+            assert_eq!(
+                extended_to_nx_media_key(unsupported),
+                None,
+                "unexpected NX media key for {unsupported:#06x}"
+            );
+        }
+    }
+
+    #[test]
+    fn nx_media_key_data1_encodes_key_and_transition_bits() {
+        assert_eq!(nx_media_key_data1(16, true), 0x0010_0a00);
+        assert_eq!(nx_media_key_data1(16, false), 0x0010_0b00);
+        assert_eq!(nx_media_key_data1(17, true), 0x0011_0a00);
+        assert_eq!(nx_media_key_data1(17, false), 0x0011_0b00);
+        assert_eq!(nx_media_key_data1(18, true), 0x0012_0a00);
+        assert_eq!(nx_media_key_data1(18, false), 0x0012_0b00);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unicode_events_clear_modifier_flags() {
+        use core_graphics::event::CGEventFlags;
+
+        let injector = InputInjector::new(1920.0, 1080.0);
+        let unicode = InputEvent {
+            event_type: InputEventType::UnicodeChar,
+            x: 0.0,
+            y: 0.0,
+            key_code: u16::from(b'a'),
+            // All five wire modifiers (Shift, Control, Option, Command, CapsLock).
+            modifiers: Modifiers::from_bits_retain(0x1f),
+            scroll_dx: 0.0,
+            scroll_dy: 0.0,
+        };
+        let down = injector.create_event(&unicode).unwrap().unwrap();
+        let up = injector.create_unicode_release(&unicode).unwrap();
+        assert_eq!(down.get_flags(), CGEventFlags::empty());
+        assert_eq!(up.get_flags(), CGEventFlags::empty());
     }
 }
