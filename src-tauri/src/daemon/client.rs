@@ -4652,7 +4652,7 @@ impl DaemonClient {
     pub async fn subscribe_grid(
         &self, session_id: &str, cols: u16, rows: u16,
     ) -> Result<(mpsc::Receiver<crate::remote::protocol::RemoteGridFrame>, mpsc::Sender<(u16, u16)>), IpcError> {
-        let ActiveConnection { mut reader, writer: mut writer } = self.connect_and_handshake().await?;
+        let ActiveConnection { mut reader, mut writer } = self.connect_and_handshake().await?;
         let mut line = String::new();
         for request in [DaemonRequest::GetCapabilities, DaemonRequest::SubscribeGrid {
             session_id: session_id.to_string(), cols, rows,

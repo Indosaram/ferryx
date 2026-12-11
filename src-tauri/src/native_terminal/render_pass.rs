@@ -80,7 +80,7 @@ pub fn capture_render_snapshot(
     Ok(RenderSnapshot {
         cols: snapshot.cols, rows: snapshot.rows, cursor: snapshot.cursor,
         images: Vec::new(),
-        grid: snapshot.grid.into_iter().map(|row| Arc::unwrap_or_clone(row)).collect(),
+        grid: snapshot.grid.into_iter().map(Arc::unwrap_or_clone).collect(),
     })
 }
 

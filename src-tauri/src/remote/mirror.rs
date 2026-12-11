@@ -147,14 +147,16 @@ impl GridSubscriber {
             }
             build_runs(&cells[..usize::from(cols).min(cells.len())])
         }).collect();
-        let text: Vec<String> = frame.lines.iter().map(|cells| {
-            cells.iter().map(|cell| cell.text.as_str()).collect()
-        }).collect();
+        // A gap seam (possibly wrapped over several rows) only starts on a row whose first
+        // visible character is its opening bracket, so other rows cost one cell scan.
         let seam: String = crate::terminal::screen_mirror::GAP_SEAM_TEXT.split_whitespace().collect();
-        for start in 0..text.len() {
+        for (start, row) in frame.lines.iter().enumerate() {
+            let opens = row.iter().map(|cell| cell.text.trim()).find(|text| !text.is_empty())
+                .is_some_and(|text| text.starts_with('['));
+            if !opens { continue; }
             let mut joined = String::new();
-            for end in start..text.len() {
-                joined.extend(text[end].split_whitespace());
+            for (end, cells) in frame.lines.iter().enumerate().skip(start) {
+                for cell in cells.iter() { joined.extend(cell.text.split_whitespace()); }
                 if joined.is_empty() || !seam.starts_with(&joined) { break; }
                 if joined == seam {
                     for runs in current.iter_mut().take(end + 1).skip(start) { runs.clear(); }
@@ -163,12 +165,13 @@ impl GridSubscriber {
             }
         }
         let full = self.epoch != Some(frame.epoch) || self.baseline.len() != current.len();
-        let lines = current.iter().enumerate().filter_map(|(index, runs)| {
-            (full || self.baseline.get(index) != Some(runs)).then(|| RemoteGridLine {
+        let lines = current.iter().enumerate()
+            .filter(|(index, runs)| full || self.baseline.get(*index) != Some(*runs))
+            .map(|(index, runs)| RemoteGridLine {
                 index: u16::try_from(index).expect("viewport rows are bounded by u16"),
                 runs: runs.clone(),
             })
-        }).collect();
+            .collect();
         let mut cursor = map_cursor(frame.cursor);
         cursor.visible &= cursor.x < cols && cursor.y < rows;
         cursor.x = cursor.x.min(cols - 1);
