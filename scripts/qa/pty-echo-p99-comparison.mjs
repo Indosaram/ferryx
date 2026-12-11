@@ -2551,7 +2551,7 @@ Usage:
     --daemon-binary <path/to/ferryx> \\
     --keeper-binary <path/to/ferryx-ptykeeper> \\
     [--samples 200] [--warmup 20] [--payload-bytes 64] [--repeats 4] \\
-    [--cols 120] [--rows 40] [--timeout-ms 5000] \\
+    [--cols 120] [--rows 40] [--timeout-ms 30000] \\
     [--arms direct-daemon,keeper-uds] [--json] [--keep] [--quiet]
 
 Every sample measures: the instant before one fixed-size payload is written, to the instant those
@@ -2573,7 +2573,9 @@ function parseArgs(argv) {
     repeats: 4,
     cols: 120,
     rows: 40,
-    timeoutMs: 5_000,
+    // The first spawn of a fresh daemon resolves the login PATH before the shell starts, which took
+    // longer than 5 s on a loaded Linux host and failed readiness on both arms with no sample.
+    timeoutMs: 30_000,
     arms: ['direct-daemon', 'keeper-daemon'],
     json: false,
     keep: false,

@@ -5822,20 +5822,27 @@ const DAEMON_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 /// Blocking-pool ceiling of the daemon runtime (tokio's default is 512). Mostly short disk, git
 /// and keeper calls. The cap is shared with `block_in_place`, which hands its worker off through the
-/// same pool. It does not leave room for every job to hang at once: when more than 64 jobs are
-/// stalled together (for example keeper-bound calls waiting out their ~30 s permit plus ~30 s verb
-/// deadlines), further blocking work queues for up to those deadlines until a slot frees.
-const DAEMON_MAX_BLOCKING_THREADS: usize = 64;
+/// same pool.
+///
+/// Sized to keep the daemon's thread count bounded independent of pane count (cpu-mem plan todo 22:
+/// <= 12 threads with 50 panes). PTY output no longer needs a thread per pane (the reactor in
+/// `terminal::session::pty_reader`), so the remaining burst is restore/spawn work: measured on a
+/// 16-core Linux host, restoring 50 panes raised the pool to 11 threads beside 4 workers, the PTY
+/// reactor, the main thread and `agent-stamps` (18 total). Five threads keep that burst at 12 and
+/// still run five spawns or disk jobs at once. The trade-off is queueing, never failure: when five
+/// jobs are stalled together (keeper-bound calls waiting out their ~30 s permit plus ~30 s verb
+/// deadlines), further blocking work waits for a slot until one of those deadlines frees it.
+const DAEMON_MAX_BLOCKING_THREADS: usize = 5;
 
 /// The daemon's runtime: [`crate::runtime_worker_threads`] async workers instead of one per core,
 /// [`DAEMON_WORKER_STACK_BYTES`] thread stacks, and a blocking pool of
-/// [`DAEMON_MAX_BLOCKING_THREADS`] whose idle threads exit after 10 s.
+/// [`DAEMON_MAX_BLOCKING_THREADS`] whose idle threads exit after 2 s.
 fn daemon_runtime() -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(crate::runtime_worker_threads())
         .thread_stack_size(DAEMON_WORKER_STACK_BYTES)
         .max_blocking_threads(DAEMON_MAX_BLOCKING_THREADS)
-        .thread_keep_alive(std::time::Duration::from_secs(10))
+        .thread_keep_alive(std::time::Duration::from_secs(2))
         .enable_all()
         .build()
 }
