@@ -70,6 +70,7 @@ use std::sync::{Mutex, OnceLock};
 use sha2::{Digest, Sha256};
 
 use crate::scoped_contracts::{CanonicalProvider, ScopeError, ScopeErrorCode};
+use crate::terminal::spawn_env::AccountHomeEnv;
 
 use super::types::{
     ReferenceHistoryAvailability, ReferenceHistoryCursor, ReferenceHistoryPage,
@@ -330,6 +331,50 @@ fn reference_history_root(
 ) -> Option<PathBuf> {
     reference_history_provider(kind)
         .map(|provider| crate::ipc::agent_history::history_root_for(home, provider, get_env))
+}
+
+/// The store-root environment of a session that recorded an agent account: that account's managed
+/// home answers its provider's root key (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`); every other key, and
+/// every key when no account was recorded, falls through to `get_env`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn account_scoped_env<'a>(
+    account_home: Option<&'a AccountHomeEnv>,
+    get_env: &'a dyn Fn(&str) -> Option<OsString>,
+) -> impl Fn(&str) -> Option<OsString> + 'a {
+    move |key: &str| {
+        let overridden = match account_home {
+            Some(AccountHomeEnv::Claude(path)) if key == "CLAUDE_CONFIG_DIR" => Some(path),
+            Some(AccountHomeEnv::Codex(path)) if key == "CODEX_HOME" => Some(path),
+            _ => None,
+        };
+        overridden.map(|path| path.as_os_str().to_owned()).or_else(|| get_env(key))
+    }
+}
+
+/// The managed home of the account a session recorded, resolved by opaque id through the daemon's
+/// account store; `None` for no account, an unknown or malformed id, or a home not created yet.
+/// Blocking: reads the store.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn recorded_account_home(account_id: Option<&str>) -> Option<AccountHomeEnv> {
+    crate::agent_accounts::AgentAccountStore::from_env()
+        .ok()?
+        .existing_account_home(account_id?)
+        .ok()
+        .flatten()
+}
+
+/// [`resolve_reference_history_stream_with_env`] for a session launched under a named account: its
+/// Claude/Codex store root is that account's managed home rather than the default one.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn resolve_reference_history_stream_for_account(
+    home: &Path,
+    identity: &ReferenceHistoryIdentity,
+    siblings: &[ReferenceHistorySibling],
+    account_home: Option<&AccountHomeEnv>,
+    get_env: &dyn Fn(&str) -> Option<OsString>,
+) -> Result<ReferenceHistoryStream, ScopeError> {
+    let env = account_scoped_env(account_home, get_env);
+    resolve_reference_history_stream_with_env(home, identity, siblings, &env)
 }
 
 /// The opaque identity of one target's stream: the target tuple, the reader, and the store.
@@ -2554,6 +2599,40 @@ mod tests {
             assert_eq!(stream.availability, ReferenceHistoryAvailability::NotStarted, "{key}");
             assert!(stream.file_path().is_none(), "{key} bound {:?}", stream.file_path());
         }
+    }
+
+    #[test]
+    fn a_recorded_account_home_moves_its_providers_root_only() {
+        let id = "11111111-2222-4333-8444-555555555555";
+        let home = TempHome::new();
+        let account = home.path().join("account-homes").join("work");
+        let mine = account.join(format!("sessions/2026/10/22/rollout-2026-10-22T16-07-46-{id}.jsonl"));
+        std::fs::create_dir_all(mine.parent().expect("a parent")).expect("an account root");
+        std::fs::write(&mine, "{}\n").expect("a store file");
+        let identity = bound_identity("codex", "sess-1", id);
+
+        let codex_home = AccountHomeEnv::Codex(account.clone());
+        let stream = resolve_reference_history_stream_for_account(home.path(), &identity, &[], Some(&codex_home), &|_| None)
+            .expect("the account root resolves");
+        assert_eq!(stream.availability, ReferenceHistoryAvailability::Native);
+        assert_eq!(stream.file_path(), Some(mine.as_path()));
+
+        // A Claude account never moves Codex's root, and no account keeps the default root.
+        let claude_home = AccountHomeEnv::Claude(account.clone());
+        for account_home in [Some(&claude_home), None] {
+            let stream = resolve_reference_history_stream_for_account(home.path(), &identity, &[], account_home, &|_| None)
+                .expect("an unwritten session resolves");
+            assert_eq!(stream.availability, ReferenceHistoryAvailability::NotStarted);
+        }
+
+        let fallback = OsString::from("/fallback");
+        let inherited = |key: &str| (key == "GROK_HOME").then(|| fallback.clone());
+        let env = account_scoped_env(Some(&codex_home), &inherited);
+        assert_eq!(env("CODEX_HOME"), Some(account.into_os_string()));
+        assert_eq!(env("CLAUDE_CONFIG_DIR"), None);
+        assert_eq!(env("GROK_HOME"), Some(fallback.clone()));
+        assert!(recorded_account_home(None).is_none());
+        assert!(recorded_account_home(Some("../escape")).is_none());
     }
 
     #[test]

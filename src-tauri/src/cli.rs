@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 pub mod agent_hook;
 pub mod api_catalog;
+pub mod ask;
 pub mod crash_report;
 pub mod exec;
 pub mod file_cp;

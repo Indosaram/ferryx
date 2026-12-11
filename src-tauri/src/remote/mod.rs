@@ -21,6 +21,7 @@ pub mod direct_lease;
 pub mod discovery;
 pub mod endpoint_hints;
 pub mod exec_api;
+pub mod input_ack;
 pub(crate) mod filesystem;
 pub mod machine_agent_state;
 pub mod machine_events;

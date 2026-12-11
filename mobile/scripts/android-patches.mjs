@@ -2,6 +2,10 @@
 // so every native release setting lives here). Each function maps the generated
 // file text to the patched text and throws when an anchor is missing, so a CLI
 // template drift fails loudly instead of shipping an unpatched project.
+// `installBiometricBridge` is the one file operation: it copies a committed Kotlin
+// source (plus its R8 keep rule) into the generated project.
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
 
 // API 36 needs AGP >= 8.9.1 (AGP 8.11 release notes: "maximum API level ... 36",
 // minimum Gradle 8.13). We pin the latest 8.x line known on Google Maven.
@@ -11,6 +15,17 @@ export const GRADLE_VERSION = "8.14.3";
 // r28+ links native libraries with 16 KB ELF alignment (Play requirement for API 35+).
 export const NDK_VERSION = "28.2.13676358";
 export const SHELL_BACKGROUND = "#0a0a0a";
+// BiometricPrompt for the on-device secret store (android-templates/BiometricSecretBridge.kt).
+export const BIOMETRIC_DEPENDENCY = "androidx.biometric:biometric:1.1.0";
+export const BIOMETRIC_BRIDGE_TEMPLATE = "android-templates/BiometricSecretBridge.kt";
+export const BIOMETRIC_BRIDGE_TARGET = "app/src/main/java/com/ferryx/mobile/BiometricSecretBridge.kt";
+// Release builds minify with R8; app/build.gradle.kts feeds every app/**/*.pro to proguardFiles,
+// and nothing else keeps the @JvmStatic methods the Rust side only reaches over JNI.
+export const BIOMETRIC_BRIDGE_PROGUARD = "app/proguard-biometric-bridge.pro";
+export const BIOMETRIC_BRIDGE_KEEP_RULE = `-keep class com.ferryx.mobile.BiometricSecretBridge {
+    public static *;
+}
+`;
 
 function replaceRequired(source, pattern, replacement, label) {
   if (!pattern.test(source)) throw new Error(`android patch anchor missing: ${label}`);
@@ -71,6 +86,7 @@ export function patchAppGradle(source) {
     `getByName("release") {\n            signingConfigs.findByName("release")?.let { signingConfig = it }\n`,
     "release buildType",
   );
+  s = replaceRequired(s, /\ndependencies \{\n/, `\ndependencies {\n    implementation("${BIOMETRIC_DEPENDENCY}")\n`, "dependencies block");
   // Older templates used the AGP 9 DSL; keep the plain flag for AGP 8.
   return s.replace(/optimization\s*\{\s*enable = true\s*\}/, "isMinifyEnabled = true");
 }
@@ -110,6 +126,8 @@ class MainActivity : TauriActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge(SystemBarStyle.dark(0xFF0A0A0A.toInt()), SystemBarStyle.dark(0xFF0A0A0A.toInt()))
     super.onCreate(savedInstanceState)
+    // The biometric secret store shows its BiometricPrompt over this activity.
+    BiometricSecretBridge.attach(this)
     val content = findViewById<android.view.View>(android.R.id.content)
     // Inset padding exposes the window background; match the app shell instead of a light strip.
     content.setBackgroundColor(0xFF0A0A0A.toInt())
@@ -132,4 +150,22 @@ export function patchBuildTask(source, cli) {
     `listOf("${cli.replaceAll("\\", "/")}", "android", "android-studio-script")`,
     "BuildTask tauri command",
   );
+}
+
+/**
+ * Copies the committed BiometricSecretBridge.kt from `mobileRoot` into the generated Android
+ * project at `genRoot`, next to MainActivity (same `com.ferryx.mobile` package). Throws when the
+ * template no longer declares that package or the bridge object the Rust JNI side loads. Also
+ * writes the R8 keep rule so release minification keeps the JNI-only static methods.
+ */
+export function installBiometricBridge(mobileRoot, genRoot) {
+  const source = readFileSync(path.join(mobileRoot, BIOMETRIC_BRIDGE_TEMPLATE), "utf8");
+  if (!/^package com\.ferryx\.mobile$/m.test(source) || !/\bobject BiometricSecretBridge\b/.test(source)) {
+    throw new Error("android patch anchor missing: BiometricSecretBridge template");
+  }
+  const target = path.join(genRoot, BIOMETRIC_BRIDGE_TARGET);
+  mkdirSync(path.dirname(target), { recursive: true });
+  writeFileSync(target, source);
+  writeFileSync(path.join(genRoot, BIOMETRIC_BRIDGE_PROGUARD), BIOMETRIC_BRIDGE_KEEP_RULE);
+  return target;
 }

@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
-  AGP_VERSION, GRADLE_VERSION, NDK_VERSION, patchAgp, patchAppGradle, patchGradleWrapper, patchTheme,
+  AGP_VERSION, BIOMETRIC_BRIDGE_PROGUARD, BIOMETRIC_BRIDGE_TARGET, BIOMETRIC_BRIDGE_TEMPLATE, BIOMETRIC_DEPENDENCY, GRADLE_VERSION, MAIN_ACTIVITY,
+  NDK_VERSION, installBiometricBridge, patchAgp, patchAppGradle, patchGradleWrapper, patchTheme,
 } from "./android-patches.mjs";
 import {
   patchCarPlayEntitlements,
@@ -54,6 +58,59 @@ describe("android patches", () => {
     const out = patchTheme(fixture("themes.xml"));
     expect(out).toContain(`<item name="android:windowBackground">@color/ferryx_shell</item>`);
     expect(out).toContain(`<item name="android:windowSplashScreenBackground" tools:targetApi="31">@color/ferryx_shell</item>`);
+  });
+
+  test("app gradle adds the androidx.biometric dependency the secret bridge needs", () => {
+    const out = patchAppGradle(appGradle);
+    expect(out).toMatch(new RegExp(`\\ndependencies \\{\\n    implementation\\("${BIOMETRIC_DEPENDENCY.replaceAll(".", "\\.")}"\\)\\n`));
+    expect(out.split(BIOMETRIC_DEPENDENCY)).toHaveLength(2);
+  });
+
+  test("MainActivity registers the biometric secret bridge after the activity is created", () => {
+    const created = MAIN_ACTIVITY.indexOf("super.onCreate(savedInstanceState)");
+    const attached = MAIN_ACTIVITY.indexOf("BiometricSecretBridge.attach(this)");
+    expect(created).toBeGreaterThan(0);
+    expect(attached).toBeGreaterThan(created);
+    expect(MAIN_ACTIVITY).toMatch(/^package com\.ferryx\.mobile$/m);
+  });
+
+  test("the committed bridge is copied into the generated Kotlin package beside MainActivity", () => {
+    const mobileRoot = fileURLToPath(new URL("..", import.meta.url));
+    const genRoot = mkdtempSync(path.join(tmpdir(), "ferryx-android-gen-"));
+    try {
+      const target = installBiometricBridge(mobileRoot, genRoot);
+      expect(target).toBe(path.join(genRoot, BIOMETRIC_BRIDGE_TARGET));
+      expect(path.dirname(BIOMETRIC_BRIDGE_TARGET)).toBe("app/src/main/java/com/ferryx/mobile");
+      const template = readFileSync(path.join(mobileRoot, BIOMETRIC_BRIDGE_TEMPLATE), "utf8");
+      expect(readFileSync(target, "utf8")).toBe(template);
+      expect(template).toMatch(/^package com\.ferryx\.mobile$/m);
+      for (const method of ["attach", "listNames", "save", "delete", "readForSealing"]) {
+        expect(template).toMatch(new RegExp(`@JvmStatic\\n\\s+fun ${method}\\(`));
+      }
+      expect(template).toContain("setUserAuthenticationRequired(true)");
+      expect(template).toContain("setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)");
+      expect(template).toContain(".setAllowedAuthenticators(BIOMETRIC_STRONG)");
+      // R8 must keep the JNI-only statics in release (isMinifyEnabled = true).
+      expect(BIOMETRIC_BRIDGE_PROGUARD).toBe("app/proguard-biometric-bridge.pro");
+      const keep = readFileSync(path.join(genRoot, BIOMETRIC_BRIDGE_PROGUARD), "utf8");
+      expect(keep).toMatch(/-keep class com\.ferryx\.mobile\.BiometricSecretBridge \{\s*public static \*;\s*\}/);
+      installBiometricBridge(mobileRoot, genRoot);
+      expect(readFileSync(path.join(genRoot, BIOMETRIC_BRIDGE_PROGUARD), "utf8")).toBe(keep);
+    } finally {
+      rmSync(genRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("a bridge template that drifted out of the app package fails loudly", () => {
+    const mobileRoot = mkdtempSync(path.join(tmpdir(), "ferryx-android-template-"));
+    try {
+      const templateDir = path.join(mobileRoot, path.dirname(BIOMETRIC_BRIDGE_TEMPLATE));
+      mkdirSync(templateDir, { recursive: true });
+      writeFileSync(path.join(mobileRoot, BIOMETRIC_BRIDGE_TEMPLATE), "package com.other\nobject BiometricSecretBridge\n");
+      expect(() => installBiometricBridge(mobileRoot, mobileRoot)).toThrow(/BiometricSecretBridge template/);
+    } finally {
+      rmSync(mobileRoot, { recursive: true, force: true });
+    }
   });
 });
 

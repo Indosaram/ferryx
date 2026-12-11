@@ -1479,6 +1479,69 @@ mod tests {
             "expected line-190 at row 0 after scrolling down +5, got: {down_row0}"
         );
     }
+
+    fn grid_rows(frame: &RemoteGridFrame) -> Vec<(u16, String)> {
+        let (RemoteGridFrame::Grid { lines, .. } | RemoteGridFrame::GridDiff { lines, .. }) = frame;
+        lines
+            .iter()
+            .map(|line| (line.index, line.runs.iter().map(|run| run.text.as_str()).collect()))
+            .collect()
+    }
+
+    #[test]
+    fn attach_sends_every_row_in_order_before_any_diff() {
+        let mut mirror = RemoteTerminalMirror::new(20, 4).expect("mirror");
+        let mut history = String::new();
+        for row in 0..10 {
+            history.push_str(&format!("row-{row}\r\n"));
+        }
+        history.push_str("tail");
+        mirror.feed(history.as_bytes()).expect("feed history");
+
+        let attach = mirror.full_frame().expect("attach frame");
+        assert!(matches!(attach, RemoteGridFrame::Grid { cols: 20, rows: 4, .. }));
+        let rows = grid_rows(&attach);
+        assert_eq!(rows.iter().map(|(index, _)| *index).collect::<Vec<_>>(), [0, 1, 2, 3]);
+        assert!(rows[0].1.contains("row-7"), "{rows:?}");
+        assert!(rows[3].1.contains("tail"), "{rows:?}");
+
+        // After the full frame, live output only carries the rows it changed.
+        match mirror.feed(b"!").expect("live feed") {
+            RemoteGridFrame::GridDiff { lines, .. } => {
+                assert_eq!(lines.iter().map(|line| line.index).collect::<Vec<_>>(), [3]);
+            }
+            other => panic!("expected gridDiff after the attach frame, got {other:?}"),
+        }
+
+        // A second attach to the same mirror rebuilds nothing: it sees the resident grid.
+        let reattach = grid_rows(&mirror.full_frame().expect("reattach frame"));
+        assert_eq!(reattach[..3], rows[..3]);
+        assert!(reattach[3].1.contains("tail!"), "{reattach:?}");
+    }
+
+    #[test]
+    fn replay_gap_replacement_starts_with_a_full_frame_without_stale_rows() {
+        let mut mirror = RemoteTerminalMirror::new(20, 4).expect("mirror");
+        mirror.feed(b"stale-a\r\nstale-b").expect("feed before the gap");
+
+        // The server swaps in a fresh mirror at the same size when a chunk carries a ReplayGap.
+        let (cols, rows) = mirror.dimensions().expect("dimensions");
+        let mut replacement = RemoteTerminalMirror::new(cols, rows).expect("replacement");
+        replacement.feed(b"after-gap").expect("feed the gap chunk");
+        let full = replacement.full_frame().expect("gap frame");
+        assert!(matches!(full, RemoteGridFrame::Grid { cols: 20, rows: 4, .. }));
+        let rows = grid_rows(&full);
+        assert_eq!(rows.len(), 4);
+        assert!(rows[0].1.contains("after-gap"), "{rows:?}");
+        assert!(!rows.iter().any(|(_, text)| text.contains("stale")), "{rows:?}");
+
+        match replacement.feed(b"\r\nnext").expect("live feed") {
+            RemoteGridFrame::GridDiff { lines, .. } => {
+                assert_eq!(lines.iter().map(|line| line.index).collect::<Vec<_>>(), [1]);
+            }
+            other => panic!("expected gridDiff after the gap frame, got {other:?}"),
+        }
+    }
 }
 
 #[cfg(test)]

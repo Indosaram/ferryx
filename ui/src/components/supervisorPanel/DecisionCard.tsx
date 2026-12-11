@@ -1,7 +1,8 @@
 import { Check, ChevronRight, Copy } from "lucide-react";
-import { useState, type KeyboardEvent } from "react";
+import { useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 
 import { cn } from "../../lib/cn";
+import type { PromptOrigin } from "../../lib/supervisorPanel/contract";
 import { SUPERVISOR_COPY } from "./copy";
 import { StatusGlyph } from "./StatusGlyph";
 import type { DecisionCardProps } from "./types";
@@ -64,6 +65,190 @@ function CommandBlock({ command, touch }: { command: string; touch?: boolean }) 
   );
 }
 
+/** A guard stopped or flagged what this card would do. */
+export interface DecisionGuard {
+  readonly kind: "blocked" | "warning";
+  readonly message: string;
+}
+
+/** Optional additions; every existing caller compiles and renders exactly as before without them. */
+export interface DecisionCardExtraProps {
+  readonly showShortcuts?: boolean;
+  /** `inboxAsk` draws an agent's inbox question; `inboxSecret` delegates to `renderSecretRequest`. */
+  readonly origin?: PromptOrigin;
+  /** How many times the agent asked the same thing; a badge shows when above one. */
+  readonly repeatCount?: number;
+  /** An inbox ask that takes a free-text reply besides its options. */
+  readonly allowFreeText?: boolean;
+  readonly onReply?: (text: string) => void;
+  /** A blocked guard disables every answer; a warning only says why to look twice. */
+  readonly guard?: DecisionGuard | null;
+  /** The secret request card (Todo 23's `SecretRequestCard`) for an `inboxSecret` prompt. */
+  readonly renderSecretRequest?: () => ReactNode;
+}
+
+function GuardBanner({ guard, touch }: { guard: DecisionGuard; touch?: boolean }) {
+  return (
+    <p
+      role={guard.kind === "blocked" ? "alert" : "note"}
+      data-testid="decision-guard"
+      data-guard={guard.kind}
+      className={cn(
+        "rounded-lg bg-status-warning-container text-status-warning-on",
+        touch ? "px-3.5 py-2.5 text-[15px]" : "px-3 py-2 text-xs",
+      )}
+    >
+      <span className="font-semibold">{guard.kind === "blocked" ? "Blocked by a guard: " : "Check first: "}</span>
+      {guard.message}
+    </p>
+  );
+}
+
+function RepeatBadge({ count, touch }: { count: number; touch?: boolean }) {
+  return (
+    <span
+      data-testid="decision-repeat"
+      aria-label={`Asked ${count} times`}
+      className={cn(
+        "shrink-0 rounded-full px-1.5 tabular-nums",
+        touch ? "bg-chat-border/45 text-[13px] text-chat-foreground-secondary" : "bg-secondary text-[11px] text-muted-foreground",
+      )}
+    >
+      {`×${count}`}
+    </span>
+  );
+}
+
+/**
+ * An agent's inbox question. It needs no recommendation; it is answered exactly once, by an
+ * option or (when allowed) a free-text reply, and every control locks after the first answer.
+ */
+function InboxAskCard({
+  sessionName,
+  computer,
+  question,
+  options,
+  onAnswer,
+  onOpenTerminal,
+  pending,
+  error,
+  touch,
+  repeatCount,
+  allowFreeText,
+  onReply,
+  guard,
+}: DecisionCardProps & DecisionCardExtraProps) {
+  const [answered, setAnswered] = useState(false);
+  const [reply, setReply] = useState("");
+  const locked = answered || pending === true || guard?.kind === "blocked";
+  const submitReply = (event: FormEvent) => {
+    event.preventDefault();
+    const text = reply.trim();
+    if (locked || !text || !onReply) return;
+    setAnswered(true);
+    onReply(text);
+  };
+  return (
+    <article
+      data-testid="decision-card"
+      data-origin="inboxAsk"
+      aria-label={`Question from ${sessionName}`}
+      className={cn(
+        "flex flex-col",
+        touch ? "gap-3 rounded-[20px] bg-chat-surface-raised p-[18px]" : "gap-2.5 rounded-xl border border-border bg-card p-3.5",
+      )}
+    >
+      <button
+        type="button"
+        onClick={onOpenTerminal}
+        aria-label={`Open ${sessionName} terminal`}
+        className={cn(
+          "flex w-full items-center gap-1.5 rounded-md text-left text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+          touch ? "-mx-1.5 -my-2 min-h-11 px-1.5 text-[15px] text-chat-foreground-secondary" : "text-xs",
+        )}
+      >
+        <StatusGlyph state="needs" />
+        <span className={cn("truncate", touch ? "text-chat-foreground-secondary" : "font-medium text-foreground")}>{sessionName}</span>
+        {computer ? <span className="shrink-0">· {computer}</span> : null}
+        {repeatCount !== undefined && repeatCount > 1 ? <RepeatBadge count={repeatCount} touch={touch} /> : null}
+        <span className="flex-1" />
+        <ChevronRight aria-hidden className="size-4 shrink-0 text-chat-foreground-tertiary" />
+      </button>
+      <p
+        className={cn(
+          "leading-snug text-foreground",
+          touch ? "text-[21px] font-bold leading-[27px] tracking-[-0.01em] text-chat-foreground" : "text-[15px] font-semibold",
+        )}
+      >
+        {question}
+      </p>
+      {guard ? <GuardBanner guard={guard} touch={touch} /> : null}
+      {options.length > 0 ? (
+        <div className="flex flex-wrap gap-2 pt-0.5">
+          {options.map((label, i) => (
+            <button
+              key={i}
+              type="button"
+              data-option-number={i + 1}
+              disabled={locked}
+              onClick={() => {
+                if (locked) return;
+                setAnswered(true);
+                onAnswer(i);
+              }}
+              className={cn(
+                "inline-flex items-center justify-center gap-1.5 font-semibold transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
+                touch
+                  ? "min-h-12 flex-1 rounded-[13px] bg-chat-border/45 px-3.5 text-[17px] text-chat-foreground hover:bg-chat-border/60"
+                  : "min-h-8 flex-1 rounded-lg border border-input bg-secondary px-3 text-[13px] text-foreground hover:bg-accent",
+              )}
+            >
+              <span aria-hidden className="tabular-nums opacity-60">{`${i + 1}`}</span>
+              <span>{label}</span>
+            </button>
+          ))}
+        </div>
+      ) : null}
+      {allowFreeText && onReply ? (
+        <form onSubmit={submitReply} className="flex items-center gap-2">
+          <input
+            type="text"
+            aria-label={`Reply to ${sessionName}`}
+            value={reply}
+            disabled={locked}
+            onChange={(event) => setReply(event.target.value)}
+            placeholder="Write a reply"
+            className={cn(
+              "min-w-0 flex-1 rounded-lg border border-input bg-background px-3 text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
+              touch ? "min-h-11 text-[16px]" : "h-8 text-[13px]",
+            )}
+          />
+          <button
+            type="submit"
+            disabled={locked || reply.trim() === ""}
+            className={cn(
+              "inline-flex items-center rounded-md bg-primary font-semibold text-primary-foreground hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
+              touch ? "min-h-11 px-3.5 text-sm" : "h-8 px-3 text-xs",
+            )}
+          >
+            Reply
+          </button>
+        </form>
+      ) : null}
+      {answered ? (
+        <p role="status" className={cn(touch ? "text-sm text-chat-foreground-secondary" : "text-xs text-muted-foreground")}>
+          Answer sent.
+        </p>
+      ) : null}
+      {error ? (
+        <p role="alert" data-testid="decision-card-error" className={cn("text-status-warning", touch ? "text-sm" : "text-xs")}>
+          {error}
+        </p>
+      ) : null}
+    </article>
+  );
+}
+
 /**
  * One decision. Options keep the prompt's own order and number, so "2" here is "2" in the
  * terminal; the recommended one is marked by colour, never moved. On desktop the card takes
@@ -86,7 +271,18 @@ export function DecisionCard({
   queued,
   onCancelQueued,
   onSendQueuedNow,
-}: DecisionCardProps & { readonly showShortcuts?: boolean }) {
+  ...extra
+}: DecisionCardProps & DecisionCardExtraProps) {
+  const { origin, guard, repeatCount, renderSecretRequest } = extra;
+  if (origin === "inboxSecret") return renderSecretRequest ? <>{renderSecretRequest()}</> : null;
+  if (origin === "inboxAsk") {
+    return (
+      <InboxAskCard
+        {...extra}
+        {...{ sessionName, computer, question, command, options, recommendation, onAnswer, onOpenTerminal, pending, error, touch }}
+      />
+    );
+  }
   if (
     !recommendation ||
     recommendation.reason.trim() === "" ||
@@ -95,7 +291,7 @@ export function DecisionCard({
   ) {
     return null;
   }
-  const locked = pending || queued != null;
+  const locked = pending || queued != null || guard?.kind === "blocked";
 
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (touch || event.defaultPrevented || event.nativeEvent.isComposing) return;
@@ -148,6 +344,7 @@ export function DecisionCard({
         <StatusGlyph state="needs" />
         <span className={cn("truncate", touch ? "text-chat-foreground-secondary" : "font-medium text-foreground")}>{sessionName}</span>
         {computer ? <span className="shrink-0">· {computer}</span> : null}
+        {repeatCount !== undefined && repeatCount > 1 ? <RepeatBadge count={repeatCount} touch={touch} /> : null}
         <span className="flex-1" />
         <ChevronRight aria-hidden className="size-4 shrink-0 text-chat-foreground-tertiary" />
       </button>
@@ -160,6 +357,7 @@ export function DecisionCard({
         {question}
       </p>
       {command ? <CommandBlock command={command} touch={touch} /> : null}
+      {guard ? <GuardBanner guard={guard} touch={touch} /> : null}
       <p className={cn("leading-snug", touch ? "text-[15px] leading-[20px] text-chat-foreground-secondary" : "text-xs text-muted-foreground")}>
         <span className={cn("font-medium", touch ? "text-chat-foreground" : "text-foreground")}>
           {`Recommended: ${recommendation.index + 1}. `}

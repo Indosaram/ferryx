@@ -23,6 +23,7 @@ pub mod outcome;
 pub mod parent_watch;
 pub mod pending_input;
 pub mod policy;
+pub mod secret_seal;
 pub mod send_queue;
 
 #[cfg(test)]
@@ -304,6 +305,31 @@ pub struct AskPayload {
     pub options: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<u64>,
+}
+
+/// How `ferryx ask` wants its ask held, sent beside the [`AskPayload`] fields of one `ask` op.
+/// A daemon that predates these fields ignores them and records a plain non-blocking question,
+/// which the CLI detects from the reply and refuses instead of waiting forever.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskHold {
+    /// Hold the connection until the ask is answered; closing it marks the caller detached.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blocking: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_request: Option<AskSecretRequest>,
+}
+
+/// A request for one named secret, answered only with a `SealedSecretEnvelope` for
+/// `ephemeral_pubkey_b64` and bound to `machine_attach_pubkey_b64` (both standard base64).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskSecretRequest {
+    pub secret_name: String,
+    pub ephemeral_pubkey_b64: String,
+    pub machine_attach_pubkey_b64: String,
 }
 
 /// The person's answer to one inbox ask. Records the answer; typing it is a separate send.
@@ -867,6 +893,23 @@ async fn connect_daemon() -> Result<tokio::net::TcpStream, (Value, i32)> {
 /// A lost answer is `OPERATION_OUTCOME_UNKNOWN` and is not sent again. A peer that lacks the
 /// capability required by `op` is refused before the request is written.
 pub async fn request_daemon(op: AgentControlOp, host_id: Option<String>) -> (Value, i32) {
+    let required = required_capability(&op, host_id.as_deref());
+    let request = crate::daemon::protocol::DaemonRequest::AgentControl {
+        request: op,
+        host_id,
+        supervisor_fence: None,
+        supervisor_account: None,
+    };
+    match serde_json::to_value(&request) {
+        Ok(request) => request_daemon_value(request, required).await,
+        Err(error) => failure("INTERNAL", &error.to_string()),
+    }
+}
+
+/// [`request_daemon`] for an `agentControl` request already rendered to JSON, so a caller can
+/// send fields beside a typed op (`ferryx ask` adds [`AskHold`]). `required` gates it exactly as
+/// the typed path does.
+pub async fn request_daemon_value(request: Value, required: &str) -> (Value, i32) {
     use crate::daemon::protocol::{DaemonRequest, DaemonResponse, DAEMON_PROTOCOL_VERSION};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let stream = match connect_daemon().await {
@@ -875,7 +918,7 @@ pub async fn request_daemon(op: AgentControlOp, host_id: Option<String>) -> (Val
     };
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
-    async fn exchange<R, W>(reader: &mut BufReader<R>, writer: &mut W, request: &DaemonRequest) -> Result<DaemonResponse, String>
+    async fn exchange<R, W>(reader: &mut BufReader<R>, writer: &mut W, request: &impl Serialize) -> Result<DaemonResponse, String>
     where
         R: tokio::io::AsyncRead + Unpin,
         W: tokio::io::AsyncWrite + Unpin,
@@ -900,7 +943,6 @@ pub async fn request_daemon(op: AgentControlOp, host_id: Option<String>) -> (Val
         Ok(other) => return failure("UNSUPPORTED", &format!("unexpected handshake response: {other:?}")),
         Err(message) => return failure("INTERNAL", &message),
     }
-    let required = required_capability(&op, host_id.as_deref());
     // Gate on the advertised capability: an older daemon never sees a request it cannot parse.
     match exchange(
         &mut reader,
@@ -925,18 +967,7 @@ pub async fn request_daemon(op: AgentControlOp, host_id: Option<String>) -> (Val
         }
         Err(message) => return failure("INTERNAL", &message),
     }
-    match exchange(
-        &mut reader,
-        &mut write_half,
-        &DaemonRequest::AgentControl {
-            request: op,
-            host_id,
-            supervisor_fence: None,
-            supervisor_account: None,
-        },
-    )
-    .await
-    {
+    match exchange(&mut reader, &mut write_half, &request).await {
         Ok(DaemonResponse::AgentControlOk { result }) => {
             let mut value = serde_json::json!({ "ok": true });
             if let (Some(out), Value::Object(fields)) = (value.as_object_mut(), result) {

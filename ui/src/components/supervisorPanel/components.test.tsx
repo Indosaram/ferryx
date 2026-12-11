@@ -1,17 +1,36 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import type { FleetSession, PanelSnapshot } from '../../lib/supervisorPanel/contract';
 import { panelSnapshotFixture } from '../../lib/supervisorPanel/fixtures';
+import type { RankBand } from '../../lib/supervisorPanel/holdOrder';
+import { deliveryPill, deliveryStateOfRefusal, type MutationFailedEvent } from '../../lib/supervisorPanel/model';
+import {
+  TRIAGE_CONFLICT_NOTICE,
+  useSessionTriage,
+  useSnoozeWake,
+  type AgentControlSendResult,
+  type SessionTriagePort,
+} from '../../lib/supervisorPanel/usePanelAttention';
 
 import { ActionLog } from './ActionLog';
 import { Composer } from './Composer';
 import { localTimeLabel, PanelSurface } from './PanelSurface';
 import { DecisionCard } from './DecisionCard';
-import { HandlingRow } from './Rows';
+import { HandlingRow, HeldRowList, ScheduledSendMenu, SessionRow } from './Rows';
 import { SupervisorPanelShowcase } from './SupervisorPanelShowcase';
 import type { ActionLogLine, DecisionCardProps, MentionOption } from './types';
 
-afterEach(cleanup);
+const toastMock = vi.hoisted(() => Object.assign(vi.fn(), { error: vi.fn(), info: vi.fn() }));
+vi.mock('sonner', async (importOriginal) => ({ ...(await importOriginal<typeof import('sonner')>()), toast: toastMock }));
+
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+  toastMock.mockClear();
+  toastMock.error.mockClear();
+  toastMock.info.mockClear();
+});
 
 function cardProps(overrides: Partial<DecisionCardProps> = {}): DecisionCardProps {
   return {
@@ -413,5 +432,362 @@ describe('SupervisorPanelShowcase', () => {
     render(<SupervisorPanelShowcase />);
     expect(screen.getAllByTestId('decision-card').length).toBeGreaterThan(0);
     expect(screen.getAllByTestId('setup-card')).toHaveLength(1);
+  });
+});
+
+describe('inbox ask and guard cards', () => {
+  it('renders a blocking inbox ask without a recommendation and answers it exactly once', () => {
+    const onAnswer = vi.fn();
+    render(<DecisionCard {...cardProps({ onAnswer, recommendation: null })} origin="inboxAsk" repeatCount={3} />);
+    expect(screen.getByTestId('decision-card')).toHaveAttribute('data-origin', 'inboxAsk');
+    expect(screen.getByTestId('decision-repeat')).toHaveTextContent('×3');
+    fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Keep trying' }));
+    expect(onAnswer).toHaveBeenCalledTimes(1);
+    expect(onAnswer).toHaveBeenCalledWith(2);
+    expect(screen.getByRole('button', { name: 'Keep trying' })).toBeDisabled();
+  });
+
+  it('takes a free-text reply when the ask allows one, and no repeat badge for a first ask', () => {
+    const onReply = vi.fn();
+    render(<DecisionCard {...cardProps({ recommendation: null, options: [] })} origin="inboxAsk" repeatCount={1} allowFreeText onReply={onReply} />);
+    expect(screen.queryByTestId('decision-repeat')).toBeNull();
+    fireEvent.change(screen.getByRole('textbox', { name: 'Reply to Roblox build' }), { target: { value: ' use postgres ' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Reply' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Reply' }));
+    expect(onReply).toHaveBeenCalledTimes(1);
+    expect(onReply).toHaveBeenCalledWith('use postgres');
+  });
+
+  it('hands an inbox secret to the secret request slot', () => {
+    render(<DecisionCard {...cardProps()} origin="inboxSecret" renderSecretRequest={() => <div data-testid="secret-slot" />} />);
+    expect(screen.getByTestId('secret-slot')).toBeInTheDocument();
+    expect(screen.queryByTestId('decision-card')).toBeNull();
+  });
+
+  it('disables every answer behind a blocking guard and only warns for a warning guard', () => {
+    const onAnswer = vi.fn();
+    const { rerender } = render(<DecisionCard {...cardProps({ onAnswer })} guard={{ kind: 'blocked', message: 'rm -rf outside the repo' }} />);
+    expect(screen.getByTestId('decision-guard')).toHaveTextContent('rm -rf outside the repo');
+    for (const button of screen.getAllByRole('button').filter((b) => b.hasAttribute('data-primary'))) expect(button).toBeDisabled();
+    const card = screen.getByRole('article', { name: 'Decision for Roblox build' });
+    card.focus();
+    fireEvent.keyDown(card, { key: 'Enter' });
+    expect(onAnswer).not.toHaveBeenCalled();
+    rerender(<DecisionCard {...cardProps({ onAnswer })} guard={{ kind: 'warning', message: 'touches CI' }} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
+    expect(onAnswer).toHaveBeenCalledWith(2);
+  });
+});
+
+describe('session row triage', () => {
+  it('names session triage apart from lane snooze and shows delivery, snooze and held-draft state', () => {
+    const onDone = vi.fn();
+    const onSnooze1h = vi.fn();
+    const onSnoozeUntil0900 = vi.fn();
+    const onClear = vi.fn();
+    render(
+      <SessionRow
+        title="One"
+        detail="finished"
+        computer="mac"
+        state="done"
+        onOpen={vi.fn()}
+        triage={{ onDone, onSnooze1h, onSnoozeUntil0900 }}
+        snoozedLabel="Snoozed until 9:00 AM"
+        delivery={deliveryPill(deliveryStateOfRefusal('OPERATION_OUTCOME_UNKNOWN', 'timeout'))}
+        heldDraft={{ unknown: true, onClear }}
+      />,
+    );
+    const pill = screen.getByTestId('delivery-pill');
+    expect(pill).toHaveTextContent('unknown(held) — do not resend');
+    expect(pill).toHaveAttribute('data-resend', 'blocked');
+    expect(screen.getByTestId('snoozed-pill')).toHaveTextContent('Snoozed until 9:00 AM');
+    expect(screen.getByTestId('held-draft')).toHaveTextContent('Held: draft active');
+    fireEvent.click(screen.getByRole('button', { name: 'Clear unknown draft & resume' }));
+    expect(onClear).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for One' }));
+    expect(screen.getAllByRole('menuitem').map((item) => item.textContent)).toEqual([
+      'Mark session done',
+      'Snooze session 1 h',
+      'Snooze until 09:00',
+    ]);
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Snooze until 09:00' }));
+    expect(onSnoozeUntil0900).toHaveBeenCalledTimes(1);
+    expect(onDone).not.toHaveBeenCalled();
+  });
+
+  it('reads offline as queued, never failed', () => {
+    render(<SessionRow title="One" detail="" computer="mac" state="idle" onOpen={vi.fn()} delivery={deliveryPill(deliveryStateOfRefusal('OFFLINE', ''))} />);
+    expect(screen.getByTestId('delivery-pill')).toHaveTextContent('queued(offline)');
+    expect(screen.getByTestId('delivery-pill')).toHaveAttribute('data-tone', 'queued');
+  });
+
+  it('offers the four scheduled-send modes and locks them while an unknown outcome is held', () => {
+    const onSelect = vi.fn();
+    const { rerender } = render(<ScheduledSendMenu onSelect={onSelect} minutes={15} now={() => 1_000} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Send options' }));
+    expect(screen.getAllByRole('menuitem').map((item) => item.textContent)).toEqual([
+      'Interrupt now',
+      'After this turn',
+      'Next wake',
+      'In 15 min',
+    ]);
+    fireEvent.click(screen.getByRole('menuitem', { name: 'In 15 min' }));
+    expect(onSelect).toHaveBeenCalledWith({ atMs: 1_000 + 15 * 60_000 }, 'inMinutes');
+
+    rerender(<ScheduledSendMenu onSelect={onSelect} disabled disabledReason="unknown(held)" />);
+    fireEvent.click(screen.getByRole('button', { name: 'Send options: unknown(held)' }));
+    for (const item of screen.getAllByRole('menuitem')) expect(item).toBeDisabled();
+  });
+});
+
+type HoldRow = { key: string; band: RankBand; label: string };
+
+function heldList(rows: HoldRow[], options: { revealKey?: string | null; onRevealed?: () => void } = {}) {
+  return (
+    <HeldRowList
+      rows={rows}
+      keyOf={(row) => row.key}
+      bandOf={(row) => row.band}
+      revealKey={options.revealKey}
+      onRevealed={options.onRevealed}
+      renderRow={(row) => <span data-testid="held-row">{row.label}</span>}
+    />
+  );
+}
+
+const shownLabels = () => screen.getAllByTestId('held-row').map((row) => row.textContent);
+
+describe('HeldRowList', () => {
+  const first: HoldRow[] = [
+    { key: 'a', band: 'blocking', label: 'A' },
+    { key: 'b', band: 'working', label: 'B' },
+  ];
+  const next: HoldRow[] = [
+    { key: 'c', band: 'blocking', label: 'C' },
+    { key: 'b', band: 'working', label: 'B updated' },
+  ];
+
+  it('keeps order and membership under a hovering pointer and counts the new blocking arrival', () => {
+    const { rerender } = render(heldList(first));
+    const list = screen.getByTestId('held-row-list');
+    fireEvent.pointerEnter(list);
+    expect(list).toHaveAttribute('data-held', 'true');
+    rerender(heldList(next));
+    expect(shownLabels()).toEqual(['A', 'B updated']);
+    expect(screen.getByTestId('pending-urgent')).toHaveTextContent('1 new needs you');
+    fireEvent.pointerLeave(list);
+    expect(shownLabels()).toEqual(['C', 'B updated']);
+    expect(screen.queryByTestId('pending-urgent')).toBeNull();
+  });
+
+  it('holds the list while a finger touches or scrolls it', () => {
+    const { rerender } = render(heldList(first));
+    const list = screen.getByTestId('held-row-list');
+    fireEvent.touchStart(list);
+    rerender(heldList(next));
+    expect(shownLabels()).toEqual(['A', 'B updated']);
+    fireEvent.touchEnd(list);
+    expect(shownLabels()).toEqual(['C', 'B updated']);
+  });
+
+  it('never reorders inside a band when only activity changed', () => {
+    const working: HoldRow[] = [
+      { key: 'x', band: 'working', label: 'X' },
+      { key: 'y', band: 'working', label: 'Y' },
+    ];
+    const { rerender } = render(heldList(working));
+    rerender(heldList([{ ...working[1], label: 'Y newer' }, working[0]]));
+    expect(shownLabels()).toEqual(['X', 'Y newer']);
+  });
+
+  it('reveals a deep-link target through the hold', () => {
+    const onRevealed = vi.fn();
+    const { rerender } = render(heldList(first));
+    fireEvent.touchStart(screen.getByTestId('held-row-list'));
+    rerender(heldList([{ key: 'alert', band: 'blocking', label: 'Alert' }, ...first], { revealKey: 'alert', onRevealed }));
+    expect(shownLabels()).toEqual(['A', 'B', 'Alert']);
+    expect(onRevealed).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId('pending-urgent')).toBeNull();
+  });
+});
+
+const TRIAGE_NOW = new Date(2026, 10, 2, 14, 0).getTime();
+
+function triageSession(overrides: Partial<FleetSession> = {}): FleetSession {
+  return { ...panelSnapshotFixture.sessions[0], sessionRef: 'mac:one', title: 'One', episodeId: 'ep-1', triageRevision: 1, ...overrides };
+}
+
+function TriageHarness({ port, snapshot }: { port: SessionTriagePort; snapshot: PanelSnapshot }) {
+  const triage = useSessionTriage(port, snapshot.sessions);
+  const shown = triage.apply(snapshot).sessions[0];
+  return (
+    <div>
+      <span data-testid="triage-state">{`${shown.episodeId}|${shown.settledAtMs ?? 'open'}|${shown.snoozeUntilMs ?? 'awake'}`}</span>
+      <span data-testid="triage-pending">{[...triage.pending].join(',')}</span>
+      <button type="button" onClick={() => void triage.mark(snapshot.sessions[0], 'done')}>done</button>
+      <button type="button" onClick={() => void triage.mark(snapshot.sessions[0], 'snooze1h')}>snooze</button>
+    </div>
+  );
+}
+
+/** Drains pending promise continuations; no clock is involved. */
+async function flushMicrotasks() {
+  for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+describe('session triage round trip', () => {
+  function portWith(send: SessionTriagePort['send'], extra: Partial<SessionTriagePort> = {}): SessionTriagePort {
+    let id = 0;
+    return { send, newRequestId: () => `req-${++id}`, now: () => new Date(TRIAGE_NOW), ...extra };
+  }
+  const snapshotWith = (session: FleetSession): PanelSnapshot => ({ ...panelSnapshotFixture, sessions: [session] });
+  const state = () => screen.getByTestId('triage-state').textContent;
+
+  it('marks done optimistically, offers Undo, and a stale Undo keeps the newer episode', async () => {
+    const undoReply = deferred<AgentControlSendResult>();
+    const send = vi
+      .fn<SessionTriagePort['send']>()
+      .mockResolvedValueOnce({
+        ok: true,
+        undo: {
+          kind: 'sessionTriage',
+          payload: { sessionId: 'one', expectedEpisode: 'ep-1', expectedRevision: 2, previousSettledAtMs: null, previousSnoozeUntilMs: null },
+        },
+      })
+      .mockReturnValueOnce(undoReply.promise);
+    const port = portWith(send);
+    const { rerender } = render(<TriageHarness port={port} snapshot={snapshotWith(triageSession())} />);
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'done' }));
+      await flushMicrotasks();
+    });
+    expect(state()).toBe(`ep-1|${TRIAGE_NOW}|awake`);
+    expect(send.mock.calls[0][0].body).toEqual({ requestId: 'req-1', sessionId: 'one', state: 'done', expectedEpisode: 'ep-1', expectedRevision: 1 });
+    expect(toastMock).toHaveBeenCalledWith('Mark session done: One', { action: { label: 'Undo', onClick: expect.any(Function) } });
+
+    rerender(<TriageHarness port={port} snapshot={snapshotWith(triageSession({ triageRevision: 2, settledAtMs: TRIAGE_NOW }))} />);
+    const [, toastOptions] = toastMock.mock.calls[0] as [string, { action: { onClick: () => void } }];
+    act(() => toastOptions.action.onClick());
+    expect(state()).toBe('ep-1|open|awake');
+    expect(send.mock.calls[1][0].body).toEqual({ requestId: 'req-2', sessionId: 'one', state: 'open', expectedEpisode: 'ep-1', expectedRevision: 2 });
+
+    // A new episode arrived (snoozed on another device) before the Undo was answered.
+    rerender(<TriageHarness port={port} snapshot={snapshotWith(triageSession({ episodeId: 'ep-2', triageRevision: 3, snoozeUntilMs: TRIAGE_NOW + 5 }))} />);
+    await act(async () => {
+      undoReply.resolve({ ok: false, code: 'REQUEST_CONFLICT', message: 'episode moved' });
+      await flushMicrotasks();
+    });
+    expect(state()).toBe(`ep-2|open|${TRIAGE_NOW + 5}`);
+    expect(toastMock.info).toHaveBeenCalledWith(TRIAGE_CONFLICT_NOTICE);
+    expect(toastMock.error).not.toHaveBeenCalled();
+  });
+
+  it('rolls an optimistic snooze back on mutation.failed', async () => {
+    const events: { failed?: (event: MutationFailedEvent) => void } = {};
+    const unsubscribe = vi.fn();
+    const port = portWith(vi.fn<SessionTriagePort['send']>().mockResolvedValue({ ok: true }), {
+      subscribeMutationFailed: (handler) => {
+        events.failed = handler;
+        return unsubscribe;
+      },
+    });
+    const { unmount } = render(<TriageHarness port={port} snapshot={snapshotWith(triageSession())} />);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'snooze' }));
+      await flushMicrotasks();
+    });
+    expect(state()).toBe(`ep-1|open|${TRIAGE_NOW + 3_600_000}`);
+    expect(toastMock).toHaveBeenCalledWith('Snooze session 1 h: One');
+
+    act(() => events.failed!({ type: 'mutation.failed', requestId: 'req-1', kind: 'triage', code: 'SESSION_EXITED', message: 'gone' }));
+    expect(state()).toBe('ep-1|open|awake');
+    expect(toastMock.error).toHaveBeenCalledTimes(1);
+    unmount();
+    expect(unsubscribe).toHaveBeenCalled();
+  });
+
+  it('clears a confirmed mark made without a revision so another device can reopen the row', async () => {
+    const reply = deferred<AgentControlSendResult>();
+    const port = portWith(vi.fn<SessionTriagePort['send']>().mockReturnValueOnce(reply.promise));
+    const unrevised = triageSession({ triageRevision: undefined });
+    const { rerender } = render(<TriageHarness port={port} snapshot={snapshotWith(unrevised)} />);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'done' }));
+      await flushMicrotasks();
+    });
+    expect(state()).toBe(`ep-1|${TRIAGE_NOW}|awake`);
+    expect(screen.getByTestId('triage-pending')).toHaveTextContent('mac:one');
+
+    await act(async () => {
+      reply.resolve({ ok: true });
+      await flushMicrotasks();
+    });
+    expect(screen.getByTestId('triage-pending')).toBeEmptyDOMElement();
+    rerender(<TriageHarness port={port} snapshot={snapshotWith({ ...unrevised, settledAtMs: TRIAGE_NOW })} />);
+    expect(state()).toBe(`ep-1|${TRIAGE_NOW}|awake`);
+    // Reopened on another device: the daemon's open row shows, not the old mark.
+    rerender(<TriageHarness port={port} snapshot={snapshotWith(unrevised)} />);
+    expect(state()).toBe('ep-1|open|awake');
+  });
+
+  it('yields a mark made without a revision once the daemon reports one', async () => {
+    const port = portWith(vi.fn<SessionTriagePort['send']>().mockReturnValueOnce(new Promise<AgentControlSendResult>(() => {})));
+    const unrevised = triageSession({ triageRevision: undefined });
+    const { rerender } = render(<TriageHarness port={port} snapshot={snapshotWith(unrevised)} />);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'snooze' }));
+      await flushMicrotasks();
+    });
+    expect(state()).toBe(`ep-1|open|${TRIAGE_NOW + 3_600_000}`);
+    rerender(<TriageHarness port={port} snapshot={snapshotWith(triageSession({ triageRevision: 1 }))} />);
+    expect(state()).toBe('ep-1|open|awake');
+  });
+});
+
+function WakeHarness({ sessions, now, onWake }: { sessions: Pick<FleetSession, 'snoozeUntilMs'>[]; now: number; onWake: () => void }) {
+  return <span data-testid="judged-now">{useSnoozeWake(sessions, now, onWake)}</span>;
+}
+
+describe('snooze wake', () => {
+  it('arms one timer for the earliest snooze end and re-judges when it fires', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(TRIAGE_NOW);
+    const onWake = vi.fn();
+    render(<WakeHarness sessions={[{ snoozeUntilMs: TRIAGE_NOW + 5_000 }, { snoozeUntilMs: TRIAGE_NOW + 1_000 }, {}]} now={TRIAGE_NOW} onWake={onWake} />);
+    expect(vi.getTimerCount()).toBe(1);
+    act(() => vi.advanceTimersByTime(999));
+    expect(onWake).not.toHaveBeenCalled();
+    act(() => vi.advanceTimersByTime(1));
+    expect(onWake).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('judged-now')).toHaveTextContent(String(TRIAGE_NOW + 1_000));
+    expect(vi.getTimerCount()).toBe(1);
+  });
+
+  it('re-arms a snooze further out than setTimeout can reach instead of waking early', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(TRIAGE_NOW);
+    const maxTimeout = 2_147_483_647;
+    const wakeAt = TRIAGE_NOW + maxTimeout + 60_000;
+    const onWake = vi.fn();
+    render(<WakeHarness sessions={[{ snoozeUntilMs: wakeAt }]} now={TRIAGE_NOW} onWake={onWake} />);
+    expect(vi.getTimerCount()).toBe(1);
+    act(() => vi.advanceTimersByTime(maxTimeout));
+    expect(onWake).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(1);
+    act(() => vi.advanceTimersByTime(60_000));
+    expect(onWake).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('judged-now')).toHaveTextContent(String(wakeAt));
   });
 });

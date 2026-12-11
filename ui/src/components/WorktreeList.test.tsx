@@ -2,7 +2,7 @@ import "@testing-library/jest-dom/vitest";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import type { ActiveAgent, Worktree } from "../lib/types";
 import {
@@ -13,6 +13,7 @@ import {
   normalizeWorktreePath,
   worktreeListRowProps,
 } from "./WorktreeList";
+import { SessionPreviewLine } from "./SessionPreviewLine";
 import { SidebarWorktreesEmpty } from "./sidebar/SidebarWorktreeRow";
 import { SIDEBAR_EMPTY_TEXT } from "./sidebar/sidebarLabels";
 
@@ -1031,5 +1032,103 @@ describe("WorktreeList actions", () => {
       onAction("lane-activate");
       expect(onLaneAction).toHaveBeenLastCalledWith(worktree, "activate");
     }
+  });
+});
+
+describe("WorktreeList session preview and optional hooks", () => {
+  const baseRow = {
+    worktree,
+    active: false,
+    agent: undefined,
+    status: undefined,
+    unread: false,
+    activitySummary: undefined,
+    onSelect: vi.fn(),
+    onDelete: vi.fn(),
+  };
+
+  it("renders the daemon lastAction chip with no hub running", () => {
+    render(<WorktreeList
+      worktrees={[worktree]} activePath="" agents={[]} statuses={{}}
+      previewByWorktreePath={{ [worktree.path]: { lastAction: "Edited 3 files" } }}
+      onSelect={vi.fn()} onDelete={vi.fn()}
+    />);
+    expect(screen.getByTestId("session-last-action-chip")).toHaveTextContent("Edited 3 files");
+    expect(screen.getByTestId("session-preview-line")).toHaveAttribute("data-preview-source", "lastAction");
+  });
+
+  it("suppresses a preview that repeats the row label and keeps the bare row", () => {
+    const { container } = render(<WorktreeRow {...baseRow} preview={{ lastAction: "  FEATURE " }} />);
+    expect(screen.queryByTestId("session-preview-line")).toBeNull();
+    expect(container.firstElementChild).toHaveClass("group/worktree-row");
+  });
+
+  it("never previews a paired row from path-keyed local data", () => {
+    const paired = { ...worktree, workspaceId: "daemon:host-1" };
+    render(<WorktreeList
+      worktrees={[paired]} activePath="" agents={[]} statuses={{}}
+      previewByWorktreePath={{ [worktree.path]: { lastAction: "Edited 3 files" } }}
+      onSelect={vi.fn()} onDelete={vi.fn()}
+    />);
+    expect(screen.queryByTestId("session-preview-line")).toBeNull();
+  });
+
+  it("shows the hub summary only when summaries are opted in", () => {
+    const preview = { summaryText: "Release build fixed", summaryStale: true };
+    const { rerender } = render(<WorktreeRow {...baseRow} preview={preview} />);
+    expect(screen.queryByTestId("session-preview-line")).toBeNull();
+    rerender(<WorktreeRow {...baseRow} preview={preview} summariesEnabled />);
+    const line = screen.getByTestId("session-preview-line");
+    expect(line).toHaveTextContent("Release build fixed");
+    expect(line).toHaveAttribute("data-summary-stale", "true");
+    expect(screen.getByTestId("session-summary-stale")).toHaveTextContent("Stale");
+  });
+
+  it("labels a fresh summary with its age", () => {
+    render(<SessionPreviewLine
+      title="feature"
+      activity={{ summaryText: "Release build fixed", summaryUpdatedAtMs: 1_000 }}
+      summariesEnabled
+      now={1_000 + 5 * 60_000}
+    />);
+    expect(screen.getByTestId("session-preview-line").getAttribute("title")).toBe("Release build fixed\nSummary \u00b7 5m ago");
+  });
+
+  it("exposes optional scrub attributes and hover preload hooks", () => {
+    // jsdom does not implement PointerEvent on every supported version, so fireEvent would drop pointerType.
+    class TestPointerEvent extends MouseEvent {
+      readonly pointerType: string;
+      constructor(type: string, init: PointerEventInit = {}) { super(type, init); this.pointerType = init.pointerType ?? "mouse"; }
+    }
+    vi.stubGlobal("PointerEvent", TestPointerEvent);
+    onTestFinished(() => { vi.unstubAllGlobals(); });
+    const onHoverStart = vi.fn();
+    const onHoverEnd = vi.fn();
+    const { container } = render(<WorktreeList
+      worktrees={[worktree]} activePath="" agents={[]} statuses={{}}
+      scrubProps={(row) => ({ rowId: `row:${row.path}`, rail: true, dndHandle: true })}
+      hoverPreloadProps={{ onHoverStart, onHoverEnd }}
+      onSelect={vi.fn()} onDelete={vi.fn()}
+    />);
+    const wrapper = container.querySelector('[data-sidebar-scrub-row="row:/repo/feature"]') as HTMLElement;
+    expect(wrapper).not.toBeNull();
+    expect(wrapper).toHaveAttribute("data-dnd-handle", "");
+    expect(wrapper.querySelector("[data-sidebar-scrub-rail]")).not.toBeNull();
+    fireEvent.pointerEnter(wrapper, { pointerType: "touch" });
+    expect(onHoverStart).not.toHaveBeenCalled();
+    fireEvent.pointerEnter(wrapper, { pointerType: "mouse" });
+    expect(onHoverStart).toHaveBeenCalledExactlyOnceWith(worktree);
+    fireEvent.pointerLeave(wrapper, { pointerType: "mouse" });
+    expect(onHoverEnd).toHaveBeenCalledExactlyOnceWith(worktree);
+  });
+
+  it("adds no wrapper when no optional hook or preview is given", () => {
+    const { container } = render(<WorktreeList
+      worktrees={[worktree]} activePath="" agents={[]} statuses={{}}
+      onSelect={vi.fn()} onDelete={vi.fn()}
+    />);
+    expect(container.querySelector("[data-sidebar-scrub-row]")).toBeNull();
+    expect(container.querySelector("[data-sidebar-scrub-rail]")).toBeNull();
+    expect(screen.getByRole("listitem").firstElementChild).toHaveClass("group/worktree-row");
   });
 });

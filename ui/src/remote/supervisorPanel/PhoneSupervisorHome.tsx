@@ -26,8 +26,10 @@ import {
   useSupervisorControls,
   type MenuItem,
 } from "../../components/supervisorPanel/controls";
+import { DecisionCard } from "../../components/supervisorPanel/DecisionCard";
 import { LiveDecision } from "../../components/supervisorPanel/LiveDecision";
 import { PrSection } from "../../components/supervisorPanel/PrSection";
+import { DeliveryPill, HeldDraftIndicator, HeldRowList, SnoozedPill } from "../../components/supervisorPanel/Rows";
 import { SetupCard } from "../../components/supervisorPanel/SetupCard";
 import { StatusGlyph } from "../../components/supervisorPanel/StatusGlyph";
 import { activeRuleCount, SupervisorRulesList } from "../../components/supervisorPanel/SupervisorRulesList";
@@ -36,16 +38,19 @@ import { cn } from "../../lib/cn";
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import { buildAllSessionsList, type SessionFilter, type UnifiedSessionItem } from "../../lib/supervisorPanel/allSessions";
 import type { PrLane } from "../../lib/supervisorPanel/contract";
-import { buildPanelView, needsYouCount } from "../../lib/supervisorPanel/model";
+import { bandOfGlyph, buildPanelView, needsYouCount, SESSION_TRIAGE_LABELS } from "../../lib/supervisorPanel/model";
 import { buildPrLaneView } from "../../lib/supervisorPanel/prLane";
 import { clockTime } from "../../lib/supervisorPanel/timeFormat";
+import { useSessionTriage, useSnoozeWake, type SessionTriagePort } from "../../lib/supervisorPanel/usePanelAttention";
 import type { TranscriptSource } from "../../lib/supervisorPanel/useTranscript";
 import type { UnifiedSupervisorClient, UnifiedSupervisorView } from "../../lib/unifiedSupervisor";
 import { useVoiceConversation } from "../../lib/useVoiceConversation";
 import type { VoiceCallPort } from "../../lib/voiceCall";
+import { useFocusedDecision } from "../decisionDeepLink";
 import { PullToRefreshIndicator } from "../home/PullToRefreshIndicator";
 import { useOverlayHistory } from "../home/usePhoneNavigation";
 import { pullContentProps, usePullToRefresh } from "../home/usePullToRefresh";
+import { sessionTriageChips, type SessionTriageChips } from "./panelModel";
 import type { PanelState } from "./usePhonePanel";
 
 export type PhoneSupervisorHomeProps = {
@@ -69,6 +74,10 @@ export type PhoneSupervisorHomeProps = {
     readonly client: UnifiedSupervisorClient;
     readonly projectId: string | null;
   } | null;
+  /** Synced session triage (Done / Snooze / Undo), inbox answers and held-draft clears. */
+  readonly triage?: SessionTriagePort | null;
+  /** A session snooze ended: ask the host for a resync. Defaults to `onRefresh`. */
+  readonly onSnoozeWake?: () => void;
 };
 
 type PhoneSupervisorSubview = "home" | "sessions" | "activity" | "conversation" | "rules";
@@ -120,13 +129,18 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
     scrollRef.current?.scrollTo?.({ top: 0 });
   }, [subview]);
 
-  const snapshot = state.kind === "ready" ? state.snapshot : null;
-  const view = useMemo(() => (snapshot ? buildPanelView(snapshot, { nowMs: now }) : null), [snapshot, now]);
+  const rawSnapshot = state.kind === "ready" ? state.snapshot : null;
+  const triage = useSessionTriage(props.triage, rawSnapshot?.sessions);
+  const onSnoozeWake = props.onSnoozeWake ?? props.onRefresh;
+  const judgedNow = useSnoozeWake(rawSnapshot?.sessions ?? [], now, () => void onSnoozeWake());
+  const applyTriage = triage.apply;
+  const snapshot = useMemo(() => (rawSnapshot ? applyTriage(rawSnapshot) : null), [rawSnapshot, applyTriage]);
+  const view = useMemo(() => (snapshot ? buildPanelView(snapshot, { nowMs: judgedNow }) : null), [snapshot, judgedNow]);
   const controls = useSupervisorControls(actions, view?.paused ?? false);
   const { feedback } = controls;
   const allSessions = useMemo(
-    () => (snapshot && view ? buildAllSessionsList(snapshot, view, now) : []),
-    [snapshot, view, now],
+    () => (snapshot && view ? buildAllSessionsList(snapshot, view, judgedNow) : []),
+    [snapshot, view, judgedNow],
   );
   const prView = useMemo(
     () => (props.prLane ? buildPrLaneView(props.prLane, []) : null),
@@ -148,6 +162,85 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
   const runningSessions = allSessions.filter((s) => s.bucket === "running");
   const finishedSessions = allSessions.filter((s) => s.bucket === "finished");
   const waitingRows = view ? view.sessions.filter((row) => row.glyph === "needsYou" || row.glyph === "failed") : [];
+
+  // A deep link (alert tap) names a decision card or a waiting row; it is shown even while the
+  // list is held under a finger.
+  const focused = useFocusedDecision([...(view?.decisions ?? []), ...waitingRows].map((item) => item.sessionRef));
+  const focusedRef = useRef(focused);
+  focusedRef.current = focused;
+  const focusedDecisionIdx = focused && view ? view.decisions.findIndex((decision) => decision.sessionRef === focused.sessionRef) : -1;
+  useEffect(() => {
+    if (focusedDecisionIdx < 0) return;
+    setSubview("home");
+    setDecisionIdx(focusedDecisionIdx);
+    focusedRef.current?.done();
+  }, [focusedDecisionIdx]);
+  const revealWaitingRef = focused && focusedDecisionIdx < 0 ? focused.sessionRef : null;
+
+  const sessionByRef = useMemo(() => new Map((snapshot?.sessions ?? []).map((session) => [session.sessionRef, session] as const)), [snapshot]);
+  const chipsFor = (sessionRef: string): SessionTriageChips | null => {
+    const session = sessionByRef.get(sessionRef);
+    return session ? sessionTriageChips(session, judgedNow) : null;
+  };
+  const chipLine = (chips: SessionTriageChips | null) =>
+    chips && (chips.snoozedLabel || chips.delivery) ? (
+      <span className="mt-0.5 flex flex-wrap gap-1">
+        {chips.snoozedLabel ? <SnoozedPill label={chips.snoozedLabel} /> : null}
+        {chips.delivery ? <DeliveryPill delivery={chips.delivery} /> : null}
+      </span>
+    ) : null;
+  const heldDraftLine = (sessionRef: string, chips: SessionTriageChips | null) => {
+    const held = chips?.heldDraft;
+    if (!held) return null;
+    const draftRequestId = held.draftRequestId;
+    return (
+      <HeldDraftIndicator
+        touch
+        heldDraft={{
+          unknown: held.unknown,
+          onClear: props.triage && draftRequestId ? () => void triage.clearUnknownDraft(sessionRef, draftRequestId) : undefined,
+        }}
+      />
+    );
+  };
+  const triageMenu = (sessionRef: string, title: string): ReactNode => {
+    const session = sessionByRef.get(sessionRef);
+    if (!props.triage || !session) return null;
+    const pending = triage.pending.has(sessionRef);
+    return (
+      <OverflowMenu
+        label={`Session triage for ${title}`}
+        touch
+        triggerTestId="session-triage-menu"
+        trigger={<Ellipsis aria-hidden className="size-4" />}
+        items={[
+          { label: SESSION_TRIAGE_LABELS.done, disabled: pending, onSelect: () => void triage.mark(session, "done"), testId: "session-triage-done" },
+          { label: SESSION_TRIAGE_LABELS.snooze1h, disabled: pending, onSelect: () => void triage.mark(session, "snooze1h"), testId: "session-triage-snooze-1h" },
+          {
+            label: SESSION_TRIAGE_LABELS.snoozeUntil0900,
+            disabled: pending,
+            onSelect: () => void triage.mark(session, "snoozeUntil0900"),
+            testId: "session-triage-snooze-0900",
+          },
+        ]}
+      />
+    );
+  };
+  /** A row button, alone or beside its triage menu with its held-draft line under it. */
+  const withTriage = (sessionRef: string, title: string, idx: number, chips: SessionTriageChips | null, button: (divided: boolean) => ReactNode) => {
+    const menu = triageMenu(sessionRef, title);
+    const held = heldDraftLine(sessionRef, chips);
+    if (!menu && !held) return button(idx > 0);
+    return (
+      <div key={sessionRef} className={cn("flex flex-col", idx > 0 && INSET_DIVIDER)}>
+        <div className="flex items-center pr-1">
+          {button(false)}
+          {menu}
+        </div>
+        {held ? <div className="pb-2 pl-[52px]">{held}</div> : null}
+      </div>
+    );
+  };
   const rulesOnCount = snapshot ? activeRuleCount(snapshot.rules) : 0;
   const ready = Boolean(snapshot && view && !snapshot.setupRequired);
   const messages = props.transcript?.messages ?? [];
@@ -192,14 +285,16 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
     profileMenu.push({ label: "Account", icon: <UserRound aria-hidden className="size-4" />, onSelect: onOpenAccount, testId: "account-open" });
   }
 
-  const renderSessionRow = (item: UnifiedSessionItem, idx: number) => (
+  const renderSessionRow = (item: UnifiedSessionItem, idx: number) => {
+    const chips = chipsFor(item.sessionRef);
+    return withTriage(item.sessionRef, item.title, idx, chips, (divided) => (
     <button
       key={item.sessionRef}
       type="button"
       data-testid="session-row"
       data-state={item.glyph}
       onClick={() => actions.openSession(item.sessionRef)}
-      className={cn(ROW_BUTTON, idx > 0 && INSET_DIVIDER)}
+      className={cn(ROW_BUTTON, divided && INSET_DIVIDER)}
     >
       <span className="grid size-6 shrink-0 place-items-center">
         <StatusGlyph state={item.glyph} />
@@ -207,6 +302,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
       <span className="min-w-0 flex-1">
         <span className="block truncate text-[16px] leading-[21px] text-chat-foreground">{item.title}</span>
         <span className="block truncate text-[13.5px] leading-[18px] text-chat-foreground-secondary">{item.detail}</span>
+        {chipLine(chips)}
       </span>
       {item.statusLabel ? (
         <span className={cn("shrink-0 text-[13.5px] font-medium", item.retrying ? "text-status-working" : "text-status-warning")}>
@@ -215,7 +311,8 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
       ) : null}
       <ChevronRight aria-hidden className="size-4 shrink-0 text-chat-foreground-tertiary" />
     </button>
-  );
+    ));
+  };
 
   const navRow = (testId: string, icon: ReactNode, label: string, count: ReactNode, onOpen: () => void, idx: number, detail?: string) => (
     <button type="button" data-testid={testId} onClick={onOpen} className={cn(ROW_BUTTON, idx > 0 && INSET_DIVIDER)}>
@@ -299,7 +396,25 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
             {activeDecision ? (
               <div onTouchStart={onSwipeStart} onTouchEnd={onSwipeEnd} data-testid="decision-swipe-area">
                 <div key={activeDecision.sessionRef} className="animate-in fade-in slide-in-from-right-2 duration-200 motion-reduce:animate-none">
-                  <LiveDecision decision={activeDecision} actions={actions} touch />
+                  {activeDecision.origin === "inboxAsk" && props.triage ? (
+                    <DecisionCard
+                      touch
+                      origin="inboxAsk"
+                      sessionName={activeDecision.sessionTitle}
+                      computer={activeDecision.hostLabel ?? ""}
+                      question={activeDecision.question}
+                      command={activeDecision.command}
+                      options={[...activeDecision.options].sort((a, b) => a.index - b.index).map((option) => option.label)}
+                      recommendation={null}
+                      onAnswer={(index) => {
+                        const option = activeDecision.options.find((item) => item.index === index);
+                        if (option) void triage.answerInbox(activeDecision.promptId, option.label, index);
+                      }}
+                      onOpenTerminal={() => actions.openSession(activeDecision.sessionRef)}
+                    />
+                  ) : (
+                    <LiveDecision decision={activeDecision} actions={actions} touch />
+                  )}
                 </div>
               </div>
             ) : null}
@@ -330,13 +445,22 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
             ) : null}
             {waitingRows.length > 0 ? (
               <div className="overflow-hidden rounded-[14px] bg-chat-surface-raised">
-                {waitingRows.map((row, idx) => (
+                <HeldRowList
+                  label={SUPERVISOR_COPY.waitingForYou}
+                  rows={waitingRows}
+                  keyOf={(row) => row.sessionRef}
+                  bandOf={(row) => bandOfGlyph(row.glyph)}
+                  revealKey={revealWaitingRef}
+                  onRevealed={() => focusedRef.current?.done()}
+                  renderRow={(row, idx) => {
+                    const chips = chipsFor(row.sessionRef);
+                    return withTriage(row.sessionRef, row.title, idx, chips, (divided) => (
                   <button
                     key={row.sessionRef}
                     type="button"
                     data-testid="waiting-row"
                     onClick={() => actions.openSession(row.sessionRef)}
-                    className={cn(ROW_BUTTON, idx > 0 && INSET_DIVIDER)}
+                    className={cn(ROW_BUTTON, divided && INSET_DIVIDER)}
                   >
                     <span className="grid size-6 shrink-0 place-items-center">
                       <StatusGlyph state={row.glyph === "failed" ? "failed" : "needs"} />
@@ -346,10 +470,13 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                       <span className="block truncate text-[13.5px] leading-[18px] text-chat-foreground-secondary">
                         {[row.hostLabel, row.reason ?? row.why, row.age].filter(Boolean).join(" · ")}
                       </span>
+                      {chipLine(chips)}
                     </span>
                     <ChevronRight aria-hidden className="size-4 shrink-0 text-chat-foreground-tertiary" />
                   </button>
-                ))}
+                    ));
+                  }}
+                />
               </div>
             ) : null}
           </section>

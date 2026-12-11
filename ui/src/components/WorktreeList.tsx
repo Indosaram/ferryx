@@ -13,6 +13,7 @@ import { getHostPlatform, type HostPlatform } from "../lib/platform";
 import { resolveSshHostPlatform, useSshHosts } from "../lib/sshHosts";
 import { useTailscaleTargetsByHost } from "../lib/tailscaleDiscovery";
 import { revealPath } from "../lib/tauri";
+import { sessionPreview, type SessionPreviewSource } from "../lib/sessionPreview";
 import { useSupervisor } from "../lib/supervisor";
 import { worktreeIdentity, type ActiveAgent, type DirtyState, type HostConnectivity, type Worktree } from "../lib/types";
 import { remoteHostStore } from "../state/remoteHostStore";
@@ -24,8 +25,25 @@ import { worktreeLabel, worktreeRowHost } from "./sidebar/sidebarLabels";
 import { worktreeSortableId } from "./sidebar/sidebarRows";
 import { isSameWorktreePath, normalizeWorktreePath, supervisorTypingIn } from "./sidebar/sidebarSupervisor";
 import { IconButton } from "./ui/IconButton";
+import { SessionPreviewLine } from "./SessionPreviewLine";
 
 export { isSameWorktreePath, normalizeWorktreePath, supervisorTypingIn, worktreeSortableId };
+
+/** Hooks a row into sidebar scrub selection (`lib/sidebarScrub.ts`); the caller owns the controller. */
+export type WorktreeRowScrubProps = {
+  /** The id the scrub controller's `getRowIdAtPoint` resolves from `data-sidebar-scrub-row`. */
+  readonly rowId: string;
+  /** Renders a `data-sidebar-scrub-rail` strip: a press there starts scrubbing at once. */
+  readonly rail?: boolean;
+  /** Marks the row `data-dnd-handle`, so a press on it never starts a sweep. */
+  readonly dndHandle?: boolean;
+};
+
+/** Pointer/focus hover hooks a caller uses to preload a row's workspace before it is opened. */
+export type WorktreeRowHoverPreloadProps = {
+  readonly onHoverStart?: (worktree: Worktree) => void;
+  readonly onHoverEnd?: (worktree: Worktree) => void;
+};
 
 type WorktreeListProps = {
   readonly worktrees: readonly Worktree[];
@@ -36,6 +54,12 @@ type WorktreeListProps = {
   readonly statuses: Record<string, DirtyState | undefined>;
   readonly unreadWorktreePaths?: Record<string, boolean>;
   readonly activityByWorktreePath?: Record<string, ActivitySummary | undefined>;
+  /** Per-path preview inputs (daemon `lastAction`, opted-in summary); free with the hub stopped. */
+  readonly previewByWorktreePath?: Record<string, SessionPreviewSource | undefined>;
+  /** Lets a row fall back to the hub summary when it has no `lastAction`. */
+  readonly summariesEnabled?: boolean;
+  readonly scrubProps?: (worktree: Worktree) => WorktreeRowScrubProps | undefined;
+  readonly hoverPreloadProps?: WorktreeRowHoverPreloadProps;
   readonly onSelect: (worktree: Worktree) => void;
   readonly onCreateWorktree?: (worktree: Worktree) => void;
   readonly onDelete: (worktree: Worktree) => void;
@@ -59,6 +83,11 @@ export type WorktreeRowProps = {
   /** The raw unread mark; worktreeRowLive decides whether the row shows it. */
   readonly unread: boolean;
   readonly activitySummary: ActivitySummary | undefined;
+  /** The row's preview inputs; the line is hidden when it would repeat the row label. */
+  readonly preview?: SessionPreviewSource;
+  readonly summariesEnabled?: boolean;
+  readonly scrubProps?: WorktreeRowScrubProps;
+  readonly hoverPreloadProps?: WorktreeRowHoverPreloadProps;
   readonly onSelect: (worktree: Worktree) => void;
   readonly onCreateWorktree?: (worktree: Worktree) => void;
   readonly onDelete: (worktree: Worktree) => void;
@@ -80,6 +109,7 @@ export type WorktreeRowProps = {
 export type WorktreeListRowContext = Pick<
   WorktreeListProps,
   "repoRoot" | "activePath" | "activeWorkspaceId" | "statuses" | "unreadWorktreePaths" | "activityByWorktreePath" |
+  "previewByWorktreePath" | "summariesEnabled" |
   "onSelect" | "onCreateWorktree" | "onDelete" | "onResetAgentState" | "onShowChanges" | "sortableWorkspaceId"
 > & {
   readonly agentsByPath: ReadonlyMap<string, ActiveAgent>;
@@ -96,6 +126,7 @@ export function worktreeListRowProps(worktree: Worktree, context: WorktreeListRo
   // Paired terminal proxy is unavailable: path-only local terminal data
   // must never light up a machine row with the same absolute path.
   const paired = worktree.workspaceId?.startsWith("daemon:");
+  const preview = paired ? undefined : context.previewByWorktreePath?.[worktree.path];
   return {
     worktree,
     repoRoot: context.repoRoot,
@@ -104,6 +135,8 @@ export function worktreeListRowProps(worktree: Worktree, context: WorktreeListRo
     status: paired ? undefined : context.statuses[worktree.path],
     unread: Boolean(context.unreadWorktreePaths?.[worktree.path]),
     activitySummary: context.activityByWorktreePath?.[worktree.path],
+    ...(preview ? { preview } : {}),
+    ...(context.summariesEnabled ? { summariesEnabled: true } : {}),
     onSelect: context.onSelect,
     onCreateWorktree: context.onCreateWorktree,
     onDelete: context.onDelete,
@@ -153,6 +186,10 @@ export const WorktreeRow = memo(function WorktreeRow({
   agent,
   unread,
   activitySummary,
+  preview,
+  summariesEnabled,
+  scrubProps,
+  hoverPreloadProps,
   onSelect,
   onCreateWorktree,
   onDelete,
@@ -300,8 +337,9 @@ export const WorktreeRow = memo(function WorktreeRow({
   // A stale row shows the last list a paired machine sent before it dropped off. It must not open
   // (that machine cannot serve it now), but it must say why instead of swallowing the click.
   const unavailableReason = worktreeUnavailableReason(worktree);
+  const hasPreview = sessionPreview({ title: displayName, activity: preview, summariesEnabled }) !== null;
 
-  return (
+  const row = (
     <SidebarWorktreeRow
       node={{
         ...worktree,
@@ -368,6 +406,28 @@ export const WorktreeRow = memo(function WorktreeRow({
       }
     />
   );
+  if (!hasPreview && !scrubProps && !hoverPreloadProps) return row;
+  const hoverStart = hoverPreloadProps?.onHoverStart;
+  const hoverEnd = hoverPreloadProps?.onHoverEnd;
+  return (
+    <div
+      className="relative"
+      data-sidebar-scrub-row={scrubProps?.rowId}
+      data-dnd-handle={scrubProps?.dndHandle ? "" : undefined}
+      onPointerEnter={hoverStart ? (event) => { if (event.pointerType !== "touch") hoverStart(worktree); } : undefined}
+      onPointerLeave={hoverEnd ? () => hoverEnd(worktree) : undefined}
+      onFocus={hoverStart ? () => hoverStart(worktree) : undefined}
+      onBlur={hoverEnd ? () => hoverEnd(worktree) : undefined}
+    >
+      {scrubProps?.rail ? (
+        <span data-sidebar-scrub-rail="" aria-hidden="true" className="absolute inset-y-0 left-0 z-10 w-1.5 cursor-ns-resize" />
+      ) : null}
+      {row}
+      {hasPreview ? (
+        <SessionPreviewLine title={displayName} activity={preview} summariesEnabled={summariesEnabled} className="pb-0.5 pl-7 pr-2" />
+      ) : null}
+    </div>
+  );
 });
 
 type SortableWorktreeRowProps = WorktreeRowProps & {
@@ -410,6 +470,10 @@ export function WorktreeList({
   statuses,
   unreadWorktreePaths,
   activityByWorktreePath,
+  previewByWorktreePath,
+  summariesEnabled,
+  scrubProps,
+  hoverPreloadProps,
   onSelect,
   onCreateWorktree,
   onDelete,
@@ -468,16 +532,22 @@ export function WorktreeList({
       {worktrees.map((worktree) => {
         const rowProps = worktreeListRowProps(worktree, {
           repoRoot, activePath, activeWorkspaceId, statuses, unreadWorktreePaths, activityByWorktreePath,
+          previewByWorktreePath, summariesEnabled,
           onSelect, onCreateWorktree, onDelete, onResetAgentState, onShowChanges, sortableWorkspaceId, agentsByPath,
         });
         const rowMeta = resolveRowMeta(worktree);
+        const rowScrub = scrubProps?.(worktree);
+        const rowExtras = {
+          ...(rowScrub ? { scrubProps: rowScrub } : {}),
+          ...(hoverPreloadProps ? { hoverPreloadProps } : {}),
+        };
         const rowKey = worktree.workspaceId ? `${worktree.workspaceId}:${worktree.path}` : worktree.path;
 
         return sortableWorkspaceId ? (
-          <SortableWorktreeRow key={rowKey} workspaceId={sortableWorkspaceId} {...rowProps} {...rowMeta} />
+          <SortableWorktreeRow key={rowKey} workspaceId={sortableWorkspaceId} {...rowProps} {...rowMeta} {...rowExtras} />
         ) : (
           <div key={rowKey} role="listitem">
-            <WorktreeRow {...rowProps} {...rowMeta} />
+            <WorktreeRow {...rowProps} {...rowMeta} {...rowExtras} />
           </div>
         );
       })}

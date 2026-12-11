@@ -18,6 +18,9 @@
  * Pure state plus a `Storage` shim: no fetch, no DOM beyond the optional `storage`
  * listener that lets another tab's write reconcile before an acknowledgement lands.
  */
+import { isHeldDeliveryState, OPERATION_OUTCOME_UNKNOWN, unknownDeliveryState } from "../../lib/canonicalOutcome";
+import type { CanonicalDeliveryState } from "../../lib/scopedContracts";
+import { deliveryStateOfRefusal } from "../../lib/supervisorPanel/model";
 import { legacyReferenceStorageKeys, referenceDraftKey, type ReferenceTargetRef } from "./referenceTypes";
 
 /** Canonical `ferryx.*` prefix; the frozen target key is appended verbatim. */
@@ -34,6 +37,19 @@ function sentPrefixEnd(draft: string, sent: string): number | null {
   if (draft.startsWith(sent)) return sent.length;
   const lead = draft.length - draft.trimStart().length;
   return draft.startsWith(sent, lead) ? lead + sent.length : null;
+}
+
+/** How one send settled: delivered under `requestId`, or refused / unconfirmed with a code. */
+export type ReferenceSendOutcome =
+  | { readonly ok: true; readonly requestId: string }
+  | { readonly ok: false; readonly code: string; readonly message: string };
+
+/**
+ * A settled send in the canonical delivery vocabulary: offline, throttled, busy and draft-held are
+ * `queued(reason)` (never failed) and `OPERATION_OUTCOME_UNKNOWN` is `unknown`, held.
+ */
+export function referenceDeliveryState(outcome: ReferenceSendOutcome): CanonicalDeliveryState {
+  return outcome.ok ? { state: "sent", receipt: { requestId: outcome.requestId } } : deliveryStateOfRefusal(outcome.code, outcome.message);
 }
 
 /** The draft for one pane, plus whether a send is currently in flight for it. */
@@ -55,6 +71,8 @@ export class ReferenceDraftStore {
    * begin is refused so reconnect or owner/epoch handover cannot replay them.
    */
   private unknownHeld = new Set<string>();
+  /** The last settled send per durable draft key, in the canonical delivery vocabulary. */
+  private delivery = new Map<string, CanonicalDeliveryState>();
   private listeners = new Set<() => void>();
 
   constructor(private storage: () => DraftStorage = () => window.localStorage) {}
@@ -119,6 +137,30 @@ export class ReferenceDraftStore {
   /** True while an outcome-unknown send for this draft must stay read-only and unreplayed. */
   isUnknownHeld(target: ReferenceTargetRef): boolean {
     return this.unknownHeld.has(referenceDraftKey(target));
+  }
+
+  /**
+   * Records how this draft's send settled. An `unknown` state holds the draft exactly as
+   * `holdUnknown` does, so the resend stays blocked until the owner clears it with `end`.
+   */
+  recordDelivery(target: ReferenceTargetRef, state: CanonicalDeliveryState): void {
+    const key = referenceDraftKey(target);
+    this.delivery.set(key, state);
+    if (isHeldDeliveryState(state)) this.unknownHeld.add(key);
+    this.notify();
+  }
+
+  /** The draft's last settled send (held unknown after `holdUnknown`), or null before any. */
+  deliveryState(target: ReferenceTargetRef): CanonicalDeliveryState | null {
+    const key = referenceDraftKey(target);
+    const recorded = this.delivery.get(key);
+    if (recorded) return recorded;
+    return this.unknownHeld.has(key) ? unknownDeliveryState(OPERATION_OUTCOME_UNKNOWN, "") : null;
+  }
+
+  /** Resend is offered only while no send for this draft is held with an unknown outcome. */
+  canResend(target: ReferenceTargetRef): boolean {
+    return !this.unknownHeld.has(referenceDraftKey(target));
   }
 
   /** Remove only the acknowledged prefix; edits within the sent text stay unsent. */
@@ -223,6 +265,7 @@ export class ReferenceDraftStore {
     if (sent !== undefined && pending !== undefined && pending.sent !== sent) return;
     this.pending.delete(key);
     this.unknownHeld.delete(key);
+    if (this.delivery.get(key)?.state === "unknown") this.delivery.delete(key);
     this.drafts.set(key, { ...this.readKey(key), sending: false });
     this.notify();
   }

@@ -7,6 +7,7 @@ pub mod model;
 pub mod naming;
 pub mod registry;
 pub mod rescan;
+pub mod turn_snapshots;
 
 #[cfg(test)]
 mod disk_tests;

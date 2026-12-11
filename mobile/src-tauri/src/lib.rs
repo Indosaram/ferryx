@@ -3,8 +3,11 @@
 /// The native capabilities are opening https/mailto links in the system handler (privacy policy,
 /// support mail, scoped in capabilities/mobile.json), `share_text_file`, the iOS share sheet
 /// the supervisor transcript export uses (there is no browser download handler in this shell),
-/// and APNs registration, because an iOS WKWebView has no `PushManager`.
+/// and APNs registration, because an iOS WKWebView has no `PushManager`. The biometric secret
+/// store (`biometric`) unlocks and seals a saved secret entirely in Rust and hands the webview
+/// only the sealed envelope.
 mod apns;
+mod biometric;
 mod share;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -13,7 +16,11 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             share::share_text_file,
-            apns::request_push_permission
+            apns::request_push_permission,
+            biometric::secret_list_names,
+            biometric::secret_save,
+            biometric::secret_delete,
+            biometric::secret_approve_and_seal
         ])
         .setup(|_app| {
             // Register with APNs at launch so the token exists before the user opens Settings:

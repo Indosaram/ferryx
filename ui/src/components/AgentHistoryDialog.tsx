@@ -5,21 +5,32 @@ import {
   Loader2,
   MessageSquare,
   Play,
+  RefreshCw,
   Search,
+  ShieldCheck,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { AttentionAskPanel } from "./notification/AttentionAskPanel";
 
 import {
   AGENT_HISTORY_PROVIDERS,
+  agentHistoryEntryOfHit,
+  agentHistoryHitMatchesMessage,
+  agentHistoryMessageDomId,
   agentHistoryProviderLabel,
+  agentHistorySnippetSegments,
+  isAgentHistorySourceChanged,
   readAgentHistory,
+  rebuildAgentHistorySearchIndex,
   searchAgentHistory,
+  type AgentHistoryCoverage,
   type AgentHistoryEntry,
   type AgentHistoryMessage,
   type AgentHistoryProvider,
+  type AgentHistorySearchHit,
+  type AgentHistorySnippet,
 } from "../lib/agentHistory";
 import { cn } from "../lib/cn";
 import { toIpcError } from "../lib/tauri";
@@ -28,6 +39,7 @@ import { type StructuredIpcError } from "../lib/types";
 export type AgentHistoryServices = {
   search: typeof searchAgentHistory;
   read: typeof readAgentHistory;
+  rebuild?: typeof rebuildAgentHistorySearchIndex;
 };
 
 export interface AgentHistoryDialogProps {
@@ -40,12 +52,35 @@ export interface AgentHistoryDialogProps {
 }
 
 const DEFAULT_PAGE_LIMIT = 20;
+/** How many message pages a jump reads while looking for the hit's message. */
+const MAX_JUMP_PAGES = 25;
 
 function createDefaultServices(): AgentHistoryServices {
   return {
     search: searchAgentHistory,
     read: readAgentHistory,
+    rebuild: rebuildAgentHistorySearchIndex,
   };
+}
+
+function hitKey(hit: AgentHistorySearchHit): string {
+  return `${hit.entryKey}:${hit.messageId}:${hit.rowid}`;
+}
+
+function HighlightedSnippet({ snippet }: { snippet: AgentHistorySnippet }) {
+  return (
+    <span data-testid="agent-history-snippet" className="whitespace-pre-wrap break-words">
+      {agentHistorySnippetSegments(snippet).map((segment, index) =>
+        segment.match ? (
+          <mark key={index} className="rounded-sm bg-primary/25 px-0.5 text-foreground">
+            {segment.text}
+          </mark>
+        ) : (
+          <span key={index}>{segment.text}</span>
+        ),
+      )}
+    </span>
+  );
 }
 
 export function AgentHistoryDialog({
@@ -62,20 +97,30 @@ export function AgentHistoryDialog({
 
   const searchGeneration = useRef(0);
   const readGeneration = useRef(0);
+  const messagesContainerRef = useRef<HTMLDivElement | null>(null);
 
-  const [provider, setProvider] = useState<AgentHistoryProvider>("claude");
+  const [provider, setProvider] = useState<AgentHistoryProvider | undefined>(undefined);
+  const [accountId, setAccountId] = useState<string | undefined>(undefined);
+  const [humanOnly, setHumanOnly] = useState(false);
+  const [tags, setTags] = useState<string[]>([]);
+  const [tagDraft, setTagDraft] = useState("");
   const [query, setQuery] = useState("");
   const [isSearching, setIsSearching] = useState(false);
   const [isLoadingMoreEntries, setIsLoadingMoreEntries] = useState(false);
   const [searchError, setSearchError] = useState<StructuredIpcError | null>(null);
   const [hasSearched, setHasSearched] = useState(false);
 
-  const [entries, setEntries] = useState<AgentHistoryEntry[]>([]);
+  const [hits, setHits] = useState<AgentHistorySearchHit[]>([]);
   const [nextEntryCursor, setNextEntryCursor] = useState<string | null>(null);
   const [entriesPartial, setEntriesPartial] = useState(false);
   const [entriesWarnings, setEntriesWarnings] = useState<string[]>([]);
+  const [coverage, setCoverage] = useState<AgentHistoryCoverage | null>(null);
+  const [knownAccounts, setKnownAccounts] = useState<string[]>([]);
+  const [isRebuilding, setIsRebuilding] = useState(false);
+  const [rebuildError, setRebuildError] = useState<StructuredIpcError | null>(null);
 
   const [selectedEntry, setSelectedEntry] = useState<AgentHistoryEntry | null>(null);
+  const [selectedHitKey, setSelectedHitKey] = useState<string | null>(null);
   const [messages, setMessages] = useState<AgentHistoryMessage[]>([]);
   const [nextMessageCursor, setNextMessageCursor] = useState<string | null>(null);
   const [isLoadingMessages, setIsLoadingMessages] = useState(false);
@@ -83,6 +128,15 @@ export function AgentHistoryDialog({
   const [messageError, setMessageError] = useState<StructuredIpcError | null>(null);
   const [messagesPartial, setMessagesPartial] = useState(false);
   const [messagesWarnings, setMessagesWarnings] = useState<string[]>([]);
+  const [jumpTarget, setJumpTarget] = useState<string | null>(null);
+  const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
+  const [jumpMissed, setJumpMissed] = useState(false);
+  const lastReadRef = useRef<{ entry: AgentHistoryEntry; hit: AgentHistorySearchHit | null } | null>(null);
+
+  const filterKey = useMemo(
+    () => JSON.stringify([provider ?? null, accountId ?? null, humanOnly, tags]),
+    [accountId, humanOnly, provider, tags],
+  );
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -95,15 +149,11 @@ export function AgentHistoryDialog({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [onClose]);
 
-  useEffect(() => {
-    searchGeneration.current += 1;
+  const clearSelection = useCallback(() => {
     readGeneration.current += 1;
-    setEntries([]);
-    setNextEntryCursor(null);
-    setEntriesWarnings([]);
-    setSearchError(null);
-    setIsSearching(false);
+    lastReadRef.current = null;
     setSelectedEntry(null);
+    setSelectedHitKey(null);
     setMessages([]);
     setNextMessageCursor(null);
     setMessagesWarnings([]);
@@ -112,7 +162,35 @@ export function AgentHistoryDialog({
     // Abandoning an in-flight read also drops its pagination spinner: the stale handler cannot
     // clear it (its generation is gone), and a stuck flag would disable all later pagination.
     setIsLoadingMoreMessages(false);
-  }, [provider]);
+    setJumpTarget(null);
+    setHighlightedMessageId(null);
+    setJumpMissed(false);
+  }, []);
+
+  useEffect(() => {
+    searchGeneration.current += 1;
+    setHits([]);
+    setNextEntryCursor(null);
+    setEntriesWarnings([]);
+    setSearchError(null);
+    setIsSearching(false);
+    setIsLoadingMoreEntries(false);
+    setHasSearched(false);
+    clearSelection();
+  }, [clearSelection, filterKey]);
+
+  useEffect(() => {
+    if (!jumpTarget) return;
+    const container = messagesContainerRef.current;
+    if (!container) return;
+    const node = Array.from(container.querySelectorAll<HTMLElement>("[data-message-id]")).find(
+      (element) => element.getAttribute("data-message-id") === jumpTarget,
+    );
+    if (!node) return;
+    if (typeof node.scrollIntoView === "function") node.scrollIntoView({ block: "center", behavior: "smooth" });
+    setHighlightedMessageId(jumpTarget);
+    setJumpTarget(null);
+  }, [jumpTarget, messages]);
 
   const handleSearch = useCallback(
     async (resetCursor = true) => {
@@ -121,17 +199,10 @@ export function AgentHistoryDialog({
       setSearchError(null);
       setHasSearched(true);
       if (resetCursor) {
-        readGeneration.current += 1;
-        setEntries([]);
-        setSelectedEntry(null);
-        setMessages([]);
+        setHits([]);
         setNextEntryCursor(null);
-        setNextMessageCursor(null);
         setEntriesWarnings([]);
-        setMessagesWarnings([]);
-        setMessageError(null);
-        setIsLoadingMessages(false);
-        setIsLoadingMoreMessages(false);
+        clearSelection();
       }
 
       try {
@@ -141,18 +212,27 @@ export function AgentHistoryDialog({
           query: query.trim(),
           cursor: resetCursor ? null : nextEntryCursor,
           limit: DEFAULT_PAGE_LIMIT,
+          humanOnly,
+          tags,
+          accountId,
         });
 
         if (searchGeneration.current !== gen) return;
 
         if (resetCursor) {
-          setEntries(page.items);
+          setHits(page.items);
         } else {
-          setEntries((prev) => [...prev, ...page.items]);
+          setHits((prev) => [...prev, ...page.items]);
         }
         setNextEntryCursor(page.nextCursor);
         setEntriesPartial(page.partial);
         setEntriesWarnings(page.warnings ?? []);
+        setCoverage(page.coverage ?? null);
+        setKnownAccounts((prev) => {
+          const next = new Set(prev);
+          for (const hit of page.items) if (hit.accountId) next.add(hit.accountId);
+          return next.size === prev.length ? prev : [...next].sort();
+        });
       } catch (err: unknown) {
         if (searchGeneration.current !== gen) return;
         setSearchError(toIpcError(err));
@@ -163,7 +243,7 @@ export function AgentHistoryDialog({
         }
       }
     },
-    [cwd, nextEntryCursor, provider, query],
+    [accountId, clearSelection, cwd, humanOnly, nextEntryCursor, provider, query, tags],
   );
 
   const handleLoadMoreEntries = () => {
@@ -172,28 +252,50 @@ export function AgentHistoryDialog({
     void handleSearch(false);
   };
 
-  const handleSelectEntry = async (entry: AgentHistoryEntry) => {
-    if (selectedEntry?.entryKey === entry.entryKey) return;
+  /**
+   * Opens a conversation. With a hit, keeps reading pages (bounded by MAX_JUMP_PAGES) until the
+   * hit's message is loaded, then scrolls to it.
+   */
+  const openConversation = async (entry: AgentHistoryEntry, hit: AgentHistorySearchHit | null) => {
     const gen = ++readGeneration.current;
+    lastReadRef.current = { entry, hit };
     setSelectedEntry(entry);
+    setSelectedHitKey(hit ? hitKey(hit) : null);
     setMessages([]);
     setNextMessageCursor(null);
     setMessagesWarnings([]);
     setMessageError(null);
     setIsLoadingMessages(true);
     setIsLoadingMoreMessages(false);
+    setJumpTarget(null);
+    setHighlightedMessageId(null);
+    setJumpMissed(false);
 
     try {
-      const page = await servicesRef.current.read({
-        entryKey: entry.entryKey,
-        cursor: null,
-        limit: DEFAULT_PAGE_LIMIT,
-      });
-      if (readGeneration.current !== gen) return;
-      setMessages(page.items);
-      setNextMessageCursor(page.nextCursor);
-      setMessagesPartial(page.partial);
-      setMessagesWarnings(page.warnings ?? []);
+      let loaded: AgentHistoryMessage[] = [];
+      let cursor: string | null = null;
+      for (let pages = 0; pages < MAX_JUMP_PAGES; pages += 1) {
+        const page = await servicesRef.current.read({
+          entryKey: entry.entryKey,
+          cursor,
+          limit: DEFAULT_PAGE_LIMIT,
+        });
+        if (readGeneration.current !== gen) return;
+        loaded = [...loaded, ...page.items];
+        cursor = page.nextCursor;
+        setMessages(loaded);
+        setNextMessageCursor(cursor);
+        setMessagesPartial(page.partial);
+        setMessagesWarnings(page.warnings ?? []);
+        if (!hit) return;
+        const target = loaded.find((message) => agentHistoryHitMatchesMessage(hit, message));
+        if (target) {
+          setJumpTarget(agentHistoryMessageDomId(target));
+          return;
+        }
+        if (!cursor) break;
+      }
+      setJumpMissed(true);
     } catch (err: unknown) {
       if (readGeneration.current !== gen) return;
       setMessageError(toIpcError(err));
@@ -202,6 +304,24 @@ export function AgentHistoryDialog({
         setIsLoadingMessages(false);
       }
     }
+  };
+
+  const handleSelectHit = (hit: AgentHistorySearchHit) => {
+    if (selectedEntry?.entryKey === hit.entryKey) {
+      const loaded = messages.find((message) => agentHistoryHitMatchesMessage(hit, message));
+      if (loaded) {
+        setSelectedHitKey(hitKey(hit));
+        setJumpTarget(agentHistoryMessageDomId(loaded));
+        return;
+      }
+      if (isLoadingMessages && selectedHitKey === hitKey(hit)) return;
+    }
+    void openConversation(agentHistoryEntryOfHit(hit), hit);
+  };
+
+  const handleReloadConversation = () => {
+    const last = lastReadRef.current;
+    if (last) void openConversation(last.entry, last.hit);
   };
 
   const handleLoadMoreMessages = async () => {
@@ -228,6 +348,33 @@ export function AgentHistoryDialog({
       }
     }
   };
+
+  const handleRebuild = async () => {
+    if (isRebuilding) return;
+    setIsRebuilding(true);
+    setRebuildError(null);
+    try {
+      const rebuild = servicesRef.current.rebuild ?? rebuildAgentHistorySearchIndex;
+      const status = await rebuild();
+      setCoverage(status.coverage);
+      if (hasSearched) await handleSearch(true);
+    } catch (err: unknown) {
+      setRebuildError(toIpcError(err));
+    } finally {
+      setIsRebuilding(false);
+    }
+  };
+
+  const addTag = () => {
+    const tag = tagDraft.trim();
+    setTagDraft("");
+    if (!tag || tags.includes(tag)) return;
+    setTags((prev) => [...prev, tag]);
+  };
+
+  const accountOptions = accountId && !knownAccounts.includes(accountId) ? [...knownAccounts, accountId] : knownAccounts;
+  const searchSourceChanged = isAgentHistorySourceChanged(searchError);
+  const messageSourceChanged = isAgentHistorySourceChanged(messageError);
 
   return (
     <div
@@ -278,58 +425,160 @@ export function AgentHistoryDialog({
               e.preventDefault();
               void handleSearch(true);
             }}
-            className="flex flex-wrap items-center gap-2.5 text-xs"
+            className="flex flex-col gap-2 text-xs"
           >
-            <div className="flex items-center gap-1.5">
-              <label htmlFor="agent-history-provider" className="text-[11px] font-medium text-muted-foreground">
-                Provider:
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="flex items-center gap-1.5">
+                <label htmlFor="agent-history-provider" className="text-[11px] font-medium text-muted-foreground">
+                  Provider:
+                </label>
+                <select
+                  id="agent-history-provider"
+                  value={provider ?? ""}
+                  onChange={(e) => setProvider(e.target.value ? (e.target.value as AgentHistoryProvider) : undefined)}
+                  className="h-8 rounded-md border border-input bg-background px-2.5 text-xs text-foreground outline-none focus:border-ring"
+                >
+                  <option value="">All providers</option>
+                  {AGENT_HISTORY_PROVIDERS.map((candidate) => (
+                    <option key={candidate} value={candidate}>
+                      {agentHistoryProviderLabel(candidate)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <label htmlFor="agent-history-account" className="text-[11px] font-medium text-muted-foreground">
+                  Account:
+                </label>
+                <select
+                  id="agent-history-account"
+                  value={accountId ?? ""}
+                  onChange={(e) => setAccountId(e.target.value || undefined)}
+                  className="h-8 rounded-md border border-input bg-background px-2.5 text-xs text-foreground outline-none focus:border-ring"
+                >
+                  <option value="">All accounts</option>
+                  {accountOptions.map((candidate) => (
+                    <option key={candidate} value={candidate}>
+                      {candidate}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <label className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+                <input
+                  type="checkbox"
+                  checked={humanOnly}
+                  onChange={(e) => setHumanOnly(e.target.checked)}
+                  className="size-3.5 accent-primary"
+                />
+                <span>Human messages only</span>
               </label>
-              <select
-                id="agent-history-provider"
-                value={provider}
-                onChange={(e) => {
-                  setProvider(e.target.value as AgentHistoryProvider);
-                  setHasSearched(false);
-                  readGeneration.current += 1;
-                  setEntries([]);
-                  setSelectedEntry(null);
-                  setMessages([]);
-                  setNextMessageCursor(null);
-                  setMessagesWarnings([]);
-                  setMessageError(null);
-                  setIsLoadingMessages(false);
-                }}
-                className="h-8 rounded-md border border-input bg-background px-2.5 text-xs text-foreground outline-none focus:border-ring"
-              >
-                {AGENT_HISTORY_PROVIDERS.map((candidate) => (
-                  <option key={candidate} value={candidate}>
-                    {agentHistoryProviderLabel(candidate)}
-                  </option>
-                ))}
-              </select>
             </div>
 
-            <div className="relative flex-1 min-w-[200px]">
-              <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="relative flex-1 min-w-[200px]">
+                <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                <input
+                  type="text"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="Search past conversations..."
+                  aria-label="Search past conversations"
+                  className="h-8 w-full rounded-md border border-input bg-background pl-8 pr-3 text-xs text-foreground placeholder:text-muted-foreground outline-none focus:border-ring"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={isSearching}
+                className="inline-flex h-8 items-center gap-1.5 rounded-md bg-primary px-3.5 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
+              >
+                {isSearching ? <Loader2 className="size-3.5 animate-spin" /> : <Search className="size-3.5" />}
+                <span>Search</span>
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5" aria-label="Tag filters">
+              {tags.map((tag) => (
+                <span
+                  key={tag}
+                  data-testid="agent-history-tag-chip"
+                  className="inline-flex items-center gap-1 rounded-full border border-border bg-background px-2 py-0.5 text-[11px] text-foreground"
+                >
+                  <span>{tag}</span>
+                  <button
+                    type="button"
+                    aria-label={`Remove tag ${tag}`}
+                    onClick={() => setTags((prev) => prev.filter((candidate) => candidate !== tag))}
+                    className="rounded-full text-muted-foreground hover:text-foreground"
+                  >
+                    <X className="size-3" />
+                  </button>
+                </span>
+              ))}
               <input
                 type="text"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="Search past conversations..."
-                aria-label="Search past conversations"
-                className="h-8 w-full rounded-md border border-input bg-background pl-8 pr-3 text-xs text-foreground placeholder:text-muted-foreground outline-none focus:border-ring"
+                value={tagDraft}
+                onChange={(e) => setTagDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    addTag();
+                  }
+                }}
+                placeholder="Add tag filter"
+                aria-label="Add tag filter"
+                className="h-6 w-32 rounded-md border border-input bg-background px-2 text-[11px] text-foreground placeholder:text-muted-foreground outline-none focus:border-ring"
               />
+              <button
+                type="button"
+                onClick={addTag}
+                disabled={!tagDraft.trim()}
+                className="rounded-md border border-border px-2 py-0.5 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50"
+              >
+                Add tag
+              </button>
             </div>
-
-            <button
-              type="submit"
-              disabled={isSearching}
-              className="inline-flex h-8 items-center gap-1.5 rounded-md bg-primary px-3.5 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
-            >
-              {isSearching ? <Loader2 className="size-3.5 animate-spin" /> : <Search className="size-3.5" />}
-              <span>Search</span>
-            </button>
           </form>
+        </div>
+
+        <div
+          role="note"
+          aria-label="Search index coverage"
+          className="flex flex-wrap items-center gap-2 border-b border-border/80 bg-muted/10 px-5 py-2 text-[11px] text-muted-foreground"
+        >
+          <ShieldCheck className="size-3.5 shrink-0 text-primary" />
+          <span className="flex-1 min-w-[240px]">
+            Search uses an index kept only on this computer. It holds the text of agent transcripts,
+            including any shell output an agent captured; nothing is uploaded.
+            {coverage ? (
+              <>
+                {" "}
+                <span data-testid="agent-history-coverage">
+                  {coverage.indexedSources} sources indexed
+                  {coverage.excludedRoots.length > 0 ? `, ${coverage.excludedRoots.length} excluded` : ""}.
+                </span>
+                {coverage.capReached || coverage.evictedSources > 0 ? (
+                  <span data-testid="agent-history-cap" className="text-status-warning">
+                    {" "}
+                    Size cap reached: {coverage.evictedSources} older sources were evicted and are not searchable.
+                  </span>
+                ) : null}
+              </>
+            ) : null}
+            {rebuildError ? <span className="text-destructive"> Rebuild failed: {rebuildError.message}</span> : null}
+          </span>
+          <button
+            type="button"
+            onClick={() => void handleRebuild()}
+            disabled={isRebuilding}
+            className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 text-[11px] text-foreground hover:bg-accent disabled:opacity-50"
+          >
+            <RefreshCw className={cn("size-3", isRebuilding && "animate-spin")} />
+            <span>Rebuild index</span>
+          </button>
         </div>
 
         <div className="selectable flex min-h-0 flex-1 overflow-hidden text-xs">
@@ -339,8 +588,19 @@ export function AgentHistoryDialog({
                 <div className="flex items-start gap-2">
                   <AlertCircle className="mt-0.5 size-4 shrink-0" />
                   <div className="flex-1">
-                    <div className="font-semibold">Search failed</div>
+                    <div className="font-semibold">
+                      {searchSourceChanged ? "History changed during the search" : "Search failed"}
+                    </div>
                     <div className="text-[11px] leading-relaxed text-destructive/90">{searchError.message}</div>
+                    {searchSourceChanged ? (
+                      <button
+                        type="button"
+                        onClick={() => void handleSearch(true)}
+                        className="mt-1.5 rounded-md border border-destructive/40 px-2 py-0.5 text-[11px] hover:bg-destructive/10"
+                      >
+                        Search again
+                      </button>
+                    ) : null}
                   </div>
                 </div>
               </div>
@@ -364,27 +624,29 @@ export function AgentHistoryDialog({
               </div>
             ) : null}
 
-            {hasSearched && !isSearching && entries.length === 0 && !searchError ? (
+            {hasSearched && !isSearching && hits.length === 0 && !searchError ? (
               <div className="flex flex-1 flex-col items-center justify-center rounded-lg border border-dashed border-border py-12 text-center text-muted-foreground">
                 <MessageSquare className="mb-2 size-8 text-muted-foreground/40" />
                 <div className="text-sm font-medium text-foreground">No conversations found</div>
-                <p className="mt-1 text-xs">Try adjusting your search query or provider.</p>
+                <p className="mt-1 text-xs">Try adjusting your search query or filters.</p>
               </div>
-            ) : !hasSearched && entries.length === 0 ? (
+            ) : !hasSearched && hits.length === 0 ? (
               <div className="flex flex-1 flex-col items-center justify-center py-12 text-center text-muted-foreground">
                 <Search className="mb-2 size-8 text-muted-foreground/30" />
                 <p className="text-xs">Enter a search query or press Search to browse past conversations.</p>
               </div>
             ) : null}
 
-            {entries.length > 0 ? (
+            {hits.length > 0 ? (
               <div className="space-y-2">
-                {entries.map((entry) => {
-                  const isSelected = selectedEntry?.entryKey === entry.entryKey;
+                {hits.map((hit) => {
+                  const key = hitKey(hit);
+                  const isSelected = selectedHitKey === key;
                   return (
                     <div
-                      key={entry.entryKey}
-                      onClick={() => void handleSelectEntry(entry)}
+                      key={key}
+                      data-testid="agent-history-hit"
+                      onClick={() => handleSelectHit(hit)}
                       className={cn(
                         "group flex cursor-pointer flex-col gap-1.5 rounded-lg border p-3 transition-colors",
                         isSelected
@@ -395,20 +657,20 @@ export function AgentHistoryDialog({
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-2 min-w-0">
                           <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] uppercase text-muted-foreground">
-                            {agentHistoryProviderLabel(entry.provider)}
+                            {agentHistoryProviderLabel(hit.provider)}
                           </span>
                           <span
                             className="truncate font-mono text-xs font-semibold text-foreground"
-                            title={entry.providerSession.id}
+                            title={hit.providerSession.id}
                           >
-                            {entry.providerSession.id}
+                            {hit.providerSession.id}
                           </span>
                         </div>
                         <button
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            onResume(entry);
+                            onResume(agentHistoryEntryOfHit(hit));
                           }}
                           className="inline-flex shrink-0 items-center gap-1 rounded-md bg-primary/10 px-2 py-1 text-[11px] font-medium text-primary hover:bg-primary hover:text-primary-foreground transition-colors"
                         >
@@ -417,11 +679,20 @@ export function AgentHistoryDialog({
                         </button>
                       </div>
 
-                      <div className="flex flex-col gap-0.5 text-[11px] text-muted-foreground">
-                        <div className="truncate font-mono" title={entry.cwd}>
-                          {entry.cwd}
+                      {hit.snippet?.text ? (
+                        <div className="text-[11px] leading-relaxed text-foreground/90">
+                          <span className="mr-1.5 rounded bg-muted px-1 py-px text-[9px] uppercase tracking-wider text-muted-foreground">
+                            {hit.role}
+                          </span>
+                          <HighlightedSnippet snippet={hit.snippet} />
                         </div>
-                        {entry.version ? <div>Version: {entry.version}</div> : null}
+                      ) : null}
+
+                      <div className="flex flex-col gap-0.5 text-[11px] text-muted-foreground">
+                        <div className="truncate font-mono" title={hit.cwd}>
+                          {hit.cwd}
+                        </div>
+                        {hit.version ? <div>Version: {hit.version}</div> : null}
                       </div>
                     </div>
                   );
@@ -458,11 +729,32 @@ export function AgentHistoryDialog({
                   <div role="alert" className="mb-3 rounded-lg border border-destructive/35 bg-destructive/10 p-2.5 text-destructive">
                     <div className="flex items-start gap-2 text-xs">
                       <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
-                      <span>{messageError.message}</span>
+                      <div className="flex-1">
+                        <span>
+                          {messageSourceChanged
+                            ? "This conversation changed on disk while it was being read."
+                            : messageError.message}
+                        </span>
+                        {messageSourceChanged ? (
+                          <button
+                            type="button"
+                            onClick={handleReloadConversation}
+                            className="ml-2 rounded-md border border-destructive/40 px-2 py-0.5 text-[11px] hover:bg-destructive/10"
+                          >
+                            Reload conversation
+                          </button>
+                        ) : null}
+                      </div>
                     </div>
                   </div>
                 ) : null}
 
+                {jumpMissed ? (
+                  <div className="mb-2 flex items-center gap-1.5 text-[11px] text-status-warning">
+                    <AlertTriangle className="size-3.5 shrink-0" />
+                    <span>The matching message was not found in the loaded pages.</span>
+                  </div>
+                ) : null}
                 {messagesPartial ? (
                   <div className="mb-2 flex items-center gap-1.5 text-[11px] text-status-warning">
                     <AlertTriangle className="size-3.5 shrink-0" />
@@ -480,7 +772,7 @@ export function AgentHistoryDialog({
                   </div>
                 ) : null}
 
-                {isLoadingMessages ? (
+                {isLoadingMessages && messages.length === 0 ? (
                   <div className="flex flex-1 items-center justify-center text-muted-foreground">
                     <Loader2 className="mr-2 size-4 animate-spin text-status-working" />
                     <span>Loading messages…</span>
@@ -490,29 +782,38 @@ export function AgentHistoryDialog({
                     <span>No messages found in this conversation.</span>
                   </div>
                 ) : (
-                  <div className="flex-1 space-y-3 overflow-y-auto pr-1">
-                    {messages.map((msg, index) => (
-                      <div
-                        key={msg.id ?? `${msg.ordinal}-${index}`}
-                        className="rounded-lg border border-border/60 bg-background/50 p-2.5"
-                      >
-                        <div className="mb-1 flex items-center justify-between text-[10px] text-muted-foreground">
-                          <span className="font-semibold uppercase tracking-wider text-foreground/80">
-                            {msg.role}
-                          </span>
-                          <span>#{msg.ordinal}</span>
+                  <div ref={messagesContainerRef} className="flex-1 space-y-3 overflow-y-auto pr-1">
+                    {messages.map((msg, index) => {
+                      const domId = agentHistoryMessageDomId(msg);
+                      const highlighted = highlightedMessageId === domId;
+                      return (
+                        <div
+                          key={msg.id ?? `${msg.ordinal}-${index}`}
+                          data-message-id={domId}
+                          data-highlighted={highlighted ? "true" : undefined}
+                          className={cn(
+                            "rounded-lg border bg-background/50 p-2.5 transition-colors",
+                            highlighted ? "border-primary ring-2 ring-primary/40" : "border-border/60",
+                          )}
+                        >
+                          <div className="mb-1 flex items-center justify-between text-[10px] text-muted-foreground">
+                            <span className="font-semibold uppercase tracking-wider text-foreground/80">
+                              {msg.role}
+                            </span>
+                            <span>#{msg.ordinal}</span>
+                          </div>
+                          <div className="whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-foreground/90">
+                            {msg.text}
+                          </div>
                         </div>
-                        <div className="whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-foreground/90">
-                          {msg.text}
-                        </div>
-                      </div>
-                    ))}
+                      );
+                    })}
 
                     {nextMessageCursor ? (
                       <div className="pt-2 text-center">
                         <button
                           type="button"
-                          disabled={isLoadingMoreMessages}
+                          disabled={isLoadingMoreMessages || isLoadingMessages}
                           onClick={() => void handleLoadMoreMessages()}
                           className="inline-flex items-center gap-1.5 rounded-md border border-border px-3 py-1 text-xs text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50"
                         >

@@ -3,7 +3,8 @@ import { describe, expect, it } from "vitest";
 import type { PanelEvent, PanelSnapshot } from "../../lib/supervisorPanel/contract";
 import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
 import { applyPanelEvent as canonicalApplyPanelEvent } from "../../lib/supervisorPanel/model";
-import { applyPanelEvent, orderedOptions, panelSections, parsePanelFrame, statusLine } from "./panelModel";
+import { clockTime } from "../../lib/supervisorPanel/timeFormat";
+import { applyPanelEvent, orderedOptions, panelSections, parsePanelFrame, sessionTriageChips, statusLine } from "./panelModel";
 
 describe("panelModel", () => {
   it("folds frames with the one canonical reducer", () => {
@@ -88,5 +89,30 @@ describe("panelModel", () => {
     const done: PanelSnapshot = applyPanelEvent(panelSnapshotFixture, { type: "panel.action", action });
     expect(done.handling).toHaveLength(0);
     expect(done.log[0].id).toBe(action.id);
+  });
+
+  it("shows a session snooze, the canonical delivery state and a held unknown draft on a phone row", () => {
+    const base = panelSnapshotFixture.sessions[0];
+    const now = base.updatedAtMs;
+    const snoozed = sessionTriageChips(
+      {
+        ...base,
+        snoozeUntilMs: now + 60_000,
+        draftHeld: true,
+        deliveryState: JSON.stringify({ state: "queued", reason: "HUMAN_DRAFT_UNKNOWN", draftRequestId: "send-1" }),
+      },
+      now,
+    );
+    expect(snoozed).toEqual({
+      snoozedLabel: `Snoozed until ${clockTime(now + 60_000)}`,
+      delivery: { tone: "queued", label: "queued(draft held)", resendAllowed: false },
+      heldDraft: { unknown: true, draftRequestId: "send-1" },
+    });
+    const offline = sessionTriageChips({ ...base, snoozeUntilMs: now - 1, deliveryState: "OFFLINE_OR_THROTTLED" }, now);
+    expect(offline.snoozedLabel).toBeNull();
+    expect(offline.delivery?.label).toBe("queued(offline)");
+    expect(offline.heldDraft).toBeNull();
+    const unknown = sessionTriageChips({ ...base, deliveryState: "OPERATION_OUTCOME_UNKNOWN" }, now);
+    expect(unknown.delivery).toMatchObject({ tone: "unknown", resendAllowed: false });
   });
 });

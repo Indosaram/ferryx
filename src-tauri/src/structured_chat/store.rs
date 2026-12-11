@@ -25,6 +25,9 @@ use super::claude::ClaudeProvider;
 use super::codex::CodexProvider;
 use super::maho_rpc::MahoRpcProvider;
 use super::revert_files::{self, TurnSnapshot};
+use crate::worktree::turn_snapshots::{
+    TurnDiffAvailability, TurnSnapshot as TurnDiffSnapshot,
+};
 use super::types::{
     ApprovalDecision, Capabilities, CreateSessionBody, EditMessageBody, ExtensionUiResponseBody,
     ForkResult, MediaBlob, ModelPreferencesBody, NavigateTreeBody, PartKind, PermissionMode,
@@ -67,6 +70,18 @@ pub struct HistoryPage {
     pub next_before: Option<u64>,
     /// The session held more parts than `limit`, so the page is a window, not the whole journal.
     pub truncated: bool,
+    /// The turns' before/after trees for turn diffs, or `Unavailable` when no turn was
+    /// snapshotted (not a git worktree), never an empty list.
+    pub turn_diffs: TurnDiffAvailability,
+}
+
+/// A turn's worktree trees: `before` is what a file rollback restores, `after` is what the
+/// turn left behind when it completed. A turn diff compares the two.
+#[derive(Debug, Clone)]
+struct TurnTrees {
+    before: TurnSnapshot,
+    after: Option<TurnSnapshot>,
+    captured_at_ms: u64,
 }
 
 /// The per-session journal, one JSONL record per line.
@@ -108,7 +123,7 @@ struct SessionInner {
     /// previous thread still own the parts they stamped, and a later rollback must not delete
     /// them.
     turn_ids: Vec<String>,
-    turn_snapshots: HashMap<String, TurnSnapshot>,
+    turn_snapshots: HashMap<String, TurnTrees>,
     /// Where the current thread's turns begin in `turn_ids` (`/clear` moves it forward). Rollback
     /// never reaches below it: `thread/revert` only knows the live thread's turns.
     thread_first_turn: usize,
@@ -127,6 +142,24 @@ struct SessionInner {
 }
 
 impl SessionInner {
+    /// The recorded turn trees in turn order, for turn diffs.
+    fn turn_diffs(&self) -> TurnDiffAvailability {
+        TurnDiffAvailability::from_turns(
+            self.turn_ids
+                .iter()
+                .filter_map(|turn_id| {
+                    let trees = self.turn_snapshots.get(turn_id)?;
+                    Some(TurnDiffSnapshot {
+                        turn_id: turn_id.clone(),
+                        before_tree_oid: trees.before.tree_oid.clone(),
+                        after_tree_oid: trees.after.as_ref().map(|after| after.tree_oid.clone()),
+                        captured_at_ms: trees.captured_at_ms,
+                    })
+                })
+                .collect(),
+        )
+    }
+
     fn summary(&self, session_id: &str, provider: &str, cwd: &Path) -> SessionSummary {
         SessionSummary {
             session_id: session_id.to_owned(),
@@ -579,7 +612,10 @@ impl StructuredChatStore {
             let mut inner = handle.inner.lock().await;
             inner.turn_starting = false;
             if let Some(snapshot) = pre_turn_snapshot {
-                inner.turn_snapshots.insert(turn.turn_id.clone(), snapshot);
+                inner.turn_snapshots.insert(
+                    turn.turn_id.clone(),
+                    TurnTrees { before: snapshot, after: None, captured_at_ms: now_ms() },
+                );
             }
             // `turn/started` may already have recorded the turn (the notification races the
             // response), so the id is only added when it is not there yet.
@@ -731,7 +767,7 @@ impl StructuredChatStore {
             let keep = inner.turn_ids.len() - turns as usize;
             let before_turn_id = inner.turn_ids[keep].clone();
             let target_snapshot = if revert_files {
-                inner.turn_snapshots.get(&before_turn_id).cloned()
+                inner.turn_snapshots.get(&before_turn_id).map(|trees| trees.before.clone())
             } else {
                 None
             };
@@ -1203,6 +1239,7 @@ impl StructuredChatStore {
         };
         let oldest = window.first().map(|part| part.seq);
         let parts = window.to_vec();
+        let turn_diffs = inner.turn_diffs();
         Ok(HistoryPage {
             parts,
             // Older rows exist below the page only when the session holds parts under it.
@@ -1210,7 +1247,16 @@ impl StructuredChatStore {
                 .is_some_and(|seq| visible.first().is_some_and(|first| first.seq < seq)),
             next_before: oldest,
             truncated,
+            turn_diffs,
         })
+    }
+
+    /// The session's turn trees for turn diffs, oldest first.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub async fn turn_diffs(&self, session_id: &str) -> Result<TurnDiffAvailability, StructuredChatError> {
+        let handle = self.handle(session_id).await?;
+        let inner = handle.inner.lock().await;
+        Ok(inner.turn_diffs())
     }
 
     /// The long-poll primitive: resolves as soon as a part past `after` exists, or after the
@@ -1527,10 +1573,11 @@ fn spawn_event_pump(handle: Arc<SessionHandle>, mut events: mpsc::UnboundedRecei
                 Flush,
                 Rewrite,
             }
-            let (pending, notify_seq) = {
+            let (pending, notify_seq, completed_turns) = {
                 let mut inner = handle.inner.lock().await;
                 let mut pending = PendingJournal::None;
                 let mut notify_seq: Option<u64> = None;
+                let mut completed_turns: Vec<String> = Vec::new();
                 let mut next = Some(first_event);
                 while let Some(event) = next {
                     match event {
@@ -1554,6 +1601,7 @@ fn spawn_event_pump(handle: Arc<SessionHandle>, mut events: mpsc::UnboundedRecei
                                 inner.active_turn = None;
                             }
                             inner.last_completed_turn = Some(turn_id.clone());
+                            completed_turns.push(turn_id.clone());
                             if let Some(message) = error {
                                 notify_seq = Some(inner.append_part_quiet(PartDraft {
                                     turn_id: Some(turn_id),
@@ -1583,8 +1631,11 @@ fn spawn_event_pump(handle: Arc<SessionHandle>, mut events: mpsc::UnboundedRecei
                     }
                     next = events.try_recv().ok();
                 }
-                (pending, notify_seq)
+                (pending, notify_seq, completed_turns)
             };
+            for turn_id in completed_turns {
+                spawn_after_snapshot(Arc::clone(&handle), turn_id);
+            }
             match pending {
                 PendingJournal::None => {}
                 PendingJournal::Flush => {
@@ -1609,6 +1660,29 @@ fn spawn_event_pump(handle: Arc<SessionHandle>, mut events: mpsc::UnboundedRecei
                     }
                 }
             }
+        }
+    });
+}
+
+/// Records the tree a completed turn left behind, off the pump so events keep flowing. Only a
+/// turn that recorded its `before` tree gets an `after`: one without it (no git worktree, or a
+/// turn that completed before its start was recorded) has no turn diff to complete.
+fn spawn_after_snapshot(handle: Arc<SessionHandle>, turn_id: String) {
+    tokio::spawn(async move {
+        if !handle.inner.lock().await.turn_snapshots.contains_key(&turn_id) {
+            return;
+        }
+        let after = match revert_files::capture_snapshot(&handle.cwd).await {
+            Ok(Some(after)) => after,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(%error, turn_id = %turn_id, "structured-chat turn end snapshot failed");
+                return;
+            }
+        };
+        if let Some(trees) = handle.inner.lock().await.turn_snapshots.get_mut(&turn_id) {
+            trees.after = Some(after);
+            trees.captured_at_ms = now_ms();
         }
     });
 }

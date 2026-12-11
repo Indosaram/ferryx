@@ -619,7 +619,7 @@ fn classify_spawn_failure(error: SpawnError) -> SpawnPaneFailure {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(super) enum SpawnError {
+pub(crate) enum SpawnError {
     #[error(
         "AgentSessionConflict: {agent_type} {provider_key:?} '{provider_id}' is already owned by session '{existing_session_id}'"
     )]

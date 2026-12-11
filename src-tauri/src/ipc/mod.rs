@@ -1,5 +1,6 @@
 #[cfg(feature = "desktop")]
 pub mod account;
+pub mod agent_accounts;
 pub mod agent_history;
 #[cfg(feature = "desktop")]
 pub mod agent_prompt;
