@@ -21,6 +21,10 @@
 //   (required), --compare <baseline.json>, --max-regress <pct> (5), --gates is|none (is with
 //   --compare, else none), --settle-s (10: startup settle before the child baseline and first
 //   sample), --sample-ms (1000).
+//   gui with a local-split-qa GUI: --gui-cycle-tabs (show every tab once, then split tabs 0|1 so
+//   the rest are hidden), --gui-prefill-lines L, --gui-shown-output-lines L (each hidden-to-be pane
+//   prints L lines while shown), --gui-hidden-settle-s S (75), --gui-show-check (after the window,
+//   show tab 2 again; its first and last shown lines must each be found once by the pane search).
 //
 // Per-process samplers, every --sample-ms:
 //   cpu        macOS `ps -o time=`; Linux /proc/<pid>/stat utime+stime; Windows
@@ -217,6 +221,8 @@ export function parseGateArgs(argv, env = process.env, platform = process.platfo
     guiCycleTabs: false,
     guiHiddenSettleS: 75,
     guiPrefillLines: 0,
+    guiShownOutputLines: 0,
+    guiShowCheck: false,
     guiServeDist: null,
     binGitSha: env.FERRYX_PERF_BIN_GIT_SHA ?? null,
     binSourceDir: env.FERRYX_PERF_BIN_SOURCE_DIR ?? null,
@@ -259,6 +265,8 @@ export function parseGateArgs(argv, env = process.env, platform = process.platfo
       case '--bin-source-dir': options.binSourceDir = take(++i, flag); break;
       case '--gui-cycle-tabs': options.guiCycleTabs = true; break;
       case '--gui-hidden-settle-s': options.guiHiddenSettleS = number(take(++i, flag), flag, { min: 0 }); break;
+      case '--gui-shown-output-lines': options.guiShownOutputLines = number(take(++i, flag), flag, { integer: true, min: 0 }); break;
+      case '--gui-show-check': options.guiShowCheck = true; break;
       case '--gui-prefill-lines': options.guiPrefillLines = number(take(++i, flag), flag, { integer: true, min: 0 }); break;
       case '--gui-restore-timeout-s': options.guiRestoreTimeoutS = number(take(++i, flag), flag, { min: 1 }); break;
       case '--help': case '-h': options.help = true; break;
@@ -760,32 +768,79 @@ export function guiSessionState({ workspaceId, repoRoot, backendIds, daemonEpoch
 }
 
 /**
- * Activates every seeded tab in turn through the QA `activate-tab` control and waits for the
- * product's receipt that the tab's pane attached a native surface, then returns to the split of
- * tabs 0 and 1. Returns the number of tabs shown and then hidden again (all but the two visible).
+ * Shows tab `index` through the QA `activate-tab` control and waits for the product's receipt
+ * that the tab's pane attached a native surface. `search` queries are answered in the receipt.
  */
-export async function cycleGuiTabs({ dir, runId, sessionIds, guiEntry, timeoutMs = 30_000 }) {
+export async function activateGuiTab({ dir, runId, operationId, index, sessionIds, guiEntry, search, timeoutMs = 30_000 }) {
   const receipts = path.join(dir, 'activate-tab.receipt.jsonl');
+  writeFileSync(path.join(dir, 'activate-tab.request.json'), JSON.stringify({
+    runId, operationId, tabId: `perf-tab-${index}`, backendSessionId: sessionIds[index], ...(search ? { search } : {}),
+  }));
+  const deadline = Date.now() + timeoutMs;
+  let receipt = null;
+  while (!receipt && Date.now() < deadline) {
+    if (guiEntry.exited) throw new ProcessGoneError(`gui exited while activating tabs (${guiEntry.exitCode})`);
+    let text = '';
+    try { text = readFileSync(receipts, 'utf8'); } catch { /* not written yet */ }
+    receipt = text.split('\n').filter(Boolean).map((line) => JSON.parse(line)).find((line) => line.operationId === operationId) ?? null;
+    if (!receipt) await sleep(100);
+  }
+  if (!receipt?.attached) {
+    throw new UnverifiedError('GUI_TAB_NOT_ATTACHED', `tab perf-tab-${index} did not attach: ${JSON.stringify(receipt)}`);
+  }
+  return receipt;
+}
+
+/**
+ * Activates every seeded tab in turn and then returns to the split of tabs 0 and 1. `onShown(index)`
+ * runs while each tab that ends up hidden (all but 0 and 1) is the shown one. Returns the number of
+ * tabs shown and then hidden again.
+ */
+export async function cycleGuiTabs({ dir, runId, sessionIds, guiEntry, onShown = null, timeoutMs = 30_000 }) {
   const order = [...sessionIds.keys(), 0, 1];
   for (const [step, index] of order.entries()) {
-    const operationId = `${runId}-activate-${step}`;
-    writeFileSync(path.join(dir, 'activate-tab.request.json'), JSON.stringify({
-      runId, operationId, tabId: `perf-tab-${index}`, backendSessionId: sessionIds[index],
-    }));
-    const deadline = Date.now() + timeoutMs;
-    let receipt = null;
-    while (!receipt && Date.now() < deadline) {
-      if (guiEntry.exited) throw new ProcessGoneError(`gui exited while cycling tabs (${guiEntry.exitCode})`);
-      let text = '';
-      try { text = readFileSync(receipts, 'utf8'); } catch { /* not written yet */ }
-      receipt = text.split('\n').filter(Boolean).map((line) => JSON.parse(line)).find((line) => line.operationId === operationId) ?? null;
-      if (!receipt) await sleep(100);
-    }
-    if (!receipt?.attached) {
-      throw new UnverifiedError('GUI_TAB_NOT_ATTACHED', `tab perf-tab-${index} did not attach: ${JSON.stringify(receipt)}`);
-    }
+    await activateGuiTab({ dir, runId, operationId: `${runId}-activate-${step}`, index, sessionIds, guiEntry, timeoutMs });
+    if (onShown && step === index && index >= 2) await onShown(index);
   }
   return Math.max(0, sessionIds.length - 2);
+}
+
+/** The line `seq` prints as line `n` of a pane's shown output (see printWhileShown). */
+export function shownOutputLine(n) {
+  return `perf-gate shown line ${String(n).padStart(7, '0')} ${'y'.repeat(40)}`;
+}
+
+/**
+ * Makes one pane print `lines` numbered lines and resolves once the daemon has streamed the end
+ * marker, so the output went through the pane while it was the shown tab. The marker is printed
+ * by printf from a format, so the echoed command line never contains it.
+ */
+async function printWhileShown({ endpoint, pid, data, sessionId, lines, timeoutMs = 120_000 }) {
+  const marker = `PERFGATE_SHOWN_DONE_${sessionId.slice(0, 8)}`;
+  let tail = '';
+  let seen;
+  const done = new Promise((resolve) => { seen = resolve; });
+  const subscriber = await connectJsonLines(endpoint, 15_000, 30_000, (frame) => {
+    if (frame.type !== 'output' || (frame.sessionId !== undefined && frame.sessionId !== sessionId)) return;
+    tail = (tail + Buffer.from(frame.data ?? '', 'base64').toString('latin1')).slice(-256);
+    if (tail.includes(marker)) seen();
+  });
+  let timer = null;
+  try {
+    await handshakeWith(subscriber, pid);
+    const attached = await subscriber.call({ type: 'attach', sessionId, afterSequence: 0 });
+    if (attached?.type !== 'attachOk') throw new UnverifiedError('OUTPUT_SUBSCRIBE_FAILED', `attach ${sessionId}: ${JSON.stringify(attached).slice(0, 300)}`);
+    const format = shownOutputLine(0).replace(/0+ /, '%07g ');
+    const command = `seq -f '${format}' 1 ${lines}; printf 'PERFGATE_SHOWN_%s_%s\\n' DONE ${sessionId.slice(0, 8)}\r`;
+    const reply = await data.call({ type: 'write', sessionId, data: Buffer.from(command).toString('base64') });
+    if (reply?.type !== 'writeOk') throw new UnverifiedError('OUTPUT_WRITE_FAILED', `write ${sessionId}: ${JSON.stringify(reply).slice(0, 200)}`);
+    await Promise.race([done, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new UnverifiedError('SHOWN_OUTPUT_UNSEEN', `${sessionId} did not print ${lines} lines within ${timeoutMs} ms`)), timeoutMs);
+    })]);
+  } finally {
+    clearTimeout(timer);
+    subscriber.close();
+  }
 }
 
 /** True once the GUI has re-saved the seeded workspace: marker gone, every backend id present. */
@@ -1347,7 +1402,16 @@ async function main(argv = process.argv.slice(2)) {
         }
         result.params.guiPanesRestored = sessionIds.length;
         if (qaBarrierDir) {
-          result.params.guiShownThenHidden = await cycleGuiTabs({ dir: qaBarrierDir, runId, sessionIds, guiEntry });
+          // --gui-shown-output-lines: each pane that ends up hidden prints that many lines while it is
+          // the shown tab, so its row caches and textures are populated before it is hidden.
+          const onShown = options.guiShownOutputLines > 0
+            ? (index) => printWhileShown({
+              endpoint: daemonEndpoint(layout, 'data', platform), pid: daemonEntry.child.pid, data,
+              sessionId: sessionIds[index], lines: options.guiShownOutputLines,
+            })
+            : null;
+          result.params.guiShownThenHidden = await cycleGuiTabs({ dir: qaBarrierDir, runId, sessionIds, guiEntry, onShown });
+          result.params.guiShownOutputLines = options.guiShownOutputLines;
           // Past HIDDEN_PANE_RELEASE_DELAY (60 s), so hidden panes have released before sampling.
           await sleep(options.guiHiddenSettleS * 1000);
           result.params.guiHiddenSettleS = options.guiHiddenSettleS;
@@ -1415,6 +1479,21 @@ async function main(argv = process.argv.slice(2)) {
     }
     for (const state of roles.values()) {
       if (state.entry.exited) throw new ProcessGoneError(`${state.entry.role} exited mid-run (${state.entry.exitCode})`);
+    }
+    // ---- --gui-show-check: a pane hidden through the window comes back whole -----------------
+    // Shows the first hidden tab again and asks the product's search for its first and last shown
+    // lines: both must be found once each, so the pane kept its whole scrollback while hidden.
+    if (options.guiShowCheck && qaBarrierDir && options.guiShownOutputLines > 0 && sessionIds.length > 2) {
+      const queries = [shownOutputLine(1), shownOutputLine(options.guiShownOutputLines)];
+      const receipt = await activateGuiTab({
+        dir: qaBarrierDir, runId, operationId: `${runId}-show-check`, index: 2, sessionIds,
+        guiEntry: roles.get('gui').entry, search: queries,
+      });
+      const found = queries.map((query) => receipt.search?.find((entry) => entry.query === query)?.totalMatches ?? 0);
+      result.params.guiShowCheck = { tab: 'perf-tab-2', search: receipt.search ?? null, elapsedMs: receipt.elapsedMs };
+      if (found.some((count) => count !== 1)) {
+        throw new UnverifiedError('GUI_SHOW_CHECK_FAILED', `shown-again pane search: ${JSON.stringify(receipt.search)}`);
+      }
     }
     // ---- the workload is still all there at the end of the window ----------------------------
     // Live processes are not enough: shells that died, PTYs that exited or panes the GUI closed

@@ -2065,10 +2065,13 @@ pub fn start_gui_boot_channel<R: tauri::Runtime>(
 /// the UI to activate the tab, then appends `activate-tab.receipt.jsonl` once that tab's pane
 /// owns a native surface for `backendSessionId` (its attach settled) or the deadline passed.
 /// Each operationId is serviced once.
+#[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
 const ACTIVATE_TAB_COMMAND: &str = "activate-tab";
 pub const ACTIVATE_TAB_EVENT: &str = "native_qa_activate_tab_request";
+#[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
 const ACTIVATE_TAB_ATTACH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
 
+#[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
 fn spawn_activate_tab_watcher<R: tauri::Runtime>(channel: Arc<QaBarrierChannel>, app: tauri::AppHandle<R>) {
     use tauri::{Emitter, Manager};
     let spawned = std::thread::Builder::new().name("ferryx-qa-activate-tab".to_string()).spawn(move || {
@@ -2093,7 +2096,19 @@ fn spawn_activate_tab_watcher<R: tauri::Runtime>(channel: Arc<QaBarrierChannel>,
                 if !emitted || started.elapsed() >= ACTIVATE_TAB_ATTACH_DEADLINE { break false; }
                 std::thread::sleep(std::time::Duration::from_millis(25));
             };
+            // Optional `search: [query]`: what the pane's search overlay finds once the tab is
+            // shown again, so a runner can prove a pane hidden past the release window kept its
+            // whole scrollback.
+            let search: Vec<Value> = request["search"].as_array().into_iter().flatten()
+                .filter_map(Value::as_str)
+                .map(|query| match crate::ipc::search_attached_native_terminal(&state, &backend, query, true) {
+                    Ok(found) => serde_json::json!({ "query": query, "totalMatches": found.total_matches,
+                        "rows": found.matches.iter().take(4).map(|hit| hit.row).collect::<Vec<_>>() }),
+                    Err(error) => serde_json::json!({ "query": query, "error": error.to_string() }),
+                })
+                .collect();
             let line = serde_json::json!({
+                "search": search,
                 "runId": channel.run_id(), "operationId": operation, "tabId": tab_id,
                 "backendSessionId": backend, "emitted": emitted, "attached": attached,
                 "elapsedMs": started.elapsed().as_millis() as u64,
