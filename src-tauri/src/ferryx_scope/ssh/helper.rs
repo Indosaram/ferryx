@@ -7,7 +7,9 @@ use std::{
     collections::{HashMap, VecDeque},
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
     sync::{Arc, Condvar, Mutex},
+    time::{Duration, Instant},
 };
 
 use crate::scoped_contracts::{Epoch, TargetRef};
@@ -24,11 +26,20 @@ pub mod agent_state;
 #[path = "reactor.rs"]
 pub(crate) mod reactor;
 
+#[cfg(unix)]
+#[path = "upgrade.rs"]
+pub(crate) mod upgrade;
+
 pub const MAX_FRAME: usize = 1024 * 1024;
 pub const RING_BYTES: usize = 512 * 1024;
 const MAX_COMPLETED_SPAWNS: usize = 1024;
 const EXITED_SESSION_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 const MAX_EXITED_SESSIONS: usize = 32;
+/// How long an exited session waits for its child to become reapable: a PTY reports EOF a
+/// moment before the kernel finishes the child's exit.
+const EXIT_SETTLE: Duration = Duration::from_millis(100);
+/// Default for how long a helper with no PTY and no connection stays up.
+pub(crate) const IDLE_EXIT_AFTER: Duration = Duration::from_secs(600);
 
 #[inline]
 fn base64_encoded_len(raw_len: usize) -> usize {
@@ -402,6 +413,9 @@ fn start_conpty_io(
 enum Handled {
     Done(Result<Value, String>),
     Park(Wait, Option<std::time::Instant>),
+    /// `upgrade`: the event loop re-executes the helper once every connection is idle.
+    #[cfg(unix)]
+    Upgrade(upgrade::UpgradeRequest),
 }
 
 /// A request that cannot be answered yet. Each variant holds what answering needs, so a
@@ -444,10 +458,194 @@ struct Session {
     pid: u32,
     cwd: PathBuf,
     dimensions: Mutex<(u16, u16)>,
+    /// A ConPTY is resized through its portable-pty master; on Unix `io.fd` is the master.
+    #[cfg(windows)]
     master: Mutex<Box<dyn portable_pty::MasterPty + Send>>,
-    child: Mutex<Box<dyn portable_pty::Child + Send + Sync>>,
+    child: Mutex<SessionChild>,
     output: Arc<(Mutex<Output>, Condvar)>,
     io: Arc<PtyIo>,
+}
+
+impl Session {
+    fn output_exited(&self) -> bool {
+        self.output.0.lock().map(|state| state.exited).unwrap_or(true)
+    }
+
+    /// The child's exit once it has been reaped; an exited session gets [`EXIT_SETTLE`] for
+    /// its child to become reapable.
+    fn exit_status(&self) -> Option<ChildExit> {
+        let exited = self.output_exited();
+        let mut child = self.child.lock().ok()?;
+        if !exited {
+            return child.try_exit().ok().flatten();
+        }
+        let deadline = Instant::now() + EXIT_SETTLE;
+        loop {
+            match child.try_exit() {
+                Ok(Some(exit)) => return Some(exit),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(2))
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// The child's exit if it has already been reaped or can be now, without waiting.
+    fn reaped(&self) -> Option<ChildExit> {
+        self.child.lock().ok()?.try_exit().ok().flatten()
+    }
+
+    /// A session counts against idle exit and `retire` until its PTY closed or its child ended.
+    fn live(&self) -> bool {
+        !self.output_exited() && self.reaped().is_none()
+    }
+}
+
+/// How a session's child ended, reported (as `exitCode` or `exitSignal`) once it was reaped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ChildExit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exit_signal: Option<i32>,
+}
+
+impl ChildExit {
+    #[cfg(unix)]
+    fn from_wait_status(status: libc::c_int) -> Self {
+        if libc::WIFSIGNALED(status) {
+            Self {
+                exit_code: None,
+                exit_signal: Some(libc::WTERMSIG(status)),
+            }
+        } else {
+            Self {
+                exit_code: Some(libc::WEXITSTATUS(status)),
+                exit_signal: None,
+            }
+        }
+    }
+
+    fn annotate(exit: Option<Self>, response: &mut Value) {
+        let Some(exit) = exit else {
+            return;
+        };
+        if let Some(code) = exit.exit_code {
+            response["exitCode"] = json!(code);
+        }
+        if let Some(signal) = exit.exit_signal {
+            response["exitSignal"] = json!(signal);
+        }
+    }
+}
+
+/// The process a session runs. On Unix it is tracked by PID alone, so a helper that re-executed
+/// itself in place still reaps, and reports the exit of, children its previous image spawned.
+struct SessionChild {
+    #[cfg(unix)]
+    pid: libc::pid_t,
+    #[cfg(windows)]
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    exit: Option<ChildExit>,
+}
+
+impl SessionChild {
+    /// Reaps the child if it has ended, without blocking.
+    fn try_exit(&mut self) -> std::io::Result<Option<ChildExit>> {
+        if self.exit.is_some() {
+            return Ok(self.exit);
+        }
+        #[cfg(unix)]
+        {
+            let mut status = 0;
+            // SAFETY: waitpid on this process's own child with a valid status pointer.
+            let reaped = unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) };
+            if reaped < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if reaped == self.pid {
+                self.exit = Some(ChildExit::from_wait_status(status));
+            }
+        }
+        #[cfg(windows)]
+        if let Some(status) = self.child.try_wait()? {
+            self.exit = Some(ChildExit {
+                exit_code: Some(status.exit_code() as i32),
+                exit_signal: None,
+            });
+        }
+        Ok(self.exit)
+    }
+
+    /// Ends the child and reaps it: `pty.stop`.
+    fn stop(&mut self) -> std::io::Result<()> {
+        if self.try_exit()?.is_some() {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            // portable-pty's order: SIGHUP, a short grace period, then SIGKILL.
+            // SAFETY: kill takes no pointers; `pid` is this process's unreaped child.
+            if unsafe { libc::kill(self.pid, libc::SIGHUP) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            for attempt in 0..5 {
+                if attempt > 0 {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if self.try_exit()?.is_some() {
+                    return Ok(());
+                }
+            }
+            // SAFETY: as above.
+            unsafe { libc::kill(self.pid, libc::SIGKILL) };
+            loop {
+                let mut status = 0;
+                // SAFETY: blocking waitpid on this process's own child.
+                let reaped = unsafe { libc::waitpid(self.pid, &mut status, 0) };
+                if reaped == self.pid {
+                    self.exit = Some(ChildExit::from_wait_status(status));
+                    return Ok(());
+                }
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            self.child.kill()?;
+            let status = self.child.wait()?;
+            self.exit = Some(ChildExit {
+                exit_code: Some(status.exit_code() as i32),
+                exit_signal: None,
+            });
+            Ok(())
+        }
+    }
+}
+
+/// Resizes a Unix PTY through its master, as portable-pty does.
+#[cfg(unix)]
+fn resize_master(fd: &std::os::fd::OwnedFd, cols: u16, rows: u16) -> Result<(), String> {
+    use std::os::fd::AsRawFd as _;
+    let size = libc::winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: TIOCSWINSZ reads one `winsize` from a valid pointer; the descriptor is open.
+    if unsafe { libc::ioctl(fd.as_raw_fd(), libc::TIOCSWINSZ as _, &size as *const _) } != 0 {
+        return Err(format!(
+            "failed to ioctl(TIOCSWINSZ): {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -540,8 +738,44 @@ pub struct Runtime {
     dag_streams: dag_stream::DagStreams,
     pub(crate) agent_state: Option<Arc<agent_state::AgentStateServer>>,
     reactor: Arc<reactor::Reactor>,
+    /// Set by `retire`: no new sessions, and the helper exits once its last PTY has ended.
+    retiring: AtomicBool,
+    /// How many times this process re-executed itself in place.
+    generation: u64,
+    /// How long the helper stays up with no PTY and no connection; `None` never exits.
+    idle_exit: Mutex<Option<Duration>>,
+    stop: (Mutex<Option<StopReason>>, Condvar),
+    /// The runtime roots this process serves, with the lock that makes each one its own.
+    roots: Mutex<Vec<HeldRoot>>,
     #[cfg(test)]
     spawn_hook: Mutex<Option<SpawnHook>>,
+}
+
+/// Why the event loop asked the helper to exit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StopReason {
+    /// No PTY and no connection for the idle-exit period.
+    Idle,
+    /// `retire` was requested and the last PTY ended.
+    Retired,
+}
+
+impl std::fmt::Display for StopReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            StopReason::Idle => "idle",
+            StopReason::Retired => "retired",
+        })
+    }
+}
+
+/// A runtime root served by this process: its `runtime.lock` is held for the life of the
+/// process (and across an in-place upgrade), and on Unix its listener is inherited by it.
+pub(crate) struct HeldRoot {
+    pub(crate) root: PathBuf,
+    pub(crate) lock: std::fs::File,
+    #[cfg(unix)]
+    pub(crate) listener_fd: std::os::fd::RawFd,
 }
 
 impl Drop for Runtime {
@@ -561,7 +795,6 @@ impl Runtime {
     }
 
     pub fn new(root: PathBuf, host: String, token: String) -> Result<Self, String> {
-        super::private_file(&root)?;
         let agent_state = match agent_state::AgentStateServer::bind() {
             Ok(server) => Some(Arc::new(server)),
             Err(err) => {
@@ -569,13 +802,35 @@ impl Runtime {
                 None
             }
         };
+        Self::assemble(
+            root,
+            host,
+            token,
+            uuid::Uuid::new_v4().to_string(),
+            Epoch(rand::random()),
+            agent_state,
+            0,
+        )
+    }
+
+    /// A runtime with the given identity and no sessions; `resume` restores the rest.
+    fn assemble(
+        root: PathBuf,
+        host: String,
+        token: String,
+        owner: String,
+        epoch: Epoch,
+        agent_state: Option<Arc<agent_state::AgentStateServer>>,
+        generation: u64,
+    ) -> Result<Self, String> {
+        super::private_file(&root)?;
         let reactor = reactor::Reactor::start(agent_state.clone())
             .map_err(|e| format!("REMOTE_RUNTIME_INVALID: helper event loop: {e}"))?;
         Ok(Self {
             root: root.canonicalize().map_err(|e| e.to_string())?,
             host,
-            owner: uuid::Uuid::new_v4().to_string(),
-            epoch: Epoch(rand::random()),
+            owner,
+            epoch,
             token,
             sessions: Mutex::new(HashMap::new()),
             projects: Mutex::new(HashMap::new()),
@@ -584,9 +839,75 @@ impl Runtime {
             dag_streams: dag_stream::DagStreams::with_wake(reactor.waker()),
             agent_state,
             reactor,
+            retiring: AtomicBool::new(false),
+            generation,
+            idle_exit: Mutex::new(None),
+            stop: (Mutex::new(None), Condvar::new()),
+            roots: Mutex::new(Vec::new()),
             #[cfg(test)]
             spawn_hook: Mutex::new(None),
         })
+    }
+
+    /// Exits the helper after `after` with no PTY and no connection; `None` never does.
+    pub(crate) fn set_idle_exit(&self, after: Option<Duration>) {
+        if let Ok(mut idle_exit) = self.idle_exit.lock() {
+            *idle_exit = after;
+        }
+        (self.reactor.waker())();
+    }
+
+    pub(crate) fn idle_exit(&self) -> Option<Duration> {
+        self.idle_exit.lock().ok().and_then(|idle_exit| *idle_exit)
+    }
+
+    pub(crate) fn retiring(&self) -> bool {
+        self.retiring.load(Ordering::SeqCst)
+    }
+
+    /// Sessions whose PTY is still open and whose child is still running.
+    pub(crate) fn live_sessions(&self) -> usize {
+        let sessions: Vec<Arc<Session>> = match self.sessions.lock() {
+            Ok(sessions) => sessions.values().cloned().collect(),
+            Err(_) => return 0,
+        };
+        sessions.iter().filter(|session| session.live()).count()
+    }
+
+    /// Keeps `root` (and its lock) as one this process serves.
+    pub(crate) fn hold_root(&self, held: HeldRoot) {
+        if let Ok(mut roots) = self.roots.lock() {
+            roots.push(held);
+        }
+    }
+
+    pub(crate) fn held_roots(&self) -> Vec<PathBuf> {
+        self.roots
+            .lock()
+            .map(|roots| roots.iter().map(|held| held.root.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// The event loop's decision that the helper should exit; the first reason stands.
+    pub(crate) fn request_stop(&self, reason: StopReason) {
+        let (lock, signal) = &self.stop;
+        if let Ok(mut stop) = lock.lock() {
+            stop.get_or_insert(reason);
+        }
+        signal.notify_all();
+    }
+
+    /// Blocks until the event loop asks the helper to exit, or `timeout` passes.
+    pub(crate) fn wait_for_stop(&self, timeout: Option<Duration>) -> Option<StopReason> {
+        let (lock, signal) = &self.stop;
+        let stop = lock.lock().ok()?;
+        match timeout {
+            None => signal.wait_while(stop, |stop| stop.is_none()).ok().and_then(|s| *s),
+            Some(timeout) => signal
+                .wait_timeout_while(stop, timeout, |stop| stop.is_none())
+                .ok()
+                .and_then(|(s, _)| *s),
+        }
     }
 
     /// Serves every connection `listener` accepts on the event loop.
@@ -691,6 +1012,17 @@ impl Runtime {
                         ticket,
                     },
                     None,
+                )
+            }
+            #[cfg(unix)]
+            "upgrade" => {
+                return upgrade::UpgradeRequest::parse(p)
+                    .map(|request| Some(Handled::Upgrade(request)))
+            }
+            #[cfg(not(unix))]
+            "upgrade" => {
+                return Err(
+                    "UNSUPPORTED: in-place upgrade needs exec; send retire instead".into(),
                 )
             }
             _ => return Ok(None),
@@ -803,6 +1135,10 @@ impl Runtime {
         };
         for session in evicted {
             self.reactor.forget_pty(&session.io.session_id);
+            if let Ok(mut child) = session.child.lock() {
+                // Reaps a child that ended, so evicted sessions leave no zombie behind.
+                let _ = child.try_exit();
+            }
             let (lock, _) = &*session.output;
             if let Ok(mut state) = lock.lock() {
                 state.chunks.clear();
@@ -838,6 +1174,12 @@ impl Runtime {
         if io.flush() {
             self.reactor.want_write(&io.session_id);
         }
+    }
+
+    /// Test seam: waits until some written input is queued behind a held session.
+    #[cfg(test)]
+    pub(crate) fn wait_input_pending_for_test(&self, io: &PtyIo, timeout: Duration) -> bool {
+        io.wait_input_pending(timeout)
     }
 
     #[cfg(test)]
@@ -936,6 +1278,9 @@ impl Runtime {
         if let Some(agent_state) = agent_state_json {
             response["agentState"] = agent_state;
         }
+        if exited {
+            ChildExit::annotate(session.exit_status(), &mut response);
+        }
 
         // Measure empty-chunks envelope once outside the lock (+40B slack for
         // u64 decimal cursor/afterSequence width) and bound chunks in O(N).
@@ -1007,8 +1352,16 @@ impl Runtime {
                     "epoch": self.epoch,
                     "os": std::env::consts::OS,
                     "arch": std::env::consts::ARCH,
-                    "helperVersion": super::process::HELPER_VERSION,
+                    "helperVersion": super::process::reported_version(),
+                    "pid": std::process::id(),
+                    "generation": self.generation,
                 }))
+            }
+            "retire" => {
+                // Sessions keep running; the event loop exits the helper once the last one ends.
+                self.retiring.store(true, Ordering::SeqCst);
+                (self.reactor.waker())();
+                Ok(json!({ "retiring": true, "liveSessions": self.live_sessions() }))
             }
             "project.register" => {
                 let id = text(p, "id")?;
@@ -1194,6 +1547,11 @@ impl Runtime {
                 }))
             }
             "pty.spawn" => {
+                if self.retiring() {
+                    return Err(
+                        "REMOTE_RETIRED: helper is retiring and accepts no new sessions".into(),
+                    );
+                }
                 self.prune_exited_sessions();
                 let client_req_id = p.get("clientRequestId").and_then(Value::as_str);
                 let mut reservation_guard = if let Some(req_id) = client_req_id {
@@ -1380,6 +1738,16 @@ impl Runtime {
                     backend_session_id: id.clone(),
                 };
 
+                // On Unix the PID alone tracks the child (see `SessionChild`), and `io.fd` is the
+                // master; portable-pty's handles are released here.
+                #[cfg(unix)]
+                let child = SessionChild {
+                    pid: pid as libc::pid_t,
+                    exit: None,
+                };
+                #[cfg(windows)]
+                let child = SessionChild { child, exit: None };
+
                 self.sessions.lock().map_err(|e| e.to_string())?.insert(
                     id,
                     Arc::new(Session {
@@ -1387,6 +1755,7 @@ impl Runtime {
                         pid,
                         cwd,
                         dimensions: Mutex::new((cols, rows)),
+                        #[cfg(windows)]
                         master: Mutex::new(pair.master),
                         child: Mutex::new(child),
                         output,
@@ -1426,15 +1795,19 @@ impl Runtime {
                         } else {
                             ("0".to_string(), false)
                         };
-                        Ok::<_, String>(json!({
-                            "target": s.target,
-                            "pid": s.pid,
-                            "cwd": s.cwd,
-                            "cols": cols,
-                            "rows": rows,
-                            "cursor": cursor,
-                            "exited": exited,
-                        }))
+                        Ok::<_, String>({
+                            let mut entry = json!({
+                                "target": s.target,
+                                "pid": s.pid,
+                                "cwd": s.cwd,
+                                "cols": cols,
+                                "rows": rows,
+                                "cursor": cursor,
+                                "exited": exited,
+                            });
+                            ChildExit::annotate(s.reaped(), &mut entry);
+                            entry
+                        })
                     })
                     .collect::<Result<_, _>>()?;
                 Ok(json!(list))
@@ -1445,18 +1818,23 @@ impl Runtime {
                 match op {
                     "pty.describe" => {
                         let (cols, rows) = *session.dimensions.lock().map_err(|e| e.to_string())?;
-                        let (lock, _) = &*session.output;
-                        let state = lock.lock().map_err(|e| e.to_string())?;
-                        let cursor = state.next.saturating_sub(1).to_string();
-                        Ok(json!({
+                        let (cursor, exited) = {
+                            let state = session.output.0.lock().map_err(|e| e.to_string())?;
+                            (state.next.saturating_sub(1).to_string(), state.exited)
+                        };
+                        let mut described = json!({
                             "target": target,
                             "pid": session.pid,
                             "cwd": session.cwd,
                             "cols": cols,
                             "rows": rows,
                             "cursor": cursor,
-                            "exited": state.exited,
-                        }))
+                            "exited": exited,
+                        });
+                        if exited {
+                            ChildExit::annotate(session.exit_status(), &mut described);
+                        }
+                        Ok(described)
                     }
                     "pty.write" => {
                         let ticket = session.io.enqueue(&write_payload(p)?)?;
@@ -1475,8 +1853,13 @@ impl Runtime {
                                 "INVALID_REQUEST: cols and rows must be between 1 and 65535".into(),
                             );
                         }
-                        let master = session.master.lock().map_err(|e| e.to_string())?;
-                        master
+                        #[cfg(unix)]
+                        resize_master(&session.io.fd, cols, rows)?;
+                        #[cfg(windows)]
+                        session
+                            .master
+                            .lock()
+                            .map_err(|e| e.to_string())?
                             .resize(PtySize {
                                 rows,
                                 cols,
@@ -1488,17 +1871,12 @@ impl Runtime {
                         Ok(json!({ "cols": cols, "rows": rows }))
                     }
                     "pty.stop" => {
-                        {
-                            let mut child = session.child.lock().map_err(|e| e.to_string())?;
-                            if child
-                                .try_wait()
-                                .map_err(|e| e.to_string())?
-                                .is_none()
-                            {
-                                child.kill().map_err(|e| e.to_string())?;
-                                child.wait().map_err(|e| e.to_string())?;
-                            }
-                        }
+                        session
+                            .child
+                            .lock()
+                            .map_err(|e| e.to_string())?
+                            .stop()
+                            .map_err(|e| e.to_string())?;
                         {
                             let (lock, signal) = &*session.output;
                             if let Ok(mut state) = lock.lock() {

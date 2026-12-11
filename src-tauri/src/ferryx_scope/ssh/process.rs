@@ -1,7 +1,7 @@
 //! Blocking portable stdio adapter. Call via spawn_blocking from async application code.
 #[cfg(test)]
 use super::helper::Request;
-use super::helper::{read_frame, write_frame, Runtime};
+use super::helper::{read_frame, write_frame, HeldRoot, Runtime, IDLE_EXIT_AFTER};
 use serde_json::{json, Value};
 #[cfg(any(target_os = "linux", test))]
 use std::ffi::OsString;
@@ -34,6 +34,16 @@ pub const AGENT_HOOK_CAPABILITY: &str = "agentHookV1";
 
 /// The single capability that depends on a runtime binding rather than the build.
 pub const CONDITIONAL_AGENT_STATE: &str = "agentStateV1";
+
+/// The version this helper reports over the wire. Tests run a helper process as an older
+/// generation by overriding it.
+pub(crate) fn reported_version() -> std::borrow::Cow<'static, str> {
+    #[cfg(test)]
+    if let Ok(version) = std::env::var("FERRYX_SSH_HELPER_TEST_VERSION") {
+        return version.into();
+    }
+    HELPER_VERSION.into()
+}
 
 /// Machine-readable capability advertisement shared by both stdio adapters.
 pub fn capabilities_report() -> String {
@@ -180,7 +190,25 @@ struct BoundRuntime {
     _lock: std::fs::File,
 }
 
+/// A runtime root this process now owns: its lock is held and its endpoint published.
+struct BoundRoot {
+    root: PathBuf,
+    listener: Listener,
+    lock: std::fs::File,
+}
+
 fn bind_runtime(root: &Path, host: String) -> Result<BoundRuntime, String> {
+    let token = format!("{}{}", uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let bound = bind_root(root, &token)?;
+    let runtime = Arc::new(Runtime::new(bound.root, host, token)?);
+    Ok(BoundRuntime {
+        listener: bound.listener,
+        runtime,
+        _lock: bound.lock,
+    })
+}
+
+fn bind_root(root: &Path, token: &str) -> Result<BoundRoot, String> {
     if !root.try_exists().map_err(|e| e.to_string())? {
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true);
@@ -233,8 +261,6 @@ fn bind_runtime(root: &Path, host: String) -> Result<BoundRuntime, String> {
             return Err("REMOTE_RUNTIME_CONFLICT: existing helper is still listening".into());
         }
     }
-    let token = format!("{}{}", uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
-    let runtime = Arc::new(Runtime::new(root.clone(), host, token.clone())?);
     #[cfg(unix)]
     let (listener, address) = {
         let socket = root.join("helper.sock");
@@ -277,7 +303,7 @@ fn bind_runtime(root: &Path, host: String) -> Result<BoundRuntime, String> {
         file.write_all(
             &serde_json::to_vec(&Endpoint {
                 address,
-                token,
+                token: token.to_string(),
                 pid: Some(std::process::id()),
             })
             .map_err(|e| e.to_string())?,
@@ -295,79 +321,116 @@ fn bind_runtime(root: &Path, host: String) -> Result<BoundRuntime, String> {
         let _ = std::fs::remove_file(&staged);
     }
     publication?;
-    Ok(BoundRuntime {
+    Ok(BoundRoot {
+        root,
         listener,
-        runtime,
-        _lock: lock,
+        lock,
     })
 }
 
-pub fn is_live(root: &Path, expected_host: &str) -> bool {
-    let Ok(ep) = endpoint(root) else {
-        return false;
-    };
-    #[cfg(unix)]
-    let mut stream = {
-        use std::os::unix::fs::FileTypeExt;
-        if !validate_private(Path::new(&ep.address))
-            .map(|m| m.file_type().is_socket())
-            .unwrap_or(false)
-        {
-            return false;
-        }
-        let Ok(s) = std::os::unix::net::UnixStream::connect(&ep.address) else {
-            return false;
-        };
-        let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(500)));
-        let _ = s.set_write_timeout(Some(std::time::Duration::from_millis(500)));
-        s
-    };
-    #[cfg(not(unix))]
-    let mut stream = {
-        let Ok(address) = ep.address.parse::<std::net::SocketAddr>() else {
-            return false;
-        };
-        if !address.ip().is_loopback() {
-            return false;
-        }
-        let Ok(s) =
-            std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(500))
-        else {
-            return false;
-        };
-        let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(500)));
-        let _ = s.set_write_timeout(Some(std::time::Duration::from_millis(500)));
-        s
-    };
-
-    let handshake_req = json!({
-        "protocol": 1,
-        "token": ep.token,
-        "op": "handshake",
-        "params": {}
-    });
-    if write_frame(&mut stream, &handshake_req).is_err() {
-        return false;
-    }
-    let Ok(Some(resp)) = read_frame(&mut stream) else {
-        return false;
-    };
-    let is_ok = resp.get("ok").and_then(Value::as_bool) == Some(true);
-    let proto_match = resp
-        .get("data")
-        .and_then(|d| d.get("protocol"))
-        .and_then(Value::as_u64)
-        == Some(1);
-    let host_match = resp
-        .get("data")
-        .and_then(|d| d.get("hostId"))
-        .and_then(Value::as_str)
-        == Some(expected_host);
-    is_ok && proto_match && host_match
+/// The socket a client uses to reach the helper at `address`, with `timeout` on every read
+/// and write.
+fn connect_endpoint(address: &str, timeout: Duration) -> Result<HelperIpc, String> {
+    let stream = connect_helper_ipc(address)?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .and_then(|_| stream.set_write_timeout(Some(timeout)))
+        .map_err(|e| e.to_string())?;
+    Ok(stream)
 }
 
-pub fn daemon(root: PathBuf, host: String) -> Result<(), String> {
-    let descriptor_limit = crate::fd_limit::raise_file_descriptor_limit();
+/// Sends one authenticated request to the helper serving `root` and returns its `data`.
+fn call(root: &Path, op: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+    let ep = endpoint(root)?;
+    let mut stream = connect_endpoint(&ep.address, timeout)?;
+    write_frame(
+        &mut stream,
+        &json!({ "protocol": 1, "token": ep.token, "op": op, "params": params }),
+    )?;
+    let response = read_frame(&mut stream)?
+        .ok_or("REMOTE_UNAVAILABLE: helper closed the connection")?;
+    if response.get("ok").and_then(Value::as_bool) == Some(true) {
+        Ok(response.get("data").cloned().unwrap_or(Value::Null))
+    } else {
+        Err(response
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("PROTOCOL_ERROR: malformed helper response")
+            .to_string())
+    }
+}
+
+pub fn is_live(root: &Path, expected_host: &str) -> bool {
+    call(root, "handshake", json!({}), Duration::from_millis(500)).is_ok_and(|data| {
+        data.get("protocol").and_then(Value::as_u64) == Some(1)
+            && data.get("hostId").and_then(Value::as_str) == Some(expected_host)
+    })
+}
+
+/// How long a helper with no PTY and no connection stays up: [`IDLE_EXIT_AFTER`], or
+/// `FERRYX_HELPER_IDLE_EXIT_SECS` seconds (`0` never exits).
+fn idle_exit_after() -> Option<Duration> {
+    match std::env::var("FERRYX_HELPER_IDLE_EXIT_SECS")
+        .ok()
+        .and_then(|secs| secs.trim().parse::<u64>().ok())
+    {
+        Some(0) => None,
+        Some(secs) => Some(Duration::from_secs(secs)),
+        None => Some(IDLE_EXIT_AFTER),
+    }
+}
+
+fn journal_panics(journal: &LifecycleJournal) {
+    let panic_journal = journal.clone();
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        panic_journal.record(&format!("panic: {info}"));
+        default_hook(info);
+    }));
+}
+
+fn listen_journaled(runtime: &Arc<Runtime>, listener: Listener, journal: &LifecycleJournal) {
+    let journal = journal.clone();
+    runtime.listen(listener, Box::new(move |event: &str| journal.record(event)));
+}
+
+/// Removes the socket and `endpoint.json` of every root this process published, so the next
+/// `start` spawns a fresh helper instead of probing one that is gone.
+fn unpublish(runtime: &Runtime) {
+    for root in runtime.held_roots() {
+        if endpoint(&root).ok().and_then(|ep| ep.pid) != Some(std::process::id()) {
+            continue;
+        }
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(root.join("helper.sock"));
+        let _ = std::fs::remove_file(root.join("endpoint.json"));
+    }
+}
+
+/// Serves until the event loop asks the helper to exit (idle, or retired with no PTY left),
+/// then leaves no endpoint behind and exits.
+fn serve_until_stopped(runtime: Arc<Runtime>, journal: LifecycleJournal) -> Result<(), String> {
+    super::hygiene::start();
+    let reason = runtime
+        .wait_for_stop(None)
+        .ok_or("REMOTE_RUNTIME_INVALID: helper lifecycle lock poisoned")?;
+    unpublish(&runtime);
+    journal.record(&format!("exit: {reason} pid={}", std::process::id()));
+    std::process::exit(0);
+}
+
+pub fn daemon(root: PathBuf, host: String, resume: Option<PathBuf>) -> Result<(), String> {
+    let descriptor_limit = crate::fd_limit::raise_file_descriptor_limit()
+        .map_or_else(|| "unknown".to_string(), |limit| limit.to_string());
+    if let Some(state) = resume {
+        #[cfg(unix)]
+        return resume_daemon(root, &state, &descriptor_limit);
+        #[cfg(not(unix))]
+        return Err(format!(
+            "UNSUPPORTED: {} cannot be resumed: in-place upgrade needs exec",
+            state.display()
+        ));
+    }
     let previous_pid = endpoint(&root).ok().and_then(|previous| previous.pid);
     let bound = bind_runtime(&root, host)?;
     let journal = LifecycleJournal::open(&root);
@@ -377,31 +440,77 @@ pub fn daemon(root: PathBuf, host: String) -> Result<(), String> {
         journal.record(&format!("previous helper pid={pid} is gone"));
     }
     journal.record(&format!(
-        "start pid={} nofile={}",
-        std::process::id(),
-        descriptor_limit.map_or_else(|| "unknown".to_string(), |limit| limit.to_string())
+        "start pid={} nofile={descriptor_limit}",
+        std::process::id()
     ));
-    let panic_journal = journal.clone();
-    let default_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        panic_journal.record(&format!("panic: {info}"));
-        default_hook(info);
-    }));
+    journal_panics(&journal);
     println!("{}", json!({"event":"ready","protocol":1}));
     std::io::stdout().flush().map_err(|e| e.to_string())?;
-    super::hygiene::start();
     let BoundRuntime {
         listener,
         runtime,
         _lock: lock,
     } = bound;
-    runtime.listen(listener, Box::new(move |event: &str| journal.record(event)));
-    // The event loop serves everything from here; this thread only keeps the runtime and its
-    // lock alive for the life of the process.
-    let _held = (runtime, lock);
-    loop {
-        std::thread::park();
+    runtime.set_idle_exit(idle_exit_after());
+    runtime.hold_root(HeldRoot {
+        root: runtime.root().to_path_buf(),
+        lock,
+        #[cfg(unix)]
+        listener_fd: std::os::fd::AsRawFd::as_raw_fd(&listener),
+    });
+    listen_journaled(&runtime, listener, &journal);
+    serve_until_stopped(runtime, journal)
+}
+
+/// `daemon --resume-state`: this process just re-executed itself in place. Re-adopts every
+/// session and root from the state file, also serves `root` (the current version's root) when
+/// it can, and answers the connection that asked for the upgrade.
+#[cfg(unix)]
+fn resume_daemon(root: PathBuf, state: &Path, descriptor_limit: &str) -> Result<(), String> {
+    let bytes = validate_private(state)
+        .and_then(|meta| {
+            if meta.is_file() {
+                std::fs::read(state).map_err(|e| e.to_string())
+            } else {
+                Err("FORBIDDEN: resume state must be a regular file".into())
+            }
+        })
+        .map_err(|e| format!("REMOTE_RUNTIME_INVALID: resume state: {e}"))?;
+    let _ = std::fs::remove_file(state);
+    let resumed = super::helper::upgrade::resume(&bytes)?;
+    let runtime = resumed.runtime;
+    let primary = runtime.root().to_path_buf();
+    let journal = LifecycleJournal::open(&primary);
+    journal.record(&format!(
+        "resumed in place pid={} version={HELPER_VERSION} generation={} nofile={descriptor_limit}",
+        std::process::id(),
+        runtime.generation_count(),
+    ));
+    journal_panics(&journal);
+    for listener in resumed.listeners {
+        listen_journaled(&runtime, listener, &journal);
     }
+    let current = root.canonicalize().unwrap_or_else(|_| root.clone());
+    if !runtime.held_roots().contains(&current) {
+        match bind_root(&root, runtime.token()) {
+            Ok(bound) => {
+                runtime.hold_root(HeldRoot {
+                    root: bound.root.clone(),
+                    lock: bound.lock,
+                    listener_fd: std::os::fd::AsRawFd::as_raw_fd(&bound.listener),
+                });
+                journal.record(&format!("also serving {}", bound.root.display()));
+                listen_journaled(&runtime, bound.listener, &journal);
+            }
+            Err(error) => journal.record(&format!(
+                "current root {} not served: {error}",
+                root.display()
+            )),
+        }
+    }
+    runtime.set_idle_exit(idle_exit_after());
+    runtime.answer_upgrade(resumed.requester)?;
+    serve_until_stopped(runtime, journal)
 }
 
 /// Append-only record of why this runtime's helper started and stopped, kept next to
@@ -461,7 +570,7 @@ impl LifecycleJournal {
     }
 }
 
-pub fn start(root: PathBuf, host: String) -> Result<(), String> {
+pub fn start(root: PathBuf, host: String, upgrade_older: bool) -> Result<(), String> {
     if root.symlink_metadata().is_ok() {
         if !validate_private(&root)?.is_dir() {
             return Err("FORBIDDEN: helper root must be a private directory".into());
@@ -481,6 +590,12 @@ pub fn start(root: PathBuf, host: String) -> Result<(), String> {
     let root = root.canonicalize().map_err(|e| e.to_string())?;
 
     if is_live(&root, &host) {
+        println!("{}", json!({"event":"ready","protocol":1}));
+        std::io::stdout().flush().map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+
+    if upgrade_older && replace_older_helpers(&root, &host) {
         println!("{}", json!({"event":"ready","protocol":1}));
         std::io::stdout().flush().map_err(|e| e.to_string())?;
         return Ok(());
@@ -579,6 +694,86 @@ pub fn start(root: PathBuf, host: String) -> Result<(), String> {
             }
         }
     }
+}
+
+/// Numeric `year.build.patch` of a helper version, for ordering helper generations.
+fn calver(version: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = version.split('.').map(|part| part.parse::<u64>().ok());
+    Some((parts.next()??, parts.next()??, parts.next()??))
+}
+
+/// How long `start` waits for an older helper to finish an in-place upgrade: the helper's own
+/// wait for idle connections plus the re-exec.
+#[cfg(unix)]
+const UPGRADE_CALL_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Live helpers of older versions for this host. Every version keeps its runtime roots side by
+/// side (`<versions>/<tag>/<name>`), so they are this root's namesakes one level up; the newest
+/// comes first.
+fn older_live_helpers(root: &Path, host: &str) -> Vec<PathBuf> {
+    let (Some(name), Some(versions), Some(current)) = (
+        root.file_name(),
+        root.parent().and_then(Path::parent),
+        calver(HELPER_VERSION),
+    ) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(versions) else {
+        return Vec::new();
+    };
+    let mut older: Vec<((u64, u64, u64), PathBuf)> = entries
+        .flatten()
+        .map(|entry| entry.path().join(name))
+        .filter(|candidate| candidate != root && candidate.join("endpoint.json").is_file())
+        .filter_map(|candidate| {
+            let handshake =
+                call(&candidate, "handshake", json!({}), Duration::from_millis(500)).ok()?;
+            if handshake.get("hostId").and_then(Value::as_str) != Some(host) {
+                return None;
+            }
+            let version = calver(handshake.get("helperVersion")?.as_str()?)?;
+            (version < current).then_some((version, candidate))
+        })
+        .collect();
+    older.sort_by(|a, b| b.0.cmp(&a.0));
+    older.into_iter().map(|(_, candidate)| candidate).collect()
+}
+
+/// Retires every older live helper of this host instead of leaving it running beside the new
+/// one. On Unix each re-executes itself in place as this binary (sessions, PIDs and sockets
+/// intact) and the first one also takes over `root`; on Windows, which has no exec, each gets
+/// `retire` and exits once its sessions end. True when `root` is now served.
+fn replace_older_helpers(root: &Path, host: &str) -> bool {
+    let older = older_live_helpers(root, host);
+    if older.is_empty() {
+        return false;
+    }
+    #[cfg(unix)]
+    let binary = match std::env::current_exe() {
+        Ok(binary) => binary,
+        Err(error) => {
+            eprintln!("SSH_HELPER_UPGRADE_FAILED: {error}");
+            return false;
+        }
+    };
+    for candidate in older {
+        #[cfg(unix)]
+        let outcome = call(
+            &candidate,
+            "upgrade",
+            json!({ "binary": binary, "root": root }),
+            UPGRADE_CALL_TIMEOUT,
+        );
+        #[cfg(windows)]
+        let outcome = call(&candidate, "retire", json!({}), Duration::from_secs(5));
+        match outcome {
+            Ok(data) => eprintln!("SSH_HELPER_REPLACED: {}: {data}", candidate.display()),
+            Err(error) => {
+                eprintln!("SSH_HELPER_REPLACE_FAILED: {}: {error}", candidate.display())
+            }
+        }
+    }
+    is_live(root, host)
 }
 
 #[cfg(any(not(windows), test))]
@@ -1051,6 +1246,12 @@ pub fn run(args: impl IntoIterator<Item = String>) -> Result<(), String> {
         println!("{}", capabilities_report());
         return Ok(());
     }
+    // The preflight an older helper runs before it re-executes itself as this binary.
+    #[cfg(unix)]
+    if args.iter().any(|arg| arg == "--resume-state-format") {
+        println!("{}", super::helper::upgrade::STATE_FORMAT);
+        return Ok(());
+    }
     let flag = |name: &str| {
         args.windows(2)
             .find(|pair| pair[0] == name)
@@ -1061,8 +1262,16 @@ pub fn run(args: impl IntoIterator<Item = String>) -> Result<(), String> {
         .map(PathBuf::from)
         .ok_or("REMOTE_RUNTIME_MISSING: configure FERRYX_REMOTE_ROOT or --root")?;
     match args.first().map(String::as_str) {
-        Some("start") => start(root,flag("--host-id").ok_or("INVALID_REQUEST: --host-id required")?),
-        Some("daemon") => daemon(root,flag("--host-id").ok_or("INVALID_REQUEST: --host-id required")?),
+        Some("start") => start(
+            root,
+            flag("--host-id").ok_or("INVALID_REQUEST: --host-id required")?,
+            args.iter().any(|arg| arg == "--upgrade-older"),
+        ),
+        Some("daemon") => daemon(
+            root,
+            flag("--host-id").ok_or("INVALID_REQUEST: --host-id required")?,
+            flag("--resume-state").map(PathBuf::from),
+        ),
         Some("bridge") if args.iter().any(|arg|arg=="--mux") => mux::bridge_mux(&root,std::io::stdin(),std::io::stdout()),
         Some("bridge") if args.iter().any(|arg|arg=="--stdio") => bridge(&root,std::io::stdin(),std::io::stdout()),
         _ => Err("Usage: ferryx-remote-helper start|daemon --root <private-root> --host-id <id> | bridge --stdio|--mux [--root <private-root>]".into()),
@@ -1090,3 +1299,7 @@ use super::helper::reactor::AcceptBackoff;
 #[cfg(test)]
 #[path = "helper_service_tests.rs"]
 mod helper_service_tests;
+
+#[cfg(test)]
+#[path = "lifecycle_tests.rs"]
+mod lifecycle_tests;

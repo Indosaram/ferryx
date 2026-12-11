@@ -1528,3 +1528,51 @@ fn windows_upload_script_grants_acl_via_sid_with_domain_and_username_fallback() 
         "script must maintain legacy username fallback"
     );
 }
+
+/// The GUI starts the bundled helper with `--upgrade-older`, so a live helper of an older version
+/// is replaced (in place on Unix, retired on Windows) instead of left running beside it.
+#[cfg(unix)]
+#[test]
+fn ssh_helper_setup_start_asks_the_helper_to_replace_older_generations() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("ferryx-remote-helper");
+    std::fs::write(&exe, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let root = dir.path().join("r").join("2026.1.2").join("digest");
+    let location = HelperLocation {
+        executable: exe.to_string_lossy().into_owned(),
+        root: root.to_string_lossy().into_owned(),
+    };
+
+    let script = start_script(&sample_host("host-a"), &sample_posix_env("/home/u"), &location);
+    let output = Command::new("sh").arg("-c").arg(&script).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let argv: Vec<String> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        argv,
+        [
+            "start",
+            "--root",
+            location.root.as_str(),
+            "--host-id",
+            "host-a",
+            "--upgrade-older",
+        ]
+    );
+}
+
+#[test]
+fn ssh_helper_setup_windows_start_asks_the_helper_to_replace_older_generations() {
+    let location = qualified_location(&sample_host("host-w"), &sample_windows_env("C:\\Users\\u"), "2026.1.2")
+        .unwrap();
+    let script = start_script(&sample_host("host-w"), &sample_windows_env("C:\\Users\\u"), &location);
+    assert!(
+        script.contains("& $exe start --root $root --host-id $hostId --upgrade-older"),
+        "{script}"
+    );
+}
