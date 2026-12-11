@@ -10826,10 +10826,15 @@ impl DaemonServer {
                 }
                 Ok(DaemonRequest::SubscribeGrid { session_id, cols, rows }) => {
                     if !is_local {
-                        daemon_error("Grid subscription requires local owner socket".into())
+                        daemon_error("Grid subscription requires local owner socket")
                     } else {
                         let hub = self.terminal_service.output_hub();
                         let Some(mut output) = hub.subscribe_grid_updates(&session_id) else {
+                            if let Ok(mut json) = serde_json::to_vec(&daemon_error("Session not found")) {
+                                json.push(b'\n');
+                                let _ = write_half.write_all(&json).await;
+                                let _ = write_half.flush().await;
+                            }
                             return;
                         };
                         let mut subscriber = crate::remote::mirror::GridSubscriber::new(cols, rows);
