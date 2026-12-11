@@ -433,6 +433,7 @@ pub fn daemon(root: PathBuf, host: String, resume: Option<PathBuf>) -> Result<()
     }
     let previous_pid = endpoint(&root).ok().and_then(|previous| previous.pid);
     let bound = bind_runtime(&root, host)?;
+    remove_stale_resume_states(bound.runtime.root());
     let journal = LifecycleJournal::open(&root);
     if let Some(pid) = previous_pid.filter(|pid| *pid != std::process::id()) {
         // Anything the previous helper could report (accept failures, a panic) is already above
@@ -476,8 +477,15 @@ fn resume_daemon(root: PathBuf, state: &Path, descriptor_limit: &str) -> Result<
             }
         })
         .map_err(|e| format!("REMOTE_RUNTIME_INVALID: resume state: {e}"))?;
+    let resumed = match super::helper::upgrade::resume(&bytes) {
+        Ok(resumed) => resumed,
+        Err(error) => {
+            let fallback = super::helper::upgrade::fall_back(&bytes, state, &root);
+            let _ = std::fs::remove_file(state);
+            return Err(format!("{error}; falling back failed: {fallback}"));
+        }
+    };
     let _ = std::fs::remove_file(state);
-    let resumed = super::helper::upgrade::resume(&bytes)?;
     let runtime = resumed.runtime;
     let primary = runtime.root().to_path_buf();
     let journal = LifecycleJournal::open(&primary);
@@ -509,8 +517,27 @@ fn resume_daemon(root: PathBuf, state: &Path, descriptor_limit: &str) -> Result<
         }
     }
     runtime.set_idle_exit(idle_exit_after());
+    remove_stale_resume_states(&primary);
+    for (stream, mux) in resumed.clients {
+        runtime.adopt_carried(stream, mux);
+    }
     runtime.answer_upgrade(resumed.requester)?;
     serve_until_stopped(runtime, journal)
+}
+
+/// Deletes resume state an earlier upgrade left behind (it crashed between writing and reading
+/// it). Only the holder of `runtime.lock` calls this, so no live upgrade owns these files.
+fn remove_stale_resume_states(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("resume-") && name.ends_with(".json") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Append-only record of why this runtime's helper started and stopped, kept next to

@@ -574,3 +574,116 @@ fn ssh_helper_upgrade_in_place_keeps_pid_children_bytes_and_exit_codes() {
         assert!(!root.join("helper.sock").exists(), "{}", root.display());
     }
 }
+
+/// Waits, up to `limit`, for the helper's lifecycle journal under `root` to contain `line`.
+#[cfg(unix)]
+fn journal_contains(root: &Path, line: &str, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    while Instant::now() < deadline {
+        let journal = std::fs::read_to_string(root.join(LIFECYCLE_JOURNAL)).unwrap_or_default();
+        if journal.contains(line) {
+            return true;
+        }
+        std::thread::yield_now();
+    }
+    false
+}
+
+/// A request that arrives while an upgrade waits for idle connections is served, the upgrade
+/// waits for it, and every idle client connection (here one with a half-sent request) is carried
+/// across the exec and keeps working in the new image.
+#[cfg(unix)]
+#[test]
+fn ssh_helper_upgrade_serves_requests_arriving_while_it_waits_and_keeps_every_connection() {
+    let base = private_tempdir();
+    let project = tempfile::tempdir().unwrap();
+    let old_root = base.path().join("r").join("2026.1.1").join("host");
+    let new_root = base.path().join("r").join("2026.1.2").join("host");
+    let old_root_arg = old_root.to_string_lossy().into_owned();
+    let helper = HelperProcess::start(
+        &["daemon", "--root", &old_root_arg, "--host-id", HOST],
+        base.path().join("helper.log"),
+        &[("FERRYX_SSH_HELPER_TEST_VERSION", "2026.1.1")],
+    );
+    let ready = wait_for_spawned_helper(
+        &old_root,
+        HOST,
+        Instant::now() + Duration::from_secs(30),
+        || helper.exited.try_recv().ok().map(|status| format!("helper exited {status}")),
+    );
+    assert!(matches!(ready, SpawnWait::Ready), "{}", helper.log());
+    let old_root = old_root.canonicalize().unwrap();
+    std::fs::create_dir_all(new_root.parent().unwrap()).unwrap();
+    register(&old_root, project.path());
+    let target = spawn(&old_root, json!({ "program": "/bin/sh" })).unwrap()["target"].clone();
+    let ep = endpoint(&old_root).unwrap();
+
+    // A connection stuck inside a frame keeps the upgrade waiting.
+    let mut partial = connect_endpoint(&ep.address, Duration::from_secs(60)).unwrap();
+    let mut frame = Vec::new();
+    write_frame(
+        &mut frame,
+        &json!({ "protocol": 1, "token": ep.token, "op": "handshake", "params": {} }),
+    )
+    .unwrap();
+    let (head, tail) = frame.split_at(frame.len() / 2);
+    partial.write_all(head).unwrap();
+    // An idle connection that sends its request only after the upgrade.
+    let mut idle = connect_endpoint(&ep.address, Duration::from_secs(60)).unwrap();
+    write_frame(
+        &mut idle,
+        &json!({ "protocol": 1, "token": ep.token, "op": "handshake", "params": {} }),
+    )
+    .unwrap();
+    assert_eq!(read_frame(&mut idle).unwrap().unwrap()["data"]["generation"], 0);
+
+    let root = old_root.clone();
+    let binary = next_generation_binary(base.path());
+    let next = new_root.clone();
+    let upgrade =
+        std::thread::spawn(move || request(&root, "upgrade", json!({ "binary": binary, "root": next })));
+    assert!(
+        journal_contains(&old_root, "upgrade requested", Duration::from_secs(30)),
+        "{}",
+        helper.log()
+    );
+
+    let late = request(
+        &old_root,
+        "pty.write",
+        json!({ "target": target, "text": "echo MARK''ER\n" }),
+    )
+    .unwrap_or_else(|error| panic!("request during the upgrade wait was dropped: {error}"));
+    assert_eq!(late["accepted"], true, "{late}");
+    Reader::new(&target).until(&old_root, |text, _| {
+        text.split('\n').any(|line| line.trim_end_matches('\r') == "MARKER")
+    });
+
+    partial.write_all(tail).unwrap();
+    let answered = read_frame(&mut partial).unwrap().expect("half-sent request lost");
+    assert_eq!(answered["ok"], true, "{answered}");
+    let upgraded = upgrade
+        .join()
+        .unwrap()
+        .unwrap_or_else(|error| panic!("{error}\n{}", helper.log()));
+    assert_eq!(upgraded["generation"], 1, "{upgraded}");
+
+    for connection in [&mut idle, &mut partial] {
+        write_frame(
+            connection,
+            &json!({ "protocol": 1, "token": ep.token, "op": "handshake", "params": {} }),
+        )
+        .unwrap();
+        let reply = read_frame(connection)
+            .unwrap()
+            .expect("connection was not carried across the upgrade");
+        assert_eq!(reply["data"]["generation"], 1, "{reply}");
+        assert_eq!(reply["data"]["pid"], helper.pid);
+    }
+    let leftovers: Vec<_> = std::fs::read_dir(&old_root)
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("resume-"))
+        .collect();
+    assert!(leftovers.is_empty(), "resume state left behind: {leftovers:?}");
+}

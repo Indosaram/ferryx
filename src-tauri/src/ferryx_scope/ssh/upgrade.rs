@@ -118,9 +118,23 @@ struct ResumeState {
     roots: Vec<ResumeRoot>,
     agent_listener_fd: Option<RawFd>,
     requester_fd: RawFd,
+    /// Every other idle client connection, restored as a connection in the new image.
+    #[serde(default)]
+    clients: Vec<ResumeClient>,
+    /// The binary of the image that wrote this state, re-executed if the new one cannot resume.
+    #[serde(default)]
+    previous_binary: Option<PathBuf>,
     projects: Vec<(String, PathBuf)>,
     spawns: Vec<ResumeSpawn>,
     sessions: Vec<ResumeSession>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ResumeClient {
+    pub(crate) fd: RawFd,
+    /// A connection attached as a mux bridge: its token and open channel ids.
+    pub(crate) mux: Option<(String, Vec<u32>)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -174,6 +188,7 @@ fn capture(
     runtime: &Runtime,
     requester_fd: RawFd,
     agent_listener_fd: Option<RawFd>,
+    clients: Vec<ResumeClient>,
 ) -> Result<ResumeState, String> {
     let tokens: HashMap<String, String> = runtime
         .agent_state
@@ -246,6 +261,8 @@ fn capture(
         roots,
         agent_listener_fd,
         requester_fd,
+        clients,
+        previous_binary: std::env::current_exe().ok(),
         projects: lock(&runtime.projects)?
             .iter()
             .map(|(id, path)| (id.clone(), path.clone()))
@@ -286,8 +303,9 @@ pub(crate) fn exec(
     request: &UpgradeRequest,
     requester_fd: RawFd,
     agent_listener_fd: Option<RawFd>,
+    clients: Vec<ResumeClient>,
 ) -> String {
-    let state = match capture(runtime, requester_fd, agent_listener_fd) {
+    let state = match capture(runtime, requester_fd, agent_listener_fd, clients) {
         Ok(state) => state,
         Err(error) => return error,
     };
@@ -297,6 +315,7 @@ pub(crate) fn exec(
     let target_root = request.root.clone().unwrap_or_else(|| primary.clone());
     let mut inherited: Vec<RawFd> = vec![state.requester_fd];
     inherited.extend(state.agent_listener_fd);
+    inherited.extend(state.clients.iter().map(|client| client.fd));
     for held in &state.roots {
         inherited.extend([held.listener_fd, held.lock_fd]);
     }
@@ -334,6 +353,7 @@ pub(crate) fn exec(
             c_string(path.as_os_str())?,
         ])
     })();
+    let fork = super::super::hygiene::FORK_GUARD.lock();
     let error = match argv {
         Err(error) => error,
         Ok(argv) => {
@@ -360,6 +380,7 @@ pub(crate) fn exec(
     for fd in &inherited {
         let _ = set_cloexec(*fd, true);
     }
+    drop(fork);
     let _ = std::fs::remove_file(&path);
     error
 }
@@ -375,6 +396,14 @@ impl Runtime {
 
     /// Answers the connection that asked for this upgrade from the new image, then serves it
     /// like any other.
+    pub(crate) fn adopt_carried(
+        self: &Arc<Self>,
+        stream: reactor::IpcStream,
+        mux: Option<(String, Vec<u32>)>,
+    ) {
+        self.reactor.adopt_carried(stream, Arc::downgrade(self), mux);
+    }
+
     pub(crate) fn answer_upgrade(
         self: &Arc<Self>,
         requester: reactor::IpcStream,
@@ -406,6 +435,7 @@ pub(crate) struct Resumed {
     pub(crate) runtime: Arc<Runtime>,
     pub(crate) listeners: Vec<reactor::IpcListener>,
     pub(crate) requester: reactor::IpcStream,
+    pub(crate) clients: Vec<(reactor::IpcStream, Option<(String, Vec<u32>)>)>,
 }
 
 /// Takes ownership of a descriptor the previous image left open and closes it on the next exec.
@@ -414,6 +444,35 @@ fn adopt(fd: RawFd) -> OwnedFd {
     // SAFETY: the previous image of this process left `fd` open for exactly this, and nothing
     // else in this image owns it.
     unsafe { OwnedFd::from_raw_fd(fd) }
+}
+
+/// Called when this image cannot read `state` (another format): re-executes the binary that
+/// wrote it, once, so it takes its sessions back instead of this process exiting with them.
+/// Returns only if that is impossible.
+pub(crate) fn fall_back(bytes: &[u8], state: &Path, root: &Path) -> String {
+    use std::os::unix::process::CommandExt as _;
+    const RETRIED: &str = "FERRYX_HELPER_RESUME_FALLBACK";
+    if std::env::var_os(RETRIED).is_some() {
+        return "the previous binary could not resume it either".into();
+    }
+    let recorded = serde_json::from_slice::<Value>(bytes).ok().and_then(|state| {
+        Some((
+            PathBuf::from(state.get("previousBinary")?.as_str()?),
+            state.get("host")?.as_str()?.to_string(),
+        ))
+    });
+    let Some((binary, host)) = recorded else {
+        return "it names no previous binary".into();
+    };
+    let error = std::process::Command::new(&binary)
+        .arg("daemon")
+        .arg("--root")
+        .arg(root)
+        .args(["--host-id", &host, "--resume-state"])
+        .arg(state)
+        .env(RETRIED, "1")
+        .exec();
+    format!("re-exec {}: {error}", binary.display())
 }
 
 /// Rebuilds the runtime from the state file the previous image wrote.
@@ -428,6 +487,11 @@ pub(crate) fn resume(bytes: &[u8]) -> Result<Resumed, String> {
     }
     // Every inherited descriptor is owned before anything can fail, so none leaks into a child.
     let requester = reactor::IpcStream::from(adopt(state.requester_fd));
+    let clients = state
+        .clients
+        .iter()
+        .map(|client| (reactor::IpcStream::from(adopt(client.fd)), client.mux.clone()))
+        .collect();
     let agent_listener = state
         .agent_listener_fd
         .map(|fd| std::net::TcpListener::from(adopt(fd)));
@@ -573,5 +637,6 @@ pub(crate) fn resume(bytes: &[u8]) -> Result<Resumed, String> {
         runtime,
         listeners,
         requester,
+        clients,
     })
 }

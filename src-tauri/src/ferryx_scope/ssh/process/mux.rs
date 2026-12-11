@@ -184,6 +184,10 @@ pub(crate) struct Inbound {
 }
 
 impl Inbound {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
     pub(crate) fn push(&mut self, segment: &[u8]) -> Result<Vec<Vec<u8>>, String> {
         self.pending.extend_from_slice(segment);
         let mut frames = Vec::new();

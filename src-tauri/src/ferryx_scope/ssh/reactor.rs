@@ -117,6 +117,12 @@ enum Command {
         runtime: Weak<Runtime>,
         reply: Vec<u8>,
     },
+    #[cfg(unix)]
+    Carried {
+        stream: IpcStream,
+        runtime: Weak<Runtime>,
+        mux: Option<(String, Vec<u32>)>,
+    },
     Handled {
         conn: usize,
         channel: Option<u32>,
@@ -203,6 +209,22 @@ impl Reactor {
             stream,
             runtime,
             reply,
+        });
+    }
+
+    /// Serves an idle client connection an in-place upgrade carried over, in the mode (plain or
+    /// mux with its open channels) it had in the previous image.
+    #[cfg(unix)]
+    pub(crate) fn adopt_carried(
+        &self,
+        stream: IpcStream,
+        runtime: Weak<Runtime>,
+        mux: Option<(String, Vec<u32>)>,
+    ) {
+        self.send(Command::Carried {
+            stream,
+            runtime,
+            mux,
         });
     }
 
@@ -854,6 +876,39 @@ impl Loop {
                         Err(error) => eprintln!("SSH_HELPER_CONNECTION: {error}"),
                     }
                 }
+                #[cfg(unix)]
+                Command::Carried {
+                    stream,
+                    runtime,
+                    mux,
+                } => {
+                    if stream.set_nonblocking(true).is_err() {
+                        continue;
+                    }
+                    let mut conn = Conn::new(stream, runtime, None);
+                    if let Some((token, channels)) = mux {
+                        conn.mode = Mode::Mux(MuxConn {
+                            token,
+                            channels: channels
+                                .into_iter()
+                                .map(|id| {
+                                    let channel = Channel {
+                                        connection: next_connection_id(),
+                                        inbound: Inbound::default(),
+                                        queue: VecDeque::new(),
+                                        busy: false,
+                                    };
+                                    (id, channel)
+                                })
+                                .collect(),
+                            outbox: Outbox::default(),
+                        });
+                    }
+                    match self.insert(Source::Conn(conn)) {
+                        Ok(key) => self.refresh(key),
+                        Err(error) => eprintln!("SSH_HELPER_CONNECTION: {error}"),
+                    }
+                }
                 Command::Handled {
                     conn,
                     channel,
@@ -1095,10 +1150,9 @@ impl Loop {
     /// has nothing left to do.
     fn refresh(&mut self, key: usize) {
         let reactor = self.reactor.clone();
-        let hold = self.holding();
         let mut released = Vec::new();
         let outcome = match self.sources.get_mut(&key) {
-            Some(Source::Conn(conn)) => process(&reactor, key, conn, &mut released, hold),
+            Some(Source::Conn(conn)) => process(&reactor, key, conn, &mut released),
             _ => return,
         };
         if !released.is_empty() {
@@ -1111,7 +1165,6 @@ impl Loop {
             || conn.drain().is_err()
             || (conn.eof
                 && !conn.wants_write()
-                && !(hold && !conn.rbuf.is_empty())
                 && match &conn.mode {
                     Mode::Plain { busy } => !*busy,
                     Mode::Mux(_) => true,
@@ -1409,18 +1462,39 @@ impl Loop {
         if self.reactor.pool.busy() || !self.parked.is_empty() {
             return;
         }
-        let idle = self.sources.iter().all(|(key, source)| match source {
-            Source::Conn(c) if *key != conn => {
-                !c.wants_write()
-                    && match &c.mode {
-                        Mode::Plain { busy } => !*busy,
-                        Mode::Mux(mux) => mux.channels.values().all(|channel| !channel.busy),
-                    }
+        // Checked in the same loop turn as the exec, so nothing is read in between: bytes a
+        // client sends from here on stay in its socket, which the new image inherits.
+        let mut clients = Vec::new();
+        for (key, source) in &self.sources {
+            let Source::Conn(c) = source else {
+                continue;
+            };
+            if !c.rbuf.is_empty() || c.wants_write() {
+                return;
             }
-            _ => true,
-        });
-        if !idle {
-            return;
+            if *key == conn {
+                continue;
+            }
+            let mux = match &c.mode {
+                Mode::Plain { busy: true } => return,
+                Mode::Plain { busy: false } => None,
+                Mode::Mux(mux) => {
+                    let quiet = mux.outbox.is_empty()
+                        && mux.channels.values().all(|channel| {
+                            !channel.busy && channel.queue.is_empty() && channel.inbound.is_empty()
+                        });
+                    if !quiet {
+                        return;
+                    }
+                    Some((mux.token.clone(), mux.channels.keys().copied().collect()))
+                }
+            };
+            if !c.eof {
+                clients.push(super::upgrade::ResumeClient {
+                    fd: std::os::fd::AsRawFd::as_raw_fd(&c.stream),
+                    mux,
+                });
+            }
         }
         let Some(runtime) = self.runtime.upgrade() else {
             self.finish_upgrade(Some("REMOTE_UNAVAILABLE: helper runtime stopped".into()));
@@ -1438,7 +1512,8 @@ impl Loop {
         let Some(pending) = &self.upgrade else {
             return;
         };
-        let error = super::upgrade::exec(&runtime, &pending.request, requester, agent_listener);
+        let error =
+            super::upgrade::exec(&runtime, &pending.request, requester, agent_listener, clients);
         self.journal(&error);
         self.finish_upgrade(Some(error));
     }
@@ -1479,17 +1554,13 @@ impl Loop {
 }
 
 /// Dispatches every complete request a connection has buffered. `Err` ends the connection.
-/// While `hold` (an upgrade is waiting for idle connections) nothing new is dispatched.
+/// Requests keep being dispatched while an upgrade waits; the upgrade waits for them instead.
 fn process(
     reactor: &Arc<Reactor>,
     key: usize,
     conn: &mut Conn,
     released: &mut Vec<u64>,
-    hold: bool,
 ) -> Result<(), String> {
-    if hold {
-        return Ok(());
-    }
     if let Mode::Plain { busy } = &mut conn.mode {
         while !*busy {
             let Some((request, used)) = take_frame(&conn.rbuf)? else {
