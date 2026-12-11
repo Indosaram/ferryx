@@ -284,8 +284,8 @@ async fn replay(
 fn replay_ends_at(segments: &[HistorySegment], start: (u16, u16)) -> (u16, u16) {
     segments
         .iter()
-        .filter_map(|segment| segment.cols.zip(segment.rows))
-        .last()
+        .rev()
+        .find_map(|segment| segment.cols.zip(segment.rows))
         .unwrap_or(start)
 }
 
