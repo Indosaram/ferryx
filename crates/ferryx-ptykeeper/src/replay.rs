@@ -1,10 +1,15 @@
-//! Per-session bounded replay log.
+//! The replay gap contract, and the in-process bounded replay log it was first defined for.
+//!
+//! [`ReplayGap`] is what every keeper read reports when a requested range is gone; the keeper's
+//! session output itself now lives in a shared-memory [`crate::bytelog::ByteLog`], which follows the
+//! same lossy-reset contract. [`ReplayLog`] is no longer the keeper's session store and is not what
+//! the keeper charges for a session; see [`crate::keeper::SESSION_RESERVATION_BYTES`].
 //!
 //! The log is byte-oriented and opaque: the keeper never parses escape sequences or UTF-8, so it
 //! never claims to resume at a terminal-language boundary. PTY reads land on arbitrary byte
 //! boundaries, so an escape sequence or a multi-byte character may be split across two pushes; the
 //! log keeps the bytes in order and makes no attempt to align them. [`REPLAY_SESSION_BYTES`] caps
-//! what one session retains.
+//! what one log retains.
 //!
 //! Offsets are absolute, monotonically increasing byte positions in the session's output stream:
 //! `start_offset` is the first byte still retained, [`ReplayLog::head`] is one past the newest byte
@@ -13,20 +18,12 @@
 //!
 //! ## Storage
 //!
-//! One log owns exactly one byte buffer of [`ReplayLog::capacity`] bytes, allocated once in
-//! [`ReplayLog::new`] and never resized. Retention is a window over that buffer, so a push copies
-//! its bytes in and a truncation only advances the window: neither allocates, and the byte storage
-//! never exceeds `capacity`. That is why the keeper's per-session charge is an exact figure rather
-//! than an estimate: it reserves [`REPLAY_SESSION_BYTES`], and that constant *is* this log's whole
-//! allocation - `vec![0u8; capacity]` boxed, with nothing reserved for a growth step that cannot
-//! happen. A doubling `Vec` would need headroom here, since it can hold nearly twice the bytes it
-//! retains and a truncation that rebuilds the tail holds both copies while it does; this one does
-//! not.
-//!
-//! Allocating once at construction means the reservation and the allocation are taken at the same
-//! moment, on the spawn path, rather than at an unpredictable point later when a busy session first
-//! crosses a growth step. The pages behind it are touched as output is written, so an idle session
-//! costs address space, not resident memory.
+//! A log's logical capacity is [`ReplayLog::capacity`], but its backing buffer starts at
+//! [`REPLAY_INITIAL_BYTES`] and doubles on demand up to that capacity as retained bytes grow, so an
+//! idle log does not hold a multi-megabyte buffer. Retention is a window over the buffer, so a
+//! truncation only advances the window. [`ReplayLog::allocated_bytes`] reports what is actually
+//! allocated at any moment; a caller that charges a budget for a log must charge its capacity up
+//! front, since a growth step happens inside a push that never refuses.
 //!
 //! ## Overflow contract (lossy reset)
 //!
@@ -79,7 +76,7 @@
 
 use crate::error::{KeeperError, KeeperErrorCode, KeeperResult};
 
-/// The per-session replay cap (8 MiB), re-exported so the keeper charges exactly what a log keeps.
+/// The per-log replay cap (8 MiB): the default capacity of a [`ReplayLog`].
 pub use crate::REPLAY_SESSION_BYTES;
 
 /// Initial backing allocation for a replay log (64 KiB). Logs with a larger logical `capacity`
