@@ -17,6 +17,10 @@
 //! - A binary that cannot resume (`--resume-state-format` is not [`STATE_FORMAT`]) is never
 //!   executed: after `execve` there is no way back, and a new image that fails to resume would
 //!   take every PTY down with it.
+//! - The new image does everything that can fail ([`resume`]) before it takes ownership of a
+//!   single inherited descriptor ([`Resumed::commit`], which cannot fail). Until then the
+//!   descriptors stay open at the numbers the state file names, so a failure re-executes the
+//!   previous binary ([`fall_back`]) with every PTY still open.
 
 use super::*;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
@@ -262,7 +266,7 @@ fn capture(
         agent_listener_fd,
         requester_fd,
         clients,
-        previous_binary: std::env::current_exe().ok(),
+        previous_binary: previous_binary(),
         projects: lock(&runtime.projects)?
             .iter()
             .map(|(id, path)| (id.clone(), path.clone()))
@@ -271,6 +275,26 @@ fn capture(
         sessions: captured,
     })
 }
+
+/// The binary a new image that cannot resume hands the sessions back to: this one.
+fn previous_binary() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(stub) = std::env::var_os(PREVIOUS_BINARY_TEST_ENV) {
+        return Some(stub.into());
+    }
+    std::env::current_exe().ok()
+}
+
+/// Test seam: a helper started from the test binary cannot be re-executed as itself with helper
+/// arguments, so the fallback goes through the stub this names.
+#[cfg(test)]
+pub(crate) const PREVIOUS_BINARY_TEST_ENV: &str = "FERRYX_SSH_HELPER_TEST_PREVIOUS_BINARY";
+/// Test seam: makes [`resume`] fail at its last fallible step, after the event loop started.
+#[cfg(test)]
+pub(crate) const RESUME_FAILURE_TEST_ENV: &str = "FERRYX_SSH_HELPER_TEST_RESUME_FAILURE";
+/// Set by [`fall_back`] for the previous binary: why the new image could not resume. The
+/// previous binary then answers the upgrade as failed and never falls back again.
+const FALLBACK_ENV: &str = "FERRYX_HELPER_RESUME_FALLBACK";
 
 fn set_cloexec(fd: RawFd, on: bool) -> std::io::Result<()> {
     // SAFETY: descriptor flag manipulation on a descriptor this process owns.
@@ -404,14 +428,16 @@ impl Runtime {
         self.reactor.adopt_carried(stream, Arc::downgrade(self), mux);
     }
 
+    /// Answers the connection that asked for this upgrade, then serves it like any other.
+    /// `handed_back` is set when this is the previous binary taking its sessions back from a new
+    /// image that could not resume: the upgrade did not happen, and the requester is told so.
     pub(crate) fn answer_upgrade(
         self: &Arc<Self>,
         requester: reactor::IpcStream,
+        handed_back: Option<String>,
     ) -> Result<(), String> {
-        let mut reply = Vec::new();
-        write_frame(
-            &mut reply,
-            &json!({
+        let reply = match handed_back {
+            None => json!({
                 "ok": true,
                 "data": {
                     "upgraded": true,
@@ -422,16 +448,47 @@ impl Runtime {
                     "roots": self.held_roots(),
                 },
             }),
-        )?;
+            Some(reason) => json!({
+                "ok": false,
+                "error": format!(
+                    "UPGRADE_FAILED: the new helper could not resume ({reason}); helper {} \
+                     took every session back",
+                    super::super::process::reported_version()
+                ),
+            }),
+        };
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &reply)?;
         self.reactor
-            .adopt_resumed(requester, Arc::downgrade(self), reply);
+            .adopt_resumed(requester, Arc::downgrade(self), frame);
         Ok(())
     }
 }
 
-/// What `daemon --resume-state` rebuilt: the runtime with every session re-adopted, the
-/// listeners of the roots it keeps serving, and the connection that asked for the upgrade.
+/// A session read back from the state file, waiting for [`Resumed::commit`] to adopt its PTY.
+struct PreparedSession {
+    state: ResumeSession,
+    output: Output,
+    pending: Vec<u8>,
+}
+
+/// What `daemon --resume-state` rebuilt without touching an inherited descriptor: the runtime
+/// with its event loop, and every session decoded. [`Resumed::commit`] adopts the rest.
 pub(crate) struct Resumed {
+    runtime: Arc<Runtime>,
+    agent: Option<Arc<agent_state::AgentStateServer>>,
+    agent_listener_fd: Option<RawFd>,
+    requester_fd: RawFd,
+    clients: Vec<ResumeClient>,
+    roots: Vec<ResumeRoot>,
+    projects: Vec<(String, PathBuf)>,
+    spawns: Vec<ResumeSpawn>,
+    sessions: Vec<PreparedSession>,
+}
+
+/// The resumed helper after [`Resumed::commit`]: the listeners of the roots it keeps serving
+/// and every connection it carried.
+pub(crate) struct Committed {
     pub(crate) runtime: Arc<Runtime>,
     pub(crate) listeners: Vec<reactor::IpcListener>,
     pub(crate) requester: reactor::IpcStream,
@@ -446,22 +503,44 @@ fn adopt(fd: RawFd) -> OwnedFd {
     unsafe { OwnedFd::from_raw_fd(fd) }
 }
 
-/// Called when this image cannot read `state` (another format): re-executes the binary that
-/// wrote it, once, so it takes its sessions back instead of this process exiting with them.
-/// Returns only if that is impossible.
-pub(crate) fn fall_back(bytes: &[u8], state: &Path, root: &Path) -> String {
+/// A close-on-exec copy of an inherited descriptor, for setup that can still fail: dropping the
+/// copy leaves the inherited descriptor open.
+fn duplicate(fd: RawFd) -> std::io::Result<OwnedFd> {
+    // SAFETY: F_DUPFD_CLOEXEC takes no pointers and returns a new descriptor or -1.
+    let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if copy < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `copy` was just created and nothing else owns it.
+    Ok(unsafe { OwnedFd::from_raw_fd(copy) })
+}
+
+/// Why the image this one replaces could not resume, when this process is the previous binary
+/// taking its sessions back. Read once, at the start of `daemon --resume-state`, and removed so
+/// a later upgrade starts clean.
+pub(crate) fn take_fallback_reason() -> Option<String> {
+    let reason = std::env::var_os(FALLBACK_ENV)?;
+    std::env::remove_var(FALLBACK_ENV);
+    Some(reason.to_string_lossy().into_owned())
+}
+
+/// Called when this image cannot resume `state`: re-executes the binary that wrote it, once, on
+/// its own runtime root, so it takes its sessions back instead of this process exiting with
+/// them. Every inherited descriptor is still open: [`resume`] fails before it owns any. Returns
+/// only if that is impossible.
+pub(crate) fn fall_back(bytes: &[u8], state: &Path, reason: &str, handed_back: bool) -> String {
     use std::os::unix::process::CommandExt as _;
-    const RETRIED: &str = "FERRYX_HELPER_RESUME_FALLBACK";
-    if std::env::var_os(RETRIED).is_some() {
+    if handed_back {
         return "the previous binary could not resume it either".into();
     }
     let recorded = serde_json::from_slice::<Value>(bytes).ok().and_then(|state| {
         Some((
             PathBuf::from(state.get("previousBinary")?.as_str()?),
             state.get("host")?.as_str()?.to_string(),
+            PathBuf::from(state.get("roots")?.get(0)?.get("root")?.as_str()?),
         ))
     });
-    let Some((binary, host)) = recorded else {
+    let Some((binary, host, root)) = recorded else {
         return "it names no previous binary".into();
     };
     let error = std::process::Command::new(&binary)
@@ -470,12 +549,14 @@ pub(crate) fn fall_back(bytes: &[u8], state: &Path, root: &Path) -> String {
         .arg(root)
         .args(["--host-id", &host, "--resume-state"])
         .arg(state)
-        .env(RETRIED, "1")
+        .env(FALLBACK_ENV, reason)
         .exec();
     format!("re-exec {}: {error}", binary.display())
 }
 
-/// Rebuilds the runtime from the state file the previous image wrote.
+/// Rebuilds the runtime from the state file the previous image wrote. Everything that can fail
+/// happens here, and nothing here takes, closes or reads an inherited descriptor: on `Err` they
+/// are all still open for [`fall_back`].
 pub(crate) fn resume(bytes: &[u8]) -> Result<Resumed, String> {
     let state: ResumeState = serde_json::from_slice(bytes)
         .map_err(|e| format!("REMOTE_RUNTIME_INVALID: resume state: {e}"))?;
@@ -485,64 +566,20 @@ pub(crate) fn resume(bytes: &[u8]) -> Result<Resumed, String> {
             state.format
         ));
     }
-    // Every inherited descriptor is owned before anything can fail, so none leaks into a child.
-    let requester = reactor::IpcStream::from(adopt(state.requester_fd));
-    let clients = state
-        .clients
-        .iter()
-        .map(|client| (reactor::IpcStream::from(adopt(client.fd)), client.mux.clone()))
-        .collect();
-    let agent_listener = state
-        .agent_listener_fd
-        .map(|fd| std::net::TcpListener::from(adopt(fd)));
-    let roots: Vec<(PathBuf, reactor::IpcListener, std::fs::File)> = state
+    let primary = state
         .roots
-        .iter()
-        .map(|held| {
-            (
-                held.root.clone(),
-                reactor::IpcListener::from(adopt(held.listener_fd)),
-                std::fs::File::from(adopt(held.lock_fd)),
-            )
-        })
-        .collect();
-    let mut session_fds: HashMap<String, OwnedFd> = state
-        .sessions
-        .iter()
-        .map(|session| (session.id.clone(), adopt(session.fd)))
-        .collect();
-
-    let primary = roots
         .first()
-        .map(|(root, _, _)| root.clone())
+        .map(|held| held.root.clone())
         .ok_or("REMOTE_RUNTIME_INVALID: resume state holds no runtime root")?;
-    let agent = match agent_listener {
-        Some(listener) => match agent_state::AgentStateServer::from_listener(listener) {
-            Ok(server) => Some(Arc::new(server)),
-            Err(error) => {
-                eprintln!("Ferryx SSH helper agent state listener unavailable: {error}");
-                None
-            }
-        },
-        None => None,
-    };
-    let runtime = Arc::new(Runtime::assemble(
-        primary,
-        state.host,
-        state.token,
-        state.owner,
-        Epoch(state.epoch),
-        agent.clone(),
-        state.generation + 1,
-    )?);
-
-    for session in state.sessions {
-        let fd = session_fds
-            .remove(&session.id)
-            .ok_or("REMOTE_RUNTIME_INVALID: duplicate session in resume state")?;
+    let mut seen = std::collections::HashSet::new();
+    let mut sessions = Vec::with_capacity(state.sessions.len());
+    for mut session in state.sessions {
+        if !seen.insert(session.id.clone()) {
+            return Err("REMOTE_RUNTIME_INVALID: duplicate session in resume state".into());
+        }
         let mut output = Output::new();
         output.next = session.next;
-        for (seq, data) in session.chunks {
+        for (seq, data) in std::mem::take(&mut session.chunks) {
             let bytes = BASE64_STANDARD
                 .decode(data)
                 .map_err(|e| format!("REMOTE_RUNTIME_INVALID: resume state chunk: {e}"))?;
@@ -554,89 +591,171 @@ pub(crate) fn resume(bytes: &[u8]) -> Result<Resumed, String> {
             .exited_ms_ago
             .and_then(|ms| Instant::now().checked_sub(Duration::from_millis(ms)));
         output.agent_revision = session.agent_revision;
-        output.agent_state = session.agent_state;
-        let output = Arc::new((Mutex::new(output), Condvar::new()));
-
+        output.agent_state = session.agent_state.take();
         let pending = BASE64_STANDARD
-            .decode(session.pending_input)
+            .decode(std::mem::take(&mut session.pending_input))
             .map_err(|e| format!("REMOTE_RUNTIME_INVALID: resume state input: {e}"))?;
-        let has_pending = !pending.is_empty();
-        let input = PtyInput {
-            enqueued: pending.len() as u64,
-            queue: pending.into(),
-            failed: session.exited.then(|| "PTY closed".to_string()),
-            ..PtyInput::default()
-        };
-        let io = Arc::new(PtyIo {
-            session_id: session.id.clone(),
-            output: output.clone(),
-            input: Mutex::new(input),
-            input_changed: Condvar::new(),
-            fd,
+        sessions.push(PreparedSession {
+            state: session,
+            output,
+            pending,
         });
-        if let (Some(agent), Some(token), false) = (&agent, &session.agent_token, session.exited) {
-            agent.register(&session.id, token, output.clone());
-        }
-        let target = TargetRef {
-            host_id: runtime.host.clone(),
-            owner_id: runtime.owner.clone(),
-            epoch: runtime.epoch,
-            backend_session_id: session.id.clone(),
-        };
-        if !session.exited {
-            runtime.reactor.add_pty(io.clone());
-            if has_pending {
-                runtime.reactor.want_write(&session.id);
+    }
+    // The report server works on a copy: if it or anything after it fails, the inherited
+    // listener is still open for the previous binary. `commit` closes the original.
+    let agent = match state.agent_listener_fd {
+        Some(fd) => match duplicate(fd)
+            .map_err(|e| e.to_string())
+            .and_then(|copy| agent_state::AgentStateServer::from_listener(copy.into()))
+        {
+            Ok(server) => Some(Arc::new(server)),
+            Err(error) => {
+                eprintln!("Ferryx SSH helper agent state listener unavailable: {error}");
+                None
             }
-        }
-        lock(&runtime.sessions)?.insert(
-            session.id,
-            Arc::new(Session {
-                target,
-                pid: session.pid,
-                cwd: session.cwd,
-                dimensions: Mutex::new((session.cols, session.rows)),
-                child: Mutex::new(SessionChild {
-                    pid: session.pid as libc::pid_t,
-                    exit: session.exit,
-                }),
-                output,
-                io,
-            }),
-        );
-    }
-    lock(&runtime.projects)?.extend(state.projects);
-    {
-        let mut registry = lock(&runtime.spawns)?;
-        for spawn in state.spawns {
-            registry.complete(
-                spawn.request_id,
-                SpawnRecord {
-                    target: TargetRef {
-                        host_id: runtime.host.clone(),
-                        owner_id: runtime.owner.clone(),
-                        epoch: runtime.epoch,
-                        backend_session_id: spawn.session_id,
-                    },
-                    pid: spawn.pid,
-                    params: spawn.params,
-                },
-            );
-        }
-    }
-    let mut listeners = Vec::with_capacity(roots.len());
-    for (root, listener, lock_file) in roots {
-        runtime.hold_root(HeldRoot {
-            root,
-            lock: lock_file,
-            listener_fd: listener.as_raw_fd(),
-        });
-        listeners.push(listener);
+        },
+        None => None,
+    };
+    let runtime = Runtime::assemble(
+        primary,
+        state.host,
+        state.token,
+        state.owner,
+        Epoch(state.epoch),
+        agent.clone(),
+        state.generation + 1,
+    )?;
+    #[cfg(test)]
+    if std::env::var_os(RESUME_FAILURE_TEST_ENV).is_some() {
+        drop(runtime);
+        return Err("REMOTE_RUNTIME_INVALID: helper event loop: failure injected by test".into());
     }
     Ok(Resumed {
-        runtime,
-        listeners,
-        requester,
-        clients,
+        runtime: Arc::new(runtime),
+        agent,
+        agent_listener_fd: state.agent_listener_fd,
+        requester_fd: state.requester_fd,
+        clients: state.clients,
+        roots: state.roots,
+        projects: state.projects,
+        spawns: state.spawns,
+        sessions,
     })
+}
+
+fn unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl Resumed {
+    /// Takes ownership of every inherited descriptor and starts serving the sessions. Cannot
+    /// fail: from here on this image is the helper.
+    pub(crate) fn commit(self) -> Committed {
+        let Self {
+            runtime,
+            agent,
+            agent_listener_fd,
+            requester_fd,
+            clients,
+            roots,
+            projects,
+            spawns,
+            sessions,
+        } = self;
+        // The report server serves a copy of this listener (or none could be made).
+        drop(agent_listener_fd.map(adopt));
+        let requester = reactor::IpcStream::from(adopt(requester_fd));
+        let clients = clients
+            .into_iter()
+            .map(|client| (reactor::IpcStream::from(adopt(client.fd)), client.mux))
+            .collect();
+        for PreparedSession {
+            state: session,
+            output,
+            pending,
+        } in sessions
+        {
+            let output = Arc::new((Mutex::new(output), Condvar::new()));
+            let has_pending = !pending.is_empty();
+            let input = PtyInput {
+                enqueued: pending.len() as u64,
+                queue: pending.into(),
+                failed: session.exited.then(|| "PTY closed".to_string()),
+                ..PtyInput::default()
+            };
+            let io = Arc::new(PtyIo {
+                session_id: session.id.clone(),
+                output: output.clone(),
+                input: Mutex::new(input),
+                input_changed: Condvar::new(),
+                fd: adopt(session.fd),
+            });
+            if let (Some(agent), Some(token), false) = (&agent, &session.agent_token, session.exited)
+            {
+                agent.register(&session.id, token, output.clone());
+            }
+            let target = TargetRef {
+                host_id: runtime.host.clone(),
+                owner_id: runtime.owner.clone(),
+                epoch: runtime.epoch,
+                backend_session_id: session.id.clone(),
+            };
+            if !session.exited {
+                runtime.reactor.add_pty(io.clone());
+                if has_pending {
+                    runtime.reactor.want_write(&session.id);
+                }
+            }
+            unpoisoned(&runtime.sessions).insert(
+                session.id,
+                Arc::new(Session {
+                    target,
+                    pid: session.pid,
+                    cwd: session.cwd,
+                    dimensions: Mutex::new((session.cols, session.rows)),
+                    child: Mutex::new(SessionChild {
+                        pid: session.pid as libc::pid_t,
+                        exit: session.exit,
+                    }),
+                    output,
+                    io,
+                }),
+            );
+        }
+        unpoisoned(&runtime.projects).extend(projects);
+        {
+            let mut registry = unpoisoned(&runtime.spawns);
+            for spawn in spawns {
+                registry.complete(
+                    spawn.request_id,
+                    SpawnRecord {
+                        target: TargetRef {
+                            host_id: runtime.host.clone(),
+                            owner_id: runtime.owner.clone(),
+                            epoch: runtime.epoch,
+                            backend_session_id: spawn.session_id,
+                        },
+                        pid: spawn.pid,
+                        params: spawn.params,
+                    },
+                );
+            }
+        }
+        let mut listeners = Vec::with_capacity(roots.len());
+        for held in roots {
+            let listener = reactor::IpcListener::from(adopt(held.listener_fd));
+            runtime.hold_root(HeldRoot {
+                root: held.root,
+                lock: std::fs::File::from(adopt(held.lock_fd)),
+                listener_fd: listener.as_raw_fd(),
+            });
+            listeners.push(listener);
+        }
+        Committed {
+            runtime,
+            listeners,
+            requester,
+            clients,
+        }
+    }
 }

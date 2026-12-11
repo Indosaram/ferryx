@@ -416,12 +416,17 @@ impl Drop for HelperProcess {
     }
 }
 
-/// The new binary for the upgrade test: this test binary started as a helper, reporting the
-/// real version again.
+/// A stand-in helper binary: this test binary started as a helper with the given environment
+/// changes. It answers the preflight with this build's state format.
 #[cfg(unix)]
-fn next_generation_binary(dir: &Path) -> PathBuf {
+fn helper_stub(dir: &Path, name: &str, exports: &[(&str, &str)], unsets: &[&str]) -> PathBuf {
     use std::os::unix::fs::PermissionsExt as _;
-    let path = dir.join("next-helper");
+    let path = dir.join(name);
+    let unsets: String = unsets.iter().map(|key| format!("unset {key}\n")).collect();
+    let exports: String = exports
+        .iter()
+        .map(|(key, value)| format!("export {key}='{value}'\n"))
+        .collect();
     std::fs::write(
         &path,
         format!(
@@ -429,8 +434,7 @@ fn next_generation_binary(dir: &Path) -> PathBuf {
              if [ \"$1\" = --resume-state-format ]; then echo {format}; exit 0; fi\n\
              {env}=$(printf '%s\\037' \"$@\")\n\
              export {env}\n\
-             unset FERRYX_SSH_HELPER_TEST_VERSION\n\
-             {loader}\
+             {unsets}{exports}{loader}\
              exec '{exe}' --exact '{entry}' --nocapture --test-threads=1\n",
             format = super::super::helper::upgrade::STATE_FORMAT,
             env = HELPER_ARGS_ENV,
@@ -442,6 +446,13 @@ fn next_generation_binary(dir: &Path) -> PathBuf {
     .unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
     path
+}
+
+/// The new binary for the upgrade test: this test binary started as a helper, reporting the
+/// real version again.
+#[cfg(unix)]
+fn next_generation_binary(dir: &Path) -> PathBuf {
+    helper_stub(dir, "next-helper", &[], &["FERRYX_SSH_HELPER_TEST_VERSION"])
 }
 
 /// The test binary's dynamic-loader search path, re-exported by the stub: macOS strips
@@ -684,4 +695,175 @@ fn ssh_helper_upgrade_serves_requests_arriving_while_it_waits_and_keeps_every_co
         .filter(|entry| entry.file_name().to_string_lossy().starts_with("resume-"))
         .collect();
     assert!(leftovers.is_empty(), "resume state left behind: {leftovers:?}");
+}
+
+/// The new image fails at the last fallible step of its resume, after its event loop started
+/// (where it used to own every PTY already). Every PTY stays open: the previous binary takes
+/// the sessions back in the same process and the requester is told the upgrade failed.
+#[cfg(unix)]
+#[test]
+fn ssh_helper_upgrade_whose_new_image_fails_late_hands_every_pty_back() {
+    use super::super::helper::upgrade::{PREVIOUS_BINARY_TEST_ENV, RESUME_FAILURE_TEST_ENV};
+    let base = private_tempdir();
+    let project = tempfile::tempdir().unwrap();
+    let old_root = base.path().join("r").join("2026.1.1").join("host");
+    let new_root = base.path().join("r").join("2026.1.2").join("host");
+    let old_root_arg = old_root.to_string_lossy().into_owned();
+    let previous = helper_stub(
+        base.path(),
+        "previous-helper",
+        &[("FERRYX_SSH_HELPER_TEST_VERSION", "2026.1.1")],
+        &[RESUME_FAILURE_TEST_ENV],
+    );
+    let previous_arg = previous.to_string_lossy().into_owned();
+    let helper = HelperProcess::start(
+        &["daemon", "--root", &old_root_arg, "--host-id", HOST],
+        base.path().join("helper.log"),
+        &[
+            ("FERRYX_SSH_HELPER_TEST_VERSION", "2026.1.1"),
+            (PREVIOUS_BINARY_TEST_ENV, &previous_arg),
+        ],
+    );
+    let ready = wait_for_spawned_helper(
+        &old_root,
+        HOST,
+        Instant::now() + Duration::from_secs(30),
+        || helper.exited.try_recv().ok().map(|status| format!("helper exited {status}")),
+    );
+    assert!(matches!(ready, SpawnWait::Ready), "{}", helper.log());
+    let old_root = old_root.canonicalize().unwrap();
+    std::fs::create_dir_all(new_root.parent().unwrap()).unwrap();
+    register(&old_root, project.path());
+    let before = request(&old_root, "handshake", json!({})).unwrap();
+    let mut sessions = Vec::new();
+    for _ in 0..2 {
+        let spawned = spawn(&old_root, shell()).unwrap();
+        let target = spawned["target"].clone();
+        let mut reader = Reader::new(&target);
+        request(&old_root, "pty.write", json!({ "target": target, "text": "echo be''fore\n" }))
+            .unwrap();
+        reader.until(&old_root, |text, _| text.contains("before"));
+        sessions.push((target, spawned["pid"].clone(), reader));
+    }
+
+    let failing = helper_stub(
+        base.path(),
+        "failing-helper",
+        &[(RESUME_FAILURE_TEST_ENV, "1")],
+        &["FERRYX_SSH_HELPER_TEST_VERSION"],
+    );
+    let error = request(
+        &old_root,
+        "upgrade",
+        json!({ "binary": failing, "root": new_root }),
+    )
+    .unwrap_err();
+    assert!(
+        error.starts_with("UPGRADE_FAILED: the new helper could not resume"),
+        "{error}\n{}",
+        helper.log()
+    );
+    assert!(error.contains("failure injected by test"), "{error}");
+    assert!(helper.exited.try_recv().is_err(), "helper exited\n{}", helper.log());
+
+    let after = request(&old_root, "handshake", json!({})).unwrap();
+    assert_eq!(after["pid"], helper.pid);
+    assert_eq!(after["helperVersion"], "2026.1.1");
+    assert_eq!(after["ownerId"], before["ownerId"]);
+    assert_eq!(after["epoch"], before["epoch"]);
+    assert!(
+        !new_root.join("endpoint.json").exists(),
+        "the previous binary must not take the new version's root"
+    );
+    let listed = request(&old_root, "pty.list", json!({})).unwrap();
+    for ((target, pid, reader), code) in sessions.iter_mut().zip([4, 5]) {
+        let entry = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["target"] == *target)
+            .unwrap_or_else(|| panic!("session lost: {listed}"));
+        assert_eq!(entry["pid"], *pid);
+        assert_eq!(entry["exited"], false, "{entry}");
+        request(&old_root, "pty.write", json!({ "target": target, "text": "echo af''ter\n" }))
+            .unwrap();
+        reader.until(&old_root, |text, _| text.contains("after"));
+        request(
+            &old_root,
+            "pty.write",
+            json!({ "target": target, "text": format!("exit {code}\n") }),
+        )
+        .unwrap();
+        let last = reader.until(&old_root, |_, response| response["exited"] == true);
+        assert_eq!(last["exitCode"], code, "{last}");
+    }
+    let leftovers: Vec<_> = std::fs::read_dir(&old_root)
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("resume-"))
+        .collect();
+    assert!(leftovers.is_empty(), "resume state left behind: {leftovers:?}");
+}
+
+/// An agent-state report still being read holds the exec: its connection is not carried across,
+/// so the update would be lost. Once the report ends it is applied and the upgrade goes ahead.
+#[cfg(unix)]
+#[test]
+fn ssh_helper_upgrade_waits_for_an_agent_state_report_in_flight() {
+    use std::net::TcpStream;
+    let dir = private_tempdir();
+    let project = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let runtime = serve(dir.path());
+    register(dir.path(), project.path());
+    let target = spawn(dir.path(), shell()).unwrap()["target"].clone();
+    let session = target["backendSessionId"].as_str().unwrap().to_string();
+    let server = runtime.agent_state_server().expect("agent state server").clone();
+    let token = runtime.session_token(&session).expect("agent state token");
+    let report = |state: &str| {
+        format!(
+            "{}\n",
+            json!({
+                "type": "agentState",
+                "sessionId": session,
+                "state": state,
+                "agent": "omo",
+                "token": token,
+            })
+        )
+    };
+
+    // Half a report stays in flight. A complete one on a later connection is accepted after
+    // it, so once that one is applied the event loop is reading the half one.
+    let line = report("working");
+    let (head, tail) = line.as_bytes().split_at(line.len() / 2);
+    let mut in_flight = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+    in_flight.write_all(head).unwrap();
+    let mut probe = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+    probe.write_all(report("idle").as_bytes()).unwrap();
+    drop(probe);
+    assert!(server.wait_for_agent_revision_for_test(&session, 1, Duration::from_secs(5)));
+
+    // Well inside the report's own deadline (TOTAL_DEADLINE).
+    let error = request(
+        dir.path(),
+        "upgrade",
+        json!({ "binary": vanishing_binary(scratch.path()), "waitMs": 200 }),
+    )
+    .unwrap_err();
+    assert!(error.starts_with("REMOTE_BUSY"), "{error}");
+
+    in_flight.write_all(tail).unwrap();
+    drop(in_flight);
+    assert!(
+        server.wait_for_agent_revision_for_test(&session, 2, Duration::from_secs(5)),
+        "the report in flight during the upgrade wait was lost"
+    );
+    let error = request(
+        dir.path(),
+        "upgrade",
+        json!({ "binary": vanishing_binary(scratch.path()), "waitMs": 5000 }),
+    )
+    .unwrap_err();
+    assert!(error.starts_with("UPGRADE_FAILED: execve"), "{error}");
 }

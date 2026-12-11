@@ -1462,6 +1462,11 @@ impl Loop {
         if self.reactor.pool.busy() || !self.parked.is_empty() {
             return;
         }
+        // An agent-state report still being read would be lost with this image: its connection
+        // is not carried. Each one ends within `TOTAL_DEADLINE`.
+        if self.reports > 0 {
+            return;
+        }
         // Checked in the same loop turn as the exec, so nothing is read in between: bytes a
         // client sends from here on stay in its socket, which the new image inherits.
         let mut clients = Vec::new();

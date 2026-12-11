@@ -477,29 +477,41 @@ fn resume_daemon(root: PathBuf, state: &Path, descriptor_limit: &str) -> Result<
             }
         })
         .map_err(|e| format!("REMOTE_RUNTIME_INVALID: resume state: {e}"))?;
+    let handed_back = super::helper::upgrade::take_fallback_reason();
+    // Every inherited descriptor stays open without FD_CLOEXEC until `commit` adopts it; no
+    // child may be forked meanwhile.
+    let fork = super::hygiene::FORK_GUARD.lock();
     let resumed = match super::helper::upgrade::resume(&bytes) {
         Ok(resumed) => resumed,
         Err(error) => {
-            let fallback = super::helper::upgrade::fall_back(&bytes, state, &root);
+            let fallback =
+                super::helper::upgrade::fall_back(&bytes, state, &error, handed_back.is_some());
             let _ = std::fs::remove_file(state);
             return Err(format!("{error}; falling back failed: {fallback}"));
         }
     };
     let _ = std::fs::remove_file(state);
+    // From here on nothing makes this process exit before it serves: a failure is journaled.
+    let resumed = resumed.commit();
+    drop(fork);
     let runtime = resumed.runtime;
     let primary = runtime.root().to_path_buf();
     let journal = LifecycleJournal::open(&primary);
     journal.record(&format!(
-        "resumed in place pid={} version={HELPER_VERSION} generation={} nofile={descriptor_limit}",
+        "resumed in place pid={} version={HELPER_VERSION} generation={} nofile={descriptor_limit}{}",
         std::process::id(),
         runtime.generation_count(),
+        handed_back
+            .as_deref()
+            .map(|reason| format!(" after a failed upgrade: {reason}"))
+            .unwrap_or_default(),
     ));
     journal_panics(&journal);
     for listener in resumed.listeners {
         listen_journaled(&runtime, listener, &journal);
     }
     let current = root.canonicalize().unwrap_or_else(|_| root.clone());
-    if !runtime.held_roots().contains(&current) {
+    if handed_back.is_none() && !runtime.held_roots().contains(&current) {
         match bind_root(&root, runtime.token()) {
             Ok(bound) => {
                 runtime.hold_root(HeldRoot {
@@ -521,7 +533,9 @@ fn resume_daemon(root: PathBuf, state: &Path, descriptor_limit: &str) -> Result<
     for (stream, mux) in resumed.clients {
         runtime.adopt_carried(stream, mux);
     }
-    runtime.answer_upgrade(resumed.requester)?;
+    if let Err(error) = runtime.answer_upgrade(resumed.requester, handed_back) {
+        journal.record(&format!("upgrade requester not answered: {error}"));
+    }
     serve_until_stopped(runtime, journal)
 }
 
