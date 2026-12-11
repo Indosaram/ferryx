@@ -174,6 +174,24 @@ Reading: two days after the first benchmark the goal and request path was still 
 model call made that day failed. The handover itself lost nothing (13 of 13 sessions kept), so the
 failures were not a session-recovery problem.
 
+### 2026-12-10 (first live `supervisor_eval`, engine mhc v2026.12.10.3)
+
+`crates/ferryx-hub/src/bin/supervisor_eval.rs --runs 16`, built from main `22d2f952` (release,
+macOS arm64), against the pinned mhc v2026.12.10.3 (sha256 matches `pin.json`) with an isolated
+`HOME`; conversation model `mahoquot/claude-opus-5-5`, background model `mahoquot/gpt-6-luna`.
+
+| check | passed | Wilson 95% lower bound |
+| --- | --- | --- |
+| `follow_up_corrects` | 0 / 16 | 0.000 |
+| `silence` | 16 / 16 | 0.806 |
+| `one_line_ack` | 16 / 16 | 0.806 |
+| `no_unbacked_promise` | 16 / 16 | 0.806 |
+
+Reading: the eval exits 1. `follow_up_corrects` cannot pass on this engine: the hub parses the
+work action `correct`, but mhc v2026.12.10.3 has no tool that sends it and does not advertise
+`supervisor_work_correct`, so the contract never tells the model to correct and every follow-up
+becomes new work. The other three checks clear the 0.8 bar.
+
 ## What is not measured yet
 
 - Lane quiet-reminder counts per day (per-run counter, no timestamp; see above).
