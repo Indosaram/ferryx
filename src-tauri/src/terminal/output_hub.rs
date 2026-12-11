@@ -575,7 +575,7 @@ impl BoundedBuffer {
         self.records()
             .map(|record| OutputChunk {
                 sequence: record.seq,
-                bytes: Arc::from(record.bytes),
+                bytes: Bytes::copy_from_slice(record.bytes),
                 metrics_read_unix_micros: record.read_timestamp,
                 replay_gap: record.replay_gap.map(|gap| ReplayGap {
                     requested_after_sequence: gap.requested_after,
