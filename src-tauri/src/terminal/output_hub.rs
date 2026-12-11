@@ -2007,24 +2007,24 @@ impl TerminalOutputHub {
             let hub = session_hub.read();
             let mut screen = hub.screen.as_ref().ok_or_else(|| "Screen mirror unavailable".to_string())?.lock();
             let back = subscriber.scrollback();
-            #[cfg(test)]
-            eprintln!("L24_DIAG back={back} mirror_history_rows={:?}", screen.grid_history_rows());
             if back <= screen.grid_history_rows().map_err(|e| e.to_string())? {
                 (Some(screen.grid_frame(back).map_err(|e| e.to_string())?), None)
             } else {
                 drop(screen);
                 let (cols, rows) = hub.initial_size.unwrap_or((80, 24));
                 let ledger: Vec<_> = hub.resize_ledger.iter().cloned().collect();
-                let (bytes, ranges, _, _, _) = hub.buffer.snapshot_after_ranges(None, &ledger);
-                (None, Some((cols, rows, bytes, ranges)))
+                let (bytes, ranges, start, _, _) = hub.buffer.snapshot_after_ranges(None, &ledger);
+                (None, Some((cols, rows, bytes, ranges, start)))
             }
         };
         if let Some(frame) = frame {
             return Ok(subscriber.frame(frame));
         }
-        let (cols, rows, history, ranges) = history.ok_or_else(|| "Grid history unavailable".to_string())?;
-        #[cfg(test)]
-        eprintln!("L24_DIAG transient cols={cols} rows={rows} bytes={} ranges={ranges:?}", history.len());
+        // The same cleaned full replay a fresh attach hands a per-viewer parser, so rows beyond
+        // the mirror's depth match what that viewer would have scrolled to.
+        let (cols, rows, mut history, ranges, start) =
+            history.ok_or_else(|| "Grid history unavailable".to_string())?;
+        let ranges = super::remote::clean_replay_history(&mut history, start, ranges, None);
         let mut transient = super::screen_mirror::ScreenMirror::new(cols, rows)
             .ok_or_else(|| "Grid history parser unavailable".to_string())?;
         transient.set_grid_history_unlimited().map_err(|e| e.to_string())?;

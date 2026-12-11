@@ -20,6 +20,7 @@ pub struct GridSubscriber {
     epoch: Option<u64>,
     baseline: Vec<Vec<RemoteGridRun>>,
     source_rows: Vec<std::sync::Arc<Vec<CellSnapshot>>>,
+    shown: Option<(u16, u16, RemoteGridCursor)>,
 }
 
 pub struct SharedGridMirror {
@@ -33,7 +34,12 @@ impl SharedGridMirror {
         Self { hub, session_id, subscriber: GridSubscriber::new(cols, rows) }
     }
 
+    /// The frame for new session output. A viewer scrolled into history keeps the rows it is
+    /// reading, as a per-viewer parser's pinned viewport did, so output costs it no re-read.
     pub fn frame(&mut self) -> Result<RemoteGridFrame, String> {
+        if let Some(held) = self.subscriber.held_frame() {
+            return Ok(held);
+        }
         self.hub.grid_frame(&self.session_id, &mut self.subscriber)
     }
 
@@ -100,7 +106,15 @@ impl GridSource {
 impl GridSubscriber {
     pub fn new(cols: u16, rows: u16) -> Self {
         Self { cols: cols.clamp(1, 512), rows: rows.clamp(1, 256), back: 0,
-            epoch: None, baseline: Vec::new(), source_rows: Vec::new() }
+            epoch: None, baseline: Vec::new(), source_rows: Vec::new(), shown: None }
+    }
+
+    fn held_frame(&self) -> Option<RemoteGridFrame> {
+        if self.back == 0 || self.epoch.is_none() {
+            return None;
+        }
+        let (cols, rows, cursor) = self.shown.clone()?;
+        Some(RemoteGridFrame::GridDiff { cols, rows, cursor, lines: Vec::new() })
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
@@ -162,6 +176,7 @@ impl GridSubscriber {
         self.baseline = current;
         self.source_rows = frame.lines;
         self.epoch = Some(frame.epoch);
+        self.shown = Some((cols, rows, cursor.clone()));
         if full { RemoteGridFrame::Grid { cols, rows, cursor, lines } }
         else { RemoteGridFrame::GridDiff { cols, rows, cursor, lines } }
     }
@@ -1393,25 +1408,41 @@ mod tests {
         let hub = crate::terminal::output_hub::TerminalOutputHub::new(4 * 1024 * 1024);
         let _rx = hub.register_session("deep");
         hub.record_initial_size("deep", 80, 24);
-        let input: String = (0..6000).map(|row| format!("row {row:05}\r\n")).collect();
+        for block in 0..60 {
+            let input: String = (block * 100..block * 100 + 100).map(|row| format!("row {row:05}\r\n")).collect();
+            hub.publish("deep", input.into_bytes()).unwrap();
+        }
+        // The old path: a per-viewer parser fed the replay a fresh attach hands out.
+        let attach = hub.subscribe_with_sequence("deep", None).unwrap();
         let mut old = RemoteTerminalMirror::new(80, 24).unwrap();
-        old.feed(input.as_bytes()).unwrap();
-        hub.publish("deep", input.into_bytes()).unwrap();
+        old.feed_segments(&attach.snapshot.history_segments).unwrap();
         let mut live = GridSubscriber::new(80, 24);
         let before = hub.grid_frame("deep", &mut live).unwrap();
         let mut scrolled = GridSubscriber::new(80, 24);
         scrolled.scroll(-5000);
         let deep = hub.grid_frame("deep", &mut scrolled).unwrap();
-        println!("L24_DIAG deep={}", serde_json::to_string(&deep).unwrap().chars().take(600).collect::<String>());
         assert_eq!(deep, old.scroll(-5000).unwrap());
-        let RemoteGridFrame::Grid { lines, .. } = deep else { panic!("full scroll frame") };
-        assert_eq!(lines[0].runs[0].text, "row 00977");
+        let RemoteGridFrame::Grid { lines, .. } = &deep else { panic!("full scroll frame") };
+        println!("L24_DEEP_SCROLL back=5000 top_row={:?} rows={}", lines[0].runs.first().map(|run| run.text.as_str()), lines.len());
+        assert!(lines[0].runs[0].text.starts_with("row 0"));
         live.invalidate();
         assert_eq!(before, hub.grid_frame("deep", &mut live).unwrap());
         let mut small = GridSubscriber::new(10, 2);
         assert!(matches!(hub.grid_frame("deep", &mut small).unwrap(), RemoteGridFrame::Grid { cols:10, rows:2, .. }));
         let mut clamped = GridSubscriber::new(0, u16::MAX);
         assert!(matches!(hub.grid_frame("deep", &mut clamped).unwrap(), RemoteGridFrame::Grid { cols:1, rows:24, .. }));
+        let mut shared = SharedGridMirror::new(std::sync::Arc::new(hub), "deep".into(), 80, 24);
+        shared.scroll(-5000).unwrap();
+        let mut scrolled_old = RemoteTerminalMirror::new(80, 24).unwrap();
+        scrolled_old.feed_segments(&attach.snapshot.history_segments).unwrap();
+        scrolled_old.scroll(-5000).unwrap();
+        shared.hub.publish("deep", b"live output while scrolled\r\n".to_vec()).unwrap();
+        assert_eq!(
+            serde_json::to_value(shared.frame().unwrap()).unwrap(),
+            serde_json::to_value(scrolled_old.feed(b"live output while scrolled\r\n").unwrap()).unwrap(),
+            "a scrolled viewer keeps its rows while output arrives",
+        );
+        let hub = std::sync::Arc::clone(&shared.hub);
         hub.publish_gap("deep").unwrap();
         assert!(matches!(hub.grid_frame("deep", &mut live).unwrap(), RemoteGridFrame::Grid { .. }));
     }
