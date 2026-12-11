@@ -49,6 +49,11 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+#[path = "transport_unix_mux.rs"]
+mod mux;
+
+pub use mux::{default_mux_pool, MuxHandle, MuxSupervisorPool, MUX_SUPERVISOR_FLAG};
+
 /// Hidden argv marker that puts a process into transport-supervisor mode.
 pub const SUPERVISOR_FLAG: &str = "--ferryx-ssh-supervisor";
 
@@ -94,6 +99,9 @@ struct SupervisorSpec {
 /// `ssh::password::run_askpass`. The `None` path also records that this executable implements
 /// supervisor mode, which is what allows bridge spawns to supervise their transports.
 pub fn run_supervisor_mode() -> Option<i32> {
+    if let Some(code) = mux::try_run_mux_supervisor_mode() {
+        return Some(code);
+    }
     match requested_spec() {
         Some(spec) => Some(run_supervisor(&spec)),
         None => {
@@ -136,6 +144,7 @@ pub struct Owner {
     stdio: Option<OwnerStdio>,
     transport_pid: Option<u32>,
     supervisor_program: PathBuf,
+    mux: Option<MuxHandle>,
 }
 
 struct ChildEnds {
@@ -275,6 +284,29 @@ impl Owner {
             }),
             transport_pid: None,
             supervisor_program,
+            mux: None,
+        })
+    }
+
+    /// Wraps a multiplexed supervisor handle as an [`Owner`].
+    pub fn from_mux(mut handle: MuxHandle) -> io::Result<Self> {
+        let (stdin, stdout, stderr) = handle
+            .take_stdio()
+            .ok_or_else(|| io::Error::other("mux supervisor stdio already consumed"))?;
+        let transport_pid = handle.transport_pid();
+        let supervisor_program = own_executable().unwrap_or_default();
+        Ok(Self {
+            lease_write: None,
+            report_read: None,
+            child_ends: None,
+            stdio: Some(OwnerStdio {
+                stdin,
+                stdout,
+                stderr,
+            }),
+            transport_pid: Some(transport_pid),
+            supervisor_program,
+            mux: Some(handle),
         })
     }
 
@@ -324,7 +356,11 @@ impl Owner {
 
     /// Ends the transport: the supervisor terminates and reaps its child, then exits.
     pub fn shutdown(&mut self) {
-        drop(self.lease_write.take());
+        if let Some(mux) = self.mux.as_mut() {
+            mux.shutdown();
+        } else {
+            drop(self.lease_write.take());
+        }
     }
 
     /// Gives up supervision without ending the transport.
@@ -335,7 +371,11 @@ impl Owner {
     /// successor process would require real descriptor transfer, which production does not do
     /// because remote sessions reconnect from a persisted descriptor.
     pub fn release(&mut self) {
-        std::mem::forget(self.lease_write.take());
+        if let Some(mux) = self.mux.as_mut() {
+            mux.release();
+        } else {
+            std::mem::forget(self.lease_write.take());
+        }
     }
 
     /// The program the supervisor runs from.

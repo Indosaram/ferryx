@@ -803,6 +803,16 @@ impl BridgeChildGuard {
         }
     }
 
+    #[cfg(unix)]
+    pub fn supervised_mux(owner: transport_unix::Owner, transport_pid: Option<u32>) -> Self {
+        Self {
+            pid: transport_pid,
+            child: None,
+            owner: Some(owner),
+            detached: false,
+        }
+    }
+
     /// Guard for a connection rebuilt from transferred state.
     ///
     /// The successor process does not own the child: the recorded pid is retained for
@@ -1105,30 +1115,24 @@ impl BridgeConnection {
 
     #[cfg(unix)]
     async fn spawn_supervised(plan: &ShellCommandPlan) -> Result<Self, BridgeError> {
-        let mut command = tokio::process::Command::new(&plan.program);
-        command.args(&plan.args).envs(
+        let envs: Vec<(std::ffi::OsString, Option<std::ffi::OsString>)> =
             crate::ssh::password::environment(&plan.args)
-                .map_err(|e| BridgeError::ProcessSpawn(e.message))?,
-        );
-        let owner = transport_unix::Owner::prepare(&mut command).map_err(|e| {
-            BridgeError::ProcessSpawn(format!("Failed to prepare transport supervision: {e}"))
+                .map_err(|e| BridgeError::ProcessSpawn(e.message))?
+                .into_iter()
+                .map(|(k, v)| (std::ffi::OsString::from(k), Some(std::ffi::OsString::from(v))))
+                .collect();
+        let program = plan.program.clone();
+        let args = plan.args.clone();
+        let handle = tokio::task::spawn_blocking(move || {
+            transport_unix::default_mux_pool().spawn_transport(&program, &args, &envs, None)
+        })
+        .await
+        .map_err(|e| BridgeError::ProcessSpawn(format!("SSH mux supervisor task failed: {e}")))?
+        .map_err(|e| BridgeError::ProcessSpawn(format!("Failed to start supervised SSH transport: {e}")))?;
+        let owner = transport_unix::Owner::from_mux(handle).map_err(|e| {
+            BridgeError::ProcessSpawn(format!("Failed to wrap mux supervisor handle: {e}"))
         })?;
-        let child = command.spawn().map_err(|e| {
-            BridgeError::ProcessSpawn(format!("Failed to start SSH supervisor: {e}"))
-        })?;
-        let owner = match owner.attach(&child).await {
-            Ok(owner) => owner,
-            Err(error) => {
-                // `attach` consumed the owner, so its drop already closed the lease and the
-                // supervisor ends any transport it started. Dropping the child handle last hands
-                // the supervisor to the runtime's orphan reaper, which reaps it once it exits.
-                drop(child);
-                return Err(BridgeError::ProcessSpawn(format!(
-                    "Failed to start transport supervision: {error}"
-                )));
-            }
-        };
-        Self::from_supervised_child(child, owner)
+        Self::from_supervised_mux(owner)
     }
 
     #[cfg(windows)]
@@ -1238,6 +1242,27 @@ impl BridgeConnection {
         })?;
         Self::assemble(stdin, stdout, stderr, move || {
             BridgeChildGuard::supervised(child, owner, transport_pid)
+        })
+    }
+
+    /// Creates a framed bridge connection backed by the shared multiplexed supervisor process.
+    #[cfg(unix)]
+    pub fn from_supervised_mux(mut owner: transport_unix::Owner) -> Result<Self, BridgeError> {
+        let transport_pid = owner.transport_pid();
+        let (stdin, stdout, stderr) = owner.take_stdio().ok_or_else(|| {
+            BridgeError::ProcessSpawn("Transport mux supervisor stdio already consumed".into())
+        })?;
+        let stdin = tokio::process::ChildStdin::from_std(stdin.into()).map_err(|e| {
+            BridgeError::ProcessSpawn(format!("Failed to adopt supervised stdin: {e}"))
+        })?;
+        let stdout = tokio::process::ChildStdout::from_std(stdout.into()).map_err(|e| {
+            BridgeError::ProcessSpawn(format!("Failed to adopt supervised stdout: {e}"))
+        })?;
+        let stderr = tokio::process::ChildStderr::from_std(stderr.into()).map_err(|e| {
+            BridgeError::ProcessSpawn(format!("Failed to adopt supervised stderr: {e}"))
+        })?;
+        Self::assemble(stdin, stdout, stderr, move || {
+            BridgeChildGuard::supervised_mux(owner, transport_pid)
         })
     }
 
