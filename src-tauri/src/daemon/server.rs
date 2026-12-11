@@ -1069,6 +1069,21 @@ pub fn get_socket_path() -> PathBuf {
     get_runtime_dir().join("daemon.port")
 }
 
+/// Resolves once the connection's reader reaches EOF or an error, i.e. the client is gone. The
+/// probe only fills the buffer and never consumes bytes: when a pipelined request arrives
+/// instead it stays buffered for the next `read_line` and this future never resolves.
+async fn wait_for_disconnect<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) {
+    let eof = std::future::poll_fn(|cx| {
+        std::pin::Pin::new(&mut *reader)
+            .poll_fill_buf(cx)
+            .map(|filled| filled.map_or(true, |buf| buf.is_empty()))
+    })
+    .await;
+    if !eof {
+        std::future::pending::<()>().await;
+    }
+}
+
 /// Uncertain-write fixture (QA builds only): after a remote write reached the remote PTY,
 /// park before WriteOk while QaWriteAckHold is armed for the session. The park ends on
 /// release (returns true: send WriteOk) or when the connection's reader reaches EOF/error
@@ -1080,20 +1095,9 @@ async fn qa_hold_write_ack<R: tokio::io::AsyncBufRead + Unpin>(session_id: &str,
     let Some(release) = crate::ipc::qa_barrier::write_ack_hold().applied(session_id) else {
         return true;
     };
-    let closed = async {
-        let eof = std::future::poll_fn(|cx| {
-            std::pin::Pin::new(&mut *reader)
-                .poll_fill_buf(cx)
-                .map(|filled| filled.map_or(true, |buf| buf.is_empty()))
-        })
-        .await;
-        if !eof {
-            std::future::pending::<()>().await;
-        }
-    };
     tokio::select! {
         _ = release.notified() => true,
-        _ = closed => false,
+        _ = wait_for_disconnect(reader) => false,
     }
 }
 
@@ -4657,6 +4661,53 @@ fn daemon_session_not_found(session_id: &str, source: &'static str) -> DaemonRes
             "kind": "session_not_found",
             "sessionId": session_id,
         })),
+    }
+}
+
+/// A blocking `ferryx ask`: it parks its connection until the person answers (minutes to a
+/// day), so it must neither pin a rolling handover nor outlive its caller's connection.
+fn is_long_poll_ask(request: &DaemonRequest) -> bool {
+    matches!(
+        request,
+        DaemonRequest::AgentControl { request: crate::agent_control::AgentControlOp::Ask(payload), .. }
+            if payload.hold.blocking
+    )
+}
+
+#[cfg(test)]
+mod long_poll_ask_tests {
+    use super::{is_long_poll_ask, wait_for_disconnect, DaemonRequest};
+    use crate::agent_control::{AgentControlOp, AskHold, AskPayload};
+    use std::time::Duration;
+
+    fn ask(blocking: bool) -> DaemonRequest {
+        DaemonRequest::AgentControl {
+            request: AgentControlOp::Ask(AskPayload {
+                request_id: "req-1".into(),
+                session_id: "session-1".into(),
+                question: "Ship it?".into(),
+                options: Vec::new(),
+                expires_at_ms: None,
+                hold: AskHold { blocking, ..AskHold::default() },
+            }),
+            host_id: None,
+            supervisor_fence: None,
+            supervisor_account: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_blocking_ask_is_a_long_poll_and_its_wait_ends_when_the_caller_hangs_up() {
+        assert!(is_long_poll_ask(&ask(true)));
+        assert!(!is_long_poll_ask(&ask(false)), "a --no-wait ask answers at once");
+
+        let (client, server) = tokio::io::duplex(64);
+        let (read_half, _write_half) = tokio::io::split(server);
+        let mut reader = tokio::io::BufReader::new(read_half);
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(5), wait_for_disconnect(&mut reader))
+            .await
+            .expect("a closed peer ends the disconnect wait");
     }
 }
 
@@ -8658,7 +8709,11 @@ impl DaemonServer {
                     // are excluded: they would keep a retiring daemon alive for as long as a
                     // subscriber stays connected. A Retired daemon refuses the guard; the request
                     // is still answered as before.
-                    let holds_retirement_guard = !matches!(
+                    // A blocking ask parks until the person answers; holding a guard that long
+                    // would freeze a rolling handover, so it is served unguarded and dropped
+                    // (marking its caller detached) when the client or the daemon goes away.
+                    let long_poll_ask = matches!(req.as_ref(), Ok(request) if is_long_poll_ask(request));
+                    let holds_retirement_guard = !long_poll_ask && !matches!(
                         req.as_ref(),
                         Ok(DaemonRequest::Attach { .. })
                             | Ok(DaemonRequest::MachineGateway)
@@ -8759,6 +8814,7 @@ impl DaemonServer {
                         } else { None }
                     } else { None };
                     let mut commit_reply_sent: Option<tokio::sync::oneshot::Sender<()>> = None;
+                    let mut caller_gone = false;
                     let resp = match req {
                 _ if busy_refusal.is_some() => busy_refusal.take().expect("checked above"),
                 _ if recovery_refusal.is_some() => recovery_refusal.expect("checked above"),
@@ -11358,43 +11414,62 @@ impl DaemonServer {
                     }
                 }
                 Ok(DaemonRequest::AgentControl { request, host_id, supervisor_fence, supervisor_account }) => {
-                    match crate::agent_control::fence::SupervisorFence::from_wire(supervisor_fence, supervisor_account) {
-                        Err(refusal) => crate::remote::server::agent_control_service::fence_response(&refusal),
-                        Ok(fence) => {
-                            // A recovery card is answered by this daemon's scheduler wherever its
-                            // session lives: it is not a prompt in any pane.
-                            if let Some(handled) =
-                                crate::remote::server::agent_control_service::recovery_card_answer(&request).await
-                            {
-                                match handled {
-                                    Ok(result) => DaemonResponse::AgentControlOk { result },
-                                    Err(error) => crate::remote::server::agent_control_service::error_response(error),
-                                }
-                            } else {
-                                match host_id {
-                                    None => {
-                                        crate::remote::server::agent_control_service::handle_fenced(
-                                            &self.remote_state,
-                                            request,
-                                            fence,
-                                        )
-                                        .await
+                    let serve = async {
+                        match crate::agent_control::fence::SupervisorFence::from_wire(supervisor_fence, supervisor_account) {
+                            Err(refusal) => crate::remote::server::agent_control_service::fence_response(&refusal),
+                            Ok(fence) => {
+                                // A recovery card is answered by this daemon's scheduler wherever its
+                                // session lives: it is not a prompt in any pane.
+                                if let Some(handled) =
+                                    crate::remote::server::agent_control_service::recovery_card_answer(&request).await
+                                {
+                                    match handled {
+                                        Ok(result) => DaemonResponse::AgentControlOk { result },
+                                        Err(error) => crate::remote::server::agent_control_service::error_response(error),
                                     }
-                                    // One execute, on the caller's request id. A lost answer stays
-                                    // outcome-unknown and is not issued again.
-                                    Some(host_id) => {
-                                        crate::remote::server::agent_control_service::forward_daemon(
-                                            &self.remote_state,
-                                            &self.paired_hosts,
-                                            host_id,
-                                            request,
-                                            fence,
-                                        )
-                                        .await
+                                } else {
+                                    match host_id {
+                                        None => {
+                                            crate::remote::server::agent_control_service::handle_fenced(
+                                                &self.remote_state,
+                                                request,
+                                                fence,
+                                            )
+                                            .await
+                                        }
+                                        // One execute, on the caller's request id. A lost answer stays
+                                        // outcome-unknown and is not issued again.
+                                        Some(host_id) => {
+                                            crate::remote::server::agent_control_service::forward_daemon(
+                                                &self.remote_state,
+                                                &self.paired_hosts,
+                                                host_id,
+                                                request,
+                                                fence,
+                                            )
+                                            .await
+                                        }
                                     }
                                 }
                             }
                         }
+                    };
+                    if long_poll_ask {
+                        // Dropping the pending ask runs its caller guard: the caller is marked
+                        // detached and a non-secret question falls back to the idle mailbox.
+                        tokio::select! {
+                            resp = serve => resp,
+                            _ = wait_for_disconnect(&mut reader) => {
+                                caller_gone = true;
+                                daemon_error("Ask caller disconnected")
+                            }
+                            _ = abort_rx.recv() => {
+                                caller_gone = true;
+                                daemon_error("Daemon handover aborted the ask connection")
+                            }
+                        }
+                    } else {
+                        serve.await
                     }
                 }
                 Ok(DaemonRequest::Browser {
@@ -11507,6 +11582,9 @@ impl DaemonServer {
                 }
                 Err(e) => daemon_error(format!("Malformed request: {e}"),),
             };
+            if caller_gone {
+                break;
+            }
 
             response_buf.clear();
             serde_json::to_writer(&mut response_buf, &resp).unwrap();

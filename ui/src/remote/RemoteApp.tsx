@@ -291,6 +291,10 @@ import { usePhoneNavigation } from "./home/usePhoneNavigation";
 import { edgeSwipeHostSupported, useEdgeSwipeBack } from "./home/useEdgeSwipeBack";
 import { usePhoneSupervisor } from "./home/usePhoneSupervisor";
 import { usePhonePanel, type PanelActionResult } from "./supervisorPanel/usePhonePanel";
+import { AGENT_CONTROL_API, parseMutationFailedEvent, type AgentControlRequest } from "../lib/supervisorPanel/model";
+import type { AgentControlSendResult, SessionTriagePort } from "../lib/supervisorPanel/usePanelAttention";
+import type { SupervisorHttpResponse } from "./remoteSupervisor";
+import type { UndoHandle } from "../lib/supervisorPanel/contract";
 import {
   effectivePanelState,
   NO_HUB_HOST_MESSAGE,
@@ -674,6 +678,45 @@ function record(value: unknown): Record<string, unknown> | null {
 
 function optionalString(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value : null;
+}
+
+/**
+ * The host's answer to one agent-control team operation. A refusal keeps the daemon's wire code
+ * (`REQUEST_CONFLICT`, `UNAUTHORIZED`, ...). The team route answers a mark with the session's new
+ * triage (`{ session: { sessionId, triage } }`) and no undo field, so the Undo of a Done / Snooze
+ * is the daemon's own undo contract: `open` fenced on the episode and revision the mark produced.
+ */
+function agentControlSendResult(request: AgentControlRequest<unknown>, res: SupervisorHttpResponse): AgentControlSendResult {
+  let data: unknown = null;
+  try {
+    data = JSON.parse(typeof res.body === "string" ? res.body : new TextDecoder().decode(res.body));
+  } catch {
+    data = null;
+  }
+  const reply = record(data);
+  if (res.status < 200 || res.status >= 300) {
+    const error = record(reply?.error);
+    return {
+      ok: false,
+      code: optionalString(error?.code) ?? `HTTP_${res.status}`,
+      message: optionalString(error?.message) ?? "",
+    };
+  }
+  if (reply && "undo" in reply) return { ok: true, undo: reply.undo as UndoHandle | null };
+  if (request.op !== "triage" || record(request.body)?.state === "open") return { ok: true };
+  const session = record(reply?.session);
+  const triage = record(session?.triage);
+  const sessionId = optionalString(session?.sessionId);
+  const expectedEpisode = optionalString(triage?.episode);
+  const expectedRevision = triage?.triageRevision;
+  if (!sessionId || !expectedEpisode || typeof expectedRevision !== "number") return { ok: true };
+  return {
+    ok: true,
+    undo: {
+      kind: "sessionTriage",
+      payload: { sessionId, expectedEpisode, expectedRevision, previousSettledAtMs: null, previousSnoozeUntilMs: null },
+    },
+  };
 }
 
 /** The events socket's push that a session's prompt card may have changed (answered elsewhere). */
@@ -4059,6 +4102,32 @@ export const RemoteHostConnection: React.FC<{
     bus: supervisorBus,
     enabled: supervisorFeedEnabled,
   });
+  // Done / Snooze / Undo, inbox answers (sealed secrets included) and held-draft clears go to the
+  // pinned panel host's team route through its authenticated request function; `mutation.failed`
+  // frames arrive on the same machine events bus the panel already reads.
+  const panelFetchRef = useRef(panelFetch);
+  panelFetchRef.current = panelFetch;
+  const panelCanSend = supervisorFeedEnabled && panelFetch !== null;
+  const sessionTriagePort = useMemo<SessionTriagePort | undefined>(() => {
+    if (!panelHostId || !panelCanSend) return undefined;
+    return {
+      send: async (request) => {
+        const fetchLike = panelFetchRef.current;
+        if (!fetchLike) return { ok: false, code: "UNAVAILABLE", message: "This computer is not reachable right now." };
+        const res = await fetchLike(`${AGENT_CONTROL_API}/team/${request.op}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(request.body),
+        });
+        return agentControlSendResult(request, res);
+      },
+      subscribeMutationFailed: (handler) =>
+        supervisorBus.subscribe(panelHostId, (frame) => {
+          const event = parseMutationFailedEvent(frame);
+          if (event) handler(event);
+        }),
+    };
+  }, [panelHostId, panelCanSend, supervisorBus]);
   // The panel is the home with or without a hub: no pinned host is the setup card, not a fallback.
   const panelState = effectivePanelState(panelHostId, phonePanel.state, accountDiscovery.loading);
   const setupHost = pickSetupHost(panelHostId, phoneSupervisor.machines);
@@ -7456,6 +7525,7 @@ export const RemoteHostConnection: React.FC<{
             computerLabel: panelComputerLabel,
             // The pinned panel host's account machineId (the attach-key pin key), never a sessionRef host id.
             machineId: panelHostId,
+            triage: sessionTriagePort,
             onRefresh: () =>
               Promise.allSettled([
                 phonePanel.refresh(),

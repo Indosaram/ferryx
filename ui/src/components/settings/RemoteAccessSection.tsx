@@ -5,6 +5,7 @@ import QRCode from "qrcode";
 import {
   createPairingCode,
   getAgentControlSettings,
+  openRemoteInBrowser,
   setAgentControlSettings,
   type AgentControlSettings,
   type DeviceInfo,
@@ -430,6 +431,7 @@ export function RemoteAccessSection({ detailsOnly = false, hideTitle = false, pa
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [roleBusyId, setRoleBusyId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [openingBrowser, setOpeningBrowser] = useState(false);
   const [relayUrl, setRelayUrl] = useState(appliedRelayUrl);
   const [relayUrlDirty, setRelayUrlDirty] = useState(false);
 
@@ -452,6 +454,18 @@ export function RemoteAccessSection({ detailsOnly = false, hideTitle = false, pa
       await toggleRemoteAccess(enabled, relayUrl);
     } catch (error: unknown) {
       setActionError(errorMessage(error, "Failed to update remote access"));
+    }
+  };
+
+  const handleOpenInBrowser = async () => {
+    setActionError(null);
+    setOpeningBrowser(true);
+    try {
+      await openRemoteInBrowser();
+    } catch (error: unknown) {
+      setActionError(errorMessage(error, "Failed to open the remote client in the browser"));
+    } finally {
+      setOpeningBrowser(false);
     }
   };
 
@@ -548,6 +562,23 @@ export function RemoteAccessSection({ detailsOnly = false, hideTitle = false, pa
             onCheckedChange={(checked) => void handleToggle(checked)}
           />
         </SettingRow>
+
+        {status?.enabled ? (
+          <SettingRow
+            label="Open in browser"
+            description="Open this machine's remote client in your browser, already signed in."
+          >
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={loading || statusError || openingBrowser}
+              onClick={() => void handleOpenInBrowser()}
+            >
+              Open in browser
+            </Button>
+          </SettingRow>
+        ) : null}
 
         <div className="flex flex-col gap-2 border-b border-border/40 py-3 last:border-0 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
           <div className="max-w-[480px] space-y-0.5">
