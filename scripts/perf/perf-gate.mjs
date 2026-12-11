@@ -874,8 +874,13 @@ async function main(argv = process.argv.slice(2)) {
   const qaBarrierDir = options.guiCycleTabs ? path.join(root, runId, 'barriers') : null;
   if (qaBarrierDir) {
     mkdirSync(qaBarrierDir, { recursive: true });
+    // With the channel active, every native attach also writes its QA receipts: they need the
+    // operation nonce and the profile's receipts dir, or the attach fails with IO_ERROR
+    // (qa_barrier.rs append_native_binding_persisted).
+    mkdirSync(path.join(root, runId, 'receipts'), { recursive: true });
     childEnv.FERRYX_QA_BARRIER_DIR = qaBarrierDir;
     childEnv.FERRYX_QA_RUN_ID = runId;
+    childEnv.FERRYX_QA_OPERATION_ID = `${runId}-gui`;
   }
   for (const key of ['FERRYX_RUNTIME_DIR', 'FERRYX_DATA_DIR', 'FERRYX_SESSION_DIR', 'HOME', 'TMPDIR']) {
     if (!isInside(childEnv[key], root)) throw new GuardError(`${key} escaped the temp root`);
