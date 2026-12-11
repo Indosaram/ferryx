@@ -183,10 +183,12 @@ async fn cooperative_drain_releases_ssh_session_from_draining_predecessor_and_re
         Some(pred_terminals),
     ));
     let record = handover_persistence_record("drain-ssh", "existing-target");
+    let descriptor: crate::terminal::remote::RemoteSessionDescriptor =
+        serde_json::from_value(record["descriptor"].clone()).unwrap();
     predecessor
         .terminal_service
         .remote()
-        .restore(record.descriptor.clone())
+        .restore(descriptor)
         .unwrap();
     assert!(predecessor.terminal_service.remote().contains("drain-ssh"));
 

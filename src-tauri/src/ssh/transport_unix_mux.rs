@@ -1007,10 +1007,10 @@ mod tests {
         let mut h1 = pool
             .spawn_transport("/bin/sh", &["-c".into(), "cat".into()], &[], None)
             .expect("spawn h1");
-        let mut h2 = pool
+        let h2 = pool
             .spawn_transport("/bin/sh", &["-c".into(), "cat".into()], &[], None)
             .expect("spawn h2");
-        let mut h3 = pool
+        let h3 = pool
             .spawn_transport("/bin/sh", &["-c".into(), "cat".into()], &[], None)
             .expect("spawn h3");
 
