@@ -1382,7 +1382,7 @@ impl<'a> Iterator for Records<'a> {
 }
 
 #[cfg(unix)]
-mod shm {
+pub(crate) mod shm {
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::ptr::NonNull;
@@ -1447,7 +1447,7 @@ mod shm {
         Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free shm name"))
     }
 
-    pub(super) fn create(len: usize) -> io::Result<OwnedFd> {
+    pub(crate) fn create(len: usize) -> io::Result<OwnedFd> {
         let fd = anonymous_object()?;
         // Sized exactly once: a macOS shm object cannot be resized afterwards.
         // SAFETY: plain ftruncate on our own fd.
@@ -1455,14 +1455,14 @@ mod shm {
         Ok(fd)
     }
 
-    pub(super) fn size(fd: &OwnedFd) -> io::Result<usize> {
+    pub(crate) fn size(fd: &OwnedFd) -> io::Result<usize> {
         // SAFETY: `stat` is plain data and fully written by a successful fstat.
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         check(unsafe { libc::fstat(fd.as_raw_fd(), &mut stat) })?;
         Ok(stat.st_size as usize)
     }
 
-    pub(super) fn map(fd: &OwnedFd, len: usize) -> io::Result<(NonNull<u8>, usize)> {
+    pub(crate) fn map(fd: &OwnedFd, len: usize) -> io::Result<(NonNull<u8>, usize)> {
         // SAFETY: a fresh shared mapping of our own fd; checked against MAP_FAILED below.
         let ptr = unsafe {
             libc::mmap(

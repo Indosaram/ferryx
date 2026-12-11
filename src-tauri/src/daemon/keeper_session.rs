@@ -1222,6 +1222,11 @@ impl KeeperSessionHost {
         bytes: &[u8],
     ) -> Result<u64, KeeperSessionError> {
         self.with_client(|client| {
+            if client.supports(ferryx_ptykeeper::CAPABILITY_CHECKPOINT_FD) {
+                return client
+                    .checkpoint_install_fd(session_id, epoch, checkpoint_id, offset, bytes)
+                    .map(|reply| reply.stored_bytes);
+            }
             if bytes.len() <= KEEPER_MAX_PAYLOAD_BYTES as usize / 2 {
                 let reply = client.checkpoint_install(
                     session_id,
@@ -1901,6 +1906,9 @@ pub struct KeeperRuntime {
 /// The receiver a keeper session's bytes are pushed into, sized like a direct PTY's read channel.
 const KEEPER_OUTPUT_CAPACITY: usize = 1024;
 
+/// How long direct input waits for a PTY that is not draining, like the keeper's own `WRITE`.
+const DIRECT_INPUT_BUDGET: Duration = Duration::from_secs(2);
+
 /// How long a direct reader waits for output before it looks at the checkpoint clock again.
 const DIRECT_IDLE_WAIT: Duration = Duration::from_secs(1);
 
@@ -1929,6 +1937,9 @@ struct PtyHandoff {
     stop: Option<(std::os::unix::net::UnixStream, std::os::unix::net::UnixStream)>,
     active: parking_lot::Mutex<usize>,
     released: parking_lot::Condvar,
+    /// Input writers for the PTYs held right now, so keystrokes go straight to the master instead
+    /// of through a keeper `WRITE`. An entry lives exactly as long as the acquire it came from.
+    inputs: parking_lot::Mutex<BTreeMap<String, Arc<ferryx_ptykeeper::handoff::DirectInput>>>,
 }
 
 enum HandoffConnection {
@@ -1954,6 +1965,7 @@ impl PtyHandoff {
             stop,
             active: parking_lot::Mutex::new(0),
             released: parking_lot::Condvar::new(),
+            inputs: parking_lot::Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -1987,6 +1999,14 @@ impl PtyHandoff {
         match client.acquire(session_id, epoch) {
             Ok(pty) => {
                 *self.active.lock() += 1;
+                match pty.input() {
+                    Ok(input) => {
+                        self.inputs.lock().insert(session_id.to_string(), Arc::new(input));
+                    }
+                    Err(error) => {
+                        tracing::debug!(session_id, %error, "no direct input; keystrokes go through the keeper");
+                    }
+                }
                 Some(pty)
             }
             Err(error) => {
@@ -2003,6 +2023,8 @@ impl PtyHandoff {
     /// Gives the PTY back: the writer role first, then `RELEASE_PTY`. A fenced reader has nothing
     /// to give back, because the keeper already took the PTY.
     fn release(&self, mut pty: ferryx_ptykeeper::handoff::DirectPty, fenced: bool) {
+        // Input stops going to the master before the keeper can take it back.
+        self.inputs.lock().remove(pty.session_id());
         pty.stop_writing();
         if !fenced {
             if let HandoffConnection::Open(client) = &mut *self.client.lock() {
@@ -2041,6 +2063,11 @@ impl PtyHandoff {
         // back any PTY a reader that did not stop in time still holds: that reader is fenced.
         *self.client.lock() = HandoffConnection::Unknown;
         all_released
+    }
+
+    /// The direct input writer of a PTY this daemon holds, if any.
+    fn input(&self, session_id: &str) -> Option<Arc<ferryx_ptykeeper::handoff::DirectInput>> {
+        self.inputs.lock().get(session_id).cloned()
     }
 
     /// Lets readers acquire again (a handover that did not commit).
@@ -2698,6 +2725,20 @@ impl KeeperRuntime {
         data: &[u8],
     ) -> Result<(), KeeperSessionError> {
         let epoch = self.current_epoch(session_id)?;
+        // While this daemon holds the PTY its input goes straight to the master: the keeper is not
+        // woken per keystroke. A fenced writer falls back to the keeper, which fences the epoch.
+        if let Some(input) = self.handoff.input(session_id) {
+            match input.write_all(data, DIRECT_INPUT_BUDGET) {
+                Ok(()) => {
+                    self.wake(session_id);
+                    return Ok(());
+                }
+                Err(ferryx_ptykeeper::handoff::DirectInputError::Fenced) => {}
+                Err(ferryx_ptykeeper::handoff::DirectInputError::Io(error)) => {
+                    return Err(KeeperSessionError::Keeper(KeeperClientError::Io(error)));
+                }
+            }
+        }
         let accepted = self.host.write_input(session_id, epoch, data)?;
         demand_full_write(session_id, data.len(), accepted)?;
         self.wake(session_id);

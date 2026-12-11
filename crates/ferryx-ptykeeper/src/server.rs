@@ -502,6 +502,7 @@ fn dispatch_verb(state: &ServerState, frame: &Frame) -> KeeperResult<Reply> {
                     "capabilities": [
                         crate::CAPABILITY_EPOCH_FENCED_CHECKPOINT,
                         crate::CAPABILITY_FD_HANDOFF,
+                        crate::CAPABILITY_CHECKPOINT_FD,
                     ],
                 }),
             )]))
@@ -775,7 +776,23 @@ fn dispatch_verb(state: &ServerState, frame: &Frame) -> KeeperResult<Reply> {
             let sequence_offset = required_u64(&frame.payload, "sequenceOffset")?;
             let epoch = fenced_epoch(state, &session_id, &frame.payload)?;
             let total_bytes = optional_u64(&frame.payload, "totalBytes")?;
-            let data = bytes_at(&frame.payload, "data")?;
+            // `checkpoint-fd-v1`: the data rides as one shared-memory descriptor instead of base64.
+            let data = match frame.fds.first() {
+                Some(fd) => {
+                    let total = total_bytes
+                        .ok_or_else(|| bad("a checkpoint descriptor needs totalBytes"))?;
+                    if total > crate::checkpoint::MAX_CHECKPOINT_BYTES {
+                        return Err(bad(format!(
+                            "a {total} byte checkpoint exceeds the {} byte cap",
+                            crate::checkpoint::MAX_CHECKPOINT_BYTES
+                        )));
+                    }
+                    Some(crate::handoff::read_shared(fd, total as usize).map_err(|error| {
+                        bad(format!("the checkpoint descriptor is unreadable: {error}"))
+                    })?)
+                }
+                None => bytes_at(&frame.payload, "data")?,
+            };
             let ack = match data {
                 // Complete in one frame: commit immediately. A declaration that disagrees with the
                 // bytes carried is passed through rather than corrected, so the store's typed
@@ -2746,20 +2763,54 @@ mod tests {
     }
 
     #[test]
+    fn a_checkpoint_installed_through_a_descriptor_reads_back_byte_for_byte() {
+        let (keeper, session_id) = keeper_with_a_checkpoint(b"x", 1);
+        let state = ServerState::new(Arc::clone(&keeper), unsafe { libc::getuid() });
+        let bytes: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        let install = |total: u64, id: &str| {
+            frame(
+                Kind::CheckpointInstall,
+                3,
+                serde_json::json!({
+                    "sessionId": session_id,
+                    "checkpointId": id,
+                    "sequenceOffset": 7,
+                    "totalBytes": total,
+                    "epoch": 1,
+                }),
+            )
+            .with_fds(vec![crate::handoff::shared_copy(&bytes).expect("shared copy")])
+        };
+        // A declaration past what the object holds is refused, and the previous point is kept.
+        let refused = only(&state, &install(bytes.len() as u64 + 1, "cp-too-long"));
+        assert_eq!(refused.kind, Kind::Error, "{refused:?}");
+        assert_eq!(keeper.checkpoint_info(&session_id).expect("info").checkpoint_id, "cp-1");
+
+        let ack = only(&state, &install(bytes.len() as u64, "cp-fd"));
+        assert_eq!(ack.kind, Kind::CheckpointAck, "{ack:?}");
+        assert_eq!(ack.payload["storedBytes"], bytes.len() as u64);
+        let info = keeper.checkpoint_info(&session_id).expect("info");
+        assert_eq!((info.checkpoint_id.as_str(), info.sequence_offset), ("cp-fd", 7));
+        assert_eq!(keeper.checkpoint_bytes(&session_id).expect("committed"), bytes);
+    }
+
+    #[test]
     fn hello_advertises_the_fenced_checkpoint_capability_once_the_daemon_reads_it() {
         // `epoch-fenced-checkpoint-v1` is the daemon's licence to stop sending the unfenced
         // `REPLAY`/`HEAD` verbs: seeing it, the client's `refuse_unfenced` turns an epoch-less read
         // into a hard error. `.omo/evidence/keeper-concurrency/REPLY-daemon-fenced-reads.md` records
         // the audit that no such call site remains, so the flag is advertised. `fd-handoff-v1` is
-        // the PTY handoff (`ACQUIRE_PTY`/`RELEASE_PTY`). It is the exact list, so a stray extra
-        // capability is a failure rather than a detail.
+        // the PTY handoff (`ACQUIRE_PTY`/`RELEASE_PTY`), `checkpoint-fd-v1` the descriptor form of
+        // `CHECKPOINT_INSTALL`. It is the exact list, so a stray extra capability is a failure rather
+        // than a detail.
         let reply = only(&state(), &frame(Kind::Hello, 1, serde_json::json!({})));
         assert_eq!(reply.kind, Kind::HelloAck);
         assert_eq!(
             reply.payload["capabilities"],
             serde_json::json!([
                 crate::CAPABILITY_EPOCH_FENCED_CHECKPOINT,
-                crate::CAPABILITY_FD_HANDOFF
+                crate::CAPABILITY_FD_HANDOFF,
+                crate::CAPABILITY_CHECKPOINT_FD
             ]),
             "the handshake advertises exactly the capabilities this keeper serves: {:?}",
             reply.payload

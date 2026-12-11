@@ -924,6 +924,32 @@ impl KeeperClient {
         self.checkpoint_call(KeeperKind::CheckpointInstall, payload)
     }
 
+    /// Installs a whole checkpoint in one frame whose data rides as a shared-memory descriptor
+    /// (`checkpoint-fd-v1`), so the keeper copies the bytes once instead of decoding base64 out of
+    /// JSON. Only for a keeper that advertises [`ferryx_ptykeeper::CAPABILITY_CHECKPOINT_FD`].
+    pub fn checkpoint_install_fd(&mut self, session_id: &str, epoch: u64, checkpoint_id: &str,
+        sequence_offset: u64, data: &[u8]) -> Result<CheckpointReply, KeeperClientError> {
+        use ferryx_ptykeeper::protocol::{self as wire, Frame, Kind};
+        use std::os::fd::AsRawFd as _;
+        let shared = ferryx_ptykeeper::handoff::shared_copy(data)?;
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let frame = Frame::new(
+            Kind::CheckpointInstall,
+            request_id.clone(),
+            self.next_sequence,
+            json!({ "sessionId": session_id, "epoch": epoch, "checkpointId": checkpoint_id,
+                "sequenceOffset": sequence_offset, "totalBytes": data.len() as u64 }),
+        )
+        .with_fds(vec![shared]);
+        self.next_sequence = self.next_sequence.wrapping_add(1);
+        wire::send_frame(self.stream.as_raw_fd(), &frame).map_err(|error| match error {
+            wire::WireError::Io(error) => KeeperClientError::Io(error),
+            other => protocol_error(other.to_string()),
+        })?;
+        let reply = self.receive(&request_id)?;
+        Ok(checkpoint_reply(&Self::expect_kind(reply, KeeperKind::CheckpointAck)?.payload))
+    }
+
     /// Sends one chunk of an open checkpoint upload, in `chunk_index` order.
     pub fn checkpoint_chunk(&mut self, session_id: &str, epoch: u64, checkpoint_id: &str,
         chunk_index: u32, data: &[u8]) -> Result<CheckpointReply, KeeperClientError> {

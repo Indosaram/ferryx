@@ -84,3 +84,9 @@ pub const CAPABILITY_EPOCH_FENCED_CHECKPOINT: &str = "epoch-fenced-checkpoint-v1
 /// a session's PTY into the keeper-owned shared output log ([`handoff`]). A daemon that does not see
 /// it keeps paging output with `REPLAY`.
 pub const CAPABILITY_FD_HANDOFF: &str = "fd-handoff-v1";
+
+/// Advertised by a keeper that accepts `CHECKPOINT_INSTALL` with one descriptor instead of base64
+/// `data`: a shared-memory object whose first `totalBytes` bytes are the checkpoint. The keeper copies
+/// it once instead of parsing and decoding it out of JSON. A daemon that does not see it uploads
+/// base64 chunks as before.
+pub const CAPABILITY_CHECKPOINT_FD: &str = "checkpoint-fd-v1";

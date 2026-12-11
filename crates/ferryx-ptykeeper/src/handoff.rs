@@ -66,6 +66,43 @@ impl HandoffError {
     }
 }
 
+/// A shared-memory object holding a copy of `bytes`, for a `CHECKPOINT_INSTALL` that carries its
+/// data as a descriptor ([`crate::CAPABILITY_CHECKPOINT_FD`]).
+pub fn shared_copy(bytes: &[u8]) -> std::io::Result<OwnedFd> {
+    let len = bytes.len().max(1);
+    let fd = crate::rawlog::shm::create(len)?;
+    let (base, mapped) = crate::rawlog::shm::map(&fd, len)?;
+    // SAFETY: `base` is a fresh writable mapping of `mapped >= bytes.len()` bytes that nothing else
+    // references; it is unmapped right after the copy.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), base.as_ptr(), bytes.len());
+        libc::munmap(base.as_ptr().cast(), mapped);
+    }
+    Ok(fd)
+}
+
+/// The first `len` bytes of a shared-memory object a peer sent ([`shared_copy`]'s inverse).
+pub fn read_shared(fd: &OwnedFd, len: usize) -> std::io::Result<Vec<u8>> {
+    let size = crate::rawlog::shm::size(fd)?;
+    if size < len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!("the shared object holds {size} bytes, fewer than the {len} declared"),
+        ));
+    }
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let (base, mapped) = crate::rawlog::shm::map(fd, len)?;
+    // SAFETY: `base` maps at least `len` readable bytes; they are copied out before the unmap.
+    let bytes = unsafe {
+        let bytes = std::slice::from_raw_parts(base.as_ptr(), len).to_vec();
+        libc::munmap(base.as_ptr().cast(), mapped);
+        bytes
+    };
+    Ok(bytes)
+}
+
 /// The connection that holds a daemon's acquired PTYs.
 pub struct HandoffClient {
     stream: UnixStream,
@@ -282,9 +319,78 @@ impl DirectPty {
         Ok(outcome)
     }
 
+    /// A handle that writes the PTY's input directly, from any thread, for as long as this reader
+    /// holds the writer role; it refuses once the keeper fenced it (see [`DirectInput::write_all`]).
+    pub fn input(&self) -> std::io::Result<DirectInput> {
+        Ok(DirectInput {
+            master: self.master.try_clone()?,
+            log: self.log.raw().reader(),
+            writer_epoch: self.writer_epoch,
+        })
+    }
+
     /// Gives up the writer role (before `RELEASE_PTY`). A fenced writer has none to give up.
     pub fn stop_writing(&mut self) {
         let _ = self.log.raw_mut().release_writer();
+    }
+}
+
+/// Input written straight to an acquired PTY's master, so keystrokes do not cross the keeper socket
+/// while this daemon holds the PTY.
+pub struct DirectInput {
+    master: OwnedFd,
+    log: crate::rawlog::RawLogReader,
+    writer_epoch: u64,
+}
+
+/// Why [`DirectInput::write_all`] wrote nothing more.
+#[derive(Debug, thiserror::Error)]
+pub enum DirectInputError {
+    /// The keeper took the PTY back: input must go through the keeper again.
+    #[error("the keeper fenced this writer")]
+    Fenced,
+    #[error("pty input: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+impl DirectInput {
+    /// Writes all of `data`, waiting at most `budget` for the PTY to accept it (a stopped child
+    /// leaves the slave undrained, and an unbounded wait would hang the caller). Refused before any
+    /// byte is written when the keeper has fenced this writer.
+    pub fn write_all(&self, data: &[u8], budget: Duration) -> Result<(), DirectInputError> {
+        if self.log.writer_epoch() != self.writer_epoch {
+            return Err(DirectInputError::Fenced);
+        }
+        let deadline = std::time::Instant::now() + budget;
+        let mut written = 0usize;
+        while written < data.len() {
+            let rest = &data[written..];
+            // SAFETY: `rest` is a valid readable slice and the descriptor is owned by `self`.
+            let n = unsafe { libc::write(self.master.as_raw_fd(), rest.as_ptr().cast(), rest.len()) };
+            if n >= 0 {
+                written += n as usize;
+                continue;
+            }
+            let error = std::io::Error::last_os_error();
+            match error.kind() {
+                std::io::ErrorKind::Interrupted => {}
+                std::io::ErrorKind::WouldBlock => {
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() {
+                        return Err(DirectInputError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!("the pty did not accept {} of {} bytes within {budget:?}", rest.len(), data.len()),
+                        )));
+                    }
+                    let mut fd = libc::pollfd { fd: self.master.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+                    let millis = left.as_millis().min(i32::MAX as u128) as i32;
+                    // SAFETY: one valid pollfd.
+                    unsafe { libc::poll(&mut fd, 1, millis) };
+                }
+                _ => return Err(error.into()),
+            }
+        }
+        Ok(())
     }
 }
 
