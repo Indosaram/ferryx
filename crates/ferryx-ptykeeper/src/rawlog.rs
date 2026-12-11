@@ -1181,9 +1181,15 @@ impl RawLog {
         }
         let grown = ring * 2;
         let shift = grown.trailing_zeros() << RING_SHIFT_POS;
-        let _ = h.flags.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |flags| {
-            Some((flags & !RING_SHIFT_MASK) | shift)
-        });
+        let mut flags = h.flags.load(Ordering::Relaxed);
+        while let Err(current) = h.flags.compare_exchange_weak(
+            flags,
+            (flags & !RING_SHIFT_MASK) | shift,
+            Ordering::SeqCst,
+            Ordering::Relaxed,
+        ) {
+            flags = current;
+        }
         // As for the tail: the size is published before any data write that reuses bytes only the
         // old size mapped.
         fence(Ordering::Release);
