@@ -288,7 +288,7 @@
 
 .mail-root .ProseMirror p { margin: 0.25em 0; }
 .mail-root .ProseMirror blockquote { border-left: 3px solid var(--border); padding-left: 1em; color: var(--muted-foreground); }
-.mail-root .ProseMirror ul, .ProseMirror ol { padding-left: 1.5em; }
+.mail-root .ProseMirror ul, .mail-root .ProseMirror ol { padding-left: 1.5em; }
 .mail-root .ProseMirror a { color: var(--primary); text-decoration: underline; }
 /* Node selections (e.g. a node-selected quote header) must be visible. */
 .mail-root .ProseMirror .ProseMirror-selectednode { outline: 2px solid var(--primary); }
@@ -297,7 +297,7 @@
 .mail-root {
   user-select: none;
   -webkit-user-select: none;
-  font-size: var(--maho-base-font-size, 14px);
+  font-size: var(--mail-base-font-size, 14px);
 }
 
 /* Context menu */

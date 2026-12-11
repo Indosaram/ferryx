@@ -5,17 +5,20 @@ import {useMailClient} from '../hooks/useMailClient';
 import {EmailList} from '../components/layout/EmailList';
 import {TestProviders, createMockAccount, createMockEmail, createMockEmailDetail, createMockFolder} from '../test/mocks';
 import * as api from '../api';
+import {UNDO_WINDOW_MS} from '../hooks/useDeferredCommits';
+import {MAIL_ERROR_CODES, MailCallError} from '../mail_errors';
 
 vi.mock('../i18n', () => ({}));
 vi.mock('../mojo_client', () => ({
   handler: {listAccounts: async () => ({ok: true, resultJson: '[{"id":"acc-1","email":"user@example.com","auth_type":"password"}]'}), getBrowserUiPrefs: async () => ({prefsJson: '{}'})},
+  // The calendar view subscribes to calendar events through the same router (useCalendarClient).
   callbackRouter: {onAccountsChanged: {addListener: vi.fn()}, onBrowserUiPrefsChanged: {addListener: vi.fn()}, onLifecycleChanged: {addListener: vi.fn()}, onCalendar: {addListener: vi.fn()}, removeListener: vi.fn()},
 }));
 vi.mock('../api', () => ({
   listAccounts: vi.fn(), listFolders: vi.fn(), syncFolders: vi.fn(), listEmails: vi.fn(), getEmail: vi.fn(),
   moveEmail: vi.fn(), deleteEmail: vi.fn(), reconnectAccount: vi.fn(), startOAuth2: vi.fn(),
   listSavedSearches: vi.fn(), searchEmails: vi.fn(), md5Hash: vi.fn(), getAppSetting: vi.fn(),
-  startAutoSync: vi.fn(), stopAutoSync: vi.fn(), startScheduler: vi.fn(), stopScheduler: vi.fn(),
+  startAutoSync: vi.fn(async () => undefined), stopAutoSync: vi.fn(async () => undefined), startScheduler: vi.fn(async () => undefined), stopScheduler: vi.fn(async () => undefined),
   listCalendarEvents: vi.fn(), listAccountCalendars: vi.fn(), listCalendarCategories: vi.fn(),
   toggleStar: vi.fn(), markRead: vi.fn(), getReplyContext: vi.fn(),
   listPinnedEmails: vi.fn().mockResolvedValue([]),
@@ -122,7 +125,7 @@ describe('reader shell regressions', () => {
     {key: 'r', metaKey: true, binding: 'Ctrl+r'},
     {key: '#', code: 'Digit3', shiftKey: true, binding: '#'},
   ])('Calendar does not consume mail binding $key $binding', async input => {
-    if (input.binding) localStorage.setItem('maho-toolbar-config-cache', JSON.stringify({shortcuts: {reply: input.binding}}));
+    if (input.binding) localStorage.setItem('ferryx.mail.toolbarConfigCache', JSON.stringify({shortcuts: {reply: input.binding}}));
     await mountShell();
     await openEmail();
     await act(async () => {fireEvent.click(screen.getByText('Calendar'));});
@@ -207,18 +210,30 @@ describe('reader shell regressions', () => {
     expect(api.searchEmails).toHaveBeenCalledWith(expect.objectContaining({query: 'invoice'}));
   });
   it('R-4 recovery reconnects the failing account without choosing Gmail', async () => {
-    vi.mocked(api.getEmail).mockRejectedValue(new Error('invalid_grant'));
+    // F11: the reader branches on the structured code, never on the message text.
+    vi.mocked(api.getEmail).mockRejectedValue(new MailCallError({code: MAIL_ERROR_CODES.authRequired, message: 'invalid_grant', details: {}}));
     await mountShell();
     await openEmail();
     await act(async () => {fireEvent.click(screen.getByText('Reconnect'));});
     expect(api.reconnectAccount).toHaveBeenCalledWith('acc-1');
     expect(api.startOAuth2).not.toHaveBeenCalled();
   });
-  it.each(['Archive', 'Delete'])('R-5 %s removes the folder row after success', async action => {
+  it.each(['Archive', 'Delete'])('R-5 %s removes the folder row at once and reaches the server after the undo window', async action => {
     await mountShell();
-    await act(async () => {fireEvent.click(screen.getByTitle(action));});
-    if (action === 'Delete') await act(async () => {fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', {name: 'Delete'}));});
-    expect(screen.queryByText('Reader fixture')).toBeNull();
+    vi.useFakeTimers();
+    try {
+      await act(async () => {fireEvent.click(screen.getByTitle(action));});
+      // Moving to Trash can be undone, so nothing asks first.
+      expect(screen.queryByRole('alertdialog')).toBeNull();
+      expect(screen.queryByText('Reader fixture')).toBeNull();
+      expect(action === 'Archive' ? api.moveEmail : api.deleteEmail).not.toHaveBeenCalled();
+      await act(async () => {await vi.advanceTimersByTimeAsync(UNDO_WINDOW_MS);});
+      if (action === 'Archive') expect(api.moveEmail).toHaveBeenCalledWith('fixture', 'archive-1');
+      else expect(api.deleteEmail).toHaveBeenCalledWith('fixture');
+      expect(screen.queryByText('Reader fixture')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
   it('R-6 archive hotkey keeps Inbox and uses the selected account archive', async () => {
     const other = createMockAccount({id: 'acc-2'});
@@ -226,16 +241,29 @@ describe('reader shell regressions', () => {
     vi.mocked(api.listFolders).mockImplementation(async id => id === 'acc-2' ? [createMockFolder({account_id: id, id: 'archive-2', folder_type: 'Archive'})] : folders);
     await mountShell();
     await openEmail();
-    await act(async () => {fireEvent.keyDown(document, {key: 'e'});});
-    expect(api.moveEmail).toHaveBeenCalledWith('fixture', 'archive-1');
-    expect(screen.queryByText('Reader fixture')).toBeNull();
-    expect(document.querySelector('[data-email-list-pane]')).toHaveTextContent('Inbox');
+    vi.useFakeTimers();
+    try {
+      await act(async () => {fireEvent.keyDown(document, {key: 'e'});});
+      expect(screen.queryByText('Reader fixture')).toBeNull();
+      await act(async () => {await vi.advanceTimersByTimeAsync(UNDO_WINDOW_MS);});
+      expect(api.moveEmail).toHaveBeenCalledWith('fixture', 'archive-1');
+      expect(document.querySelector('[data-email-list-pane]')).toHaveTextContent('Inbox');
+    } finally {
+      vi.useRealTimers();
+    }
   });
-  it('R-5 does not remove a row when deletion fails', async () => {
+  it('R-5 puts the row back when deletion fails', async () => {
     vi.mocked(api.deleteEmail).mockRejectedValue(new Error('offline'));
     await mountShell();
-    await act(async () => {fireEvent.click(screen.getByTitle('Delete'));});
-    await act(async () => {fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', {name: 'Delete'}));});
-    expect(screen.getByText('Reader fixture')).toBeInTheDocument();
+    vi.useFakeTimers();
+    try {
+      await act(async () => {fireEvent.click(screen.getByTitle('Delete'));});
+      expect(screen.queryByText('Reader fixture')).toBeNull();
+      await act(async () => {await vi.advanceTimersByTimeAsync(UNDO_WINDOW_MS);});
+      expect(api.deleteEmail).toHaveBeenCalledWith('fixture');
+      expect(screen.getByText('Reader fixture')).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

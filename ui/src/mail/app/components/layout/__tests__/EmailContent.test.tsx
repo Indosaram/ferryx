@@ -477,7 +477,7 @@ describe("EmailContent", () => {
 
   it("auto-triggers translateHtml for BYOK + HTML <= 8KB", async () => {
     localStorage.setItem(
-      "maho-translation-config",
+      "ferryx.mail.translationConfig",
       JSON.stringify({
         provider: "byok",
         defaultTargetLang: "ko",
@@ -513,7 +513,7 @@ describe("EmailContent", () => {
 
   it("skips auto-trigger for HTML > 8KB", async () => {
     localStorage.setItem(
-      "maho-translation-config",
+      "ferryx.mail.translationConfig",
       JSON.stringify({
         provider: "byok",
         defaultTargetLang: "ko",
@@ -548,7 +548,7 @@ describe("EmailContent", () => {
 
   it("auto-trigger uses plain translate when provider is local even if HTML present", async () => {
     localStorage.setItem(
-      "maho-translation-config",
+      "ferryx.mail.translationConfig",
       JSON.stringify({
         provider: "local",
         defaultTargetLang: "ko",
@@ -580,14 +580,14 @@ describe("EmailContent", () => {
     await waitFor(() => {
       expect(mockTranslate).toHaveBeenCalledWith("Hello World", "en", "ko");
       expect(mockToast).toHaveBeenCalledWith("info", expect.stringContaining("Local translation model is plain-text only"));
-      expect(localStorage.getItem("maho-qwen-html-translation-hint-shown")).toBe("true");
+      expect(localStorage.getItem("ferryx.mail.htmlTranslationHintShown")).toBe("true");
     });
     expect(mockTranslateHtml).not.toHaveBeenCalled();
   });
 
   it("manual Translate button calls translateHtml for BYOK+HTML", async () => {
     localStorage.setItem(
-      "maho-translation-config",
+      "ferryx.mail.translationConfig",
       JSON.stringify({ provider: "byok", defaultTargetLang: "ko" })
     );
 
@@ -625,7 +625,7 @@ describe("EmailContent", () => {
 
   it("manual Translate button calls translate for local+HTML and shows Qwen hint toast once", async () => {
     localStorage.setItem(
-      "maho-translation-config",
+      "ferryx.mail.translationConfig",
       JSON.stringify({ provider: "local", defaultTargetLang: "ko" })
     );
 
@@ -658,7 +658,7 @@ describe("EmailContent", () => {
 
     expect(mockTranslate).toHaveBeenCalledWith("Hello World", undefined, "ko");
     expect(mockTranslateHtml).not.toHaveBeenCalled();
-    expect(localStorage.getItem("maho-qwen-html-translation-hint-shown")).toBe("true");
+    expect(localStorage.getItem("ferryx.mail.htmlTranslationHintShown")).toBe("true");
   });
 
   it("displays a toast notification when partialFailureCount > 0", async () => {
@@ -691,7 +691,7 @@ describe("EmailContent", () => {
 
   it("auto-trigger shows Qwen hint toast once for local+HTML", async () => {
     localStorage.setItem(
-      "maho-translation-config",
+      "ferryx.mail.translationConfig",
       JSON.stringify({
         provider: "local",
         defaultTargetLang: "ko",
@@ -726,7 +726,7 @@ describe("EmailContent", () => {
         expect.stringContaining("Local translation model is plain-text only"),
       );
     });
-    expect(localStorage.getItem("maho-qwen-html-translation-hint-shown")).toBe("true");
+    expect(localStorage.getItem("ferryx.mail.htmlTranslationHintShown")).toBe("true");
   });
 
   describe("attachment card layout", () => {

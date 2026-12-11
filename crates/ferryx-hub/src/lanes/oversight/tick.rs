@@ -6,8 +6,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use sqlx::SqlitePool;
 
-use super::store::{ensure_run_in, load, load_in, store_deadline_in, totals};
-use super::{deadline, decide, reminder_text, AgentState, Backend, Due};
+use super::store::{ensure_run_in, load, load_in, note_fingerprint, record_usage_total, store_deadline_in, totals};
+use super::{
+    deadline, decide, reminder_text, stuck, stuck_text, AgentEvent, AgentState, Backend, Due,
+    StateSource, SupervisionTracker,
+};
 use crate::agent_control::{AgentControl, AgentOp, LOCAL_HOST_ID};
 use crate::error::Result;
 use crate::storage::WriteTx;
@@ -17,7 +20,11 @@ use crate::supervisor::recovery::Clock;
 const POLL: Duration = Duration::from_secs(60);
 const INVENTORY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// A lane as the pass sees it.
+/// One overseen lane row: key, lead, pane, host and worktree.
+type OverseenRow = (String, String, Option<String>, Option<String>, String);
+
+/// A lane as the pass sees it. A supervisor goal's lane names the pane of its execution binding
+/// (a dispatched or a handed-over session); a legacy lane names its own pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaneRef {
     pub key: String,
@@ -25,12 +32,48 @@ pub struct LaneRef {
     pub pane: Option<String>,
     /// `None` is this machine.
     pub host: Option<String>,
+    /// The lane's worktree, for the stuck rule's fingerprint.
+    pub cwd: String,
+}
+
+/// What the typed agent-event stream says about a lane's worker this pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaneReading {
+    pub backend: Backend,
+    pub state: AgentState,
+    /// Where the state came from: only [`StateSource::TypedEvent`] is acted on.
+    pub source: StateSource,
+    /// The newest typed event sequence, and whether the reading is a full snapshot.
+    pub sequence: Option<u64>,
+    pub snapshot: bool,
+    /// Since when the agent has been in `state` (typed provider time).
+    pub since_ms: Option<i64>,
+    /// The worker's cumulative token usage from its own typed usage records, when known.
+    pub usage_tokens: Option<i64>,
+    /// The source the usage figure came from (`pane:<host>:<session>`).
+    pub usage_source: Option<String>,
+}
+
+impl From<(Backend, AgentState)> for LaneReading {
+    /// A trusted typed snapshot of `state` (tests and fixed readers).
+    fn from((backend, state): (Backend, AgentState)) -> Self {
+        Self {
+            backend,
+            state,
+            source: StateSource::TypedEvent,
+            sequence: Some(1),
+            snapshot: true,
+            since_ms: None,
+            usage_tokens: None,
+            usage_source: None,
+        }
+    }
 }
 
 /// Reads each lane's backend and agent state. A lane missing from the answer is unknown.
 #[async_trait]
 pub trait LaneStates: Send + Sync {
-    async fn read(&self, lanes: &[LaneRef]) -> HashMap<String, (Backend, AgentState)>;
+    async fn read(&self, lanes: &[LaneRef]) -> HashMap<String, LaneReading>;
 }
 
 /// The pane side of oversight: the reminder and the interrupt after a hold.
@@ -39,6 +82,11 @@ pub trait OversightEffects: Send + Sync {
     /// `true` only when the reminder positively started in the pane.
     async fn remind(&self, lane: &LaneRef, text: &str) -> bool;
     async fn interrupt(&self, lane: &LaneRef);
+    /// The lane's worktree fingerprint (HEAD plus the working-tree status), or `None` when it
+    /// cannot be read (no git, an unreachable host): an unknown fingerprint is never stuck.
+    async fn fingerprint(&self, _lane: &LaneRef) -> Option<String> {
+        None
+    }
 }
 
 pub struct Oversight {
@@ -46,6 +94,33 @@ pub struct Oversight {
     pub clock: Arc<dyn Clock>,
     pub states: Arc<dyn LaneStates>,
     pub effects: Arc<dyn OversightEffects>,
+    /// Per-lane typed stream supervision: a sequence gap is unknown until a snapshot.
+    pub streams: std::sync::Mutex<SupervisionTracker>,
+}
+
+impl Oversight {
+    pub fn new(
+        pool: SqlitePool,
+        clock: Arc<dyn Clock>,
+        states: Arc<dyn LaneStates>,
+        effects: Arc<dyn OversightEffects>,
+    ) -> Self {
+        Self { pool, clock, states, effects, streams: std::sync::Mutex::new(SupervisionTracker::new()) }
+    }
+
+    /// The state a decision may rely on: typed, outside a sequence gap; anything else Unknown.
+    fn trusted(&self, lane: &str, reading: &LaneReading) -> AgentState {
+        let mut streams = self.streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(sequence) = reading.sequence.filter(|_| reading.source == StateSource::TypedEvent) else {
+            streams.forget(lane);
+            return AgentState::Unknown;
+        };
+        let event = AgentEvent::state(sequence, reading.state, StateSource::TypedEvent, reading.snapshot);
+        if !streams.apply(reading.backend, lane, event) {
+            return AgentState::Unknown;
+        }
+        streams.state(lane).trusted_state()
+    }
 }
 
 impl Oversight {
@@ -55,19 +130,31 @@ impl Oversight {
             return Ok(None);
         }
         let now = self.clock.now_ms();
-        let rows: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
-            "SELECT key, lead_session_key, omo_thread_id, host_id FROM lanes
-              WHERE status IN ('working','not_done') ORDER BY key",
+        // A supervisor goal's lane is overseen through its execution binding's pane: the session
+        // the dispatcher started or the owner handed over. A goal the owner paused is skipped.
+        let rows: Vec<OverseenRow> = sqlx::query_as(
+            "SELECT l.key, l.lead_session_key,
+                    COALESCE(b.provider_session_id, l.omo_thread_id),
+                    CASE WHEN b.provider_session_id IS NOT NULL
+                         THEN NULLIF(b.host_id, 'local') ELSE l.host_id END,
+                    l.cwd
+               FROM lanes l
+               LEFT JOIN supervisor_goals g ON g.lane_key = l.key
+               LEFT JOIN supervisor_execution_bindings b ON b.goal_id = g.goal_id AND b.kind = 'pty'
+              WHERE l.status IN ('working','not_done')
+                AND NOT EXISTS(SELECT 1 FROM hub_meta m WHERE m.key = ? || g.goal_id)
+              ORDER BY l.key",
         )
+        .bind(crate::supervisor::ownership::PAUSE_KEY_PREFIX)
         .fetch_all(&self.pool)
         .await?;
         let mut lanes = Vec::with_capacity(rows.len());
-        for (key, lead, pane, host) in rows {
+        for (key, lead, pane, host, cwd) in rows {
             // A held lane is never reminded, alerted or held again; it waits for an explicit continue.
             if crate::supervisor::hold::lane_held(&self.pool, &key).await? {
                 continue;
             }
-            lanes.push(LaneRef { key, lead, pane, host });
+            lanes.push(LaneRef { key, lead, pane, host, cwd });
         }
         if lanes.is_empty() {
             return Ok(None);
@@ -75,15 +162,20 @@ impl Oversight {
         let states = self.states.read(&lanes).await;
         let mut next: Option<i64> = None;
         for lane in &lanes {
-            let (backend, state) = states.get(&lane.key).copied().unwrap_or((Backend::Unknown, AgentState::Unknown));
-            if let Some(at) = self.pass(lane, backend, state, now).await? {
+            let reading = states
+                .get(&lane.key)
+                .cloned()
+                .unwrap_or_else(|| LaneReading { source: StateSource::ObserveOnly, sequence: None, ..(Backend::Unknown, AgentState::Unknown).into() });
+            if let Some(at) = self.pass(lane, &reading, now).await? {
                 next = Some(next.map_or(at, |next| next.min(at)));
             }
         }
         Ok(next)
     }
 
-    async fn pass(&self, lane: &LaneRef, backend: Backend, state: AgentState, now: i64) -> Result<Option<i64>> {
+    async fn pass(&self, lane: &LaneRef, reading: &LaneReading, now: i64) -> Result<Option<i64>> {
+        let backend = reading.backend;
+        let state = self.trusted(&lane.key, reading);
         let row = match load(&self.pool, &lane.key).await? {
             Some(row) if row.backend == backend => row,
             _ => {
@@ -107,8 +199,26 @@ impl Oversight {
             // Nothing else is due while quota is exhausted: no reminder, nudge or ceiling hold.
             return Ok(None);
         }
+        // Typed usage feeds the ceilings. A backend whose usage the hub cannot read records an
+        // unknown figure, so its total is unknown and never read as under a ceiling.
+        if let (true, Some(source)) = (backend.active(), reading.usage_source.as_deref()) {
+            record_usage_total(&self.pool, &lane.key, source, reading.usage_tokens, None, now).await?;
+        }
+        // The stuck rule's worktree fingerprint, read only while the agent is busy.
+        let mut row = row;
+        if backend.active() && state == AgentState::Working {
+            let fingerprint = self.effects.fingerprint(lane).await;
+            note_fingerprint(&self.pool, &lane.key, row.run, fingerprint.as_deref(), now).await?;
+            row = load(&self.pool, &lane.key).await?.ok_or_else(|| crate::error::HubError::message("oversight row vanished"))?;
+        }
         let totals = totals(&self.pool, &lane.key, row.run).await?;
-        let due_items = decide(&row.snapshot, backend, state, &totals, now, false);
+        let mut due_items = decide(&row.snapshot, backend, state, &totals, now, false);
+        let working_since = reading.since_ms.filter(|_| state == AgentState::Working);
+        if !due_items.iter().any(|due| matches!(due, Due::Ceiling(_)))
+            && stuck(&row.snapshot, backend, state, working_since, now)
+        {
+            due_items.push(Due::Stuck);
+        }
         let acted = !due_items.is_empty();
         for due in due_items {
             self.act(lane, row.run, &due).await?;
@@ -144,6 +254,11 @@ impl Oversight {
                         lane.key, super::STALL_MINUTES
                     );
                     crate::lanes::dispatch::enqueue(&self.pool, &lane.key, &lane.lead, super::STALL_EVENT, &body).await?;
+                }
+            }
+            Due::Stuck => {
+                if self.mark(lane, run, "stuck_alerted = 1").await? {
+                    crate::lanes::dispatch::enqueue(&self.pool, &lane.key, &lane.lead, super::STUCK_EVENT, &stuck_text(&lane.key)).await?;
                 }
             }
             Due::Ceiling(why) => {
@@ -209,7 +324,7 @@ pub struct FleetLaneStates {
 
 #[async_trait]
 impl LaneStates for FleetLaneStates {
-    async fn read(&self, lanes: &[LaneRef]) -> HashMap<String, (Backend, AgentState)> {
+    async fn read(&self, lanes: &[LaneRef]) -> HashMap<String, LaneReading> {
         let mut hosts = vec![LOCAL_HOST_ID.to_owned()];
         for host in lanes.iter().filter_map(|lane| lane.host.clone()) {
             if !hosts.contains(&host) {
@@ -227,11 +342,36 @@ impl LaneStates for FleetLaneStates {
                 .flat_map(|entry| entry.sessions.iter())
                 .find(|pane| pane.get("sessionId").and_then(serde_json::Value::as_str) == Some(pane_id));
             let Some(pane) = pane else { continue };
-            let field = |key: &str| pane.get(key).and_then(serde_json::Value::as_str).unwrap_or("");
-            let backend = Backend::of_pane(field("agent"), host == LOCAL_HOST_ID);
-            out.insert(lane.key.clone(), (backend, AgentState::of_pane(field("state"))));
+            out.insert(lane.key.clone(), reading_of(pane, host, pane_id));
         }
         out
+    }
+}
+
+/// One fleet entry as an oversight reading. Only a provider-sourced state with a typed event
+/// sequence is typed; a screen reading, or an older peer without `eventSequence`, is observe-only.
+pub(super) fn reading_of(pane: &serde_json::Value, host: &str, pane_id: &str) -> LaneReading {
+    let field = |key: &str| pane.get(key).and_then(serde_json::Value::as_str).unwrap_or("");
+    let backend = Backend::of_pane(field("agent"), host == LOCAL_HOST_ID);
+    let sequence = pane.get("eventSequence").and_then(serde_json::Value::as_u64);
+    let source = match (field("stateSource"), sequence) {
+        ("provider", Some(_)) => StateSource::TypedEvent,
+        ("screen", _) => StateSource::Screen,
+        _ => StateSource::ObserveOnly,
+    };
+    let usage_tokens = pane
+        .pointer("/usage/tokens")
+        .and_then(serde_json::Value::as_i64)
+        .filter(|tokens| *tokens >= 0);
+    LaneReading {
+        backend,
+        state: AgentState::of_pane(field("state")),
+        source,
+        sequence,
+        snapshot: pane.get("eventIsSnapshot").and_then(serde_json::Value::as_bool).unwrap_or(false),
+        since_ms: pane.get("stateSince").and_then(serde_json::Value::as_i64),
+        usage_tokens,
+        usage_source: Some(format!("pane:{host}:{pane_id}")),
     }
 }
 
@@ -252,6 +392,17 @@ impl OversightEffects for PaneEffects {
         )
     }
 
+    async fn fingerprint(&self, lane: &LaneRef) -> Option<String> {
+        if lane.cwd.trim().is_empty() {
+            return None;
+        }
+        if let Some(host) = lane.host.as_deref().filter(|host| crate::paired_lane::is_paired(Some(host))) {
+            return remote_fingerprint(host, &lane.cwd).await;
+        }
+        let cwd = std::path::PathBuf::from(&lane.cwd);
+        tokio::task::spawn_blocking(move || worktree_fingerprint(&cwd)).await.ok().flatten()
+    }
+
     async fn interrupt(&self, lane: &LaneRef) {
         let Some(pane) = lane.pane.clone() else { return };
         let op = AgentOp::Stop { session_id: pane, request_id: format!("lane-oversight-hold-{}", lane.key) };
@@ -262,14 +413,52 @@ impl OversightEffects for PaneEffects {
     }
 }
 
+/// HEAD plus the porcelain status (with untracked files) of the worktree at `cwd`, hashed; `None`
+/// when git cannot read it. Blocking: run it off the async runtime.
+fn worktree_fingerprint(cwd: &std::path::Path) -> Option<String> {
+    let git = |args: &[&str]| -> Option<Vec<u8>> {
+        let output = std::process::Command::new("git").arg("-C").arg(cwd).args(args).output().ok()?;
+        output.status.success().then_some(output.stdout)
+    };
+    let head = git(&FINGERPRINT_HEAD)?;
+    let status = git(&FINGERPRINT_STATUS)?;
+    Some(fingerprint_of(&head, &status))
+}
+
+const FINGERPRINT_HEAD: [&str; 2] = ["rev-parse", "HEAD"];
+const FINGERPRINT_STATUS: [&str; 4] = ["status", "--porcelain=v1", "-z", "--untracked-files=all"];
+
+fn fingerprint_of(head: &[u8], status: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(head);
+    hash.update(status);
+    format!("{:x}", hash.finalize())
+}
+
+/// [`worktree_fingerprint`] of a worktree on paired host `host`, read with git there.
+pub(super) async fn remote_fingerprint(host: &str, cwd: &str) -> Option<String> {
+    let paired = crate::paired_lane::current();
+    let mut outputs = Vec::with_capacity(2);
+    for args in [&FINGERPRINT_HEAD[..], &FINGERPRINT_STATUS[..]] {
+        let argv: Vec<String> = std::iter::once("git").chain(args.iter().copied()).map(str::to_owned).collect();
+        let run = paired.run_command(host, cwd, &argv, Duration::from_secs(30)).await.ok()?;
+        if run.exit_code != Some(0) {
+            return None;
+        }
+        outputs.push(run.stdout);
+    }
+    Some(fingerprint_of(outputs[0].as_bytes(), outputs[1].as_bytes()))
+}
+
 /// The production pass over the live fleet with the system clock.
 pub async fn serve(pool: SqlitePool, control: Arc<dyn AgentControl>) {
     let clock: Arc<dyn Clock> = Arc::new(crate::supervisor::recovery::SystemClock);
-    let oversight = Oversight {
-        states: Arc::new(FleetLaneStates { pool: pool.clone(), control: Arc::clone(&control) }),
-        effects: Arc::new(PaneEffects { control, clock: Arc::clone(&clock) }),
-        clock,
-        pool,
-    };
+    let oversight = Oversight::new(
+        pool.clone(),
+        Arc::clone(&clock),
+        Arc::new(FleetLaneStates { pool, control: Arc::clone(&control) }),
+        Arc::new(PaneEffects { control, clock }),
+    );
     oversight.run().await;
 }

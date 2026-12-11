@@ -2112,6 +2112,7 @@ fn translate_herdr_report(line: &str) -> Option<AgentStateReport> {
         agent: Some(agent),
         provider_session,
         detail: None,
+        model: None,
     })
 }
 
@@ -5402,7 +5403,17 @@ impl DaemonServer {
         line: &str,
     ) -> Option<AgentStateIngressReport> {
         let report = serde_json::from_str::<AgentStateReport>(line.trim()).ok()?;
-        Self::admit_agent_state_report(report)
+        // A pinned lane model is read back from the agent's own SessionStart report.
+        let reported_model = report
+            .model
+            .clone()
+            .filter(|_| matches!(report.agent.as_deref(), Some("claude" | "codex")))
+            .map(|model| (report.session_id.clone(), model));
+        let admitted = Self::admit_agent_state_report(report)?;
+        if let Some((session_id, model)) = reported_model {
+            crate::agent_control::model_readback::note(&session_id, &model);
+        }
+        Some(admitted)
     }
 
     /// Parses one herdr `pane.report_agent` line from a known herdr-reporting agent.
@@ -5747,6 +5758,7 @@ impl DaemonServer {
                     agent: agent.clone(),
                     provider_session: admitted.clone(),
                     detail: detail.clone(),
+                    model: None,
                 };
                 match sessions.validate_machine_agent_report(session.target, hint).await {
                     Ok(_) => IngressOutcome::Admitted,
@@ -8217,11 +8229,33 @@ impl DaemonServer {
                                 )
                         )
                         || matches!(req.as_ref(), Ok(request) if request.is_owner_supervisor_control());
+                    // Mail that sends as the owner, exports or uses a secret key, or changes
+                    // accounts, settings or rules is refused to a process inside a Ferryx pane,
+                    // by the same peer check (mail_service::owner_only_reason). A paired peer is
+                    // refused all mail below (MAIL_LOCAL_ONLY).
+                    let mail_owner_method = match req.as_ref() {
+                        Ok(DaemonRequest::Mail { method, args }) if is_local => {
+                            super::mail_service::owner_only_reason(method, args).map(|reason| (method.clone(), reason))
+                        }
+                        Ok(DaemonRequest::MailImportLegacy { .. }) if is_local => {
+                            Some(("MailImportLegacy".to_owned(), "replaces the mail store"))
+                        }
+                        _ => None,
+                    };
                     let peer_refusal = if owner_decision {
                         self.supervisor_peer_refusal(origin).await.map(|message| DaemonResponse::Error {
                             code: Some(super::supervisor_peer::FORBIDDEN.into()),
                             message,
                             details: None,
+                        })
+                    } else if let Some((method, reason)) = mail_owner_method {
+                        self.supervisor_peer_refusal(origin).await.map(|peer| {
+                            let refusal = super::mail_service::owner_only_refusal(&method, reason, peer);
+                            DaemonResponse::Error {
+                                code: Some(refusal.code.to_string()),
+                                message: refusal.message,
+                                details: refusal.details,
+                            }
                         })
                     } else {
                         None
@@ -16142,6 +16176,7 @@ mod tests {
                 agent: reported_agent.clone(),
                 provider_session: Some(provider.clone()),
                 detail: None,
+                model: None,
             })
             .expect("valid state");
             assert_eq!(admitted.3, Some(provider), "{agent}");
@@ -16195,6 +16230,7 @@ mod tests {
             agent: report.2,
             provider_session: report.3,
             detail: report.4,
+            model: None,
         }).expect("valid native report");
         assert_eq!(admitted.3, Some(provider));
         let switched = discovered_machine_report("pane-1", "omo", "different-id", Some(&retained));

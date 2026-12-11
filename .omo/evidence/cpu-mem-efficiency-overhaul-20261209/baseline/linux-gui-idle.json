@@ -1,0 +1,120 @@
+{
+  "schemaVersion": 1,
+  "scenario": "gui",
+  "platform": "linux-x64",
+  "gitSha": "229fbc47a391428ced004a1f55359edd3f57aca6",
+  "harnessGitSha": "8113dbff5dc8eb42450427f033baedb4016dcffc",
+  "params": {
+    "sessions": 12,
+    "minutes": 5,
+    "bytesPerTick": 0,
+    "keeper": "off",
+    "sampleMs": 1000,
+    "binSourceDir": "/home/ubuntu/code/ferryx-wt/cpu-mem-t2-base-20261210",
+    "bins": {
+      "daemon": {
+        "path": "/home/ubuntu/code/ferryx-wt/.target/debug/ferryx",
+        "sha256": "9995b2d361d03bd7f1eaf1255449465ce5b9c281f794086f3f8a8dd02e682ab9"
+      },
+      "gui": {
+        "path": "/home/ubuntu/code/ferryx-wt/.target/debug/ferryx",
+        "sha256": "9995b2d361d03bd7f1eaf1255449465ce5b9c281f794086f3f8a8dd02e682ab9"
+      }
+    },
+    "liveSessions": 12,
+    "guiServeDist": "/home/ubuntu/code/ferryx-wt/cpu-mem-t2-harness-20261210/ui/dist",
+    "guiPanesRestored": 12,
+    "settleS": 10,
+    "workloadAtEnd": {
+      "liveSessions": 12,
+      "guiPanes": 12
+    }
+  },
+  "processes": {
+    "daemon": {
+      "cpuPctAvg": 0.5633,
+      "cpuSecPerMiBOut": null,
+      "threadsMax": 31,
+      "footprintMiBP50": 150.75,
+      "footprintMiBMax": 150.79,
+      "wakeupsPerSec": 37.45,
+      "childForks": 140,
+      "childSpawnsLongLived": 0,
+      "pid": 3854646
+    },
+    "gui": {
+      "cpuPctAvg": 0.66,
+      "cpuSecPerMiBOut": null,
+      "threadsMax": 30,
+      "footprintMiBP50": 168.29,
+      "footprintMiBMax": 168.92,
+      "wakeupsPerSec": 98.646,
+      "childForks": 0,
+      "childSpawnsLongLived": 0,
+      "pid": 3854779
+    }
+  },
+  "tunnelSidecarWrites": 60,
+  "outBytes": 0,
+  "coverage": {
+    "daemon": {
+      "samples": 301,
+      "cpuObservations": 301,
+      "footprintObservations": 301,
+      "wakeupObservations": 301,
+      "forkWatchScans": 117756,
+      "forkWatchMaxGapMs": 14,
+      "samplerTimeouts": 0
+    },
+    "gui": {
+      "samples": 301,
+      "cpuObservations": 301,
+      "footprintObservations": 301,
+      "wakeupObservations": 301,
+      "forkWatchScans": 117756,
+      "forkWatchMaxGapMs": 14,
+      "samplerTimeouts": 0
+    }
+  },
+  "verdict": "pass",
+  "exitCode": 0,
+  "errors": [],
+  "notes": [
+    "teardown pass 0: signalled leftover WebKitWebProces(3854822)"
+  ],
+  "startedAt": "2026-12-10T11:02:55.336Z",
+  "endedAt": "2026-12-10T11:08:13.500Z",
+  "output": {
+    "requestedBytes": 0,
+    "observedBytes": 0,
+    "gaps": 0,
+    "readerErrors": 0
+  },
+  "childWatch": {
+    "daemon": {
+      "forks": 140,
+      "longLived": [],
+      "byName": {
+        "tokio-rt-worker": 130,
+        "ps": 10
+      },
+      "baselineChildren": 12,
+      "scans": 117756,
+      "maxGapMs": 14,
+      "method": "proc-task-children",
+      "reapedChildCpuTicks": 160
+    },
+    "gui": {
+      "forks": 0,
+      "longLived": [],
+      "byName": {},
+      "baselineChildren": 2,
+      "scans": 117756,
+      "maxGapMs": 14,
+      "method": "proc-task-children",
+      "reapedChildCpuTicks": 0
+    }
+  },
+  "comparison": null,
+  "gates": null
+}

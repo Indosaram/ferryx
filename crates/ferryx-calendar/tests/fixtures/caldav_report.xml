@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:cal="urn:ietf:params:xml:ns:caldav">
+  <d:response>
+    <d:href>/123/calendars/work/plan-1.ics</d:href>
+    <d:propstat><d:prop>
+      <d:getetag>"e1"</d:getetag>
+      <cal:calendar-data>BEGIN:VCALENDAR&#13;
+VERSION:2.0&#13;
+BEGIN:VEVENT&#13;
+UID:plan-1@example.com&#13;
+DTSTART;TZID=Asia/Seoul:20261210T100000&#13;
+DTEND;TZID=Asia/Seoul:20261210T110000&#13;
+SUMMARY:Planning&#13;
+END:VEVENT&#13;
+END:VCALENDAR&#13;
+</cal:calendar-data>
+    </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/123/calendars/work/gym.ics</d:href>
+    <d:propstat><d:prop>
+      <d:getetag>"e2"</d:getetag>
+      <cal:calendar-data><![CDATA[BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:gym@example.com
+DTSTART:20261201T220000Z
+DTEND:20261201T230000Z
+RRULE:FREQ=WEEKLY;BYDAY=TU,TH
+SUMMARY:Gym
+END:VEVENT
+END:VCALENDAR
+]]></cal:calendar-data>
+    </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>
+  </d:response>
+</d:multistatus>

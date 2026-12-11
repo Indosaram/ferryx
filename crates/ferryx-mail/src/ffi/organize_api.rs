@@ -1532,13 +1532,20 @@ pub extern "C" fn MahoMailDeleteSavedSearch(
 // Send Later Commands
 // ==========================================
 
+/// How far in the past a `scheduled_at` may be and still be accepted (as due now).
+pub(crate) const SCHEDULE_PAST_GRACE_SECS: i64 = 5;
+
 fn validate_scheduled_at(scheduled_at: &str) -> Result<()> {
     let dt = chrono::DateTime::parse_from_rfc3339(scheduled_at).map_err(|_| {
         MailFfiError::Core(ferryx_mail_core::error::AppError::Validation(
             "Invalid scheduled_at format, expected RFC 3339".to_string(),
         ))
     })?;
-    if dt.with_timezone(&chrono::Utc) <= chrono::Utc::now() {
+    // A short undo-send delay computed on another clock (the remote web client) may arrive a
+    // moment late; such a send is simply due at once.
+    if dt.with_timezone(&chrono::Utc)
+        <= chrono::Utc::now() - chrono::Duration::seconds(SCHEDULE_PAST_GRACE_SECS)
+    {
         return Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Validation(
             "Scheduled time must be in the future".to_string(),
         )));
@@ -1562,6 +1569,14 @@ pub struct SendLaterRequest {
     pub references: Option<String>,
 }
 
+/// One scheduled send as the UI lists it.
+///
+/// `status` is the stored state: `pending`, `sending`, `sent`, `failed`, `uncertain` or
+/// `cancelled`. `stuck` is true for a `sending` row that no task in this process is
+/// delivering (a crash mid-attempt); such a row is never replayed automatically and can be
+/// retried or cancelled. `last_error` carries the last attempt's error (also set on a
+/// `pending` row that is waiting to retry after a network/auth failure, in which case
+/// `scheduled_at` is the next attempt time). `retry_count` counts the attempts made.
 #[derive(Debug, Serialize)]
 pub struct SendLaterItem {
     pub id: String,
@@ -1575,11 +1590,22 @@ pub struct SendLaterItem {
     pub scheduled_at: String,
     pub status: String,
     pub created_at: String,
+    pub retry_count: i64,
+    pub last_error: Option<String>,
+    pub stuck: bool,
 }
 
+const SEND_LATER_COLUMNS: &str = "id, account_id, to_addresses, cc_addresses, bcc_addresses, subject, body_html, body_text, scheduled_at, status, created_at, retry_count, last_error";
+
+/// Rows the list shows: everything that still needs the user's attention or will still go out.
+const SEND_LATER_VISIBLE: &str = "status IN ('pending', 'sending', 'failed', 'uncertain')";
+
 fn map_send_later_item(row: &rusqlite::Row) -> rusqlite::Result<SendLaterItem> {
+    let id: String = row.get("id")?;
+    let status: String = row.get("status")?;
+    let stuck = status == "sending" && !scheduler_delivery::attempt_is_live(&id);
     Ok(SendLaterItem {
-        id: row.get("id")?,
+        id,
         account_id: row.get("account_id")?,
         to_addresses: row.get("to_addresses")?,
         cc_addresses: row.get("cc_addresses")?,
@@ -1588,11 +1614,28 @@ fn map_send_later_item(row: &rusqlite::Row) -> rusqlite::Result<SendLaterItem> {
         body_html: row.get("body_html")?,
         body_text: row.get("body_text")?,
         scheduled_at: row.get("scheduled_at")?,
-        status: row.get("status")?,
+        status,
         created_at: row.get("created_at")?,
+        retry_count: row.get("retry_count")?,
+        last_error: row.get("last_error")?,
+        stuck,
     })
 }
 
+fn send_later_item(conn: &rusqlite::Connection, id: &str) -> Result<SendLaterItem> {
+    Ok(conn.query_row(
+        &format!("SELECT {SEND_LATER_COLUMNS} FROM send_later WHERE id = ?1"),
+        params![id],
+        map_send_later_item,
+    )?)
+}
+
+/// `ScheduleSend(request_json) -> SendLaterItem`.
+///
+/// `request_json` is a [`SendLaterRequest`]; `scheduled_at` is RFC 3339 and must not be more
+/// than [`SCHEDULE_PAST_GRACE_SECS`] in the past. Short delays are supported (contract C5,
+/// undo send): a send due within a minute gets its own timer and goes out on time instead of
+/// at the next scheduler tick. Cancel with `CancelScheduledSend(id)` until it is claimed.
 #[no_mangle]
 pub extern "C" fn MahoMailScheduleSend(
     request_json: *const c_char,
@@ -1607,7 +1650,9 @@ pub extern "C" fn MahoMailScheduleSend(
             return false;
         };
         accept_read(callback, user_data, move |ctx| {
-            blocking_json(move || {
+            let wake_ctx = std::sync::Arc::clone(&ctx);
+            let scheduled_at = request.scheduled_at.clone();
+            let insert = blocking_json(move || {
                 validate_scheduled_at(&request.scheduled_at)?;
                 let id = Uuid::new_v4().to_string();
                 let to_json = serde_json::to_string(&request.to)?;
@@ -1646,18 +1691,76 @@ pub extern "C" fn MahoMailScheduleSend(
                     ],
                 )?;
 
-                let item = conn.query_row(
-                    "SELECT id, account_id, to_addresses, cc_addresses, bcc_addresses, subject, body_html, body_text, scheduled_at, status, created_at
-                     FROM send_later WHERE id = ?1",
-                    params![id],
-                    map_send_later_item,
-                )?;
-                Ok(item)
+                send_later_item(&conn, &id)
+            });
+            Box::pin(async move {
+                let json = insert.await?;
+                wake_at(wake_ctx, &scheduled_at);
+                Ok(json)
             })
         })
     })
 }
 
+/// Result of `CancelScheduledSend` and `RetryScheduledSend`.
+#[derive(Debug, Serialize)]
+pub struct SendLaterChange {
+    /// Whether this call changed the row.
+    pub changed: bool,
+    /// Kept for older UIs that read `cancelled`; equals `changed` for a cancel.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancelled: Option<bool>,
+    /// The row's status after the call (`None` when the id is unknown).
+    pub status: Option<String>,
+}
+
+fn send_later_status(conn: &rusqlite::Connection, id: &str) -> Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    Ok(conn
+        .query_row("SELECT status FROM send_later WHERE id = ?1", params![id], |r| r.get(0))
+        .optional()?)
+}
+
+/// Cancels `id` when it is `pending`, `failed`, `uncertain` or a stuck `sending` row (one no
+/// task is delivering). A `sending` row whose attempt is live cannot be cancelled: the answer
+/// has `changed: false, status: "sending"`, and the UI should tell the user it is already
+/// going out.
+pub(crate) fn cancel_scheduled_send(conn: &rusqlite::Connection, id: &str) -> Result<SendLaterChange> {
+    let stuck = !scheduler_delivery::attempt_is_live(id);
+    let changed = conn.execute(
+        "UPDATE send_later SET status = 'cancelled'
+         WHERE id = ?1 AND (status IN ('pending', 'failed', 'uncertain') OR (status = 'sending' AND ?2))",
+        params![id, stuck],
+    )? > 0;
+    Ok(SendLaterChange {
+        changed,
+        cancelled: Some(changed),
+        status: send_later_status(conn, id)?,
+    })
+}
+
+/// Puts a `failed`, `uncertain` or stuck `sending` row back in the queue, due now, with a
+/// fresh attempt budget. Retrying an `uncertain` row may send the message twice; the UI must
+/// say so before calling this.
+pub(crate) fn retry_scheduled_send(
+    conn: &rusqlite::Connection,
+    id: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<SendLaterChange> {
+    let stuck = !scheduler_delivery::attempt_is_live(id);
+    let changed = conn.execute(
+        "UPDATE send_later SET status = 'pending', retry_count = 0, last_error = NULL, scheduled_at = ?3
+         WHERE id = ?1 AND (status IN ('failed', 'uncertain') OR (status = 'sending' AND ?2))",
+        params![id, stuck, now.to_rfc3339()],
+    )? > 0;
+    Ok(SendLaterChange {
+        changed,
+        cancelled: None,
+        status: send_later_status(conn, id)?,
+    })
+}
+
+/// `CancelScheduledSend(id) -> {changed, cancelled, status}`; see [`cancel_scheduled_send`].
 #[no_mangle]
 pub extern "C" fn MahoMailCancelScheduledSend(
     id: *const c_char,
@@ -1674,16 +1777,44 @@ pub extern "C" fn MahoMailCancelScheduledSend(
                     .pool
                     .get()
                     .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                conn.execute(
-                    "UPDATE send_later SET status = 'cancelled' WHERE id = ?1 AND status = 'pending'",
-                    params![id],
-                )?;
-                Ok("{}".to_string())
+                cancel_scheduled_send(&conn, &id)
             })
         })
     })
 }
 
+/// `RetryScheduledSend(id) -> {changed, status}`; see [`retry_scheduled_send`]. The send goes
+/// out right away (its own timer), not at the next tick.
+#[no_mangle]
+pub extern "C" fn MahoMailRetryScheduledSend(
+    id: *const c_char,
+    callback: MahoMailReadCallback,
+    user_data: *mut c_void,
+) -> bool {
+    accept_read_call(move || {
+        let Ok(id) = non_empty(id, "id") else {
+            return false;
+        };
+        accept_read(callback, user_data, move |ctx| {
+            let wake_ctx = std::sync::Arc::clone(&ctx);
+            let retry = blocking_json(move || {
+                let conn = ctx
+                    .pool
+                    .get()
+                    .map_err(|e| MailFfiError::Pool(e.to_string()))?;
+                retry_scheduled_send(&conn, &id, chrono::Utc::now())
+            });
+            Box::pin(async move {
+                let json = retry.await?;
+                wake_at(wake_ctx, &chrono::Utc::now().to_rfc3339());
+                Ok(json)
+            })
+        })
+    })
+}
+
+/// `ListScheduledSends(account_id?) -> SendLaterItem[]`: pending, sending (live or stuck),
+/// failed and uncertain rows, oldest due first. Sent and cancelled rows are not listed.
 #[no_mangle]
 pub extern "C" fn MahoMailListScheduledSends(
     account_id: *const c_char,
@@ -1701,28 +1832,25 @@ pub extern "C" fn MahoMailListScheduledSends(
                     .pool
                     .get()
                     .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                if let Some(ref aid) = account_id {
-                    let mut s = conn.prepare(
-                        "SELECT id, account_id, to_addresses, cc_addresses, bcc_addresses, subject, body_html, body_text, scheduled_at, status, created_at
-                         FROM send_later WHERE account_id = ?1 AND status = 'pending' ORDER BY julianday(scheduled_at) ASC, id ASC",
-                    )?;
-                    let rows = s
-                        .query_map(params![aid], map_send_later_item)?
-                        .collect::<rusqlite::Result<Vec<_>>>()?;
-                    Ok(rows)
-                } else {
-                    let mut s = conn.prepare(
-                        "SELECT id, account_id, to_addresses, cc_addresses, bcc_addresses, subject, body_html, body_text, scheduled_at, status, created_at
-                         FROM send_later WHERE status = 'pending' ORDER BY julianday(scheduled_at) ASC, id ASC",
-                    )?;
-                    let rows = s
-                        .query_map([], map_send_later_item)?
-                        .collect::<rusqlite::Result<Vec<_>>>()?;
-                    Ok(rows)
-                }
+                list_scheduled_sends(&conn, account_id.as_deref())
             })
         })
     })
+}
+
+pub(crate) fn list_scheduled_sends(
+    conn: &rusqlite::Connection,
+    account_id: Option<&str>,
+) -> Result<Vec<SendLaterItem>> {
+    let mut s = conn.prepare(&format!(
+        "SELECT {SEND_LATER_COLUMNS} FROM send_later
+         WHERE (?1 IS NULL OR account_id = ?1) AND {SEND_LATER_VISIBLE}
+         ORDER BY julianday(scheduled_at) ASC, id ASC"
+    ))?;
+    let rows = s
+        .query_map(params![account_id], map_send_later_item)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
 }
 
 // ==========================================
@@ -1732,7 +1860,137 @@ pub extern "C" fn MahoMailListScheduledSends(
 #[path = "scheduler_delivery.rs"]
 mod scheduler_delivery;
 
-static SCHEDULER_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Reports a scheduler event through the backend's event callback (contract C1).
+///
+/// Wire encoding on the 4-string callback, which `host.rs` `on_event` maps to
+/// `MailEvent::Scheduler { event, itemId, accountId, emailId, error }`:
+/// `event_type = "scheduler"`, `account_id = accountId` (empty when none),
+/// `provider = event` (`sendLaterSent` | `sendLaterFailed` | `sendLaterUncertain` |
+/// `reminderTriggered` | `snoozeTriggered` | ...), and
+/// `reason = {"itemId": String, "emailId": String|null, "error": String|null}` as JSON.
+pub(crate) fn emit_scheduler_event(
+    event: &str,
+    item_id: &str,
+    account_id: Option<&str>,
+    email_id: Option<&str>,
+    error: Option<&str>,
+) {
+    let payload = scheduler_event_payload(item_id, email_id, error);
+    crate::ffi::emit_event("scheduler", account_id.unwrap_or(""), event, &payload);
+}
+
+/// The `reason` string of a scheduler event: `{"itemId", "emailId", "error"}`.
+pub(crate) fn scheduler_event_payload(
+    item_id: &str,
+    email_id: Option<&str>,
+    error: Option<&str>,
+) -> String {
+    serde_json::json!({
+        "itemId": item_id,
+        "emailId": email_id,
+        "error": error,
+    })
+    .to_string()
+}
+
+/// The one scheduler loop of the process. `generation` names the loop allowed to run; a
+/// loop whose generation is stale exits at its next tick, so stop-then-start never leaves
+/// two loops ticking.
+struct SchedulerSlot {
+    task: Option<tokio::task::JoinHandle<()>>,
+    /// Set once the daemon (`host::open`) owns the scheduler; from then on a UI stop request
+    /// is ignored, because an unmounting mail window must not stop scheduled delivery.
+    daemon_owned: bool,
+}
+
+static SCHEDULER: std::sync::Mutex<SchedulerSlot> = std::sync::Mutex::new(SchedulerSlot {
+    task: None,
+    daemon_owned: false,
+});
+static SCHEDULER_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const SCHEDULER_TICK: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn scheduler_slot() -> std::sync::MutexGuard<'static, SchedulerSlot> {
+    match SCHEDULER.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// Starts the scheduler loop unless one is already running. Returns `Ok(true)` when this
+/// call spawned the loop, `Ok(false)` when a live loop already existed.
+fn ensure_scheduler(ctx: std::sync::Arc<crate::state::AppCtx>, daemon_owned: bool) -> Result<bool> {
+    let mut slot = scheduler_slot();
+    if daemon_owned {
+        slot.daemon_owned = true;
+    }
+    if slot.task.as_ref().is_some_and(|task| !task.is_finished()) {
+        return Ok(false);
+    }
+    let rt = crate::runtime::runtime()
+        .ok_or_else(|| MailFfiError::Internal("tokio runtime unavailable".to_string()))?;
+    let generation = SCHEDULER_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    slot.task = Some(rt.spawn(scheduler_loop(ctx, generation)));
+    Ok(true)
+}
+
+async fn scheduler_loop(ctx: std::sync::Arc<crate::state::AppCtx>, generation: u64) {
+    use futures::future::FutureExt;
+    let mut interval = tokio::time::interval(SCHEDULER_TICK);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        if SCHEDULER_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != generation {
+            break;
+        }
+        // A panicking tick must not end the daemon-owned loop for the rest of the process.
+        let tick = std::panic::AssertUnwindSafe(async {
+            if let Err(error) = run_scheduler_once(&ctx, chrono::Utc::now()).await {
+                log::error!("Scheduler tick failed: {error}");
+            }
+            // Backstop for agent undo-window sends whose timer was lost.
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            if let Err(error) = super::agent_send_delay::run_due(&ctx, now_ms).await {
+                log::error!("Agent send queue sweep failed: {error}");
+            }
+        })
+        .catch_unwind()
+        .await;
+        if tick.is_err() {
+            log::error!("Scheduler tick panicked; the loop continues");
+        }
+    }
+}
+
+/// Starts the process's scheduler loop on behalf of the daemon (contract C2). Idempotent:
+/// a second call, or a UI `StartScheduler`, never adds a loop. After this call a UI
+/// `StopScheduler` is ignored. Returns `true` when this call spawned the loop.
+///
+/// Call it from `host::open` after `state::set_ctx` and after the event callbacks are
+/// registered. It also delivers anything already due without waiting for the first tick.
+pub(crate) fn start_scheduler(ctx: std::sync::Arc<crate::state::AppCtx>) -> bool {
+    match ensure_scheduler(ctx, true) {
+        Ok(spawned) => spawned,
+        Err(error) => {
+            log::error!("mail scheduler did not start: {error}");
+            false
+        }
+    }
+}
+
+/// Stops a UI-started loop. Returns `false` (and keeps it running) when the daemon owns it.
+fn stop_scheduler() -> bool {
+    let mut slot = scheduler_slot();
+    if slot.daemon_owned {
+        log::info!("StopScheduler ignored: the daemon owns the mail scheduler");
+        return false;
+    }
+    // The running loop sees the new generation at its next tick and exits; a tick already in
+    // progress finishes, and row claims are atomic, so a quick restart cannot double-send.
+    SCHEDULER_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    slot.task = None;
+    true
+}
 
 /// One lifecycle tick, also callable with a fixed instant for durable-work tests.
 pub(crate) async fn run_scheduler_once(
@@ -1740,20 +1998,60 @@ pub(crate) async fn run_scheduler_once(
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
     let now = now.to_rfc3339();
-    // The connection guard is `!Send`, so it is scoped to the two updates and
-    // dropped before the awaited delivery run.
-    ctx.with_db(|conn| {
-        conn.execute(
-            "UPDATE emails SET snoozed_until = NULL WHERE julianday(snoozed_until) <= julianday(?1)",
-            [&now],
+    let pool = ctx.pool.clone();
+    let due = now.clone();
+    // Database work stays off the async worker threads.
+    let (snoozed, reminders) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let conn = pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
+        let woken = |sql: &str| -> Result<Vec<(String, String)>> {
+            let mut statement = conn.prepare(sql)?;
+            let rows = statement
+                .query_map([&due], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        };
+        let snoozed = woken(
+            "UPDATE emails SET snoozed_until = NULL WHERE julianday(snoozed_until) <= julianday(?1)
+             RETURNING id, account_id",
         )?;
-        conn.execute(
-            "UPDATE emails SET reminder_at = NULL WHERE julianday(reminder_at) <= julianday(?1)",
-            [&now],
+        let reminders = woken(
+            "UPDATE emails SET reminder_at = NULL WHERE julianday(reminder_at) <= julianday(?1)
+             RETURNING id, account_id",
         )?;
-        Ok(())
-    })?;
+        Ok((snoozed, reminders))
+    })
+    .await
+    .map_err(|e| MailFfiError::Internal(format!("scheduler database task: {e}")))??;
+    for (email_id, account_id) in &snoozed {
+        emit_scheduler_event("snoozeTriggered", email_id, Some(account_id), Some(email_id), None);
+    }
+    for (email_id, account_id) in &reminders {
+        emit_scheduler_event("reminderTriggered", email_id, Some(account_id), Some(email_id), None);
+    }
     scheduler_delivery::run(ctx, &now).await
+}
+
+/// Delivers scheduled sends as soon as they fall due instead of at the next 30 s tick, so a
+/// short undo-send delay (contract C5) is honoured to the second. The tick stays the backstop.
+fn wake_at(ctx: std::sync::Arc<crate::state::AppCtx>, scheduled_at: &str) {
+    let Ok(at) = chrono::DateTime::parse_from_rfc3339(scheduled_at) else {
+        return;
+    };
+    let delay = (at.with_timezone(&chrono::Utc) - chrono::Utc::now())
+        .to_std()
+        .unwrap_or_default();
+    if delay > SCHEDULER_TICK * 2 {
+        return;
+    }
+    let Some(rt) = crate::runtime::runtime() else {
+        return;
+    };
+    rt.spawn(async move {
+        tokio::time::sleep(delay + std::time::Duration::from_millis(50)).await;
+        if let Err(error) = scheduler_delivery::run(&ctx, &chrono::Utc::now().to_rfc3339()).await {
+            log::error!("Scheduled send wake-up failed: {error}");
+        }
+    });
 }
 
 #[no_mangle]
@@ -1762,46 +2060,11 @@ pub extern "C" fn MahoMailStartScheduler(
     user_data: *mut c_void,
 ) -> bool {
     accept_read_call(move || {
-        if SCHEDULER_ACTIVE.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            accept_read(callback, user_data, move |_ctx| {
-                blocking_json(move || Ok::<_, MailFfiError>("{}"))
-            });
-            return true;
-        }
-
         accept_read(callback, user_data, move |ctx| {
-            let rt = match crate::runtime::runtime() {
-                Some(rt) => rt,
-                None => {
-                    SCHEDULER_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
-                    return Box::pin(async {
-                        Err(MailFfiError::Internal(
-                            "tokio runtime unavailable".to_string(),
-                        ))
-                    });
-                }
-            };
-
-            rt.spawn(async move {
-                let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
-                while SCHEDULER_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
-                    interval.tick().await;
-                    if !SCHEDULER_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
-                        break;
-                    }
-
-                    if let Err(error) = run_scheduler_once(&ctx, chrono::Utc::now()).await {
-                        log::error!("Scheduler tick failed: {error}");
-                    }
-                    // Backstop for agent undo-window sends whose timer was lost.
-                    let now_ms = chrono::Utc::now().timestamp_millis();
-                    if let Err(error) = super::agent_send_delay::run_due(&ctx, now_ms).await {
-                        log::error!("Agent send queue sweep failed: {error}");
-                    }
-                }
-            });
-
-            Box::pin(async move { Ok("{}".to_string()) })
+            Box::pin(async move {
+                ensure_scheduler(ctx, false)?;
+                Ok("{}".to_string())
+            })
         })
     })
 }
@@ -1812,9 +2075,11 @@ pub extern "C" fn MahoMailStopScheduler(
     user_data: *mut c_void,
 ) -> bool {
     accept_read_call(move || {
-        SCHEDULER_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
         accept_read(callback, user_data, move |_ctx| {
-            blocking_json(move || Ok::<_, MailFfiError>("{}"))
+            blocking_json(move || {
+                let stopped = stop_scheduler();
+                Ok::<_, MailFfiError>(serde_json::json!({ "stopped": stopped }))
+            })
         })
     })
 }

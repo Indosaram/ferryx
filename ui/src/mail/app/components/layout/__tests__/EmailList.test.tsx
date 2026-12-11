@@ -512,7 +512,7 @@ describe("EmailList", () => {
   });
 
   it("shows an idle search panel with recent searches and tips when the search input is focused", async () => {
-    localStorage.setItem("maho-search-history", JSON.stringify([
+    localStorage.setItem("ferryx.mail.searchHistory", JSON.stringify([
       { query: "project phoenix", filters: {} },
     ]));
 
@@ -540,7 +540,7 @@ describe("EmailList", () => {
   });
 
   it("loads malformed recent search storage safely and falls back to tips-only idle state", async () => {
-    localStorage.setItem("maho-search-history", "{not-valid-json");
+    localStorage.setItem("ferryx.mail.searchHistory", "{not-valid-json");
 
     render(
       <EmailList
@@ -563,7 +563,7 @@ describe("EmailList", () => {
   });
 
   it("restores a recent search chip into the current query", async () => {
-    localStorage.setItem("maho-search-history", JSON.stringify([
+    localStorage.setItem("ferryx.mail.searchHistory", JSON.stringify([
       { query: "invoice", filters: {} },
     ]));
 
@@ -645,7 +645,7 @@ describe("EmailList", () => {
     });
 
     await waitFor(() => {
-      const stored = localStorage.getItem("maho-search-history");
+      const stored = localStorage.getItem("ferryx.mail.searchHistory");
       expect(stored).not.toBeNull();
       expect(JSON.parse(stored ?? "[]")).toEqual([
         {
@@ -724,5 +724,57 @@ describe("EmailList", () => {
     await waitFor(() => {
       expect(document.querySelectorAll(".animate-pulse").length).toBeGreaterThan(0);
     });
+  });
+  it("is one Tab stop: rows rove with the arrow keys and inner buttons stay out of the tab order", async () => {
+    const emails = [
+      createMockEmail({ id: "e1", subject: "Subject 1", from_name: "Alice", is_read: false, is_starred: true, has_attachments: true }),
+      createMockEmail({ id: "e2", subject: "Subject 2", from_name: "Bob" }),
+      createMockEmail({ id: "e3", subject: "Subject 3", from_name: "Carol" }),
+    ];
+    render(
+      <EmailList emails={emails} selectedEmailId={null} onSelectEmail={vi.fn()} onToggleStar={vi.fn()} loading={false} />,
+      { wrapper: TestProviders },
+    );
+    await act(async () => {});
+    const rows = await screen.findAllByRole("row");
+    expect(rows.map((row) => row.tabIndex)).toEqual([0, -1, -1]);
+    for (const button of rows[0].querySelectorAll("button")) {
+      expect(button.tabIndex).toBe(-1);
+    }
+    // The row names its state, not only sender and subject.
+    expect(rows[0].getAttribute("aria-label")).toEqual(expect.stringContaining("Unread"));
+    expect(rows[0].getAttribute("aria-label")).toEqual(expect.stringContaining("Starred"));
+    expect(rows[0].getAttribute("aria-label")).toEqual(expect.stringContaining("Has attachment"));
+
+    rows[0].focus();
+    await act(async () => { fireEvent.keyDown(rows[0], { key: "ArrowDown" }); });
+    await waitFor(() => expect(document.activeElement).toBe(screen.getAllByRole("row")[1]));
+    expect(screen.getAllByRole("row").map((row) => row.tabIndex)).toEqual([-1, 0, -1]);
+    await act(async () => { fireEvent.keyDown(screen.getAllByRole("row")[1], { key: "End" }); });
+    await waitFor(() => expect(document.activeElement).toBe(screen.getAllByRole("row")[2]));
+  });
+
+  it("hands the selection's Delete to the app's undo flow without asking", async () => {
+    const onDeleteEmails = vi.fn();
+    const emails = [
+      createMockEmail({ id: "e1", subject: "First", from_name: "Alice" }),
+      createMockEmail({ id: "e2", subject: "Second", from_name: "Bob" }),
+    ];
+    render(
+      <EmailList emails={emails} selectedEmailId={null} onSelectEmail={vi.fn()} onToggleStar={vi.fn()} loading={false} onDeleteEmails={onDeleteEmails} />,
+      { wrapper: TestProviders },
+    );
+
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select email from Alice" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select email from Bob" }));
+    const batchDelete = screen.getAllByTitle("Delete").find((button) => !button.closest("[role=\"row\"]"));
+    if (!batchDelete) throw new Error("selection Delete button missing");
+    await act(async () => { fireEvent.click(batchDelete); });
+
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(api.batchDelete).not.toHaveBeenCalled();
+    expect(onDeleteEmails).toHaveBeenCalledTimes(1);
+    expect(onDeleteEmails.mock.calls[0][0].map((email: { id: string }) => email.id)).toEqual(["e1", "e2"]);
+    expect(typeof onDeleteEmails.mock.calls[0][1]).toBe("function");
   });
 });

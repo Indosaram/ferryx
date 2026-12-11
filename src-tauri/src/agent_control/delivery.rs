@@ -236,6 +236,10 @@ pub enum DeliveryReport {
         request_id: String,
         session_id: String,
         code: String,
+        /// What the pane was doing instead, in words (its latest reading). Absent from older
+        /// daemons' replies.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
     },
 }
 
@@ -294,11 +298,33 @@ async fn wait_until_ready(bus: &AgentEventBus, session_id: &str, deadline: Durat
     }
 }
 
-fn not_ready(request_id: String, session_id: &str) -> DeliveryReport {
+fn not_ready(bus: &AgentEventBus, request_id: String, session_id: &str) -> DeliveryReport {
     DeliveryReport::NotReady {
         request_id,
         session_id: session_id.to_string(),
         code: ferryx_hub::agent_control::PANE_NOT_READY.to_string(),
+        message: Some(not_ready_message(bus.latest(session_id).as_ref())),
+    }
+}
+
+/// Why a pane was not ready, from its latest reading: the words a refusal carries to the hub.
+fn not_ready_message(latest: Option<&AgentObservation>) -> String {
+    let Some(observation) = latest else {
+        return "the pane has no observer reading yet (still starting)".to_string();
+    };
+    let state = serde_json::to_value(observation.state)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_else(|| format!("{:?}", observation.state));
+    match (&observation.prompt_id, &observation.kind) {
+        (Some(prompt), Some(kind)) => {
+            format!("the pane is {state} on an open {kind} prompt ({prompt})")
+        }
+        (Some(prompt), None) => format!("the pane is {state} on an open prompt ({prompt})"),
+        (None, _) if observation.state == AgentControlState::Idle => {
+            "the pane reads idle but newer input to it is not settled yet".to_string()
+        }
+        (None, _) => format!("the pane is {state}, not idle"),
     }
 }
 
@@ -367,7 +393,7 @@ pub async fn deliver(
 ) -> Result<DeliveryReport, ScopeError> {
     let bus = Arc::clone(&state.agent_events);
     if !wait_until_ready(&bus, session_id, PANE_READY_WAIT).await {
-        return Ok(not_ready(request_id, session_id));
+        return Ok(not_ready(&bus, request_id, session_id));
     }
     let origin = cursor_now(&bus);
     let inputs = bus.input_cursor();
@@ -400,7 +426,7 @@ pub async fn deliver(
         Err(error)
             if error.code == ScopeErrorCode::ControlConflict && unready.load(Ordering::SeqCst) =>
         {
-            return Ok(not_ready(request_id, session_id));
+            return Ok(not_ready(&bus, request_id, session_id));
         }
         Err(error) => return Err(error),
     }
@@ -484,8 +510,12 @@ pub fn hub_delivery(result: Result<DeliveryReport, ScopeError>) -> ferryx_hub::a
             accepted: true,
             code,
         },
-        Ok(DeliveryReport::NotReady { code, .. }) => Delivery::from_error_code(Some(code.as_str())),
-        Err(error) => Delivery::from_error_code(Some(wire_code(error.code).as_str())),
+        Ok(DeliveryReport::NotReady { code, message, .. }) => {
+            Delivery::from_error(Some(code.as_str()), message.as_deref())
+        }
+        Err(error) => {
+            Delivery::from_error(Some(wire_code(error.code).as_str()), Some(error.message.as_str()))
+        }
     }
 }
 
@@ -983,11 +1013,16 @@ mod tests {
         assert_eq!(backend.write_attempts.load(Ordering::SeqCst), 0);
     }
 
-    fn not_ready_report(session_id: &str, request_id: &str) -> DeliveryReport {
+    fn not_ready_report(
+        session_id: &str,
+        request_id: &str,
+        message: Option<&str>,
+    ) -> DeliveryReport {
         DeliveryReport::NotReady {
             request_id: request_id.into(),
             session_id: session_id.into(),
             code: ferryx_hub::agent_control::PANE_NOT_READY.into(),
+            message: message.map(str::to_string),
         }
     }
 
@@ -1056,7 +1091,7 @@ mod tests {
 
         assert_eq!(
             deliver_one(&state, session_id, "sv-goal-r1-d4").await.expect("not an error"),
-            not_ready_report(session_id, "sv-goal-r1-d4")
+            not_ready_report(session_id, "sv-goal-r1-d4", Some("the pane is working, not idle"))
         );
         assert!(begun.elapsed() >= PANE_READY_WAIT, "it waited the bounded time for readiness");
         assert_eq!(backend.write_attempts.load(Ordering::SeqCst), 0, "nothing was typed");
@@ -1070,7 +1105,11 @@ mod tests {
 
         assert_eq!(
             deliver_one(&state, session_id, "sv-goal-r1-d5").await.expect("not an error"),
-            not_ready_report(session_id, "sv-goal-r1-d5")
+            not_ready_report(
+                session_id,
+                "sv-goal-r1-d5",
+                Some("the pane has no observer reading yet (still starting)")
+            )
         );
         assert_eq!(backend.write_attempts.load(Ordering::SeqCst), 0, "nothing was typed");
     }
@@ -1128,7 +1167,11 @@ mod tests {
 
         assert_eq!(
             deliver_one(&state, session_id, "sv-goal-r1-d9").await.expect("not an error"),
-            not_ready_report(session_id, "sv-goal-r1-d9"),
+            not_ready_report(
+                session_id,
+                "sv-goal-r1-d9",
+                Some("the pane reads idle but newer input to it is not settled yet")
+            ),
             "the stale Idle cannot carry this request's start"
         );
         assert!(begun.elapsed() >= PANE_READY_WAIT, "it waited the bounded time for readiness");
@@ -1232,7 +1275,11 @@ mod tests {
 
         assert_eq!(
             delivery.await.expect("typed"),
-            not_ready_report(session_id, "sv-goal-r1-d7"),
+            not_ready_report(
+                session_id,
+                "sv-goal-r1-d7",
+                Some("the pane reads idle but newer input to it is not settled yet")
+            ),
             "the Enter ahead reached the pane after the readiness check: under the step the \
              pane is no longer observed ready, so nothing is typed"
         );
@@ -1338,7 +1385,7 @@ mod tests {
             }
         );
         // A pane that was not ready typed nothing: released and held.
-        let not_ready = serde_json::to_value(not_ready_report("pane", "sv-1")).unwrap();
+        let not_ready = serde_json::to_value(not_ready_report("pane", "sv-1", None)).unwrap();
         assert_eq!(
             not_ready,
             serde_json::json!({"stage": "notReady", "requestId": "sv-1", "sessionId": "pane", "code": "PANE_NOT_READY"})
@@ -1356,6 +1403,80 @@ mod tests {
                 accepted: false,
                 code: "TIMEOUT".into()
             }
+        );
+    }
+
+    // A refusal keeps the daemon's own words: the hub can log and show why the pane refused
+    // (a trust menu, a busy pane), where it used to store only CONTROL_CONFLICT.
+    #[test]
+    fn a_refusal_keeps_its_message_across_the_reply() {
+        use ferryx_hub::agent_control::Delivery;
+        let mut refusal = scope(ScopeErrorCode::ControlConflict);
+        refusal.message = "the pane holds a blocked prompt: Accessing workspace".into();
+        let refused = hub_delivery(Err(refusal));
+        assert_eq!(
+            refused.refusal_message(),
+            Some("the pane holds a blocked prompt: Accessing workspace")
+        );
+        let report = DeliveryReport::NotReady {
+            request_id: "sv-1".into(),
+            session_id: "pane".into(),
+            code: ferryx_hub::agent_control::PANE_NOT_READY.into(),
+            message: Some("the pane is blocked on an open menu prompt (p-1)".into()),
+        };
+        let wire = serde_json::to_value(&report).unwrap();
+        assert_eq!(wire["message"], "the pane is blocked on an open menu prompt (p-1)");
+        let delivery = hub_delivery_from_reply(&serde_json::json!({ "delivery": wire }));
+        assert_eq!(
+            delivery,
+            Delivery::Refused {
+                code: ferryx_hub::agent_control::PANE_NOT_READY.into()
+            }
+        );
+        assert_eq!(
+            delivery.refusal_message(),
+            Some("the pane is blocked on an open menu prompt (p-1)")
+        );
+        // An older daemon's reply has no message and still reads.
+        let old = serde_json::json!({"stage": "notReady", "requestId": "sv-1", "sessionId": "pane", "code": "PANE_NOT_READY"});
+        assert_eq!(
+            hub_delivery_from_reply(&serde_json::json!({ "delivery": old })).refusal_message(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_not_ready_pane_says_what_it_was_doing() {
+        assert_eq!(
+            not_ready_message(None),
+            "the pane has no observer reading yet (still starting)"
+        );
+        let mut reading = AgentObservation {
+            sequence: 3,
+            session_id: "pane".into(),
+            state: AgentControlState::Blocked,
+            state_source: AgentStateSource::Screen,
+            tier: AgentTier::Screen,
+            prompt_id: Some("p-1".into()),
+            kind: Some("menu".into()),
+            screen_revision: None,
+            state_since_ms: None,
+            screen_changed_at_ms: None,
+            read: false,
+            completed_at_ms: None,
+            last_seen_at_ms: None,
+            lease_expires_at_ms: None,
+        };
+        assert_eq!(
+            not_ready_message(Some(&reading)),
+            "the pane is blocked on an open menu prompt (p-1)"
+        );
+        reading.prompt_id = None;
+        assert_eq!(not_ready_message(Some(&reading)), "the pane is blocked, not idle");
+        reading.state = AgentControlState::Idle;
+        assert_eq!(
+            not_ready_message(Some(&reading)),
+            "the pane reads idle but newer input to it is not settled yet"
         );
     }
 
