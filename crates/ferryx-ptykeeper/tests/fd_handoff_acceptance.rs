@@ -440,6 +440,16 @@ fn chaos_role_entry() {
 
 fn run_generator() -> ! {
     let mut out = std::io::stdout().lock();
+    // Output post-processing off: with `ONLCR` the kernel turns every 15-byte line into two driver
+    // writes (`\n` becomes `\r\n`), and that, not the handoff, is what bounds a line-dense burst.
+    // SAFETY: fd 1 is this process's PTY slave; the termios struct is filled by `tcgetattr`.
+    unsafe {
+        let mut termios: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(1, &mut termios) == 0 {
+            termios.c_oflag &= !libc::OPOST;
+            libc::tcsetattr(1, libc::TCSANOW, &termios);
+        }
+    }
     // `N:<12 digits>\n`, counted up in place: `format!` per line is what capped an unoptimized test
     // build well below the burst rate, so the generator must not be the bottleneck it measures.
     let mut line = *b"N:000000000000\n";
