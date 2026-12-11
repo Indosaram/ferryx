@@ -65,7 +65,7 @@ enum GridUpstream {
     },
     /// A daemon without `gridFramesV1`: a local parser fed from the session attachment.
     Local {
-        mirror: RemoteTerminalMirror,
+        mirror: Box<RemoteTerminalMirror>,
         messages: mpsc::Receiver<DaemonStreamMessage<'static>>,
         _attachment: AbortOnDrop,
     },
@@ -111,7 +111,7 @@ async fn open_grid_upstream(
     }
     let initial = mirror.full_frame().map_err(mirror_error)?;
     Ok((
-        GridUpstream::Local { mirror, messages: attachment.messages, _attachment: attached },
+        GridUpstream::Local { mirror: Box::new(mirror), messages: attachment.messages, _attachment: attached },
         Some(initial),
     ))
 }
@@ -139,7 +139,8 @@ async fn pump_grid_stream(
                 }
             }
         },
-        GridUpstream::Local { mut mirror, mut messages, _attachment } => {
+        GridUpstream::Local { mirror, mut messages, _attachment } => {
+            let mut mirror = *mirror;
             // Idle scrollback compression of the mirror: output restarts the idle delay and a
             // third select arm runs one bounded step when the scheduler's deadline passes. The
             // task owns the mirror, so steps are serialized with every other mirror access.
