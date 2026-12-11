@@ -2097,6 +2097,15 @@ fn spawn_activate_tab_watcher<R: tauri::Runtime>(channel: Arc<QaBarrierChannel>,
                 "runId": channel.run_id(), "operationId": operation, "tabId": tab_id,
                 "backendSessionId": backend, "emitted": emitted, "attached": attached,
                 "elapsedMs": started.elapsed().as_millis() as u64,
+                // Why a tab did not attach: the pane never reached the backend (not resident), it
+                // attached but no frame created its host, or the adapter cannot present.
+                "sessionResident": state.session_snapshot_slot(&backend).is_some(),
+                "sessionAttachTuple": state.session_attach_tuple(&backend).is_some(),
+                "sessionBounds": state.session_logical_bounds(&backend).is_some(),
+                "sessionHostCount": state.session_host_count(),
+                "surfacePresentationError": crate::native_terminal::renderer::gpu_context::GpuContext::check_surface_presentation()
+                    .err().map(|error| error.to_string()),
+                "adapterError": (!attached).then(|| crate::native_terminal::renderer::gpu_context::GpuContext::new().err().map(|error| error.to_string())).flatten(),
             });
             let appended = std::fs::OpenOptions::new().create(true).append(true).open(&receipt_path)
                 .and_then(|mut file| std::io::Write::write_all(&mut file, format!("{line}\n").as_bytes()));
