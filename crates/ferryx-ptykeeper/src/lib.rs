@@ -69,7 +69,8 @@ pub const PROTOCOL_MINOR: u16 = 0;
 /// can tell generations apart without connecting twice.
 pub const KEEPER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The per-session replay cap from the plan (8 MiB).
+/// Default capacity of a [`ReplayLog`] (8 MiB). The keeper's per-session charge is
+/// [`keeper::SESSION_RESERVATION_BYTES`], the size of the session's mapped output log.
 pub const REPLAY_SESSION_BYTES: usize = 8 * 1024 * 1024;
 
 /// The one capability this keeper advertises in `HELLO_ACK`.

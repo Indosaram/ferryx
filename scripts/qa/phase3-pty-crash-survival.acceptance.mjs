@@ -112,14 +112,14 @@ const BUDGET_AGGREGATE_BYTES = 768 * 1024 * 1024;
 /**
  * `budget.rs`: REPLAY_AGGREGATE_BYTES, the sub-cap that binds first.
  *
- * A session's whole replay allocation is charged at spawn, so this cap is also a session ceiling
+ * A session's whole output log mapping is charged at spawn, so this cap is also a session ceiling
  * (`cap / SESSION_RESERVATION_BYTES`). It is mirrored here because the fixture guards below have to
  * know which cap refuses first: a run sized against the 768 MiB aggregate alone would be counting on
  * room the replay sub-cap does not have, which is exactly how the 71-pane soak was refused at 65.
  */
 const REPLAY_AGGREGATE_BYTES = 640 * 1024 * 1024;
-/** `keeper.rs`: the per-session reservation (60 sessions = 480 MiB of 768 MiB). */
-const SESSION_RESERVATION_BYTES = 8 * 1024 * 1024;
+/** `keeper.rs`: the per-session reservation, the mapped output log (4 MiB data + 64-byte header). */
+const SESSION_RESERVATION_BYTES = 4 * 1024 * 1024 + 64;
 /** `keeper.rs`: MAX_WRITE_BYTES. */
 const KEEPER_MAX_WRITE_BYTES = 64 * 1024;
 /**

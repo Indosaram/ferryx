@@ -3,7 +3,8 @@
 //! Ownership model:
 //!
 //! * [`Keeper`] owns [`Session`] entries through `Arc`, and each `Session` owns one
-//!   `portable_pty` master, its writer, its child killer and its [`ReplayLog`]. The keeper is
+//!   `portable_pty` master, its writer, its child killer and its output [`ByteLog`] (a shared-memory
+//!   [`crate::rawlog::RawLog`]). The keeper is
 //!   therefore the only process holding the master descriptors: a daemon crash cannot take the
 //!   child processes with it.
 //! * Every mutating verb goes through [`EpochFence`] (so a stalled old daemon cannot read or write
@@ -53,23 +54,31 @@ use crate::error::{KeeperError, KeeperErrorCode, KeeperResult};
 use crate::replay::ReplayGap;
 use crate::session::SessionState;
 
-/// Memory charged to the aggregate budget for one live session. The plan's per-session replay cap
-/// is 8 MiB, so reserving the cap up front makes the refusal threshold predictable instead of
-/// letting the keeper discover exhaustion after it has already accepted the session.
+/// Memory charged to the replay budget for one live session: the session's output log exactly as
+/// it is mapped, a [`crate::rawlog::HEADER_LEN`] header plus [`crate::rawlog::SHM_CAPACITY`] data
+/// bytes.
 ///
-/// Because the whole cap is charged at spawn, the aggregate replay sub-cap is also a session
-/// ceiling of `REPLAY_AGGREGATE_BYTES / 8 MiB` = 80 with the current 640 MiB, against
-/// `768 MiB / 8 MiB = 96` for the aggregate. That ordering is deliberate: the replay sub-cap binds
-/// first, and it is sized above the plan's 71-pane production shape (Phase 1, Test B), which a
-/// 512 MiB sub-cap would have refused at pane 65. Sixty sessions (480 MiB of replay) is the plan's
-/// acceptance figure and leaves room for checkpoints; it is not the ceiling. Checkpoint bytes spend
-/// only the aggregate, so a keeper holding checkpoints reaches the aggregate cap sooner than 96
-/// sessions and the aggregate refusal is what it reports.
-pub const SESSION_RESERVATION_BYTES: u64 = 8 * 1024 * 1024;
+/// The log's ring starts at [`crate::rawlog::SHM_INITIAL_CAPACITY`] and grows lazily, and once a
+/// daemon has acquired the PTY (`fd-handoff-v1`) the daemon is the writer that grows it, in its own
+/// process. The keeper therefore cannot charge a growth before it happens; it charges the whole
+/// mapping at spawn instead, the most the ring can ever make resident, so the refusal threshold is
+/// predictable and no growth can take the keeper past its cap.
+///
+/// With the 640 MiB replay sub-cap that is a ceiling of 159 sessions, against 191 for the 768 MiB
+/// aggregate, so the replay sub-cap still binds first and both sit well above the plan's 96-session
+/// target. Checkpoint bytes spend only the aggregate, so a keeper holding checkpoints reaches the
+/// aggregate cap sooner and the aggregate refusal is what it reports. Written as one literal
+/// (4 MiB + 64) so the QA harness can read it from source; the assertion below ties it to the
+/// mapping.
+pub const SESSION_RESERVATION_BYTES: u64 = 4_194_368;
+
+const _: () = assert!(
+    SESSION_RESERVATION_BYTES == (crate::rawlog::HEADER_LEN + crate::rawlog::SHM_CAPACITY) as u64
+);
 
 /// Most raw bytes one reply copies out of the replay log.
 ///
-/// A session retains 8 MiB, but a single answer never materialises that: the page is what the
+/// A session retains up to its 4 MiB ring, but a single answer never materialises that: the page is what the
 /// reply buffer and its base64 encoding are charged for, so a reply's footprint is a constant
 /// regardless of how much history the log holds.
 pub const REPLY_PAGE_BYTES: usize = 512 * 1024;
@@ -540,7 +549,7 @@ impl Session {
     /// Copies at most `limit` bytes of the suffix after `after`.
     ///
     /// The allocation this makes is bounded by `limit`, not by what the log retains, so a reply can
-    /// never turn into a copy of the whole 8 MiB window.
+    /// never turn into a copy of the whole retained window.
     fn replay_page(&self, after: u64, limit: usize) -> ReplayPage {
         let replay = lock(&self.replay);
         match replay.read(after, limit) {
@@ -1252,11 +1261,11 @@ impl Keeper {
         // numbers reported and the reserve call come from the same observation, and a second guard
         // taken while this one is alive is a self-deadlock, formatting included.
         //
-        // The reservation is charged to the *replay* bucket, not the generic one. It exists to cover
-        // the session's `ReplayLog`, which `ReplayLog::new` allocates at its full 8 MiB up front, so
-        // this is replay memory by construction. Charging it generically would leave `replay_bytes`
+        // The reservation is charged to the *replay* bucket, not the generic one. It covers the
+        // session's mapped output log (see `SESSION_RESERVATION_BYTES`), so this is replay memory by
+        // construction. Charging it generically would leave `replay_bytes`
         // at zero for the keeper's whole life and the replay sub-cap would never refuse anything:
-        // the aggregate 768 MiB cap alone would admit 96 sessions, and replay could claim all of it.
+        // the aggregate cap alone would bind, and replay could claim all of it.
         // Charging it here makes both caps bind with no byte counted twice.
         let refusal = {
             let mut budget = lock(&self.budget);
@@ -2977,6 +2986,44 @@ mod tests {
         }
     }
 
+    /// The QA scenario's happy path: under the default budget, charged at each session's mapped
+    /// output log rather than a flat 8 MiB, the keeper admits more than the plan's 96 sessions, and
+    /// the charge is exactly what the log maps.
+    #[cfg(unix)]
+    #[test]
+    fn the_default_budget_admits_more_than_96_sessions_charged_at_their_mapped_log() {
+        // Each session holds a PTY master, its log's shm descriptor and a wake pipe; a 1024-descriptor
+        // soft limit shared with the tests running beside this one is too tight for 100 of them.
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
+        limit.rlim_cur = limit.rlim_max.min(8192).max(limit.rlim_cur);
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+
+        const SESSIONS: u64 = 100;
+        let keeper = Keeper::with_default_budget("test-generation");
+        let ids: Vec<String> = (0..SESSIONS).map(|index| format!("budget-{index}")).collect();
+        for id in &ids {
+            if let Err(error) = keeper.spawn(request(id)) {
+                panic!("{id} was refused: {} {}", error.code.as_str(), error.message);
+            }
+        }
+        let mapped = {
+            let session = keeper.session(&ids[0]).expect("session");
+            let log = lock(&session.replay);
+            (crate::rawlog::HEADER_LEN + log.raw().capacity()) as u64
+        };
+        assert_eq!(mapped, SESSION_RESERVATION_BYTES, "the charge is the log's mapping");
+        assert_eq!(keeper.budget().replay_bytes(), SESSIONS * SESSION_RESERVATION_BYTES);
+        assert!(
+            keeper.budget().replay_available() >= SESSION_RESERVATION_BYTES,
+            "room is left past {SESSIONS} sessions"
+        );
+        for id in &ids {
+            keeper.kill(id).expect("kill");
+        }
+        assert_eq!(keeper.budget().used(), 0, "every reservation is returned");
+    }
+
     #[test]
     fn spawn_refused_by_the_budget_reports_the_figure_and_charges_nothing() {
         // One byte short of a session reservation: `try_reserve_replay` refuses, and the refusal
@@ -3755,7 +3802,7 @@ mod tests {
         // The session handle is an `Arc<Session>` clone, and its reservation is released by
         // `Session::drop` once the *last* owner is gone (contract §2: "the session's replay
         // reservation is returned with the last `Arc`"; `Session`'s own `Drop` comment in this
-        // file). Holding it across the kill below would keep 8 MiB charged by design, so it is
+        // file). Holding it across the kill below would keep a reservation charged by design, so it is
         // dropped here once the identity assertions above have used it - the ledger is still the
         // same one either way, which is what this test is about.
         drop(session);
@@ -3906,9 +3953,9 @@ mod tests {
         // distinguishable. Arranging the aggregate to bind while the replay sub-cap still has room
         // takes a checkpoint: checkpoint bytes spend the aggregate and never the sub-cap.
         //
-        // Total is two reservations plus one byte, so the replay sub-cap is 16 MiB and has exactly
+        // Total is two reservations plus one byte, so the replay sub-cap is two reservations and has exactly
         // one reservation left after s1's. The 4-byte checkpoint then spends 4 of the aggregate's
-        // last 8 MiB + 1 byte, leaving 8 MiB - 3: the sub-cap check passes and the aggregate refuses.
+        // last reservation + 1 byte, leaving a reservation - 3: the sub-cap check passes and the aggregate refuses.
         let committed = exact(b"abcd");
         let capacity = committed.capacity() as u64;
         let keeper = keeper_with(
