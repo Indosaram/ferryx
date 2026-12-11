@@ -474,6 +474,24 @@ html.platform-macos [data-testid="remote-desktop-pane"][data-rd-native="true"] {
   background: transparent !important;
 }
 
+/* Keep each fullscreen / backdrop pseudo-selector separate so WebKit/Chromium ignore only unsupported ones. */
+html.platform-macos [data-testid="remote-desktop-pane"][data-rd-native="true"]:fullscreen {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+html.platform-macos [data-testid="remote-desktop-pane"][data-rd-native="true"]::backdrop {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+html.platform-macos [data-testid="remote-desktop-pane"][data-rd-native="true"]:-webkit-full-screen {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+html.platform-macos [data-testid="remote-desktop-pane"][data-rd-native="true"]:-webkit-full-screen::backdrop {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+
 html.platform-macos [data-testid="native-terminal-pane"][data-native-terminal-presented="false"] {
   background: var(--terminal) !important;
   background-color: var(--terminal) !important;
