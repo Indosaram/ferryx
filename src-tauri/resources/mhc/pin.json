@@ -5,9 +5,9 @@
     "tag": "v2026.12.10.4",
     "publicKey": "untrusted comment: minisign public key DDF3224671031878\nRWR4GANxRiLz3QbBlgDTEW7J++qZ1fVmYPhYEN7cAnSsW4IJJ/smaLju\n",
     "assets": {
-      "aarch64-apple-darwin": { "name": "mhc-macos-aarch64.tar.gz", "sha256": "d88b70ac4744de1ad13211bd26c6934a2ca63e7018d1a773ce8b13d9bf6f34f1" },
-      "x86_64-unknown-linux-gnu": { "name": "mhc-linux-x86_64.tar.gz", "sha256": "f1a79ac0f445f946fcaea21d3affdccecaff1e97fc3f00c4cf91103040249643" },
-      "x86_64-pc-windows-msvc": { "name": "mhc-windows-x86_64.zip", "sha256": "1ce58da61971c6109b6bf5554ef025c25d2f20a49442ce3c4b89ac6fca830f4d" }
+      "aarch64-apple-darwin": { "name": "mhc-macos-aarch64.tar.gz", "sha256": "d4044b4960b4ddc5a021dec3c17dc76f0fa583171711f3d33db612438153e0e2" },
+      "x86_64-unknown-linux-gnu": { "name": "mhc-linux-x86_64.tar.gz", "sha256": "77fa99818dcfd621d04d3b750e577d7f30da43907151da9fb065f2f648cbd693" },
+      "x86_64-pc-windows-msvc": { "name": "mhc-windows-x86_64.zip", "sha256": "89b2be862108a149a086be33a0415e66966fba4cb0cd7e8fbe05691ee8334dfa" }
     }
   },
   "bun": {
