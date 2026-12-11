@@ -10706,10 +10706,11 @@ impl DaemonServer {
                 Ok(DaemonRequest::ReleaseRetainedSession { session_id }) => {
                     if !self.handover_manager.is_draining() {
                         DaemonResponse::Error {
-                            code: "NOT_DRAINING".to_string(),
+                            code: Some("NOT_DRAINING".to_string()),
                             message: format!(
                                 "Refusing to release retained session '{session_id}': daemon is not draining"
                             ),
+                            details: None,
                         }
                     } else if crate::terminal::paired_runtime::Runtime::owns(&session_id) {
                         match self.terminal_service.paired().detach(&session_id).await {
@@ -10719,8 +10720,9 @@ impl DaemonServer {
                                 DaemonResponse::ReleaseRetainedSessionOk
                             }
                             Err(error) => DaemonResponse::Error {
-                                code: "RELEASE_FAILED".to_string(),
+                                code: Some("RELEASE_FAILED".to_string()),
                                 message: format!("Failed to detach retained paired session '{session_id}': {error}"),
+                                details: None,
                             },
                         }
                     } else if self.terminal_service.remote().contains(&session_id) {
@@ -10731,16 +10733,18 @@ impl DaemonServer {
                                 DaemonResponse::ReleaseRetainedSessionOk
                             }
                             Err(error) => DaemonResponse::Error {
-                                code: "RELEASE_FAILED".to_string(),
+                                code: Some("RELEASE_FAILED".to_string()),
                                 message: format!("Failed to release retained SSH session '{session_id}': {error}"),
+                                details: None,
                             },
                         }
                     } else {
                         DaemonResponse::Error {
-                            code: "SESSION_NOT_OWNED".to_string(),
+                            code: Some("SESSION_NOT_OWNED".to_string()),
                             message: format!(
                                 "Retained session '{session_id}' is not an SSH or paired session owned by this daemon"
                             ),
+                            details: None,
                         }
                     }
                 }
