@@ -186,6 +186,13 @@ const HELPER_PROJECT_ID = 'perf-gate';
 // arguments (pure)
 // ---------------------------------------------------------------------------------------------
 
+function freeLoopbackPort() {
+  const probe = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response() });
+  const { port } = probe;
+  probe.stop(true);
+  return port;
+}
+
 /** The binary next to `--daemon-bin`, else in the cargo debug dir. Never a PATH lookup. */
 export function defaultBin(name, { daemonBin = null, env = process.env } = {}) {
   if (daemonBin) return path.join(path.dirname(path.resolve(daemonBin)), `${name}${EXE}`);
@@ -862,9 +869,13 @@ async function main(argv = process.argv.slice(2)) {
   const outDir = path.resolve(options.out);
   if (isInside(outDir, root)) throw new GuardError(`--out ${outDir} is inside the temp root ${root}`);
   mkdirSync(outDir, { recursive: true });
+  // Grid viewers need the gateway on a free port: the fixed default can be held by a real
+  // Ferryx on the host. Only a local-split-qa daemon honours the override.
+  const gridPort = options.gridViewers > 0 ? freeLoopbackPort() : null;
   const childEnv = isolatedChildEnv(layout, runId, process.env, {
     FERRYX_KEEPER_OWNERSHIP: options.keeper === 'on' ? 'enabled' : 'disabled',
     FERRYX_QA_ISOLATED: '1',
+    ...(gridPort ? { FERRYX_QA_GATEWAY_PORT: String(gridPort) } : {}),
   }, 'perfgate');
   for (const key of ['FERRYX_RUNTIME_DIR', 'FERRYX_DATA_DIR', 'FERRYX_SESSION_DIR', 'HOME', 'TMPDIR']) {
     if (!isInside(childEnv[key], root)) throw new GuardError(`${key} escaped the temp root`);
@@ -1223,7 +1234,9 @@ async function main(argv = process.argv.slice(2)) {
           throw new GuardError('--grid-viewers requires busy --sessions 1');
         }
         const configured = await data.call({ type: 'remoteConfigure', config: { mode: 'localNetwork', port: 0, allowControl: true } });
-        if (configured.type !== 'remoteConfigureOk') throw new GuardError('grid gateway configuration failed');
+        if (configured.type !== 'remoteConfigureOk') {
+          throw new GuardError(`grid gateway configuration failed: ${JSON.stringify(configured)}`);
+        }
         const status = await data.call({ type: 'remoteGetStatus' });
         if (!status.status?.isRunning || !status.status.boundAddress?.startsWith('127.0.0.1:')) {
           throw new GuardError('grid gateway did not bind loopback');
