@@ -346,6 +346,42 @@ export function identityMatches(recorded, current) {
 /** Frames the daemon pushes to an attached connection; they never answer a call. */
 const PUSH_TYPES = new Set(['output', 'replayChunk', 'replayGap', 'gap', 'agentState', 'event', 'exit']);
 
+/** Binary attach-stream frames (src-tauri/src/daemon/protocol.rs, BINARY_STREAM_*). */
+const BINARY_HEADER_BYTES = 20;
+const BINARY_KIND_OUTPUT = 1;
+const BINARY_KIND_JSON = 2;
+const BINARY_FLAG_READ_MICROS = 1;
+
+/**
+ * Splits the complete binary frames off the front of `buffer`. Output frames become
+ * `{ type: 'output', sequence, byteLength, payload }` (`payload` is a view into `buffer`), JSON frames
+ * their parsed object.
+ * Returns the frames and the unconsumed tail.
+ */
+export function takeBinaryFrames(buffer) {
+  const frames = [];
+  let offset = 0;
+  while (buffer.length - offset >= BINARY_HEADER_BYTES) {
+    const kind = buffer[offset];
+    const extension = buffer[offset + 1] & BINARY_FLAG_READ_MICROS ? 8 : 0;
+    const length = buffer.readUInt32LE(offset + 12);
+    const end = offset + BINARY_HEADER_BYTES + extension + length;
+    if (buffer.length < end) break;
+    const payload = buffer.subarray(end - length, end);
+    if (kind === BINARY_KIND_OUTPUT) {
+      frames.push({ type: 'output', sequence: Number(buffer.readBigUInt64LE(offset + 4)), byteLength: length, payload });
+    } else if (kind === BINARY_KIND_JSON) {
+      try {
+        frames.push(JSON.parse(payload.toString('utf8')));
+      } catch {
+        // a frame this harness cannot parse is skipped, as the daemon client does
+      }
+    }
+    offset = end;
+  }
+  return { frames, rest: buffer.subarray(offset) };
+}
+
 /**
  * Where the daemon's data or control endpoint is reached. Unix: its socket in the run dir. Windows
  * has no unix sockets: the daemon binds 127.0.0.1:0 and publishes the port (`daemon.port`,
@@ -377,6 +413,8 @@ export function daemonEndpoint(layout, which, platform = process.platform) {
  * A JSON-lines client for the daemon data/control endpoints (`daemonEndpoint`, or a bare unix
  * socket path). Pushed frames (PUSH_TYPES) go to `onPush` (when given) and never resolve a call;
  * every other frame answers the oldest call. A Windows endpoint's token rides on the first frame.
+ * An `attachOk` carrying `binaryOutput: true` switches the rest of the connection to binary
+ * frames, exactly as the daemon does after acknowledging `attach { binaryOutput: true }`.
  */
 export function connectJsonLines(endpoint, timeoutMs = 15_000, callTimeoutMs = 30_000, onPush = null) {
   const target = typeof endpoint === 'string' ? { path: endpoint } : endpoint;
@@ -384,7 +422,8 @@ export function connectJsonLines(endpoint, timeoutMs = 15_000, callTimeoutMs = 3
   let token = target.token ?? null;
   return new Promise((resolve, reject) => {
     const socket = net.connect(target.path ? { path: target.path } : { host: target.host, port: target.port });
-    let buffer = '';
+    let buffer = Buffer.alloc(0);
+    let binary = false;
     let settled = false;
     const pending = [];
     socket.setNoDelay(true);
@@ -399,13 +438,27 @@ export function connectJsonLines(endpoint, timeoutMs = 15_000, callTimeoutMs = 3
       reject(new Error(`timed out connecting to ${socketPath}`));
     }, timeoutMs);
 
+    const deliver = (value) => {
+      // Streamed pane output is pushed, not answered. Every other frame is a reply and resolves
+      // the oldest outstanding call.
+      if (value && PUSH_TYPES.has(value.type)) {
+        if (onPush) onPush(value);
+        return;
+      }
+      if (value?.type === 'attachOk' && value.binaryOutput === true) binary = true;
+      const waiter = pending.shift();
+      if (waiter) {
+        clearTimeout(waiter.watchdog);
+        waiter.resolve(value);
+      }
+    };
     socket.on('data', (chunk) => {
-      buffer += chunk.toString('utf8');
-      let index = buffer.indexOf('\n');
-      while (index !== -1) {
-        const line = buffer.slice(0, index).trim();
-        buffer = buffer.slice(index + 1);
-        index = buffer.indexOf('\n');
+      buffer = buffer.length === 0 ? chunk : Buffer.concat([buffer, chunk]);
+      while (!binary) {
+        const index = buffer.indexOf(0x0a);
+        if (index === -1) return;
+        const line = buffer.subarray(0, index).toString('utf8').trim();
+        buffer = buffer.subarray(index + 1);
         if (!line) continue;
         let value;
         try {
@@ -413,18 +466,11 @@ export function connectJsonLines(endpoint, timeoutMs = 15_000, callTimeoutMs = 3
         } catch {
           continue; // a partial or non-frame line is never a reply
         }
-        // Streamed pane output is pushed, not answered. Every other frame is a reply and resolves
-        // the oldest outstanding call.
-        if (value && PUSH_TYPES.has(value.type)) {
-          if (onPush) onPush(value);
-          continue;
-        }
-        const waiter = pending.shift();
-        if (waiter) {
-          clearTimeout(waiter.watchdog);
-          waiter.resolve(value);
-        }
+        deliver(value);
       }
+      const { frames, rest } = takeBinaryFrames(buffer);
+      buffer = rest;
+      for (const frame of frames) deliver(frame);
     });
     socket.on('error', (error) => {
       if (!settled) {

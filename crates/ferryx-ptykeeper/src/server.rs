@@ -499,7 +499,10 @@ fn dispatch_verb(state: &ServerState, frame: &Frame) -> KeeperResult<Reply> {
                     "protocolMinor": crate::PROTOCOL_MINOR,
                     "keeperVersion": crate::KEEPER_VERSION,
                     "pid": std::process::id(),
-                    "capabilities": [crate::CAPABILITY_EPOCH_FENCED_CHECKPOINT],
+                    "capabilities": [
+                        crate::CAPABILITY_EPOCH_FENCED_CHECKPOINT,
+                        crate::CAPABILITY_FD_HANDOFF,
+                    ],
                 }),
             )]))
         }
@@ -922,6 +925,13 @@ fn dispatch_verb(state: &ServerState, frame: &Frame) -> KeeperResult<Reply> {
                 }),
             )]))
         }
+
+        // `ACQUIRE_PTY` / `RELEASE_PTY` belong to the connection that sent them (the PTY returns to the
+        // keeper when that connection closes), so `serve_connection` answers them, never `dispatch`.
+        Kind::AcquirePty | Kind::ReleasePty => Err(bad(format!(
+            "{:?} is served per connection",
+            frame.kind
+        ))),
 
         // A kind that only the keeper may originate is a peer bug, and it is named rather than
         // silently dropped so a version skew shows up in the daemon's log.
@@ -1564,6 +1574,7 @@ fn serve_connection(
     let mut registered_session: Option<String> = None;
     let mut tap_reg: Option<OutputTapRegistration> = None;
     let mut uploads = OpenUploads::new(&state.keeper);
+    let mut handoffs = PtyHandoffs::new(&state.keeper);
     loop {
         let (wake_fd, timeout) = match (&tap, &waker) {
             (Some(_), Some(waker)) => (Some(waker.read_fd()), None),
@@ -1627,6 +1638,13 @@ fn serve_connection(
             // keeper itself is unaffected and keeps serving the others.
             Err(_) => return Ok(()),
         };
+        if matches!(frame.kind, Kind::AcquirePty | Kind::ReleasePty) {
+            // The ack carries descriptors, which ride `sendmsg` with the header.
+            if protocol::send_frame(fd, &handoffs.serve(&frame)).is_err() {
+                return Ok(());
+            }
+            continue;
+        }
         let reply = dispatch(&state, &frame);
         tap = next_attachment(tap, &frame, reply.frames());
         sync_tap_registration(
@@ -1648,6 +1666,80 @@ fn serve_connection(
         drop(reply);
         if written.is_err() {
             return Ok(());
+        }
+    }
+}
+
+/// The PTYs one connection acquired. Dropped when the connection ends, for whatever reason, which
+/// is the keeper's proof that the daemon behind it stopped reading: its reads end with its socket.
+struct PtyHandoffs<'a> {
+    keeper: &'a Keeper,
+    holder: u64,
+    sessions: Vec<String>,
+}
+
+impl<'a> PtyHandoffs<'a> {
+    fn new(keeper: &'a Keeper) -> Self {
+        static NEXT_HOLDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self {
+            keeper,
+            holder: NEXT_HOLDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            sessions: Vec::new(),
+        }
+    }
+
+    fn serve(&mut self, frame: &Frame) -> Frame {
+        match self.serve_verb(frame) {
+            Ok(reply) => reply,
+            Err(error) => error_frame(&frame.request_id, frame.frame_sequence, error),
+        }
+    }
+
+    fn serve_verb(&mut self, frame: &Frame) -> KeeperResult<Frame> {
+        let session_id = required_str(&frame.payload, "sessionId")?;
+        if frame.kind == Kind::ReleasePty {
+            let gap_written = self.keeper.release_pty(&session_id, self.holder)?;
+            self.sessions.retain(|held| *held != session_id);
+            return Ok(acked(
+                frame,
+                serde_json::json!({ "sessionId": session_id, "gapWritten": gap_written }),
+            ));
+        }
+        let epoch = required_u64(&frame.payload, "epoch")?;
+        let acquired = self.keeper.acquire_pty(&session_id, epoch, self.holder)?;
+        self.sessions.push(session_id.clone());
+        Ok(Frame::new(
+            Kind::AcquirePtyAck,
+            frame.request_id.clone(),
+            frame.frame_sequence,
+            serde_json::json!({
+                "sessionId": session_id,
+                "epoch": epoch,
+                "rawlogCapacity": acquired.capacity,
+                "writeOffset": acquired.write_offset,
+                "nextSeq": acquired.head,
+                "writerEpoch": acquired.writer_epoch,
+            }),
+        )
+        .with_fds(vec![acquired.master, acquired.log]))
+    }
+}
+
+impl Drop for PtyHandoffs<'_> {
+    fn drop(&mut self) {
+        for session_id in std::mem::take(&mut self.sessions) {
+            match self.keeper.release_pty(&session_id, self.holder) {
+                Ok(_) => {}
+                // Retired while the daemon held it: nothing is left to take back.
+                Err(error) if error.code == KeeperErrorCode::UnknownSession => {}
+                // A newer attach already took it back from this connection.
+                Err(error)
+                    if error.code == KeeperErrorCode::PtyHandoffRefused
+                        && self.keeper.pty_holder(&session_id) != Some(self.holder) => {}
+                Err(error) => eprintln!(
+                    "ferryx-ptykeeper: session {session_id}: PTY not taken back after its holder left: {error}"
+                ),
+            }
         }
     }
 }
@@ -2658,14 +2750,18 @@ mod tests {
         // `epoch-fenced-checkpoint-v1` is the daemon's licence to stop sending the unfenced
         // `REPLAY`/`HEAD` verbs: seeing it, the client's `refuse_unfenced` turns an epoch-less read
         // into a hard error. `.omo/evidence/keeper-concurrency/REPLY-daemon-fenced-reads.md` records
-        // the audit that no such call site remains, so the flag is advertised - and it is the exact
-        // list, one element, so a stray second capability is a failure rather than a detail.
+        // the audit that no such call site remains, so the flag is advertised. `fd-handoff-v1` is
+        // the PTY handoff (`ACQUIRE_PTY`/`RELEASE_PTY`). It is the exact list, so a stray extra
+        // capability is a failure rather than a detail.
         let reply = only(&state(), &frame(Kind::Hello, 1, serde_json::json!({})));
         assert_eq!(reply.kind, Kind::HelloAck);
         assert_eq!(
             reply.payload["capabilities"],
-            serde_json::json!([crate::CAPABILITY_EPOCH_FENCED_CHECKPOINT]),
-            "the handshake advertises exactly the one capability the daemon audit covers: {:?}",
+            serde_json::json!([
+                crate::CAPABILITY_EPOCH_FENCED_CHECKPOINT,
+                crate::CAPABILITY_FD_HANDOFF
+            ]),
+            "the handshake advertises exactly the capabilities this keeper serves: {:?}",
             reply.payload
         );
     }

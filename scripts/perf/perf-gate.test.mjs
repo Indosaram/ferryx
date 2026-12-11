@@ -15,6 +15,7 @@ import {
   makeLayout,
   settlePanes,
   stageSoakDaemon,
+  takeBinaryFrames,
 } from '../lib/perf-fixture.mjs';
 import {
   defaultBin,
@@ -220,6 +221,76 @@ describe('end-of-window workload check', () => {
     expect(workloadShortfall(expected, { liveSessions: 4, keeperOwned: 4, guiPanes: 4 })).toEqual([]);
     expect(workloadShortfall(expected, { liveSessions: 3, keeperOwned: 4 })).toEqual(['liveSessions 3/4', 'guiPanes unknown/4']);
     expect(workloadShortfall({ helperPtys: 4 }, { helperPtys: 0 })).toEqual(['helperPtys 0/4']);
+  });
+});
+
+function binaryFrame(kind, payload, { sequence = 0n, readMicros = null } = {}) {
+  const header = Buffer.alloc(20);
+  header[0] = kind;
+  header[1] = readMicros === null ? 0 : 1;
+  header.writeBigUInt64LE(sequence, 4);
+  header.writeUInt32LE(payload.length, 12);
+  const extension = readMicros === null ? Buffer.alloc(0) : Buffer.alloc(8);
+  if (readMicros !== null) extension.writeBigUInt64LE(readMicros);
+  return Buffer.concat([header, extension, payload]);
+}
+
+describe('binary attach stream (binaryStreamV1)', () => {
+  test('takeBinaryFrames splits output and JSON frames and keeps a partial tail', () => {
+    const output = binaryFrame(1, Buffer.from('hello\n\x00'), { sequence: 7n, readMicros: 5n });
+    const exit = binaryFrame(2, Buffer.from(JSON.stringify({ type: 'exit', sessionId: 's', exitCode: 3 })));
+    const wire = Buffer.concat([output, exit]);
+    const { frames, rest } = takeBinaryFrames(wire.subarray(0, wire.length - 1));
+    expect(frames).toEqual([{ type: 'output', sequence: 7, byteLength: 7, payload: Buffer.from('hello\n\x00') }]);
+    expect(rest.length).toBe(exit.length - 1);
+    expect(takeBinaryFrames(wire).frames[1]).toEqual({ type: 'exit', sessionId: 's', exitCode: 3 });
+  });
+
+  test('an acknowledged attach switches the connection to binary; an unacknowledged one stays JSON', async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'perf-binary-'));
+    const socketPath = path.join(dir, 's.sock');
+    let acknowledge = false;
+    const server = net.createServer((socket) => {
+      let text = '';
+      socket.on('data', (chunk) => {
+        text += chunk.toString();
+        for (let index = text.indexOf('\n'); index !== -1; index = text.indexOf('\n')) {
+          const request = JSON.parse(text.slice(0, index));
+          text = text.slice(index + 1);
+          if (request.type === 'handshake') socket.write(`${JSON.stringify({ type: 'handshakeOk', version: 6, pid: 1, epoch: 1 })}\n`);
+          if (request.type !== 'attach') continue;
+          expect(request.binaryOutput).toBe(true);
+          const answer = Buffer.from(`${JSON.stringify({ type: 'attachOk', sessionId: 's', binaryOutput: acknowledge || undefined })}\n`);
+          const exit = { type: 'exit', sessionId: 's', exitCode: 0 };
+          const stream = acknowledge
+            ? Buffer.concat([binaryFrame(1, Buffer.alloc(1000, 0x0a)), binaryFrame(2, Buffer.from(JSON.stringify(exit)))])
+            : Buffer.from(`${JSON.stringify({ type: 'output', sessionId: 's', sequence: 1, data: Buffer.alloc(1000, 0x0a).toString('base64') })}\n${JSON.stringify(exit)}\n`);
+          socket.write(Buffer.concat([answer, stream]));
+        }
+      });
+    });
+    await new Promise((resolve) => server.listen(socketPath, resolve));
+    try {
+      for (const ack of [false, true]) {
+        acknowledge = ack;
+        let bytes = 0;
+        let exited;
+        const exitSeen = new Promise((resolve) => { exited = resolve; });
+        const connection = await connectJsonLines(socketPath, 5_000, 5_000, (frame) => {
+          if (frame.type === 'output') bytes += frame.byteLength ?? Buffer.from(frame.data, 'base64').length;
+          if (frame.type === 'exit') exited(frame);
+        });
+        expect((await connection.call({ type: 'handshake', version: 6 })).type).toBe('handshakeOk');
+        const attached = await connection.call({ type: 'attach', sessionId: 's', afterSequence: 0, binaryOutput: true });
+        expect(attached.binaryOutput === true).toBe(ack);
+        expect((await exitSeen).exitCode).toBe(0);
+        expect(bytes).toBe(1000);
+        connection.close();
+      }
+    } finally {
+      server.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

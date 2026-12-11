@@ -1158,6 +1158,39 @@ impl RecordSlot<'_> {
         })
     }
 
+    /// Publishes the first `len` payload bytes and sets `next_seq` to `next_seq` instead of
+    /// `seq + 1`, for a log whose sequence axis counts payload bytes (the keeper's output log, see
+    /// [`crate::bytelog`]). Unlike [`Self::commit`], `write_offset` is published *before* `next_seq`,
+    /// so a reader that loads `next_seq` never sees it ahead of the published records; a writer that
+    /// dies between the two stores leaves `next_seq` behind, which the next writer repairs from the
+    /// last published record ([`crate::bytelog::ByteLog::take_over`]).
+    pub fn commit_through(self, len: usize, next_seq: u64) -> Result<Appended, RawLogError> {
+        assert!(len <= self.max_len, "commit {len} > reserved {}", self.max_len);
+        assert!(next_seq > self.seq, "next_seq {next_seq} must pass the record's seq {}", self.seq);
+        let log = self.log;
+        let phys = (self.start % log.capacity() as u64) as usize;
+        let header = RawHeader {
+            seq: self.seq,
+            len,
+            flags: self.flags,
+        };
+        let region = &log.shared.region;
+        region.write_at(phys, &header.encode());
+        region.write_at(phys + RECORD_HEADER_LEN, &self.meta_bytes[..self.meta_len]);
+        let end = self.start + record_size(self.meta_len + len) as u64;
+        log.check()?;
+        let h = region.header();
+        h.write_offset.store(end, Ordering::Release);
+        h.next_seq.store(next_seq, Ordering::Release);
+        Ok(Appended {
+            seq: self.seq,
+            offset: self.start,
+            end,
+            evicted_records: self.evicted_records,
+            evicted_payload_bytes: self.evicted_payload_bytes,
+        })
+    }
+
     /// Test hook: everything [`Self::commit`] does except the publish, as if the writer were killed
     /// between the copy and the `write_offset` store.
     #[cfg(test)]
