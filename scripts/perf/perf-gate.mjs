@@ -1017,6 +1017,10 @@ async function main(argv = process.argv.slice(2)) {
         if (zombies.size > 0) result.notes.push(`teardown: exited but unreaped by their parent (zombie): ${[...zombies].join(', ')}`);
       }
       for (const file of readdirSync(layout.logs)) logs[file] = path.join(layout.logs, file);
+      // A GUI whose frontend was built with VITE_SWITCH_DEBUG=1 traces surface attach decisions
+      // into its TMPDIR, which is removed with the root below.
+      const switchDebugLog = path.join(layout.tmp, 'ferryx-switch-debug.jsonl');
+      if (existsSync(switchDebugLog)) logs['gui.switch-debug.jsonl'] = switchDebugLog;
       if (result.exitCode !== 0) {
         mkdirSync(path.join(outDir, 'logs'), { recursive: true });
         for (const [file, from] of Object.entries(logs)) { try { copyFileSync(from, path.join(outDir, 'logs', file)); } catch { /* best effort */ } }
