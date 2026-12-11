@@ -79,8 +79,26 @@ enum TitleScan {
 }
 
 impl MirrorTitle {
-    fn feed(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
+    /// Scans `bytes` for title commands. Returns false when the chunk cannot have touched any
+    /// title: it began outside a control string and holds no ESC, so neither this scanner nor
+    /// libghostty's parser saw a title command start or finish in it.
+    fn feed(&mut self, bytes: &[u8]) -> bool {
+        let mut touched = !matches!(self.state, TitleScan::Ground);
+        let mut index = 0;
+        while index < bytes.len() {
+            // Plain output never leaves Ground (CAN and SUB return to it), so the run up to
+            // the next ESC needs no per-byte step.
+            if matches!(self.state, TitleScan::Ground) {
+                match bytes[index..].iter().position(|&byte| byte == 0x1b) {
+                    Some(offset) => {
+                        index += offset;
+                        touched = true;
+                    }
+                    None => break,
+                }
+            }
+            let byte = bytes[index];
+            index += 1;
             self.state = match (&self.state, byte) {
                 // CAN and SUB cancel an unfinished control string without publishing it.
                 (_, 0x18 | 0x1a) => TitleScan::Ground,
@@ -119,6 +137,7 @@ impl MirrorTitle {
                 (TitleScan::Ground, _) => TitleScan::Ground,
             };
         }
+        touched
     }
 }
 
@@ -209,6 +228,11 @@ fn seam_slack(cols: u16) -> usize {
 /// How many rows at the head of `rows` hold one gap seam, which wraps on narrow screens.
 /// Whitespace is ignored so a wrap that falls on a space still matches.
 fn gap_seam_rows(rows: &[String], seam: &str) -> Option<usize> {
+    // Most rows are not a seam: reject on the first word before building the joined text.
+    let first = rows.first()?.split_whitespace().next()?;
+    if !seam.starts_with(first) {
+        return None;
+    }
     let mut joined = String::new();
     for (index, row) in rows.iter().enumerate() {
         joined.extend(row.split_whitespace());
@@ -281,10 +305,12 @@ impl ScreenMirror {
         if let Err(error) = self.terminal.feed(bytes) {
             tracing::warn!(%error, "screen mirror feed failed");
         }
-        self.title.feed(bytes);
-        // Reconstruction and visible rows must agree, even for empty titles or partial ST.
-        if let Err(error) = self.terminal.set_title(&self.title.value) {
-            tracing::warn!(%error, "screen mirror title update failed");
+        // Reconstruction and visible rows must agree, even for empty titles or partial ST. A
+        // chunk with no title command anywhere in it left both titles as they were.
+        if self.title.feed(bytes) {
+            if let Err(error) = self.terminal.set_title(&self.title.value) {
+                tracing::warn!(%error, "screen mirror title update failed");
+            }
         }
         self.mark_activity();
     }
