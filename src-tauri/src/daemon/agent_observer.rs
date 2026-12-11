@@ -273,7 +273,7 @@ async fn observe_session(
     let Some(service) = terminals.upgrade() else {
         return;
     };
-    // The raw output stream is only a wake signal: the history is dropped and every chunk's
+    // The output stream is only a wake signal: the history is dropped and every chunk's
     // bytes are ignored, since the hub's screen mirror has already parsed them.
     let Some((_history, mut output)) = service.output_hub().subscribe(&session_id) else {
         return;

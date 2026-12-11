@@ -669,7 +669,7 @@ async fn typed_owner_repair_private_uds_and_native_adapter() {
                 let marker = tokio::time::timeout(Duration::from_secs(10), async {
                     let mut bytes = Vec::new();
                     loop {
-                        bytes.extend(output.recv().await.unwrap());
+                        bytes.extend_from_slice(&output.recv().await.unwrap().bytes);
                         let text = String::from_utf8_lossy(&bytes);
                         if text.contains("A08_TYPED pid=")
                             && text.contains(&format!("cwd={}\r", path.display()))

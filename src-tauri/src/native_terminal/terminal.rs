@@ -169,6 +169,14 @@ impl Drop for NativeTerminal {
 }
 
 impl NativeTerminal {
+    pub(crate) fn shared_grid_snapshot(
+        &self,
+        previous: Option<&[std::sync::Arc<Vec<super::snapshot::CellSnapshot>>]>,
+    ) -> Result<super::render_pass::SharedRenderSnapshot, NativeTerminalError> {
+        let mut handles = self.render_handles.lock();
+        super::render_pass::capture_shared_render_snapshot(self.handle.as_ptr(), &mut handles, previous)
+    }
+
     /// Creates a new native virtual terminal with the specified cell dimensions.
     pub fn new(cols: u16, rows: u16) -> Result<Self, NativeTerminalError> {
         let (handle, context) = create_native_terminal(cols, rows)?;

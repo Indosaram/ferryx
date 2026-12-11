@@ -12,6 +12,16 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::path::PathBuf;
 
+/// Local owner sockets serve `SubscribeGrid` frames from the daemon's shared screen mirror.
+pub const GRID_FRAMES_CAPABILITY: &str = "gridFramesV1";
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GridResize {
+    pub cols: u16,
+    pub rows: u16,
+}
+
 #[cfg(not(any(feature = "qa-protocol-bump", feature = "qa-protocol-next")))]
 pub const DAEMON_PROTOCOL_VERSION: u32 = 6;
 /// QA build only (feature qa-protocol-bump): a future protocol, to test the mismatch path.
@@ -1870,6 +1880,8 @@ pub enum DaemonRequest {
     /// until the client disconnects. A client skips a frame whose event kind it does not know.
     /// Local owner socket only. Gated by `mailV1`.
     SubscribeMail,
+    #[serde(rename_all = "camelCase")]
+    SubscribeGrid { session_id: String, cols: u16, rows: u16 },
     /// One-time import of a decrypted Maho Mail store before this machine's mail store exists.
     /// Local owner socket only, never from inside a Ferryx pane. Gated by `mailV1`.
     /// `plain_copy` must be the CLI's `ferryx-maho-import-*/plain.db` temporary copy; any other
@@ -2680,6 +2692,7 @@ pub enum DaemonResponse {
     #[serde(rename_all = "camelCase")]
     MailOk { value: serde_json::Value },
     SubscribeMailOk,
+    SubscribeGridOk,
     /// Read-only broker readiness of this daemon generation.
     #[serde(rename_all = "camelCase")]
     VaultStatusV1Ok {

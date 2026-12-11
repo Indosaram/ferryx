@@ -1,5 +1,5 @@
 use crate::daemon::session_lifecycle::{SessionLifecycleRegistry, SessionProcessState};
-use crate::terminal::output_hub::{HistoryRange, SessionAttachment, TerminalOutputHub};
+use crate::terminal::output_hub::{HistoryRange, OutputChunk, SessionAttachment, TerminalOutputHub};
 use crate::terminal::{PtyError, PtyManager, PtySession, TerminalSignal};
 use crate::worktree::manager::WorktreeManager;
 use parking_lot::Mutex;
@@ -396,8 +396,7 @@ impl TerminalService {
             // mirror starts at the geometry the program is actually drawing for; a record that is
             // absent or empty falls back to the 80x24 registration default.
             let (cols, rows) = self.keeper_geometry(session_id).unwrap_or((80, 24));
-            let _raw_rx = self.output_hub.register_session(session_id);
-            drop(_raw_rx);
+            drop(self.output_hub.register_session(session_id));
             self.output_hub.record_initial_size(session_id, cols, rows);
             registered = true;
         }
@@ -902,8 +901,7 @@ impl TerminalService {
         rows: u16,
     ) -> (String, watch::Receiver<()>) {
         self.lifecycle.lock().mark_running(session_id.clone());
-        let _raw_rx = self.output_hub.register_session(&session_id);
-        drop(_raw_rx);
+        drop(self.output_hub.register_session(&session_id));
         self.output_hub.record_initial_size(&session_id, cols, rows);
         // A local PTY: this daemon is the one terminal that answers its OSC 7501 query.
         self.output_hub.enable_program_status(&session_id);
@@ -1015,7 +1013,7 @@ impl TerminalService {
     pub fn attach(
         &self,
         session_id: &str,
-    ) -> Result<(Vec<u8>, broadcast::Receiver<Vec<u8>>), PtyError> {
+    ) -> Result<(Vec<u8>, broadcast::Receiver<OutputChunk>), PtyError> {
         if !self.list_sessions().contains(&session_id.to_string()) && !self.output_hub.has_session(session_id) {
             return Err(PtyError::SessionNotFound(session_id.to_string()));
         }
@@ -2249,7 +2247,7 @@ mod preparation_tests {
                         break;
                     }
                     let chunk = output.recv().await.expect("PTY output broadcast remains open");
-                    accumulated.extend_from_slice(&chunk);
+                    accumulated.extend_from_slice(&chunk.bytes);
                 }
                 assert!(dsr_answers > 0, "ConPTY did not issue a DSR query");
                 let _ = tokio::time::timeout_at(deadline, output_pump.changed())

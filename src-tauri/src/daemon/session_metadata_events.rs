@@ -67,8 +67,8 @@ impl MetadataOwner {
                 let mut next = receiver.recv().await;
                 loop {
                     match next {
-                        Ok(bytes) => {
-                            if let Err(error) = engine.feed(&bytes) {
+                        Ok(chunk) => {
+                            if let Err(error) = engine.feed(&chunk.bytes) {
                                 tracing::warn!(%error, "Machine metadata parser failed");
                                 break 'owner;
                             }

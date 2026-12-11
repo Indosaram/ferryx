@@ -977,6 +977,7 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::SupervisorReadV1 { .. } => "supervisorReadV1",
         DaemonRequest::Mail { .. } => "mail",
         DaemonRequest::SubscribeMail => "subscribeMail",
+        DaemonRequest::SubscribeGrid { .. } => "subscribeGrid",
         DaemonRequest::MailImportLegacy { .. } => "mailImportLegacy",
         DaemonRequest::LaneLifecycle { .. } => "laneLifecycle",
         DaemonRequest::SupervisorConverseV1 { .. } => "supervisorConverseV1",
@@ -1397,6 +1398,12 @@ fn spawn_attach_stream_reader(
     });
     (rx, task)
 }
+
+/// A daemon grid stream: its frames and the sender for resizes on the same connection.
+pub type GridSubscription = (
+    mpsc::Receiver<crate::remote::protocol::RemoteGridFrame>,
+    mpsc::Sender<(u16, u16)>,
+);
 
 pub struct DaemonAttachment {
     pub session_id: String,
@@ -4642,6 +4649,57 @@ impl DaemonClient {
     ) -> Result<mpsc::Receiver<DaemonStreamMessage<'static>>, IpcError> {
         self.subscribe_dag_bound(workspace_id, project_path, None)
             .await
+    }
+
+    /// Opens a `SubscribeGrid` frame stream and the sender for its resizes. `None`: this daemon
+    /// predates `gridFramesV1`, and nothing but the capability query was sent to it.
+    pub async fn subscribe_grid(
+        &self, session_id: &str, cols: u16, rows: u16,
+    ) -> Result<Option<GridSubscription>, IpcError> {
+        let ActiveConnection { mut reader, mut writer } = self.connect_and_handshake().await?;
+        let mut line = String::new();
+        for request in [DaemonRequest::GetCapabilities, DaemonRequest::SubscribeGrid {
+            session_id: session_id.to_string(), cols, rows,
+        }] {
+            let mut json = serde_json::to_vec(&request).map_err(|e| IpcError::internal(e.to_string()))?;
+            json.push(b'\n');
+            writer.write_all(&json).await.map_err(|e| IpcError::internal(e.to_string()))?;
+            writer.flush().await.map_err(|e| IpcError::internal(e.to_string()))?;
+            line.clear();
+            reader.read_line(&mut line).await.map_err(|e| IpcError::internal(e.to_string()))?;
+            let response: DaemonResponse = serde_json::from_str(line.trim()).map_err(|e| IpcError::internal(e.to_string()))?;
+            match response {
+                DaemonResponse::CapabilitiesOk { capabilities } => {
+                    if !capabilities.iter().any(|c| c == super::protocol::GRID_FRAMES_CAPABILITY) {
+                        return Ok(None);
+                    }
+                }
+                DaemonResponse::SubscribeGridOk => {},
+                other => return Err(IpcError::internal(format!("Grid subscription rejected: {other:?}"))),
+            }
+        }
+        let (tx, rx) = mpsc::channel(8);
+        let (control_tx, mut controls) = mpsc::channel::<(u16, u16)>(8);
+        tokio::spawn(async move {
+            loop {
+                line.clear();
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    control = controls.recv() => {
+                        let Some((cols, rows)) = control else { break; };
+                        let Ok(mut json) = serde_json::to_vec(&super::protocol::GridResize { cols, rows }) else { break; };
+                        json.push(b'\n');
+                        if writer.write_all(&json).await.is_err() || writer.flush().await.is_err() { break; }
+                    }
+                    read = reader.read_line(&mut line) => {
+                        if !matches!(read, Ok(n) if n > 0) { break; }
+                        let Ok(frame) = serde_json::from_str::<crate::remote::protocol::RemoteGridFrame>(line.trim()) else { break; };
+                        if tx.send(frame).await.is_err() { break; }
+                    }
+                }
+            }
+        });
+        Ok(Some((rx, control_tx)))
     }
 
     /// Subscribes with an optional paired binding. With a binding the daemon streams

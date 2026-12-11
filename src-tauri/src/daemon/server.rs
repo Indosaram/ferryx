@@ -4324,6 +4324,7 @@ fn request_session_id(request: &DaemonRequest) -> Option<&str> {
         | DaemonRequest::Resume { session_id, .. }
         | DaemonRequest::DescribeSession { session_id }
         | DaemonRequest::Attach { session_id, .. }
+        | DaemonRequest::SubscribeGrid { session_id, .. }
         | DaemonRequest::RemoteWrite { session_id, .. }
         | DaemonRequest::RemoteResize { session_id, .. } => Some(session_id.as_str()),
         _ => None,
@@ -8207,6 +8208,7 @@ impl DaemonServer {
                             | Ok(DaemonRequest::PairedExecAttach { .. })
                             | Ok(DaemonRequest::PairedTcpForwardAttach { .. })
                             | Ok(DaemonRequest::SubscribeMail)
+                            | Ok(DaemonRequest::SubscribeGrid { .. })
                             // The handover exchange itself never holds a guard: the commit waits
                             // for every guarded request to finish, so CommitHandover holding one
                             // would wait on itself.
@@ -9889,6 +9891,7 @@ impl DaemonServer {
                     capabilities.push(crate::hub_runtime::SUPERVISOR_READ_CAPABILITY.into());
                     if is_local {
                         capabilities.push(super::mail_service::MAIL_CAPABILITY.into());
+                        capabilities.push(super::protocol::GRID_FRAMES_CAPABILITY.into());
                     }
                     capabilities.push(crate::daemon::protocol::LANE_LIFECYCLE_CAPABILITY.into());
                     capabilities.push(crate::hub_runtime::SUPERVISOR_CONVERSE_CAPABILITY.into());
@@ -10819,6 +10822,50 @@ impl DaemonServer {
                             code: Some(error.code.to_string()),
                             details: error.details,
                         },
+                    }
+                }
+                Ok(DaemonRequest::SubscribeGrid { session_id, cols, rows }) => {
+                    if !is_local {
+                        daemon_error("Grid subscription requires local owner socket")
+                    } else {
+                        let hub = self.terminal_service.output_hub();
+                        let Some(mut output) = hub.subscribe_grid_updates(&session_id) else {
+                            if let Ok(mut json) = serde_json::to_vec(&daemon_error("Session not found")) {
+                                json.push(b'\n');
+                                let _ = write_half.write_all(&json).await;
+                                let _ = write_half.flush().await;
+                            }
+                            return;
+                        };
+                        let mut subscriber = crate::remote::mirror::GridSubscriber::new(cols, rows);
+                        let Ok(mut ok) = serde_json::to_vec(&DaemonResponse::SubscribeGridOk) else { return; };
+                        ok.push(b'\n');
+                        if write_half.write_all(&ok).await.is_err() { return; }
+                        let mut control = String::new();
+                        loop {
+                            let frame = match hub.grid_frame(&session_id, &mut subscriber) {
+                                Ok(frame) => frame,
+                                Err(_) => return,
+                            };
+                            let Ok(mut json) = serde_json::to_vec(&frame) else { return; };
+                            json.push(b'\n');
+                            if write_half.write_all(&json).await.is_err() || write_half.flush().await.is_err() { return; }
+                            control.clear();
+                            tokio::select! {
+                                read = reader.read_line(&mut control) => {
+                                    if !matches!(read, Ok(n) if n > 0) { return; }
+                                    let Ok(size) = serde_json::from_str::<super::protocol::GridResize>(&control) else { return; };
+                                    subscriber.resize(size.cols, size.rows);
+                                }
+                                chunk = output.recv() => {
+                                    match chunk {
+                                        Ok(_) => {},
+                                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => subscriber.invalidate(),
+                                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 Ok(DaemonRequest::SubscribeMail) => {
@@ -12652,7 +12699,7 @@ mod protocol_release_tests {
                 tokio::time::timeout(Duration::from_secs(10), async {
                     loop {
                         match output.recv().await {
-                            Ok(chunk) => text.push_str(&String::from_utf8_lossy(&chunk)),
+                            Ok(chunk) => text.push_str(&String::from_utf8_lossy(&chunk.bytes)),
                             Err(broadcast::error::RecvError::Lagged(_)) => continue,
                             Err(broadcast::error::RecvError::Closed) => {
                                 panic!("PTY closed before {}", marker)
@@ -12739,12 +12786,15 @@ mod protocol_release_tests {
     }
 
     /// Collects the pane's output until `marker` appears; a protocol handshake, not a delay.
-    async fn output_until(output: &mut broadcast::Receiver<Vec<u8>>, marker: &str) {
+    async fn output_until(
+        output: &mut broadcast::Receiver<crate::terminal::output_hub::OutputChunk>,
+        marker: &str,
+    ) {
         tokio::time::timeout(Duration::from_secs(10), async {
             let mut seen = Vec::new();
             loop {
                 match output.recv().await {
-                    Ok(chunk) => seen.extend(chunk),
+                    Ok(chunk) => seen.extend_from_slice(&chunk.bytes),
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => {
                         panic!("PTY closed before {}", marker)
@@ -13294,7 +13344,7 @@ mod protocol_release_tests {
             let mut text = String::new();
             loop {
                 match pty_output.recv().await {
-                    Ok(chunk) => text.push_str(&String::from_utf8_lossy(&chunk)),
+                    Ok(chunk) => text.push_str(&String::from_utf8_lossy(&chunk.bytes)),
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => panic!("PTY closed before PIDEND"),
                 }
@@ -14279,7 +14329,7 @@ mod tests {
     async fn binary_stream_pump_carries_output_gap_and_exit() {
         use crate::daemon::protocol::{read_daemon_stream_message, DaemonStreamRead};
         let hub = Arc::new(TerminalOutputHub::default());
-        let (_, rx) = hub.register_session_channels("binary-pump");
+        let rx = hub.register_session("binary-pump");
         let status = hub.exit_status("binary-pump").expect("exit slot");
         let (client, server_side) = tokio::io::duplex(64 * 1024);
         let pump = tokio::spawn(DaemonServer::pump_sequenced_stream_inner(
@@ -14338,7 +14388,7 @@ mod tests {
     #[tokio::test]
     async fn delayed_exit_stream_keeps_its_status_after_hub_removal_and_id_reuse() {
         let hub = Arc::new(TerminalOutputHub::default());
-        let (_, rx) = hub.register_session_channels("delayed-exit");
+        let rx = hub.register_session("delayed-exit");
         let status = hub.exit_status("delayed-exit").expect("original status");
         hub.record_exit("delayed-exit", Some(37));
         hub.remove_session("delayed-exit");
@@ -15595,7 +15645,7 @@ mod tests {
     async fn test_stream_lagged_replay_gap_full_recovery() {
         let hub = Arc::new(TerminalOutputHub::new(128));
         let session_id = "test-lag-session".to_string();
-        let (_raw_rx, rx) = hub.register_session_channels(&session_id);
+        let rx = hub.register_session(&session_id);
 
         for i in 0..1100 {
             hub.publish(&session_id, format!("chunk_{i:04};").into_bytes());
@@ -15911,7 +15961,7 @@ mod tests {
         let other_session = "unrelated-session".to_string();
 
         let hub = Arc::clone(server.terminal_service().output_hub());
-        let (_raw_rx, rx) = hub.register_session_channels(&session_id);
+        let rx = hub.register_session(&session_id);
         let agent_rx = server.agent_states.subscribe(&session_id);
 
         let pump = tokio::spawn(DaemonServer::pump_sequenced_stream_with_agent_state(
@@ -18348,7 +18398,7 @@ mod instance_lock_deadline_tests {
         let session_id = server.terminal_service.paired().install(proxy).unwrap();
 
         let (client, server_writer) = tokio::io::duplex(32 * 1024);
-        let (_, rx) = hub.register_session_channels(&session_id);
+        let rx = hub.register_session(&session_id);
 
         let pump_server = server.clone();
         let pump_session_id = session_id.clone();

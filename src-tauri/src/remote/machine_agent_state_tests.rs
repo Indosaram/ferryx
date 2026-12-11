@@ -734,7 +734,7 @@ async fn paired_machine_input_is_fenced_by_the_admitted_host_controller() {
         tokio::time::timeout(Duration::from_secs(10), async {
             let mut bytes = Vec::new();
             loop {
-                bytes.extend_from_slice(&output.recv().await.unwrap());
+                bytes.extend_from_slice(&output.recv().await.unwrap().bytes);
                 if bytes.windows(expected.len()).any(|window| window == expected) { break; }
             }
         }).await.expect("host PTY must report the expected geometry");
@@ -755,7 +755,7 @@ async fn paired_machine_input_is_fenced_by_the_admitted_host_controller() {
         tokio::time::timeout(Duration::from_secs(10), async {
             let mut bytes = Vec::new();
             loop {
-                bytes.extend_from_slice(&output.recv().await.unwrap());
+                bytes.extend_from_slice(&output.recv().await.unwrap().bytes);
                 if bytes.windows(marker.len()).any(|window| window == marker.as_bytes()) {
                     break;
                 }

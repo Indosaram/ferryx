@@ -15,7 +15,6 @@ vi.mock("./tauri", () => ({
 }));
 
 import {
-  getBacklogMetricsForTest,
   terminalEventBus,
   type TerminalOutputChunk,
 } from "./terminalEvents";
@@ -83,201 +82,35 @@ describe("terminalEventBus title tracking", () => {
   });
 });
 
-describe("terminalEventBus backlog buffer", () => {
-  it("stores incoming output in chunk array without quadratic concatenation", async () => {
+describe("terminalEventBus live output", () => {
+  it("delivers output live and keeps nothing for a late subscriber", async () => {
     await terminalEventBus.ensureStarted();
-    const sessionId = "backend-chunks";
-    const chunkCount = 25;
-    const chunkText = "x".repeat(100);
-
-    // An output listener must be attached for the session to retain a replay backlog.
-    const unsubscribe = terminalEventBus.subscribeOutput(sessionId, () => undefined, false);
-    for (let index = 0; index < chunkCount; index += 1) {
-      emitOutput({
-        sessionId,
-        data: encodeOutput(chunkText),
-      });
-    }
-
-    const metrics = getBacklogMetricsForTest(sessionId);
-    expect(metrics.sessions).toBe(1);
-    expect(metrics.chars).toBe(chunkCount * 100);
-    expect(metrics.chunks).toBeGreaterThan(1);
-    expect(metrics.chunks).toBe(chunkCount);
-
-    unsubscribe();
-    terminalEventBus.clearSession(sessionId);
-  });
-
-  it("replays retained chunks in order without one contiguous totalBytes delivery", async () => {
-    await terminalEventBus.ensureStarted();
-    const sessionId = "backend-segmented-replay";
-    const retainedChunks = ["first", "second-longer", "third"];
-
-    // A live output listener retains the backlog; a later replay subscriber then receives it.
-    const unsubscribeSink = terminalEventBus.subscribeOutput(sessionId, () => undefined, false);
-    for (const text of retainedChunks) {
-      emitOutput({
-        sessionId,
-        data: encodeOutput(text),
-      });
-    }
-
-    const replayedChunks: Uint8Array[] = [];
-    const unsubscribe = terminalEventBus.subscribeOutput(
-      sessionId,
-      (chunk) => {
-        expect(chunk).toBeInstanceOf(Uint8Array);
-        replayedChunks.push(chunk as Uint8Array);
-      },
-      true,
-    );
-
-    expect(replayedChunks.map(outputChunkToText)).toEqual(retainedChunks);
-    expect(replayedChunks.map((chunk) => chunk.byteLength)).toEqual(
-      retainedChunks.map((text) => new TextEncoder().encode(text).byteLength),
-    );
-    expect(replayedChunks).toHaveLength(retainedChunks.length);
-    expect(replayedChunks.some((chunk) => chunk.byteLength === retainedChunks.join("").length)).toBe(false);
-
-    unsubscribe();
-    unsubscribeSink();
-    terminalEventBus.clearSession(sessionId);
-  });
-
-  it("bounds total backlog size to MAX_BACKLOG_CHARS and replays latest tail to new subscriber", async () => {
-    await terminalEventBus.ensureStarted();
-    const sessionId = "backend-overflow";
-    const chunkSize = 10000;
-    const chunkCount = 60;
-    const tailMarker = "TAIL_SENTINEL_2026";
-
-    // A live output listener retains the bounded backlog for the later replay subscriber.
-    const unsubscribeSink = terminalEventBus.subscribeOutput(sessionId, () => undefined, false);
-    for (let index = 0; index < chunkCount; index += 1) {
-      const isLast = index === chunkCount - 1;
-      const text = isLast
-        ? "y".repeat(chunkSize - tailMarker.length) + tailMarker
-        : "y".repeat(chunkSize);
-      emitOutput({
-        sessionId,
-        data: encodeOutput(text),
-      });
-    }
-
-    let replayed = "";
-    const unsubscribe = terminalEventBus.subscribeOutput(sessionId, (chunk) => {
-      replayed += outputChunkToText(chunk);
-    }, true);
-
-    const maxBacklog = 512 * 1024;
-    expect(replayed.length).toBe(maxBacklog);
-    expect(replayed.endsWith(tailMarker)).toBe(true);
-
-    const metrics = getBacklogMetricsForTest(sessionId);
-    expect(metrics.chars).toBe(maxBacklog);
-    expect(metrics.chunks).toBeGreaterThan(1);
-
-    unsubscribe();
-    unsubscribeSink();
-    terminalEventBus.clearSession(sessionId);
-  });
-
-  it("clears session backlog and listeners on clearSession", async () => {
-    await terminalEventBus.ensureStarted();
-    const sessionId = "backend-clear";
-    const unsubscribe = terminalEventBus.subscribeOutput(sessionId, () => undefined, false);
-    emitOutput({
-      sessionId,
-      data: encodeOutput("some initial output"),
+    const sessionId = "backend-live-only";
+    const early: string[] = [];
+    const unsubscribeEarly = terminalEventBus.subscribeOutput(sessionId, (chunk) => {
+      early.push(outputChunkToText(chunk));
     });
+    emitOutput({ sessionId, data: encodeOutput("first") });
+    emitOutput({ sessionId, data: encodeOutput("second") });
 
-    expect(getBacklogMetricsForTest(sessionId).chunks).toBe(1);
-    unsubscribe();
-    terminalEventBus.clearSession(sessionId);
-
-    expect(getBacklogMetricsForTest(sessionId)).toEqual({
-      sessions: 0,
-      chunks: 0,
-      chars: 0,
+    // Output a late subscriber missed comes from the daemon through attach(afterSequence), so the
+    // bus hands it nothing at subscribe time.
+    const late: string[] = [];
+    const unsubscribeLate = terminalEventBus.subscribeOutput(sessionId, (chunk) => {
+      late.push(outputChunkToText(chunk));
     });
-  });
+    expect(late).toEqual([]);
 
-  it("replays bounded retained suffix in order and preserves title updates while unsubscribed", async () => {
-    await terminalEventBus.ensureStarted();
-    const sessionId = "unsubscribed-bounded-replay";
-    const titles: Array<[string, string]> = [];
-    const unsubscribeTitle = terminalEventBus.subscribeTitle((id, title) => {
-      titles.push([id, title]);
-    });
+    emitOutput({ sessionId, data: encodeOutput("third") });
+    expect(early).toEqual(["first", "second", "third"]);
+    expect(late).toEqual(["third"]);
 
-    // Title updates fire from the title listener alone, but retaining an output backlog for a
-    // later replay subscriber requires a live output listener to be attached.
-    const unsubscribeSink = terminalEventBus.subscribeOutput(sessionId, () => undefined, false);
+    unsubscribeLate();
+    emitOutput({ sessionId, data: encodeOutput("fourth") });
+    expect(late).toEqual(["third"]);
+    expect(early).toEqual(["first", "second", "third", "fourth"]);
 
-    const maxBacklog = 512 * 1024;
-    const initialPrefix = "START_OF_STREAM_THAT_SHOULD_BE_DROPPED\n";
-    emitOutput({
-      sessionId,
-      data: encodeOutput(initialPrefix),
-    });
-
-    emitOutput({
-      sessionId,
-      data: encodeOutput("\x1b]0;background task running\x07"),
-    });
-
-    const chunkSize = 10000;
-    const chunkCount = 60;
-    for (let index = 0; index < chunkCount; index += 1) {
-      emitOutput({
-        sessionId,
-        data: encodeOutput(`chunk-${index.toString().padStart(4, "0")}: ${"a".repeat(chunkSize - 16)}\n`),
-      });
-    }
-
-    emitOutput({
-      sessionId,
-      data: encodeOutput("\x1b]0;background task complete\x07"),
-    });
-
-    expect(titles).toEqual([
-      [sessionId, "background task running"],
-      [sessionId, "background task complete"],
-    ]);
-
-    const receivedChunks: string[] = [];
-    const unsubscribeOutput = terminalEventBus.subscribeOutput(
-      sessionId,
-      (chunk) => {
-        receivedChunks.push(outputChunkToText(chunk));
-      },
-      true,
-    );
-
-    expect(receivedChunks.length).toBeGreaterThan(1);
-    const replayedBacklog = receivedChunks.join("");
-    expect(replayedBacklog.length).toBe(maxBacklog);
-    expect(replayedBacklog.includes(initialPrefix)).toBe(false);
-    expect(replayedBacklog.includes("chunk-0059:")).toBe(true);
-
-    const liveChunk1 = "LIVE_CHUNK_ALPHA\n";
-    const liveChunk2 = "LIVE_CHUNK_BETA\n";
-    emitOutput({
-      sessionId,
-      data: encodeOutput(liveChunk1),
-    });
-    emitOutput({
-      sessionId,
-      data: encodeOutput(liveChunk2),
-    });
-
-    expect(receivedChunks.slice(0, -2).join("")).toBe(replayedBacklog);
-    expect(receivedChunks.slice(-2)).toEqual([liveChunk1, liveChunk2]);
-
-    unsubscribeTitle();
-    unsubscribeOutput();
-    unsubscribeSink();
+    unsubscribeEarly();
     terminalEventBus.clearSession(sessionId);
   });
 
@@ -291,7 +124,6 @@ describe("terminalEventBus backlog buffer", () => {
       (chunk, sequence, daemonEpoch) => {
         delivered.push({ text: outputChunkToText(chunk), sequence, daemonEpoch });
       },
-      false,
     );
 
     emitOutput({
@@ -317,29 +149,16 @@ describe("terminalEventBus backlog buffer", () => {
     terminalEventBus.clearSession(sessionId);
   });
 
-  it("releases the replay backlog when the last output listener unsubscribes", async () => {
-    await terminalEventBus.ensureStarted();
-    const sessionId = "backend-backlog-release";
-
-    const unsubscribe = terminalEventBus.subscribeOutput(sessionId, () => undefined, false);
-    emitOutput({ sessionId, data: encodeOutput("y".repeat(4096)) });
-    expect(getBacklogMetricsForTest(sessionId).chars).toBe(4096);
-
-    // The backlog exists only to replay into an attached listener. Once the last
-    // one detaches, holding those bytes is a pure leak: nothing can consume them,
-    // and up to MAX_BACKLOG_BYTES per session stays resident for the app's life.
-    unsubscribe();
-
-    expect(getBacklogMetricsForTest(sessionId)).toEqual({ sessions: 0, chunks: 0, chars: 0 });
-  });
-
   it("treats an undecodable frame as a replay gap for the session named in its header", async () => {
     const sessionId = "backend-bad-frame";
     const gaps: Array<{ reason?: string }> = [];
     const unsubscribeGap = terminalEventBus.subscribeReplayGap(sessionId, (gap) => gaps.push(gap));
-    const unsubscribeOutput = terminalEventBus.subscribeOutput(sessionId, () => undefined, false);
+    const delivered: string[] = [];
+    const unsubscribeOutput = terminalEventBus.subscribeOutput(sessionId, (chunk) => {
+      delivered.push(outputChunkToText(chunk));
+    });
     emitOutput({ sessionId, data: encodeOutput("before") });
-    expect(getBacklogMetricsForTest(sessionId).chars).toBe(6);
+    expect(delivered).toEqual(["before"]);
 
     // Valid v2 header naming the session, but an unsupported flag layout is irrelevant: force the
     // body check to fail by declaring a gap block the payload does not contain.
@@ -355,32 +174,11 @@ describe("terminalEventBus backlog buffer", () => {
 
     expect(gaps).toHaveLength(1);
     expect(gaps[0]?.reason).toBe("decodeError");
-    expect(getBacklogMetricsForTest(sessionId).chars).toBe(0);
+    expect(delivered).toEqual(["before"]);
 
     unsubscribeGap();
     unsubscribeOutput();
     terminalEventBus.clearSession(sessionId);
   });
 
-  it("trims the backlog head on a UTF-8 boundary and copies the retained tail", async () => {
-    await terminalEventBus.ensureStarted();
-    const sessionId = "backend-utf8-trim";
-    const maxBacklog = 512 * 1024;
-    const unsubscribeSink = terminalEventBus.subscribeOutput(sessionId, () => undefined, false);
-    // "€" is e2 82 ac. Overflowing by 2 bytes cuts it after its lead byte, leaving a lone 0xac.
-    emitOutput({ sessionId, data: encodeOutput("€" + "a".repeat(maxBacklog - 3)) });
-    emitOutput({ sessionId, data: encodeOutput("bb") });
-    const replayedChunks: Uint8Array[] = [];
-    const unsubscribe = terminalEventBus.subscribeOutput(sessionId, (chunk) => {
-      replayedChunks.push(chunk as Uint8Array);
-    }, true);
-    const first = replayedChunks[0]!;
-    expect(first[0]).toBe("a".charCodeAt(0));
-    expect(getBacklogMetricsForTest(sessionId).chars).toBe(maxBacklog - 1);
-    // slice() detaches the tail from the original frame buffer instead of pinning all of it.
-    expect(first.buffer.byteLength).toBe(first.byteLength);
-    unsubscribe();
-    unsubscribeSink();
-    terminalEventBus.clearSession(sessionId);
-  });
 });
