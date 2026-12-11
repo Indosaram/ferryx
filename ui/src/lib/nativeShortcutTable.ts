@@ -11,7 +11,7 @@ import {
   type NativeShortcutTable,
   type ShortcutOverrides,
 } from "./shortcutOverrides";
-import type { ShortcutPreset } from "./shortcuts";
+import type { NativeMenuSectionSpec, ShortcutPreset } from "./shortcuts";
 import { SHORTCUT_OVERRIDES_STORAGE_KEY, SHORTCUT_PRESET_STORAGE_KEY } from "./storageKeys";
 
 /**
@@ -23,6 +23,10 @@ function pushNativeShortcutTable(table: NativeShortcutTable) {
   invoke("cmd_shortcuts_set_native_table", { table }).catch((error) => {
     console.warn("Failed to push native shortcut table", error);
   });
+}
+
+export function pushNativeMenuTable(sections: readonly NativeMenuSectionSpec[]): Promise<void> {
+  return invoke("cmd_menu_set_table", { sections });
 }
 
 export function installNativeShortcutTablePush(): () => void {

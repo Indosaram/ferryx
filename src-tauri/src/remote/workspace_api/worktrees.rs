@@ -27,6 +27,9 @@ struct Query {
 }
 fn domain(error: WorktreeError) -> String {
     match error {
+        WorktreeError::LockedByActiveSessions { .. } => "WORKTREE_BUSY".into(),
+        WorktreeError::RetirementHandleBusy { .. } => "WORKTREE_LOCKED".into(),
+        WorktreeError::WorktreeLocked { .. } => "WORKTREE_LOCKED".into(),
         WorktreeError::ParseError(code)
             if matches!(
                 code.as_str(),

@@ -18,11 +18,14 @@ use crate::remote::reference_chat::types::ReferencePromptAnswer;
 pub mod delivery;
 pub mod events;
 pub mod fence;
+pub mod inbox;
 pub mod outcome;
 pub mod parent_watch;
 pub mod pending_input;
 pub mod policy;
 
+#[cfg(test)]
+mod inbox_tests;
 #[cfg(test)]
 mod status_projection_invariants_tests;
 

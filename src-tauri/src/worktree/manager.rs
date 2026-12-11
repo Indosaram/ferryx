@@ -7,6 +7,8 @@ use crate::worktree::model::{
     Worktree, WorktreeError,
 };
 use crate::worktree::naming;
+use super::custody;
+use super::model::{RetirementReceipt, RetirementTier, RetirementState, RetirementPurgePreview};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::fs;
@@ -755,6 +757,11 @@ impl WorktreeManager {
         Ok(worktrees
             .into_iter()
             .filter_map(|mut wt| {
+                if naming::all_worktree_dirs().any(|dir| {
+                    let root = self.repo_root.join(dir);
+                    wt.path.starts_with(root.join(naming::WORKTREE_ARCHIVE_DIR))
+                        || wt.path.starts_with(root.join(naming::WORKTREE_TRASH_DIR))
+                }) { return None; }
                 let canonical = self.canonical_allowed_path(&wt.path).ok()?;
                 wt.path = canonical;
                 Some(wt)
@@ -945,16 +952,17 @@ impl WorktreeManager {
         Ok(())
     }
 
-    /// The single deletion critical section. The status probe runs here and only here, so one
-    /// removal never runs `git status` twice; `reject_dirty` decides whether a dirty checkout
-    /// aborts (safe delete) or is removed anyway (destructive delete).
+    /// Safe deletion rejects dirty checkouts; explicit destructive requests archive them.
     fn remove_worktree_locked(
         &self,
         worktree_path: &Path,
         force: bool,
         reject_dirty: bool,
     ) -> Result<bool, WorktreeError> {
-        let canonical = self.deletion_record(worktree_path)?.path;
+        let _custody_guard = custody::transaction(&self.repo_root)?;
+        let record = self.deletion_record(worktree_path)?;
+        let canonical = record.path.clone();
+        custody::refuse_locked(&self.repo_root, &canonical)?;
         let missing = !canonical.try_exists()?;
         if let Some(owner_id) = self.writer_leases.owner_canonical(&canonical) {
             return Err(WorktreeError::WriterAlreadyActive {
@@ -981,7 +989,11 @@ impl WorktreeManager {
             });
         }
 
-        git_worktree_remove(&self.repo_root, &canonical, force)?;
+        if missing {
+            git_worktree_remove(&self.repo_root, &canonical, force)?;
+        } else {
+            self.retire_worktree(&record, dirty_state.is_dirty, retirement_now_ms()?)?;
+        }
         self.dirty_snapshots.lock().remove(&canonical);
         self.bump_revision();
         // Missing-checkout repair is targeted: leave other stale records alone.
@@ -1014,8 +1026,7 @@ impl WorktreeManager {
         // itself runs once inside `remove_worktree_locked`.
         let canonical = self.canonical_worktree_path(worktree_path)?;
         self.ensure_no_writer(&canonical)?;
-        // `force` only reaches `git worktree remove`; a dirty checkout is always refused here,
-        // so callers that want a dirty removal use the destructive delete path.
+        // A dirty checkout requires the explicit destructive API, which archives it.
         self.remove_worktree_locked(worktree_path, force, true)
             .map(|_| ())
     }
@@ -1119,6 +1130,7 @@ impl WorktreeManager {
     ) -> Result<bool, WorktreeError> {
         let _delete_guard = self.delete_lock.lock();
         let record = self.deletion_record(worktree_path)?;
+        custody::refuse_locked(&self.repo_root, &record.path)?;
         if let Some(owner_id) = self.writer_leases.owner_canonical(&record.path) {
             return Err(WorktreeError::WriterAlreadyActive {
                 path: record.path,
@@ -1139,11 +1151,229 @@ impl WorktreeManager {
             None
         };
 
+        let missing = !record.path.try_exists()?;
         let pruned = self.remove_worktree_locked(worktree_path, destructive, !destructive)?;
         if let Some(branch) = branch {
+            if !missing {
+                let receipt = self.retired_worktrees()?.into_iter().find(|row| row.original_path == record.path)
+                    .ok_or_else(|| WorktreeError::ParseError("Missing retirement receipt".into()))?;
+                run_git(&receipt.retired_path, &["checkout", "--detach", &receipt.head_sha])?;
+            }
             git_branch_delete(&self.repo_root, &branch, destructive)?;
         }
         Ok(pruned)
+    }
+
+    fn save_retirement(&self, receipt: &RetirementReceipt) -> Result<(), WorktreeError> {
+        let payload = serde_json::to_string(receipt).map_err(custody::state_error)?;
+        custody::store(&self.repo_root)?.update(receipt.retired_at_ms, |state| {
+            let row = state.retirement_receipts.entry(receipt.id.clone()).or_default();
+            row.session_id = payload;
+            row.retired_at_ms = receipt.retired_at_ms;
+            row.revision += 1;
+            Ok(())
+        }).map_err(custody::state_error)
+    }
+
+    pub fn retired_worktrees(&self) -> Result<Vec<RetirementReceipt>, WorktreeError> {
+        let state = custody::store(&self.repo_root)?.snapshot().map_err(custody::state_error)?;
+        state.retirement_receipts.values().filter(|row| row.purged_at_ms.is_none())
+            .map(|row| serde_json::from_str(&row.session_id).map_err(custody::state_error)).collect()
+    }
+
+    fn retirement(&self, id: &str) -> Result<RetirementReceipt, WorktreeError> {
+        let receipt = self.retired_worktrees()?.into_iter().find(|row| row.id == id)
+            .ok_or_else(|| WorktreeError::ParseError("Unknown retirement receipt".into()))?;
+        if receipt.repo_root != self.repo_root {
+            return Err(WorktreeError::PathOutsideWorkspace { path: receipt.repo_root, root: self.repo_root.clone() });
+        }
+        self.validate_new_worktree_path(&receipt.original_path)?;
+        self.validate_new_worktree_path(&receipt.retired_path)?;
+        let valid = naming::all_worktree_dirs().any(|dir| {
+            let root = self.repo_root.join(dir);
+            let tier = match receipt.tier {
+                RetirementTier::Archive => naming::WORKTREE_ARCHIVE_DIR,
+                RetirementTier::Trash => naming::WORKTREE_TRASH_DIR,
+            };
+            receipt.retired_path.starts_with(root.join(tier))
+        });
+        if !valid {
+            return Err(WorktreeError::InvalidPath { path: receipt.retired_path, reason: "Invalid retired worktree location".into() });
+        }
+        Ok(receipt)
+    }
+
+    fn retire_worktree(&self, record: &Worktree, dirty: bool, now_ms: u64) -> Result<(), WorktreeError> {
+        let admin = run_git(&record.path, &["rev-parse", "--absolute-git-dir"])?;
+        if fs::canonicalize(admin.trim())? == custody::common_dir(&record.path)? {
+            return Err(WorktreeError::InvalidPath { path: record.path.clone(), reason: "Primary checkouts cannot be retired".into() });
+        }
+        let info = record.orca_info().ok_or_else(|| WorktreeError::InvalidPath {
+            path: record.path.clone(), reason: "Only managed worktrees can be retired".into(),
+        })?;
+        Self::format_branch_name(&info.ws_id, &info.slug)?;
+        let managed_root = naming::all_worktree_dirs().map(|dir| self.repo_root.join(dir))
+            .find(|root| record.path.starts_with(root))
+            .unwrap_or_else(|| self.repo_root.join(naming::WORKTREE_DIR));
+        let preview = self.branch_deletion_preview_for_ref(record.branch_short_name()
+            .ok_or_else(|| WorktreeError::ParseError("Detached worktree".into()))?)?;
+        let unpushed = !preview.merged && (preview.upstream.is_none() || preview.ahead.is_none_or(|ahead| ahead > 0));
+        let tier = if dirty || unpushed { RetirementTier::Archive } else { RetirementTier::Trash };
+        let retired_path = match tier {
+            RetirementTier::Archive => naming::archive_dir_for(&managed_root, &info.ws_id, &info.slug, now_ms),
+            RetirementTier::Trash => naming::trash_dir_for(&managed_root, &info.ws_id, &info.slug, now_ms),
+        };
+        self.validate_new_worktree_path(&retired_path)?;
+        if retired_path.try_exists()? {
+            return Err(WorktreeError::WorktreeAlreadyExists { path: retired_path });
+        }
+        let mut receipt = RetirementReceipt {
+            id: format!("{}-{}-{now_ms}", info.ws_id, info.slug),
+            repo_root: self.repo_root.clone(), original_path: record.path.clone(), retired_path,
+            branch: record.branch.clone(), head_sha: record.head.clone(),
+            auto_purge_at_ms: (tier == RetirementTier::Trash).then_some(now_ms.saturating_add(naming::WORKTREE_TRASH_RETENTION_DAYS * 86_400_000)),
+            tier, dirty, unpushed, size_bytes: retirement_size(&record.path)?, retired_at_ms: now_ms,
+            state: RetirementState::ArchivePending,
+        };
+        self.save_retirement(&receipt)?;
+        if let Err(error) = self.move_into_retirement(&receipt) {
+            return Err(self.abandon_retirement(&receipt, error));
+        }
+        receipt.state = RetirementState::Archived;
+        self.save_retirement(&receipt)
+    }
+
+    /// Pins the retired HEAD, then moves the checkout into its retirement tier.
+    fn move_into_retirement(&self, receipt: &RetirementReceipt) -> Result<(), WorktreeError> {
+        run_git(&self.repo_root, &["update-ref", &retired_ref(&receipt.id), &receipt.head_sha])?;
+        let parent = receipt.retired_path.parent().ok_or_else(|| WorktreeError::InvalidPath {
+            path: receipt.retired_path.clone(), reason: "Missing retirement parent".into(),
+        })?;
+        fs::create_dir_all(parent)?;
+        self.canonical_allowed_path(parent)?;
+        super::git::git_worktree_move(&self.repo_root, &receipt.original_path, &receipt.retired_path)
+    }
+
+    /// A retirement that left the checkout in place must not strand a pending receipt or a pin;
+    /// one that may have moved anything keeps its pending receipt for recovery.
+    fn abandon_retirement(&self, receipt: &RetirementReceipt, error: WorktreeError) -> WorktreeError {
+        let in_place = receipt.original_path.try_exists().is_ok_and(|exists| exists)
+            && receipt.retired_path.try_exists().is_ok_and(|exists| !exists);
+        if in_place {
+            if let Err(cleanup) = delete_retired_ref(&self.repo_root, &receipt.id)
+                .and_then(|()| self.forget_retirement(receipt)) {
+                tracing::warn!(receipt = %receipt.id, %cleanup, "failed to discard an abandoned retirement");
+            }
+        }
+        error
+    }
+
+    fn forget_retirement(&self, receipt: &RetirementReceipt) -> Result<(), WorktreeError> {
+        custody::store(&self.repo_root)?.update(receipt.retired_at_ms, |state| {
+            state.retirement_receipts.remove(&receipt.id);
+            Ok(())
+        }).map_err(custody::state_error)
+    }
+
+    pub fn restore_retired_worktree(&self, receipt_id: &str) -> Result<(), WorktreeError> {
+        let _guard = self.delete_lock.lock();
+        let _custody_guard = custody::transaction(&self.repo_root)?;
+        let receipt = self.retirement(receipt_id)?;
+        if receipt.retired_path.try_exists()? { self.canonical_allowed_path(&receipt.retired_path)?; }
+        if receipt.original_path.try_exists()? {
+            return Err(WorktreeError::WorktreeAlreadyExists { path: receipt.original_path });
+        }
+        custody::refuse_locked(&self.repo_root, &receipt.retired_path)?;
+        if let Some(branch) = &receipt.branch {
+            let existing = run_git(&self.repo_root, &["rev-parse", "--verify", "--quiet", branch]);
+            match existing {
+                Ok(head) if head.trim() != receipt.head_sha => {
+                    return Err(WorktreeError::BranchAlreadyExists { branch: branch.clone() });
+                }
+                Ok(_) => {},
+                Err(WorktreeError::GitError { code: Some(1), .. }) => {
+                    run_git(&self.repo_root, &["update-ref", branch, &receipt.head_sha])?;
+                }
+                Err(error) => return Err(error),
+            }
+            if let Some(other) = git_worktree_list(&self.repo_root)?.into_iter()
+                .find(|row| row.branch.as_ref() == Some(branch) && row.path != receipt.retired_path) {
+                return Err(WorktreeError::WorktreeAlreadyExists { path: other.path });
+            }
+            run_git(&receipt.retired_path, &["symbolic-ref", "HEAD", branch])?;
+        }
+        let parent = receipt.original_path.parent().ok_or_else(|| WorktreeError::InvalidPath {
+            path: receipt.original_path.clone(), reason: "Missing original parent".into(),
+        })?;
+        fs::create_dir_all(parent)?;
+        self.canonical_allowed_path(parent)?;
+        super::git::git_worktree_move(&self.repo_root, &receipt.retired_path, &receipt.original_path)?;
+        self.forget_retirement(&receipt)?;
+        self.bump_revision();
+        delete_retired_ref(&self.repo_root, &receipt.id)
+    }
+
+    pub fn preview_purge_retired(&self, receipt_id: &str) -> Result<RetirementPurgePreview, WorktreeError> {
+        let receipt = self.retirement(receipt_id)?;
+        self.canonical_allowed_path(&receipt.retired_path)?;
+        let dirty = git_status_porcelain(&receipt.retired_path)?.is_dirty;
+        let unpushed = match receipt.branch.as_deref().and_then(|branch| branch.strip_prefix("refs/heads/")) {
+            Some(branch) => {
+                match self.branch_deletion_preview_for_ref(branch) {
+                    Ok(preview) => !preview.merged && (preview.upstream.is_none() || preview.ahead.is_none_or(|ahead| ahead > 0)),
+                    Err(WorktreeError::GitError { code: Some(128), .. }) => receipt.unpushed,
+                    Err(error) => return Err(error),
+                }
+            }
+            None => true,
+        };
+        Ok(RetirementPurgePreview {
+            size_bytes: retirement_size(&receipt.retired_path)?,
+            age_ms: retirement_now_ms()?.saturating_sub(receipt.retired_at_ms),
+            branch: receipt.branch, dirty, unpushed,
+        })
+    }
+
+    /// The caller must obtain explicit owner confirmation before invoking this operation.
+    pub fn purge_retired_worktree(&self, receipt_id: &str) -> Result<(), WorktreeError> {
+        let _guard = self.delete_lock.lock();
+        let _custody_guard = custody::transaction(&self.repo_root)?;
+        self.purge_retired_locked(receipt_id, None)
+    }
+
+    fn purge_retired_locked(&self, receipt_id: &str, sweep_at_ms: Option<u64>) -> Result<(), WorktreeError> {
+        let receipt = self.retirement(receipt_id)?;
+        self.canonical_allowed_path(&receipt.retired_path)?;
+        if let Some(now_ms) = sweep_at_ms {
+            if receipt.tier != RetirementTier::Trash || receipt.state != RetirementState::Archived
+                || !receipt.auto_purge_at_ms.is_some_and(|at| now_ms >= at) {
+                return Ok(());
+            }
+            let preview = self.preview_purge_retired(receipt_id)?;
+            if preview.dirty || preview.unpushed { return Ok(()); }
+            let current_head = run_git(&receipt.retired_path, &["rev-parse", "HEAD"])?;
+            if current_head.trim() != receipt.head_sha { return Ok(()); }
+        }
+        if receipt.state != RetirementState::Archived {
+            return Err(WorktreeError::ParseError("Retirement is pending; recover it before purging".into()));
+        }
+        custody::refuse_locked(&self.repo_root, &receipt.retired_path)?;
+        self.ensure_no_writer(&receipt.retired_path)?;
+        git_worktree_remove(&self.repo_root, &receipt.retired_path, sweep_at_ms.is_none())?;
+        self.forget_retirement(&receipt)?;
+        self.bump_revision();
+        delete_retired_ref(&self.repo_root, &receipt.id)
+    }
+
+    pub fn sweep_expired_trash(&self, now_ms: u64) -> Result<(), WorktreeError> {
+        let _guard = self.delete_lock.lock();
+        let _custody_guard = custody::transaction(&self.repo_root)?;
+        for receipt in self.retired_worktrees()? {
+            if receipt.tier == RetirementTier::Trash && receipt.auto_purge_at_ms.is_some_and(|at| now_ms >= at) {
+                self.purge_retired_locked(&receipt.id, Some(now_ms))?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn delete_worktree_and_branch_with_prune_status(
@@ -1171,6 +1401,172 @@ impl WorktreeManager {
     ) -> Result<(), WorktreeError> {
         self.delete_worktree_and_branch_inner(worktree_path, delete_branch, true)
             .map(|_| ())
+    }
+}
+
+fn retired_ref(id: &str) -> String {
+    format!("refs/ferryx/retired/{id}")
+}
+
+/// Drops the pin on a retired HEAD; an already-absent ref is not an error.
+fn delete_retired_ref(repo: &Path, id: &str) -> Result<(), WorktreeError> {
+    let reference = retired_ref(id);
+    match run_git(repo, &["rev-parse", "--verify", "--quiet", &reference]) {
+        Ok(_) => run_git(repo, &["update-ref", "-d", &reference]).map(|_| ()),
+        Err(WorktreeError::GitError { code: Some(1), .. }) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn retirement_now_ms() -> Result<u64, WorktreeError> {
+    let elapsed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_err(custody::state_error)?;
+    u64::try_from(elapsed.as_millis()).map_err(custody::state_error)
+}
+
+fn retirement_size(path: &Path) -> Result<u64, WorktreeError> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir() || metadata.is_symlink() { return Ok(metadata.len()); }
+    let mut total: u64 = 0;
+    for entry in fs::read_dir(path)? {
+        total = total.saturating_add(retirement_size(&entry?.path())?);
+    }
+    Ok(total)
+}
+
+#[cfg(test)]
+mod retirement_tests {
+    use super::*;
+
+    fn checkout(manager: &WorktreeManager, slug: &str) -> PathBuf {
+        let path = manager.worktree_path_for("ws", slug).unwrap();
+        manager.create_worktree(CreateWorktreeOptions::new("ws", slug, &path)).unwrap();
+        path
+    }
+
+    #[test]
+    fn dirty_archive_survives_expiry_and_restores_bytes() {
+        let (_temp, manager) = super::super::tests::setup_test_repo();
+        let path = checkout(&manager, "dirty");
+        fs::write(path.join("untracked.txt"), "keep me").unwrap();
+        manager.delete_worktree_and_branch_destructive(&path, true).unwrap();
+        let receipt = manager.retired_worktrees().unwrap().pop().unwrap();
+        assert_eq!(receipt.tier, RetirementTier::Archive);
+        assert_eq!(receipt.auto_purge_at_ms, None);
+        manager.sweep_expired_trash(receipt.retired_at_ms + 365 * 86_400_000).unwrap();
+        assert_eq!(fs::read_to_string(receipt.retired_path.join("untracked.txt")).unwrap(), "keep me");
+        manager.restore_retired_worktree(&receipt.id).unwrap();
+        assert_eq!(fs::read_to_string(path.join("untracked.txt")).unwrap(), "keep me");
+        assert!(manager.retired_worktrees().unwrap().is_empty());
+    }
+
+    #[test]
+    fn clean_trash_preserves_registration_and_expires_after_fourteen_days() {
+        let (_temp, manager) = super::super::tests::setup_test_repo();
+        let path = checkout(&manager, "clean");
+        manager.safe_delete(&path).unwrap();
+        let receipt = manager.retired_worktrees().unwrap().pop().unwrap();
+        assert_eq!(receipt.tier, RetirementTier::Trash);
+        assert!(git_worktree_list(manager.repo_root()).unwrap().iter().any(|row| row.path == receipt.retired_path));
+        assert!(!manager.list_worktrees().unwrap().iter().any(|row| row.path == receipt.retired_path));
+        let expiry = receipt.auto_purge_at_ms.unwrap();
+        manager.sweep_expired_trash(expiry - 1).unwrap();
+        assert!(receipt.retired_path.exists());
+        manager.sweep_expired_trash(expiry).unwrap();
+        assert!(!receipt.retired_path.exists());
+    }
+
+    #[test]
+    fn forced_retirement_refuses_live_and_foreign_locks() {
+        let (_temp, manager) = super::super::tests::setup_test_repo();
+        let path = checkout(&manager, "locked");
+        let identity = super::super::WorktreeIdentity { ws_id: "ws".into(), slug: "locked".into() };
+        custody::acquire(manager.repo_root(), &path, &identity, "live", 1).unwrap();
+        assert!(matches!(manager.delete_worktree_and_branch_destructive(&path, true), Err(WorktreeError::LockedByActiveSessions { .. })));
+        custody::release(manager.repo_root(), &path, "live", 2).unwrap();
+        super::super::git_worktree_lock(manager.repo_root(), &path, "external owner").unwrap();
+        assert!(matches!(manager.delete_worktree_and_branch_destructive(&path, true), Err(WorktreeError::WorktreeLocked { .. })));
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn clean_trash_restores_original_registered_branch() {
+        let (_temp, manager) = super::super::tests::setup_test_repo();
+        let path = checkout(&manager, "restore");
+        manager.delete_worktree_and_branch(&path, true).unwrap();
+        let receipt = manager.retired_worktrees().unwrap().pop().unwrap();
+        manager.restore_retired_worktree(&receipt.id).unwrap();
+        let record = git_worktree_list(manager.repo_root()).unwrap().into_iter().find(|row| row.path == path).unwrap();
+        assert_eq!(record.branch, receipt.branch);
+        assert_eq!(record.head, receipt.head_sha);
+        assert!(!manager.check_dirty(&path).unwrap().is_dirty);
+    }
+
+    fn pinned(manager: &WorktreeManager, id: &str) -> Option<String> {
+        match run_git(manager.repo_root(), &["rev-parse", "--verify", "--quiet", &retired_ref(id)]) {
+            Ok(head) => Some(head.trim().to_owned()),
+            Err(WorktreeError::GitError { code: Some(1), .. }) => None,
+            Err(error) => panic!("rev-parse failed: {error}"),
+        }
+    }
+
+    #[test]
+    fn failed_move_leaves_no_pending_receipt_or_pin() {
+        let (_temp, manager) = super::super::tests::setup_test_repo();
+        let path = checkout(&manager, "stuck");
+        // Git refuses to move a locked checkout, so the move fails after the receipt is saved.
+        super::super::git_worktree_lock(manager.repo_root(), &path, "external owner").unwrap();
+        let record = manager.deletion_record(&path).unwrap();
+        assert!(manager.retire_worktree(&record, false, 7).is_err());
+        assert!(path.exists());
+        assert!(manager.retired_worktrees().unwrap().is_empty());
+        assert_eq!(pinned(&manager, "ws-stuck-7"), None);
+    }
+
+    #[test]
+    fn submodule_checkout_retires_and_restores_by_hand() {
+        let (_temp, manager) = super::super::tests::setup_test_repo();
+        let source = tempfile::TempDir::new().unwrap();
+        run_git(source.path(), &["init"]).unwrap();
+        fs::write(source.path().join("lib.txt"), "library\n").unwrap();
+        run_git(source.path(), &["add", "lib.txt"]).unwrap();
+        run_git(source.path(), &["-c", "user.name=Sub", "-c", "user.email=sub@test.dev", "commit", "-m", "lib"]).unwrap();
+        let path = checkout(&manager, "modular");
+        let source_arg = source.path().to_str().unwrap();
+        run_git(&path, &["-c", "protocol.file.allow=always", "submodule", "add", "--", source_arg, "vendor"]).unwrap();
+        run_git(&path, &["commit", "-m", "add submodule"]).unwrap();
+
+        manager.delete_worktree_and_branch_destructive(&path, true).unwrap();
+        let receipt = manager.retired_worktrees().unwrap().pop().unwrap();
+        assert_eq!(receipt.state, RetirementState::Archived);
+        assert!(receipt.retired_path.starts_with(manager.repo_root().join(naming::WORKTREE_DIR).join(naming::WORKTREE_ARCHIVE_DIR)));
+        assert!(!path.exists());
+        assert_eq!(pinned(&manager, &receipt.id).as_deref(), Some(receipt.head_sha.as_str()));
+        assert!(git_worktree_list(manager.repo_root()).unwrap().iter().any(|row| row.path == receipt.retired_path));
+        let retired_sub = receipt.retired_path.join("vendor");
+        assert!(!git_status_porcelain(&retired_sub).unwrap().is_dirty);
+
+        manager.restore_retired_worktree(&receipt.id).unwrap();
+        assert!(!receipt.retired_path.exists());
+        assert_eq!(fs::read_to_string(path.join("vendor/lib.txt")).unwrap(), "library\n");
+        assert!(!git_status_porcelain(&path.join("vendor")).unwrap().is_dirty);
+        let record = git_worktree_list(manager.repo_root()).unwrap().into_iter().find(|row| row.path == path).unwrap();
+        assert_eq!(record.branch, receipt.branch);
+        assert_eq!(record.head, receipt.head_sha);
+        assert!(manager.retired_worktrees().unwrap().is_empty());
+        assert_eq!(pinned(&manager, &receipt.id), None);
+    }
+
+    #[test]
+    fn purge_drops_the_retired_pin() {
+        let (_temp, manager) = super::super::tests::setup_test_repo();
+        let path = checkout(&manager, "purged");
+        manager.safe_delete(&path).unwrap();
+        let receipt = manager.retired_worktrees().unwrap().pop().unwrap();
+        assert_eq!(pinned(&manager, &receipt.id).as_deref(), Some(receipt.head_sha.as_str()));
+        manager.purge_retired_worktree(&receipt.id).unwrap();
+        assert!(!receipt.retired_path.exists());
+        assert_eq!(pinned(&manager, &receipt.id), None);
     }
 }
 

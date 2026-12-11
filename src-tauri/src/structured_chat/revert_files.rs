@@ -241,12 +241,12 @@ fn prune_empty_parents(cwd: &Path, mut dir: Option<&Path>) {
 ///
 /// The path is unique per snapshot and lives in the system temp dir, never in the repository, so
 /// a crash cannot leave a stray index inside a user's worktree.
-struct TempIndex {
-    path: PathBuf,
+pub(crate) struct TempIndex {
+    pub(crate) path: PathBuf,
 }
 
 impl TempIndex {
-    fn new() -> Result<Self, crate::ipc::IpcError> {
+    pub(crate) fn new() -> Result<Self, crate::ipc::IpcError> {
         let unique = format!(
             "ferryx-revert-{}-{}.index",
             std::process::id(),
@@ -257,7 +257,7 @@ impl TempIndex {
         Ok(Self { path })
     }
 
-    fn run(&self, cwd: &Path, args: &[&str]) -> Result<String, crate::ipc::IpcError> {
+    pub(crate) fn run(&self, cwd: &Path, args: &[&str]) -> Result<String, crate::ipc::IpcError> {
         let output = std::process::Command::new("git")
             .arg("-C")
             .arg(cwd)

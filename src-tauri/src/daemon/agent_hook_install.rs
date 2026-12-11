@@ -239,6 +239,9 @@ fn ferryx_group_command<'a>(group: &'a Value, agent: &str) -> Option<&'a str> {
     ferryx_command_event(command, agent).map(|_| command)
 }
 
+/// The one group Ferryx writes per event. It has no `matcher`: the pre-exec guard filters by tool
+/// inside the reporter (`agent_hook_core.rs`), so the group stays exactly the shape
+/// [`ferryx_group_command`] recognises and a removal never orphans a per-tool copy.
 fn ferryx_group(command: String) -> Value {
     let mut entry = Map::new();
     entry.insert("type".into(), Value::from("command"));
@@ -357,7 +360,8 @@ pub(crate) fn strip_hooks(root: &mut Value, agent: &str) -> Result<usize, String
 /// The name Ferryx puts on the entries it owns in the shapes that name them.
 pub(crate) const FERRYX_ENTRY_NAME: &str = "ferryx-agent-state";
 /// The reporter connects, writes one line and exits, with its own one-second cap, so the agent's
-/// turn never waits on it for longer than this.
+/// turn never waits on it for longer than this. The pre-exec guard runs in the same process before
+/// that send and evaluates locally (no daemon round trip), well inside this budget.
 const HOOK_TIMEOUT_SECONDS: u64 = 5;
 
 // --- agy: an object of named hook groups (HookShape::GroupKeyedObject) ------------------------
@@ -1001,6 +1005,43 @@ mod tests {
         assert_eq!(remove_hooks_from(&target).unwrap(), target.events.len());
         assert_eq!(read(&target.file), user_settings(), "removal restores the user's settings exactly");
         assert_eq!(remove_hooks_from(&target).unwrap(), 0, "a second removal finds nothing");
+    }
+
+    #[test]
+    fn a_users_pre_tool_use_groups_survive_the_matcherless_install_byte_for_byte() {
+        for agent in ["claude", "codex", "grok"] {
+            let home = temp_home();
+            let target = target(home.path(), agent);
+            std::fs::create_dir_all(target.file.parent().unwrap()).unwrap();
+            let user = serde_json::json!({"hooks": {"PreToolUse": [
+                {"matcher": "Bash", "hooks": [{"type": "command", "command": "./guard.sh", "timeout": 3}]},
+                {"hooks": [{"type": "command", "command": "audit-log"}]}
+            ]}});
+            let original = format!("{}\n", serde_json::to_string_pretty(&user).unwrap());
+            std::fs::write(&target.file, &original).unwrap();
+
+            assert!(install_hooks_into(&target, &exe()).unwrap());
+            let installed = read(&target.file);
+            let groups = installed["hooks"]["PreToolUse"].as_array().unwrap();
+            assert_eq!(groups.len(), 3, "{agent}");
+            assert_eq!(groups[..2], user["hooks"]["PreToolUse"].as_array().unwrap()[..], "{agent}");
+            // One matcher-less group per event: the guard filters tools inside the reporter.
+            assert!(groups[2].get("matcher").is_none(), "{agent}");
+            assert_eq!(
+                ferryx_group_command(&groups[2], agent),
+                Some(hook_command(&exe(), agent, "PreToolUse").as_str()),
+                "{agent}"
+            );
+            assert_eq!(
+                groups.iter().filter(|group| ferryx_group_command(group, agent).is_some()).count(),
+                1,
+                "{agent}"
+            );
+            assert!(!install_hooks_into(&target, &exe()).unwrap(), "{agent}: reinstall is a no-op");
+
+            assert_eq!(remove_hooks_from(&target).unwrap(), target.events.len(), "{agent}");
+            assert_eq!(std::fs::read_to_string(&target.file).unwrap(), original, "{agent}");
+        }
     }
 
     #[test]

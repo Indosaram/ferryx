@@ -3,8 +3,15 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   SHORTCUTS,
+  buildNativeMenuTable,
+  buildPaletteCommandsFromRegistry,
+  buildShortcutHelpGroups,
+  createShortcutDispatcher,
+  findConflict,
+  resolvedShortcuts,
   isBrowserModeBlockedByModal,
   isMacShortcutPlatform,
+  resolveBinding,
   routeNativeBrowserModeShortcut,
   NATIVE_BROWSER_MODE_SWALLOW,
   shortcutAliasesLabels,
@@ -76,6 +83,147 @@ const TERMINAL_CHORD_CASES: readonly [string, ShortcutActionId, KeyboardEventIni
   ["select terminal tab 8", "tab.select8", { key: "8", ctrlKey: true }],
   ["select terminal tab 9", "tab.select9", { key: "9", ctrlKey: true }],
 ];
+
+describe("command registry projections", () => {
+  it.each([true, false])("remaps browser chords and aliases on web when isMac=%s", (isMac) => {
+    const resolved = resolvedShortcuts({}, "default", isMac, false);
+    const close = resolved.find((s) => s.id === "tab.close");
+    expect(close?.binding).toMatchObject({ key: "w", alt: true, shift: true });
+    const add = resolved.find((s) => s.id === "project.add");
+    expect(add?.aliases).toEqual([]);
+    expect(buildShortcutHelpGroups(resolved, isMac, true).flatMap((g) => g.shortcuts)
+      .find((s) => s.id === "tab.close")?.label).toBe(isMac ? "⌥⇧W" : "Alt+Shift+W");
+  });
+
+  it("keeps terminal-first Alt chords while stripping browser-owned aliases on web", () => {
+    const resolved = resolvedShortcuts({}, "terminal-first", false, false);
+    expect(resolved.find((s) => s.id === "tab.select1")?.binding).toEqual({ key: "1", alt: true });
+    expect(resolved.find((s) => s.id === "workspace.select1")?.binding).toEqual({ key: "1", alt: true, shift: true });
+    expect(resolved.find((s) => s.id === "tab.next")?.aliases).toEqual([{ key: "]", mod: true, shift: true }]);
+  });
+
+  it.each([false, true])("shares enabled state with executable palette commands when active=%s", (hasActiveTab) => {
+    const handler = vi.fn();
+    const context = { isMac: false, hasActiveTab };
+    const menu = buildNativeMenuTable(SHORTCUTS, context).flatMap((s) => s.items).find((s) => s.id === "tab.close");
+    const command = buildPaletteCommandsFromRegistry(SHORTCUTS, context, { "tab.close": handler }).find((s) => s.id === "tab.close");
+    command?.execute();
+    expect(menu?.enabled).toBe(hasActiveTab);
+    expect(command?.enabled).toBe(hasActiveTab);
+    expect(handler).toHaveBeenCalledTimes(hasActiveTab ? 1 : 0);
+  });
+
+  it.each(["menu", "keydown"] as const)("dispatches paired sources once when %s arrives first", (first) => {
+    let clock = 0;
+    const handler = vi.fn();
+    const dispatch = createShortcutDispatcher({ "tab.close": handler }, () => clock);
+    dispatch("tab.close", first);
+    clock = 49;
+    dispatch("tab.close", first === "menu" ? "keydown" : "menu");
+    expect(handler).toHaveBeenCalledOnce();
+    clock = 100;
+    dispatch("tab.close", first);
+    expect(handler).toHaveBeenCalledTimes(2);
+  });
+
+  it("deduplicates menu events and keydown through the mounted hook", () => {
+    const handler = vi.fn();
+    const { unmount } = renderHook(() => useShortcuts({ "tab.close": handler }, {
+      isMac: true, isTauriRuntime: true, context: { hasActiveTab: true }, now: () => 10,
+    }));
+    try {
+      window.dispatchEvent(new CustomEvent("ferryx://menu-action", { detail: { id: "tab.close" } }));
+      fireEvent.keyDown(window, { key: "w", metaKey: true });
+      expect(handler).toHaveBeenCalledOnce();
+    } finally {
+      unmount();
+    }
+  });
+
+  it("keeps reserved clipboard chords unavailable to the global hotkey", () => {
+    expect(findConflict("global.summonFerryx", { key: "v", mod: true }, {}, true)?.kind).toBe("reserved");
+    expect(shortcutLabel("global.summonFerryx", true)).toBe("");
+  });
+
+  it("keeps the OS-level summon hotkey out of the native menu table", () => {
+    expect(SHORTCUTS.find((s) => s.id === "global.summonFerryx")?.menu).toBeUndefined();
+    for (const isMac of [true, false]) {
+      const ids = buildNativeMenuTable(SHORTCUTS, { isMac, isDesktop: true }).flatMap((s) => s.items).map((s) => s.id);
+      expect(ids).not.toContain("global.summonFerryx");
+      expect(ids).toContain("help.showShortcuts");
+    }
+  });
+
+  it.each([
+    ["default registry", {}],
+    ["a bare ? override", { "help.showShortcuts": { key: "?", shift: true } }],
+  ] as const)("never claims a typed ? from a terminal with the %s", (_label, overrides) => {
+    for (const isMac of [true, false]) {
+      const help = vi.fn();
+      const { unmount } = renderHook(() => useShortcuts({ "help.showShortcuts": help }, { isMac, overrides }));
+      const terminalHost = document.createElement("div");
+      terminalHost.className = "terminal-host";
+      const terminal = document.createElement("textarea");
+      terminalHost.appendChild(terminal);
+      document.body.appendChild(terminalHost);
+      try {
+        const typed = new KeyboardEvent("keydown", { key: "?", code: "Slash", shiftKey: true, bubbles: true, cancelable: true });
+        terminal.dispatchEvent(typed);
+        expect(typed.defaultPrevented).toBe(false);
+        expect(help).not.toHaveBeenCalled();
+      } finally {
+        terminalHost.remove();
+        unmount();
+      }
+    }
+  });
+
+  it("still opens the shortcuts help with Mod+/ from a terminal", () => {
+    const help = vi.fn();
+    const { unmount } = renderHook(() => useShortcuts({ "help.showShortcuts": help }, { isMac: true }));
+    const terminalHost = document.createElement("div");
+    terminalHost.className = "terminal-host";
+    const terminal = document.createElement("textarea");
+    terminalHost.appendChild(terminal);
+    document.body.appendChild(terminalHost);
+    try {
+      const chord = new KeyboardEvent("keydown", { key: "/", code: "Slash", metaKey: true, bubbles: true, cancelable: true });
+      terminal.dispatchEvent(chord);
+      expect(chord.defaultPrevented).toBe(true);
+      expect(help).toHaveBeenCalledOnce();
+    } finally {
+      terminalHost.remove();
+      unmount();
+    }
+  });
+
+  it.each([true, false])("keeps tab, workspace and activity digit chords distinct on web when isMac=%s", (isMac) => {
+    const chordOf = (raw: ShortcutBinding) => {
+      const b = resolveBinding(raw, isMac);
+      return [b.mod && isMac ? "meta" : "", b.control || (b.mod && !isMac) ? "ctrl" : "", b.alt ? "alt" : "",
+        b.shift ? "shift" : "", b.key.toLowerCase()].join("|");
+    };
+    const digits = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+    const workspaceOnMod = Object.fromEntries(digits.map((digit) => [`workspace.select${digit}`, { key: digit, mod: true }]));
+    const scenarios = [
+      resolvedShortcuts({}, "default", isMac, false),
+      resolvedShortcuts({}, "terminal-first", isMac, false),
+      resolvedShortcuts(workspaceOnMod, "default", isMac, false),
+    ];
+    for (const resolved of scenarios) {
+      const owners = new Map<string, Set<ShortcutActionId>>();
+      for (const shortcut of resolved) {
+        if (!/^(tab\.select|workspace\.select|activity\.mode)\d$/.test(shortcut.id)) continue;
+        for (const binding of [shortcut.binding, ...(shortcut.aliases ?? [])]) {
+          const chord = chordOf(binding);
+          owners.set(chord, (owners.get(chord) ?? new Set()).add(shortcut.id));
+        }
+      }
+      const duplicates = [...owners].filter(([, ids]) => ids.size > 1).map(([chord, ids]) => `${chord}: ${[...ids].join(",")}`);
+      expect(duplicates).toEqual([]);
+    }
+  });
+});
 
 describe("shortcut registry", () => {
   it.each([1, 2, 3, 4, 5, 6, 7, 8, 9] as const)("routes digit %s exclusively by platform modifier", (digit) => {
@@ -172,6 +320,8 @@ describe("shortcut registry", () => {
       "activity.mode2",
       "activity.mode3",
       "activity.mode4",
+      "global.summonFerryx",
+      "help.showShortcuts",
     ]);
 
     expect(shortcutLabel("tab.newTerminal", true)).toBe("⌘T");

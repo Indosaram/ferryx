@@ -61,6 +61,7 @@ pub mod cdp_order;
 ))]
 pub mod fallback;
 pub mod keys;
+pub mod menu_table;
 #[cfg(all(feature = "desktop", target_os = "linux"))]
 pub mod linux;
 #[cfg(all(feature = "desktop", target_os = "macos"))]

@@ -1,5 +1,21 @@
 import { isTauri } from "@tauri-apps/api/core";
-import type { CandidateEndpoint } from "../lib/directPathUpgrade";
+import {
+  defaultTransportPreference,
+  detectDirectRuntime,
+  isTransportPreference,
+  normalizeAuthenticatedDirectOrigin,
+  normalizeDirectCandidateOrigin,
+  sanitizePublishedOrigins,
+  type CachedDirectRoute,
+  type CandidateEndpoint,
+  type DirectRuntime,
+  type PublishedOriginRecord,
+  type TransportPreference,
+} from "../lib/directPathUpgrade";
+import {
+  readRemoteDirectCandidatesItem,
+  remoteDirectCandidatesStorageKey,
+} from "../lib/storageKeys";
 
 export type TransportType = "tailscale" | "mdns" | "sshTunnel" | "relay";
 export type HostAuthStatus = "paired" | "unpaired" | "needsMachineGrant" | "revoked" | "unknown";
@@ -26,6 +42,10 @@ export interface HostEndpoint {
   enrollmentEpoch?: string;
   sshHostId?: string | null;
   publishedOrigins?: { kind: string; origin: string; observedAt: number }[];
+  /** Explicit per-host transport mode; absent means the runtime default (see `getHostTransportPreference`). */
+  transportPreference?: TransportPreference;
+  /** The last route that passed the authenticated Noise IK race, tried first on the next connect. */
+  cachedDirectRoute?: CachedDirectRoute;
 }
 
 export interface PairedRemoteHost {
@@ -293,3 +313,157 @@ export function createRemoteHostStore(
 }
 
 export const remoteHostStore = createRemoteHostStore();
+
+// ---------------------------------------------------------------------------------------------
+// Per-host direct route record: candidates, transport preference and cached winner
+// ---------------------------------------------------------------------------------------------
+
+/** LAN beats Tailscale; the same ranking the remote app uses for its candidates. */
+const DIRECT_CANDIDATE_PRIORITY = { lan: 30, tailscale: 20 } as const;
+
+/** What `ferryx.remote.directCandidates.<hostId>` holds. A legacy value is a bare candidate array. */
+export interface DirectRouteRecord {
+  candidates: CandidateEndpoint[];
+  transportPreference?: TransportPreference;
+  cachedDirectRoute?: CachedDirectRoute;
+}
+
+type RecordStorage = Pick<Storage, "getItem" | "setItem">;
+
+function defaultRecordStorage(): RecordStorage | null {
+  return typeof localStorage === "undefined" ? null : localStorage;
+}
+
+function sanitizeCandidate(entry: unknown): CandidateEndpoint | null {
+  if (!entry || typeof entry !== "object") return null;
+  const { type, url } = entry as Record<string, unknown>;
+  if (type !== "lan" && type !== "tailscale") return null;
+  const origin = type === "lan" ? normalizeAuthenticatedDirectOrigin(url) : normalizeDirectCandidateOrigin(url);
+  return origin ? { type, url: origin, priority: DIRECT_CANDIDATE_PRIORITY[type] } : null;
+}
+
+/** Drops a cached route whose origin is not a direct origin or whose numbers are not real. */
+export function sanitizeCachedDirectRoute(value: unknown): CachedDirectRoute | null {
+  if (!value || typeof value !== "object") return null;
+  const { origin, kind, rttMs, observedAtMs } = value as Record<string, unknown>;
+  const normalized = normalizeAuthenticatedDirectOrigin(origin);
+  if (!normalized || typeof kind !== "string" || kind.length === 0) return null;
+  if (typeof rttMs !== "number" || !Number.isFinite(rttMs) || rttMs < 0) return null;
+  if (typeof observedAtMs !== "number" || !Number.isFinite(observedAtMs) || observedAtMs < 0) return null;
+  return { origin: normalized, kind, rttMs, observedAtMs };
+}
+
+/** Reads a host's direct route record, falling back to the legacy per-host candidate key. */
+export function readDirectRouteRecord(
+  hostId: string,
+  storage: RecordStorage | null = defaultRecordStorage(),
+): DirectRouteRecord {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readRemoteDirectCandidatesItem(hostId, storage) ?? "null");
+  } catch {
+    return { candidates: [] };
+  }
+  const rows = Array.isArray(raw) ? raw : (raw as { candidates?: unknown } | null)?.candidates;
+  const candidates = Array.isArray(rows)
+    ? rows.map(sanitizeCandidate).filter((candidate): candidate is CandidateEndpoint => candidate !== null)
+    : [];
+  if (Array.isArray(raw) || !raw || typeof raw !== "object") return { candidates };
+  const record = raw as Record<string, unknown>;
+  const transportPreference = isTransportPreference(record.transportPreference) ? record.transportPreference : undefined;
+  const cachedDirectRoute = sanitizeCachedDirectRoute(record.cachedDirectRoute) ?? undefined;
+  return { candidates, transportPreference, cachedDirectRoute };
+}
+
+function writeDirectRouteRecord(hostId: string, record: DirectRouteRecord, storage: RecordStorage | null): void {
+  try {
+    storage?.setItem(remoteDirectCandidatesStorageKey(hostId), JSON.stringify({ v: 1, ...record }));
+  } catch (error) {
+    console.warn("Unable to persist direct route record", error);
+  }
+}
+
+export interface DirectRouteStoreOptions {
+  storage?: RecordStorage | null;
+  runtime?: DirectRuntime;
+}
+
+/** The host's transport mode: the stored choice in the native shell, always `relay` on the web. */
+export function getHostTransportPreference(hostId: string, options: DirectRouteStoreOptions = {}): TransportPreference {
+  const runtime = options.runtime ?? detectDirectRuntime();
+  if (runtime !== "native-mobile") return "relay";
+  const storage = options.storage === undefined ? defaultRecordStorage() : options.storage;
+  return readDirectRouteRecord(hostId, storage).transportPreference ?? defaultTransportPreference(runtime);
+}
+
+/**
+ * Stores the host's transport mode and returns the mode now in effect. The web/PWA runtime is
+ * locked to `relay`: nothing is stored there and `relay` is returned.
+ */
+export function setHostTransportPreference(
+  hostId: string,
+  preference: TransportPreference,
+  options: DirectRouteStoreOptions = {},
+): TransportPreference {
+  const runtime = options.runtime ?? detectDirectRuntime();
+  if (runtime !== "native-mobile") return "relay";
+  const storage = options.storage === undefined ? defaultRecordStorage() : options.storage;
+  const record = readDirectRouteRecord(hostId, storage);
+  writeDirectRouteRecord(hostId, { ...record, transportPreference: preference }, storage);
+  return preference;
+}
+
+export function getCachedDirectRoute(
+  hostId: string,
+  storage: RecordStorage | null = defaultRecordStorage(),
+): CachedDirectRoute | null {
+  return readDirectRouteRecord(hostId, storage).cachedDirectRoute ?? null;
+}
+
+/** Caches the authenticated winner, or clears it with `null`. An unsafe origin clears it too. */
+export function setCachedDirectRoute(
+  hostId: string,
+  route: CachedDirectRoute | null,
+  storage: RecordStorage | null = defaultRecordStorage(),
+): void {
+  const record = readDirectRouteRecord(hostId, storage);
+  const cachedDirectRoute = sanitizeCachedDirectRoute(route) ?? undefined;
+  writeDirectRouteRecord(hostId, { ...record, cachedDirectRoute }, storage);
+}
+
+function candidatesFromPublished(origins: readonly PublishedOriginRecord[]): CandidateEndpoint[] {
+  return origins.map((row) => {
+    const type = row.kind === "tailscale" || row.kind === "tailnet" ? "tailscale" : "lan";
+    return { type, url: row.origin, priority: DIRECT_CANDIDATE_PRIORITY[type] };
+  });
+}
+
+/**
+ * Atomically replaces a host's published route hints, in the store and in its stored record,
+ * with a freshly read `publishedOrigins` list. Unsafe origins are dropped, and a cached winner
+ * the host no longer publishes is forgotten. Returns false when the host is unknown.
+ */
+export function replaceHostPublishedOrigins(
+  store: RemoteHostStore,
+  hostId: string,
+  origins: readonly PublishedOriginRecord[],
+  storage: RecordStorage | null = defaultRecordStorage(),
+): boolean {
+  if (!store.getState().hosts[hostId]) return false;
+  const publishedOrigins = sanitizePublishedOrigins(origins);
+  const directHints = candidatesFromPublished(publishedOrigins);
+  const published = new Set(publishedOrigins.map((row) => row.origin));
+  const record = readDirectRouteRecord(hostId, storage);
+  const cachedDirectRoute = record.cachedDirectRoute && published.has(record.cachedDirectRoute.origin)
+    ? record.cachedDirectRoute : undefined;
+  writeDirectRouteRecord(hostId, { ...record, candidates: directHints, cachedDirectRoute }, storage);
+  store.setState((prev) => {
+    const host = prev.hosts[hostId];
+    if (!host) return prev;
+    return {
+      ...prev,
+      hosts: { ...prev.hosts, [hostId]: { ...host, publishedOrigins, directHints, cachedDirectRoute } },
+    };
+  });
+  return true;
+}

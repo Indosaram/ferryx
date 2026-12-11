@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { AlertTriangle, Radio, Trash2 } from "lucide-react";
+import QRCode from "qrcode";
 
 import {
   createPairingCode,
@@ -18,6 +19,12 @@ import {
   useRemoteAccessState,
 } from "./remote/useRemoteAccessState";
 import { DEFAULT_RELAY_ORIGIN } from "../../lib/pairedHostInventory";
+import {
+  buildPairingQrPayload,
+  PAIRING_QR_ERROR_CORRECTION_LEVEL,
+  type PairingQrResult,
+  type PairingRouteHint,
+} from "../../lib/pairingQrPayload";
 import { Alert, AlertDescription } from "../ui/alert";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
@@ -119,11 +126,79 @@ function AccessFactsCard({ status, statusError, onPairingExpired }: {
   );
 }
 
+/**
+ * What a pairing invite QR needs besides the one-time code: the page the phone opens, the
+ * relay URL, the machine attach public key the phone pins, and optional direct route hints.
+ */
+export type PairingInviteOptions = {
+  pageUrl: string;
+  relayUrl: string;
+  attachPublicKey: string;
+  hints?: readonly PairingRouteHint[];
+};
+
+const QR_FIELD_LABELS = {
+  pageUrl: "pairing page address",
+  relayUrl: "relay URL",
+  attachPublicKey: "machine key",
+  pairingToken: "pairing code",
+} as const;
+
+/**
+ * Renders a built pairing invite as a QR code at the same error correction level its size was
+ * measured at. The invite URL itself is never shown or logged: it carries the pairing code.
+ */
+export function PairingInviteQr({ result, testId = "pairing-invite-qr" }: {
+  result: PairingQrResult;
+  testId?: string;
+}) {
+  const url = result.ok ? result.url : null;
+  const [svg, setSvg] = useState<string | null>(null);
+  useEffect(() => {
+    if (!url) { setSvg(null); return; }
+    let live = true;
+    QRCode.toString(url, { type: "svg", margin: 1, errorCorrectionLevel: PAIRING_QR_ERROR_CORRECTION_LEVEL })
+      .then((markup) => { if (live) setSvg(markup); })
+      .catch(() => { if (live) setSvg(null); });
+    return () => { live = false; };
+  }, [url]);
+
+  if (!result.ok) {
+    return (
+      <p role="alert" data-testid={`${testId}-error`} data-code={result.code} className="text-[11px] text-destructive">
+        {result.code === "QR_PAYLOAD_TOO_LARGE"
+          ? `The pairing link is too long for a QR code (version ${result.version}, limit 12). Use a shorter relay URL, or enter the code on the phone instead.`
+          : `Pairing QR unavailable: the ${QR_FIELD_LABELS[result.field]} is not valid. Enter the code on the phone instead.`}
+      </p>
+    );
+  }
+  return (
+    <div className="space-y-1">
+      {svg ? (
+        <img
+          data-testid={testId}
+          data-qr-version={result.version}
+          alt="QR code to pair your phone"
+          src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`}
+          className="size-28 shrink-0 rounded-md bg-white p-1"
+        />
+      ) : null}
+      {result.omittedHintCount > 0 ? (
+        <p data-testid={`${testId}-omitted`} className="text-[11px] text-muted-foreground">
+          Some network shortcuts were left out of the QR code. The phone will refresh its routes after connecting.
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
 /** Mints a one-time pairing code for the chosen role and counts down to its expiry. */
-export function PairDeviceCard({ disabled, className = "mt-8 space-y-3", onMinted }: {
+export function PairDeviceCard({ disabled, className = "mt-8 space-y-3", onMinted, invite }: {
   disabled: boolean;
   className?: string;
   onMinted?: () => void;
+  /** When set, a live code is also shown as a fragment-only pairing invite QR. */
+  invite?: PairingInviteOptions;
 }) {
   const [role, setRole] = useState<PairingRole>("view");
   const [pairing, setPairing] = useState<{ code: string; expiresAt: number; role: PairingRole } | null>(null);
@@ -171,6 +246,11 @@ export function PairDeviceCard({ disabled, className = "mt-8 space-y-3", onMinte
 
   const expired = pairing !== null && remaining <= 0;
   const live = pairing !== null && !expired;
+  const pairingCode = pairing !== null && live ? pairing.code : null;
+  const inviteQr = useMemo(
+    () => (invite && pairingCode ? buildPairingQrPayload({ ...invite, pairingToken: pairingCode }) : null),
+    [invite, pairingCode],
+  );
 
   return (
     <section aria-label="Pair a device" className={className}>
@@ -200,6 +280,7 @@ export function PairDeviceCard({ disabled, className = "mt-8 space-y-3", onMinte
             </span>
           </div>
         ) : null}
+        {inviteQr ? <PairingInviteQr result={inviteQr} /> : null}
         {expired ? <p className="text-[11px] text-muted-foreground">This code has expired.</p> : null}
         {error ? <p role="alert" className="text-[11px] text-destructive">{error}</p> : null}
         {!pairing || expired ? (
@@ -339,7 +420,12 @@ function GatewayReadiness({ status }: { readonly status: RemoteGatewayStatus }) 
 }
 
 /** hideTitle: the embedding container already shows the "Access to This Machine" title. */
-export function RemoteAccessSection({ detailsOnly = false, hideTitle = false }: { detailsOnly?: boolean; hideTitle?: boolean } = {}) {
+export function RemoteAccessSection({ detailsOnly = false, hideTitle = false, pairingInvite }: {
+  detailsOnly?: boolean;
+  hideTitle?: boolean;
+  /** Optional pairing invite inputs; when set, a live pairing code is also offered as a QR code. */
+  pairingInvite?: PairingInviteOptions;
+} = {}) {
   const { status, devices, loading, appliedRelayUrl, statusError, devicesError, autoTrust, autoTrustBusy } = useRemoteAccessState();
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [roleBusyId, setRoleBusyId] = useState<string | null>(null);
@@ -525,7 +611,7 @@ export function RemoteAccessSection({ detailsOnly = false, hideTitle = false }: 
         ) : null}
       </div>
 
-      <PairDeviceCard disabled={!status?.enabled || statusError} />
+      <PairDeviceCard disabled={!status?.enabled || statusError} invite={pairingInvite} />
 
       <div className="mt-8 space-y-3">
         <h3 className="text-[12px] font-semibold">Authorized Devices</h3>

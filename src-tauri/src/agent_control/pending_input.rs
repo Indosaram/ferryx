@@ -196,6 +196,24 @@ pub enum Claim {
     Unrecorded,
 }
 
+/// Atomic record admission shared by durable, non-PTY answer stores.
+#[derive(Clone, PartialEq)]
+pub enum RecordClaim<T> {
+    Won(T),
+    Replayed(T),
+    AlreadyAnswered,
+    InFlight,
+}
+
+pub(crate) fn same_attempt(
+    held_request: &str,
+    held_digest: &str,
+    request_id: &str,
+    digest: &str,
+) -> bool {
+    held_request == request_id && held_digest == digest
+}
+
 /// How a delivery ended. The same three shapes the shared answer path reports.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DeliveryOutcome {
@@ -366,8 +384,7 @@ fn claim_one(
     // row, so no receipt recorded later can certify a digest nobody wrote.
     if let Some(attempt) = record.attempt.as_ref() {
         let finishable = admit_held_attempt
-            && attempt.request_id == request_id
-            && attempt.answer_digest == digest
+            && same_attempt(&attempt.request_id, &attempt.answer_digest, request_id, digest)
             && (attempt.outcome.is_none()
                 || attempt.outcome.as_deref() == Some("outcomeUnknown"));
         return if finishable {

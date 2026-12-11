@@ -78,6 +78,9 @@ use sha2::{Digest, Sha256};
 
 use crate::scoped_contracts::{DeliveryReceipt, DeliveryStage, ScopeError, ScopeErrorCode};
 
+pub use super::human_draft::{DraftDisposition, DraftUnknownReason};
+use super::human_draft::{split_canonical_paste_chunks, HumanDraft};
+
 use super::types::{
     reference_draft_key, ReferenceStopCapability, ReferenceStopPayload, ReferenceSubmitOrigin,
     ReferenceSubmitPayload, ReferenceTargetRef, REFERENCE_OUTCOME_UNKNOWN_CODE,
@@ -517,17 +520,119 @@ pub struct ReferenceStopRequest<'a> {
 }
 
 /// The per-target input queue: submit, Stop and prompt answers take one step at a time.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct ReferenceInputQueue {
     target_locks: parking_lot::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     records: parking_lot::Mutex<ReferenceInputRecords>,
     /// When raw keystrokes last reached each pane through the remote terminal, by backend session.
     raw_typed_at: parking_lot::Mutex<HashMap<String, u64>>,
+    drafts: parking_lot::Mutex<HashMap<String, HumanDraft>>,
+    draft_edge_cb: parking_lot::Mutex<Option<Arc<DraftEdgeCallback>>>,
+}
+
+pub type DraftEdgeCallback = dyn Fn(&str, bool) + Send + Sync;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusalCode {
+    HumanDraftPresent,
+    HumanDraftUnknown,
+}
+
+impl RefusalCode {
+    pub const fn wire_code(self) -> &'static str {
+        match self {
+            Self::HumanDraftPresent => "HUMAN_DRAFT_PRESENT",
+            Self::HumanDraftUnknown => "HUMAN_DRAFT_UNKNOWN",
+        }
+    }
+
+    fn scope_error(self) -> ScopeError {
+        let mut error = scope_error(ScopeErrorCode::ControlConflict, false, self.wire_code());
+        error.details = serde_json::json!({ "refusalCode": self.wire_code() });
+        error
+    }
+}
+
+/// Maps a draft refusal without widening the existing public outcome enums.
+pub trait ReferenceDraftGateOutcome {
+    fn human_draft_refused(code: RefusalCode) -> Self;
+}
+
+impl ReferenceDraftGateOutcome for ReferenceInputOutcome {
+    fn human_draft_refused(code: RefusalCode) -> Self {
+        Self::NotTyped { error: code.scope_error() }
+    }
+}
+
+impl ReferenceDraftGateOutcome for super::control::ControlDisposition {
+    fn human_draft_refused(code: RefusalCode) -> Self {
+        Self::Rejected { code: code.wire_code().into(), message: code.wire_code().into() }
+    }
+}
+
+impl ReferenceDraftGateOutcome for () {
+    fn human_draft_refused(_code: RefusalCode) -> Self {}
+}
+
+impl std::fmt::Debug for ReferenceInputQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReferenceInputQueue").finish_non_exhaustive()
+    }
 }
 
 impl ReferenceInputQueue {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_draft_edge_callback(&self, callback: Option<Arc<DraftEdgeCallback>>) {
+        *self.draft_edge_cb.lock() = callback;
+    }
+
+    /// Human-origin streams only. Injected writes must never call this method.
+    pub fn observe_human_input(&self, backend_session_id: &str, bytes: &[u8]) {
+        self.update_draft(backend_session_id, |draft| draft.observe(bytes));
+    }
+
+    pub fn observe_human_key_frame(&self, backend_session_id: &str, bytes: &[u8]) {
+        self.update_draft(backend_session_id, |draft| draft.observe_key_frame(bytes));
+    }
+
+    pub fn expire_human_escape(&self, backend_session_id: &str) {
+        self.update_draft(backend_session_id, HumanDraft::expire_escape);
+    }
+
+    pub fn draft_disposition(&self, backend_session_id: &str) -> DraftDisposition {
+        self.drafts.lock().get(backend_session_id).map_or(DraftDisposition::Empty, HumanDraft::disposition)
+    }
+
+    pub fn clear_draft_override(&self, backend_session_id: &str) {
+        self.update_draft(backend_session_id, HumanDraft::clear);
+    }
+
+    pub fn check_human_draft_before_write(&self, backend_session_id: &str) -> Result<(), RefusalCode> {
+        match self.draft_disposition(backend_session_id) {
+            DraftDisposition::Empty => Ok(()),
+            DraftDisposition::HasDraft { .. } => Err(RefusalCode::HumanDraftPresent),
+            DraftDisposition::Unknown { .. } => Err(RefusalCode::HumanDraftUnknown),
+        }
+    }
+
+    fn update_draft(&self, session_id: &str, update: impl FnOnce(&mut HumanDraft)) {
+        let edge = {
+            let mut drafts = self.drafts.lock();
+            let draft = drafts.entry(session_id.to_string()).or_default();
+            let before = draft.disposition() != DraftDisposition::Empty;
+            update(draft);
+            let after = draft.disposition() != DraftDisposition::Empty;
+            (before != after).then_some(after)
+        };
+        // Never acquire target_locks with drafts held. Callbacks run outside every queue lock
+        // and may read the queue again; they receive only the coarse held edge, never text.
+        if let Some(held) = edge {
+            let callback = self.draft_edge_cb.lock().clone();
+            if let Some(callback) = callback { callback(session_id, held); }
+        }
     }
 
     /// Record that raw keystrokes reached `backend_session_id` at `at_ms` (the clock's
@@ -740,7 +845,8 @@ impl ReferenceInputQueue {
 
         // Shaped here, under the step and right before the first byte: an earlier message's Enter
         // may have moved the pane in or out of bracketed paste while this one waited.
-        let shaped = match shape_reference_submit(&request.payload.text, (request.bracketed_paste)()) {
+        let bracketed_paste = (request.bracketed_paste)();
+        let shaped = match shape_reference_submit(&request.payload.text, bracketed_paste) {
             Ok(shaped) => shaped,
             Err(code) => {
                 return ReferenceInputOutcome::not_typed(code, false, REFERENCE_SUBMIT_TOO_LARGE_MESSAGE);
@@ -762,11 +868,26 @@ impl ReferenceInputQueue {
         if let Err(error) = (request.authorize)() {
             return ReferenceInputOutcome::NotTyped { error };
         }
-        dispatched.store(true, Ordering::SeqCst);
-        if let Err(message) = writer.write(session_id, shaped.as_bytes()).await {
-            return ReferenceInputOutcome::outcome_unknown(format!(
-                "the message may have reached the pane and could not be confirmed: {message}"
-            ));
+        // Unix canonical mode has the 255-byte paste limit documented in daemon/server.rs:9046+.
+        let chunks = if cfg!(unix) && !bracketed_paste && shaped.len() > 255 {
+            split_canonical_paste_chunks(shaped.as_bytes(), 240)
+        } else {
+            vec![shaped.as_bytes()]
+        };
+        for chunk in chunks {
+            if let Err(code) = self.check_human_draft_before_write(session_id) {
+                return if dispatched.load(Ordering::SeqCst) {
+                    ReferenceInputOutcome::outcome_unknown(code.wire_code())
+                } else {
+                    ReferenceInputOutcome::human_draft_refused(code)
+                };
+            }
+            dispatched.store(true, Ordering::SeqCst);
+            if let Err(message) = writer.write(session_id, chunk).await {
+                return ReferenceInputOutcome::outcome_unknown(format!(
+                    "the message may have reached the pane and could not be confirmed: {message}"
+                ));
+            }
         }
 
         // The gap the pane sees between the paste and its Enter.
@@ -781,6 +902,9 @@ impl ReferenceInputQueue {
             ));
         }
 
+        if let Err(code) = self.check_human_draft_before_write(session_id) {
+            return ReferenceInputOutcome::outcome_unknown(code.wire_code());
+        }
         if let Err(message) = writer.write(session_id, REFERENCE_SUBMIT_ENTER).await {
             return ReferenceInputOutcome::outcome_unknown(format!(
                 "the message was typed and its Enter could not be confirmed: {message}"
@@ -814,6 +938,9 @@ impl ReferenceInputQueue {
         }
 
         let session_id = request.target.target.backend_session_id.as_str();
+        if let Err(code) = self.check_human_draft_before_write(session_id) {
+            return ReferenceInputOutcome::human_draft_refused(code);
+        }
         dispatched.store(true, Ordering::SeqCst);
         match writer.write(session_id, keys).await {
             Ok(()) => ReferenceInputOutcome::accepted(request.request_id, request.target),
@@ -836,8 +963,12 @@ impl ReferenceInputQueue {
     pub async fn run_under_step<T, F>(&self, target: &ReferenceTargetRef, op: F) -> T
     where
         F: std::future::Future<Output = T>,
+        T: ReferenceDraftGateOutcome,
     {
         let _step = self.step(target).await;
+        if let Err(code) = self.check_human_draft_before_write(&target.target.backend_session_id) {
+            return T::human_draft_refused(code);
+        }
         op.await
     }
 
@@ -1032,6 +1163,201 @@ mod tests {
 
     use super::super::types::{reference_is_outcome_unknown, reference_stage_at_least};
     use crate::scoped_contracts::{Epoch, TargetRef};
+
+    #[tokio::test]
+    async fn human_draft_survives_ten_minutes_and_refuses_without_writing() {
+        let queue = ReferenceInputQueue::new();
+        let writer = RecordingWriter::new();
+        let clock = ManualClock::at(0);
+        queue.observe_human_input("sess-a", b"unfinished");
+        clock.advance(600_000);
+        let target = target("sess-a");
+        let payload = submit_payload("injected");
+        let authorize = allow();
+        let request = ReferenceSubmitRequest {
+            target: &target, request_id: "draft", payload: &payload,
+            bracketed_paste: &paste_on, blocked_prompt: None,
+            arrived_at_ms: clock.now_ms(), last_typed_at_ms: None, authorize: &authorize,
+        };
+        let outcome = queue.submit(&request, writer.as_ref(), &clock).await;
+        match outcome {
+            ReferenceInputOutcome::NotTyped { error } => {
+                assert_eq!(error.details["refusalCode"], "HUMAN_DRAFT_PRESENT");
+            }
+            other => panic!("expected draft refusal, got {other:?}"),
+        }
+        assert!(writer.writes().is_empty());
+        assert_eq!(queue.draft_disposition("sess-a"), DraftDisposition::HasDraft { non_ws_cells: 10 });
+    }
+
+    #[tokio::test]
+    async fn erasing_human_draft_and_whitespace_allow_injection_without_mutating_draft() {
+        let queue = ReferenceInputQueue::new();
+        let writer = RecordingWriter::new();
+        let clock = ManualClock::at(0);
+        queue.observe_human_input("sess-a", b"x\x7f \t");
+        let outcome = submit_ok(&queue, writer.as_ref(), &clock, &target("sess-a"), "draft", &submit_payload("injected")).await;
+        assert!(outcome.is_typed());
+        assert_eq!(queue.draft_disposition("sess-a"), DraftDisposition::Empty);
+    }
+
+    #[tokio::test]
+    async fn conpty_history_requires_override_and_emits_only_held_edges() {
+        let queue = Arc::new(ReferenceInputQueue::new());
+        let edges = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&edges);
+        let weak = Arc::downgrade(&queue);
+        queue.set_draft_edge_callback(Some(Arc::new(move |session, held| {
+            let queue = weak.upgrade().expect("queue exists");
+            assert_eq!(queue.draft_disposition(session) != DraftDisposition::Empty, held);
+            captured.lock().expect("edges").push(held);
+        })));
+        queue.observe_human_input("sess-a", b"\x1bOA");
+        let writer = RecordingWriter::new();
+        let clock = ManualClock::at(0);
+        let outcome = submit_ok(&queue, writer.as_ref(), &clock, &target("sess-a"), "draft", &submit_payload("injected")).await;
+        assert!(matches!(outcome, ReferenceInputOutcome::NotTyped { .. }));
+        assert_eq!(queue.check_human_draft_before_write("sess-a"), Err(RefusalCode::HumanDraftUnknown));
+        assert!(writer.writes().is_empty());
+        queue.observe_human_input("sess-a", b"x\x7f");
+        queue.clear_draft_override("sess-a");
+        assert_eq!(*edges.lock().expect("edges"), vec![true, false]);
+        assert!(submit_ok(&queue, writer.as_ref(), &clock, &target("sess-a"), "draft", &submit_payload("injected")).await.is_typed());
+    }
+
+    #[tokio::test]
+    async fn human_input_during_probe_is_checked_immediately_before_dispatch() {
+        let queue = ReferenceInputQueue::new();
+        let writer = RecordingWriter::new();
+        let clock = ManualClock::at(0);
+        let target = target("sess-a");
+        let payload = submit_payload("injected");
+        let authorize = allow();
+        let request = ReferenceSubmitRequest {
+            target: &target, request_id: "race", payload: &payload,
+            bracketed_paste: &paste_on, blocked_prompt: None,
+            arrived_at_ms: 0, last_typed_at_ms: None, authorize: &authorize,
+        };
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let started_tx = Mutex::new(Some(started_tx));
+        let release_rx = Mutex::new(Some(release_rx));
+        let probe = || {
+            let started = started_tx.lock().expect("started").take().expect("once");
+            let release = release_rx.lock().expect("release").take().expect("once");
+            async move {
+                started.send(()).expect("probe started");
+                release.await.expect("human input observed");
+                ReferencePromptProbe::Clear
+            }
+        };
+        let submit = queue.submit_with_probe(&request, probe, writer.as_ref(), &clock);
+        let human = async {
+            started_rx.await.expect("probe acquired pane step");
+            queue.observe_human_input("sess-a", b"human");
+            release_tx.send(()).expect("resume dispatch");
+        };
+        let (outcome, ()) = tokio::join!(submit, human);
+        assert!(matches!(outcome, ReferenceInputOutcome::NotTyped { .. }));
+        assert!(writer.writes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn human_input_before_queued_step_dispatch_prevents_polling_the_writer() {
+        let queue = ReferenceInputQueue::new();
+        let target = target("sess-a");
+        let writer = RecordingWriter::new();
+        let held = queue.step(&target).await;
+        let operation = queue.run_under_step(&target, async {
+            writer.write("sess-a", b"injected").await.expect("write");
+            ReferenceInputOutcome::accepted("race", &target)
+        });
+        tokio::pin!(operation);
+        tokio::select! {
+            biased;
+            _ = &mut operation => panic!("step was held"),
+            _ = std::future::ready(()) => {}
+        }
+        queue.observe_human_input("sess-a", b"human");
+        drop(held);
+        assert!(matches!(operation.await, ReferenceInputOutcome::NotTyped { .. }));
+        assert!(writer.writes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn injected_enter_is_not_sent_over_new_human_draft() {
+        let queue = ReferenceInputQueue::new();
+        let writer = RecordingWriter::new();
+        let clock = ManualClock::at(0);
+        let target = target("sess-a");
+        let payload = submit_payload("injected");
+        let calls = AtomicU64::new(0);
+        let authorize = || {
+            if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                queue.observe_human_input("sess-a", b"human");
+            }
+            Ok(())
+        };
+        let request = ReferenceSubmitRequest {
+            target: &target, request_id: "race", payload: &payload,
+            bracketed_paste: &paste_on, blocked_prompt: None,
+            arrived_at_ms: 0, last_typed_at_ms: None, authorize: &authorize,
+        };
+        assert!(queue.submit(&request, writer.as_ref(), &clock).await.is_outcome_unknown());
+        assert_eq!(writer.writes().len(), 1);
+        assert_eq!(queue.draft_disposition("sess-a"), DraftDisposition::HasDraft { non_ws_cells: 5 });
+    }
+
+    #[tokio::test]
+    async fn bracketed_multiline_and_unicode_drafts_block_until_outer_enter() {
+        let queue = ReferenceInputQueue::new();
+        let writer = RecordingWriter::new();
+        let clock = ManualClock::at(0);
+        for byte in "\u{1b}[200~\u{d55c}\n\u{4e2d}\u{1b}[201~".as_bytes() {
+            queue.observe_human_input("sess-a", &[*byte]);
+        }
+        assert_eq!(queue.draft_disposition("sess-a"), DraftDisposition::HasDraft { non_ws_cells: 2 });
+        assert!(matches!(submit_ok(&queue, writer.as_ref(), &clock, &target("sess-a"), "paste", &submit_payload("injected")).await, ReferenceInputOutcome::NotTyped { .. }));
+        assert!(writer.writes().is_empty());
+        queue.observe_human_input("sess-a", b"\r");
+        assert!(submit_ok(&queue, writer.as_ref(), &clock, &target("sess-a"), "paste", &submit_payload("injected")).await.is_typed());
+    }
+
+    #[tokio::test]
+    async fn runaway_osc_refuses_injected_write_with_unknown_code() {
+        let queue = ReferenceInputQueue::new();
+        let writer = RecordingWriter::new();
+        let clock = ManualClock::at(0);
+        queue.observe_human_input("sess-a", b"\x1b]");
+        queue.observe_human_input("sess-a", &vec![b'x'; 5 * 1024]);
+        let outcome = submit_ok(&queue, writer.as_ref(), &clock, &target("sess-a"), "osc", &submit_payload("injected")).await;
+        match outcome {
+            ReferenceInputOutcome::NotTyped { error } => assert_eq!(error.details["refusalCode"], "HUMAN_DRAFT_UNKNOWN"),
+            other => panic!("expected unknown refusal, got {other:?}"),
+        }
+        assert!(writer.writes().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn long_unbracketed_paste_dispatches_canonical_chunks_then_enter() {
+        let queue = ReferenceInputQueue::new();
+        let writer = RecordingWriter::new();
+        let clock = ManualClock::at(0);
+        let target = target("sess-a");
+        let payload = submit_payload(&"x".repeat(600));
+        let authorize = allow();
+        let request = ReferenceSubmitRequest {
+            target: &target, request_id: "chunks", payload: &payload,
+            bracketed_paste: &|| false, blocked_prompt: None,
+            arrived_at_ms: 0, last_typed_at_ms: None, authorize: &authorize,
+        };
+        assert!(queue.submit(&request, writer.as_ref(), &clock).await.is_typed());
+        let writes = writer.writes();
+        assert_eq!(writes.iter().map(Vec::len).collect::<Vec<_>>(), vec![240, 240, 120, 1]);
+        assert_eq!(writes.concat(), format!("{}\r", payload.text).as_bytes());
+        assert_eq!(queue.draft_disposition("sess-a"), DraftDisposition::Empty);
+    }
 
     // ---- review regressions: stale prompt guard, paste escape, cancellation -------------------
 

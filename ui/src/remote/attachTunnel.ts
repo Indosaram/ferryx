@@ -7,6 +7,17 @@ import {
   type NoiseInitiatorConfig,
 } from "./attachFraming";
 import { createNoisePrimitives } from "./noisePrimitives";
+import {
+  DEFAULT_AUTHENTICATED_PROBE_TIMEOUT_MS,
+  raceAuthenticatedDirectRoute,
+  type AuthenticatedProbeFailureCode,
+  type AuthenticatedProbeVerdict,
+  type CandidateEndpoint,
+  type DirectRouteDecision,
+  type DirectRuntime,
+  type ProbeRoute,
+  type TransportPreference,
+} from "../lib/directPathUpgrade";
 
 export const WS_CONNECTING = 0;
 export const WS_OPEN = 1;
@@ -1440,4 +1451,123 @@ export async function openAccountTunnel(
     stream: tunnelByteStream,
     close: () => tunnelByteStream.close(),
   };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Native direct route probe seam
+// ---------------------------------------------------------------------------------------------
+
+/** Tauri command (mobile shell) that dials a direct route and runs the Rust Noise IK handshake. */
+export const NATIVE_DIRECT_PROBE_COMMAND = "native_direct_probe";
+
+/**
+ * Arguments of `native_direct_probe`. The native side dials `origin` over a direct WebSocket
+ * outside the WebView (so no mixed-content block applies), runs the attach handshake with the
+ * prologue `ferryx-attach-v1:{machineId}:direct:{enrollmentEpoch}` against
+ * `machineAttachPublicKey`, and closes the socket. No credential or pairing token is sent.
+ */
+export interface NativeDirectProbeRequest {
+  origin: string;
+  machineId: string;
+  enrollmentEpoch: string;
+  machineAttachPublicKey: string;
+  timeoutMs: number;
+}
+
+/** What `native_direct_probe` answers; `machineAttachPublicKey` is the key the handshake proved. */
+export type NativeDirectProbeResponse =
+  | { ok: true; rttMs: number; machineAttachPublicKey: string }
+  | { ok: false; code: string; detail?: string };
+
+export type NativeDirectProbe = (
+  request: NativeDirectProbeRequest,
+  signal: AbortSignal,
+) => Promise<NativeDirectProbeResponse>;
+
+type InvokeFn = (command: string, args: Record<string, unknown>) => Promise<unknown>;
+
+/**
+ * The production adapter: invokes `native_direct_probe`. Tauri cannot cancel an in-flight
+ * command, so an abort settles the probe immediately and the late native answer is ignored.
+ */
+export function createTauriNativeDirectProbe(invokeFn?: InvokeFn): NativeDirectProbe {
+  return async (request, signal) => {
+    const invoke: InvokeFn = invokeFn ?? (await import("@tauri-apps/api/core")).invoke;
+    if (signal.aborted) return { ok: false, code: "TIMEOUT" };
+    return new Promise<NativeDirectProbeResponse>((resolve) => {
+      const onAbort = () => resolve({ ok: false, code: "TIMEOUT" });
+      signal.addEventListener("abort", onAbort, { once: true });
+      invoke(NATIVE_DIRECT_PROBE_COMMAND, { request }).then(
+        (answer) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(answer as NativeDirectProbeResponse);
+        },
+        (error: unknown) => {
+          signal.removeEventListener("abort", onAbort);
+          const code = (error as { code?: unknown })?.code;
+          resolve({ ok: false, code: typeof code === "string" ? code : "UNREACHABLE" });
+        },
+      );
+    });
+  };
+}
+
+const NATIVE_PROBE_FAILURE_CODES: readonly AuthenticatedProbeFailureCode[] = [
+  "MACHINE_KEY_CHANGED", "HANDSHAKE_FAILED", "UNAUTHENTICATED", "UNREACHABLE", "TIMEOUT",
+];
+
+/** Adapts a native probe to the `probeRoute` callback of the authenticated race. */
+export function nativeProbeRoute(
+  probe: NativeDirectProbe,
+  context: { machineId: string; enrollmentEpoch: string; timeoutMs?: number },
+): ProbeRoute {
+  return async (candidate, pinnedAttachPubKey, signal): Promise<AuthenticatedProbeVerdict> => {
+    const answer = await probe({
+      origin: candidate.url,
+      machineId: context.machineId,
+      enrollmentEpoch: context.enrollmentEpoch,
+      machineAttachPublicKey: pinnedAttachPubKey,
+      timeoutMs: context.timeoutMs ?? DEFAULT_AUTHENTICATED_PROBE_TIMEOUT_MS,
+    }, signal);
+    if (!answer || typeof answer !== "object") return { ok: false, code: "UNAUTHENTICATED" };
+    if (answer.ok === true) {
+      return { ok: true, rttMs: answer.rttMs, authenticatedAttachPublicKey: answer.machineAttachPublicKey };
+    }
+    const code = NATIVE_PROBE_FAILURE_CODES.find((known) => known === answer.code) ?? "HANDSHAKE_FAILED";
+    return { ok: false, code, detail: answer.detail };
+  };
+}
+
+export interface NativeDirectRouteRaceOptions {
+  candidates: readonly CandidateEndpoint[];
+  machineId: string;
+  enrollmentEpoch: string;
+  machineAttachPublicKey: string;
+  transportPreference?: TransportPreference;
+  runtime?: DirectRuntime;
+  /** Injectable for tests; defaults to the `native_direct_probe` Tauri command. */
+  nativeDirectProbe?: NativeDirectProbe;
+  timeoutMs?: number;
+  now?: () => number;
+}
+
+/**
+ * Races the host's direct routes through the native Noise IK probe. The web/PWA runtime never
+ * reaches the probe (see `raceAuthenticatedDirectRoute`), so the Tauri module is loaded only in
+ * the native shell.
+ */
+export function raceNativeDirectRoute(options: NativeDirectRouteRaceOptions): Promise<DirectRouteDecision> {
+  const probe = options.nativeDirectProbe ?? createTauriNativeDirectProbe();
+  return raceAuthenticatedDirectRoute(options.candidates, {
+    probeRoute: nativeProbeRoute(probe, {
+      machineId: options.machineId,
+      enrollmentEpoch: options.enrollmentEpoch,
+      timeoutMs: options.timeoutMs,
+    }),
+    pinnedAttachPubKey: options.machineAttachPublicKey,
+    runtime: options.runtime,
+    transportPreference: options.transportPreference,
+    timeoutMs: options.timeoutMs,
+    now: options.now,
+  });
 }

@@ -93,6 +93,22 @@ afterEach(() => {
 });
 
 describe("WorktreeDeleteDialog", () => {
+  it("restores the exact retirement receipt returned by the service", async () => {
+    const restoreRetired = vi.fn(async () => undefined);
+    const services = {
+      ...createServices(),
+      deleteSafe: vi.fn(async () => ({ id: "retired-1", tier: "Trash" as const, autoPurgeAtMs: 100 })),
+      restoreRetired,
+    };
+    const onClose = vi.fn();
+    await act(async () => { render(<WorktreeDeleteDialog worktree={worktree} services={services} onClose={onClose} onDeleted={vi.fn()} />); });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Delete worktree and branch" })); });
+    expect(onClose).not.toHaveBeenCalled();
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Restore worktree" })); });
+    expect(restoreRetired).toHaveBeenCalledWith("retired-1");
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
   it("gates destructive deletion after preview rejection", async () => {
     const services = createServices({ previewDelete: vi.fn(async () => { throw { code: "GIT_ERROR", message: "preview unavailable" }; }) });
     await act(async () => {
@@ -100,7 +116,7 @@ describe("WorktreeDeleteDialog", () => {
       render(<WorktreeDeleteDialog worktree={worktree} services={services} initialDirty onClose={vi.fn()} onDeleted={vi.fn()} />);
     });
     });
-    for (const button of screen.getAllByRole("button").filter((b) => b.textContent?.startsWith("Delete"))) {
+    for (const button of screen.getAllByRole("button").filter((b) => /^(Delete|Archive)/.test(b.textContent ?? ""))) {
       expect(button).toBeDisabled();
     await act(async () => { fireEvent.click(button); });
     }
@@ -112,7 +128,7 @@ describe("WorktreeDeleteDialog", () => {
     await act(async () => { render(<WorktreeDeleteDialog worktree={worktree} services={services} dirtyFiles={[{ statusCode: " M", path: "stale.txt" }]} onClose={vi.fn()} onDeleted={vi.fn()} />); });
     expect(screen.getByTestId("dirty-file-preview")).toHaveTextContent("fresh.txt");
     expect(screen.getByTestId("dirty-file-preview")).not.toHaveTextContent("stale.txt");
-    expect(screen.getByRole("button", { name: "Delete worktree and discard changes permanently" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Archive worktree and changes" })).toBeEnabled();
   });
 
   it("invalidates preview and refreshes current losses when safe deletion discovers new changes", async () => {
@@ -125,7 +141,7 @@ describe("WorktreeDeleteDialog", () => {
     await act(async () => { render(<WorktreeDeleteDialog worktree={worktree} services={services} onClose={vi.fn()} onDeleted={vi.fn()} />); });
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Delete worktree and branch" })); });
     expect(services.previewDelete).toHaveBeenCalledTimes(2);
-    expect(screen.getByRole("button", { name: "Delete unmerged branch permanently" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Archive unmerged worktree" })).toBeDisabled();
     await act(async () => { resolveRefresh({ ...preview, dirtyState: { isDirty: true, files: [{ statusCode: "??", path: "new-loss.txt" }] } } as typeof preview); await refreshed; });
     expect(screen.getByTestId("dirty-file-preview")).toHaveTextContent("new-loss.txt");
   });
@@ -204,9 +220,9 @@ describe("WorktreeDeleteDialog", () => {
 
     screen.getByText("orca/ws-main/feature");
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Delete worktree and branch" })); });
-    expect(screen.getByRole("button", { name: "Delete unmerged branch permanently" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Archive unmerged worktree" })).toBeInTheDocument();
 
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Delete unmerged branch permanently" })); });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Archive unmerged worktree" })); });
     expect(services.deleteDestructive).toHaveBeenCalledWith(worktree);
   });
 
@@ -222,9 +238,9 @@ describe("WorktreeDeleteDialog", () => {
 
     screen.getByText("orca/ws-main/feature");
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Delete worktree and branch" })); });
-    expect(screen.getByRole("button", { name: "Delete worktree and discard changes permanently" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Archive worktree and changes" })).toBeInTheDocument();
 
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Delete worktree and discard changes permanently" })); });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Archive worktree and changes" })); });
     expect(services.deleteDestructive).toHaveBeenCalledWith(worktree);
   });
 
@@ -259,7 +275,7 @@ describe("WorktreeDeleteDialog", () => {
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Delete worktree and branch" })); });
 
     const listing = screen.getByTestId("dirty-file-preview");
-    expect(listing).toHaveTextContent("11 files will be discarded");
+    expect(listing).toHaveTextContent("11 files will be archived");
     // Specific paths, not a generic phrase.
     expect(listing).toHaveTextContent("src/main.rs");
     expect(listing).toHaveTextContent("notes/scratch.md");
@@ -283,7 +299,7 @@ describe("WorktreeDeleteDialog", () => {
 
     // The destructive path must still be offered; only the listing is absent.
     expect(
-      screen.getByRole("button", { name: "Delete worktree and discard changes permanently" }),
+      screen.getByRole("button", { name: "Archive worktree and changes" }),
     ).toBeInTheDocument();
     expect(screen.queryByTestId("dirty-file-preview")).not.toBeInTheDocument();
   });
@@ -301,7 +317,7 @@ describe("WorktreeDeleteDialog", () => {
     screen.getByText("orca/ws-main/feature");
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Delete worktree and branch" })); });
     screen.getByText("GIT_ERROR");
-    expect(screen.queryByRole("button", { name: "Delete unmerged branch permanently" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Archive unmerged worktree" })).not.toBeInTheDocument();
   });
 
   it("deletes a remote SSH worktree using cmd_ssh_delete_remote_worktree", async () => {
@@ -628,6 +644,7 @@ describe("WorktreeDeleteDialog", () => {
     expect(screen.getByTestId("worktree-delete-refusal")).toHaveAttribute("data-dirty", "true");
     expect(screen.getByTestId("worktree-delete-preview-error")).toBeInTheDocument();
     expect(screen.getByTestId("dirty-file-preview")).toHaveTextContent("src/kept.rs");
+    // An SSH worktree has no archive tier: the refused delete stays the permanent one.
     expect(
       screen.getByRole("button", { name: "Delete worktree and discard changes permanently" }),
     ).toBeDisabled();

@@ -20,6 +20,24 @@ use super::state::{transition, LaneStatus};
 use crate::error::{HubError, Result};
 use crate::storage::{now_rfc3339, WriteTx};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CustodyDisposition {
+    HubLaneManaged,
+}
+
+pub const WORKTREE_LOCK_REASON_PREFIX: &str = "ferryx:";
+
+pub async fn lock_custody(repo: &Path, path: &str, session_id: &str) -> Result<CustodyDisposition> {
+    let reason = format!("{WORKTREE_LOCK_REASON_PREFIX}{session_id}");
+    git(repo, &["worktree", "lock", "--reason", &reason, "--", path]).await?;
+    Ok(CustodyDisposition::HubLaneManaged)
+}
+
+pub async fn unlock_custody(repo: &Path, path: &str) -> Result<()> {
+    git(repo, &["worktree", "unlock", "--", path]).await?;
+    Ok(())
+}
+
 pub fn auto_enabled() -> bool {
     crate::hub_env::var("OMON_LANE_AUTO_WORKTREE").map_or(true, |value| {
         !matches!(
@@ -38,6 +56,8 @@ async fn git_raw(repo: &Path, args: &[&str]) -> Result<std::process::Output> {
             .args(args)
             // Messages in English whatever the host's locale: the probe matches them.
             .env("LC_ALL", "C")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_OPTIONAL_LOCKS", "0")
             .env_remove("LANGUAGE")
             .kill_on_drop(true)
             .output(),

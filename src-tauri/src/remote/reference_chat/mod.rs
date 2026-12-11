@@ -26,6 +26,7 @@ pub mod history_omp;
 pub mod history_opencode;
 pub mod history_parse;
 pub mod history_pi;
+pub mod human_draft;
 pub mod input;
 pub mod model_discovery;
 pub mod paired_forward;
