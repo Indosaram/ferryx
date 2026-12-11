@@ -1,6 +1,9 @@
 use bytes::Bytes;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
+use ferryx_ptykeeper::rawlog::{
+    heap_capacity_for_payload, RawLog, RawLogError, RecordMeta, Records, SeqGap,
+};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Weak};
 use thiserror::Error;
@@ -373,11 +376,20 @@ impl SessionHubSnapshot {
     }
 }
 
+/// The per-session recovery ring: one record per published chunk in a heap [`RawLog`], the same
+/// record ring a keeper-owned session shares over memory (todo 21). `capacity` stays the payload
+/// budget it always was (oldest chunks are evicted past it). The log holds that budget plus one
+/// record's overhead ([`heap_capacity_for_payload`]), so a chunk of exactly `capacity` bytes (a
+/// keeper-recovered tail) still fits. Each record costs up to
+/// [`MAX_RECORD_OVERHEAD`](ferryx_ptykeeper::rawlog::MAX_RECORD_OVERHEAD) ring bytes beyond its
+/// payload, so with small chunks the ring, not the budget, bounds retention (about 94% of the
+/// budget at 256-byte chunks). That only shortens the delta window: full replay comes from
+/// `RetainedHistory`, and a cursor older than the ring gets a ReplayGap as before.
 pub struct BoundedBuffer {
     capacity: usize,
-    chunks: VecDeque<OutputChunk>,
+    log: RawLog,
     current_size: usize,
-    next_sequence: u64,
+    last_sequence: u64,
     bracketed_paste_enabled: bool,
     retained: retained_history::RetainedHistory,
     gap_floor: u64,
@@ -426,19 +438,62 @@ impl BoundedBuffer {
     ) -> Self {
         Self {
             capacity,
-            chunks: VecDeque::new(),
+            log: RawLog::heap(heap_capacity_for_payload(capacity)),
             current_size: 0,
-            next_sequence: 1,
+            last_sequence: 0,
             bracketed_paste_enabled: false,
             retained: retained_history::RetainedHistory::new(budget),
             gap_floor: 0,
         }
     }
 
+    /// Consumes a sequence with no chunk (a resize marker); the next chunk takes the one after.
     pub fn allocate_sequence(&mut self) -> u64 {
-        let sequence = self.next_sequence;
-        self.next_sequence += 1;
+        let sequence = self.log.next_seq();
+        self.log
+            .set_next_seq(sequence + 1)
+            .expect("moving the hub's next sequence forward never fails");
         sequence
+    }
+
+    fn records(&self) -> Records<'_> {
+        self.log
+            .records()
+            .expect("a hub's heap raw log is only ever written by the hub itself")
+    }
+
+    /// Stores one chunk record and evicts the oldest ones past the payload budget.
+    fn append(&mut self, meta: RecordMeta, bytes: &[u8]) -> u64 {
+        match self.log.append(&meta, bytes) {
+            Ok(appended) => {
+                self.current_size = self.current_size - appended.evicted_payload_bytes + bytes.len();
+                self.last_sequence = appended.seq;
+            }
+            Err(RawLogError::RecordTooLarge { .. }) => {
+                // Larger than the whole ring, so far past the budget: like the budget would, keep
+                // nothing, but still consume the chunk's sequence.
+                let sequence = meta.seq.unwrap_or_else(|| self.log.next_seq());
+                self.evict_oldest_while(|_| true);
+                self.log
+                    .set_next_seq(sequence + 1)
+                    .expect("an empty hub ring accepts any next sequence");
+                self.last_sequence = sequence;
+                return sequence;
+            }
+            Err(error) => panic!("hub raw log append failed: {error}"),
+        }
+        let capacity = self.capacity;
+        self.evict_oldest_while(|size| size > capacity);
+        self.last_sequence
+    }
+
+    fn evict_oldest_while(&mut self, over: impl Fn(usize) -> bool) {
+        while over(self.current_size) {
+            match self.log.pop_oldest().expect("the hub owns its ring") {
+                Some(evicted) => self.current_size -= evicted.payload_len,
+                None => break,
+            }
+        }
     }
 
     pub fn push(&mut self, chunk_bytes: impl Into<Bytes>) -> Option<OutputChunk> {
@@ -455,35 +510,30 @@ impl BoundedBuffer {
             return None;
         }
 
-        let sequence = self.allocate_sequence();
+        if let Some(enabled) = scan_dec_mode_2004(&bytes) {
+            self.bracketed_paste_enabled = enabled;
+        }
+        let sequence = self.append(
+            RecordMeta {
+                read_timestamp: metrics_read_unix_micros,
+                ..RecordMeta::default()
+            },
+            &bytes,
+        );
+        self.retained.push(sequence, &bytes);
 
-        // `Bytes::from(Vec)` takes the reader's allocation as is. Every later clone (buffer
-        // retention, sequence broadcast, subscribers) is a refcount bump on that allocation.
-        let chunk = OutputChunk {
+        // The ring keeps its own copy; the chunk handed to the broadcasts is one shared allocation
+        // that every subscriber clones by refcount.
+        Some(OutputChunk {
             sequence,
             bytes,
             metrics_read_unix_micros,
             replay_gap: None,
-        };
-
-        self.current_size += chunk.bytes.len();
-        if let Some(enabled) = scan_dec_mode_2004(&chunk.bytes) {
-            self.bracketed_paste_enabled = enabled;
-        }
-        self.retained.push(sequence, &chunk.bytes);
-        self.chunks.push_back(chunk.clone());
-
-        while self.current_size > self.capacity && !self.chunks.is_empty() {
-            if let Some(front) = self.chunks.pop_front() {
-                self.current_size -= front.bytes.len();
-            }
-        }
-
-        Some(chunk)
+        })
     }
 
     pub fn start_sequence(&self) -> Option<u64> {
-        self.chunks.front().map(|c| c.sequence)
+        self.records().next().map(|record| record.seq)
     }
 
     /// Oldest sequence a *full* replay can reconstruct. Retention outlives the recovery ring,
@@ -501,11 +551,11 @@ impl BoundedBuffer {
     }
 
     pub fn end_sequence(&self) -> Option<u64> {
-        self.chunks.back().map(|c| c.sequence)
+        (!self.log.is_empty()).then_some(self.last_sequence)
     }
 
     pub fn next_sequence(&self) -> u64 {
-        self.next_sequence
+        self.log.next_seq()
     }
 
     pub fn current_size(&self) -> usize {
@@ -520,8 +570,19 @@ impl BoundedBuffer {
         self.capacity
     }
 
-    pub fn chunks(&self) -> &VecDeque<OutputChunk> {
-        &self.chunks
+    /// The retained chunks, copied out of the ring (handover and checkpoint export).
+    pub fn chunks(&self) -> Vec<OutputChunk> {
+        self.records()
+            .map(|record| OutputChunk {
+                sequence: record.seq,
+                bytes: Bytes::copy_from_slice(record.bytes),
+                metrics_read_unix_micros: record.read_timestamp,
+                replay_gap: record.replay_gap.map(|gap| ReplayGap {
+                    requested_after_sequence: gap.requested_after,
+                    available_from_sequence: gap.available_from,
+                }),
+            })
+            .collect()
     }
 
     pub fn from_snapshot(
@@ -531,36 +592,40 @@ impl BoundedBuffer {
         bracketed_paste_enabled: bool,
         retained_state: Option<vt_state::TerminalStatePrelude>,
     ) -> Self {
-        let current_size = chunks.iter().map(|c| c.bytes.len()).sum();
-        let chunks = VecDeque::from(chunks);
+        let mut buffer = Self::new(capacity);
+        buffer.bracketed_paste_enabled = bracketed_paste_enabled;
         // Rebuild retained VT units from the restored ring exactly as the live push path does,
         // so a full-snapshot reconstruction (which replays retained, not the ring) sees history.
-        let mut retained = retained_history::RetainedHistory::new(
-            retained_history::RetentionBudget::from_text_capacity(capacity),
-        );
         for chunk in &chunks {
-            retained.push(chunk.sequence, &chunk.bytes);
+            buffer.retained.push(chunk.sequence, &chunk.bytes);
+            buffer.append(
+                RecordMeta {
+                    seq: Some(chunk.sequence),
+                    read_timestamp: chunk.metrics_read_unix_micros,
+                    replay_gap: chunk.replay_gap.as_ref().map(|gap| SeqGap {
+                        requested_after: gap.requested_after_sequence,
+                        available_from: gap.available_from_sequence,
+                    }),
+                },
+                &chunk.bytes,
+            );
         }
+        buffer
+            .log
+            .set_next_seq(next_sequence)
+            .expect("a validated snapshot's next sequence follows its chunks");
         // Restore last: the exported prelude is authoritative for the predecessor's evicted
         // state, which the surviving ring alone cannot reproduce.
         if let Some(state) = retained_state {
-            retained.restore_state(state);
+            buffer.retained.restore_state(state);
         }
-        Self {
-            capacity,
-            chunks,
-            current_size,
-            next_sequence,
-            bracketed_paste_enabled,
-            retained,
-            gap_floor: 0,
-        }
+        buffer
     }
 
     fn buffer_contains_active_bracketed_paste(&self) -> bool {
         let mut in_buffer = false;
-        for chunk in &self.chunks {
-            if let Some(enabled) = scan_dec_mode_2004(&chunk.bytes) {
+        for record in self.records() {
+            if let Some(enabled) = scan_dec_mode_2004(record.bytes) {
                 in_buffer = enabled;
             }
         }
@@ -574,8 +639,8 @@ impl BoundedBuffer {
         if needs_prefix {
             out.extend_from_slice(b"\x1b[?2004h");
         }
-        for chunk in &self.chunks {
-            out.extend_from_slice(&chunk.bytes);
+        for record in self.records() {
+            out.extend_from_slice(record.bytes);
         }
         out
     }
@@ -650,10 +715,10 @@ impl BoundedBuffer {
                 } else {
                     None
                 }
-            } else if self.next_sequence > 1 || requested > 0 {
+            } else if self.next_sequence() > 1 || requested > 0 {
                 Some(ReplayGap {
                     requested_after_sequence: requested,
-                    available_from_sequence: self.next_sequence,
+                    available_from_sequence: self.next_sequence(),
                 })
             } else {
                 None
@@ -669,10 +734,9 @@ impl BoundedBuffer {
             (items, self.retained.state_prelude())
         } else {
             (
-                self.chunks
-                    .iter()
-                    .filter(|c| full || Some(c.sequence) > after_sequence)
-                    .map(|c| (c.sequence, &*c.bytes))
+                self.records()
+                    .filter(|record| full || Some(record.seq) > after_sequence)
+                    .map(|record| (record.seq, record.bytes))
                     .collect(),
                 if full
                     && self.bracketed_paste_enabled
@@ -891,8 +955,8 @@ impl SessionHub {
     pub fn export_state(&self) -> SessionHubSnapshot {
         SessionHubSnapshot {
             capacity: self.buffer.capacity,
-            chunks: self.buffer.chunks.iter().cloned().collect(),
-            next_sequence: self.buffer.next_sequence,
+            chunks: self.buffer.chunks(),
+            next_sequence: self.buffer.next_sequence(),
             bracketed_paste_enabled: self.buffer.bracketed_paste_enabled,
             resize_ledger: self.resize_ledger.iter().cloned().collect(),
             initial_size: self.initial_size,
@@ -1746,27 +1810,13 @@ impl TerminalOutputHub {
     pub fn publish_gap(&self, session_id: &str) -> Option<OutputChunk> {
         let session_hub = self.sessions.read().get(session_id).cloned()?;
         let mut hub = session_hub.write();
-        let sequence = hub.buffer.allocate_sequence();
+        const GAP_SEAM: &[u8] = b"\r\n\x1b[0m\x1b[33m[Ferryx: output stream gap - some terminal output was missed]\x1b[0m\r\n";
+        let sequence = hub.buffer.push(GAP_SEAM.to_vec())?.sequence;
         let gap = ReplayGap {
             requested_after_sequence: sequence.saturating_sub(1),
             available_from_sequence: sequence + 1,
         };
         hub.buffer.gap_floor = sequence + 1;
-        const GAP_SEAM: &[u8] = b"\r\n\x1b[0m\x1b[33m[Ferryx: output stream gap - some terminal output was missed]\x1b[0m\r\n";
-        hub.buffer.retained.push(sequence, GAP_SEAM);
-        let seam = OutputChunk {
-            sequence,
-            bytes: Bytes::from_static(GAP_SEAM),
-            metrics_read_unix_micros: None,
-            replay_gap: None,
-        };
-        hub.buffer.current_size += seam.bytes.len();
-        hub.buffer.chunks.push_back(seam);
-        while hub.buffer.current_size > hub.buffer.capacity && !hub.buffer.chunks.is_empty() {
-            if let Some(front) = hub.buffer.chunks.pop_front() {
-                hub.buffer.current_size -= front.bytes.len();
-            }
-        }
         if let Some(screen) = hub.screen.as_ref() {
             screen.lock().feed_replay(GAP_SEAM);
         }
@@ -3251,7 +3301,7 @@ mod tests {
     }
 
     #[test]
-    fn the_readers_allocation_is_shared_by_the_ring_and_every_subscriber() {
+    fn the_readers_allocation_is_shared_by_every_subscriber() {
         // Given: a session with a live subscriber.
         let hub = TerminalOutputHub::new(1024);
         let mut rx = hub.register_session("t-share");
@@ -3261,15 +3311,17 @@ mod tests {
         // When: the reader's Vec is published.
         let chunk = hub.publish("t-share", payload).expect("chunk published");
 
-        // Then: the chunk, the retained ring entry and the subscriber's copy all point at the
-        // reader's own allocation: no realloc into a fresh buffer and no per-subscriber copy.
+        // Then: the chunk and subscriber point at the reader's allocation. The RawLog owns
+        // its ring storage, and exporting it reconstructs the same bytes and sequence.
         let received = rx.try_recv().expect("subscriber receives the chunk");
         assert_eq!(chunk.bytes.as_ptr(), reader_allocation);
         assert_eq!(received.bytes.as_ptr(), reader_allocation);
         let session = hub.sessions.read().get("t-share").cloned().expect("session exists");
         let ring = session.read();
-        let retained = ring.buffer.chunks().back().expect("ring holds the chunk");
-        assert_eq!(retained.bytes.as_ptr(), reader_allocation);
+        let exported = ring.buffer.chunks();
+        let retained = exported.last().expect("ring holds the chunk");
+        assert_eq!(retained.bytes, chunk.bytes);
+        assert_eq!(retained.sequence, chunk.sequence);
     }
 
     #[test]
@@ -3829,6 +3881,33 @@ mod tests {
         let attachment = hub.subscribe_machine("ended-machine", None).unwrap().unwrap();
         assert_eq!(attachment.snapshot.value.history, b"final output");
         assert!(hub.session_sequence_range("ended-machine").is_none());
+    }
+
+    #[test]
+    fn a_persisted_after_sequence_from_before_the_raw_log_gets_exactly_the_missing_chunks() {
+        // Given: chunk sequences with a resize marker consuming one, the shape an N-1 GUI persisted.
+        let mut buffer = BoundedBuffer::new(1024);
+        for index in 1..=6u64 {
+            assert_eq!(buffer.push(format!("c{index};").into_bytes()).unwrap().sequence, index);
+        }
+        assert_eq!(buffer.allocate_sequence(), 7);
+        for index in 8..=10u64 {
+            assert_eq!(buffer.push(format!("c{index};").into_bytes()).unwrap().sequence, index);
+        }
+
+        // When / Then: the cursor resumes exactly after the chunk it names.
+        let (bytes, start, end, gap) = buffer.snapshot_after(Some(6));
+        assert_eq!(bytes, b"c8;c9;c10;");
+        assert_eq!((start, end, gap), (Some(8), Some(10), None));
+        let (bytes, start, _, gap) = buffer.snapshot_after(Some(4));
+        assert_eq!(bytes, b"c5;c6;c8;c9;c10;");
+        assert_eq!((start, gap), (Some(5), None));
+        assert_eq!(buffer.next_sequence(), 11);
+
+        let exported = buffer.chunks();
+        let restored = BoundedBuffer::from_snapshot(1024, exported.clone(), 11, false, None);
+        assert_eq!(restored.chunks(), exported);
+        assert_eq!(restored.snapshot_after(Some(6)).0, b"c8;c9;c10;");
     }
 
     #[test]

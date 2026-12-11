@@ -1,6 +1,6 @@
 [package]
 name = "ferryx-remote-helper"
-version = "2026.1209.1"
+version = "2026.1211.1"
 description = "Standalone SSH remote PTY daemon for Ferryx"
 authors = ["Ferryx Contributors"]
 edition = "2021"
@@ -19,6 +19,8 @@ libc = "0.2"
 base64 = "0.22"
 thiserror = "2.0"
 sha2 = "0.10"
+polling = "3.11"
+notify = "8"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.59", default-features = false, features = [
@@ -27,6 +29,7 @@ windows-sys = { version = "0.59", default-features = false, features = [
     "Win32_System_IO",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
+    "Win32_System_Threading",
 ] }
 
 [dev-dependencies]

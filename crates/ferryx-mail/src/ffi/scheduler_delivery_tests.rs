@@ -321,9 +321,22 @@ fn review_scheduler_expired_oauth_records_failure_without_killing_task() {
     let outcome = rt.block_on(async { tokio::spawn(async move { run(&ctx, NOW).await }).await });
     assert!(outcome.is_ok(), "expired OAuth panicked the scheduler task: {outcome:?}");
     outcome.unwrap().unwrap();
+    // An OAuth refresh failure happens before anything was sent: the row goes back to the
+    // queue with a backoff instead of failing for good.
     let state = f.state("expired");
-    assert_eq!(state.0, "failed");
+    assert_eq!(state.0, "pending");
+    assert_eq!(state.1, 1);
     assert!(state.2.is_some());
+    let next: String = f
+        .ctx()
+        .pool
+        .get()
+        .unwrap()
+        .query_row("SELECT scheduled_at FROM send_later WHERE id='expired'", [], |r| r.get(0))
+        .unwrap();
+    let next = chrono::DateTime::parse_from_rfc3339(&next).unwrap();
+    let now = chrono::DateTime::parse_from_rfc3339(NOW).unwrap();
+    assert_eq!((next - now).num_seconds(), RETRY_BASE_SECS);
 }
 
 #[test]
@@ -353,4 +366,303 @@ fn scheduler_atomic_claim() {
     assert_eq!(f.state("due"), ("sending".into(), 1, None));
     assert_eq!(f.state("future"), ("pending".into(), 0, None));
     assert_eq!(f.state("invalid"), ("pending".into(), 0, None));
+}
+
+fn clock() -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::parse_from_rfc3339(NOW)
+        .unwrap()
+        .with_timezone(&chrono::Utc)
+}
+
+fn set_status(f: &Fixture, id: &str, status: &str) {
+    f.ctx()
+        .pool
+        .get()
+        .unwrap()
+        .execute(
+            "UPDATE send_later SET status=?2 WHERE id=?1",
+            params![id, status],
+        )
+        .unwrap();
+}
+
+#[test]
+fn presend_errors_retry_and_everything_else_does_not() {
+    use ferryx_mail_core::error::AppError;
+    let retry = |e: MailFfiError| matches!(outcome_of(Err(e)), Outcome::Retry(_));
+    assert!(retry(MailFfiError::Core(AppError::Network("refused".into()))));
+    assert!(retry(MailFfiError::Core(AppError::Auth("535".into()))));
+    assert!(retry(MailFfiError::OAuth2Refresh("request: timeout".into())));
+    assert!(retry(MailFfiError::MissingCredentials("acc1".into())));
+    assert!(matches!(
+        outcome_of(Err(MailFfiError::Core(AppError::Validation("554".into())))),
+        Outcome::Failed(_)
+    ));
+    assert!(matches!(
+        outcome_of(Err(MailFfiError::CredentialDecrypt("tag".into()))),
+        Outcome::Failed(_)
+    ));
+    assert!(matches!(
+        outcome_of(Err(MailFfiError::Core(AppError::DeliveryUncertain("eof".into())))),
+        Outcome::Uncertain(_)
+    ));
+    assert_eq!(outcome_of(Ok(())), Outcome::Sent);
+}
+
+#[test]
+fn backoff_doubles_and_is_capped() {
+    assert_eq!(backoff_secs(1), RETRY_BASE_SECS);
+    assert_eq!(backoff_secs(2), RETRY_BASE_SECS * 2);
+    assert_eq!(backoff_secs(3), RETRY_BASE_SECS * 4);
+    assert_eq!(backoff_secs(40), RETRY_MAX_SECS);
+    assert_eq!(backoff_secs(0), RETRY_BASE_SECS);
+}
+
+#[test]
+fn presend_failures_go_back_to_pending_until_the_cap() {
+    let f = Fixture::new();
+    f.seed("due", NOW);
+    let conn = f.ctx().pool.get().unwrap();
+    let mut now = clock();
+    for attempt in 1..MAX_PRESEND_ATTEMPTS {
+        assert_eq!(claim(&conn, &now.to_rfc3339()).unwrap().as_deref(), Some("due"));
+        let row = record(&conn, "due", &Outcome::Retry("Network error: refused".into()), now)
+            .unwrap();
+        assert_eq!(row, Some(("pending".to_string(), "acc1".to_string())));
+        let (status, count, error, at): (String, i64, Option<String>, String) = conn
+            .query_row(
+                "SELECT status,retry_count,last_error,scheduled_at FROM send_later WHERE id='due'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!((status.as_str(), count), ("pending", attempt));
+        assert_eq!(error.as_deref(), Some("Network error: refused"));
+        let at = chrono::DateTime::parse_from_rfc3339(&at).unwrap();
+        assert_eq!((at.with_timezone(&chrono::Utc) - now).num_seconds(), backoff_secs(attempt));
+        // Not due before the backoff has passed.
+        assert!(claim(&conn, &now.to_rfc3339()).unwrap().is_none());
+        now = at.with_timezone(&chrono::Utc);
+    }
+    assert!(claim(&conn, &now.to_rfc3339()).unwrap().is_some());
+    let row = record(&conn, "due", &Outcome::Retry("Network error: refused".into()), now).unwrap();
+    assert_eq!(row, Some(("failed".to_string(), "acc1".to_string())));
+    drop(conn);
+    let state = f.state("due");
+    assert_eq!(state.0, "failed");
+    assert_eq!(state.1, MAX_PRESEND_ATTEMPTS);
+    assert!(state.2.unwrap().contains("gave up"));
+}
+
+#[test]
+fn an_outcome_for_a_row_that_is_no_longer_sending_is_dropped() {
+    let f = Fixture::new();
+    f.seed("gone", NOW);
+    set_status(&f, "gone", "cancelled");
+    let conn = f.ctx().pool.get().unwrap();
+    assert_eq!(record(&conn, "gone", &Outcome::Sent, clock()).unwrap(), None);
+    assert_eq!(
+        record(&conn, "gone", &Outcome::Retry("x".into()), clock()).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn the_list_shows_rows_that_need_attention_and_marks_stuck_ones() {
+    let f = Fixture::new();
+    for (id, status) in [
+        ("p", "pending"),
+        ("live-list", "sending"),
+        ("stuck", "sending"),
+        ("f", "failed"),
+        ("u", "uncertain"),
+        ("s", "sent"),
+        ("c", "cancelled"),
+    ] {
+        f.seed(id, NOW);
+        set_status(&f, id, status);
+    }
+    in_flight().insert("live-list".to_string());
+    let conn = f.ctx().pool.get().unwrap();
+    let rows = crate::ffi::organize_api::list_scheduled_sends(&conn, Some("acc1")).unwrap();
+    in_flight().remove("live-list");
+    let mut seen: Vec<_> = rows
+        .iter()
+        .map(|r| (r.id.as_str(), r.status.as_str(), r.stuck))
+        .collect();
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            ("f", "failed", false),
+            ("live-list", "sending", false),
+            ("p", "pending", false),
+            ("stuck", "sending", true),
+            ("u", "uncertain", false),
+        ]
+    );
+    assert!(crate::ffi::organize_api::list_scheduled_sends(&conn, Some("acc2"))
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        crate::ffi::organize_api::list_scheduled_sends(&conn, None).unwrap().len(),
+        5
+    );
+}
+
+#[test]
+fn cancel_and_retry_respect_a_live_attempt() {
+    use crate::ffi::organize_api::{cancel_scheduled_send, retry_scheduled_send};
+    let f = Fixture::new();
+    for (id, status) in [
+        ("p", "pending"),
+        ("live-cancel", "sending"),
+        ("stuck", "sending"),
+        ("f", "failed"),
+        ("u", "uncertain"),
+        ("s", "sent"),
+    ] {
+        f.seed(id, "2026-09-05T13:00:00Z");
+        set_status(&f, id, status);
+    }
+    in_flight().insert("live-cancel".to_string());
+    let conn = f.ctx().pool.get().unwrap();
+
+    let live = cancel_scheduled_send(&conn, "live-cancel").unwrap();
+    assert!(!live.changed);
+    assert_eq!(live.status.as_deref(), Some("sending"));
+    assert!(!retry_scheduled_send(&conn, "live-cancel", clock()).unwrap().changed);
+    in_flight().remove("live-cancel");
+
+    assert!(!retry_scheduled_send(&conn, "p", clock()).unwrap().changed);
+    assert!(!retry_scheduled_send(&conn, "s", clock()).unwrap().changed);
+    assert!(!cancel_scheduled_send(&conn, "s").unwrap().changed);
+    assert_eq!(cancel_scheduled_send(&conn, "missing").unwrap().status, None);
+
+    conn.execute("UPDATE send_later SET retry_count=5, last_error='boom' WHERE id IN ('f','u','stuck')", [])
+        .unwrap();
+    for id in ["f", "u", "stuck"] {
+        let change = retry_scheduled_send(&conn, id, clock()).unwrap();
+        assert!(change.changed, "{id}");
+        assert_eq!(change.status.as_deref(), Some("pending"));
+    }
+    drop(conn);
+    assert_eq!(f.state("f"), ("pending".into(), 0, None));
+
+    let conn = f.ctx().pool.get().unwrap();
+    let cancelled = cancel_scheduled_send(&conn, "p").unwrap();
+    assert!(cancelled.changed);
+    assert_eq!(cancelled.cancelled, Some(true));
+    assert_eq!(cancelled.status.as_deref(), Some("cancelled"));
+    // Retried rows are due now and claimable again.
+    assert!(claim(&conn, NOW).unwrap().is_some());
+}
+
+#[test]
+fn snooze_and_reminder_wake_ups_clear_due_rows_only() {
+    let f = Fixture::new();
+    f.ctx()
+        .pool
+        .get()
+        .unwrap()
+        .execute_batch(
+            "UPDATE emails SET snoozed_until='2026-09-05T11:00:00Z', reminder_at='2026-09-05T13:00:00Z' WHERE id='em1';
+             UPDATE emails SET snoozed_until='2026-09-05T13:00:00Z', reminder_at='2026-09-05T11:59:59Z' WHERE id='em2';",
+        )
+        .unwrap();
+    f.tick();
+    let conn = f.ctx().pool.get().unwrap();
+    let row = |id: &str| -> (Option<String>, Option<String>) {
+        conn.query_row(
+            "SELECT snoozed_until, reminder_at FROM emails WHERE id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(row("em1"), (None, Some("2026-09-05T13:00:00Z".into())));
+    assert_eq!(row("em2"), (Some("2026-09-05T13:00:00Z".into()), None));
+}
+
+#[test]
+fn scheduler_event_payload_names_the_item() {
+    let payload: serde_json::Value = serde_json::from_str(
+        &crate::ffi::organize_api::scheduler_event_payload("item", Some("em1"), None),
+    )
+    .unwrap();
+    assert_eq!(
+        payload,
+        serde_json::json!({"itemId": "item", "emailId": "em1", "error": null})
+    );
+}
+
+#[test]
+fn scheduler_start_is_one_loop_and_a_ui_stop_cannot_end_the_daemon_loop() {
+    use crate::ffi::organize_api::{ensure_scheduler, start_scheduler, stop_scheduler};
+    let f = Fixture::new();
+    let ctx = crate::test_support::ctx_arc(f.ctx().pool.clone());
+    let first = ensure_scheduler(std::sync::Arc::clone(&ctx), false).unwrap();
+    let again = ensure_scheduler(std::sync::Arc::clone(&ctx), false).unwrap();
+    // Another test of this binary may already have spawned the loop; either way a second
+    // start never adds one.
+    assert!(!again, "a second start must not spawn another loop (first spawned: {first})");
+    assert!(!start_scheduler(std::sync::Arc::clone(&ctx)));
+    assert!(!stop_scheduler(), "a UI stop must not end the daemon-owned loop");
+    assert!(!ensure_scheduler(ctx, false).unwrap());
+}
+
+/// Contract C5: the UI's undo-send hands a short-delay send to `ScheduleSend` and takes it
+/// back with `CancelScheduledSend`.
+#[test]
+fn undo_send_schedule_is_short_and_cancellable() {
+    let _guard = crate::test_support::global_ctx_guard();
+    let f = Fixture::new();
+    crate::state::set_ctx(crate::test_support::ctx_arc(f.ctx().pool.clone())).unwrap();
+    let rt = crate::runtime::runtime().unwrap();
+    // acc2 has no usable token, so the immediate attempt of a due send fails before any
+    // network I/O.
+    let request = |account: &str, at: chrono::DateTime<chrono::Utc>| {
+        serde_json::json!([serde_json::json!({
+            "account_id": account,
+            "to": ["to@example.test"],
+            "subject": "undo me",
+            "body_text": "text",
+            "scheduled_at": at.to_rfc3339(),
+        })
+        .to_string()])
+    };
+    let now = chrono::Utc::now();
+    let scheduled = rt.block_on(crate::dispatch::dispatch(
+        "ScheduleSend",
+        request("acc1", now + chrono::Duration::seconds(30)),
+    ));
+    let late_but_close = rt.block_on(crate::dispatch::dispatch(
+        "ScheduleSend",
+        request("acc2", now - chrono::Duration::seconds(1)),
+    ));
+    let too_old = rt.block_on(crate::dispatch::dispatch(
+        "ScheduleSend",
+        request("acc2", now - chrono::Duration::seconds(120)),
+    ));
+    let scheduled = scheduled.unwrap();
+    let id = scheduled["id"].as_str().unwrap().to_string();
+    assert_eq!(scheduled["status"], "pending");
+    assert_eq!(scheduled["stuck"], false);
+    let cancelled = rt
+        .block_on(crate::dispatch::dispatch("CancelScheduledSend", serde_json::json!([id])))
+        .unwrap();
+    let listed = rt
+        .block_on(crate::dispatch::dispatch("ListScheduledSends", serde_json::json!(["acc1"])))
+        .unwrap();
+    crate::state::clear_ctx_for_test();
+    assert_eq!(cancelled["changed"], true);
+    assert_eq!(cancelled["cancelled"], true);
+    assert_eq!(cancelled["status"], "cancelled");
+    assert!(listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|item| item["id"].as_str() != Some(id.as_str())));
+    assert!(late_but_close.is_ok(), "a moment-late undo send is due now: {late_but_close:?}");
+    assert!(too_old.is_err());
 }

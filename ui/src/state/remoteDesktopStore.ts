@@ -56,6 +56,12 @@ export type RemoteDesktopStore = {
   /** Attaches a canvas to the session's frame channel; frames fan out to every subscriber. */
   subscribeFrames: (hostId: string, handler: RemoteDesktopFrameHandler) => () => void;
   sendInput: (hostId: string, event: RdInputEvent) => void;
+  /** Queues a one-shot fullscreen request for `hostId` and notifies mounted subscribers. */
+  requestFullscreen: (hostId: string) => void;
+  /** Consumes and returns whether `hostId` has a queued fullscreen request. */
+  consumeFullscreenRequest: (hostId: string) => boolean;
+  /** Subscribes to `requestFullscreen` notifications and returns an unsubscribe closure. */
+  subscribeFullscreenRequests: (listener: (hostId: string) => void) => () => void;
   reset: () => void;
 };
 
@@ -106,6 +112,8 @@ export function createRemoteDesktopStore(
   let state: RemoteDesktopState = INITIAL_STATE;
   const listeners = new Set<(state: RemoteDesktopState) => void>();
   const records = new Map<string, SessionRecord>();
+  const pendingFullscreen = new Set<string>();
+  const fullscreenListeners = new Set<(hostId: string) => void>();
 
   function notify(): void {
     for (const listener of listeners) listener(state);
@@ -148,7 +156,10 @@ export function createRemoteDesktopStore(
   function handleFrame(hostId: string, record: SessionRecord, attempt: number, message: RdFrameMessage): void {
     if (!isCurrent(hostId, record, attempt)) return;
     if (message.kind === "status") {
-      if (message.state === "ended") closeSender(record);
+      if (message.state === "ended") {
+        closeSender(record);
+        pendingFullscreen.delete(hostId);
+      }
       const ready = record.snapshot.rdSessionId !== null;
       patchSession(hostId, {
         // Input needs a live session id, so "connected" on the wire only counts once it resolved.
@@ -231,6 +242,7 @@ export function createRemoteDesktopStore(
   }
 
   function disconnect(hostId: string): Promise<void> {
+    pendingFullscreen.delete(hostId);
     const record = records.get(hostId);
     if (!record) return Promise.resolve();
     record.attempt += 1;
@@ -262,6 +274,22 @@ export function createRemoteDesktopStore(
     records.get(hostId)?.sender?.push(event);
   }
 
+  function requestFullscreen(hostId: string): void {
+    pendingFullscreen.add(hostId);
+    for (const listener of [...fullscreenListeners]) listener(hostId);
+  }
+
+  function consumeFullscreenRequest(hostId: string): boolean {
+    return pendingFullscreen.delete(hostId);
+  }
+
+  function subscribeFullscreenRequests(listener: (hostId: string) => void): () => void {
+    fullscreenListeners.add(listener);
+    return () => {
+      fullscreenListeners.delete(listener);
+    };
+  }
+
   function reset(): void {
     for (const record of records.values()) {
       record.attempt += 1;
@@ -276,6 +304,8 @@ export function createRemoteDesktopStore(
       }
     }
     records.clear();
+    pendingFullscreen.clear();
+    fullscreenListeners.clear();
     state = INITIAL_STATE;
     notify();
   }
@@ -294,6 +324,9 @@ export function createRemoteDesktopStore(
     getSession: (hostId) => state.sessions[hostId] ?? null,
     subscribeFrames,
     sendInput,
+    requestFullscreen,
+    consumeFullscreenRequest,
+    subscribeFullscreenRequests,
     reset,
   };
 }

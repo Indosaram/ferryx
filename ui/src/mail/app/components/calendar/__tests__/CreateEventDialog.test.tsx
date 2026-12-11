@@ -9,6 +9,9 @@ vi.mock("react-i18next", () => ({
     t: (key: string) => {
       if (key === "common.save") return "Save";
       if (key === "common.cancel") return "Cancel";
+      if (key === "calendar.dialog.category") return "Category";
+      if (key === "calendar.dialog.travelTime") return "Travel Time (minutes)";
+      if (key === "calendar.dialog.eventType") return "Event Type";
       return key;
     },
   }),

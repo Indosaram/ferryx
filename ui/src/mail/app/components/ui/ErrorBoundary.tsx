@@ -1,4 +1,5 @@
 import { Component, createRef, type ErrorInfo, type ReactNode } from "react";
+import i18next from "i18next";
 
 export interface ErrorBoundaryProps {
   children: ReactNode;
@@ -58,10 +59,10 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
                 </svg>
               </div>
               <h1 id="app-error-title" className="text-xl font-semibold text-foreground mb-2">
-                Something went wrong
+                {i18next.t("errorBoundary.title")}
               </h1>
               <p className="text-sm text-muted-foreground mb-4">
-                An unexpected error occurred. Please try reloading the application.
+                {i18next.t("errorBoundary.description")}
               </p>
               {this.state.error && (
                 <div className="mb-6 p-3 rounded-md bg-muted border border-border text-left overflow-auto">
@@ -76,7 +77,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
               onClick={this.handleReload}
               className="inline-flex items-center justify-center rounded-md text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 bg-primary text-primary-foreground shadow hover:bg-primary/90 h-9 px-4 py-2"
             >
-              Reload
+              {i18next.t("errorBoundary.reload")}
             </button>
           </div>
         </main>

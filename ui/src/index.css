@@ -474,6 +474,24 @@ html.platform-macos [data-testid="remote-desktop-pane"][data-rd-native="true"] {
   background: transparent !important;
 }
 
+/* Keep each fullscreen / backdrop pseudo-selector separate so WebKit/Chromium ignore only unsupported ones. */
+html.platform-macos [data-testid="remote-desktop-pane"][data-rd-native="true"]:fullscreen {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+html.platform-macos [data-testid="remote-desktop-pane"][data-rd-native="true"]::backdrop {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+html.platform-macos [data-testid="remote-desktop-pane"][data-rd-native="true"]:-webkit-full-screen {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+html.platform-macos [data-testid="remote-desktop-pane"][data-rd-native="true"]:-webkit-full-screen::backdrop {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+
 html.platform-macos [data-testid="native-terminal-pane"][data-native-terminal-presented="false"] {
   background: var(--terminal) !important;
   background-color: var(--terminal) !important;
@@ -638,4 +656,19 @@ html.platform-macos [data-testid="remote-desktop-pane"][data-rd-native="true"][d
   .work-shimmer-text {
     animation: work-pulse 1.6s ease-in-out infinite;
   }
+}
+
+/* A minimized or hidden window must not keep the web content process compositing endless
+   spinners and pulses; `installPageHiddenAttribute` sets the attribute (lib/pageVisibility.ts). */
+:root[data-page-hidden] :is(
+  .animate-spin,
+  .animate-pulse,
+  .animate-ping,
+  .animate-bounce,
+  .work-shimmer-text,
+  .maho-now-playing__notes,
+  .maho-agent-banner__dot,
+  [class*="_infinite]"]
+) {
+  animation-play-state: paused !important;
 }

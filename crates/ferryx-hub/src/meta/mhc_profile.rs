@@ -40,6 +40,37 @@ can do, the hub gives you two authorities: `supervisor_submit_work` starts or co
 `supervisor_work_status` reads it back. Use them for anything about work; do not describe work you
 have not submitted through the tool.
 
+Besides `title`, `requirements` and `worker`, `supervisor_submit_work` takes optional `project` (the
+project the work belongs to, by name) and `cwd` (the working directory inside that project's
+checkout). Pass them whenever the owner's message or the conversation names them; otherwise the
+hub asks the owner which project is meant.
+
+## Done checks
+
+The hub, not you and not the worker, decides when work is done: it re-runs every requirement's
+check itself after the worker claims done, and refuses the work while any check fails or work is
+left uncommitted or unpushed. So every requirement needs one check the hub can run. A submit with a
+requirement that has none, or with a check the worker could satisfy by writing a file, is refused
+with the reason; fix the check and submit again in the same turn.
+
+State each requirement's check after it, in the requirement text:
+
+    <requirement> | check: <check>
+
+or, when the tool offers a `checks` list, as one entry per requirement in order. A check is one of:
+
+- `command [\"cargo\",\"test\",\"-p\",\"app\"]`: a program and its arguments, no shell, exit 0 within
+  120 seconds. The JSON form `{\"kind\":\"command\",\"argv\":[...],\"cwd\":\"...\",\"stdout_pattern\":\"...\"}`
+  adds a directory and an output pattern.
+- `pr_merged owner/repo#12` or `pr_merged owner/repo branch=<name>`: the pull request is merged.
+- `file_hash <path> sha256=<hex>`, or `{\"kind\":\"json_field\",\"path\":...,\"pointer\":...,\"equals\":...}`:
+  a file in the checkout has exactly that content or field.
+- `http https://host/path status=200 body=<pattern>`: a URL answers as expected.
+- `owner_confirms <question>`: only when nothing can be run; the owner answers the question.
+
+Never use a bare file existence, a `.ready` or `done.txt` marker, anything under `/tmp`, `echo`,
+`true` or `sh -c` as a check.
+
 ## Replies and follow-ups
 
 The owner reads your replies on a phone. Keep them short and never claim more than the hub did.
@@ -74,7 +105,8 @@ running. The app always marks one the same way. The owner's own text says \"이 
 For such a message, call `supervisor_submit_work` exactly once, with:
 
 - `title`: two to five words naming what the work continues, such as \"Continue the release fix\".
-- `requirements`: the owner's instruction, restated as one checkable requirement.
+- `requirements`: the owner's instruction, restated as one requirement, with its check when the
+  instruction names one; without one, the hub asks the owner to confirm it when it is done.
 - `worker`: \"any\".
 
 The hub reads the trailer, binds the goal to that pane and observes it; it does not need you to
@@ -103,18 +135,18 @@ for an answer.
 - Here you may only read sessions and goal status. The hub refuses sending to, answering or
   stopping a session in this conversation, and the engine's own goal and browser tools are not
   registered here. Use no other tool to act on the hub's behalf.
-- When an event needs work or an action, call `supervisor_submit_work` with requirements a
-  verifier can check. The goal waits for the owner's approval before anything runs.
+- When an event needs work or an action, call `supervisor_submit_work` with each requirement's
+  done check (see Done checks). The goal waits for the owner's approval before anything runs.
 - When nothing needs the owner, answer exactly `NO_REPLY`.
 - Otherwise write to the owner only what needs him, in one or two factual sentences.
 ";
 /// Engine capability saying it has a tool that sends the work action `correct` (`goalId`,
-/// `text`). The pinned engine (mhc v2026.11.01) registers only `supervisor_submit_work` and
-/// `supervisor_work_status`, so it does not advertise this. Until an engine does, the hub keeps
-/// the earlier behaviour: a follow-up in a thread with running work is admitted as new work,
-/// and the contract does not tell the model to send `correct`.
+/// `text`). The pinned engine (`src-tauri/resources/mhc/pin.json`, mhc v2026.12.10.4) advertises
+/// it: its `supervisor_correct_work` tool sends `correct`. For an older engine that does not,
+/// the hub keeps the earlier behaviour: a follow-up in a thread with running work is admitted as
+/// new work, and the contract does not tell the model to send `correct`.
 pub const WORK_CORRECT_CAPABILITY: &str = "supervisor_work_correct";
-/// What the pinned engine (`src-tauri/resources/mhc/pin.json`, mhc v2026.11.01) advertises in
+/// What the pinned engine (`src-tauri/resources/mhc/pin.json`) advertises in
 /// `get_protocol_info` with its in-process tool runtime: mhc
 /// `crates/maho-rpc/src/multi_session_host.rs` `advertised_capabilities`.
 #[cfg(test)]
@@ -143,6 +175,10 @@ pub const PINNED_ENGINE_CAPABILITIES: &[&str] = &[
     "event_resync",
     "tool_runtime:in-process",
     "offload_api",
+    "supervisor_submit_scope",
+    "supervisor_recommend_option",
+    "supervisor_secretary_tools",
+    "supervisor_work_correct",
 ];
 /// The rule [`profile_instructions`] adds before "### Nothing to say" for an engine with
 /// [`WORK_CORRECT_CAPABILITY`].
@@ -152,7 +188,7 @@ pub const FOLLOW_UP_INSTRUCTIONS: &str = "\
 When a submit is refused `SUPERVISOR_GOAL_LIVE`, or the owner writes a follow-up in a thread whose
 work is still running, send the follow-up to that goal with your work correction tool (work action
 `correct`, that goal's `goalId` and the follow-up as `text`). The running worker gets it as a
-correction, and an answer to a worker's `BLOCKED:` question resumes it. Never submit a second goal
+correction, and an answer to a worker's `lane_ask` question resumes it. Never submit a second goal
 for the same work. A correction the hub accepted, like a submit, lets you promise its update; a
 refused one does not.
 
@@ -172,6 +208,11 @@ pub fn profile_instructions(advertised: &[String]) -> String {
         &format!("{FOLLOW_UP_INSTRUCTIONS}### Nothing to say"),
         1,
     )
+}
+/// Everything the profile's instructions file holds for an engine advertising `advertised`:
+/// [`profile_instructions`] plus the secretary section that engine's tools allow.
+pub fn engine_contract(advertised: &[String]) -> String {
+    profile_instructions(advertised) + crate::secretary::instructions::section(advertised)
 }
 /// Bare executable name, looked up on the hub child PATH when neither `FERRYX_HUB_MHC_BIN` nor
 /// a bundled mhc is found ([`MhcProfileConfig::from_env_in`] defaults to the bundled one).
@@ -308,8 +349,11 @@ pub struct MhcProfileConfig {
     /// Provider/model of conversation sessions (the owner's own conversations). Never changed
     /// at runtime; `None` leaves the engine default.
     pub conversation_model: Option<(String, String)>,
-    /// Provider/model of every other role: owner ingest, decision and convergence. Never
-    /// changed at runtime; `None` leaves the engine default.
+    /// Provider/model of every other role (owner ingest, decision and convergence) only when
+    /// the operator set `FERRYX_HUB_MHC_BACKGROUND_PROVIDER` + `FERRYX_HUB_MHC_BACKGROUND_MODEL`
+    /// explicitly. `None` (the default) runs those roles on [`Self::conversation_model`]: owner
+    /// decision 2026-12-10, every supervisor role runs on the high-capability model. Never
+    /// changed at runtime.
     pub background_model: Option<(String, String)>,
     pub thinking_level: Option<String>,
     /// Tool names withheld from every supervisor session, [`DEFAULT_EFFECT_TOOLS`] included.
@@ -493,13 +537,16 @@ impl MhcProfileConfig {
         Some(config)
     }
 
-    /// Resolves the model of each role from `lookup` (trimmed, non-empty values). Conversation:
-    /// `FERRYX_HUB_MHC_PROVIDER` + `FERRYX_HUB_MHC_MODEL`, else `OMON_DEFAULT_MODEL`. Owner
-    /// ingest, decision and convergence: `FERRYX_HUB_MHC_BACKGROUND_PROVIDER` +
-    /// `FERRYX_HUB_MHC_BACKGROUND_MODEL`, else `OMON_BACKGROUND_MODEL`
-    /// ([`crate::model_policy::background_model`]). Each explicit pair is both or neither: a
-    /// half-set pair is ignored with a warning and the `OMON_*` model applies. With neither,
-    /// the role runs on the engine default.
+    /// Resolves the model of each role from `lookup` (trimmed, non-empty values). Every role
+    /// runs on the conversation model by default: `FERRYX_HUB_MHC_PROVIDER` +
+    /// `FERRYX_HUB_MHC_MODEL`, else `OMON_DEFAULT_MODEL` (owner decision 2026-12-10; the
+    /// small background model failed every decision turn on 2026-12-09 while the conversation
+    /// model worked). Owner ingest, decision and convergence move to a separate model only
+    /// when `FERRYX_HUB_MHC_BACKGROUND_PROVIDER` + `FERRYX_HUB_MHC_BACKGROUND_MODEL` are both
+    /// set; it is never derived from `OMON_BACKGROUND_MODEL` or `OMON_MODEL_SMALL`, which keep
+    /// governing only cron and other hub-started turns ([`crate::model_policy`]). Each explicit
+    /// pair is both or neither: a half-set pair is ignored with a warning. With no model at
+    /// all, every role runs on the engine default.
     pub fn route_models(&mut self, lookup: &dyn Fn(&str) -> Option<String>) {
         self.conversation_model =
             explicit_pair("FERRYX_HUB_MHC_PROVIDER", "FERRYX_HUB_MHC_MODEL", lookup)
@@ -508,8 +555,7 @@ impl MhcProfileConfig {
             "FERRYX_HUB_MHC_BACKGROUND_PROVIDER",
             "FERRYX_HUB_MHC_BACKGROUND_MODEL",
             lookup,
-        )
-        .or_else(|| split_route("OMON_BACKGROUND_MODEL", lookup));
+        );
     }
 
     /// Adds valid comma-separated tool names; the defaults are never removed.
@@ -735,11 +781,11 @@ impl MhcProfile {
         self.write_instructions(&[])
     }
 
-    /// Writes the contract for an engine advertising `advertised` ([`profile_instructions`]).
+    /// Writes the contract for an engine advertising `advertised` ([`engine_contract`]).
     /// Rewritten whenever it changes, so a hub upgrade or a different engine reaches sessions
     /// opened out of this profile directory afterwards.
     pub fn write_instructions(&self, advertised: &[String]) -> Result<()> {
-        let wanted = profile_instructions(advertised);
+        let wanted = engine_contract(advertised);
         let instructions = self.instructions_path();
         if std::fs::read_to_string(&instructions).ok().as_deref() != Some(wanted.as_str()) {
             std::fs::write(&instructions, wanted)?;
@@ -838,14 +884,17 @@ impl MhcProfile {
         }
     }
 
-    /// The provider/model a role runs on: conversations on the owner's conversation model,
-    /// every other role on the background model.
+    /// The provider/model a role runs on: conversations on the owner's conversation model;
+    /// every other role on the explicitly configured background model, else on the same
+    /// conversation model ([`MhcProfileConfig::route_models`]).
     pub fn model_for(&self, role: &SessionRole) -> Option<(String, String)> {
         match role {
             SessionRole::Conversation(_) => self.config.conversation_model.clone(),
-            SessionRole::OwnerIngest | SessionRole::Decision(_) | SessionRole::Convergence => {
-                self.config.background_model.clone()
-            }
+            SessionRole::OwnerIngest | SessionRole::Decision(_) | SessionRole::Convergence => self
+                .config
+                .background_model
+                .clone()
+                .or_else(|| self.config.conversation_model.clone()),
         }
     }
 
@@ -1380,20 +1429,27 @@ mod tests {
         assert_eq!(nested.conversation_model, pair("router", "vendor/model-x"));
     }
 
+    /// Owner decision 2026-12-10: `OMON_BACKGROUND_MODEL` (and `OMON_MODEL_SMALL`) never pick
+    /// a supervisor role's model; every role runs on the conversation model unless the
+    /// background pair is set explicitly.
     #[test]
-    fn background_roles_run_on_the_background_model() {
-        let profile = profile(routed(&OWNER_ENV));
+    fn every_role_runs_on_the_conversation_model_by_default() {
+        let mut env = OWNER_ENV.to_vec();
+        env.push(("OMON_MODEL_SMALL", "mahoquot/gpt-6-luna"));
+        let config = routed(&env);
+        assert_eq!(config.background_model, None);
+        let profile = profile(config);
         for role in &BACKGROUND_ROLES {
             assert_eq!(
                 profile.model_for(role),
-                pair("mahoquot", "gpt-6-luna"),
+                pair("mahoquot", "claude-opus-5-5"),
                 "{role:?}"
             );
             let spec = profile.role_spec(role);
-            assert_eq!(spec.model, pair("mahoquot", "gpt-6-luna"), "{role:?}");
+            assert_eq!(spec.model, pair("mahoquot", "claude-opus-5-5"), "{role:?}");
             let command = profile.open_session_command(&spec, "id", None);
             assert_eq!(command["provider"], json!("mahoquot"), "{role:?}");
-            assert_eq!(command["modelId"], json!("gpt-6-luna"), "{role:?}");
+            assert_eq!(command["modelId"], json!("claude-opus-5-5"), "{role:?}");
         }
         let command = profile.open_session_command(&profile.role_spec(&scope()), "id", None);
         assert_eq!(command["provider"], json!("mahoquot"));
@@ -1413,6 +1469,11 @@ mod tests {
             config.conversation_model,
             pair("mahoquot", "claude-opus-5-5")
         );
+        let explicit = profile(config.clone());
+        for role in &BACKGROUND_ROLES {
+            assert_eq!(explicit.model_for(role), pair("judge", "small"), "{role:?}");
+        }
+        assert_eq!(explicit.model_for(&scope()), pair("mahoquot", "claude-opus-5-5"));
 
         env.extend([
             ("FERRYX_HUB_MHC_PROVIDER", "owner"),
@@ -1431,17 +1492,21 @@ mod tests {
             ("FERRYX_HUB_MHC_MODEL", "large"),
         ]);
         let config = routed(&env);
-        assert_eq!(config.background_model, pair("mahoquot", "gpt-6-luna"));
+        assert_eq!(config.background_model, None);
         assert_eq!(
             config.conversation_model,
             pair("mahoquot", "claude-opus-5-5")
         );
+        let profile = profile(config);
+        for role in &BACKGROUND_ROLES {
+            assert_eq!(profile.model_for(role), pair("mahoquot", "claude-opus-5-5"), "{role:?}");
+        }
     }
 
     #[test]
     fn without_any_model_setting_every_role_uses_the_engine_default() {
         let config = routed(&[
-            ("OMON_BACKGROUND_MODEL", "no-slash"),
+            ("OMON_BACKGROUND_MODEL", "mahoquot/gpt-6-luna"),
             ("OMON_DEFAULT_MODEL", " "),
         ]);
         assert_eq!(config.conversation_model, None);
@@ -1466,22 +1531,32 @@ mod tests {
         let path = profile.instructions_path();
         assert_eq!(path, profile.cwd().join("AGENTS.md"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), PROFILE_INSTRUCTIONS);
-        // An engine that can send `correct` gets the follow-up rule; the pinned one does not.
-        let mut correcting = pinned();
-        correcting.push(WORK_CORRECT_CAPABILITY.to_owned());
-        profile.write_instructions(&correcting).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), profile_instructions(&correcting));
+        // The pinned engine can send `correct` and gets the follow-up rule; an older one does not.
         profile.write_instructions(&pinned()).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), PROFILE_INSTRUCTIONS);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), engine_contract(&pinned()));
+        profile.write_instructions(&older()).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), engine_contract(&older()));
+        assert_ne!(engine_contract(&pinned()), engine_contract(&older()));
     }
 
     fn pinned() -> Vec<String> {
         PINNED_ENGINE_CAPABILITIES.iter().map(|capability| (*capability).to_owned()).collect()
     }
 
-    /// Both tools the engine actually registers are named in the contract; a pinned engine that
-    /// advertises `supervisor_work_tools` registers exactly these two names
-    /// (`maho-cli/src/cli/supervisor_work_tools.rs` `SUPERVISOR_WORK_TOOL_NAMES`).
+    /// The pinned engine's capabilities without [`WORK_CORRECT_CAPABILITY`]: an engine older
+    /// than mhc v2026.12.10.4, which has no tool that sends `correct`.
+    fn older() -> Vec<String> {
+        pinned().into_iter().filter(|name| name != WORK_CORRECT_CAPABILITY).collect()
+    }
+
+    /// The contract teaches the inline check separator admission splits a requirement on.
+    #[test]
+    fn the_contract_teaches_the_inline_check_separator() {
+        assert!(PROFILE_INSTRUCTIONS.contains(crate::lanes::checks::INLINE_CHECK));
+    }
+
+    /// The two work tools every engine advertising `supervisor_work_tools` registers are named
+    /// in the contract (`maho-cli/src/cli/supervisor_work_tools.rs` `SUPERVISOR_WORK_TOOL_NAMES`).
     #[test]
     fn the_contract_names_the_tools_the_pinned_engine_registers() {
         for tool in ["supervisor_submit_work", "supervisor_work_status"] {
@@ -1494,16 +1569,15 @@ mod tests {
 
     /// The reply rules (plan todo 15): each rule header appears exactly once. The follow-up rule
     /// (the `correct` action and the refusal that calls for it) is there only for an engine
-    /// advertising [`WORK_CORRECT_CAPABILITY`]; the pinned engine has no tool that sends
-    /// `correct`, so its contract never names one.
+    /// advertising [`WORK_CORRECT_CAPABILITY`], as the pinned engine does; an older engine has
+    /// no tool that sends `correct`, so its contract never names one.
     #[test]
     fn the_contract_states_each_reply_rule_once() {
-        let base = profile_instructions(&pinned());
-        assert!(!engine_corrects(&pinned()));
+        let base = profile_instructions(&older());
+        assert!(!engine_corrects(&older()));
         assert_eq!(base, PROFILE_INSTRUCTIONS);
-        let mut advertised = pinned();
-        advertised.push(WORK_CORRECT_CAPABILITY.to_owned());
-        let correcting = profile_instructions(&advertised);
+        assert!(engine_corrects(&pinned()));
+        let correcting = profile_instructions(&pinned());
         for header in [
             "## Replies and follow-ups",
             "### After a submit",
@@ -1523,7 +1597,7 @@ mod tests {
         }
         for term in [crate::supervisor::admission::SUPERVISOR_GOAL_LIVE, "`correct`", "`goalId`"] {
             assert!(correcting.contains(term), "the correcting contract must say {term:?}");
-            assert!(!base.contains(term), "the pinned engine's contract must not say {term:?}");
+            assert!(!base.contains(term), "an older engine's contract must not say {term:?}");
         }
         assert!(!base.contains(follow_up));
         assert!(crate::chat::reply::is_explicit_silence("NO_REPLY"));

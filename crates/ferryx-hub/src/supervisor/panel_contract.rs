@@ -501,12 +501,24 @@ pub trait RuleStore: Send + Sync {
     async fn upsert(&self, rule: StandingRule) -> Result<StandingRule>;
 }
 
-/// Pure session health classification (task 3). `tail` is the terminal tail.
+/// What the typed agent-event stream says about one session this pass. Screen text never
+/// enters it: a session without typed provenance is never classified at all (observe-only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TypedReading {
+    /// A typed fault (the agent's own error/quota/rate-limit report, carried in
+    /// [`FleetSession::health`]) that is news: its event arrived after the session's baseline.
+    pub fresh_fault: bool,
+    /// When the hub first saw the session's current typed event sequence: the quiet clock a
+    /// stall is judged on. `None` before the first typed event.
+    pub quiet_since_ms: Option<i64>,
+}
+
+/// Pure session health classification (task 3) from typed agent events only.
 pub trait HealthClassifier: Send + Sync {
     fn classify(
         &self,
         session: &FleetSession,
-        tail: &str,
+        typed: &TypedReading,
         rules: &[StandingRule],
         now_ms: i64,
     ) -> HealthKind;

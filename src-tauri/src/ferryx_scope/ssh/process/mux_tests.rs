@@ -108,16 +108,7 @@ impl Client {
 
 fn daemon(name: &str) -> (tempfile::TempDir, std::sync::Arc<Runtime>) {
     let dir = private_tempdir();
-    let bound = super::super::bind_runtime(dir.path(), name.into()).unwrap();
-    let runtime = bound.runtime.clone();
-    std::thread::spawn(move || {
-        while let Ok((stream, _)) = bound.listener.accept() {
-            let runtime = bound.runtime.clone();
-            std::thread::spawn(move || {
-                let _ = super::super::serve(stream, runtime);
-            });
-        }
-    });
+    let runtime = super::super::serve_test_daemon(dir.path(), name);
     (dir, runtime)
 }
 
@@ -241,38 +232,52 @@ fn mux_long_poll_on_one_channel_does_not_block_another() {
 fn mux_segments_large_replies_and_interleaves_channels() {
     let mut frame = Vec::new();
     write_frame(&mut frame, &json!({"blob": "x".repeat(300 * 1024)})).unwrap();
-    let shared = Shared {
-        outbox: Mutex::new(Outbox { queues: HashMap::new(), ready: VecDeque::new(), closed: false }),
-        outbox_changed: Condvar::new(),
-        state: Mutex::new(MuxState {
-            last_frame: Instant::now(),
-            end: None,
-            channels: HashMap::new(),
-            next_open: 0,
-        }),
-        state_changed: Condvar::new(),
-    };
-    shared.send_data(1, &frame);
+    let mut outbox = Outbox::default();
+    outbox.push_data(1, &frame);
     let mut small = Vec::new();
     write_frame(&mut small, &json!({"ok":true})).unwrap();
-    shared.send_data(2, &small);
-    shared.finish(Ok(()));
+    outbox.push_data(2, &small);
 
-    let mut written = Vec::new();
-    write_loop(&mut written, &shared).unwrap();
-    let mut cursor = std::io::Cursor::new(written);
     let mut order = Vec::new();
     let mut reassembled = Vec::new();
-    while let Some(frame) = read_mux_frame(&mut cursor).unwrap() {
+    while let Some(frame) = outbox.pop() {
         assert!(frame.payload.len() <= MUX_SEGMENT);
         if frame.channel == 1 {
             reassembled.extend_from_slice(&frame.payload);
         }
         order.push(frame.channel);
     }
+    assert!(outbox.is_empty());
     assert_eq!(reassembled, frame, "segments of channel 1 rebuild the helper frame");
     let small_at = order.iter().position(|&channel| channel == 2).unwrap();
     assert_eq!(small_at, 1, "channel 2 is served right after one channel 1 segment: {order:?}");
+}
+
+#[test]
+fn mux_attach_is_refused_without_the_endpoint_token() {
+    let (dir, _runtime) = daemon("qa-mux-attach");
+    let address = super::super::endpoint(dir.path()).unwrap().address;
+    let mut stream = super::super::connect_helper_ipc(&address).unwrap();
+    let error = attach(&mut stream, "not-the-token").unwrap_err();
+    assert_eq!(error, "UNAUTHORIZED");
+}
+
+#[test]
+fn mux_decodes_frames_from_a_buffer_like_from_a_stream() {
+    let mut bytes = Vec::new();
+    write_mux_frame(&mut bytes, &MuxFrame { channel: 3, kind: Kind::Open, payload: Vec::new() })
+        .unwrap();
+    write_mux_frame(&mut bytes, &MuxFrame { channel: 3, kind: Kind::Data, payload: b"x".to_vec() })
+        .unwrap();
+    assert!(decode_mux_frame(&bytes[..8]).unwrap().is_none());
+    let (first, used) = decode_mux_frame(&bytes).unwrap().unwrap();
+    assert_eq!((first.channel, first.kind), (3, Kind::Open));
+    let (second, rest) = decode_mux_frame(&bytes[used..]).unwrap().unwrap();
+    assert_eq!((second.kind, second.payload), (Kind::Data, b"x".to_vec()));
+    assert_eq!(used + rest, bytes.len());
+    let mut bad = bytes.clone();
+    bad[8] = 99;
+    assert!(decode_mux_frame(&bad).is_err());
 }
 
 #[test]

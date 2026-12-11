@@ -3072,8 +3072,10 @@ dependencies = [
  "ed25519-dalek",
  "ferryx-browser-engine-protocol",
  "ferryx-browser-import",
+ "ferryx-calendar",
  "ferryx-hub",
  "ferryx-mail",
+ "ferryx-ptykeeper",
  "ferryx-rd-app",
  "ferryx-rd-decode",
  "ferryx-rd-host",
@@ -3112,6 +3114,7 @@ dependencies = [
  "parking_lot",
  "pbkdf2",
  "png 0.18.1",
+ "polling",
  "pollster",
  "portable-pty",
  "postcard",
@@ -3203,6 +3206,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferryx-calendar"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "block2 0.6.2",
+ "chrono",
+ "chrono-tz",
+ "objc2 0.6.4",
+ "objc2-foundation 0.3.2",
+ "quick-xml 0.37.5",
+ "rand 0.8.7",
+ "reqwest 0.12.28",
+ "rpassword",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.20",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "ferryx-hub"
 version = "0.1.0"
 dependencies = [
@@ -3212,6 +3238,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "cron",
+ "ferryx-calendar",
  "futures-util",
  "libc",
  "plist",
@@ -3254,6 +3281,7 @@ dependencies = [
  "reqwest 0.12.28",
  "rusqlite",
  "rustls 0.23.43",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3296,6 +3324,18 @@ dependencies = [
  "thiserror 2.0.20",
  "tokio",
  "urlencoding",
+ "uuid",
+]
+
+[[package]]
+name = "ferryx-ptykeeper"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "portable-pty",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
  "uuid",
 ]
 
@@ -5705,6 +5745,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2e99fb7a497b1e3339bc746195567ed8d3e24945ecd636e3619d20b9de9e9149"
 dependencies = [
  "cc",
+ "openssl-sys",
  "pkg-config",
  "vcpkg",
 ]
@@ -7865,6 +7906,15 @@ name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a993555f31e5a609f617c12db6250dedcac1b0a85076912c436e6fc9b2c8e6a3"
+
+[[package]]
+name = "quick-xml"
+version = "0.37.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "331e97a1af0bf59823e6eadffe373d7b27f485be8748f71471c662c1f269b7fb"
+dependencies = [
+ "memchr",
+]
 
 [[package]]
 name = "quick-xml"

@@ -17,10 +17,13 @@
 //! a crash between the checks and the close resumes the same close instead of re-running the
 //! checks to a different outcome.
 //!
-//! The goal paths (`supervisor/completion.rs`, `goals/loop_driver.rs`) close on an explicit
-//! supervisor decision, not on a claim window: they call [`verify_before_close`], which runs the
-//! same three live checks and records the same close intent in the transaction that completes the
-//! goal. Model grading is advisory input to those paths and never a settlement by itself.
+//! A supervisor goal's lane settles here too ([`crate::supervisor::settlement`]): its converged
+//! grading is a done claim through [`claim_done`], and when the window closes the checks are its
+//! live contract's typed requirement checks, a pass completes the goal and records the close
+//! intent in one transaction, and a failure or an objection sends the goal back to its worker.
+//! Model grading is advisory input and never a settlement by itself. The legacy lane goal loop
+//! (`goals/loop_driver.rs`) still closes on its own decision through [`verify_before_close`],
+//! which runs the same three live checks.
 //!
 //! The window is durable on the lane row (`claim_objection_until`, migration 0064). Its close is
 //! driven by [`super::settle_driver::DueDriver`], which sleeps until the earliest deadline and is
@@ -205,6 +208,16 @@ pub async fn object_claim(pool: &SqlitePool, key: &str, reasons: &[String]) -> R
         _ => return Ok(false),
     }
     announce(pool, key, OBJECTION_EVENT, &detail, None).await?;
+    // A supervisor goal's claim goes back to its worker with the reasons.
+    match Box::pin(crate::supervisor::settlement::reject_claim(pool, key, reasons)).await {
+        Ok(Some(outcome)) => {
+            tracing::info!(lane = key, ?outcome, "a refused goal claim went back to its worker")
+        }
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(lane = key, %error, "a refused goal claim was not sent back; the goal waits")
+        }
+    }
     Ok(true)
 }
 
@@ -287,17 +300,32 @@ impl Settler<'_> {
     if now < close_at {
         return Ok(Settlement::Pending { close_at });
     }
-    let signals = match parse_signals(&done_signals) {
-        Ok(signals) => signals,
-        Err(error) => {
-            return object(pool, key, vec![format!("done signals unreadable: {error}")]).await;
-        }
-    };
-    let reasons = live_reasons(pool, target, &signals).await?;
+    // A goal lane settles on its live contract (an owner correction may have changed it since
+    // admission); any other lane on its admitted done signals.
+    let (signals, mut reasons) =
+        match crate::supervisor::settlement::contract_checks(pool, key).await? {
+            Some(checks) => checks,
+            None => match parse_signals(&done_signals) {
+                Ok(signals) => (signals, Vec::new()),
+                Err(error) => {
+                    return object(pool, key, vec![format!("done signals unreadable: {error}")])
+                        .await;
+                }
+            },
+        };
+    reasons.extend(live_reasons(pool, target, &signals).await?);
     if !reasons.is_empty() {
         return object(pool, key, reasons).await;
     }
-    record_close_intent(pool, key, "done claim", close_at).await?;
+    match crate::supervisor::settlement::complete_claim(pool, key, close_at).await? {
+        crate::supervisor::settlement::ClaimClose::NotGoal => {
+            record_close_intent(pool, key, "done claim", close_at).await?;
+        }
+        crate::supervisor::settlement::ClaimClose::Completed => {}
+        crate::supervisor::settlement::ClaimClose::Stale(reason) => {
+            return object(pool, key, vec![reason]).await;
+        }
+    }
     self.finish(key, false).await?;
     Ok(Settlement::Settled {
         close_at,
