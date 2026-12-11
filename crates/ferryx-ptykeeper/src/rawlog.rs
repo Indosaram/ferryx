@@ -1557,15 +1557,21 @@ mod tests {
                 let done = done.clone();
                 std::thread::spawn(move || {
                     let (mut cursor, mut last, mut verified, mut gaps) = (0u64, 0u64, 0u64, 0u64);
+                    // A gap can arrive in a batch with no records (the reader loaded the write offset,
+                    // then a tail that had already lapped past it), so it licenses the jump on the
+                    // next record whichever batch that record comes in.
+                    let mut gap_pending = false;
                     loop {
                         let finished = done.load(Ordering::Acquire);
                         let batch = reader.read(cursor, 1024).unwrap();
                         if batch.gap.is_some() {
                             gaps += 1;
+                            gap_pending = true;
                         }
-                        for (index, record) in batch.records.iter().enumerate() {
-                            if index == 0 && batch.gap.is_some() {
+                        for record in &batch.records {
+                            if gap_pending {
                                 assert!(record.seq > last + 1 || last == 0, "gap must skip sequences");
+                                gap_pending = false;
                             } else {
                                 assert_eq!(record.seq, last + 1, "records are contiguous without a gap");
                             }
