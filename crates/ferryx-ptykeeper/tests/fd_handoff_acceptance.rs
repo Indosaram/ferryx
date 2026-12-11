@@ -318,10 +318,22 @@ fn killing_the_acquiring_reader_at_random_points_never_duplicates_and_gaps_at_mo
     }
     let elapsed = started.elapsed();
 
+    let (expected, gaps, numbers) = audit(&stream, KILLS);
+    eprintln!(
+        "chaos: {KILLS} kills, {gaps} gaps, {expected} bytes ({:.1} MiB/s), {numbers} sequence lines in {elapsed:?}",
+        expected as f64 / 1048576.0 / elapsed.as_secs_f64()
+    );
+    assert!(numbers > 1000, "the burst produced too little to judge: {numbers} lines");
+}
+
+/// The GUI-visible stream: every published byte delivered once, in order, or covered by an explicit
+/// gap (at most `max_gaps`), and the generator's sequence lines strictly increasing across gaps and
+/// contiguous within a segment. Returns (bytes accounted, gaps, sequence lines seen).
+fn audit(stream: &[Record], max_gaps: usize) -> (u64, usize, u64) {
     let mut expected = 0u64;
     let mut gaps = 0usize;
     let mut segments: Vec<Vec<u8>> = vec![Vec::new()];
-    for record in &stream {
+    for record in stream {
         match record {
             Record::Data { offset, bytes } => {
                 assert_eq!(*offset, expected, "bytes delivered twice or skipped silently at {offset}");
@@ -337,7 +349,7 @@ fn killing_the_acquiring_reader_at_random_points_never_duplicates_and_gaps_at_mo
             }
         }
     }
-    assert!(gaps <= KILLS, "{gaps} gaps for {KILLS} kills");
+    assert!(gaps <= max_gaps, "{gaps} gaps for {max_gaps} reader changes");
     let mut last_number: Option<u64> = None;
     let mut numbers = 0u64;
     for (index, segment) in segments.iter().enumerate() {
@@ -363,8 +375,77 @@ fn killing_the_acquiring_reader_at_random_points_never_duplicates_and_gaps_at_mo
             numbers += 1;
         }
     }
+    (expected, gaps, numbers)
+}
+
+/// Handovers per run.
+const HANDOVERS: usize = 20;
+
+/// The handover run: the same burst, but each reader generation is ended the way a handover ends a
+/// predecessor (handover v5 for keeper-owned sessions) instead of being killed: at a random point it
+/// is told to stop, stops its reader, gives up the writer role and sends `RELEASE_PTY`, and the next
+/// generation `ACQUIRE_PTY`s and recovers from the offset the GUI had reached. The stream the GUI saw
+/// across all of them must be contiguous and duplicate-free, with at most one explicit gap per
+/// handover.
+#[test]
+fn a_forced_handover_mid_burst_loses_and_duplicates_nothing() {
+    let mut keeper = Keeper::start();
+    let exe = std::env::current_exe().expect("test binary");
+    let argv = vec![
+        exe.to_string_lossy().into_owned(),
+        "chaos_role_entry".into(),
+        "--exact".into(),
+        "--nocapture".into(),
+        "--test-threads=1".into(),
+    ];
+    keeper.spawn("burst", argv.clone(), json!({ ROLE_ENV: "generator" }));
+    let socket = keeper.socket();
+    let records_dir = tempfile::tempdir().expect("records dir");
+
+    let mut seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64
+        | 1;
+    let mut stream: Vec<Record> = Vec::new();
+    let mut visible_end = 0u64;
+    let mut released_with_gap = 0usize;
+    let started = Instant::now();
+    for generation in 0..=HANDOVERS {
+        let path = records_dir.path().join(format!("gen-{generation}"));
+        let mut reader = Command::new(&exe)
+            .args(&argv[1..])
+            .env(ROLE_ENV, "reader")
+            .env("FXKP_HANDOVER", "1")
+            .env("FXKP_SOCKET", &socket)
+            .env("FXKP_FROM", visible_end.to_string())
+            .env("FXKP_RECORDS", &path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start a reader generation");
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        // The handover point is the behaviour under test, so the delay is the input, not a wait.
+        std::thread::sleep(Duration::from_millis(30 + seed % 120));
+        // Closing its stdin is the handover request; the generation answers by releasing and exiting.
+        drop(reader.stdin.take());
+        let output = reader.wait_with_output().expect("reap the reader");
+        assert!(output.status.success(), "generation {generation} did not hand over cleanly: {:?}", output.status);
+        if String::from_utf8_lossy(&output.stdout).contains("RELEASED gap=true") {
+            released_with_gap += 1;
+        }
+        let records = parse_records(&std::fs::read(&path).unwrap_or_default());
+        if let Some(last) = records.last() {
+            visible_end = last.end();
+        }
+        stream.extend(records);
+    }
+    let elapsed = started.elapsed();
+    let (expected, gaps, numbers) = audit(&stream, HANDOVERS);
     eprintln!(
-        "chaos: {KILLS} kills, {gaps} gaps, {expected} bytes ({:.1} MiB/s), {numbers} sequence lines in {elapsed:?}",
+        "handover: {HANDOVERS} handovers, {gaps} gaps ({released_with_gap} releases wrote a gap), {expected} bytes ({:.1} MiB/s), {numbers} sequence lines in {elapsed:?}",
         expected as f64 / 1048576.0 / elapsed.as_secs_f64()
     );
     assert!(numbers > 1000, "the burst produced too little to judge: {numbers} lines");
@@ -490,7 +571,9 @@ fn run_reader() -> ! {
         .open(std::env::var("FXKP_RECORDS").unwrap())
         .unwrap();
     let mut emit = |record: Record| out.write_all(&record.encode()).unwrap();
-    let (_client, mut pty) = acquire_with_retry(&socket, "burst");
+    let (mut client, mut pty) = acquire_with_retry(&socket, "burst");
+    // A handover generation stops when its stdin closes (the parent's handover request).
+    let stop = std::env::var("FXKP_HANDOVER").is_ok().then_some(0);
     // Recovery: what the previous generation published but never delivered.
     while from < pty.head() {
         match pty.log().read(from, 256 * 1024) {
@@ -506,13 +589,21 @@ fn run_reader() -> ! {
         }
     }
     loop {
-        match pty.read_once(None, Duration::from_millis(500)).unwrap() {
+        match pty.read_once(stop, Duration::from_millis(500)).unwrap() {
             DirectRead::Data { offset, bytes } => {
                 assert_eq!(offset, from, "the direct reader continues the recovered stream");
                 from += bytes.len() as u64;
                 emit(Record::Data { offset, bytes });
             }
             DirectRead::Idle => {}
+            DirectRead::Stopped => {
+                // The predecessor's half of a handover: reader stopped, writer role given up, then
+                // RELEASE_PTY. Everything it published was already emitted above.
+                pty.stop_writing();
+                let gap = client.release("burst").expect("RELEASE_PTY");
+                println!("RELEASED gap={gap}");
+                std::process::exit(0);
+            }
             other => panic!("reader ended: {other:?}"),
         }
     }
