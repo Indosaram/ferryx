@@ -861,7 +861,8 @@ async function main(argv = process.argv.slice(2)) {
     FERRYX_QA_ISOLATED: '1',
   }, 'perfgate');
   // --gui-cycle-tabs drives the GUI through the private QA channel (local-split-qa builds only).
-  const qaBarrierDir = options.guiCycleTabs ? path.join(root, 'qa-barrier') : null;
+  // lib.rs qa_primary_window_profile only accepts an existing `<profile>/<runId>/barriers` dir.
+  const qaBarrierDir = options.guiCycleTabs ? path.join(root, runId, 'barriers') : null;
   if (qaBarrierDir) {
     mkdirSync(qaBarrierDir, { recursive: true });
     childEnv.FERRYX_QA_BARRIER_DIR = qaBarrierDir;
