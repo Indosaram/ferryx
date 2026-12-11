@@ -19,6 +19,7 @@ pub mod supervisor_goal;
 pub mod supervisor_dispatch;
 pub mod supervisor_request;
 pub mod theme;
+pub mod why;
 
 pub use billing::AccountCliError;
 pub use direct_trust::{

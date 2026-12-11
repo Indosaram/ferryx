@@ -27,6 +27,14 @@ pub(crate) fn note_human_keystrokes(session_id: &str) {
     crate::hub_runtime::note_lane_keystrokes(session_id, now);
 }
 
+/// [`note_human_keystrokes`] with the bytes the person typed, so the pane's draft tracker sees
+/// them: a held draft holds supervisor and queued input until Enter or a clear.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn note_human_keystrokes_bytes(session_id: &str, bytes: &[u8]) {
+    reference_chat_runtime().input.observe_human_input(session_id, bytes);
+    note_human_keystrokes(session_id);
+}
+
 /// Raw keys or a paste chunk are about to reach `session_id` outside the per-pane input queue
 /// (a terminal keystroke, a paste, a mirrored or phone terminal). Every raw write path calls
 /// this right before its bytes go out, so no supervisor delivery attributes the turn they
@@ -127,6 +135,14 @@ fn refuse_if_human_typing_at(
     session_id: &str,
     now: u64,
 ) -> Result<(), ScopeError> {
+    if let Err(code) = input.check_human_draft_before_write(session_id) {
+        let mut error = reference_chat_scope(
+            ScopeErrorCode::ControlConflict,
+            "a person has a draft in this pane; supervisor input is refused",
+        );
+        error.details = serde_json::json!({ "refusalCode": code.wire_code() });
+        return Err(error);
+    }
     let Some(typed_at) = input.last_raw_input_ms(session_id) else {
         return Ok(());
     };
@@ -433,6 +449,7 @@ async fn observe_entry(
         completed,
         read_for(state, session_id),
         ownership_for(lineage.is_some()),
+        team_machine_open(state).and_then(|team| team.open_asks.lock().get(session_id).copied()),
     );
     entry["attention"] = serde_json::json!(ferryx_hub::supervisor::panel_contract::Attention::of(axes));
     Ok(Observed { entry, screen, pending })
@@ -629,10 +646,20 @@ fn ownership_for(spawned: bool) -> ferryx_hub::supervisor::panel_contract::Atten
     if spawned { AttentionOwnership::Delegated } else { AttentionOwnership::Owner }
 }
 
+/// What a session's open inbox asks demand of the person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InboxDemand {
+    /// The asking agent waits for the answer: a question that needs the person.
+    Blocking,
+    /// The agent keeps going; the ask is a report the person reads when they like.
+    NonBlocking,
+}
+
 /// The attention axes of one reading. A pending prompt is the demand (an approval or a plan
-/// asks for approval, anything else is a question), else an agent that died mid-turn is an
-/// error. A turn counts as completed once the agent left working (an observer edge) or
-/// reported an outcome.
+/// asks for approval, anything else is a question), else a blocking inbox ask is a question,
+/// else an agent that died mid-turn is an error. A non-blocking inbox ask demands nothing: it
+/// is reported and unread. A turn counts as completed once the agent left working (an
+/// observer edge) or reported an outcome.
 fn attention_axes(
     state: AgentControlState,
     pending: Option<reference_types::ReferencePromptKind>,
@@ -640,12 +667,16 @@ fn attention_axes(
     completed: bool,
     read: ferryx_hub::supervisor::panel_contract::AttentionRead,
     ownership: ferryx_hub::supervisor::panel_contract::AttentionOwnership,
+    inbox: Option<InboxDemand>,
 ) -> ferryx_hub::supervisor::panel_contract::AttentionAxes {
-    use ferryx_hub::supervisor::panel_contract::{AttentionActivity, AttentionAxes, AttentionCompletion, AttentionDemand};
+    use ferryx_hub::supervisor::panel_contract::{
+        AttentionActivity, AttentionAxes, AttentionCompletion, AttentionDemand, AttentionRead,
+    };
     use reference_types::ReferencePromptKind;
     let demand = match pending {
         Some(ReferencePromptKind::Approval | ReferencePromptKind::Plan) => AttentionDemand::Approval,
         Some(ReferencePromptKind::Question | ReferencePromptKind::Menu) => AttentionDemand::Question,
+        None if inbox == Some(InboxDemand::Blocking) => AttentionDemand::Question,
         None if failed => AttentionDemand::Error,
         None => AttentionDemand::None,
     };
@@ -654,7 +685,9 @@ fn attention_axes(
         AgentControlState::Blocked | AgentControlState::Idle => AttentionActivity::Stopped,
         AgentControlState::Unknown => AttentionActivity::Unknown,
     };
-    let completion = if completed { AttentionCompletion::Reported } else { AttentionCompletion::None };
+    let report = inbox == Some(InboxDemand::NonBlocking);
+    let completion = if completed || report { AttentionCompletion::Reported } else { AttentionCompletion::None };
+    let read = if report { AttentionRead::Unread } else { read };
     AttentionAxes { demand, activity, completion, read, ownership }
 }
 
@@ -868,7 +901,7 @@ pub(crate) async fn handle_as(
         return handled;
     }
     let owner_answer = crate::hub_runtime::panel_autonomy::owner_answer_of(&op);
-    let result = dispatch(state, op.clone(), authorize).await;
+    let result = dispatch(state, op.clone(), actor, authorize).await;
     if result.is_ok() && op.is_input_mutation() {
         crate::hub_runtime::note_agent_control_input(&op);
     }
@@ -940,8 +973,15 @@ fn record_audit(state: &Arc<RemoteGatewayState>, record: AuditRecord) {
 async fn dispatch(
     state: &Arc<RemoteGatewayState>,
     op: AgentControlOp,
+    actor: &str,
     authorize: Option<Arc<dyn Fn() -> Result<(), ScopeError> + Send + Sync>>,
 ) -> Result<serde_json::Value, ScopeError> {
+    // A scheduled send types later, from the queue: the row keeps the device that queued it, so
+    // its drain re-checks that device and the switch instead of trusting this moment's check.
+    if let AgentControlOp::ScheduledSend(payload) = op {
+        let submitted_by = (actor != "owner").then(|| actor.to_string());
+        return team_scheduled_send(state, payload, submitted_by).await;
+    }
     dispatch_with_runtime(state, op, authorize, reference_chat_runtime()).await
 }
 
@@ -1019,28 +1059,7 @@ async fn dispatch_with_runtime(
             )
         }
         AgentControlOp::Stop { session_id, request_id } => {
-            live(state, &session_id).await?;
-            refuse_if_human_typing(&session_id)?;
-            let target = control_target(state, &session_id);
-            let request_id = request_id_or_new(request_id);
-            let payload = reference_types::ReferenceStopPayload {
-                capability: reference_types::ReferenceStopCapability::ProviderInterrupt,
-            };
-            let authorize = mutation_authorize(session_id.clone(), authorize);
-            let alive = || true;
-            let stop = reference_input::ReferenceStopRequest {
-                target: &target,
-                request_id: &request_id,
-                payload: &payload,
-                authorize: &*authorize,
-                alive: &alive,
-            };
-            let writer = reference_input::ReferenceSessionWriter::new(
-                state.session_backend.as_ref(),
-                &state.agent_events,
-                &request_id,
-            );
-            outcome_result(reference_chat_runtime().input.stop(&stop, &writer).await)
+            stop_pane(state, session_id, request_id, authorize).await
         }
         AgentControlOp::Deliver { session_id, text, request_id, observe_ms } => {
             if request_id.trim().is_empty() {
@@ -1132,7 +1151,45 @@ async fn dispatch_with_runtime(
             )
             .await
         }
+        AgentControlOp::Ask(payload) => team_ask(state, payload).await,
+        AgentControlOp::InboxAnswer(payload) => team_inbox_answer(state, payload).await,
+        AgentControlOp::InboxCancel(payload) => team_inbox_cancel(state, payload).await,
+        AgentControlOp::Triage(payload) => team_triage(state, payload).await,
+        AgentControlOp::ScheduledSend(payload) => team_scheduled_send(state, payload, None).await,
+        AgentControlOp::ClearUnknownDraft(payload) => team_clear_unknown_draft(state, payload).await,
     }
+}
+
+/// The provider's interrupt key into `session_id`: the `Stop` operation, and the interrupt of a
+/// queued `Interrupt` send.
+async fn stop_pane(
+    state: &Arc<RemoteGatewayState>,
+    session_id: String,
+    request_id: Option<String>,
+    authorize: Option<Arc<dyn Fn() -> Result<(), ScopeError> + Send + Sync>>,
+) -> Result<serde_json::Value, ScopeError> {
+    live(state, &session_id).await?;
+    refuse_if_human_typing(&session_id)?;
+    let target = control_target(state, &session_id);
+    let request_id = request_id_or_new(request_id);
+    let payload = reference_types::ReferenceStopPayload {
+        capability: reference_types::ReferenceStopCapability::ProviderInterrupt,
+    };
+    let authorize = mutation_authorize(session_id.clone(), authorize);
+    let alive = || true;
+    let stop = reference_input::ReferenceStopRequest {
+        target: &target,
+        request_id: &request_id,
+        payload: &payload,
+        authorize: &*authorize,
+        alive: &alive,
+    };
+    let writer = reference_input::ReferenceSessionWriter::new(
+        state.session_backend.as_ref(),
+        &state.agent_events,
+        &request_id,
+    );
+    outcome_result(reference_chat_runtime().input.stop(&stop, &writer).await)
 }
 
 /// Desktop event a spawned agent pane is announced with; the desktop adopts the live session
@@ -1371,6 +1428,594 @@ async fn deliver_spawn_prompt(
     if let Err(error) = result {
         tracing::warn!(session_id, code = ?error.code, "a spawned pane's prompt was not delivered");
     }
+}
+
+/// The companion store file beside the machine journal (`remote::companion_state`).
+const TEAM_MACHINE_STATE_FILE: &str = "team-machine-state.v1.json";
+
+/// One daemon's team-machine state: the companion store, the inbox over it and the send-queue
+/// worker. Opened on first use and kept for the daemon's lifetime.
+pub(crate) struct TeamMachine {
+    companion: Arc<crate::remote::companion_state::CompanionStateStore>,
+    inbox: crate::agent_control::inbox::InboxStore,
+    worker: Arc<crate::agent_control::send_queue::SendQueueWorker>,
+    /// Per session, what its open inbox asks demand. Refreshed after every inbox change, so a
+    /// list or a read never touches the disk for it.
+    open_asks: parking_lot::Mutex<std::collections::HashMap<String, InboxDemand>>,
+}
+
+impl TeamMachine {
+    /// Re-reads which sessions have open asks, and whether any of them blocks its caller.
+    async fn refresh_asks(&self) {
+        let companion = Arc::clone(&self.companion);
+        let read = crate::ipc::run_blocking(move || {
+            companion.snapshot().map_err(|error| crate::ipc::IpcError::internal(error.to_string()))
+        })
+        .await;
+        let state = match read {
+            Ok(state) => state,
+            Err(error) => {
+                tracing::warn!(%error, "open inbox asks were not re-read");
+                return;
+            }
+        };
+        let mut asks = std::collections::HashMap::new();
+        for item in crate::agent_control::send_queue::inbox_items(&state) {
+            if item.status != crate::agent_control::inbox::InboxStatus::Open {
+                continue;
+            }
+            let demand = if item.blocking { InboxDemand::Blocking } else { InboxDemand::NonBlocking };
+            let held = asks.entry(item.session_id).or_insert(demand);
+            if demand == InboxDemand::Blocking {
+                *held = InboxDemand::Blocking;
+            }
+        }
+        *self.open_asks.lock() = asks;
+    }
+}
+
+type TeamMachines = parking_lot::Mutex<std::collections::HashMap<std::path::PathBuf, Arc<TeamMachine>>>;
+
+fn team_machines() -> &'static TeamMachines {
+    static MACHINES: std::sync::OnceLock<TeamMachines> = std::sync::OnceLock::new();
+    MACHINES.get_or_init(Default::default)
+}
+
+#[cfg(test)]
+type TestTeamPaths = parking_lot::Mutex<Vec<(std::sync::Weak<events::AgentEventBus>, std::path::PathBuf)>>;
+
+#[cfg(test)]
+fn test_team_paths() -> &'static TestTeamPaths {
+    static PATHS: std::sync::OnceLock<TestTeamPaths> = std::sync::OnceLock::new();
+    PATHS.get_or_init(Default::default)
+}
+
+/// Gives a test gateway (which has no machine services) a companion store at `path`.
+#[cfg(test)]
+pub(crate) fn use_team_machine_store_for_test(state: &RemoteGatewayState, path: std::path::PathBuf) {
+    test_team_paths().lock().push((Arc::downgrade(&state.agent_events), path));
+}
+
+/// Where this daemon's companion store lives: beside the machine journal.
+fn team_machine_path(state: &RemoteGatewayState) -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    if let Some((_, path)) = test_team_paths()
+        .lock()
+        .iter()
+        .find(|(bus, _)| bus.upgrade().is_some_and(|bus| Arc::ptr_eq(&bus, &state.agent_events)))
+    {
+        return Some(path.clone());
+    }
+    state
+        .machine_services
+        .as_ref()
+        .map(|services| services.workspaces.catalog_path.with_file_name(TEAM_MACHINE_STATE_FILE))
+}
+
+/// The team machine if it is already open. Never opens it: callers on hot paths must not do I/O.
+fn team_machine_open(state: &RemoteGatewayState) -> Option<Arc<TeamMachine>> {
+    let path = team_machine_path(state)?;
+    team_machines().lock().get(&path).cloned()
+}
+
+fn team_store_error(error: impl std::fmt::Display) -> ScopeError {
+    reference_chat_scope(
+        ScopeErrorCode::Unsupported,
+        format!("the team-machine store is unavailable; nothing changed: {error}"),
+    )
+}
+
+/// Opens this daemon's team machine on first use: the companion store, the inbox and the send
+/// queue, whose worker then recovers its rows (a send that was mid-dispatch becomes unknown)
+/// and drains on pane events from here on. Persisted triage marks are restored onto the bus.
+pub(crate) async fn team_machine(state: &Arc<RemoteGatewayState>) -> Result<Arc<TeamMachine>, ScopeError> {
+    use crate::agent_control::send_queue::{SendQueueStore, SendQueueWorker};
+    let path = team_machine_path(state).ok_or_else(|| {
+        reference_chat_scope(ScopeErrorCode::Unsupported, "this daemon has no team-machine store")
+    })?;
+    if let Some(team) = team_machines().lock().get(&path).cloned() {
+        return Ok(team);
+    }
+    let opened = {
+        let path = path.clone();
+        crate::ipc::run_blocking(move || {
+            let store = crate::remote::companion_state::CompanionStateStore::open(path)
+                .map_err(|error| crate::ipc::IpcError::internal(error.to_string()))?;
+            let triage = store
+                .snapshot()
+                .map_err(|error| crate::ipc::IpcError::internal(error.to_string()))?
+                .session_triage;
+            Ok((Arc::new(store), triage))
+        })
+        .await
+    };
+    let (companion, triage) = opened.map_err(team_store_error)?;
+    let inbox = crate::agent_control::inbox::InboxStore::new(Arc::clone(&companion));
+    let dispatcher: Arc<dyn crate::agent_control::send_queue::SendDispatcher> =
+        Arc::new(DaemonSendDispatcher { state: Arc::downgrade(state) });
+    let worker = SendQueueWorker::new(
+        SendQueueStore::new(Arc::clone(&companion)),
+        Some(inbox.clone()),
+        Arc::clone(&state.agent_events),
+        dispatcher,
+        Arc::new(|| reference_input::SystemReferenceClock.now_ms()),
+    );
+    let candidate = Arc::new(TeamMachine {
+        companion,
+        inbox,
+        worker,
+        open_asks: parking_lot::Mutex::new(std::collections::HashMap::new()),
+    });
+    let (team, fresh) = {
+        let mut machines = team_machines().lock();
+        match machines.get(&path) {
+            Some(team) => (Arc::clone(team), false),
+            None => {
+                machines.insert(path, Arc::clone(&candidate));
+                (candidate, true)
+            }
+        }
+    };
+    if fresh {
+        for (session_id, mark) in triage {
+            state.agent_events.seed_triage(
+                &session_id,
+                events::SessionTriage::persisted(
+                    Some(mark.episode).filter(|episode| !episode.is_empty()),
+                    mark.settled_at_ms,
+                    mark.snooze_until_ms,
+                    mark.revision,
+                ),
+            );
+        }
+        install_draft_edges();
+        team.refresh_asks().await;
+        tokio::spawn(Arc::clone(&team.worker).run());
+    }
+    Ok(team)
+}
+
+/// Routes the input queue's draft edges (a held draft dropping, e.g. on Enter) to every send
+/// queue, so a send held for a draft goes out once the draft is gone.
+fn install_draft_edges() {
+    static INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    INSTALLED.get_or_init(|| {
+        let callback: Arc<reference_input::DraftEdgeCallback> = Arc::new(|session_id: &str, held: bool| {
+            let machines: Vec<Arc<TeamMachine>> = team_machines().lock().values().cloned().collect();
+            for team in machines {
+                team.worker.note_draft_edge(session_id, held);
+            }
+        });
+        reference_chat_runtime().input.set_draft_edge_callback(Some(callback));
+    });
+}
+
+/// The send queue's way into this daemon: one `delivery::deliver` per row through the per-pane
+/// input queue, the `Stop` interrupt, the pane's draft gate and liveness, and `mutation.failed`.
+/// It holds the gateway weakly; a gateway that is gone types nothing.
+struct DaemonSendDispatcher {
+    state: std::sync::Weak<RemoteGatewayState>,
+}
+
+impl crate::agent_control::send_queue::SendDispatcher for DaemonSendDispatcher {
+    fn deliver(
+        &self,
+        row: crate::agent_control::send_queue::QueuedSend,
+    ) -> futures_util::future::BoxFuture<'static, crate::agent_control::send_queue::DispatchOutcome> {
+        use crate::agent_control::send_queue::{classify_delivery, DispatchOutcome, QueueReason};
+        let state = self.state.upgrade();
+        Box::pin(async move {
+            let Some(state) = state else {
+                return DispatchOutcome::NotReady(QueueReason::OfflineOrThrottled);
+            };
+            let deadline = crate::agent_control::delivery::observe_deadline(0);
+            let authorize = queued_send_authorize(&state, &row);
+            let result = crate::agent_control::delivery::deliver(
+                &state,
+                &row.session_id,
+                row.text.clone(),
+                row.request_id.clone(),
+                deadline,
+                authorize,
+            )
+            .await;
+            let outcome = match &result {
+                Ok(_) => "OK".to_string(),
+                Err(error) => control_wire_code(error).to_string(),
+            };
+            record_audit(
+                &state,
+                AuditRecord::for_op(
+                    row.submitted_by_device_id.as_deref().unwrap_or("owner"),
+                    &AgentControlOp::Deliver {
+                        session_id: row.session_id.clone(),
+                        text: row.text.clone(),
+                        request_id: row.request_id.clone(),
+                        observe_ms: 0,
+                    },
+                    outcome,
+                ),
+            );
+            classify_delivery(&row.request_id, &row.session_id, result)
+        })
+    }
+
+    fn interrupt(
+        &self,
+        session_id: String,
+        request_id: String,
+    ) -> futures_util::future::BoxFuture<'static, Result<(), String>> {
+        let state = self.state.upgrade();
+        Box::pin(async move {
+            let state = state.ok_or_else(|| "the gateway is gone".to_string())?;
+            stop_pane(&state, session_id, Some(format!("{request_id}:interrupt")), None)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.message)
+        })
+    }
+
+    fn draft_hold(&self, session_id: &str) -> Option<crate::agent_control::send_queue::QueueReason> {
+        use crate::agent_control::send_queue::QueueReason;
+        match reference_chat_runtime().input.check_human_draft_before_write(session_id) {
+            Ok(()) => None,
+            Err(reference_input::RefusalCode::HumanDraftPresent) => Some(QueueReason::HumanDraftPresent),
+            Err(reference_input::RefusalCode::HumanDraftUnknown) => Some(QueueReason::HumanDraftUnknown),
+        }
+    }
+
+    fn alive(&self, session_id: String) -> futures_util::future::BoxFuture<'static, bool> {
+        let state = self.state.upgrade();
+        Box::pin(async move {
+            // A gateway shutting down says nothing about the pane; its rows wait.
+            let Some(state) = state else {
+                return true;
+            };
+            !matches!(
+                live(&state, &session_id).await,
+                Err(error) if matches!(error.code, ScopeErrorCode::NotFound | ScopeErrorCode::TargetExpired)
+            )
+        })
+    }
+
+    fn mutation_failed(&self, event: crate::remote::machine_protocol::MutationFailedEvent) {
+        if let Some(state) = self.state.upgrade() {
+            publish_mutation_failed(&state, &event);
+        }
+    }
+}
+
+/// The drain-time authorization of a queued send a paired device asked for, asked under the
+/// pane's input step before the first byte: the device must still be paired with Control in
+/// machine scope, and the switch (or, for a same-account machine peer, the owner's exclusion)
+/// must still let it control agents - the same checks its submission passed. A refusal types
+/// nothing and fails the row `UNAUTHORIZED`. The owner's sends and inbox mail are the owner's
+/// own: the socket's uid check authorized them, so they carry no device to re-check.
+fn queued_send_authorize(
+    state: &Arc<RemoteGatewayState>,
+    row: &crate::agent_control::send_queue::QueuedSend,
+) -> Option<Arc<dyn Fn() -> Result<(), ScopeError> + Send + Sync>> {
+    use crate::agent_control::send_queue::SendKind;
+    let SendKind::UserMessage = row.kind else {
+        return None;
+    };
+    let device_id = row.submitted_by_device_id.clone()?;
+    let auth = Arc::clone(&state.auth_manager);
+    let switch = Arc::clone(&state.agent_control_policy);
+    let op = AgentControlOp::ScheduledSend(crate::agent_control::ScheduledSendPayload {
+        request_id: row.request_id.clone(),
+        session_id: row.session_id.clone(),
+        text: row.text.clone(),
+        mode: row.mode,
+    });
+    Some(Arc::new(move || {
+        let device = auth.live_device(&device_id).ok_or_else(|| {
+            reference_chat_scope(
+                ScopeErrorCode::Unauthorized,
+                "the device that queued this send is no longer paired; nothing was typed",
+            )
+        })?;
+        let allowed = if device.account_machine_id.is_some() {
+            !switch.excludes(&device.id)
+        } else {
+            switch.permits(&device.id)
+        };
+        policy::authorize_agent_control_op(&device, &op, allowed)
+    }))
+}
+
+/// Tells every machine-events client that an accepted mutation failed, so its optimistic UI
+/// rolls back.
+fn publish_mutation_failed(
+    state: &RemoteGatewayState,
+    event: &crate::remote::machine_protocol::MutationFailedEvent,
+) {
+    if let Some(services) = &state.machine_services {
+        services.workspaces.machine_events.publish(
+            crate::remote::machine_protocol::MUTATION_FAILED_EVENT,
+            None,
+            None,
+            serde_json::to_value(event).unwrap_or(serde_json::Value::Null),
+        );
+    }
+}
+
+fn inbox_scope_error(error: crate::agent_control::inbox::InboxError) -> ScopeError {
+    use crate::agent_control::inbox::InboxError;
+    if matches!(error, InboxError::Store(_) | InboxError::WorkerFailed) {
+        return team_store_error(error);
+    }
+    let code = match &error {
+        InboxError::InvalidRequest | InboxError::AadMismatch => ScopeErrorCode::InvalidRequest,
+        InboxError::SecretMailForbidden => ScopeErrorCode::Forbidden,
+        InboxError::NotFound => ScopeErrorCode::NotFound,
+        InboxError::AlreadyAnswered
+        | InboxError::DeliveryChannelClaimed
+        | InboxError::Cancelled
+        | InboxError::Replaced { .. }
+        | InboxError::ExpiredCallerGone => ScopeErrorCode::RequestConflict,
+        InboxError::Timeout => ScopeErrorCode::Timeout,
+        InboxError::Store(_) | InboxError::WorkerFailed => ScopeErrorCode::Unsupported,
+    };
+    reference_chat_scope(code, error.to_string())
+}
+
+fn queue_scope_error(error: crate::agent_control::send_queue::SendQueueError) -> ScopeError {
+    use crate::agent_control::send_queue::SendQueueError;
+    match error {
+        SendQueueError::InvalidRequest => {
+            reference_chat_scope(ScopeErrorCode::InvalidRequest, "the send is empty, too long or carries NUL")
+        }
+        SendQueueError::RequestConflict => reference_chat_scope(
+            ScopeErrorCode::RequestConflict,
+            "this request id already queued another send",
+        ),
+        SendQueueError::SecretMailForbidden => {
+            reference_chat_scope(ScopeErrorCode::Forbidden, "a secret answer never leaves the CLI")
+        }
+        SendQueueError::Inbox(error) => inbox_scope_error(error),
+        SendQueueError::Store(_) | SendQueueError::WorkerFailed => team_store_error(error),
+    }
+}
+
+async fn team_blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, ScopeError> + Send + 'static,
+) -> Result<T, ScopeError> {
+    crate::ipc::run_blocking(move || Ok(work())).await.map_err(team_store_error)?
+}
+
+/// An agent asks the person a question. Allowed while the agent-control switch is off (A7): it
+/// types nothing into any pane, and is how an agent reaches the person at all.
+async fn team_ask(
+    state: &Arc<RemoteGatewayState>,
+    payload: crate::agent_control::AskPayload,
+) -> Result<serde_json::Value, ScopeError> {
+    use crate::agent_control::inbox::{InboxKind, OpenAskRequest};
+    let now = reference_input::SystemReferenceClock.now_ms();
+    if payload.expires_at_ms.is_some_and(|expires| expires <= now) {
+        return Err(reference_chat_scope(ScopeErrorCode::InvalidRequest, "the ask already expired"));
+    }
+    live(state, &payload.session_id).await?;
+    let team = team_machine(state).await?;
+    let inbox = team.inbox.clone();
+    let session_id = payload.session_id.clone();
+    let request = OpenAskRequest {
+        request_id: payload.request_id,
+        session_id: payload.session_id,
+        kind: InboxKind::Question,
+        question: payload.question,
+        options: payload.options,
+        blocking: false,
+        replace_key: None,
+    };
+    let item = team_blocking(move || inbox.open_ask(request, now).map_err(inbox_scope_error)).await?;
+    team.refresh_asks().await;
+    publish_supervisor_changed(state, serde_json::json!({ "sessionId": session_id }));
+    Ok(serde_json::json!({
+        "inbox": {
+            "itemId": item.item_id,
+            "sessionId": item.session_id,
+            "status": "open",
+            "repeatCount": item.repeat_count,
+        }
+    }))
+}
+
+/// The person answers one ask. A caller still blocked on it is woken by the inbox; otherwise
+/// (a non-blocking ask, or a caller that went away) the answer is mailed to the pane once.
+async fn team_inbox_answer(
+    state: &Arc<RemoteGatewayState>,
+    payload: crate::agent_control::InboxAnswerPayload,
+) -> Result<serde_json::Value, ScopeError> {
+    use crate::agent_control::inbox::{AnswerPayload, Claim};
+    let team = team_machine(state).await?;
+    let inbox = team.inbox.clone();
+    let ask_id = payload.ask_id.clone();
+    let item = team_blocking(move || inbox.get(&ask_id).map_err(inbox_scope_error)).await?;
+    let answer = match payload.option_index {
+        Some(index) => item.options.get(index as usize).cloned().ok_or_else(|| {
+            reference_chat_scope(ScopeErrorCode::InvalidRequest, "the ask has no such option")
+        })?,
+        None => payload.answer,
+    };
+    let now = reference_input::SystemReferenceClock.now_ms();
+    let inbox = team.inbox.clone();
+    let ask_id = payload.ask_id.clone();
+    let request_id = payload.request_id;
+    let claim = team_blocking(move || {
+        inbox
+            .answer_ask(&ask_id, &request_id, AnswerPayload { answer: Some(answer), sealed_payload: None }, now)
+            .map_err(inbox_scope_error)
+    })
+    .await?;
+    match claim {
+        Claim::Won(_) | Claim::Replayed(_) => {}
+        Claim::AlreadyAnswered | Claim::InFlight => {
+            return Err(reference_chat_scope(ScopeErrorCode::RequestConflict, "the ask was already answered"));
+        }
+    }
+    let mailed = team.worker.mail(&payload.ask_id).await.map_err(queue_scope_error)?;
+    team.refresh_asks().await;
+    publish_supervisor_changed(state, serde_json::json!({ "sessionId": item.session_id }));
+    Ok(serde_json::json!({
+        "inbox": { "itemId": payload.ask_id, "sessionId": item.session_id, "status": "answered" },
+        "delivery": mailed.map(|row| row.status.canonical()),
+    }))
+}
+
+async fn team_inbox_cancel(
+    state: &Arc<RemoteGatewayState>,
+    payload: crate::agent_control::InboxCancelPayload,
+) -> Result<serde_json::Value, ScopeError> {
+    let team = team_machine(state).await?;
+    let inbox = team.inbox.clone();
+    let ask_id = payload.ask_id.clone();
+    let now = reference_input::SystemReferenceClock.now_ms();
+    let item = team_blocking(move || {
+        inbox.cancel_ask(&ask_id, &payload.request_id, now).map_err(inbox_scope_error)?;
+        inbox.get(&ask_id).map_err(inbox_scope_error)
+    })
+    .await?;
+    team.refresh_asks().await;
+    publish_supervisor_changed(state, serde_json::json!({ "sessionId": item.session_id }));
+    Ok(serde_json::json!({
+        "inbox": { "itemId": payload.ask_id, "sessionId": item.session_id, "status": "cancelled" }
+    }))
+}
+
+/// The JSON of one triage mark: the stored fields plus its state.
+fn triage_value(mark: &events::SessionTriage) -> serde_json::Value {
+    let mut value = serde_json::to_value(mark).unwrap_or_else(|_| serde_json::json!({}));
+    value["state"] = serde_json::json!(mark.state());
+    value
+}
+
+/// Writes a triage mark into the companion store, the store of record across restarts.
+async fn persist_triage(team: &TeamMachine, session_id: &str, mark: &events::SessionTriage) -> Result<(), ScopeError> {
+    let companion = Arc::clone(&team.companion);
+    let session_id = session_id.to_string();
+    let stored = crate::remote::companion_state::SessionTriageMark {
+        episode: mark.episode.clone().unwrap_or_default(),
+        settled_at_ms: mark.settled_at_ms,
+        snooze_until_ms: mark.snooze_until_ms,
+        revision: mark.revision(),
+    };
+    let now = reference_input::SystemReferenceClock.now_ms();
+    team_blocking(move || {
+        companion
+            .update(now, |state| {
+                state.session_triage.insert(session_id, stored);
+                Ok(())
+            })
+            .map_err(team_store_error)
+    })
+    .await
+}
+
+/// Done, snooze or undo for the session's current episode. A stale episode or revision is a
+/// `REQUEST_CONFLICT` and a `mutation.failed` event, so another device's optimistic mark rolls
+/// back.
+async fn team_triage(
+    state: &Arc<RemoteGatewayState>,
+    payload: crate::agent_control::TriagePayload,
+) -> Result<serde_json::Value, ScopeError> {
+    use crate::agent_control::events::{TriageChange, TriageRefusal};
+    live(state, &payload.session_id).await?;
+    let team = team_machine(state).await?;
+    let change = TriageChange {
+        state: payload.state,
+        snooze_until_ms: payload.snooze_until_ms,
+        expected_episode: payload.expected_episode,
+        expected_revision: payload.expected_revision,
+    };
+    let now = reference_input::SystemReferenceClock.now_ms();
+    let mark = match state.agent_events.apply_triage(&payload.session_id, &change, now) {
+        Ok(mark) => mark,
+        Err(TriageRefusal::InvalidSnooze) => {
+            return Err(reference_chat_scope(ScopeErrorCode::InvalidRequest, "a snooze needs a wake time in the future"));
+        }
+        Err(refusal) => {
+            let message = match refusal {
+                TriageRefusal::StaleEpisode => "the session moved on to another episode",
+                _ => "the triage changed after the revision this request saw",
+            };
+            publish_mutation_failed(state, &crate::remote::machine_protocol::MutationFailedEvent {
+                request_id: payload.request_id,
+                kind: crate::agent_control::TeamMachineOp::Triage.op_name().into(),
+                code: "REQUEST_CONFLICT".into(),
+                message: message.into(),
+                rollback_revision: Some(state.agent_events.triage(&payload.session_id).revision()),
+            });
+            return Err(reference_chat_scope(ScopeErrorCode::RequestConflict, message));
+        }
+    };
+    persist_triage(&team, &payload.session_id, &mark).await?;
+    publish_supervisor_changed(state, serde_json::json!({ "sessionId": payload.session_id }));
+    Ok(serde_json::json!({ "session": { "sessionId": payload.session_id, "triage": triage_value(&mark) } }))
+}
+
+/// Queues a send for its moment and tries it right away: `sent` when the pane was ready,
+/// `queued` with the reason otherwise. Types only through the send queue's single dispatch.
+/// `submitted_by` is the paired device that asked (`None` for the owner); every drain of the
+/// row re-authorizes it.
+async fn team_scheduled_send(
+    state: &Arc<RemoteGatewayState>,
+    payload: crate::agent_control::ScheduledSendPayload,
+    submitted_by: Option<String>,
+) -> Result<serde_json::Value, ScopeError> {
+    live(state, &payload.session_id).await?;
+    let team = team_machine(state).await?;
+    let session_id = payload.session_id.clone();
+    let row = team.worker.submit(payload, submitted_by).await.map_err(queue_scope_error)?;
+    publish_supervisor_changed(state, serde_json::json!({ "sessionId": session_id }));
+    Ok(serde_json::json!({ "requestId": row.request_id, "delivery": row.status.canonical() }))
+}
+
+/// Resolves a send held with an unknown outcome and drops the pane's unknown draft. Types
+/// nothing; sends held behind the draft are drained.
+async fn team_clear_unknown_draft(
+    state: &Arc<RemoteGatewayState>,
+    payload: crate::agent_control::ClearUnknownDraftPayload,
+) -> Result<serde_json::Value, ScopeError> {
+    let team = team_machine(state).await?;
+    let queue = team.worker.store().clone();
+    let draft_request_id = payload.draft_request_id.clone();
+    let session_id = payload.session_id.clone();
+    let now = reference_input::SystemReferenceClock.now_ms();
+    let resolved = team_blocking(move || {
+        let held = queue.get(&draft_request_id).map_err(queue_scope_error)?;
+        if held.as_ref().is_some_and(|row| row.session_id != session_id) {
+            return Err(reference_chat_scope(ScopeErrorCode::InvalidRequest, "that send belongs to another pane"));
+        }
+        queue.resolve_unknown(&draft_request_id, now).map_err(queue_scope_error)
+    })
+    .await?;
+    reference_chat_runtime().input.clear_draft_override(&payload.session_id);
+    team.worker.poke(&payload.session_id);
+    Ok(serde_json::json!({
+        "cleared": true,
+        "delivery": resolved.map(|row| row.status.canonical()),
+    }))
 }
 
 /// Type `text` into `session_id` as one submit: the `Send` operation, and the typing step of a
@@ -2757,6 +3402,51 @@ pub(crate) async fn http_send(
     .await
 }
 
+/// `POST /api/v1/agent-control/team/{opName}`: one team-machine operation, its payload's
+/// camelCase fields as the body (what `paired_host::client` sends). The agent-control switch
+/// governs every one of them but `ask` (A7); device scope and permission always apply.
+// Mounted by `remote::server`'s router, which is outside this change.
+#[allow(dead_code)]
+pub(crate) async fn http_team(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    AxumPath(op_name): AxumPath<String>,
+    body: Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(mut body)) = body else {
+        return reference_chat_error(ScopeErrorCode::InvalidRequest, "the team operation body is not readable");
+    };
+    let Some(fields) = body.as_object_mut() else {
+        return reference_chat_error(ScopeErrorCode::InvalidRequest, "the team operation body is not an object");
+    };
+    let fence = fields.remove("supervisorFence").and_then(|value| value.as_u64());
+    let account = fields.remove("supervisorAccount").and_then(|value| value.as_str().map(str::to_string));
+    fields.insert("op".into(), serde_json::json!(op_name));
+    let op = match serde_json::from_value::<AgentControlOp>(body) {
+        Ok(op) if op.team_machine_op().is_some_and(|team| team.op_name() == op_name) => op,
+        _ => return reference_chat_error(ScopeErrorCode::InvalidRequest, "no team operation matches this body"),
+    };
+    let Some(token) = extract_token(&headers) else {
+        return reference_chat_error(ScopeErrorCode::Unauthorized, "missing auth token");
+    };
+    let Ok(device) = state.auth_manager.validate_token(&token) else {
+        return reference_chat_error(ScopeErrorCode::Unauthorized, "invalid or revoked token");
+    };
+    if let Err(error) = policy::authorize_agent_control_op(&device, &op, state.agent_control_policy.permits(&device.id)) {
+        return reference_chat_refusal(&error);
+    }
+    let auth = Arc::clone(&state.auth_manager);
+    let switch = Arc::clone(&state.agent_control_policy);
+    let checked = op.clone();
+    let authorize: Arc<dyn Fn() -> Result<(), ScopeError> + Send + Sync> = Arc::new(move || {
+        let device = auth.validate_token(&token).map_err(|_| {
+            reference_chat_scope(ScopeErrorCode::Unauthorized, "the caller's device is no longer authorized")
+        })?;
+        policy::authorize_agent_control_op(&device, &checked, switch.permits(&device.id))
+    });
+    control_fenced(&state, op, &device.id, authorize, fence, account).await
+}
+
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SpawnBody {
@@ -3909,7 +4599,7 @@ mod tests {
         };
         use reference_types::ReferencePromptKind as K;
         let axes = |state, pending, failed, completed| {
-            attention_axes(state, pending, failed, completed, AttentionRead::Unread, AttentionOwnership::Owner)
+            attention_axes(state, pending, failed, completed, AttentionRead::Unread, AttentionOwnership::Owner, None)
         };
         assert_eq!(axes(AgentControlState::Blocked, Some(K::Question), false, false).demand, AttentionDemand::Question);
         assert_eq!(axes(AgentControlState::Blocked, Some(K::Menu), false, false).demand, AttentionDemand::Question);
@@ -3920,6 +4610,80 @@ mod tests {
         assert_eq!(axes(AgentControlState::Working, None, false, false).activity, AttentionActivity::Working);
         assert_eq!(axes(AgentControlState::Unknown, None, false, false).activity, AttentionActivity::Unknown);
         assert_eq!(axes(AgentControlState::Idle, None, false, true).completion, AttentionCompletion::Reported);
+    }
+
+    #[test]
+    fn inbox_asks_map_to_a_question_or_an_unread_report() {
+        use ferryx_hub::supervisor::panel_contract::{
+            AttentionCompletion, AttentionDemand, AttentionOwnership, AttentionRead,
+        };
+        let axes = |inbox| {
+            attention_axes(AgentControlState::Working, None, false, false, AttentionRead::Read, AttentionOwnership::Owner, inbox)
+        };
+        let blocking = axes(Some(InboxDemand::Blocking));
+        assert_eq!(blocking.demand, AttentionDemand::Question);
+        let report = axes(Some(InboxDemand::NonBlocking));
+        assert_eq!(
+            (report.demand, report.completion, report.read),
+            (AttentionDemand::None, AttentionCompletion::Reported, AttentionRead::Unread)
+        );
+        let none = axes(None);
+        assert_eq!((none.demand, none.completion, none.read), (AttentionDemand::None, AttentionCompletion::None, AttentionRead::Read));
+    }
+
+    #[test]
+    fn a_held_human_draft_refuses_supervisor_input_with_its_code() {
+        let input = reference_input::ReferenceInputQueue::new();
+        assert!(refuse_if_human_typing_at(&input, "draft-pane", 1).is_ok());
+        input.observe_human_input("draft-pane", b"half a thought");
+        let refused = refuse_if_human_typing_at(&input, "draft-pane", 1).expect_err("a draft refuses");
+        assert_eq!(refused.code, ScopeErrorCode::ControlConflict);
+        assert_eq!(refused.details["refusalCode"], "HUMAN_DRAFT_PRESENT");
+        input.observe_human_input("draft-pane", b"\r");
+        assert!(refuse_if_human_typing_at(&input, "draft-pane", 1).is_ok(), "Enter submits the draft");
+
+        note_human_keystrokes_bytes("draft-pane-global", b"draft");
+        assert_eq!(
+            reference_chat_runtime().input.check_human_draft_before_write("draft-pane-global"),
+            Err(reference_input::RefusalCode::HumanDraftPresent)
+        );
+        reference_chat_runtime().input.clear_draft_override("draft-pane-global");
+    }
+
+    #[test]
+    fn the_switch_governs_every_team_op_but_ask() {
+        use crate::agent_control::{AskPayload, ScheduledSendPayload, SendMode};
+        let device = DeviceInfo {
+            id: "dev-1".into(),
+            name: "phone".into(),
+            permission: DevicePermission::Control,
+            access_scope: DeviceAccessScope::Machine,
+            created_at: 0,
+            last_seen_at: 0,
+            revoked: false,
+            installation_id: None,
+            attach_public_key: None,
+            account_machine_id: None,
+        };
+        let ask = AgentControlOp::Ask(AskPayload {
+            request_id: "ask-1".into(),
+            session_id: "pane".into(),
+            question: "Ship it?".into(),
+            options: Vec::new(),
+            expires_at_ms: None,
+        });
+        let send = AgentControlOp::ScheduledSend(ScheduledSendPayload {
+            request_id: "send-1".into(),
+            session_id: "pane".into(),
+            text: "go".into(),
+            mode: SendMode::AfterTurn,
+        });
+        assert!(policy::authorize_agent_control_op(&device, &ask, false).is_ok(), "A7: ask works with the switch off");
+        assert_eq!(
+            policy::authorize_agent_control_op(&device, &send, false).unwrap_err().code,
+            ScopeErrorCode::Forbidden
+        );
+        assert!(policy::authorize_agent_control_op(&device, &send, true).is_ok());
     }
 
     #[test]
@@ -4371,9 +5135,12 @@ mod tests {
     const CLAUDE_TURN: &str = "❯ list it\n\n⏺ Listed the directory.\n  It has README.md and src.\n\n✻ Baked for 4s · done 4:03 PM\n\n\n────────────────────────────────────────\n❯\n────────────────────────────────────────\n  ⏸ manual mode on · ? for shortcuts · ← for agents\n";
 
     /// One pane showing a fixed screen; every write and every signal it is handed is recorded.
+    /// A pane built with `moved` frames redraws its menu highlight as the arrow keys land.
     struct FixedPane {
         session_id: String,
         screen: Vec<u8>,
+        /// The screen once the highlight is `k + 1` rows down, as a live agent's menu redraws it.
+        moved: Vec<Vec<u8>>,
         writes: std::sync::Mutex<Vec<Vec<u8>>>,
         /// Every write as it is handed over, so a test can wait on a specific one.
         written: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
@@ -4413,16 +5180,21 @@ mod tests {
             Box::pin(async move {
                 let (sender, receiver) = tokio::sync::broadcast::channel(1);
                 std::mem::forget(sender);
+                let screen = crate::test_support::screen_after_moves(
+                    &self.screen,
+                    &self.moved,
+                    &self.writes.lock().expect("writes"),
+                );
                 Ok(crate::terminal::SessionAttachment {
                     snapshot: crate::terminal::AttachmentSnapshot {
                         session_id: self.session_id.clone(),
                         history_start_sequence: Some(1),
                         history_end_sequence: Some(1),
-                        history: self.screen.clone(),
+                        history: screen.clone(),
                         history_segments: vec![crate::terminal::HistorySegment {
                             cols: Some(100),
                             rows: Some(30),
-                            bytes: self.screen.clone(),
+                            bytes: screen,
                         }],
                         gap: None,
                         history_incomplete: false,
@@ -4460,14 +5232,19 @@ mod tests {
         }
     }
 
-    fn pane_backend(
+    /// A pane whose menu highlight follows the arrow keys written to it: `moved[k]` is the screen
+    /// once the highlight is `k + 1` rows down (see `test_support::highlight_moved_down`).
+    fn moving_pane_backend(
         session_id: &str,
         screen: &str,
+        moved: Vec<String>,
     ) -> (Arc<FixedPane>, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) {
+        let pane_bytes = |screen: &str| screen.trim_end().replace('\n', "\r\n").into_bytes();
         let (written, writes) = tokio::sync::mpsc::unbounded_channel();
         let backend = Arc::new(FixedPane {
             session_id: session_id.to_string(),
-            screen: screen.trim_end().replace('\n', "\r\n").into_bytes(),
+            screen: pane_bytes(screen),
+            moved: moved.iter().map(|frame| pane_bytes(frame.as_str())).collect(),
             writes: std::sync::Mutex::new(Vec::new()),
             written: Some(written),
             signals: std::sync::Mutex::new(Vec::new()),
@@ -4490,7 +5267,15 @@ mod tests {
     }
 
     fn pane(session_id: &str, screen: &str) -> (Arc<FixedPane>, Arc<RemoteGatewayState>) {
-        let (backend, _writes) = pane_backend(session_id, screen);
+        moving_pane(session_id, screen, Vec::new())
+    }
+
+    fn moving_pane(
+        session_id: &str,
+        screen: &str,
+        moved: Vec<String>,
+    ) -> (Arc<FixedPane>, Arc<RemoteGatewayState>) {
+        let (backend, _writes) = moving_pane_backend(session_id, screen, moved);
         let state = gateway_over(&backend, None);
         (backend, state)
     }
@@ -4556,6 +5341,233 @@ mod tests {
 
         assert_eq!(error.code, ScopeErrorCode::Unsupported, "{}", error.message);
         assert!(backend.writes.lock().expect("writes").is_empty(), "nothing was typed");
+    }
+
+    /// A shell pane whose gateway has a companion store in a temp dir.
+    fn team_pane(session_id: &str) -> (Arc<FixedPane>, Arc<RemoteGatewayState>, tempfile::TempDir) {
+        let (backend, state) = pane(session_id, "$ ");
+        let dir = tempfile::tempdir().expect("temp dir");
+        use_team_machine_store_for_test(&state, dir.path().join(TEAM_MACHINE_STATE_FILE));
+        (backend, state, dir)
+    }
+
+    #[tokio::test]
+    async fn an_ask_opens_an_inbox_report_and_its_answer_is_mailed_not_typed_now() {
+        use crate::agent_control::{AskPayload, InboxAnswerPayload};
+        let session_id = "team-ask";
+        let (backend, state, _dir) = team_pane(session_id);
+        let asked = handle(&state, AgentControlOp::Ask(AskPayload {
+            request_id: "ask-1".into(),
+            session_id: session_id.into(),
+            question: "Ship it?".into(),
+            options: vec!["yes".into(), "no".into()],
+            expires_at_ms: None,
+        }))
+        .await
+        .expect("the ask opens");
+        let item_id = asked["inbox"]["itemId"].as_str().expect("an item id").to_string();
+        let team = team_machine(&state).await.expect("the team machine");
+        assert_eq!(team.open_asks.lock().get(session_id).copied(), Some(InboxDemand::NonBlocking));
+
+        let answered = handle(&state, AgentControlOp::InboxAnswer(InboxAnswerPayload {
+            request_id: "answer-1".into(),
+            ask_id: item_id.clone(),
+            answer: String::new(),
+            option_index: Some(0),
+        }))
+        .await
+        .expect("the answer is recorded");
+        assert_eq!(answered["inbox"]["status"], "answered", "{answered}");
+        assert!(!answered["delivery"].is_null(), "a non-blocking answer becomes mail: {answered}");
+        assert!(team.open_asks.lock().get(session_id).is_none());
+        let row = team.worker.store().get(&format!("inbox-mail:{item_id}")).expect("read").expect("one mail row");
+        assert!(row.text.ends_with(&format!("({item_id}): yes")), "{}", row.text);
+        assert!(backend.writes.lock().expect("writes").is_empty(), "a pane never read idle is not typed into");
+    }
+
+    #[tokio::test]
+    async fn a_stale_triage_undo_is_a_request_conflict_and_the_mark_persists() {
+        use crate::agent_control::{TriagePayload, TriageState};
+        let session_id = "team-triage";
+        let (_backend, state, dir) = team_pane(session_id);
+        let triage = |request_id: &str, state: TriageState, revision: u64| {
+            AgentControlOp::Triage(TriagePayload {
+                request_id: request_id.into(),
+                session_id: session_id.into(),
+                state,
+                snooze_until_ms: None,
+                expected_episode: None,
+                expected_revision: Some(revision),
+            })
+        };
+        let done = handle(&state, triage("done-1", TriageState::Done, 0)).await.expect("done");
+        assert_eq!(done["session"]["triage"]["state"], "done", "{done}");
+        assert_eq!(done["session"]["triage"]["triageRevision"], 1, "{done}");
+
+        let stale = handle(&state, triage("undo-stale", TriageState::Open, 0)).await.expect_err("a stale undo");
+        assert_eq!(stale.code, ScopeErrorCode::RequestConflict, "{}", stale.message);
+        assert_eq!(state.agent_events.triage(session_id).state(), TriageState::Done, "a refused undo changed nothing");
+
+        let undone = handle(&state, triage("undo-1", TriageState::Open, 1)).await.expect("undo");
+        assert_eq!(undone["session"]["triage"]["state"], "open", "{undone}");
+        let stored = crate::remote::companion_state::CompanionStateStore::open(dir.path().join(TEAM_MACHINE_STATE_FILE))
+            .expect("store")
+            .snapshot()
+            .expect("snapshot");
+        let mark = &stored.session_triage[session_id];
+        assert_eq!((mark.revision, mark.settled_at_ms), (2, None));
+    }
+
+    #[tokio::test]
+    async fn a_scheduled_send_to_a_busy_pane_queues_and_types_nothing() {
+        use crate::agent_control::{ClearUnknownDraftPayload, ScheduledSendPayload, SendMode};
+        let session_id = "team-send";
+        let (backend, state, _dir) = team_pane(session_id);
+        let queued = handle(&state, AgentControlOp::ScheduledSend(ScheduledSendPayload {
+            request_id: "send-1".into(),
+            session_id: session_id.into(),
+            text: "run the tests".into(),
+            mode: SendMode::AfterTurn,
+        }))
+        .await
+        .expect("the send is queued");
+        assert_eq!(queued["requestId"], "send-1", "{queued}");
+        assert!(!queued["delivery"].is_null(), "{queued}");
+        assert!(backend.writes.lock().expect("writes").is_empty(), "a pane never read idle is not typed into");
+
+        let cleared = handle(&state, AgentControlOp::ClearUnknownDraft(ClearUnknownDraftPayload {
+            request_id: "clear-1".into(),
+            session_id: session_id.into(),
+            draft_request_id: "never-sent".into(),
+        }))
+        .await
+        .expect("clearing types nothing");
+        assert_eq!(cleared["cleared"], true, "{cleared}");
+        assert!(backend.writes.lock().expect("writes").is_empty());
+    }
+
+    /// The daemon's own send dispatcher, with its `mutation.failed` events handed to the test.
+    struct RecordingDispatcher {
+        inner: DaemonSendDispatcher,
+        failed: tokio::sync::mpsc::UnboundedSender<crate::remote::machine_protocol::MutationFailedEvent>,
+    }
+
+    impl crate::agent_control::send_queue::SendDispatcher for RecordingDispatcher {
+        fn deliver(
+            &self,
+            row: crate::agent_control::send_queue::QueuedSend,
+        ) -> futures_util::future::BoxFuture<'static, crate::agent_control::send_queue::DispatchOutcome> {
+            crate::agent_control::send_queue::SendDispatcher::deliver(&self.inner, row)
+        }
+
+        fn interrupt(
+            &self,
+            session_id: String,
+            request_id: String,
+        ) -> futures_util::future::BoxFuture<'static, Result<(), String>> {
+            crate::agent_control::send_queue::SendDispatcher::interrupt(&self.inner, session_id, request_id)
+        }
+
+        fn draft_hold(&self, session_id: &str) -> Option<crate::agent_control::send_queue::QueueReason> {
+            crate::agent_control::send_queue::SendDispatcher::draft_hold(&self.inner, session_id)
+        }
+
+        fn alive(&self, session_id: String) -> futures_util::future::BoxFuture<'static, bool> {
+            crate::agent_control::send_queue::SendDispatcher::alive(&self.inner, session_id)
+        }
+
+        fn mutation_failed(&self, event: crate::remote::machine_protocol::MutationFailedEvent) {
+            let _ = self.failed.send(event);
+        }
+    }
+
+    /// Queues a paired device's send to a pane that never read idle, lets `withdraw` take the
+    /// device's authority away, then makes the pane ready: the drain must refuse the row before
+    /// its first byte, fail it `UNAUTHORIZED` and tell clients, and audit it under the device.
+    async fn a_withdrawn_sender_is_refused_at_drain(
+        session_id: &str,
+        expected_audit_code: &str,
+        withdraw: impl FnOnce(&RemoteGatewayState, &str),
+    ) {
+        use crate::agent_control::send_queue::{SendDispatcher, SendQueueStore, SendQueueWorker, SendStatus, UNAUTHORIZED};
+        use crate::agent_control::{ScheduledSendPayload, SendMode};
+        let (backend, state) = pane(session_id, "$ ");
+        state.set_agent_control(true, Vec::new()).expect("enable in memory");
+        let pin = state
+            .auth_manager
+            .create_scoped_pairing_code(
+                crate::remote::auth::DevicePermission::Control,
+                crate::remote::auth::DeviceAccessScope::Machine,
+            )
+            .expect("machine control pin");
+        let (_token, device) = state.auth_manager.exchange_pairing_code(&pin, "hub").expect("exchange");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(
+            crate::remote::companion_state::CompanionStateStore::open(dir.path().join(TEAM_MACHINE_STATE_FILE))
+                .expect("store"),
+        );
+        let (failed, mut failures) = tokio::sync::mpsc::unbounded_channel();
+        let dispatcher: Arc<dyn SendDispatcher> = Arc::new(RecordingDispatcher {
+            inner: DaemonSendDispatcher { state: Arc::downgrade(&state) },
+            failed,
+        });
+        let worker = SendQueueWorker::new(
+            SendQueueStore::new(store),
+            None,
+            Arc::clone(&state.agent_events),
+            dispatcher,
+            Arc::new(|| reference_input::SystemReferenceClock.now_ms()),
+        );
+        let queued = worker
+            .submit(
+                ScheduledSendPayload {
+                    request_id: "late-1".into(),
+                    session_id: session_id.into(),
+                    text: "run the tests".into(),
+                    mode: SendMode::AfterTurn,
+                },
+                Some(device.id.clone()),
+            )
+            .await
+            .expect("the send is queued");
+        assert!(matches!(queued.status, SendStatus::Queued { .. }), "a pane never read idle holds the send");
+        assert_eq!(queued.submitted_by_device_id.as_deref(), Some(device.id.as_str()));
+
+        withdraw(&*state, &device.id);
+        // Ready before the worker starts, so its startup drain is the drain under test.
+        state.agent_events.publish(reading(session_id, AgentControlState::Idle, AgentStateSource::Screen));
+        tokio::spawn(Arc::clone(&worker).run());
+        let event = tokio::time::timeout(std::time::Duration::from_secs(10), failures.recv())
+            .await
+            .expect("the drain settles the row")
+            .expect("a mutation.failed event");
+        assert_eq!(
+            (event.request_id.as_str(), event.kind.as_str(), event.code.as_str()),
+            ("late-1", "scheduledSend", UNAUTHORIZED)
+        );
+        let row = worker.store().get("late-1").expect("read").expect("the row");
+        assert!(matches!(row.status, SendStatus::Failed { ref code, .. } if code == UNAUTHORIZED));
+        assert_eq!(backend.write_attempts.load(std::sync::atomic::Ordering::SeqCst), 0, "zero bytes typed");
+        assert!(backend.writes.lock().expect("writes").is_empty());
+        let audit = state.agent_control_audit.recent();
+        let record = audit.last().expect("the refused delivery is audited");
+        assert_eq!((record.device_id.as_str(), record.code.as_str()), (device.id.as_str(), expected_audit_code));
+    }
+
+    #[tokio::test]
+    async fn a_scheduled_send_is_refused_at_drain_once_agent_control_is_off() {
+        a_withdrawn_sender_is_refused_at_drain("team-send-switch-off", "FORBIDDEN", |state, _device_id| {
+            state.set_agent_control(false, Vec::new()).expect("disable in memory");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_scheduled_send_is_refused_at_drain_once_its_device_is_revoked() {
+        a_withdrawn_sender_is_refused_at_drain("team-send-revoked", "UNAUTHORIZED", |state, device_id| {
+            assert!(state.auth_manager.revoke_device(device_id).expect("revoke"));
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -5401,7 +6413,13 @@ mod tests {
     #[tokio::test]
     async fn agent_prompt_answer_with_the_current_revision_writes_the_option_key() {
         let session_id = "agent-prompt-answer-current";
-        let (backend, state) = pane(session_id, CODEX_MENU);
+        // The menu redraws its highlight as each Down lands, as Codex does.
+        let moved = crate::test_support::highlight_moved_down(
+            CODEX_MENU,
+            '\u{203a}',
+            &["1. Update now", "2. Skip", "3. Skip until next version"],
+        );
+        let (backend, state) = moving_pane(session_id, CODEX_MENU, moved);
         let prompt = desktop_prompt(&state, session_id).await;
 
         let receipt = prompt_answer(
@@ -5431,7 +6449,13 @@ mod tests {
         session_id: &str,
         text: String,
     ) -> (Arc<FixedPane>, Result<crate::scoped_contracts::DeliveryReceipt, ScopeError>) {
-        let (backend, state) = pane(session_id, CLAUDE_QUESTION);
+        // The question redraws its highlight as each Down lands, as Claude does.
+        let moved = crate::test_support::highlight_moved_down(
+            CLAUDE_QUESTION,
+            '\u{276f}',
+            &["1. LM-O", "2. YCB-V", "3. T-LESS", "4. Type something."],
+        );
+        let (backend, state) = moving_pane(session_id, CLAUDE_QUESTION, moved);
         let prompt = prompt_get(&state, session_id, Some("claude".into()))
             .await
             .expect("the screen is readable")

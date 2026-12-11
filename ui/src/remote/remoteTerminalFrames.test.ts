@@ -89,6 +89,39 @@ describe("stripTerminalControlSequences", () => {
     const input = "spinner line\ndifferent line\nspinner line";
     expect(stripTerminalControlSequences(input)).toBe("spinner line\ndifferent line\nspinner line");
   });
+
+  describe("clipboard protocols (OSC 52, OSC 1337 Copy, Kitty OSC 5522)", () => {
+    // The remote clients ship no VT parser, so mirror and compatibility text only ever goes
+    // through this stripper: a clipboard sequence must leave neither payload nor control bytes.
+    const clipboardSequences: Array<[string, string]> = [
+      ["OSC 52 read, BEL", "\x1b]52;c;?\x07"],
+      ["OSC 52 read, ST", "\x1b]52;c;?\x1b\\"],
+      ["OSC 52 write", "\x1b]52;c;SGVsbG8=\x07"],
+      ["OSC 52 clear", "\x1b]52;c;\x07"],
+      ["OSC 1337 Copy", "\x1b]1337;Copy=:SGVsbG8=\x07"],
+      ["OSC 1337 CopyToClipboard", "\x1b]1337;CopyToClipboard=\x07\x1b]1337;EndCopy\x1b\\"],
+      ["OSC 5522 read", "\x1b]5522;type=read;dGV4dC9wbGFpbg==\x1b\\"],
+      [
+        "OSC 5522 write",
+        "\x1b]5522;type=write\x1b\\\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;SGVsbG8=\x1b\\\x1b]5522;type=wdata\x1b\\",
+      ],
+      ["mode 5522 enable", "\x1b[?5522h"],
+    ];
+
+    it.each(clipboardSequences)("strips %s from mirrored output", (_name, sequence) => {
+      expect(stripTerminalControlSequences(`before${sequence}after`)).toBe("beforeafter");
+    });
+
+    it.each(clipboardSequences)("strips %s from an enveloped output frame", (_name, sequence) => {
+      const frame = `${REMOTE_TERMINAL_FRAME_PREFIX}${JSON.stringify({
+        kind: "output",
+      })}${REMOTE_TERMINAL_FRAME_TERMINATOR}prompt$ ${sequence}done`;
+      const text = resolveChatDisplayText(frame, false);
+      expect(text).toBe("prompt$ done");
+      expect(text).not.toContain("SGVsbG8");
+      expect(text).not.toContain("Hello");
+    });
+  });
 });
 
 describe("collapseRepeatedLines", () => {

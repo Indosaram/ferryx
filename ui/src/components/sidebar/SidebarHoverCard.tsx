@@ -29,6 +29,45 @@ export function sidebarActivityLabel(live: SidebarRowLive): string {
   }
 }
 
+/**
+ * Warms data for a hovered row (e.g. a workspace snapshot). It receives an `AbortSignal` that
+ * fires when the pointer moves on, and may return a release callback. It must only load data:
+ * attaching or mounting a native terminal surface from a hover is never allowed.
+ */
+export type SidebarHoverPreload = (signal: AbortSignal) => void | (() => void);
+
+export const SIDEBAR_HOVER_PRELOAD_DELAY_MS = 50;
+
+type PreloadSlot = {
+  id: string;
+  controller: AbortController;
+  timer: ReturnType<typeof setTimeout> | null;
+  release: (() => void) | null;
+};
+
+/** The single preload slot shared by every sidebar row: entering a row always frees the previous one. */
+let preloadSlot: PreloadSlot | null = null;
+
+function releaseSidebarHoverPreload(id?: string) {
+  const slot = preloadSlot;
+  if (!slot || (id !== undefined && slot.id !== id)) return;
+  preloadSlot = null;
+  if (slot.timer !== null) clearTimeout(slot.timer);
+  slot.controller.abort();
+  slot.release?.();
+}
+
+function scheduleSidebarHoverPreload(id: string, onPreload: SidebarHoverPreload) {
+  releaseSidebarHoverPreload();
+  const slot: PreloadSlot = { id, controller: new AbortController(), timer: null, release: null };
+  slot.timer = setTimeout(() => {
+    slot.timer = null;
+    const release = onPreload(slot.controller.signal);
+    if (typeof release === "function") slot.release = release;
+  }, SIDEBAR_HOVER_PRELOAD_DELAY_MS);
+  preloadSlot = slot;
+}
+
 type OpenCard = { id: string; trigger: HTMLElement; boundary: HTMLElement; payload: SidebarHoverCardPayload };
 type CardContext = {
   openId?: string;
@@ -36,6 +75,7 @@ type CardContext = {
   keyboard: RefObject<boolean | null>;
   enter: (id: string, trigger: HTMLElement, payload: SidebarHoverCardPayload, immediate: boolean) => void;
   dismiss: (id?: string, warm?: boolean) => void;
+  preload: (id: string, onPreload: SidebarHoverPreload) => void;
   setDragging: (dragging: boolean) => void;
 };
 const Context = createContext<CardContext | null>(null);
@@ -44,7 +84,7 @@ export function SidebarHoverCardProvider({ children, disabled = false }: { child
   const outer = useContext(Context);
   const dismiss = outer?.dismiss;
   useEffect(() => { if (disabled) dismiss?.(); }, [disabled, dismiss]);
-  return outer ? <Context.Provider value={disabled ? { ...outer, openId: undefined, enter: () => undefined } : outer}>{children}</Context.Provider> : (
+  return outer ? <Context.Provider value={disabled ? { ...outer, openId: undefined, enter: () => undefined, preload: () => undefined } : outer}>{children}</Context.Provider> : (
     <HoverCardRoot disabled={disabled}>{children}</HoverCardRoot>
   );
 }
@@ -101,8 +141,13 @@ function HoverCardRoot({ children, disabled }: { children: ReactNode; disabled: 
     if (immediate || warm) open();
     else timer.current = setTimeout(open, 400);
   }, [dismiss]);
+  const preload = useCallback((id: string, onPreload: SidebarHoverPreload) => {
+    if (disabledRef.current || dragging.current) return;
+    scheduleSidebarHoverPreload(id, onPreload);
+  }, []);
   const setDragging = useCallback((value: boolean) => {
     dragging.current = value;
+    if (value) releaseSidebarHoverPreload();
     dismiss();
   }, [dismiss]);
 
@@ -126,7 +171,11 @@ function HoverCardRoot({ children, disabled }: { children: ReactNode; disabled: 
       boundaryObserver.current?.disconnect();
     };
   }, [dismiss]);
-  useEffect(() => { if (disabled) dismiss(); }, [disabled, dismiss]);
+  useEffect(() => {
+    if (!disabled) return;
+    releaseSidebarHoverPreload();
+    dismiss();
+  }, [disabled, dismiss]);
   useLayoutEffect(() => {
     if (!card || !surface.current) return;
     const boundaryRect = card.boundary.getBoundingClientRect();
@@ -140,7 +189,7 @@ function HoverCardRoot({ children, disabled }: { children: ReactNode; disabled: 
     const top = Math.max(8, Math.min(preferredTop, Math.max(8, window.innerHeight - 8 - cardHeight)));
     setPosition({ left, top, width });
   }, [card]);
-  const value = useMemo(() => ({ openId: card?.id, tooltipId, keyboard, enter, dismiss, setDragging }), [card?.id, tooltipId, enter, dismiss, setDragging]);
+  const value = useMemo(() => ({ openId: card?.id, tooltipId, keyboard, enter, dismiss, preload, setDragging }), [card?.id, tooltipId, enter, dismiss, preload, setDragging]);
   const connectivity = card?.payload.hostConnectivity;
   return <Context.Provider value={value}>
     {children}
@@ -159,16 +208,36 @@ function HoverCardRoot({ children, disabled }: { children: ReactNode; disabled: 
   </Context.Provider>;
 }
 
-export function useSidebarHoverCardTrigger({ id, payload, disabled = false }: { id: string; payload: SidebarHoverCardPayload; disabled?: boolean }): HTMLAttributes<HTMLElement> {
+export function useSidebarHoverCardTrigger({ id, payload, disabled = false, onPreload }: {
+  id: string;
+  payload: SidebarHoverCardPayload;
+  disabled?: boolean;
+  /** Fired after the pointer rests on the row for `SIDEBAR_HOVER_PRELOAD_DELAY_MS`; never on touch. */
+  onPreload?: SidebarHoverPreload;
+}): HTMLAttributes<HTMLElement> {
   const context = useContext(Context);
   const dismiss = context?.dismiss;
-  useEffect(() => () => dismiss?.(id), [dismiss, id]);
-  useEffect(() => { if (disabled) dismiss?.(id); }, [disabled, dismiss, id]);
+  useEffect(() => () => {
+    dismiss?.(id);
+    releaseSidebarHoverPreload(id);
+  }, [dismiss, id]);
+  useEffect(() => {
+    if (!disabled) return;
+    dismiss?.(id);
+    releaseSidebarHoverPreload(id);
+  }, [disabled, dismiss, id]);
   if (!context || disabled) return {};
   return {
     "aria-describedby": context.openId === id ? context.tooltipId : undefined,
-    onPointerEnter: (event) => { if (event.pointerType !== "touch") context.enter(id, event.currentTarget, payload, false); },
-    onPointerLeave: () => context.dismiss(id, true),
+    onPointerEnter: (event) => {
+      if (event.pointerType === "touch") return;
+      context.enter(id, event.currentTarget, payload, false);
+      if (onPreload) context.preload(id, onPreload);
+    },
+    onPointerLeave: () => {
+      context.dismiss(id, true);
+      releaseSidebarHoverPreload(id);
+    },
     onPointerDown: () => context.dismiss(),
     onBlur: () => context.dismiss(id),
     onFocus: (event) => {

@@ -23,6 +23,7 @@ pub mod outcome;
 pub mod parent_watch;
 pub mod pending_input;
 pub mod policy;
+pub mod send_queue;
 
 #[cfg(test)]
 mod inbox_tests;
@@ -186,6 +187,19 @@ pub enum AgentControlOp {
         args: Vec<String>,
         request_id: String,
     },
+    /// An agent's question to the person, recorded in the inbox. Allowed while the machine's
+    /// agent-control switch is off: it types nothing into any pane.
+    Ask(AskPayload),
+    /// The person's answer to one inbox ask; a detached or non-blocking ask is mailed to its
+    /// pane once, on the pane's next idle edge.
+    InboxAnswer(InboxAnswerPayload),
+    InboxCancel(InboxCancelPayload),
+    /// Done / snooze / undo for the session's current attention episode.
+    Triage(TriagePayload),
+    /// A send that waits for its moment (`agent_control::send_queue`). Types into the pane.
+    ScheduledSend(ScheduledSendPayload),
+    /// Resolves a send held with an unknown outcome and drops the unknown human draft.
+    ClearUnknownDraft(ClearUnknownDraftPayload),
 }
 
 fn is_zero_u64(value: &u64) -> bool {
@@ -195,25 +209,82 @@ fn is_zero_u64(value: &u64) -> bool {
 impl AgentControlOp {
     /// Send, Answer and Stop type into the pane. They are never retried with a new request id.
     pub fn is_input_mutation(&self) -> bool {
-        matches!(
-            self,
+        match self {
             Self::Send { .. }
-                | Self::Answer { .. }
-                | Self::Stop { .. }
-                | Self::Deliver { .. }
-                | Self::Spawn { .. }
-        )
+            | Self::Answer { .. }
+            | Self::Stop { .. }
+            | Self::Deliver { .. }
+            | Self::Spawn { .. } => true,
+            Self::List | Self::Read { .. } | Self::Wait { .. } | Self::Events { .. } | Self::Acknowledge { .. } => false,
+            Self::Ask(_)
+            | Self::InboxAnswer(_)
+            | Self::InboxCancel(_)
+            | Self::Triage(_)
+            | Self::ScheduledSend(_)
+            | Self::ClearUnknownDraft(_) => {
+                self.team_machine_op().is_some_and(TeamMachineOp::is_input_mutation)
+            }
+        }
     }
 
     pub fn mutation_request_id(&self) -> Option<String> {
-        match self {
+        let id = match self {
             Self::Send { request_id, .. }
             | Self::Answer { request_id, .. }
-            | Self::Stop { request_id, .. } => request_id.clone().filter(|id| !id.is_empty()),
-            Self::Deliver { request_id, .. } | Self::Spawn { request_id, .. } => {
-                Some(request_id.clone()).filter(|id| !id.is_empty())
-            }
-            _ => None,
+            | Self::Stop { request_id, .. } => request_id.clone(),
+            Self::Deliver { request_id, .. } | Self::Spawn { request_id, .. } => Some(request_id.clone()),
+            Self::Ask(AskPayload { request_id, .. })
+            | Self::InboxAnswer(InboxAnswerPayload { request_id, .. })
+            | Self::InboxCancel(InboxCancelPayload { request_id, .. })
+            | Self::Triage(TriagePayload { request_id, .. })
+            | Self::ScheduledSend(ScheduledSendPayload { request_id, .. })
+            | Self::ClearUnknownDraft(ClearUnknownDraftPayload { request_id, .. }) => Some(request_id.clone()),
+            Self::List | Self::Read { .. } | Self::Wait { .. } | Self::Events { .. } | Self::Acknowledge { .. } => None,
+        };
+        id.filter(|id| !id.is_empty())
+    }
+
+    /// The team-machine operation this op carries, `None` for the original control surface.
+    pub fn team_machine_op(&self) -> Option<TeamMachineOp> {
+        match self {
+            Self::Ask(_) => Some(TeamMachineOp::Ask),
+            Self::InboxAnswer(_) => Some(TeamMachineOp::InboxAnswer),
+            Self::InboxCancel(_) => Some(TeamMachineOp::InboxCancel),
+            Self::Triage(_) => Some(TeamMachineOp::Triage),
+            Self::ScheduledSend(_) => Some(TeamMachineOp::ScheduledSend),
+            Self::ClearUnknownDraft(_) => Some(TeamMachineOp::ClearUnknownDraft),
+            Self::List
+            | Self::Read { .. }
+            | Self::Send { .. }
+            | Self::Answer { .. }
+            | Self::Stop { .. }
+            | Self::Deliver { .. }
+            | Self::Wait { .. }
+            | Self::Events { .. }
+            | Self::Acknowledge { .. }
+            | Self::Spawn { .. } => None,
+        }
+    }
+
+    /// The pane a team-machine op names, when it names one. An inbox answer or cancel names its
+    /// ask, never a pane.
+    pub fn team_session_id(&self) -> Option<&str> {
+        match self {
+            Self::Ask(AskPayload { session_id, .. })
+            | Self::Triage(TriagePayload { session_id, .. })
+            | Self::ScheduledSend(ScheduledSendPayload { session_id, .. })
+            | Self::ClearUnknownDraft(ClearUnknownDraftPayload { session_id, .. }) => Some(session_id),
+            Self::InboxAnswer(_) | Self::InboxCancel(_) => None,
+            Self::List
+            | Self::Read { .. }
+            | Self::Send { .. }
+            | Self::Answer { .. }
+            | Self::Stop { .. }
+            | Self::Deliver { .. }
+            | Self::Wait { .. }
+            | Self::Events { .. }
+            | Self::Acknowledge { .. }
+            | Self::Spawn { .. } => None,
         }
     }
 }
@@ -275,6 +346,14 @@ pub struct TriagePayload {
     /// Required by `Snoozed`, ignored otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snooze_until_ms: Option<u64>,
+    /// The attention episode the caller triaged. A different current episode is a
+    /// `REQUEST_CONFLICT`: a new episode is never settled by a mark meant for an older one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_episode: Option<String>,
+    /// The triage revision the caller saw. `Open` with a revision is an undo of the last mark;
+    /// a revision that moved on since is a `REQUEST_CONFLICT`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
 }
 
 /// When a scheduled send types its text.
@@ -367,6 +446,17 @@ impl TeamMachineOp {
         }
     }
 
+    /// The capability a peer must advertise before this operation is sent to it.
+    pub fn capability(self) -> &'static str {
+        use crate::daemon::protocol::{INBOX_ASK_V1, RESOURCE_PRESSURE_V1, SCHEDULED_SEND_V1, SESSION_TRIAGE_V1};
+        match self {
+            Self::Ask | Self::InboxAnswer | Self::InboxCancel => INBOX_ASK_V1,
+            Self::Triage => SESSION_TRIAGE_V1,
+            Self::ScheduledSend | Self::ClearUnknownDraft => SCHEDULED_SEND_V1,
+            Self::HostResources => RESOURCE_PRESSURE_V1,
+        }
+    }
+
     /// Whether the operation changes stored state without typing into a pane.
     pub fn is_state_mutation(self) -> bool {
         match self {
@@ -385,6 +475,9 @@ impl TeamMachineOp {
 /// Local list/read/send/answer/stop stay on `agentControlV1`. Anything that crosses a host,
 /// or that reads the observer stream, requires `agentControlRemoteV1`.
 pub fn required_capability(op: &AgentControlOp, host_id: Option<&str>) -> &'static str {
+    if let Some(team) = op.team_machine_op() {
+        return team.capability();
+    }
     if matches!(op, AgentControlOp::Deliver { .. }) {
         return AGENT_CONTROL_RECEIPTS_CAPABILITY;
     }

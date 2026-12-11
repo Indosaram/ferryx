@@ -852,6 +852,19 @@ pub fn parse_pi_prompt(agent: &str, screen: &str) -> Option<ReferencePrompt> {
     None
 }
 
+/// The pi card a screen shows after an answer's own moves, read to verify the row before Enter.
+///
+/// [parse_pi_prompt] offers a dialog only while its cursor is on the first row, because a cursor
+/// moved by hand is one no plan was made from. After the answer's own moves the cursor is meant to
+/// be off that row, so this reads the dialog as `moved` and still requires its hint to end the
+/// screen. Its id carries the cursor it read, so a caller compares [pi_prompt_content_id]s.
+pub fn parse_pi_prompt_after_moves(screen: &str) -> Option<PiParsedPrompt> {
+    let active = |parsed: &PiParsedPrompt| pi_prompt_tail_is_active(parsed, screen);
+    parse_pi_model(screen)
+        .filter(active)
+        .or_else(|| parse_pi_dialog(screen, true).filter(active))
+}
+
 /// The lane's detector as the shared signature sees it (task 9's dispatch table).
 pub fn pi_prompt_detector() -> ReferencePromptDetector {
     parse_pi_prompt
@@ -1271,6 +1284,11 @@ mod tests {
         assert_eq!(pi_prompt_cursor(&moved.prompt.id), Some(1));
         // the answer walks up to the row the tap named, from where the cursor stands
         assert_eq!(key_plan(&moved.prompt, option(0)), vec!["up", "enter"]);
+        // the answer route's own read after its moves sees the moved cursor on the same card
+        let offered = parse_pi_prompt("pi", DIALOG_SELECT).expect("offered");
+        let after = parse_pi_prompt_after_moves(DIALOG_SELECT_CURSOR_MOVED).expect("still the dialog");
+        assert_eq!(after.selected_index, 1);
+        assert_eq!(pi_prompt_content_id(&after.prompt.id), pi_prompt_content_id(&offered.id));
     }
 
     #[test]

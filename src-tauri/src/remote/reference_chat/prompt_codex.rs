@@ -186,6 +186,21 @@ pub struct ReferenceCodexPrompt {
     pub row_key: Option<ReferenceKeyStep>,
 }
 
+impl ReferenceCodexPrompt {
+    /// The row the screen shows the cursor on, when the screen draws one.
+    ///
+    /// Every menu reader requires exactly one cursor-marked row before it reads a card, so its
+    /// `selected_index` is the drawn cursor. Two cards draw no row for it: the collapsed queue
+    /// shows only a count (its `selected_index` is the rollout's starting row), and a free-form
+    /// question has no rows at all. Both are `None` here, so an answer that would walk from such a
+    /// row cannot claim to have verified it before its Enter.
+    pub fn caret(&self) -> Option<usize> {
+        let drawn = self.responder != ReferenceCodexResponder::QueuedQuestion
+            && !self.prompt.options.is_empty();
+        drawn.then_some(self.selected_index)
+    }
+}
+
 /// The lane's detector, satisfying task 1's [`ReferencePromptDetector`] alias. The dispatcher
 /// (task 9) routes by agent; a screen handed here under another id is refused.
 pub fn detect_reference_codex_prompt(agent: &str, screen: &str) -> Option<ReferencePrompt> {

@@ -3,7 +3,9 @@ import { useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { loadAppearanceSettings, saveAppearanceSettings, useAppearanceSettings } from "../lib/appearanceSettings";
+import { executePaletteOpenInSplit, planPaletteOpenInSplit } from "../lib/paletteSplit";
 import { isMacShortcutPlatform, shortcutLabel } from "../lib/shortcuts";
+import type { PaneNode } from "../state/paneTree";
 import type { ThemeDocumentV1 } from "../lib/themeDocument";
 import type { TerminalTab, Worktree } from "../lib/types";
 import { CommandPalette } from "./CommandPalette";
@@ -64,16 +66,16 @@ describe("CommandPalette", () => {
     saveAppearanceSettings({ customThemes });
     render(<AppearancePalette />);
     expect(screen.getByRole("region", { name: "Worktrees" })).toBeInTheDocument();
-    expect(screen.getByRole("region", { name: "Terminal tabs" })).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Sessions / Tabs" })).toBeInTheDocument();
 
     const input = screen.getByPlaceholderText("Search worktrees and terminal tabs");
     fireEvent.change(input, { target: { value: "theme" } });
     const commands = within(screen.getByRole("region", { name: "Commands" }));
     expect(commands.getAllByRole("button").map((button) => button.dataset.commandId)).toEqual([
-      "appearance.cycleTheme", "appearance.theme.ocean", "appearance.theme.sunrise",
+      "appearance.theme.ocean", "appearance.theme.sunrise", "appearance.cycleTheme",
     ]);
     expect(screen.queryByRole("region", { name: "Worktrees" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("region", { name: "Terminal tabs" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Sessions / Tabs" })).not.toBeInTheDocument();
 
     fireEvent.change(input, { target: { value: "zzz" } });
     expect(screen.queryByRole("region", { name: "Commands" })).not.toBeInTheDocument();
@@ -175,5 +177,146 @@ describe("CommandPalette", () => {
     fireEvent.click(command);
     expect(onNewWindow).toHaveBeenCalledOnce();
     expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("ranks prefix and word-boundary hits first and highlights merged spans with <mark>", () => {
+    render(
+      <CommandPalette open worktrees={worktrees} tabs={tabs} onSelectWorktree={vi.fn()} onSelectTab={vi.fn()} onClose={vi.fn()} />,
+    );
+    fireEvent.change(screen.getByPlaceholderText("Search worktrees and terminal tabs"), { target: { value: "shell" } });
+    const sessions = screen.getByRole("region", { name: "Sessions / Tabs" });
+    const marks = Array.from(sessions.querySelectorAll("mark")).map((mark) => mark.textContent);
+    expect(marks).toEqual(["shell"]);
+    expect(within(sessions).getByRole("button", { name: "feature shell" })).toBeInTheDocument();
+
+    fireEvent.change(screen.getByPlaceholderText("Search worktrees and terminal tabs"), { target: { value: "ma" } });
+    const worktreeRows = within(screen.getByRole("region", { name: "Worktrees" })).getAllByRole("button");
+    expect(worktreeRows[0]).toHaveTextContent("main");
+    expect(worktreeRows[0].querySelector("mark")).toHaveTextContent("ma");
+  });
+
+  it("moves the active row with ArrowDown/ArrowUp/Home/End, wraps, and runs it on Enter", () => {
+    const onSelectWorktree = vi.fn();
+    const onSelectTab = vi.fn();
+    const onClose = vi.fn();
+    render(
+      <CommandPalette open worktrees={worktrees} tabs={tabs} onSelectWorktree={onSelectWorktree} onSelectTab={onSelectTab} onClose={onClose} />,
+    );
+    const input = screen.getByPlaceholderText("Search worktrees and terminal tabs");
+    const activeLabel = () => document.getElementById(input.getAttribute("aria-activedescendant") ?? "")?.textContent;
+    expect(activeLabel()).toContain("main");
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    expect(activeLabel()).toBe("feature shell");
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    expect(activeLabel()).toContain("orca/ws/main");
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    expect(activeLabel()).toContain("feature-search");
+    fireEvent.keyDown(input, { key: "End" });
+    expect(activeLabel()).toBe("feature shell");
+    fireEvent.keyDown(input, { key: "Home" });
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(onSelectTab).toHaveBeenCalledWith("tab-main");
+    expect(onSelectWorktree).not.toHaveBeenCalled();
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("runs registry shortcut commands and refuses disabled ones on click and Enter", () => {
+    const closeTab = vi.fn();
+    const onClose = vi.fn();
+    const view = render(
+      <CommandPalette
+        open
+        worktrees={worktrees}
+        tabs={tabs}
+        onSelectWorktree={vi.fn()}
+        onSelectTab={vi.fn()}
+        shortcutHandlers={{ "tab.close": closeTab }}
+        shortcutContext={{ hasActiveTab: false }}
+        onClose={onClose}
+      />,
+    );
+    const input = screen.getByPlaceholderText("Search worktrees and terminal tabs");
+    fireEvent.change(input, { target: { value: "close active tab" } });
+    const command = document.querySelector('[data-command-id="tab.close"]')!;
+    expect(command).toHaveAttribute("aria-disabled", "true");
+    expect(input.getAttribute("aria-activedescendant")).toBe(command.id);
+    expect(document.querySelector('[data-command-id="commandPalette.open"]')).toBeNull();
+    fireEvent.click(command);
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(closeTab).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+
+    view.rerender(
+      <CommandPalette
+        open
+        worktrees={worktrees}
+        tabs={tabs}
+        onSelectWorktree={vi.fn()}
+        onSelectTab={vi.fn()}
+        shortcutHandlers={{ "tab.close": closeTab }}
+        shortcutContext={{ hasActiveTab: true }}
+        onClose={onClose}
+      />,
+    );
+    expect(document.querySelector('[data-command-id="tab.close"]')).not.toHaveAttribute("aria-disabled");
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(closeTab).toHaveBeenCalledOnce();
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("opens a tab in a split with Alt+Enter or the inline Split button and refuses redundant splits", () => {
+    const root: PaneNode = { type: "leaf", leafId: "leaf-main" };
+    const moveTabToSplit = vi.fn();
+    const onClose = vi.fn();
+    const plan = (tabId: string) => planPaletteOpenInSplit(root, tabId, "tab-main", "leaf-main", { targetGroupId: "group-1" });
+    const onOpenTabInSplit = vi.fn((tabId: string) => executePaletteOpenInSplit(plan(tabId), moveTabToSplit));
+    const onSelectTab = vi.fn();
+    render(
+      <CommandPalette
+        open
+        worktrees={worktrees}
+        tabs={tabs}
+        onSelectWorktree={vi.fn()}
+        onSelectTab={onSelectTab}
+        onOpenTabInSplit={onOpenTabInSplit}
+        canOpenTabInSplit={(tabId) => plan(tabId).ok}
+        onClose={onClose}
+      />,
+    );
+    const input = screen.getByPlaceholderText("Search worktrees and terminal tabs");
+
+    fireEvent.change(input, { target: { value: "main" } });
+    fireEvent.keyDown(input, { key: "Enter", altKey: true });
+    expect(onOpenTabInSplit).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: "End" });
+    expect(screen.getByRole("button", { name: "Open in split" })).toBeDisabled();
+    fireEvent.keyDown(input, { key: "Enter", altKey: true });
+    expect(onOpenTabInSplit).not.toHaveBeenCalled();
+    expect(moveTabToSplit).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(onSelectTab).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog", { name: "Command palette" })).toBeInTheDocument();
+
+    fireEvent.change(input, { target: { value: "shell" } });
+    fireEvent.keyDown(input, { key: "Enter", altKey: true });
+    expect(moveTabToSplit).toHaveBeenCalledWith("tab-feature", "group-1", "horizontal", "second", { tabId: "tab-main", leafId: "leaf-main" });
+    expect(onSelectTab).not.toHaveBeenCalled();
+    expect(onClose).toHaveBeenCalledOnce();
+
+    fireEvent.click(screen.getByRole("button", { name: "Open in split" }));
+    expect(moveTabToSplit).toHaveBeenCalledTimes(2);
+  });
+
+  it("hides the inline Split button when no split handler is installed", () => {
+    render(
+      <CommandPalette open worktrees={worktrees} tabs={tabs} onSelectWorktree={vi.fn()} onSelectTab={vi.fn()} onClose={vi.fn()} />,
+    );
+    const input = screen.getByPlaceholderText("Search worktrees and terminal tabs");
+    fireEvent.change(input, { target: { value: "shell" } });
+    expect(screen.queryByRole("button", { name: "Open in split" })).not.toBeInTheDocument();
+    fireEvent.keyDown(input, { key: "Enter", altKey: true });
+    expect(screen.getByRole("dialog", { name: "Command palette" })).toBeInTheDocument();
   });
 });

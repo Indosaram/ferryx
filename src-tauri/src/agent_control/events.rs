@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
-use super::{derive_status, AgentControlState, AgentStateSource, AgentTier, ProviderReport};
+use super::{derive_status, AgentControlState, AgentStateSource, AgentTier, ProviderReport, TriageState};
 
 /// Machine-events type for one slim agent-control change.
 pub const AGENT_CONTROL_EVENT: &str = "agentControlChanged";
@@ -341,7 +341,97 @@ struct Log {
     /// The read store: per session, the current attention episode and whether it was
     /// acknowledged. Kept apart from drafts so an observer tick never undoes an acknowledgement.
     reads: HashMap<String, ReadMark>,
+    /// Per session, the person's triage of an attention episode. Never journaled with the
+    /// stamps: see [`SessionTriage`].
+    triage: HashMap<String, SessionTriage>,
     capacity: usize,
+}
+
+/// One session's triage of an attention episode: settled (done), snoozed, or open.
+///
+/// Kept apart from [`ReadMark`] on purpose. The read mark travels inside [`SessionStamps`] into
+/// the step-55 machine journal, whose readers refuse unknown fields; a populated triage field
+/// must never reach that file. Triage is persisted in the companion store
+/// (`remote::companion_state::SessionTriageMark`) and restored with [`AgentEventBus::seed_triage`].
+/// A mark belongs to one episode: when the session opens a new episode the mark is no longer
+/// effective, so a settled or snoozed session wakes up.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionTriage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snooze_until_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triage_revision: Option<u64>,
+    /// The (settled, snooze) pair the last mark replaced, which an undo restores. In memory
+    /// only: an undo after a daemon restart reopens the episode.
+    #[serde(skip)]
+    previous: Option<(Option<u64>, Option<u64>)>,
+}
+
+impl SessionTriage {
+    /// The wire state of the mark.
+    pub fn state(&self) -> TriageState {
+        match (self.settled_at_ms, self.snooze_until_ms) {
+            (Some(_), _) => TriageState::Done,
+            (None, Some(_)) => TriageState::Snoozed,
+            (None, None) => TriageState::Open,
+        }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.triage_revision.unwrap_or(0)
+    }
+
+    /// A mark for `episode`, carrying `revision` and nothing else.
+    fn open(episode: Option<String>, revision: Option<u64>) -> Self {
+        Self { episode, triage_revision: revision, ..Self::default() }
+    }
+
+    /// A mark as the companion store persisted it, for [`AgentEventBus::seed_triage`]. It has
+    /// nothing to undo: the replaced mark lived in the previous run's memory only.
+    pub fn persisted(
+        episode: Option<String>,
+        settled_at_ms: Option<u64>,
+        snooze_until_ms: Option<u64>,
+        revision: u64,
+    ) -> Self {
+        Self { episode, settled_at_ms, snooze_until_ms, triage_revision: Some(revision), previous: None }
+    }
+}
+
+/// A triage change the person asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriageChange {
+    pub state: TriageState,
+    pub snooze_until_ms: Option<u64>,
+    pub expected_episode: Option<String>,
+    pub expected_revision: Option<u64>,
+}
+
+/// Why a triage change was refused. Nothing changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriageRefusal {
+    /// The session moved on to another episode than the one the caller triaged.
+    StaleEpisode,
+    /// Another device changed the triage after the revision the caller saw.
+    StaleRevision,
+    /// A snooze needs a wake time in the future.
+    InvalidSnooze,
+}
+
+/// The effective mark of `session_id`: its stored mark while that still names the current
+/// episode, else an open mark for the current episode that keeps the revision counting.
+fn effective_triage(log: &Log, session_id: &str) -> SessionTriage {
+    let episode = log.reads.get(session_id).and_then(|mark| mark.episode.clone());
+    match log.triage.get(session_id) {
+        Some(mark) if mark.episode == episode => mark.clone(),
+        Some(mark) => SessionTriage::open(episode, mark.triage_revision),
+        None => SessionTriage::open(episode, None),
+    }
 }
 
 /// One session's current attention episode and whether the owner acknowledged it.
@@ -654,6 +744,7 @@ impl AgentEventBus {
                 latest: HashMap::new(),
                 seeds: HashMap::new(),
                 reads: HashMap::new(),
+                triage: HashMap::new(),
                 capacity,
             }),
             stamp_sink: Mutex::new(None),
@@ -876,6 +967,7 @@ impl AgentEventBus {
         let latest = log.latest.remove(session_id).is_some();
         let seed = log.seeds.remove(session_id).is_some();
         let read = log.reads.remove(session_id).is_some();
+        log.triage.remove(session_id);
         log.retained.retain(|row| row.session_id != session_id);
         drop(log);
         let input = self.inputs.lock().sessions.remove(session_id).is_some();
@@ -905,6 +997,67 @@ impl AgentEventBus {
     /// yet, or one this bus never saw, is unread.
     pub fn read_state(&self, session_id: &str) -> bool {
         self.log.lock().reads.get(session_id).is_some_and(mark_is_read)
+    }
+
+    /// The session's effective triage of its current episode. A mark left on an older episode
+    /// reads open: the new episode woke the session.
+    pub fn triage(&self, session_id: &str) -> SessionTriage {
+        effective_triage(&self.log.lock(), session_id)
+    }
+
+    /// Restores a mark the companion store persisted. It only takes effect while it still names
+    /// the session's current episode, and never replaces a mark this run already made.
+    pub fn seed_triage(&self, session_id: &str, mark: SessionTriage) {
+        self.log.lock().triage.entry(session_id.to_string()).or_insert(mark);
+    }
+
+    /// Applies one triage change to the session's current episode and returns the new mark.
+    ///
+    /// `Done` settles the episode, `Snoozed` hides it until `snooze_until_ms`, and `Open` reopens
+    /// it; `Open` with an expected revision is an undo that restores the mark the last change
+    /// replaced. A stale episode or revision is refused and changes nothing. Every accepted
+    /// change bumps the revision, so two devices cannot both undo the same change.
+    pub fn apply_triage(
+        &self,
+        session_id: &str,
+        change: &TriageChange,
+        now_ms: u64,
+    ) -> Result<SessionTriage, TriageRefusal> {
+        let mut log = self.log.lock();
+        let mut mark = effective_triage(&log, session_id);
+        if change.expected_episode.is_some() && change.expected_episode != mark.episode {
+            return Err(TriageRefusal::StaleEpisode);
+        }
+        if change.expected_revision.is_some_and(|revision| revision != mark.revision()) {
+            return Err(TriageRefusal::StaleRevision);
+        }
+        let replaced = (mark.settled_at_ms, mark.snooze_until_ms);
+        match change.state {
+            TriageState::Done => {
+                mark.previous = Some(replaced);
+                mark.settled_at_ms = Some(now_ms);
+                mark.snooze_until_ms = None;
+            }
+            TriageState::Snoozed => {
+                let until = change
+                    .snooze_until_ms
+                    .filter(|until| *until > now_ms)
+                    .ok_or(TriageRefusal::InvalidSnooze)?;
+                mark.previous = Some(replaced);
+                mark.settled_at_ms = None;
+                mark.snooze_until_ms = Some(until);
+            }
+            TriageState::Open => {
+                let restored = match (change.expected_revision, mark.previous.take()) {
+                    (Some(_), Some(previous)) => previous,
+                    _ => (None, None),
+                };
+                (mark.settled_at_ms, mark.snooze_until_ms) = restored;
+            }
+        }
+        mark.triage_revision = Some(mark.revision().saturating_add(1));
+        log.triage.insert(session_id.to_string(), mark.clone());
+        Ok(mark)
     }
 
     /// Marks the session's current episode read and republishes its latest reading under a new
@@ -1140,6 +1293,22 @@ impl AgentEventBus {
             };
             if let Some(read) = &read {
                 log.reads.insert(observation.session_id.clone(), read.clone());
+            }
+            // A new episode wakes a settled or snoozed session: its mark named the old one.
+            let episode = read.as_ref().and_then(|read| read.episode.clone());
+            let woken = match log.triage.get(&observation.session_id) {
+                Some(mark) if mark.episode != episode => {
+                    let revision = if mark.state() == TriageState::Open {
+                        mark.triage_revision
+                    } else {
+                        Some(mark.revision().saturating_add(1))
+                    };
+                    Some(SessionTriage::open(episode, revision))
+                }
+                _ => None,
+            };
+            if let Some(woken) = woken {
+                log.triage.insert(observation.session_id.clone(), woken);
             }
             log.revision = log.revision.max(sequence);
             let current = SessionStamps::of(&observation, read.as_ref());
@@ -2504,6 +2673,115 @@ mod tests {
                     .collect::<Vec<_>>(),
                 vec![(epoch.as_str(), published[0].sequence), (epoch.as_str(), published[1].sequence)]
             );
+        }
+    }
+
+    mod triage {
+        use super::*;
+
+        fn change(state: TriageState) -> TriageChange {
+            TriageChange { state, snooze_until_ms: None, expected_episode: None, expected_revision: None }
+        }
+
+        /// A pane that finished a turn: its current episode is a completion.
+        fn finished(bus: &AgentEventBus, session: &str) -> String {
+            bus.publish(draft(session, AgentControlState::Working));
+            bus.publish(draft(session, AgentControlState::Idle));
+            bus.episode_id(session).expect("a completion episode")
+        }
+
+        #[test]
+        fn done_snooze_and_undo_move_the_revision_and_undo_restores_the_replaced_mark() {
+            let bus = AgentEventBus::with_clock(16, Box::new(|| 1_000));
+            let episode = finished(&bus, "s");
+            assert_eq!(bus.triage("s").state(), TriageState::Open);
+
+            let snoozed = bus
+                .apply_triage("s", &TriageChange { snooze_until_ms: Some(5_000), ..change(TriageState::Snoozed) }, 1_000)
+                .unwrap();
+            assert_eq!((snoozed.state(), snoozed.revision()), (TriageState::Snoozed, 1));
+            let done = bus
+                .apply_triage("s", &TriageChange { expected_episode: Some(episode.clone()), ..change(TriageState::Done) }, 1_100)
+                .unwrap();
+            assert_eq!((done.state(), done.settled_at_ms, done.revision()), (TriageState::Done, Some(1_100), 2));
+
+            let undone = bus
+                .apply_triage("s", &TriageChange { expected_revision: Some(2), ..change(TriageState::Open) }, 1_200)
+                .unwrap();
+            assert_eq!(undone.state(), TriageState::Snoozed, "the undo restores the snooze the done replaced");
+            assert_eq!((undone.snooze_until_ms, undone.revision()), (Some(5_000), 3));
+        }
+
+        #[test]
+        fn a_stale_undo_or_episode_is_refused_and_changes_nothing() {
+            let bus = AgentEventBus::with_clock(16, Box::new(|| 1_000));
+            let episode = finished(&bus, "s");
+            bus.apply_triage("s", &change(TriageState::Done), 1_000).unwrap();
+            let before = bus.triage("s");
+
+            let stale = TriageChange { expected_revision: Some(0), ..change(TriageState::Open) };
+            assert_eq!(bus.apply_triage("s", &stale, 1_100), Err(TriageRefusal::StaleRevision));
+            let other = TriageChange { expected_episode: Some(format!("{episode}-old")), ..change(TriageState::Done) };
+            assert_eq!(bus.apply_triage("s", &other, 1_100), Err(TriageRefusal::StaleEpisode));
+            let past = TriageChange { snooze_until_ms: Some(999), ..change(TriageState::Snoozed) };
+            assert_eq!(bus.apply_triage("s", &past, 1_100), Err(TriageRefusal::InvalidSnooze));
+            assert_eq!(bus.triage("s"), before);
+        }
+
+        #[test]
+        fn a_new_episode_wakes_a_settled_session_and_an_old_undo_goes_stale() {
+            let now = Arc::new(std::sync::atomic::AtomicI64::new(1_000));
+            let clock = Arc::clone(&now);
+            let bus = AgentEventBus::with_clock(16, Box::new(move || clock.load(std::sync::atomic::Ordering::SeqCst)));
+            finished(&bus, "s");
+            let done = bus.apply_triage("s", &change(TriageState::Done), 1_000).unwrap();
+
+            now.store(2_000, std::sync::atomic::Ordering::SeqCst);
+            let next = finished(&bus, "s");
+            let woken = bus.triage("s");
+            assert_eq!(woken.state(), TriageState::Open, "the new completion is not settled");
+            assert_eq!(woken.episode.as_deref(), Some(next.as_str()));
+            assert_eq!(woken.settled_at_ms, None);
+            let undo = TriageChange { expected_revision: Some(done.revision()), ..change(TriageState::Open) };
+            assert_eq!(bus.apply_triage("s", &undo, 2_000), Err(TriageRefusal::StaleRevision));
+        }
+
+        #[test]
+        fn triage_never_reaches_the_journaled_stamps() {
+            let bus = AgentEventBus::with_clock(16, Box::new(|| 1_000));
+            let heard = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::clone(&heard);
+            bus.set_stamp_sink(Arc::new(move |_: &str, stamps: &SessionStamps| {
+                sink.lock().push(serde_json::to_value(stamps).unwrap());
+            }));
+            finished(&bus, "s");
+            bus.apply_triage("s", &TriageChange { snooze_until_ms: Some(9_000), ..change(TriageState::Snoozed) }, 1_000)
+                .unwrap();
+            bus.acknowledge("s");
+            let heard = heard.lock();
+            assert!(!heard.is_empty());
+            for stamps in heard.iter() {
+                let text = stamps.to_string();
+                for field in ["settledAtMs", "snoozeUntilMs", "triageRevision"] {
+                    assert!(!text.contains(field), "{field} leaked into the journal: {text}");
+                }
+            }
+        }
+
+        #[test]
+        fn a_seeded_mark_counts_only_for_the_episode_it_names() {
+            let bus = AgentEventBus::with_clock(16, Box::new(|| 1_000));
+            let episode = finished(&bus, "s");
+            bus.seed_triage("s", SessionTriage {
+                episode: Some("done:1".into()), settled_at_ms: Some(5), triage_revision: Some(4), ..Default::default()
+            });
+            assert_eq!(bus.triage("s").state(), TriageState::Open);
+            assert_eq!(bus.triage("s").revision(), 4, "the revision keeps counting");
+            let fresh = AgentEventBus::with_clock(16, Box::new(|| 1_000));
+            let current = finished(&fresh, "s");
+            assert_eq!(current, episode);
+            fresh.seed_triage("s", SessionTriage { episode: Some(current), settled_at_ms: Some(5), ..Default::default() });
+            assert_eq!(fresh.triage("s").state(), TriageState::Done);
         }
     }
 }

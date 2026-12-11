@@ -1836,7 +1836,7 @@ async fn r23_repeated_accepted_route_turns_obey_aggregate_preview_budget() {
         session_id: session_id.clone(), cols: 100, rows: 30, screen: b"ready\r\n".to_vec(),
         writes: std::sync::Mutex::new(Vec::new()), written: None,
         on_screen: None, on_write: None, worktree: Some(root.path().to_path_buf()),
-        screen_gate: None, screen_seen: None, fail_write: false,
+        screen_gate: None, screen_seen: None, fail_write: false, moved: Vec::new(),
     });
     let state = Arc::new(RemoteGatewayState::new_with_backend(
         backend as Arc<dyn crate::remote::backend::RemoteSessionBackend>,
@@ -2002,6 +2002,9 @@ struct ScreenStubBackend {
     screen_gate: Option<Arc<tokio::sync::Semaphore>>,
     screen_seen: Option<tokio::sync::mpsc::UnboundedSender<()>>,
     fail_write: bool,
+    /// The screen once the menu highlight is `k + 1` rows down, as a live agent redraws it while
+    /// arrow keys land; empty for a pane whose screen never changes.
+    moved: Vec<Vec<u8>>,
 }
 
 impl crate::remote::backend::RemoteSessionBackend for ScreenStubBackend {
@@ -2050,16 +2053,21 @@ impl crate::remote::backend::RemoteSessionBackend for ScreenStubBackend {
             // A live pane's output stream stays open while it is attached: a closed one would end
             // a terminal socket before it reads the input it was sent.
             std::mem::forget(sender);
+            let screen = crate::test_support::screen_after_moves(
+                &self.screen,
+                &self.moved,
+                &self.writes.lock().expect("writes"),
+            );
             Ok(crate::terminal::SessionAttachment {
                 snapshot: crate::terminal::AttachmentSnapshot {
                     session_id: self.session_id.clone(),
                     history_start_sequence: Some(1),
                     history_end_sequence: Some(1),
-                    history: self.screen.clone(),
+                    history: screen.clone(),
                     history_segments: vec![crate::terminal::HistorySegment {
                         cols: Some(self.cols),
                         rows: Some(self.rows),
-                        bytes: self.screen.clone(),
+                        bytes: screen,
                     }],
                     gap: None,
                     history_incomplete: false,
@@ -2157,7 +2165,7 @@ async fn reference_provider_rotation_case(rotation: &str, named: Option<&str>) {
         screen: b"ready\r\n".to_vec(),
         writes: std::sync::Mutex::new(Vec::new()), written: None,
         on_screen, on_write,
-        worktree: None, screen_gate: None, screen_seen: None, fail_write: false,
+        worktree: None, screen_gate: None, screen_seen: None, fail_write: false, moved: Vec::new(),
     });
     let mut gateway = RemoteGatewayState::new_with_backend(
         Arc::clone(&backend) as Arc<dyn crate::remote::backend::RemoteSessionBackend>,
@@ -2240,6 +2248,7 @@ async fn reference_attachment_cleanup_case(outcome: &str, delete_first: bool) {
         worktree: Some(root.path().to_path_buf()),
         screen_gate: Some(Arc::clone(&gate)), screen_seen: Some(seen_tx),
         fail_write: outcome == "unknown",
+        moved: Vec::new(),
     });
     let state = Arc::new(RemoteGatewayState::new_with_backend(
         Arc::clone(&backend) as Arc<dyn crate::remote::backend::RemoteSessionBackend>,
@@ -2363,7 +2372,7 @@ async fn a_chat_submit_is_refused_when_the_screen_cannot_be_read_whole() {
         written: None,
         on_screen: None,
         on_write: None,
-        worktree: None, screen_gate: None, screen_seen: None, fail_write: false,
+        worktree: None, screen_gate: None, screen_seen: None, fail_write: false, moved: Vec::new(),
     });
     let state = Arc::new(RemoteGatewayState::new_with_backend(
         Arc::clone(&backend) as Arc<dyn crate::remote::backend::RemoteSessionBackend>,
@@ -2422,7 +2431,7 @@ async fn a_chat_submit_without_a_registry_id_is_still_delivered() {
         written: None,
         on_screen: None,
         on_write: None,
-        worktree: None, screen_gate: None, screen_seen: None, fail_write: false,
+        worktree: None, screen_gate: None, screen_seen: None, fail_write: false, moved: Vec::new(),
     });
     let state = Arc::new(RemoteGatewayState::new_with_backend(
         Arc::clone(&backend) as Arc<dyn crate::remote::backend::RemoteSessionBackend>,
@@ -2481,7 +2490,7 @@ fn unhubbed_pane(
         written,
         on_screen: None,
         on_write: None,
-        worktree: None, screen_gate: None, screen_seen: None, fail_write: false,
+        worktree: None, screen_gate: None, screen_seen: None, fail_write: false, moved: Vec::new(),
     });
     let state = Arc::new(RemoteGatewayState::new_with_backend(
         Arc::clone(&backend) as Arc<dyn crate::remote::backend::RemoteSessionBackend>,
@@ -2664,7 +2673,7 @@ async fn r25_history_and_prompt_preserve_real_resolver_selection_matrix() {
             session_id: session.clone(), cols: 80, rows: 24, screen: b"ready\r\n".to_vec(),
             writes: std::sync::Mutex::new(Vec::new()), written: None,
             on_screen: None, on_write: None, worktree: Some(cwd.clone()),
-            screen_gate: None, screen_seen: None, fail_write: false,
+            screen_gate: None, screen_seen: None, fail_write: false, moved: Vec::new(),
         });
         let mut gateway = RemoteGatewayState::new_with_backend(
             backend as Arc<dyn crate::remote::backend::RemoteSessionBackend>,
@@ -2904,6 +2913,15 @@ async fn an_answer_whose_caller_leaves_after_navigation_still_finishes_its_keys(
     let (written_tx, mut written) = tokio::sync::mpsc::unbounded_channel();
     let menu = include_str!("fixtures/claude/prompt/approval-command.screen");
     let screen = menu.trim_end().replace('\n', "\r\n").into_bytes();
+    // The approval redraws its highlight as each Down lands, as Claude does.
+    let moved = crate::test_support::highlight_moved_down(
+        menu,
+        '\u{276f}',
+        &["1. Yes", "2. Yes, and always", "3. Yes, and switch", "4. No"],
+    )
+    .iter()
+    .map(|frame| frame.trim_end().replace('\n', "\r\n").into_bytes())
+    .collect();
     let backend = Arc::new(ScreenStubBackend {
         session_id: session_id.to_string(),
         cols: 160,
@@ -2917,6 +2935,7 @@ async fn an_answer_whose_caller_leaves_after_navigation_still_finishes_its_keys(
         screen_gate: None,
         screen_seen: None,
         fail_write: false,
+        moved,
     });
     let state = Arc::new(RemoteGatewayState::new_with_backend(
         Arc::clone(&backend) as Arc<dyn crate::remote::backend::RemoteSessionBackend>,
@@ -4069,6 +4088,7 @@ async fn history_after_negotiates_a_delta_and_leaves_rev2_bytes_unchanged() {
         screen_gate: None,
         screen_seen: None,
         fail_write: false,
+        moved: Vec::new(),
     });
     let state = Arc::new(RemoteGatewayState::new_with_backend(
         backend as Arc<dyn crate::remote::backend::RemoteSessionBackend>,
@@ -4483,6 +4503,7 @@ async fn durable_phone_pane(
         screen_gate: None,
         screen_seen: None,
         fail_write: false,
+        moved: Vec::new(),
     });
     let mut gateway = RemoteGatewayState::new_with_backend(
         Arc::clone(&backend) as Arc<dyn crate::remote::backend::RemoteSessionBackend>,

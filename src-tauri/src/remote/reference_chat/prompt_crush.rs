@@ -70,6 +70,8 @@ pub fn parse_crush_prompt(screen: &str) -> Option<ScreenPromptCard> {
         BUTTONS.iter().map(|(label, _)| label.to_string()).collect(),
         BUTTONS.iter().map(|(_, key)| Some(vec![ReferenceKeyStep::typed(*key)])).collect(),
         None,
+        // The chosen button is drawn in color only, which the mirror's text does not carry.
+        None,
     ))
 }
 
@@ -97,6 +99,7 @@ mod tests {
         );
         let labels: Vec<&str> = card.prompt.options.iter().map(|o| o.label.as_str()).collect();
         assert_eq!(labels, vec!["Allow", "Allow for Session", "Deny"]);
+        assert_eq!(card.selected_index, None, "the chosen button is color only");
         assert_eq!(card.answer_steps(&pick(0)).unwrap(), vec![ReferenceKeyStep::typed("a")]);
         assert_eq!(card.answer_steps(&pick(1)).unwrap(), vec![ReferenceKeyStep::typed("s")]);
         assert_eq!(card.answer_steps(&pick(2)).unwrap(), vec![ReferenceKeyStep::typed("d")]);

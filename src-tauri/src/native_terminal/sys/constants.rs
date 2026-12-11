@@ -58,12 +58,20 @@ pub const GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND: c_int = 12;
 pub const GHOSTTY_TERMINAL_OPT_COLOR_CURSOR: c_int = 13;
 pub const GHOSTTY_TERMINAL_OPT_COLOR_PALETTE: c_int = 14;
 pub const GHOSTTY_TERMINAL_OPT_SELECTION: c_int = 21;
+pub const GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE: c_int = 26;
 pub const GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES: c_int = 27;
 pub const GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES: c_int = 28;
 pub const GHOSTTY_TERMINAL_OPT_MODE: c_int = 34;
+pub const GHOSTTY_TERMINAL_OPT_CLIPBOARD_READ: c_int = 38;
+pub const GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE_MAX_BYTES: c_int = 39;
 pub const GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT: c_int = 42;
 pub const GHOSTTY_TERMINAL_OPT_RESET: c_int = 43;
 pub const GHOSTTY_TERMINAL_OPT_PROGRAM_STATUS: c_int = 46;
+
+// GhosttyClipboardWriteResult matching `ghostty/vt/terminal.h`. Ferryx never replies to a
+// clipboard write, which libghostty-vt treats as this result; the constant pins that contract.
+#[allow(dead_code)]
+pub const GHOSTTY_CLIPBOARD_WRITE_RESULT_DENIED: c_int = 1;
 
 // GhosttyProgramStatusState matching `ghostty/vt/terminal.h`.
 pub const GHOSTTY_PROGRAM_STATUS_STATE_IDLE: c_int = 0;

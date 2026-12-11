@@ -11,6 +11,7 @@ pub mod control;
 // Phase 3 and is reachable only through `crash_supervisor::KeeperPresence`).
 pub mod crash_supervisor;
 pub mod dag_service;
+pub mod git_hook_install;
 pub mod handover;
 // Predecessor-authored handover request that authorizes one HandoverCandidate start (todo 8).
 pub(crate) mod handover_request;

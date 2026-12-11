@@ -46,6 +46,8 @@ pub fn parse_cline_prompt(screen: &str) -> Option<ScreenPromptCard> {
         vec!["Approve".to_string(), "Deny".to_string()],
         vec![Some(vec![ReferenceKeyStep::typed("y")]), Some(vec![ReferenceKeyStep::typed("n")])],
         None,
+        // `[y] Approve   [n] Deny` draws no highlight: each button is its own key.
+        None,
     ))
 }
 
@@ -76,6 +78,7 @@ mod tests {
         assert_eq!(card.prompt.body.as_deref(), Some("run_commands\n$ touch probe.txt"));
         let labels: Vec<&str> = card.prompt.options.iter().map(|o| o.label.as_str()).collect();
         assert_eq!(labels, vec!["Approve", "Deny"]);
+        assert_eq!(card.selected_index, None, "the buttons draw no highlight");
         assert_eq!(card.answer_steps(&pick(0)).unwrap(), vec![ReferenceKeyStep::typed("y")]);
         assert_eq!(card.answer_steps(&pick(1)).unwrap(), vec![ReferenceKeyStep::typed("n")]);
     }

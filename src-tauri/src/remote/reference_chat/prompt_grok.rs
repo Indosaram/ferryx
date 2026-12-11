@@ -45,6 +45,7 @@ pub fn parse_grok_prompt(screen: &str) -> Option<ScreenPromptCard> {
     let mut labels = Vec::new();
     let mut option_keys = Vec::new();
     let mut highlighted = 0;
+    let mut selected_index = None;
     for (index, line) in lines[first_row..footer].iter().enumerate() {
         let captures = row_re().captures(line)?;
         if captures[1] != (index + 1).to_string() {
@@ -52,6 +53,7 @@ pub fn parse_grok_prompt(screen: &str) -> Option<ScreenPromptCard> {
         }
         if &captures[2] == "●" {
             highlighted += 1;
+            selected_index = Some(index);
         }
         labels.push(captures[3].to_string());
         option_keys.push(Some(vec![ReferenceKeyStep::typed(captures[1].to_string())]));
@@ -80,6 +82,8 @@ pub fn parse_grok_prompt(screen: &str) -> Option<ScreenPromptCard> {
         labels,
         option_keys,
         None,
+        // The `(●)` row: exactly one, checked above.
+        selected_index,
     ))
 }
 
@@ -116,6 +120,7 @@ mod tests {
                 "Never allow: rm -f",
             ]
         );
+        assert_eq!(card.selected_index, Some(1), "the `(●)` row is the highlighted one");
         // Measured: `2` approved the call.
         assert_eq!(card.answer_steps(&pick(1)).unwrap(), vec![ReferenceKeyStep::typed("2")]);
         assert_eq!(card.answer_steps(&pick(2)).unwrap(), vec![ReferenceKeyStep::typed("3")]);

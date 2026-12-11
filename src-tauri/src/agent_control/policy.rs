@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::remote::auth::{DeviceAccessScope, DeviceInfo, DevicePermission};
 use crate::scoped_contracts::{ScopeError, ScopeErrorCode};
 
-use super::AgentControlOp;
+use super::{AgentControlOp, TeamMachineOp};
 use crate::agent_detect::{
     refuse_unless_rollback_for, ProviderAdapter, ProviderCapability, ProviderRefusal,
 };
@@ -371,9 +371,9 @@ impl AuditRecord {
         }
     }
 
-    /// Send, answer, stop and spawn change a pane; the rest only look at it.
+    /// Send, answer, stop, spawn and a scheduled send change a pane; the rest only look at it.
     pub fn is_input(&self) -> bool {
-        matches!(self.op.as_str(), "send" | "answer" | "stop" | "spawn")
+        matches!(self.op.as_str(), "send" | "answer" | "stop" | "spawn" | "scheduledSend")
     }
 }
 
@@ -413,6 +413,12 @@ pub fn audit_op_name(op: &AgentControlOp) -> &'static str {
         AgentControlOp::Events { .. } => "events",
         AgentControlOp::Acknowledge { .. } => "ack",
         AgentControlOp::Spawn { .. } => "spawn",
+        AgentControlOp::Ask(_) => TeamMachineOp::Ask.op_name(),
+        AgentControlOp::InboxAnswer(_) => TeamMachineOp::InboxAnswer.op_name(),
+        AgentControlOp::InboxCancel(_) => TeamMachineOp::InboxCancel.op_name(),
+        AgentControlOp::Triage(_) => TeamMachineOp::Triage.op_name(),
+        AgentControlOp::ScheduledSend(_) => TeamMachineOp::ScheduledSend.op_name(),
+        AgentControlOp::ClearUnknownDraft(_) => TeamMachineOp::ClearUnknownDraft.op_name(),
     }
 }
 
@@ -426,6 +432,11 @@ pub fn audit_session(op: &AgentControlOp) -> Option<String> {
         | AgentControlOp::Wait { session_id, .. }
         | AgentControlOp::Acknowledge { session_id, .. } => Some(session_id.clone()),
         AgentControlOp::Spawn { parent_session_id, .. } => parent_session_id.clone(),
+        AgentControlOp::Ask(_)
+        | AgentControlOp::Triage(_)
+        | AgentControlOp::ScheduledSend(_)
+        | AgentControlOp::ClearUnknownDraft(_) => op.team_session_id().map(str::to_string),
+        AgentControlOp::InboxAnswer(_) | AgentControlOp::InboxCancel(_) => None,
         AgentControlOp::List | AgentControlOp::Events { .. } => None,
     }
 }
@@ -438,8 +449,36 @@ pub fn audit_request(op: &AgentControlOp) -> Option<String> {
         AgentControlOp::Deliver { request_id, .. } | AgentControlOp::Spawn { request_id, .. } => {
             Some(request_id.clone())
         }
-        _ => None,
+        AgentControlOp::Ask(_)
+        | AgentControlOp::InboxAnswer(_)
+        | AgentControlOp::InboxCancel(_)
+        | AgentControlOp::Triage(_)
+        | AgentControlOp::ScheduledSend(_)
+        | AgentControlOp::ClearUnknownDraft(_) => op.mutation_request_id(),
+        AgentControlOp::List
+        | AgentControlOp::Read { .. }
+        | AgentControlOp::Wait { .. }
+        | AgentControlOp::Events { .. }
+        | AgentControlOp::Acknowledge { .. } => None,
     }
+}
+
+/// Whether the machine's agent-control switch governs `op`. An ask types nothing and is how an
+/// agent reaches the person at all, so it stays allowed while the switch is off (A7).
+pub fn governed_by_switch(op: &AgentControlOp) -> bool {
+    !matches!(op, AgentControlOp::Ask(_))
+}
+
+/// [`authorize_agent_control`] for one operation: the device's scope and permission always
+/// apply, the switch only to the operations it governs.
+pub fn authorize_agent_control_op(
+    device: &DeviceInfo,
+    op: &AgentControlOp,
+    agent_control_allowed: bool,
+) -> Result<(), ScopeError> {
+    let mutation = op.is_input_mutation()
+        || op.team_machine_op().is_some_and(TeamMachineOp::is_state_mutation);
+    authorize_agent_control(device, mutation, agent_control_allowed || !governed_by_switch(op))
 }
 
 /// The input an operation types, shortened to one line of at most AUDIT_TEXT_MAX_CHARS.
@@ -456,7 +495,18 @@ pub fn audit_text(op: &AgentControlOp) -> Option<String> {
             _ => return None,
         },
         AgentControlOp::Stop { .. } => "Ctrl-C".to_string(),
-        _ => return None,
+        AgentControlOp::ScheduledSend(payload) => payload.text.clone(),
+        AgentControlOp::Ask(payload) => payload.question.clone(),
+        AgentControlOp::List
+        | AgentControlOp::Read { .. }
+        | AgentControlOp::Wait { .. }
+        | AgentControlOp::Events { .. }
+        | AgentControlOp::Acknowledge { .. }
+        | AgentControlOp::Spawn { .. }
+        | AgentControlOp::InboxAnswer(_)
+        | AgentControlOp::InboxCancel(_)
+        | AgentControlOp::Triage(_)
+        | AgentControlOp::ClearUnknownDraft(_) => return None,
     };
     let line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.is_empty() {

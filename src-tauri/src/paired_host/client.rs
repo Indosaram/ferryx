@@ -839,6 +839,25 @@ impl Operation {
                         // A host that cannot spawn is never sent one.
                         r.capability = Some(crate::agent_control::AGENT_CONTROL_SPAWN_CAPABILITY);
                     }
+                    crate::agent_control::AgentControlOp::Ask(_)
+                    | crate::agent_control::AgentControlOp::InboxAnswer(_)
+                    | crate::agent_control::AgentControlOp::InboxCancel(_)
+                    | crate::agent_control::AgentControlOp::Triage(_)
+                    | crate::agent_control::AgentControlOp::ScheduledSend(_)
+                    | crate::agent_control::AgentControlOp::ClearUnknownDraft(_) => {
+                        if op.team_session_id().is_some_and(|session_id| {
+                            !crate::agent_transcript::is_valid_session_id(session_id)
+                        }) {
+                            return Err(ClientError::local("INVALID_REQUEST"));
+                        }
+                        // Every op of this arm carries a team-machine op; a host that does not
+                        // advertise its capability is never sent it.
+                        if let Some(team) = op.team_machine_op() {
+                            path = team_machine_route(team);
+                            r.capability = Some(team.capability());
+                            r.method = Method::POST;
+                        }
+                    }
                 }
                 // A delivery rides the send route with `observeMs`, but only to a host that
                 // reports causal start receipts; any other host is never sent it. Its budget
@@ -927,6 +946,13 @@ impl Operation {
                 crate::agent_control::AgentControlOp::List
                 | crate::agent_control::AgentControlOp::Events { .. }
                 | crate::agent_control::AgentControlOp::Spawn { .. } => {}
+                // The team-machine route names its op in the path; its body names the pane.
+                crate::agent_control::AgentControlOp::Ask(_)
+                | crate::agent_control::AgentControlOp::InboxAnswer(_)
+                | crate::agent_control::AgentControlOp::InboxCancel(_)
+                | crate::agent_control::AgentControlOp::Triage(_)
+                | crate::agent_control::AgentControlOp::ScheduledSend(_)
+                | crate::agent_control::AgentControlOp::ClearUnknownDraft(_) => {}
             },
             Self::Operation { request_id } => {
                 if uuid::Uuid::parse_str(request_id).is_err() {
@@ -1027,7 +1053,9 @@ impl Operation {
                 r.body = Some(serde_json::to_vec(&serde_json::json!({ "expectedEpisode": episode }))
                     .map_err(|_| ClientError::local("INVALID_REQUEST"))?);
             }
-            Self::AgentControl { op, fence } if op.is_input_mutation() => {
+            Self::AgentControl { op, fence }
+                if op.is_input_mutation() || op.team_machine_op().is_some() =>
+            {
                 r.method = Method::POST;
                 // The request id stays off `route.request_id` so the workspace journal is not
                 // consulted. Transport loss is relabeled from `agent_control_mutation_id`.
@@ -3180,6 +3208,21 @@ fn map_result(
     })
 }
 
+/// The machine route of one team-machine operation: `agent-control/team/<op>`, its body the
+/// payload. The host replies with the operation's own result.
+fn team_machine_route(op: crate::agent_control::TeamMachineOp) -> &'static str {
+    use crate::agent_control::TeamMachineOp;
+    match op {
+        TeamMachineOp::Ask => "agent-control/team/ask",
+        TeamMachineOp::InboxAnswer => "agent-control/team/inboxAnswer",
+        TeamMachineOp::InboxCancel => "agent-control/team/inboxCancel",
+        TeamMachineOp::Triage => "agent-control/team/triage",
+        TeamMachineOp::ScheduledSend => "agent-control/team/scheduledSend",
+        TeamMachineOp::ClearUnknownDraft => "agent-control/team/clearUnknownDraft",
+        TeamMachineOp::HostResources => "agent-control/team/hostResources",
+    }
+}
+
 fn agent_control_body(
     op: &crate::agent_control::AgentControlOp,
     fence: Option<&crate::agent_control::fence::SupervisorFence>,
@@ -3216,7 +3259,13 @@ fn agent_control_body(
         crate::agent_control::AgentControlOp::Stop { request_id, .. } => {
             serde_json::json!({ "requestId": request_id })
         }
-        crate::agent_control::AgentControlOp::Spawn { .. } => {
+        crate::agent_control::AgentControlOp::Spawn { .. }
+        | crate::agent_control::AgentControlOp::Ask(_)
+        | crate::agent_control::AgentControlOp::InboxAnswer(_)
+        | crate::agent_control::AgentControlOp::InboxCancel(_)
+        | crate::agent_control::AgentControlOp::Triage(_)
+        | crate::agent_control::AgentControlOp::ScheduledSend(_)
+        | crate::agent_control::AgentControlOp::ClearUnknownDraft(_) => {
             // The op's own camelCase fields, minus its tag.
             let mut body = serde_json::to_value(op).unwrap_or(serde_json::Value::Null);
             if let Some(fields) = body.as_object_mut() {
@@ -3224,7 +3273,11 @@ fn agent_control_body(
             }
             body
         }
-        _ => serde_json::Value::Null,
+        crate::agent_control::AgentControlOp::List
+        | crate::agent_control::AgentControlOp::Read { .. }
+        | crate::agent_control::AgentControlOp::Wait { .. }
+        | crate::agent_control::AgentControlOp::Events { .. }
+        | crate::agent_control::AgentControlOp::Acknowledge { .. } => serde_json::Value::Null,
     };
     if let (Some(fence), Some(fields)) = (fence, body.as_object_mut()) {
         fields.insert("supervisorFence".into(), serde_json::json!(fence.fence));

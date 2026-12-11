@@ -15,6 +15,7 @@ pub mod account;
 pub mod agent_control;
 pub mod agent_detect;
 pub mod agent_transcript;
+pub mod attribution;
 pub mod browser;
 pub mod cli;
 pub mod clipboard_image;

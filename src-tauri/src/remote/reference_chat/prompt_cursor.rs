@@ -96,6 +96,8 @@ pub fn parse_cursor_prompt(screen: &str) -> Option<ScreenPromptCard> {
         rows.iter().map(|row| row.1.clone()).collect(),
         rows.iter().map(|row| row_keys(&row.2)).collect(),
         None,
+        // The `→` row: exactly one, checked above.
+        rows.iter().position(|row| row.0),
     ))
 }
 
@@ -137,6 +139,7 @@ mod tests {
                 "Skip & tell the agent what to do instead",
             ]
         );
+        assert_eq!(card.selected_index, Some(0), "the `→` row is the highlighted one");
         assert_eq!(card.answer_steps(&pick(0)).unwrap(), vec![ReferenceKeyStep::typed("y")]);
         assert_eq!(card.answer_steps(&pick(1)).unwrap(), vec![ReferenceKeyStep::keys(["tab"])]);
         assert_eq!(
