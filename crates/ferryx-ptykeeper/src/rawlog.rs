@@ -709,6 +709,10 @@ struct Grant {
 pub struct RawLog {
     shared: RawLogReader,
     grant: Option<Grant>,
+    /// Physical data bytes `[0, initialised)` hold initialised memory. A heap ring is allocated
+    /// without a zero fill, so `begin_record` zeroes a slot's bytes above this mark before
+    /// [`RecordSlot::payload_mut`] can hand them out; shared memory starts zeroed (`ftruncate`).
+    initialised: usize,
 }
 
 impl std::ops::Deref for RawLog {
@@ -748,6 +752,7 @@ impl RawLog {
                 region: Arc::new(region),
             },
             grant: None,
+            initialised: 0,
         };
         log.claim_writer(WriterRole::Daemon)
             .expect("a fresh heap log has no writer");
@@ -772,6 +777,7 @@ impl RawLog {
                 region: Arc::new(region),
             },
             grant: None,
+            initialised: capacity,
         })
     }
 
@@ -807,6 +813,7 @@ impl RawLog {
                 region: Arc::new(region),
             },
             grant: None,
+            initialised: capacity,
         })
     }
 
@@ -1043,6 +1050,14 @@ impl RawLog {
             self.h().write_offset.store(start, Ordering::Release);
             (records, bytes, start)
         };
+        // First lap of a heap ring: the slot may cover never-written bytes. Zero from the mark to
+        // the slot end (bytes about to be written anyway), so the mark only moves over
+        // initialised memory and `payload_mut` never exposes uninitialised heap.
+        let slot_end = (start % capacity as u64) as usize + size;
+        if slot_end > self.initialised {
+            self.shared.region.zero_at(self.initialised, slot_end - self.initialised);
+            self.initialised = slot_end;
+        }
         Ok(RecordSlot {
             reserved_at: self.h().write_offset.load(Ordering::Relaxed),
             log: self,
@@ -1098,6 +1113,7 @@ impl RecordSlot<'_> {
         let phys = self.payload_phys();
         // SAFETY: the slot lies inside the data area (no wrap, reserved by `begin_record`) and is
         // above `write_offset`, so no reader parses it; `&mut self` keeps it unique in-process.
+        // `begin_record` raised `initialised` past the slot end, so every byte is initialised.
         unsafe { std::slice::from_raw_parts_mut(self.log.shared.region.data().add(phys), self.max_len) }
     }
 
@@ -1418,6 +1434,21 @@ mod tests {
         assert_eq!(gaps.len(), 1);
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].bytes, payload(2, big));
+    }
+
+    #[test]
+    fn rawlog_payload_slot_is_zeroed_on_the_first_lap() {
+        // Leave stale bytes on the heap so an unzeroed ring would likely reuse them.
+        drop(std::hint::black_box(vec![0xABu8; HEADER_LEN + MIN_CAPACITY]));
+        let mut log = RawLog::heap(MIN_CAPACITY);
+        let with_meta = RecordMeta { read_timestamp: Some(1), ..plain() };
+        let mut slot = log.begin_record(&with_meta, 1024).unwrap();
+        assert!(slot.payload_mut().iter().all(|b| *b == 0));
+        drop(slot);
+        // A dropped slot publishes nothing; a smaller-metadata slot at the same offset still
+        // starts over zeroed bytes, including the dropped slot's never-written header area.
+        let mut slot = log.begin_record(&plain(), MIN_CAPACITY / 2).unwrap();
+        assert!(slot.payload_mut().iter().all(|b| *b == 0));
     }
 
     #[test]
