@@ -773,6 +773,8 @@ impl std::fmt::Display for StopReason {
 /// process (and across an in-place upgrade), and on Unix its listener is inherited by it.
 pub(crate) struct HeldRoot {
     pub(crate) root: PathBuf,
+    /// Held for its `runtime.lock`; Unix also hands its descriptor to the upgraded image.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) lock: std::fs::File,
     #[cfg(unix)]
     pub(crate) listener_fd: std::os::fd::RawFd,
@@ -1177,7 +1179,7 @@ impl Runtime {
     }
 
     /// Test seam: waits until some written input is queued behind a held session.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn wait_input_pending_for_test(&self, io: &PtyIo, timeout: Duration) -> bool {
         io.wait_input_pending(timeout)
     }
