@@ -315,6 +315,22 @@ pub fn map_payload(payload_json: &str) -> Result<(Value, String)> {
 }
 
 /// A failed run, a dropped delivery, or an expired lease becomes an incident kind.
+/// Explicit auth-expiry markers emitted by cron scripts when an external session or token
+/// requires owner re-authentication rather than a code fix.
+pub const AUTH_REQUIRED_MARKERS: [&str; 4] = [
+    "LOGIN_REQUIRED",
+    "AUTH_REQUIRED",
+    "PASSKEY_REQUIRED",
+    "LOGIN_EXPIRED",
+];
+
+/// True when a cron failure error explicitly signals expired external authentication.
+pub fn is_auth_required_error(error: &str) -> bool {
+    AUTH_REQUIRED_MARKERS
+        .iter()
+        .any(|marker| error.contains(marker))
+}
+
 pub fn incident_kind(
     status: &str,
     error: Option<&str>,
@@ -330,6 +346,10 @@ pub fn incident_kind(
         "failed" if error == Some("lease expired before completion") => {
             Some(("stuck", "lease expired before completion".into()))
         }
+        "failed" if error.is_some_and(is_auth_required_error) => Some((
+            "auth_required",
+            error.unwrap_or("authentication required").to_owned(),
+        )),
         "failed" => Some(("failed", error.unwrap_or("cron run failed").to_owned())),
         _ => None,
     }
@@ -1878,6 +1898,12 @@ pub async fn finish_run(
         }
     }
     let limit_reached = should_disable_after(completed, times);
+    let one_shot = payload.get("one_shot").and_then(Value::as_bool) == Some(true);
+    let expired = payload
+        .get("expires_at")
+        .and_then(Value::as_str)
+        .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+        .is_some_and(|ts| ts.with_timezone(&Utc) <= now);
     let (mut next, consecutive, mut enabled) = if job_enabled == 0 {
         // Disabled while it ran: stays disabled and unscheduled.
         (
@@ -1889,7 +1915,7 @@ pub async fn finish_run(
             },
             0_i64,
         )
-    } else if expression.starts_with("once:") || limit_reached {
+    } else if expression.starts_with("once:") || one_shot || expired || limit_reached {
         (
             None,
             if ok {
@@ -3080,6 +3106,18 @@ mod tests {
                 .unwrap()
                 .0,
             "stuck"
+        );
+        assert_eq!(
+            incident_kind("failed", Some("LOGIN_REQUIRED: google accountchooser"), false)
+                .unwrap()
+                .0,
+            "auth_required"
+        );
+        assert_eq!(
+            incident_kind("failed", Some("PASSKEY_REQUIRED"), false)
+                .unwrap()
+                .0,
+            "auth_required"
         );
         assert!(remediation_due(3, false));
         assert!(!remediation_due(3, true));
