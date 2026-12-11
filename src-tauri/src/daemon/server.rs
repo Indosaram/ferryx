@@ -9891,7 +9891,7 @@ impl DaemonServer {
                     capabilities.push(crate::hub_runtime::SUPERVISOR_READ_CAPABILITY.into());
                     if is_local {
                         capabilities.push(super::mail_service::MAIL_CAPABILITY.into());
-                        capabilities.push("gridFramesV1".into());
+                        capabilities.push(super::protocol::GRID_FRAMES_CAPABILITY.into());
                     }
                     capabilities.push(crate::daemon::protocol::LANE_LIFECYCLE_CAPABILITY.into());
                     capabilities.push(crate::hub_runtime::SUPERVISOR_CONVERSE_CAPABILITY.into());

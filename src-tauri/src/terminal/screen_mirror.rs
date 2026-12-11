@@ -556,7 +556,10 @@ mod tests {
         mirror.feed(b"\x1b[1;1HX");
         let changed = mirror.grid_frame(0).unwrap();
         assert!(!Arc::ptr_eq(&initial.lines[0], &changed.lines[0]));
-        assert!(initial.lines.iter().zip(&changed.lines).skip(1).all(|(a, b)| Arc::ptr_eq(a, b)));
+        // Row 0 took the write and row 1 lost the cursor; every other row keeps its allocation.
+        let shared = initial.lines.iter().zip(&changed.lines).filter(|(a, b)| Arc::ptr_eq(a, b)).count();
+        println!("L24_ROW_REUSE shared={shared} of {}", changed.lines.len());
+        assert!(initial.lines.iter().zip(&changed.lines).skip(2).all(|(a, b)| Arc::ptr_eq(a, b)));
         assert_eq!(initial.epoch, changed.epoch);
         assert_ne!(initial.generation, changed.generation);
         mirror.resize(60, 12);

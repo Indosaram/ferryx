@@ -53,6 +53,50 @@ impl SharedGridMirror {
     }
 }
 
+/// A grid socket's frame source: the session's shared daemon mirror when the backend owns the
+/// session's output hub, else a private parser fed from the attachment stream (SSH workspaces,
+/// paired and legacy peers), exactly as every viewer was served before the shared mirror.
+pub enum GridSource {
+    Shared(SharedGridMirror),
+    Private(RemoteTerminalMirror),
+}
+
+impl GridSource {
+    pub fn is_shared(&self) -> bool {
+        matches!(self, Self::Shared(_))
+    }
+
+    pub fn full_frame(&mut self) -> Result<RemoteGridFrame, String> {
+        match self {
+            Self::Shared(mirror) => mirror.full_frame(),
+            Self::Private(mirror) => mirror.full_frame().map_err(|e| e.to_string()),
+        }
+    }
+
+    /// New session output. The shared mirror already ingested it in the hub, so only a private
+    /// parser consumes the bytes.
+    pub fn output(&mut self, bytes: &[u8]) -> Result<RemoteGridFrame, String> {
+        match self {
+            Self::Shared(mirror) => mirror.frame(),
+            Self::Private(mirror) => mirror.feed(bytes).map_err(|e| e.to_string()),
+        }
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16) -> Result<RemoteGridFrame, String> {
+        match self {
+            Self::Shared(mirror) => mirror.resize(cols, rows),
+            Self::Private(mirror) => mirror.resize(cols, rows).map_err(|e| e.to_string()),
+        }
+    }
+
+    pub fn scroll(&mut self, rows: i16) -> Result<RemoteGridFrame, String> {
+        match self {
+            Self::Shared(mirror) => mirror.scroll(rows),
+            Self::Private(mirror) => mirror.scroll(rows).map_err(|e| e.to_string()),
+        }
+    }
+}
+
 impl GridSubscriber {
     pub fn new(cols: u16, rows: u16) -> Self {
         Self { cols: cols.clamp(1, 512), rows: rows.clamp(1, 256), back: 0,
@@ -1358,6 +1402,7 @@ mod tests {
         let mut scrolled = GridSubscriber::new(80, 24);
         scrolled.scroll(-5000);
         let deep = hub.grid_frame("deep", &mut scrolled).unwrap();
+        println!("L24_DIAG deep={}", serde_json::to_string(&deep).unwrap().chars().take(600).collect::<String>());
         assert_eq!(deep, old.scroll(-5000).unwrap());
         let RemoteGridFrame::Grid { lines, .. } = deep else { panic!("full scroll frame") };
         assert_eq!(lines[0].runs[0].text, "row 00977");

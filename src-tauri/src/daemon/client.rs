@@ -4666,7 +4666,7 @@ impl DaemonClient {
             let response: DaemonResponse = serde_json::from_str(line.trim()).map_err(|e| IpcError::internal(e.to_string()))?;
             match response {
                 DaemonResponse::CapabilitiesOk { capabilities } => {
-                    if !capabilities.iter().any(|c| c == "gridFramesV1") {
+                    if !capabilities.iter().any(|c| c == super::protocol::GRID_FRAMES_CAPABILITY) {
                         return Err(IpcError::internal("Daemon does not support gridFramesV1"));
                     }
                 }

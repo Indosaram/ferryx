@@ -2007,6 +2007,8 @@ impl TerminalOutputHub {
             let hub = session_hub.read();
             let mut screen = hub.screen.as_ref().ok_or_else(|| "Screen mirror unavailable".to_string())?.lock();
             let back = subscriber.scrollback();
+            #[cfg(test)]
+            eprintln!("L24_DIAG back={back} mirror_history_rows={:?}", screen.grid_history_rows());
             if back <= screen.grid_history_rows().map_err(|e| e.to_string())? {
                 (Some(screen.grid_frame(back).map_err(|e| e.to_string())?), None)
             } else {
@@ -2021,6 +2023,8 @@ impl TerminalOutputHub {
             return Ok(subscriber.frame(frame));
         }
         let (cols, rows, history, ranges) = history.ok_or_else(|| "Grid history unavailable".to_string())?;
+        #[cfg(test)]
+        eprintln!("L24_DIAG transient cols={cols} rows={rows} bytes={} ranges={ranges:?}", history.len());
         let mut transient = super::screen_mirror::ScreenMirror::new(cols, rows)
             .ok_or_else(|| "Grid history parser unavailable".to_string())?;
         transient.set_grid_history_unlimited().map_err(|e| e.to_string())?;

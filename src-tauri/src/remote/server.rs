@@ -15,7 +15,7 @@ use crate::remote::browser_backend::{DesktopScope, RemoteBrowserBackend, RemoteB
 use crate::remote::browser_protocol::ServerMessage;
 use crate::remote::browser_security::sanitize_public_string;
 use crate::remote::browser_ws::BrowserWsSession;
-use crate::remote::mirror::{RemoteTerminalMirror, SharedGridMirror};
+use crate::remote::mirror::{GridSource, RemoteTerminalMirror, SharedGridMirror};
 use crate::remote::protocol::RemoteGridFrame;
 pub use crate::remote::protocol::RemoteTerminalTabInfo as RemoteTerminalTab;
 use crate::remote::protocol::{
@@ -3173,6 +3173,17 @@ async fn handle_machine_terminal_socket(
         {
             return;
         }
+        for range in &history_ranges {
+            if let (Some(cols), Some(rows)) = (range.cols, range.rows) {
+                if cols == 0
+                    || rows == 0
+                    || cols > REMOTE_GRID_MAX_COLS
+                    || rows > REMOTE_GRID_MAX_ROWS
+                {
+                    return;
+                }
+            }
+        }
         let (initial_frame, mirror_inst) = {
             let mut m = SharedGridMirror::new(
                 Arc::clone(state.terminal_service.output_hub()),
@@ -4205,9 +4216,9 @@ async fn send_bounded_grid_message(outbound_tx: &mpsc::Sender<Message>, message:
 }
 
 async fn enqueue_grid_operation<E>(
-    mirror: &Arc<parking_lot::Mutex<SharedGridMirror>>,
+    mirror: &Arc<parking_lot::Mutex<GridSource>>,
     outbound_tx: &mpsc::Sender<Message>,
-    operation: impl FnOnce(&mut SharedGridMirror) -> Result<RemoteGridFrame, E>,
+    operation: impl FnOnce(&mut GridSource) -> Result<RemoteGridFrame, E>,
 ) -> bool {
     let message = {
         let mut mirror = mirror.lock();
@@ -4257,9 +4268,26 @@ async fn handle_terminal_grid_socket(
         details.cols.clamp(1, REMOTE_GRID_MAX_COLS),
         details.rows.clamp(1, REMOTE_GRID_MAX_ROWS),
     );
-    let mirror = Arc::new(parking_lot::Mutex::new(SharedGridMirror::new(
-        Arc::clone(state.terminal_service.output_hub()), session_id.clone(), cols, rows,
-    )));
+    let source = match state.session_backend.grid_hub(&session_id) {
+        Some(hub) => GridSource::Shared(SharedGridMirror::new(hub, session_id.clone(), cols, rows)),
+        None => {
+            let Ok(mut mirror) = RemoteTerminalMirror::new(cols, rows) else {
+                return;
+            };
+            if !snapshot.history_segments.is_empty() {
+                if mirror.feed_segments(&snapshot.history_segments).is_err() {
+                    return;
+                }
+            } else if !snapshot.history.is_empty() && mirror.feed(&snapshot.history).is_err() {
+                return;
+            }
+            if mirror.dimensions().ok() != Some((cols, rows)) && mirror.resize(cols, rows).is_err() {
+                return;
+            }
+            GridSource::Private(mirror)
+        }
+    };
+    let mirror = Arc::new(parking_lot::Mutex::new(source));
 
     let initial_frame = {
         let mut mirror = mirror.lock();
@@ -4357,41 +4385,266 @@ async fn handle_terminal_grid_socket(
     let send_tx = outbound_tx.clone();
     let mut send_task = std::pin::pin!(async move {
         let frame_interval = Duration::from_millis(33);
+        let mut pending_bytes = Vec::new();
+        let mut pending_end_sequence = None;
+        let mut next_emit = tokio::time::Instant::now() + frame_interval;
+
         loop {
-            match output_rx.recv().await {
+            if !pending_bytes.is_empty() && tokio::time::Instant::now() >= next_emit {
+                if !enqueue_grid_operation(&send_mirror, &send_tx, |mirror| {
+                    mirror.output(&pending_bytes)
+                })
+                .await
+                {
+                    break;
+                }
+                reset_pending_bytes(&mut pending_bytes);
+                last_emitted_sequence = pending_end_sequence.take();
+                next_emit = tokio::time::Instant::now() + frame_interval;
+                continue;
+            }
+
+            let received = if pending_bytes.is_empty() {
+                Some(output_rx.recv().await)
+            } else {
+                tokio::select! {
+                    result = output_rx.recv() => Some(result),
+                    _ = tokio::time::sleep_until(next_emit) => None,
+                }
+            };
+            let Some(received) = received else {
+                continue;
+            };
+
+            match received {
                 Ok(chunk) => {
-                    if chunk.replay_gap.is_none()
-                        && last_emitted_sequence.is_some_and(|last| chunk.sequence <= last)
-                    {
+                    let latest_sequence = pending_end_sequence.or(last_emitted_sequence);
+                    if chunk.replay_gap.is_some() {
+                        // A gap invalidates even bytes waiting for the next grid tick.
+                        reset_pending_bytes(&mut pending_bytes);
+                        pending_end_sequence = None;
+                        if send_mirror.lock().is_shared() {
+                            // The hub already ingested the gap seam into the shared mirror.
+                            last_emitted_sequence = Some(chunk.sequence);
+                            if !enqueue_grid_operation(&send_mirror, &send_tx, GridSource::full_frame).await {
+                                break;
+                            }
+                            next_emit = tokio::time::Instant::now() + frame_interval;
+                            continue;
+                        }
+                        let recovered = match recover_remote_terminal_attachment(
+                            &session_backend,
+                            &send_session_id,
+                            last_emitted_sequence,
+                        )
+                        .await
+                        {
+                            Ok(attachment) => attachment,
+                            Err(_) => break,
+                        };
+                        let mut recovered_receiver = recovered.receiver;
+                        let snapshot = recovered.snapshot;
+                        // Preserve already-published continuation across receiver replacement.
+                        let mut resumed_chunk = None;
+                        while let Ok(chunk) = recovered_receiver.try_recv() {
+                            if chunk.replay_gap.is_none()
+                                && chunk.sequence > snapshot.history_end_sequence.unwrap_or(0)
+                            {
+                                resumed_chunk = Some(chunk);
+                                break;
+                            }
+                        }
+                        let (cols, rows) =
+                            match session_backend.describe_session(&send_session_id).await {
+                                Ok(details) => (
+                                    details.cols.clamp(1, REMOTE_GRID_MAX_COLS),
+                                    details.rows.clamp(1, REMOTE_GRID_MAX_ROWS),
+                                ),
+                                Err(_) => break,
+                            };
+                        let mut replacement = match RemoteTerminalMirror::new(cols, rows) {
+                            Ok(mirror) => mirror,
+                            Err(_) => break,
+                        };
+                        // publish_gap clears the hub's pre-gap chunks, so a snapshot that starts after
+                        // this gap boundary holds only post-gap output: send the reset first, then that output.
+                        let post_gap_snapshot = snapshot
+                            .history_start_sequence
+                            .is_some_and(|start| start > chunk.sequence);
+                        if !post_gap_snapshot {
+                            if !snapshot.history_segments.is_empty() {
+                                if replacement
+                                    .feed_segments(&snapshot.history_segments)
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            } else if !snapshot.history.is_empty()
+                                && replacement.feed(&snapshot.history).is_err()
+                            {
+                                break;
+                            }
+                        }
+                        let chunk_covered = snapshot
+                            .history_end_sequence
+                            .is_some_and(|end| chunk.sequence <= end);
+                        if !chunk_covered
+                            && !chunk.bytes.is_empty()
+                            && replacement.feed(&chunk.bytes).is_err()
+                        {
+                            break;
+                        }
+                        if replacement.dimensions().ok() != Some((cols, rows))
+                            && replacement.resize(cols, rows).is_err()
+                        {
+                            break;
+                        }
+                        let frame = match replacement.full_frame() {
+                            Ok(frame) => frame,
+                            Err(_) => break,
+                        };
+                        *send_mirror.lock() = GridSource::Private(replacement);
+                        if !send_bounded_grid_message(&send_tx, grid_text_message(frame)).await {
+                            break;
+                        }
+                        if post_gap_snapshot
+                            && !snapshot.history.is_empty()
+                            && !enqueue_grid_operation(&send_mirror, &send_tx, |mirror| {
+                                mirror.output(&snapshot.history)
+                            })
+                            .await
+                        {
+                            break;
+                        }
+                        last_emitted_sequence = Some(
+                            snapshot
+                                .history_end_sequence
+                                .unwrap_or(chunk.sequence)
+                                .max(chunk.sequence),
+                        );
+                        if let Some(resumed_chunk) = resumed_chunk {
+                            if resumed_chunk.sequence > last_emitted_sequence.unwrap_or(0) {
+                                if !enqueue_grid_operation(&send_mirror, &send_tx, |mirror| {
+                                    mirror.output(&resumed_chunk.bytes)
+                                })
+                                .await
+                                {
+                                    break;
+                                }
+                                last_emitted_sequence = Some(resumed_chunk.sequence);
+                            }
+                        }
+                        output_rx = recovered_receiver;
+                        next_emit = tokio::time::Instant::now() + frame_interval;
                         continue;
                     }
-                    let gap = chunk.replay_gap.is_some();
-                    last_emitted_sequence = Some(chunk.sequence);
-                    tokio::time::sleep(frame_interval).await;
-                    while let Ok(chunk) = output_rx.try_recv() {
-                        last_emitted_sequence = Some(chunk.sequence);
+                    if latest_sequence.is_some_and(|last| chunk.sequence <= last) {
+                        continue;
                     }
-                    if !enqueue_grid_operation(&send_mirror, &send_tx, |mirror| {
-                        if gap { mirror.full_frame() } else { mirror.frame() }
-                    }).await { break; }
+                    pending_bytes.extend_from_slice(&chunk.bytes);
+                    pending_end_sequence = Some(chunk.sequence);
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
+                    reset_pending_bytes(&mut pending_bytes);
+                    pending_end_sequence = None;
                     let recovered = match recover_remote_terminal_attachment(
-                        &session_backend, &send_session_id, last_emitted_sequence,
-                    ).await {
+                        &session_backend,
+                        &send_session_id,
+                        last_emitted_sequence,
+                    )
+                    .await
+                    {
                         Ok(attachment) => attachment,
                         Err(_) => break,
                     };
-                    last_emitted_sequence = recovered.snapshot.history_end_sequence;
                     output_rx = recovered.receiver;
-                    if !enqueue_grid_operation(&send_mirror, &send_tx, |mirror| {
-                        mirror.full_frame()
-                    }).await { break; }
+                    let snapshot = recovered.snapshot;
+                    if send_mirror.lock().is_shared() {
+                        if let Some(end_sequence) = snapshot.history_end_sequence {
+                            last_emitted_sequence = Some(end_sequence);
+                        }
+                        if !enqueue_grid_operation(&send_mirror, &send_tx, GridSource::full_frame).await {
+                            break;
+                        }
+                        next_emit = tokio::time::Instant::now() + frame_interval;
+                        continue;
+                    }
+                    let (cols, rows) =
+                        match session_backend.describe_session(&send_session_id).await {
+                            Ok(d) => (
+                                d.cols.clamp(1, REMOTE_GRID_MAX_COLS),
+                                d.rows.clamp(1, REMOTE_GRID_MAX_ROWS),
+                            ),
+                            Err(_) => break,
+                        };
+
+                    let frame = {
+                        let mut guard = send_mirror.lock();
+                        let GridSource::Private(mirror) = &mut *guard else {
+                            break;
+                        };
+                        if snapshot.gap.is_some() {
+                            let mut replacement = match RemoteTerminalMirror::new(cols, rows) {
+                                Ok(mirror) => mirror,
+                                Err(_) => break,
+                            };
+                            if !snapshot.history_segments.is_empty() {
+                                if replacement
+                                    .feed_segments(&snapshot.history_segments)
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            } else if !snapshot.history.is_empty()
+                                && replacement.feed(&snapshot.history).is_err()
+                            {
+                                break;
+                            }
+                            if replacement.dimensions().ok() != Some((cols, rows))
+                                && replacement.resize(cols, rows).is_err()
+                            {
+                                break;
+                            }
+                            let frame = match replacement.full_frame() {
+                                Ok(frame) => frame,
+                                Err(_) => break,
+                            };
+                            *mirror = replacement;
+                            frame
+                        } else {
+                            if !snapshot.history_segments.is_empty() {
+                                if mirror.feed_segments(&snapshot.history_segments).is_err() {
+                                    break;
+                                }
+                            } else if !snapshot.history.is_empty()
+                                && mirror.feed(&snapshot.history).is_err()
+                            {
+                                break;
+                            }
+                            if mirror.dimensions().ok() != Some((cols, rows))
+                                && mirror.resize(cols, rows).is_err()
+                            {
+                                break;
+                            }
+                            match mirror.full_frame() {
+                                Ok(frame) => frame,
+                                Err(_) => break,
+                            }
+                        }
+                    };
+                    if !send_bounded_grid_message(&send_tx, grid_text_message(frame)).await {
+                        break;
+                    }
+                    if let Some(end_sequence) = snapshot.history_end_sequence {
+                        last_emitted_sequence = Some(end_sequence);
+                    }
+                    next_emit = tokio::time::Instant::now() + frame_interval;
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             }
         }
     });
+
     let session_backend = Arc::clone(&state.session_backend);
     let session_id_clone = session_id.clone();
     let can_control = device.permission == DevicePermission::Control;

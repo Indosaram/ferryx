@@ -944,6 +944,12 @@ impl SessionRouter {
 }
 
 impl RemoteSessionBackend for SessionRouter {
+    fn grid_hub(&self, id: &str) -> Option<Arc<crate::terminal::output_hub::TerminalOutputHub>> {
+        if self.find_legacy_peer_for_session(id).is_some() {
+            return None;
+        }
+        self.terminal_service.grid_hub(id)
+    }
     fn acknowledge_agent_outcome<'a>(
         &'a self,
         id: &'a str,

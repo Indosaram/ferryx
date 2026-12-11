@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::path::PathBuf;
 
+/// Local owner sockets serve `SubscribeGrid` frames from the daemon's shared screen mirror.
+pub const GRID_FRAMES_CAPABILITY: &str = "gridFramesV1";
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct GridResize {
