@@ -1,4 +1,5 @@
 use super::*;
+use super::super::helper::StopReason;
 #[cfg(unix)]
 use base64::Engine as _;
 use std::time::{Duration, Instant};

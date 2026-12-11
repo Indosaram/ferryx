@@ -531,7 +531,7 @@ fn ssh_helper_setup_process_start_rejects_symlink_root_without_writing_log() {
     std::os::unix::fs::symlink(&sentinel, &symlink_root).expect("create symlink");
 
     // Attempt start on symlink root
-    let result = crate::ssh::helper_runtime::process::start(symlink_root, "qa-host".into());
+    let result = crate::ssh::helper_runtime::process::start(symlink_root, "qa-host".into(), false);
     assert!(result.is_err(), "start must fail on symlink root");
 
     // Sentinel must be completely untouched (not truncated or overwritten)
