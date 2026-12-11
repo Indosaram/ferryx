@@ -18,6 +18,8 @@ import {
 } from '../lib/perf-fixture.mjs';
 import {
   defaultBin,
+  seedPerfGateStorage,
+  shownOutputLine,
   guiPanesHeld,
   guiRestoreProven,
   helperPtysHeld,
@@ -162,13 +164,13 @@ describe('windows teardown sweep', () => {
 });
 
 describe('gui seeding', () => {
-  const seeded = guiSessionState({ workspaceId: 'ws', repoRoot: '/r', backendIds: ['b1', 'b2'], daemonEpoch: 7, seed: 'SEED1', now: 1 });
+  const seeded = guiSessionState({ workspaceId: 'ws', repoRoot: '/r', backendIds: ['b1', 'b2'], daemonEpoch: 7, seed: 'SEED1', now: 1, incarnations: new Map([['b1', 'i1']]) });
 
   test('one shell tab per backend session, bound to the daemon epoch', () => {
     const workspace = seeded.workspaces.ws;
     expect(seeded.activeWorkspaceId).toBe('ws');
     expect(workspace.layout.tabs).toHaveLength(2);
-    expect(Object.values(workspace.terminalSessions).map((session) => [session.backendSessionId, session.daemonEpoch])).toEqual([['b1', '7'], ['b2', '7']]);
+    expect(Object.values(workspace.terminalSessions).map((session) => [session.backendSessionId, session.daemonEpoch, session.incarnation])).toEqual([['b1', '7', 'i1'], ['b2', '7', null]]);
     expect(workspace.perfGateSeed).toBe('SEED1');
   });
 
@@ -179,6 +181,25 @@ describe('gui seeding', () => {
     expect(guiRestoreProven(JSON.stringify(resaved), ['b1', 'b2'], 'SEED1')).toBe(true);
     expect(guiRestoreProven(JSON.stringify(resaved), ['b1', 'b3'], 'SEED1')).toBe(false);
     expect(guiRestoreProven(null, ['b1'], 'SEED1')).toBe(false);
+  });
+});
+
+describe('gui frontend seeding', () => {
+  test('the served index drops stored project lists and tips before the app script runs', () => {
+    const html = seedPerfGateStorage('<html><head><script type="module" src="/app.js"></script></head></html>');
+    const removal = html.indexOf('localStorage.removeItem');
+    expect(removal).toBeGreaterThan(html.indexOf('<head>'));
+    expect(removal).toBeLessThan(html.indexOf('/app.js'));
+    for (const key of ['ferryx.projects', 'ferryx.active-project', 'rorca.projects', 'orca.active-project']) {
+      expect(html).toContain(JSON.stringify(key));
+    }
+    expect(html).toContain('featureTipsEnabled:false');
+    expect(html.indexOf('featureTipsEnabled')).toBeLessThan(html.indexOf('/app.js'));
+  });
+
+  test('shown output lines are fixed-width, so the first and last line each match once', () => {
+    expect(shownOutputLine(1)).toBe(`perf-gate shown line 0000001 ${'y'.repeat(40)}`);
+    expect(shownOutputLine(40000).startsWith('perf-gate shown line 0040000 ')).toBe(true);
   });
 });
 

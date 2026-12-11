@@ -550,6 +550,19 @@ impl NativeTerminal {
         super::vt_format::reconstruction_bytes(self.handle)
     }
 
+    /// Frees the caches that exist only to render this terminal: the libghostty render state and
+    /// row handles, and the decoded Kitty images. The terminal's pages, scrollback, selection and
+    /// image storage are untouched; the next snapshot rebuilds both caches from them.
+    pub fn release_render_caches(&mut self) {
+        self.render_handles.get_mut().take();
+        *self.image_cache.get_mut() = Default::default();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn holds_render_handles(&self) -> bool {
+        self.render_handles.lock().is_some()
+    }
+
     /// Plain text of one grid row in screen coordinates (scrollback first).
     pub fn screen_row_text(&self, row: usize) -> Result<String, NativeTerminalError> {
         let row = u32::try_from(row).map_err(|_| NativeTerminalError::LimitExceeded)?;
@@ -2101,5 +2114,34 @@ mod tests {
         let snap_after_reset = terminal.render_snapshot().unwrap();
         assert_eq!(snap_after_reset.row_text(0).trim_end(), "");
         assert!(terminal.render_handles.lock().is_some());
+    }
+
+    #[test]
+    fn release_render_caches_keeps_scrollback_and_selection_and_rebuilds_on_next_snapshot() {
+        let mut terminal = NativeTerminal::new(20, 4).expect("create native terminal");
+        for line in 0..40 {
+            terminal.feed_str(&format!("line {line}\r\n")).unwrap();
+        }
+        terminal.feed_str("tail").unwrap();
+        terminal.select_line_at(3).unwrap();
+        let before = terminal.render_snapshot().unwrap();
+        let selection_before = terminal.selection_range().unwrap();
+        assert!(selection_before.is_some());
+        assert!(terminal.render_handles.lock().is_some());
+
+        terminal.release_render_caches();
+        assert!(terminal.render_handles.lock().is_none(), "render handles are freed");
+
+        assert_eq!(terminal.selection_range().unwrap(), selection_before);
+        assert!(
+            !terminal.search_grid("line 0", true).unwrap().is_empty(),
+            "the earliest scrollback line survives the release"
+        );
+        let after = terminal.render_snapshot().unwrap();
+        assert!(terminal.render_handles.lock().is_some(), "the next snapshot rebuilds the handles");
+        assert_eq!(
+            (0..after.rows as usize).map(|row| after.row_text(row)).collect::<Vec<_>>(),
+            (0..before.rows as usize).map(|row| before.row_text(row)).collect::<Vec<_>>(),
+        );
     }
 }

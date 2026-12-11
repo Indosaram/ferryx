@@ -94,6 +94,7 @@ import { getSetupStatus, setupFinished, setupProjectsFrom } from "./lib/supervis
 import { DesktopSupervisorSetupBanner } from "./components/supervisor/DesktopSupervisorSetupBanner";
 import { getNativeWindowFocused, startNativeWindowFocusTracking } from "./lib/nativeWindowFocus";
 import { NativeTerminalVisibilityProvider } from "./lib/nativeTerminalVisibility";
+import { listenForNativeQaTabActivation } from "./lib/nativeQaReceipts";
 import { PRIMARY_WINDOW_LABEL, currentWindowLabel, isPrimaryWindow, windowScopedStorageKey } from "./lib/windowIdentity";
 import {
   forwardNotificationTarget,
@@ -3872,6 +3873,18 @@ function WorkspaceApp({
     },
     [activateTab, ensureTabForWorktree, reportRuntimeError, recordContinuityIntent],
   );
+
+  useEffect(() => {
+    let live = true;
+    let unlisten: (() => void) | undefined;
+    void listenForNativeQaTabActivation(activateTab).then(stop => {
+      if (live) unlisten = stop; else stop();
+    });
+    return () => {
+      live = false;
+      unlisten?.();
+    };
+  }, [activateTab]);
 
   const activateRemoteEntry = useCallback(
     (entryId: string) => {

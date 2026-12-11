@@ -2007,6 +2007,7 @@ pub fn start_gui_boot_channel<R: tauri::Runtime>(
             Vec::new()
         }
     };
+    spawn_activate_tab_watcher(Arc::clone(&boot.channel), app.clone());
     let channel = Arc::clone(&boot.channel);
     {
         let fixture_channel = Arc::clone(&channel);
@@ -2056,6 +2057,94 @@ pub fn start_gui_boot_channel<R: tauri::Runtime>(
         });
     if let Err(error) = watch {
         eprintln!("FERRYX_QA_STALE_BINDING_WATCH_UNSTARTED: thread: {error}");
+    }
+}
+
+/// Runner->product control that activates one workspace tab
+/// (`activate-tab.request.json {runId, operationId, tabId, backendSessionId}`). The product asks
+/// the UI to activate the tab, then appends `activate-tab.receipt.jsonl` once that tab's pane
+/// owns a native surface for `backendSessionId` (its attach settled) or the deadline passed.
+/// Each operationId is serviced once.
+#[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
+const ACTIVATE_TAB_COMMAND: &str = "activate-tab";
+pub const ACTIVATE_TAB_EVENT: &str = "native_qa_activate_tab_request";
+#[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
+const ACTIVATE_TAB_ATTACH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
+
+#[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
+fn spawn_activate_tab_watcher<R: tauri::Runtime>(channel: Arc<QaBarrierChannel>, app: tauri::AppHandle<R>) {
+    use tauri::{Emitter, Manager};
+    let spawned = std::thread::Builder::new().name("ferryx-qa-activate-tab".to_string()).spawn(move || {
+        let mut serviced: Option<String> = None;
+        let request_path = channel.dir.join(format!("{ACTIVATE_TAB_COMMAND}.request.json"));
+        let receipt_path = channel.dir.join(format!("{ACTIVATE_TAB_COMMAND}.receipt.jsonl"));
+        while channel.dir.exists() {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let Some(request) = std::fs::read(&request_path).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) else { continue };
+            let operation = request["operationId"].as_str().unwrap_or_default().to_string();
+            if request["runId"].as_str() != Some(channel.run_id()) || operation.is_empty() || serviced.as_deref() == Some(operation.as_str()) {
+                continue;
+            }
+            serviced = Some(operation.clone());
+            let tab_id = request["tabId"].as_str().unwrap_or_default().to_string();
+            let backend = request["backendSessionId"].as_str().unwrap_or_default().to_string();
+            let state = app.state::<crate::native_terminal::surface_host::NativeTerminalSurfaceHostState>();
+            // Optional `memory: true`: every native session's terminal memory as it stands before
+            // this tab is shown, so a runner can see what each hidden pane still holds.
+            let memory: Option<Vec<Value>> = request["memory"].as_bool().unwrap_or(false).then(|| {
+                use crate::native_terminal::TerminalEngine as _;
+                state.registered_session_ids().into_iter().map(|session| {
+                    let usage = state.with_session_history(&session, |term| term.memory_usage());
+                    match usage {
+                        Ok(usage) => serde_json::json!({ "session": session, "usage":
+                            crate::ipc::native_terminal::NativeTerminalMemoryReceipt::from(usage) }),
+                        Err(error) => serde_json::json!({ "session": session, "error": error.to_string() }),
+                    }
+                }).collect()
+            });
+            let emitted = app.emit(ACTIVATE_TAB_EVENT, serde_json::json!({ "tabId": tab_id, "operationId": operation })).is_ok();
+            let started = std::time::Instant::now();
+            let attached = loop {
+                if state.has_session_host(&backend) { break true; }
+                if !emitted || started.elapsed() >= ACTIVATE_TAB_ATTACH_DEADLINE { break false; }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            };
+            // Optional `search: [query]`: what the pane's search overlay finds once the tab is
+            // shown again, so a runner can prove a pane hidden past the release window kept its
+            // whole scrollback.
+            let search: Vec<Value> = request["search"].as_array().into_iter().flatten()
+                .filter_map(Value::as_str)
+                .map(|query| match crate::ipc::search_attached_native_terminal(&state, &backend, query, true) {
+                    Ok(found) => serde_json::json!({ "query": query, "totalMatches": found.total_matches,
+                        "rows": found.matches.iter().take(4).map(|hit| hit.row).collect::<Vec<_>>() }),
+                    Err(error) => serde_json::json!({ "query": query, "error": error.to_string() }),
+                })
+                .collect();
+            let line = serde_json::json!({
+                "memory": memory,
+                "search": search,
+                "runId": channel.run_id(), "operationId": operation, "tabId": tab_id,
+                "backendSessionId": backend, "emitted": emitted, "attached": attached,
+                "elapsedMs": started.elapsed().as_millis() as u64,
+                // Why a tab did not attach: the pane never reached the backend (not resident), it
+                // attached but no frame created its host, or the adapter cannot present.
+                "sessionResident": state.session_snapshot_slot(&backend).is_some(),
+                "sessionAttachTuple": state.session_attach_tuple(&backend).is_some(),
+                "sessionBounds": state.session_logical_bounds(&backend).is_some(),
+                "sessionHostCount": state.session_host_count(),
+                "surfacePresentationError": crate::native_terminal::renderer::gpu_context::GpuContext::check_surface_presentation()
+                    .err().map(|error| error.to_string()),
+                "adapterError": (!attached).then(|| crate::native_terminal::renderer::gpu_context::GpuContext::new().err().map(|error| error.to_string())).flatten(),
+            });
+            let appended = std::fs::OpenOptions::new().create(true).append(true).open(&receipt_path)
+                .and_then(|mut file| std::io::Write::write_all(&mut file, format!("{line}\n").as_bytes()));
+            if let Err(error) = appended {
+                eprintln!("FERRYX_QA_ACTIVATE_TAB_RECEIPT_FAILED: {error}");
+            }
+        }
+    });
+    if let Err(error) = spawned {
+        eprintln!("FERRYX_QA_ACTIVATE_TAB_WATCH_UNSTARTED: thread: {error}");
     }
 }
 
