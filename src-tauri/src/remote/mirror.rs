@@ -1335,18 +1335,23 @@ mod tests {
         let _rx = hub.register_session("deep");
         hub.record_initial_size("deep", 80, 24);
         let input: String = (0..6000).map(|row| format!("row {row:05}\r\n")).collect();
+        let mut old = RemoteTerminalMirror::new(80, 24).unwrap();
+        old.feed(input.as_bytes()).unwrap();
         hub.publish("deep", input.into_bytes()).unwrap();
         let mut live = GridSubscriber::new(80, 24);
         let before = hub.grid_frame("deep", &mut live).unwrap();
         let mut scrolled = GridSubscriber::new(80, 24);
         scrolled.scroll(-5000);
         let deep = hub.grid_frame("deep", &mut scrolled).unwrap();
+        assert_eq!(deep, old.scroll(-5000).unwrap());
         let RemoteGridFrame::Grid { lines, .. } = deep else { panic!("full scroll frame") };
         assert_eq!(lines[0].runs[0].text, "row 00977");
         live.invalidate();
         assert_eq!(before, hub.grid_frame("deep", &mut live).unwrap());
         let mut small = GridSubscriber::new(10, 2);
         assert!(matches!(hub.grid_frame("deep", &mut small).unwrap(), RemoteGridFrame::Grid { cols:10, rows:2, .. }));
+        let mut clamped = GridSubscriber::new(0, u16::MAX);
+        assert!(matches!(hub.grid_frame("deep", &mut clamped).unwrap(), RemoteGridFrame::Grid { cols:1, rows:24, .. }));
         hub.publish_gap("deep").unwrap();
         assert!(matches!(hub.grid_frame("deep", &mut live).unwrap(), RemoteGridFrame::Grid { .. }));
     }
