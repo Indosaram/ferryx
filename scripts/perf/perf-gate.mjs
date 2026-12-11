@@ -882,6 +882,7 @@ async function main(argv = process.argv.slice(2)) {
       sessions: options.sessions,
       minutes: options.minutes,
       bytesPerTick: options.bytesPerTick,
+      gridViewers: options.gridViewers,
       keeper: options.keeper,
       ptys: options.scenario === 'helper' ? options.ptys : undefined,
       dagSubs: options.scenario === 'helper' ? options.dagSubs : undefined,
@@ -1418,6 +1419,9 @@ async function main(argv = process.argv.slice(2)) {
       }
     }
     result.params.workloadAtEnd = atEnd;
+    if (options.gridViewers > 0 && !result.params.gridFrames.every((count) => count >= ticks)) {
+      throw new UnverifiedError('GRID_OUTPUT_NOT_OBSERVED', `viewer frames ${JSON.stringify(result.params.gridFrames)}, workload ticks ${ticks}`);
+    }
     const shortfall = workloadShortfall(expected, atEnd);
     if (shortfall.length > 0) {
       throw new UnverifiedError('WORKLOAD_SHRANK', `at the end of the window: ${shortfall.join(', ')}`);
