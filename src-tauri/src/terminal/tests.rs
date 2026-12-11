@@ -979,7 +979,7 @@ fn checkpoint_snapshot_pairs_the_state_with_the_log_offset_it_covers() {
     assert!(snapshot
         .chunks
         .iter()
-        .any(|chunk| chunk.bytes.as_ref() == b"hello\r\n"));
+        .any(|chunk| &chunk.bytes[..] == b"hello\r\n"));
 
     // A gap leaves the state without a log position until output resumes; the next chunk's offset
     // (past the dropped bytes) is what the state then covers.

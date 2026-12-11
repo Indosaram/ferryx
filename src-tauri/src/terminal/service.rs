@@ -930,18 +930,20 @@ impl TerminalService {
             };
             #[cfg(not(unix))]
             let drained_keeper = false;
-            while let Some(chunk) = if drained_keeper { None } else { pty_rx.recv().await } {
-                let read_unix_micros = crate::terminal::metrics::take_pty_read_timestamp(
-                    &session_id_clone,
-                    chunk.len(),
-                );
-                if let Some((_chunk, replies)) =
-                    output_hub.publish_with_replies(&session_id_clone, chunk, read_unix_micros)
-                {
-                    spawn_program_status_replies(&reply_service, &session_id_clone, replies);
-                }
-                if let Some(ack) = &publish_ack {
-                    ack.published();
+            if !drained_keeper {
+                while let Some(chunk) = pty_rx.recv().await {
+                    let read_unix_micros = crate::terminal::metrics::take_pty_read_timestamp(
+                        &session_id_clone,
+                        chunk.len(),
+                    );
+                    if let Some((_chunk, replies)) =
+                        output_hub.publish_with_replies(&session_id_clone, chunk, read_unix_micros)
+                    {
+                        spawn_program_status_replies(&reply_service, &session_id_clone, replies);
+                    }
+                    if let Some(ack) = &publish_ack {
+                        ack.published();
+                    }
                 }
             }
             crate::terminal::metrics::clear_pty_read_timestamps(&session_id_clone);

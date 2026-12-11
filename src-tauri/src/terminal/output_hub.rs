@@ -944,7 +944,7 @@ pub struct SessionHub {
     pub(crate) published_bytes: u64,
     /// For a session fed from a keeper's shared output log: the absolute log offset just past the
     /// last byte this hub applied, so a checkpoint names the log position its state covers. Set by
-    /// [`OutputHub::publish_logged_with_replies`]; `None` for other sessions, after an import, and
+    /// [`TerminalOutputHub::publish_logged_with_replies`]; `None` for other sessions, after an import, and
     /// after a gap until the next logged chunk.
     pub(crate) log_offset: Option<u64>,
     /// Headless parser fed with every published chunk. `None` only when the parser could not be
