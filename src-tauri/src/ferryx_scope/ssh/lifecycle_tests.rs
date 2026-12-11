@@ -430,16 +430,31 @@ fn next_generation_binary(dir: &Path) -> PathBuf {
              {env}=$(printf '%s\\037' \"$@\")\n\
              export {env}\n\
              unset FERRYX_SSH_HELPER_TEST_VERSION\n\
+             {loader}\
              exec '{exe}' --exact '{entry}' --nocapture --test-threads=1\n",
             format = super::super::helper::upgrade::STATE_FORMAT,
             env = HELPER_ARGS_ENV,
             exe = std::env::current_exe().unwrap().display(),
             entry = HelperProcess::entry_name(),
+            loader = loader_path_exports(),
         ),
     )
     .unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
     path
+}
+
+/// The test binary's dynamic-loader search path, re-exported by the stub: macOS strips
+/// `DYLD_*` from the environment whenever a protected binary such as `/bin/sh` starts.
+#[cfg(unix)]
+fn loader_path_exports() -> String {
+    ["DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH", "LD_LIBRARY_PATH"]
+        .into_iter()
+        .filter_map(|key| {
+            let value = std::env::var(key).ok()?;
+            Some(format!("export {key}='{}'\n", value.replace('\'', "'\\''")))
+        })
+        .collect()
 }
 
 /// Lines `<tag>-<n>` the session printed, in order.
