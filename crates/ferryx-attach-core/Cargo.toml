@@ -1,0 +1,28 @@
+[package]
+name = "ferryx-attach-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Portable Ferryx Noise IK attach transport shared by the desktop app and the mobile companion"
+license = "MIT"
+publish = false
+
+# Pure protocol only: no Tauri, no desktop auth store, no filesystem persistence. Every version
+# below is one `src-tauri/Cargo.lock` already resolves, so linking this crate adds no download.
+[dependencies]
+snow = "0.9"
+base64 = "0.23"
+futures-util = "0.3"
+tokio = { version = "1.53", features = ["io-util"] }
+tokio-tungstenite = "0.29.0"
+x25519-dalek = { version = "2.0.1", features = ["static_secrets"] }
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tokio = { version = "1.53", features = ["io-util", "macros", "rt-multi-thread"] }
+
+# Standalone root, like `crates/ferryx-hub`: `cargo check --manifest-path` on this crate never
+# picks up an unrelated parent workspace.
+[workspace]

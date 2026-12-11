@@ -1,0 +1,809 @@
+//! The phone's side of the end-to-end attach channel.
+//!
+//! - The device attach identity: an X25519 keypair. On iOS it is a Keychain item readable after
+//!   first unlock and never migrated off the device; on Android it is AES-256-GCM sealed by a
+//!   non-biometric Keystore key in no-backup storage (`NotificationTapBridge.kt`); either way a
+//!   store error fails closed, and a legacy plaintext `attach-identity.json` is migrated and
+//!   deleted. Host builds (unit tests) keep a `0600` file in the data directory. Only its public
+//!   half ever leaves Rust (`get_client_attach_public_key`, for account device registration).
+//! - The machine attach pin store (`machine-attach-pins.json`, `0600`): the first proven key for a
+//!   machine is kept, and a later request naming a different key fails with `MACHINE_KEY_CHANGED`
+//!   before anything is dialed.
+//! - [`open_authenticated_stream`]: dials the relay's opaque tunnel (`wss://<relay>/tunnel/opaque/
+//!   <session>`) or a direct route and completes the real `ferryx_attach_core` Noise IK handshake.
+//! - `native_direct_probe`: the authenticated route race of `ui/src/remote/attachTunnel.ts`.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use ferryx_attach_core::crypto::{read_frame_or_end, write_frame};
+use ferryx_attach_core::{
+    attach_opaque_session, generate_attach_identity, parse_attach_identity,
+    serialize_attach_identity, AttachError, AttachIdentity, SecureStream, WebSocketByteStream,
+    MAX_ATTACH_FRAME,
+};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
+use zeroize::Zeroizing;
+
+/// The prologue session every direct (`/api/v1/attach`) handshake uses.
+pub const DIRECT_ATTACH_SESSION_ID: &str = "direct";
+const DIRECT_ATTACH_PATH: &str = "/api/v1/attach";
+const IDENTITY_FILE: &str = "attach-identity.json";
+const PINS_FILE: &str = "machine-attach-pins.json";
+const MAX_PROBE_TIMEOUT_MS: u64 = 30_000;
+/// Plaintext per encrypted frame: the Noise tag must still fit under `MAX_ATTACH_FRAME`.
+const SEGMENT: usize = 32 * 1024;
+
+/// A typed refusal. The code is what the page matches on; nothing else crosses the bridge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BridgeError {
+    MachineKeyChanged,
+    HandshakeFailed,
+    Unauthenticated,
+    Unreachable,
+    Timeout,
+    InvalidRequest,
+    StoreFailed,
+}
+
+impl BridgeError {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::MachineKeyChanged => "MACHINE_KEY_CHANGED",
+            Self::HandshakeFailed => "HANDSHAKE_FAILED",
+            Self::Unauthenticated => "UNAUTHENTICATED",
+            Self::Unreachable => "UNREACHABLE",
+            Self::Timeout => "TIMEOUT",
+            Self::InvalidRequest => "INVALID_REQUEST",
+            Self::StoreFailed => "ATTACH_STORE_FAILED",
+        }
+    }
+}
+
+/// The structured error commands reject with: `{ code, message }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CommandError {
+    pub code: &'static str,
+    pub message: &'static str,
+}
+
+impl From<BridgeError> for CommandError {
+    fn from(error: BridgeError) -> Self {
+        let message = match error {
+            BridgeError::MachineKeyChanged => "The computer no longer proves the key this phone pinned.",
+            BridgeError::HandshakeFailed => "The encrypted handshake did not complete.",
+            BridgeError::Unauthenticated => "The computer does not recognise this phone.",
+            BridgeError::Unreachable => "The computer could not be reached.",
+            BridgeError::Timeout => "The computer did not answer in time.",
+            BridgeError::InvalidRequest => "The request was not valid.",
+            BridgeError::StoreFailed => "The phone could not read or save its attach keys.",
+        };
+        Self { code: error.code(), message }
+    }
+}
+
+/// A handshake or decryption failure means the pinned identity was not proven. A socket that
+/// ends is reported as a disconnect: an IK responder that cannot open message 1 also just closes,
+/// but so does every dropped network, and a reconnect must not be told the key changed.
+fn map_attach_error(error: AttachError) -> BridgeError {
+    match error {
+        AttachError::KeyNotBound => BridgeError::Unauthenticated,
+        AttachError::BadKeyEncoding => BridgeError::InvalidRequest,
+        AttachError::StreamClosed => BridgeError::Unreachable,
+        AttachError::HandshakeFailed(_) | AttachError::DecryptFailed(_) => BridgeError::MachineKeyChanged,
+        AttachError::FrameTooLarge(_) => BridgeError::HandshakeFailed,
+    }
+}
+
+/// Serializes every read-modify-write of the files below within this process.
+static STORE_LOCK: Mutex<()> = Mutex::new(());
+
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let dir = path.parent().ok_or_else(|| std::io::Error::other("no parent directory"))?;
+    std::fs::create_dir_all(dir)?;
+    let temp = dir.join(format!(
+        ".{}.tmp",
+        path.file_name().and_then(|name| name.to_str()).unwrap_or("attach")
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    {
+        use std::io::Write;
+        let mut file = options.open(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&temp, path)
+}
+
+/// Loads this phone's attach identity, creating it on first use.
+pub fn load_or_generate_identity(dir: &Path) -> Result<AttachIdentity, BridgeError> {
+    let _guard = STORE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(bytes) = identity_store::load(dir)? {
+        return parse_attach_identity(&bytes).map_err(|_| BridgeError::StoreFailed);
+    }
+    let identity = generate_attach_identity();
+    let bytes = Zeroizing::new(serialize_attach_identity(&identity).map_err(|_| BridgeError::StoreFailed)?);
+    identity_store::save(dir, &bytes)?;
+    Ok(identity)
+}
+
+fn read_optional(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, BridgeError> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(Zeroizing::new(bytes))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(BridgeError::StoreFailed),
+    }
+}
+
+/// Host builds (desktop unit tests): a `0600` file in the attach directory.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+mod identity_store {
+    use super::*;
+
+    pub(super) fn load(dir: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, BridgeError> {
+        read_optional(&dir.join(IDENTITY_FILE))
+    }
+
+    pub(super) fn save(dir: &Path, bytes: &[u8]) -> Result<(), BridgeError> {
+        write_private(&dir.join(IDENTITY_FILE), bytes).map_err(|_| BridgeError::StoreFailed)
+    }
+}
+
+/// iOS and Android: the platform secret store only. A store error is never answered from a
+/// plaintext copy; a legacy `attach-identity.json` is moved into the store and then deleted.
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod identity_store {
+    use super::*;
+
+    fn remove_legacy(path: &Path) -> Result<(), BridgeError> {
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(BridgeError::StoreFailed),
+        }
+    }
+
+    pub(super) fn load(dir: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, BridgeError> {
+        let legacy = dir.join(IDENTITY_FILE);
+        if let Some(bytes) = platform::load()? {
+            remove_legacy(&legacy)?;
+            return Ok(Some(bytes));
+        }
+        let Some(bytes) = read_optional(&legacy)? else { return Ok(None) };
+        // Keep the registered identity across the move, but never import a corrupt one.
+        parse_attach_identity(&bytes).map_err(|_| BridgeError::StoreFailed)?;
+        platform::save(&bytes)?;
+        remove_legacy(&legacy)?;
+        Ok(Some(bytes))
+    }
+
+    pub(super) fn save(_dir: &Path, bytes: &[u8]) -> Result<(), BridgeError> {
+        platform::save(bytes)
+    }
+}
+
+/// One generic-password item, readable after the first unlock since boot so a background
+/// reconnect needs no prompt, `ThisDeviceOnly` and not synchronizable so it never reaches an
+/// iCloud or iTunes backup.
+#[cfg(target_os = "ios")]
+mod platform {
+    use core_foundation::base::{CFType, CFTypeRef, TCFType};
+    use core_foundation::boolean::CFBoolean;
+    use core_foundation::data::{CFData, CFDataRef};
+    use core_foundation::dictionary::CFDictionary;
+    use core_foundation::string::{CFString, CFStringRef};
+    use security_framework::access_control::{ProtectionMode, SecAccessControl};
+    use security_framework_sys::base::{errSecItemNotFound, errSecSuccess};
+    use security_framework_sys::item::{
+        kSecAttrAccessControl, kSecAttrAccount, kSecAttrService, kSecAttrSynchronizable, kSecClass,
+        kSecClassGenericPassword, kSecReturnData, kSecValueData,
+    };
+    use security_framework_sys::keychain_item::{SecItemAdd, SecItemCopyMatching, SecItemDelete};
+    use zeroize::Zeroizing;
+
+    use super::BridgeError;
+
+    const SERVICE: &str = "com.ferryx.mobile.attach-identity";
+    const ACCOUNT: &str = "default";
+
+    fn key(constant: CFStringRef) -> CFString {
+        // SAFETY: Security.framework constants are immortal CFStrings.
+        unsafe { CFString::wrap_under_get_rule(constant) }
+    }
+
+    fn item_query() -> Vec<(CFString, CFType)> {
+        vec![
+            (key(unsafe { kSecClass }), key(unsafe { kSecClassGenericPassword }).as_CFType()),
+            (key(unsafe { kSecAttrService }), CFString::new(SERVICE).as_CFType()),
+            (key(unsafe { kSecAttrAccount }), CFString::new(ACCOUNT).as_CFType()),
+            (key(unsafe { kSecAttrSynchronizable }), CFBoolean::false_value().as_CFType()),
+        ]
+    }
+
+    pub(super) fn load() -> Result<Option<Zeroizing<Vec<u8>>>, BridgeError> {
+        let mut query = item_query();
+        query.push((key(unsafe { kSecReturnData }), CFBoolean::true_value().as_CFType()));
+        let query = CFDictionary::from_CFType_pairs(&query);
+        let mut result: CFTypeRef = std::ptr::null();
+        // SAFETY: a valid query dictionary and out pointer; the item has no access-control
+        // constraint beyond its accessibility class, so no prompt is shown.
+        let status = unsafe { SecItemCopyMatching(query.as_concrete_TypeRef(), &mut result) };
+        if status == errSecItemNotFound {
+            return Ok(None);
+        }
+        if status != errSecSuccess || result.is_null() {
+            return Err(BridgeError::StoreFailed);
+        }
+        // SAFETY: with kSecReturnData the result is an owned CFData.
+        let data = unsafe { CFData::wrap_under_create_rule(result as CFDataRef) };
+        Ok(Some(Zeroizing::new(data.bytes().to_vec())))
+    }
+
+    pub(super) fn save(bytes: &[u8]) -> Result<(), BridgeError> {
+        let access =
+            SecAccessControl::create_with_protection(Some(ProtectionMode::AccessibleAfterFirstUnlockThisDeviceOnly), 0)
+                .map_err(|_| BridgeError::StoreFailed)?;
+        let existing = CFDictionary::from_CFType_pairs(&item_query());
+        // SAFETY: a valid query dictionary. A missing item is the expected first-save case.
+        let _ = unsafe { SecItemDelete(existing.as_concrete_TypeRef()) };
+        let mut attributes = item_query();
+        attributes.push((key(unsafe { kSecValueData }), CFData::from_buffer(bytes).as_CFType()));
+        attributes.push((key(unsafe { kSecAttrAccessControl }), access.as_CFType()));
+        let attributes = CFDictionary::from_CFType_pairs(&attributes);
+        // SAFETY: a valid attribute dictionary; no result is requested.
+        let status = unsafe { SecItemAdd(attributes.as_concrete_TypeRef(), std::ptr::null_mut()) };
+        if status == errSecSuccess { Ok(()) } else { Err(BridgeError::StoreFailed) }
+    }
+}
+
+/// `NotificationTapBridge.loadDeviceKey` / `storeDeviceKey`: an AES-256-GCM blob in no-backup
+/// storage under the non-biometric Keystore key `ferryx_attach_identity_v1`.
+#[cfg(target_os = "android")]
+mod platform {
+    use jni::objects::{JByteArray, JClass, JObject, JValue};
+    use jni::{JNIEnv, JavaVM};
+    use zeroize::Zeroizing;
+
+    use super::BridgeError;
+
+    const BRIDGE_CLASS: &str = "com.ferryx.mobile.NotificationTapBridge";
+
+    /// Runs `work` with the bridge class and the application context on an attached thread.
+    fn with_bridge<T>(
+        work: impl for<'local> FnOnce(&mut JNIEnv<'local>, &JClass<'local>, &JObject<'static>) -> jni::errors::Result<T>,
+    ) -> Result<T, BridgeError> {
+        let context = ndk_context::android_context();
+        // SAFETY: ndk-context hands out the process JavaVM and the application context global
+        // reference that Tauri's activity registered; both outlive this call.
+        let vm = unsafe { JavaVM::from_raw(context.vm().cast()) }.map_err(|_| BridgeError::StoreFailed)?;
+        let app_context = unsafe { JObject::from_raw(context.context().cast()) };
+        let mut guard = vm.attach_current_thread().map_err(|_| BridgeError::StoreFailed)?;
+        let env: &mut JNIEnv = &mut guard;
+        let outcome = (|| {
+            // A native worker thread sees only the system class loader; app classes come from
+            // the context's loader.
+            let loader = env
+                .call_method(&app_context, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
+                .l()?;
+            let name = env.new_string(BRIDGE_CLASS)?;
+            let class = env
+                .call_method(&loader, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", &[JValue::Object(&name)])?
+                .l()?;
+            work(env, &JClass::from(class), &app_context)
+        })();
+        outcome.map_err(|error| {
+            if matches!(error, jni::errors::Error::JavaException) {
+                let _ = env.exception_clear();
+            }
+            BridgeError::StoreFailed
+        })
+    }
+
+    pub(super) fn load() -> Result<Option<Zeroizing<Vec<u8>>>, BridgeError> {
+        with_bridge(|env, class, context| {
+            let value = env
+                .call_static_method(class, "loadDeviceKey", "(Landroid/content/Context;)[B", &[JValue::Object(context)])?
+                .l()?;
+            if value.is_null() {
+                return Ok(None);
+            }
+            let array = JByteArray::from(value);
+            let plaintext = Zeroizing::new(env.convert_byte_array(&array)?);
+            // Wipe the Java copy before it is left to the garbage collector.
+            let zeros = vec![0i8; plaintext.len()];
+            env.set_byte_array_region(&array, 0, &zeros)?;
+            Ok(Some(plaintext))
+        })
+    }
+
+    pub(super) fn save(bytes: &[u8]) -> Result<(), BridgeError> {
+        with_bridge(|env, class, context| {
+            // `storeDeviceKey` zeroes this Java copy once it is sealed.
+            let value = env.byte_array_from_slice(bytes)?;
+            env.call_static_method(
+                class,
+                "storeDeviceKey",
+                "(Landroid/content/Context;[B)V",
+                &[JValue::Object(context), JValue::Object(&value)],
+            )?;
+            Ok(())
+        })
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PinStore {
+    #[serde(default)]
+    pins: BTreeMap<String, String>,
+}
+
+fn read_pins(path: &Path) -> Result<PinStore, BridgeError> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| BridgeError::StoreFailed),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(PinStore::default()),
+        Err(_) => Err(BridgeError::StoreFailed),
+    }
+}
+
+/// Refuses a key that differs from the one already pinned for `machine_id`.
+pub fn check_pin(dir: &Path, machine_id: &str, key: &str) -> Result<(), BridgeError> {
+    let _guard = STORE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    match read_pins(&dir.join(PINS_FILE))?.pins.get(machine_id) {
+        Some(pinned) if pinned != key => Err(BridgeError::MachineKeyChanged),
+        _ => Ok(()),
+    }
+}
+
+/// Pins a key the handshake just proved (trust on first use); an existing different pin wins.
+pub fn record_pin(dir: &Path, machine_id: &str, key: &str) -> Result<(), BridgeError> {
+    let _guard = STORE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let path = dir.join(PINS_FILE);
+    let mut store = read_pins(&path)?;
+    match store.pins.get(machine_id) {
+        Some(pinned) if pinned == key => return Ok(()),
+        Some(_) => return Err(BridgeError::MachineKeyChanged),
+        None => {}
+    }
+    store.pins.insert(machine_id.to_owned(), key.to_owned());
+    let bytes = serde_json::to_vec_pretty(&store).map_err(|_| BridgeError::StoreFailed)?;
+    write_private(&path, &bytes).map_err(|_| BridgeError::StoreFailed)
+}
+
+/// Where a tunnel goes and which machine identity it must prove.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamParams {
+    pub machine_id: String,
+    pub session_id: String,
+    pub enrollment_epoch: String,
+    pub pinned_machine_attach_public_key: String,
+    #[serde(default)]
+    pub relay_origin: Option<String>,
+    /// A direct LAN/tailnet `ws(s)://` route; preferred over the relay when present.
+    #[serde(default)]
+    pub direct_ws_url: Option<String>,
+}
+
+fn is_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+fn has_userinfo_or_fragment(url: &str) -> bool {
+    let authority = url.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("");
+    authority.contains('@') || url.contains('#') || url.bytes().any(|byte| byte.is_ascii_control() || byte == b' ')
+}
+
+/// The websocket URL for an origin the page names (`http(s)://` or `ws(s)://`); a bare origin
+/// gets the direct attach path.
+pub fn direct_attach_url(origin: &str) -> Result<String, BridgeError> {
+    let trimmed = origin.trim().trim_end_matches('/');
+    if has_userinfo_or_fragment(trimmed) {
+        return Err(BridgeError::InvalidRequest);
+    }
+    let (scheme, rest) = trimmed.split_once("://").ok_or(BridgeError::InvalidRequest)?;
+    let scheme = match scheme.to_ascii_lowercase().as_str() {
+        "http" | "ws" => "ws",
+        "https" | "wss" => "wss",
+        _ => return Err(BridgeError::InvalidRequest),
+    };
+    if rest.is_empty() || rest.starts_with('/') {
+        return Err(BridgeError::InvalidRequest);
+    }
+    let url = if rest.contains('/') { format!("{scheme}://{rest}") } else { format!("{scheme}://{rest}{DIRECT_ATTACH_PATH}") };
+    Ok(url)
+}
+
+/// The URL to dial and the prologue session the handshake binds to.
+pub fn tunnel_target(params: &StreamParams) -> Result<(String, String), BridgeError> {
+    if !is_identifier(&params.machine_id) || params.enrollment_epoch.len() > 128 {
+        return Err(BridgeError::InvalidRequest);
+    }
+    if let Some(direct) = params.direct_ws_url.as_deref().filter(|url| !url.trim().is_empty()) {
+        return Ok((direct_attach_url(direct)?, DIRECT_ATTACH_SESSION_ID.to_owned()));
+    }
+    if !is_identifier(&params.session_id) {
+        return Err(BridgeError::InvalidRequest);
+    }
+    let relay = params.relay_origin.as_deref().ok_or(BridgeError::InvalidRequest)?.trim().trim_end_matches('/');
+    if has_userinfo_or_fragment(relay) {
+        return Err(BridgeError::InvalidRequest);
+    }
+    // The relay is reached over TLS only; the direct route may be plain ws:// because the Noise
+    // channel, not the socket, carries the confidentiality.
+    let host = relay
+        .strip_prefix("https://")
+        .or_else(|| relay.strip_prefix("wss://"))
+        .filter(|host| !host.is_empty() && !host.contains('/'))
+        .ok_or(BridgeError::InvalidRequest)?;
+    Ok((format!("wss://{host}/tunnel/opaque/{}", params.session_id), params.session_id.clone()))
+}
+
+pub type TunnelStream =
+    SecureStream<WebSocketByteStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>>;
+
+/// Dials the tunnel and completes the Noise IK handshake against the pinned machine key.
+pub async fn open_authenticated_stream(
+    params: &StreamParams,
+    identity: &AttachIdentity,
+    timeout: Duration,
+) -> Result<TunnelStream, BridgeError> {
+    let (url, prologue_session) = tunnel_target(params)?;
+    tokio::time::timeout(timeout, async {
+        let (socket, _) = tokio_tungstenite::connect_async(url.as_str())
+            .await
+            .map_err(|_| BridgeError::Unreachable)?;
+        attach_opaque_session(
+            socket,
+            identity,
+            &params.pinned_machine_attach_public_key,
+            &params.machine_id,
+            &prologue_session,
+            &params.enrollment_epoch,
+        )
+        .await
+        .map_err(map_attach_error)
+    })
+    .await
+    .map_err(|_| BridgeError::Timeout)?
+}
+
+/// Turns a finished handshake into a plain byte pipe: what is written to the returned half is
+/// sent as encrypted frames, and decrypted frames are readable from it. Ends when either side does.
+pub fn secure_byte_stream<S>(secure: SecureStream<S>) -> DuplexStream
+where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    let (local, remote) = tokio::io::duplex(4 * SEGMENT);
+    let SecureStream { inner, transport } = secure;
+    let transport = Arc::new(Mutex::new(transport));
+    let (mut net_rx, mut net_tx) = tokio::io::split(inner);
+    let (mut app_rx, mut app_tx) = tokio::io::split(remote);
+    let inbound_transport = Arc::clone(&transport);
+    tokio::spawn(async move {
+        while let Ok(Some(frame)) = read_frame_or_end(&mut net_rx, MAX_ATTACH_FRAME + 16).await {
+            let mut plaintext = vec![0u8; frame.len().max(1)];
+            let read = inbound_transport
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .read_message(&frame, &mut plaintext);
+            let Ok(read) = read else { break };
+            if app_tx.write_all(&plaintext[..read]).await.is_err() {
+                break;
+            }
+        }
+        let _ = app_tx.shutdown().await;
+    });
+    tokio::spawn(async move {
+        let mut buffer = vec![0u8; SEGMENT];
+        loop {
+            let count = match app_rx.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(count) => count,
+            };
+            let mut ciphertext = vec![0u8; count + 16];
+            let written = transport
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .write_message(&buffer[..count], &mut ciphertext);
+            let Ok(written) = written else { break };
+            if write_frame(&mut net_tx, &ciphertext[..written]).await.is_err() {
+                break;
+            }
+        }
+        let _ = net_tx.shutdown().await;
+    });
+    local
+}
+
+fn attach_dir(app: &tauri::AppHandle) -> Result<PathBuf, BridgeError> {
+    use tauri::Manager;
+    app.path()
+        .app_data_dir()
+        .map(|dir| dir.join("attach"))
+        .map_err(|_| BridgeError::StoreFailed)
+}
+
+/// Loads the device identity off the async runtime (the store is synchronous file I/O).
+pub async fn device_identity(app: &tauri::AppHandle) -> Result<(PathBuf, AttachIdentity), BridgeError> {
+    let dir = attach_dir(app)?;
+    tauri::async_runtime::spawn_blocking(move || load_or_generate_identity(&dir).map(|identity| (dir, identity)))
+        .await
+        .map_err(|_| BridgeError::StoreFailed)?
+}
+
+/// The public half of this phone's attach key, for account device registration.
+#[tauri::command]
+pub async fn get_client_attach_public_key(app: tauri::AppHandle) -> Result<String, CommandError> {
+    device_identity(&app)
+        .await
+        .map(|(_, identity)| identity.public_key)
+        .map_err(CommandError::from)
+}
+
+/// `native_direct_probe` request, as `ui/src/remote/attachTunnel.ts` sends it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeDirectProbeRequest {
+    pub origin: String,
+    pub machine_id: String,
+    pub enrollment_epoch: String,
+    pub machine_attach_public_key: String,
+    pub timeout_ms: u64,
+}
+
+/// `{ ok: true, rttMs, machineAttachPublicKey }` or `{ ok: false, code }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeDirectProbeResponse {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub machine_attach_public_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<&'static str>,
+}
+
+impl NativeDirectProbeResponse {
+    fn failed(error: BridgeError) -> Self {
+        Self { ok: false, rtt_ms: None, machine_attach_public_key: None, code: Some(error.code()) }
+    }
+}
+
+/// Dials `origin` directly, proves the pinned machine key with a real handshake, and closes.
+/// No credential or pairing token is sent: the handshake alone is the probe.
+pub async fn probe_direct_route(
+    store_dir: &Path,
+    identity: &AttachIdentity,
+    request: &NativeDirectProbeRequest,
+) -> NativeDirectProbeResponse {
+    if let Err(error) = check_pin(store_dir, &request.machine_id, &request.machine_attach_public_key) {
+        return NativeDirectProbeResponse::failed(error);
+    }
+    let params = StreamParams {
+        machine_id: request.machine_id.clone(),
+        session_id: DIRECT_ATTACH_SESSION_ID.to_owned(),
+        enrollment_epoch: request.enrollment_epoch.clone(),
+        pinned_machine_attach_public_key: request.machine_attach_public_key.clone(),
+        relay_origin: None,
+        direct_ws_url: Some(request.origin.clone()),
+    };
+    let timeout = Duration::from_millis(request.timeout_ms.clamp(1, MAX_PROBE_TIMEOUT_MS));
+    let started = Instant::now();
+    match open_authenticated_stream(&params, identity, timeout).await {
+        Ok(mut secure) => {
+            let rtt_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let _ = secure.inner.shutdown().await;
+            if let Err(error) = record_pin(store_dir, &request.machine_id, &request.machine_attach_public_key) {
+                return NativeDirectProbeResponse::failed(error);
+            }
+            NativeDirectProbeResponse {
+                ok: true,
+                rtt_ms: Some(rtt_ms),
+                machine_attach_public_key: Some(request.machine_attach_public_key.clone()),
+                code: None,
+            }
+        }
+        Err(error) => NativeDirectProbeResponse::failed(error),
+    }
+}
+
+#[tauri::command]
+pub async fn native_direct_probe(
+    app: tauri::AppHandle,
+    request: NativeDirectProbeRequest,
+) -> NativeDirectProbeResponse {
+    match device_identity(&app).await {
+        Ok((dir, identity)) => probe_direct_route(&dir, &identity, &request).await,
+        Err(error) => NativeDirectProbeResponse::failed(error),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_machine {
+    //! An in-process machine: a `127.0.0.1:0` websocket listener running the real
+    //! `ferryx_attach_core` Noise IK responder, then handing each secure byte pipe to `serve`.
+
+    use super::*;
+    use ferryx_attach_core::AttachResponder;
+    use std::future::Future;
+    use std::net::SocketAddr;
+
+    pub(crate) async fn spawn<F, Fut>(machine: AttachIdentity, machine_id: &str, epoch: &str, serve: F) -> SocketAddr
+    where
+        F: Fn(DuplexStream) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.expect("bind machine");
+        let addr = listener.local_addr().expect("machine addr");
+        let responder = Arc::new(
+            AttachResponder::new(&machine, machine_id, DIRECT_ATTACH_SESSION_ID, epoch).expect("responder"),
+        );
+        let serve = Arc::new(serve);
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let responder = Arc::clone(&responder);
+                let serve = Arc::clone(&serve);
+                tokio::spawn(async move {
+                    let Ok(socket) = tokio_tungstenite::accept_async(tcp).await else { return };
+                    let Ok((secure, _)) = responder.accept(WebSocketByteStream::new(socket), |_| true).await else {
+                        return;
+                    };
+                    serve(secure_byte_stream(secure)).await;
+                });
+            }
+        });
+        addr
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_identity_is_created_once_and_kept_private() {
+        let dir = tempfile::tempdir().expect("temp");
+        let first = load_or_generate_identity(dir.path()).expect("generate");
+        let second = load_or_generate_identity(dir.path()).expect("reload");
+        assert_eq!(first, second);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.path().join(IDENTITY_FILE)).expect("meta").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn a_closed_stream_is_a_disconnect_and_a_failed_proof_is_a_key_change() {
+        assert_eq!(map_attach_error(AttachError::StreamClosed), BridgeError::Unreachable);
+        assert_eq!(map_attach_error(AttachError::DecryptFailed("tag".into())), BridgeError::MachineKeyChanged);
+        assert_eq!(map_attach_error(AttachError::HandshakeFailed("static".into())), BridgeError::MachineKeyChanged);
+    }
+
+    #[test]
+    fn a_pinned_machine_key_never_silently_changes() {
+        let dir = tempfile::tempdir().expect("temp");
+        assert_eq!(check_pin(dir.path(), "m1", "key-a"), Ok(()));
+        record_pin(dir.path(), "m1", "key-a").expect("pin");
+        assert_eq!(check_pin(dir.path(), "m1", "key-a"), Ok(()));
+        assert_eq!(check_pin(dir.path(), "m1", "key-b"), Err(BridgeError::MachineKeyChanged));
+        assert_eq!(record_pin(dir.path(), "m1", "key-b"), Err(BridgeError::MachineKeyChanged));
+        assert_eq!(check_pin(dir.path(), "m2", "key-b"), Ok(()));
+    }
+
+    #[test]
+    fn tunnel_targets_are_tls_relay_or_explicit_direct_routes() {
+        let params = StreamParams {
+            machine_id: "m1".into(),
+            session_id: "opaque-1".into(),
+            enrollment_epoch: "3".into(),
+            pinned_machine_attach_public_key: "k".into(),
+            relay_origin: Some("https://relay.example.com/".into()),
+            direct_ws_url: None,
+        };
+        assert_eq!(
+            tunnel_target(&params),
+            Ok((String::from("wss://relay.example.com/tunnel/opaque/opaque-1"), String::from("opaque-1")))
+        );
+        let plain_relay = StreamParams { relay_origin: Some("http://relay.example.com".into()), ..params.clone() };
+        assert_eq!(tunnel_target(&plain_relay), Err(BridgeError::InvalidRequest));
+        let bad_session = StreamParams { session_id: "../x".into(), ..params.clone() };
+        assert_eq!(tunnel_target(&bad_session), Err(BridgeError::InvalidRequest));
+        let direct = StreamParams { direct_ws_url: Some("http://192.168.1.5:7681".into()), ..params.clone() };
+        assert_eq!(
+            tunnel_target(&direct),
+            Ok((String::from("ws://192.168.1.5:7681/api/v1/attach"), String::from("direct")))
+        );
+        assert_eq!(direct_attach_url("wss://host.tail/api/v1/attach").as_deref(), Ok("wss://host.tail/api/v1/attach"));
+        for hostile in ["javascript:alert(1)", "ws://user@host", "ws://host/#frag", "ftp://host", "ws://"] {
+            assert_eq!(direct_attach_url(hostile), Err(BridgeError::InvalidRequest), "{hostile}");
+        }
+    }
+
+    async fn echo(mut pipe: DuplexStream) {
+        let mut buffer = [0u8; 1024];
+        while let Ok(count) = pipe.read(&mut buffer).await {
+            if count == 0 || pipe.write_all(&buffer[..count]).await.is_err() {
+                break;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_direct_probe_proves_the_pinned_key_and_refuses_a_changed_one() {
+        let machine = generate_attach_identity();
+        let device = generate_attach_identity();
+        let addr = test_machine::spawn(machine.clone(), "m1", "7", echo).await;
+        let store = tempfile::tempdir().expect("temp");
+        let request = NativeDirectProbeRequest {
+            origin: format!("http://{addr}"),
+            machine_id: "m1".into(),
+            enrollment_epoch: "7".into(),
+            machine_attach_public_key: machine.public_key.clone(),
+            timeout_ms: 10_000,
+        };
+        let answer = probe_direct_route(store.path(), &device, &request).await;
+        assert!(answer.ok, "{answer:?}");
+        assert_eq!(answer.machine_attach_public_key.as_deref(), Some(machine.public_key.as_str()));
+        assert!(answer.rtt_ms.is_some());
+        let json = serde_json::to_value(&answer).expect("json");
+        assert_eq!(json["ok"], true);
+        assert!(json.get("code").is_none());
+
+        // A responder holding a different static key cannot open message 1 and just closes the
+        // socket, which reads the same as a dropped network: never proven, never pinned.
+        let impostor = generate_attach_identity();
+        let impostor_addr = test_machine::spawn(impostor, "m2", "7", echo).await;
+        let changed = NativeDirectProbeRequest {
+            origin: format!("http://{impostor_addr}"),
+            machine_id: "m2".into(),
+            ..request.clone()
+        };
+        let answer = probe_direct_route(store.path(), &device, &changed).await;
+        assert_eq!(answer, NativeDirectProbeResponse::failed(BridgeError::Unreachable));
+        assert_eq!(serde_json::to_value(&answer).expect("json")["code"], "UNREACHABLE");
+        assert_eq!(check_pin(store.path(), "m2", &generate_attach_identity().public_key), Ok(()));
+
+        // The first proven key is pinned: a request naming another key never dials.
+        let other = generate_attach_identity();
+        let repinned = NativeDirectProbeRequest { machine_attach_public_key: other.public_key, ..request };
+        let answer = probe_direct_route(store.path(), &device, &repinned).await;
+        assert_eq!(answer.code, Some("MACHINE_KEY_CHANGED"));
+    }
+
+    #[tokio::test]
+    async fn the_secure_byte_stream_carries_bytes_both_ways() {
+        let machine = generate_attach_identity();
+        let device = generate_attach_identity();
+        let addr = test_machine::spawn(machine.clone(), "m1", "1", echo).await;
+        let params = StreamParams {
+            machine_id: "m1".into(),
+            session_id: DIRECT_ATTACH_SESSION_ID.into(),
+            enrollment_epoch: "1".into(),
+            pinned_machine_attach_public_key: machine.public_key,
+            relay_origin: None,
+            direct_ws_url: Some(format!("ws://{addr}")),
+        };
+        let secure = open_authenticated_stream(&params, &device, Duration::from_secs(10)).await.expect("attach");
+        let mut pipe = secure_byte_stream(secure);
+        let payload = vec![0x5au8; SEGMENT * 3 + 17];
+        pipe.write_all(&payload).await.expect("write");
+        let mut echoed = vec![0u8; payload.len()];
+        pipe.read_exact(&mut echoed).await.expect("read");
+        assert_eq!(echoed, payload);
+    }
+}

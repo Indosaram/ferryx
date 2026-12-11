@@ -179,6 +179,37 @@ export function patchCarPlayEntitlements(source) {
   return replaceRequired(source, /<dict>[ \t]*\r?\n/, `<dict>\n\t${entry}\n`, "entitlements root dict for the CarPlay grant");
 }
 
+/**
+ * Info.plist: merge `NSAppTransportSecurity.NSAllowsLocalNetworking = true` from the committed
+ * `ios-templates/Info-local-networking.plist`, so the preview iframe may load the companion's own
+ * `http://127.0.0.1:<port>` listener while every other host stays HTTPS-only. `template` is that
+ * file's text; one that no longer grants exactly local networking fails loudly. Idempotent.
+ */
+export function patchLocalNetworkingInfoPlist(source, template) {
+  if (
+    !/<key>NSAppTransportSecurity<\/key>\s*<dict>\s*<key>NSAllowsLocalNetworking<\/key>\s*<true\/>\s*<\/dict>/.test(template)
+    || /NSAllowsArbitraryLoads|NSExceptionDomains/.test(template)
+  ) {
+    throw new Error("ios patch anchor missing: Info-local-networking.plist template");
+  }
+  const entry = "\t\t<key>NSAllowsLocalNetworking</key>\n\t\t<true/>";
+  if (/<key>NSAllowsLocalNetworking<\/key>/.test(source)) {
+    return source.replace(/(<key>NSAllowsLocalNetworking<\/key>\s*)<(true|false)\/>/, "$1<true/>");
+  }
+  if (/<key>NSAppTransportSecurity<\/key>\s*<dict\s*\/>/.test(source)) {
+    return source.replace(/<key>NSAppTransportSecurity<\/key>\s*<dict\s*\/>/, `<key>NSAppTransportSecurity</key>\n\t<dict>\n${entry}\n\t</dict>`);
+  }
+  if (/<key>NSAppTransportSecurity<\/key>\s*<dict>/.test(source)) {
+    return source.replace(/(<key>NSAppTransportSecurity<\/key>\s*<dict>)/, `$1\n${entry}`);
+  }
+  return replaceRequired(
+    source,
+    /<\/dict>\s*<\/plist>\s*$/,
+    `\t<key>NSAppTransportSecurity</key>\n\t<dict>\n${entry}\n\t</dict>\n</dict>\n</plist>\n`,
+    "Info.plist root dict for local networking",
+  );
+}
+
 /** A complete entitlements plist, for when `tauri ios init` leaves the file empty. */
 function emptyEntitlements() {
   return `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0">\n<dict>\n\t<key>aps-environment</key>\n\t<string>development</string>\n</dict>\n</plist>\n`;

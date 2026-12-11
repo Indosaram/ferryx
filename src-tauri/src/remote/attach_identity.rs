@@ -1,19 +1,15 @@
+//! The desktop's persisted attach identity. The key type and its JSON form come from
+//! `crates/ferryx-attach-core`; the file under the canonical remote directory and its
+//! cross-process lock stay here, next to the auth store that owns that directory.
+
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 
-use base64::{engine::general_purpose::STANDARD, Engine as _};
-use rand::rngs::OsRng;
-use serde::{Deserialize, Serialize};
-use x25519_dalek::{PublicKey, StaticSecret};
+pub use ferryx_attach_core::identity::{
+    generate_attach_identity, parse_attach_identity, serialize_attach_identity, AttachIdentity,
+};
 
 use super::auth::{canonical_remote_dir, write_private_json};
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AttachIdentity {
-    pub public_key: String,
-    pub private_key: String,
-}
 
 pub fn load_or_generate_attach_identity(base_dir: &Path) -> Result<AttachIdentity, String> {
     let _guard = AttachLock::acquire(base_dir)?;
@@ -23,12 +19,7 @@ pub fn load_or_generate_attach_identity(base_dir: &Path) -> Result<AttachIdentit
             format!("ATTACH_IDENTITY_CORRUPT: {error}")
         }),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let secret = StaticSecret::random_from_rng(OsRng);
-            let public = PublicKey::from(&secret);
-            let identity = AttachIdentity {
-                public_key: STANDARD.encode(public.as_bytes()),
-                private_key: STANDARD.encode(secret.to_bytes()),
-            };
+            let identity = generate_attach_identity();
             write_private_json(&path, &identity)
                 .map_err(|error| format!("Failed to persist attach identity: {error}"))?;
             Ok(identity)
@@ -40,28 +31,6 @@ pub fn load_or_generate_attach_identity(base_dir: &Path) -> Result<AttachIdentit
 pub fn load_or_generate_canonical_attach_identity() -> Result<AttachIdentity, String> {
     let dir = canonical_remote_dir().ok_or("Cannot resolve machine identity directory")?;
     load_or_generate_attach_identity(&dir)
-}
-
-fn parse_attach_identity(bytes: &[u8]) -> Result<AttachIdentity, String> {
-    let identity: AttachIdentity =
-        serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
-    let secret_bytes = decode_key(&identity.private_key)?;
-    let public_bytes = decode_key(&identity.public_key)?;
-    let secret = StaticSecret::from(secret_bytes);
-    let derived = PublicKey::from(&secret);
-    if derived.as_bytes() != &public_bytes {
-        return Err("public key does not match private key".into());
-    }
-    Ok(identity)
-}
-
-fn decode_key(value: &str) -> Result<[u8; 32], String> {
-    let bytes = STANDARD
-        .decode(value)
-        .map_err(|error| format!("invalid key encoding: {error}"))?;
-    bytes
-        .try_into()
-        .map_err(|_| "key must be 32 bytes".to_string())
 }
 
 struct AttachLock {

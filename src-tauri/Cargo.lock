@@ -3070,6 +3070,7 @@ dependencies = [
  "dispatch2",
  "ece",
  "ed25519-dalek",
+ "ferryx-attach-core",
  "ferryx-browser-engine-protocol",
  "ferryx-browser-import",
  "ferryx-hub",
@@ -3167,6 +3168,21 @@ dependencies = [
  "zbus 5.19.0",
  "zeroize",
  "zip",
+]
+
+[[package]]
+name = "ferryx-attach-core"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "futures-util",
+ "rand 0.8.7",
+ "serde",
+ "serde_json",
+ "snow",
+ "tokio",
+ "tokio-tungstenite 0.29.0",
+ "x25519-dalek",
 ]
 
 [[package]]

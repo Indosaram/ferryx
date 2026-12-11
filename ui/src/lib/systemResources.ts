@@ -12,12 +12,23 @@ export type SessionResourceUsage = {
   processCount: number | null;
 };
 
+/**
+ * The operating system's own memory-pressure verdict, normalized by the daemon sampler
+ * (`MemoryPressureLevel`). A host that cannot say omits it; that is `Unavailable`, never `Nominal`.
+ */
+export type MemoryPressureLevel = "Nominal" | "Warning" | "Critical";
+
 export type HostResourceSnapshot = {
   sampledAtMs: number;
   platform: string;
   cpuCount: number;
   cpuUtilization: number | null;
+  /** Idle share of the whole machine, `0..=1`; additive (`resourcePressureV1`), absent on older hosts. */
+  cpuIdleRatio?: number | null;
+  /** Diagnostic only: placement never reads the load average. */
   loadAverage1m: number | null;
+  /** Additive (`resourcePressureV1`); absent when the host cannot report it. */
+  memoryPressure?: MemoryPressureLevel | null;
   memoryTotalBytes: number | null;
   memoryUsedBytes: number | null;
   swapTotalBytes: number | null;
@@ -28,6 +39,8 @@ export type HostResourceSnapshot = {
   processCount: number | null;
   sessions: SessionResourceUsage[];
   unavailable: string[];
+  /** Cores a held heavy workload window takes from placement; only remote reads carry it. */
+  heldCores?: number;
 };
 
 export const RESOURCE_SAMPLE_INTERVAL_MS = 2000;
@@ -48,7 +61,7 @@ export type PairedResourceResult =
   | { status: "unreachable" }
   | { status: "update-required" };
 
-type PairedInvoke = (command: "paired_host_operation", args: { request: unknown }) => Promise<unknown>;
+export type PairedInvoke = (command: "paired_host_operation", args: { request: unknown }) => Promise<unknown>;
 
 /** Paired machines with a machine grant: the only hosts whose resources this desktop may read. */
 export function resourceHosts(hosts: Readonly<Record<string, HostEndpoint>>): HostEndpoint[] {
@@ -247,4 +260,119 @@ export function sessionsByCost(sessions: readonly SessionResourceUsage[]): Sessi
 export function unavailableLabel(names: readonly string[]): string | null {
   if (names.length === 0) return null;
   return `This host could not report: ${names.join(", ")}`;
+}
+
+/** A sample older than this says nothing about the host now (hub `placement::SAMPLE_MAX_AGE_MS`). */
+export const PLACEMENT_SAMPLE_MAX_AGE_MS = 90_000;
+/** The hub guard's default free-disk floor (`lanes::guard::DEFAULT_DISK_FREE_MIN_GB`). */
+export const DEFAULT_DISK_FREE_MIN_GB = 50;
+const BYTES_PER_GIB = 1_073_741_824;
+
+export type PlacementReject =
+  | "STALE_SAMPLE"
+  | "INSUFFICIENT_DISK"
+  | "CRITICAL_MEMORY_PRESSURE"
+  | "NO_OPEN_SEATS";
+
+/** Agents one host runs at once: one and a half per core, never fewer than four. */
+export function seatCap(cpuCount: number): number {
+  return Math.max(4, Math.floor(1.5 * cpuCount));
+}
+
+/** Idle CPU share, `0..=1`: the reported idle ratio, else the complement of utilization. */
+export function idleRatio(snapshot: Pick<HostResourceSnapshot, "cpuIdleRatio" | "cpuUtilization">): number | null {
+  const idle = snapshot.cpuIdleRatio ?? (snapshot.cpuUtilization === null ? null : 1 - snapshot.cpuUtilization);
+  if (idle === null || idle === undefined || !Number.isFinite(idle)) return null;
+  return Math.min(1, Math.max(0, idle));
+}
+
+/** Older than the placement window, or stamped further ahead than it (clock skew). */
+export function isSampleStale(sampledAtMs: number, nowMs: number): boolean {
+  return nowMs - sampledAtMs > PLACEMENT_SAMPLE_MAX_AGE_MS || sampledAtMs > nowMs + PLACEMENT_SAMPLE_MAX_AGE_MS;
+}
+
+export type PlacementMetrics = {
+  idleRatio: number | null;
+  memoryPressure: MemoryPressureLevel | "Unavailable";
+  diskFloorBytes: number;
+  /** `null` when the host cannot measure its disk: it is not known to have room. */
+  diskBelowFloor: boolean | null;
+  seatCap: number;
+  working: number;
+  openSeats: number;
+  heldCores: number;
+  /** A held heavy workload window pauses quiet windows and takes `heldCores` from placement. */
+  heavyWindow: boolean;
+  ageMs: number;
+  stale: boolean;
+  /** `min(cores * idle, cores - held) + 2 * openSeats`; `null` when the host takes no lane now. */
+  score: number | null;
+  reject: PlacementReject | null;
+};
+
+/**
+ * The hub's placement reading of one sample (`lanes::placement::score`), for display. The load
+ * average is never an input.
+ */
+export function placementMetrics(
+  snapshot: HostResourceSnapshot,
+  { nowMs, working, diskFreeMinGb = DEFAULT_DISK_FREE_MIN_GB }: { nowMs: number; working: number; diskFreeMinGb?: number },
+): PlacementMetrics {
+  const cap = seatCap(snapshot.cpuCount);
+  const held = snapshot.heldCores !== undefined && Number.isFinite(snapshot.heldCores) ? Math.max(0, snapshot.heldCores) : 0;
+  const idle = idleRatio(snapshot);
+  const diskFloorBytes = diskFreeMinGb * BYTES_PER_GIB;
+  const diskBelowFloor = snapshot.diskFreeBytes === null ? null : snapshot.diskFreeBytes < diskFloorBytes;
+  const pressure = snapshot.memoryPressure ?? "Unavailable";
+  const stale = isSampleStale(snapshot.sampledAtMs, nowMs);
+  let reject: PlacementReject | null = null;
+  if (stale) reject = "STALE_SAMPLE";
+  else if (diskBelowFloor !== false) reject = "INSUFFICIENT_DISK";
+  else if (pressure === "Critical") reject = "CRITICAL_MEMORY_PRESSURE";
+  else if (working >= cap) reject = "NO_OPEN_SEATS";
+  const openSeats = Math.max(0, cap - working);
+  const cores = snapshot.cpuCount;
+  const score = reject === null
+    ? Math.min(cores * (idle ?? 0), Math.max(0, cores - held)) + 2 * openSeats
+    : null;
+  return {
+    idleRatio: idle,
+    memoryPressure: pressure,
+    diskFloorBytes,
+    diskBelowFloor,
+    seatCap: cap,
+    working,
+    openSeats,
+    heldCores: held,
+    heavyWindow: held > 0,
+    ageMs: Math.max(0, nowMs - snapshot.sampledAtMs),
+    stale,
+    score,
+    reject,
+  };
+}
+
+export const PLACEMENT_REJECT_LABEL: Record<PlacementReject, string> = {
+  STALE_SAMPLE: "Stale sample",
+  INSUFFICIENT_DISK: "Disk below floor",
+  CRITICAL_MEMORY_PRESSURE: "Critical memory pressure",
+  NO_OPEN_SEATS: "No open seats",
+};
+
+export function formatScore(score: number | null): string {
+  return score === null ? "—" : score.toFixed(1);
+}
+
+/** One active cloud-host lease (`cloud_host::pool::PoolLease`), shown read-only. */
+export type CloudPoolLease = {
+  leaseId: string;
+  machine: string;
+  ownerPid: number;
+  taskId: string | null;
+  acquiredAt: number;
+};
+
+/** Strips control, ANSI-introducing and bidi-override characters from a remote-supplied name. */
+export function displaySafeText(value: string): string {
+  return value.replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "").trim();
 }

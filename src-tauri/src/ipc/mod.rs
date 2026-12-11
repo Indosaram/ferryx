@@ -56,6 +56,7 @@ pub mod github_issue;
 // must reuse this module's one read-only `gh pr view` argv rather than build a second one. Only the
 // Tauri command is `desktop`-gated (inside the module).
 pub mod github_pr;
+pub mod github_pr_write;
 #[cfg(feature = "desktop")]
 pub mod host;
 #[cfg(feature = "desktop")]
