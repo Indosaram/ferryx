@@ -1986,6 +1986,15 @@ impl TerminalOutputHub {
         Some(rows.into_screen())
     }
 
+    /// The session mirror's title-changed signal (see [`super::screen_mirror::ScreenMirror::title`]):
+    /// the revision of its last title command and that title. `None` without a session or mirror.
+    pub fn screen_title(&self, session_id: &str) -> Option<(u64, String)> {
+        let session_hub = self.sessions.read().get(session_id).cloned()?;
+        let hub = session_hub.read();
+        let title = hub.screen.as_ref()?.lock().title();
+        Some(title)
+    }
+
     pub fn subscribe_grid_updates(&self, session_id: &str) -> Option<broadcast::Receiver<OutputChunk>> {
         let session = self.sessions.read().get(session_id).cloned()?;
         let mut hub = session.write();

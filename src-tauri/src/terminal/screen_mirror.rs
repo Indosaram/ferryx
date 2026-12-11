@@ -70,11 +70,18 @@ pub struct MirrorFrame {
     pub lines: Vec<Arc<Vec<crate::native_terminal::CellSnapshot>>>,
 }
 
+/// Longest title kept, in bytes: libghostty's own cap for OSC 0/2, so the title a reader sees
+/// matches the one a pane's parser holds, and an unterminated title cannot grow without bound.
+const MAX_TITLE_BYTES: usize = 1024;
+
 /// Observe complete title commands independently of libghostty's title property: it can
 /// publish an ST-terminated title on ESC, before the final backslash, and ignore empty titles.
 #[derive(Default)]
 struct MirrorTitle {
     value: String,
+    /// Bumped by every completed title command, even one that repeats the current value: the
+    /// title-changed signal readers compare against the revision they last saw.
+    revision: u64,
     pending: Vec<u8>,
     state: TitleScan,
 }
@@ -110,12 +117,15 @@ impl MirrorTitle {
                 }
                 (TitleScan::Title, 0x07) | (TitleScan::TitleEscape, b'\\') => {
                     self.value = String::from_utf8_lossy(&self.pending).into_owned();
+                    self.revision = self.revision.wrapping_add(1);
                     self.pending.clear();
                     TitleScan::Ground
                 }
                 (TitleScan::Title, 0x1b) => TitleScan::TitleEscape,
                 (TitleScan::Title, _) => {
-                    self.pending.push(byte);
+                    if self.pending.len() < MAX_TITLE_BYTES {
+                        self.pending.push(byte);
+                    }
                     TitleScan::Title
                 }
                 (TitleScan::TitleEscape | TitleScan::StringEscape, b']') => TitleScan::OscCommand,
@@ -447,6 +457,14 @@ impl ScreenMirror {
         self.compression.run_due_step(now, enabled, &mut self.terminal)
     }
 
+    /// The title-changed signal: the revision of the last completed title command (0 before
+    /// any) and the title it set. A reader that woke on output compares the revision with the
+    /// one it last saw; the mirror is fed before a chunk is broadcast, so the revision read after
+    /// receiving a chunk already covers that chunk.
+    pub fn title(&self) -> (u64, String) {
+        (self.title.revision, self.title.value.clone())
+    }
+
     pub fn is_alternate_screen(&self) -> bool {
         self.terminal.is_alternate_screen().unwrap_or(true)
     }
@@ -589,6 +607,61 @@ mod tests {
             mirror.feed(sequence.as_bytes());
             let expected = if sequence.contains("Ready") { "Ready" } else { "⠋ Claude Code" };
             assert_eq!(mirror.visible_rows().unwrap().into_screen().title, expected);
+        }
+    }
+
+    #[test]
+    fn title_signal_counts_completed_title_commands_only() {
+        let mut mirror = ScreenMirror::new(80, 24).unwrap();
+        assert_eq!(mirror.title(), (0, String::new()));
+        mirror.feed(b"\x1b]2;one\x07");
+        assert_eq!(mirror.title(), (1, "one".to_string()));
+        // A repeat is a new title command, as libghostty's title callback reports it.
+        mirror.feed(b"\x1b]0;one\x1b\\");
+        assert_eq!(mirror.title(), (2, "one".to_string()));
+        // Cancelled and unrelated control strings change nothing.
+        mirror.feed(b"\x1b]2;gone\x18\x1b]7;file:///tmp\x07plain text");
+        assert_eq!(mirror.title(), (2, "one".to_string()));
+        // Split across chunks, the signal fires once the command completes.
+        mirror.feed(b"\x1b]2;two");
+        assert_eq!(mirror.title().0, 2);
+        mirror.feed(b"\x07");
+        assert_eq!(mirror.title(), (3, "two".to_string()));
+        // Capped at libghostty's 1024 bytes.
+        let mut long = b"\x1b]2;".to_vec();
+        long.extend(std::iter::repeat_n(b'x', 5000));
+        long.push(0x07);
+        mirror.feed(&long);
+        assert_eq!(mirror.title(), (4, "x".repeat(MAX_TITLE_BYTES)));
+    }
+
+    /// The metadata owner reads titles from this signal instead of its own engine: chunk by chunk,
+    /// the title it would report equals what the old private engine's title callback reported.
+    #[test]
+    fn title_signal_reports_what_the_old_metadata_engine_reported() {
+        let chunks: [&[u8]; 9] = [
+            b"$ ",
+            b"\x1b]2;hello\x07",
+            b"plain output\r\n",
+            "\x1b]0;\u{280b} Claude Code\x07".as_bytes(),
+            b"\x1b]2;same\x07\x1b]2;same\x07",
+            b"\x1b]2;\x07",
+            b"\x1b]2;cancelled\x18",
+            b"\x1b]2;st-terminated\x1b\\",
+            b"\x1b]2;last\x07more output",
+        ];
+        let mut old = NativeTerminal::new(80, 24).unwrap();
+        old.set_scrollback_limit_lines(Some(0)).unwrap();
+        let mut mirror = ScreenMirror::new(80, 24).unwrap();
+        let mut seen = 0;
+        for chunk in chunks {
+            old.feed(chunk).unwrap();
+            let reported = old.take_title_changed().then(|| old.title().unwrap());
+            mirror.feed(chunk);
+            let (revision, title) = mirror.title();
+            let signalled = (revision != seen).then_some(title);
+            seen = revision;
+            assert_eq!(signalled, reported, "chunk {:?}", String::from_utf8_lossy(chunk));
         }
     }
 
