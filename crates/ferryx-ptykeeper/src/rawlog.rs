@@ -38,6 +38,19 @@
 //! writer re-checks the epoch it was granted before each publish, so a stale writer is fenced
 //! ([`RawLogError::Fenced`]) instead of interleaving with its successor.
 //!
+//! The epoch check and the shared-memory stores it guards are one step, not two: every writer-side
+//! mutation of the ring or header (reserving a slot, publishing it, the `read_in_progress` flag,
+//! release, take-over) runs under a lock bit in the header flags and re-checks the epoch inside it.
+//! A take-over bumps the epoch under the same lock, so a stale writer either finished its step
+//! before the bump or sees the bump and touches nothing. The lock is a handful of stores long; a
+//! holder killed inside it is presumed dead after [`WRITER_LOCK_STEAL_AFTER`] and the lock is taken
+//! over.
+//!
+//! What the lock cannot cover is a payload a stale writer is still copying into a slot it reserved
+//! before it was fenced (a PTY `read()` landing in the ring). [`RawLog::take_over_writer`] therefore
+//! fences that slot: it publishes padding over every byte such a slot can occupy, so the new
+//! writer's records start past it and the late copy only lands in padding no reader parses.
+//!
 //! To append a record of `n` bytes at absolute offset `off` the writer:
 //! 1. advances `tail_offset` past every record whose bytes the new record will overwrite
 //!    (store, then a release fence), setting `lost_since_checkpoint` when the tail passes
@@ -139,6 +152,43 @@ const KNOWN_RECORD_FLAGS: u32 = RECORD_PADDING | RECORD_READ_TIMESTAMP | RECORD_
 
 const HEADER_LOST_SINCE_CHECKPOINT: u32 = 1;
 const HEADER_READ_IN_PROGRESS: u32 = 1 << 1;
+/// Held for every writer-side mutation; see the writer protocol.
+const HEADER_WRITER_LOCK: u32 = 1 << 2;
+
+/// How long a writer-side step waits for the header lock before it presumes the holder was killed
+/// inside its critical section (a few stores, no syscall) and proceeds.
+pub const WRITER_LOCK_STEAL_AFTER: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Largest metadata a record can carry (read timestamp plus replay gap).
+const MAX_META_LEN: usize = 24;
+
+/// The header lock held by one writer-side step; released on drop.
+struct WriterLock(Arc<Region>);
+
+impl WriterLock {
+    fn acquire(region: &Arc<Region>) -> Self {
+        let started = std::time::Instant::now();
+        let mut spins = 0u32;
+        while region.header().flags.fetch_or(HEADER_WRITER_LOCK, Ordering::Acquire) & HEADER_WRITER_LOCK != 0 {
+            if started.elapsed() >= WRITER_LOCK_STEAL_AFTER {
+                break;
+            }
+            spins = spins.saturating_add(1);
+            if spins < 64 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        Self(Arc::clone(region))
+    }
+}
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        self.0.header().flags.fetch_and(!HEADER_WRITER_LOCK, Ordering::Release);
+    }
+}
 
 /// The 64-byte header at the start of every backing. All fields are atomics because a shared
 /// mapping is read and written by two processes.
@@ -833,6 +883,7 @@ impl RawLog {
     /// Takes the writer role if nobody holds it. Returns the granted epoch.
     pub fn claim_writer(&mut self, role: WriterRole) -> Result<u64, RawLogError> {
         assert_ne!(role, WriterRole::None, "claim a real role");
+        let _lock = self.lock_writer();
         self.h()
             .writer_role
             .compare_exchange(0, role as u32, Ordering::AcqRel, Ordering::Acquire)
@@ -842,13 +893,80 @@ impl RawLog {
 
     /// Takes the role from `expected`, which the caller has proved is no longer writing (explicit
     /// release, or its connection reached EOF). The epoch bump fences the old writer.
-    pub fn take_over_writer(&mut self, expected: WriterRole, role: WriterRole) -> Result<u64, RawLogError> {
+    ///
+    /// `stale_slot_payload` is the largest payload the old writer may have reserved a slot for and
+    /// still be copying into (`0` when it cannot hold one). That many bytes, at either place such a
+    /// slot can sit, are published as padding before the new writer appends, so a late copy into the
+    /// slot lands in bytes no reader parses instead of in the new writer's records.
+    pub fn take_over_writer(
+        &mut self,
+        expected: WriterRole,
+        role: WriterRole,
+        stale_slot_payload: usize,
+    ) -> Result<u64, RawLogError> {
         assert_ne!(role, WriterRole::None, "take over as a real role");
+        let _lock = self.lock_writer();
         self.h()
             .writer_role
             .compare_exchange(expected as u32, role as u32, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|current| WriterRole::from_raw(current).map_or_else(|e| e, RawLogError::RoleHeld))?;
-        Ok(self.start_writing())
+        let epoch = self.start_writing();
+        self.fence_stale_slot(stale_slot_payload)?;
+        Ok(epoch)
+    }
+
+    fn lock_writer(&self) -> WriterLock {
+        WriterLock::acquire(&self.shared.region)
+    }
+
+    /// Publishes padding over the slot a fenced writer may still be copying into: at the write
+    /// offset, or (when it did not fit before the wrap point) at the ring start after a tail pad.
+    /// Called under the writer lock by the new writer.
+    fn fence_stale_slot(&mut self, payload: usize) -> Result<(), RawLogError> {
+        if payload == 0 {
+            return Ok(());
+        }
+        let capacity = self.capacity();
+        let slot = record_size(MAX_META_LEN + payload);
+        if slot > capacity {
+            // `begin_record` refuses a slot this large, so the old writer cannot hold one.
+            return Ok(());
+        }
+        let write_offset = self.h().write_offset.load(Ordering::Relaxed);
+        let phys = (write_offset % capacity as u64) as usize;
+        let to_end = capacity - phys;
+        // A slot that did not fit before the wrap point sits at the ring start, and is at most what
+        // the ring leaves there (a larger one would have jumped, moving the write offset we read).
+        let (first, second) = if slot <= to_end {
+            (slot, 0)
+        } else {
+            (to_end, slot.min(capacity - to_end))
+        };
+        self.evict_to((write_offset + (first + second) as u64).saturating_sub(capacity as u64))?;
+        self.write_padding(phys, first);
+        if second > 0 {
+            self.write_padding(0, second);
+        }
+        self.h()
+            .write_offset
+            .store(write_offset + (first + second) as u64, Ordering::Release);
+        Ok(())
+    }
+
+    /// Writes a padding record of `size` ring bytes at physical `phys` (no wrap).
+    fn write_padding(&mut self, phys: usize, size: usize) {
+        let end = phys + size;
+        if end > self.initialised {
+            self.shared.region.zero_at(self.initialised, end - self.initialised);
+            self.initialised = end;
+        }
+        let padding = RawHeader {
+            seq: 0,
+            len: size - RECORD_HEADER_LEN,
+            flags: RECORD_PADDING,
+        };
+        self.shared.region.write_at(phys, &padding.encode());
+        self.shared.region.zero_at(phys + RECORD_HEADER_LEN, padding.len);
     }
 
     fn start_writing(&mut self) -> u64 {
@@ -867,6 +985,7 @@ impl RawLog {
 
     /// Gives the role back (`X -> none`).
     pub fn release_writer(&mut self) -> Result<(), RawLogError> {
+        let _lock = self.lock_writer();
         self.check()?;
         let h = self.shared.region.header();
         h.writer_pid.store(0, Ordering::Release);
@@ -895,6 +1014,7 @@ impl RawLog {
     /// Sets the sequence the next record takes, e.g. to the base of an imported screen seed.
     /// Moving it backwards is refused while records are retained (it would duplicate sequences).
     pub fn set_next_seq(&mut self, seq: u64) -> Result<(), RawLogError> {
+        let _lock = self.lock_writer();
         self.check()?;
         let next = self.next_seq();
         if seq < next && !self.is_empty() {
@@ -905,6 +1025,7 @@ impl RawLog {
     }
 
     pub fn set_read_in_progress(&mut self, on: bool) -> Result<(), RawLogError> {
+        let _lock = self.lock_writer();
         self.check()?;
         if on {
             self.h().flags.fetch_or(HEADER_READ_IN_PROGRESS, Ordering::AcqRel);
@@ -1006,6 +1127,7 @@ impl RawLog {
     /// [`RecordSlot::commit`]; dropping the slot publishes nothing (records evicted to make room
     /// stay evicted).
     pub fn begin_record(&mut self, meta: &RecordMeta, max_len: usize) -> Result<RecordSlot<'_>, RawLogError> {
+        let _lock = self.lock_writer();
         self.check()?;
         let capacity = self.capacity();
         let next = self.next_seq();
@@ -1122,6 +1244,11 @@ impl RecordSlot<'_> {
     pub fn commit(self, len: usize) -> Result<Appended, RawLogError> {
         assert!(len <= self.max_len, "commit {len} > reserved {}", self.max_len);
         let log = self.log;
+        // The epoch check and every store it guards run under the writer lock: a take-over bumps
+        // the epoch under the same lock, so a fenced writer cannot write the header over a record
+        // its successor already published.
+        let _lock = log.lock_writer();
+        log.check()?;
         let phys = (self.start % log.capacity() as u64) as usize;
         let header = RawHeader {
             seq: self.seq,
@@ -1135,7 +1262,6 @@ impl RecordSlot<'_> {
         let size = record_size(self.meta_len + len);
         region.zero_at(phys + used, size - used);
         let end = self.start + size as u64;
-        log.check()?;
         let h = region.header();
         h.next_seq.fetch_max(self.seq + 1, Ordering::AcqRel);
         if h
@@ -1168,6 +1294,11 @@ impl RecordSlot<'_> {
         assert!(len <= self.max_len, "commit {len} > reserved {}", self.max_len);
         assert!(next_seq > self.seq, "next_seq {next_seq} must pass the record's seq {}", self.seq);
         let log = self.log;
+        // As in `commit`: check and stores under the writer lock, then a compare-and-swap from the
+        // reservation, so neither a fenced writer nor one racing a take-over can move
+        // `write_offset` over its successor's records.
+        let _lock = log.lock_writer();
+        log.check()?;
         let phys = (self.start % log.capacity() as u64) as usize;
         let header = RawHeader {
             seq: self.seq,
@@ -1178,9 +1309,17 @@ impl RecordSlot<'_> {
         region.write_at(phys, &header.encode());
         region.write_at(phys + RECORD_HEADER_LEN, &self.meta_bytes[..self.meta_len]);
         let end = self.start + record_size(self.meta_len + len) as u64;
-        log.check()?;
         let h = region.header();
-        h.write_offset.store(end, Ordering::Release);
+        if h
+            .write_offset
+            .compare_exchange(self.reserved_at, end, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(RawLogError::Fenced {
+                granted: log.grant.map_or(0, |grant| grant.epoch),
+                current: log.writer_epoch(),
+            });
+        }
         h.next_seq.store(next_seq, Ordering::Release);
         Ok(Appended {
             seq: self.seq,
@@ -1651,18 +1790,19 @@ mod tests {
 
         // A writer fenced while holding a reserved slot publishes nothing.
         let mut stale = RawLog::open_shm(keeper.shm_fd().unwrap().as_fd().try_clone_to_owned().unwrap()).unwrap();
-        stale.take_over_writer(WriterRole::Keeper, WriterRole::Keeper).unwrap();
+        stale.take_over_writer(WriterRole::Keeper, WriterRole::Keeper, 0).unwrap();
         let before = stale.write_offset();
         {
             let mut slot = stale.begin_record(&plain(), 4).unwrap();
             slot.payload_mut().copy_from_slice(b"late");
-            keeper.take_over_writer(WriterRole::Keeper, WriterRole::Keeper).unwrap();
+            keeper.take_over_writer(WriterRole::Keeper, WriterRole::Keeper, 4).unwrap();
             assert!(matches!(slot.commit(4), Err(RawLogError::Fenced { .. })));
         }
-        assert_eq!(keeper.write_offset(), before);
+        // Only the take-over's fence padding moved the write offset; the stale record is not in it.
+        assert_eq!(keeper.write_offset(), before + record_size(MAX_META_LEN + 4) as u64);
 
         // A takeover (proved-dead writer) fences the old handle.
-        let third = daemon.take_over_writer(WriterRole::Keeper, WriterRole::Daemon).unwrap();
+        let third = daemon.take_over_writer(WriterRole::Keeper, WriterRole::Daemon, 0).unwrap();
         assert!(third > second);
         assert!(matches!(keeper.append(&plain(), b"stale"), Err(RawLogError::Fenced { .. })));
         assert!(!keeper.is_current_writer());
@@ -1773,12 +1913,88 @@ mod tests {
         assert_eq!(batch.next_cursor, log.write_offset());
         assert_eq!(log.next_seq(), 11, "the unpublished record did not consume a sequence");
 
-        log.take_over_writer(WriterRole::Daemon, WriterRole::Keeper).unwrap();
+        log.take_over_writer(WriterRole::Daemon, WriterRole::Keeper, 0).unwrap();
         log.append(&plain(), &payload(11, 200)).unwrap();
         let after = log.read(batch.next_cursor, usize::MAX).unwrap();
         assert_eq!(after.gap, None);
         assert_eq!(after.records.len(), 1);
         assert_eq!(after.records[0].seq, 11);
         assert_eq!(after.records[0].bytes, payload(11, 200));
+    }
+    /// A writer fenced while it still holds a reserved slot may copy into that slot afterwards (a
+    /// PTY `read()` landing late). The take-over's fence covers every place such a slot can sit, so
+    /// the late copy never reaches a record the new writer published, and its publish is refused.
+    #[cfg(unix)]
+    #[test]
+    fn rawlog_a_fenced_writers_late_copy_never_corrupts_its_successors_records() {
+        use std::os::fd::AsFd;
+        const SLOT: usize = 512;
+        // Every starting phase of the ring, including the ones where the stale slot wraps.
+        for fill in (0..MIN_CAPACITY).step_by(RECORD_ALIGN * 7) {
+            let mut keeper = RawLog::create_shm(MIN_CAPACITY).unwrap();
+            keeper.claim_writer(WriterRole::Keeper).unwrap();
+            if fill > RECORD_HEADER_LEN {
+                keeper.append(&plain(), &vec![b'k'; fill - RECORD_HEADER_LEN]).unwrap();
+            }
+            keeper.release_writer().unwrap();
+            let mut daemon = RawLog::open_shm(keeper.shm_fd().unwrap().as_fd().try_clone_to_owned().unwrap()).unwrap();
+            daemon.claim_writer(WriterRole::Daemon).unwrap();
+            daemon.append(&plain(), b"daemon").unwrap();
+            let next_seq_before = keeper.next_seq();
+            let mut slot = daemon.begin_record(&plain(), SLOT).unwrap();
+
+            keeper.take_over_writer(WriterRole::Daemon, WriterRole::Keeper, SLOT).unwrap();
+            keeper.append(&plain(), b"after-1").unwrap();
+            keeper.append(&plain(), b"after-2").unwrap();
+            slot.payload_mut().fill(0xEE);
+            assert!(matches!(slot.commit(SLOT), Err(RawLogError::Fenced { .. })), "fill {fill}");
+            keeper.append(&plain(), b"after-3").unwrap();
+
+            let records = keeper.read(0, usize::MAX).unwrap().records;
+            let tail: Vec<&[u8]> = records.iter().rev().take(4).rev().map(|r| r.bytes.as_slice()).collect();
+            assert_eq!(tail, vec![&b"daemon"[..], b"after-1", b"after-2", b"after-3"], "fill {fill}");
+            assert!(records.iter().all(|r| !r.bytes.contains(&0xEE)), "fill {fill}: late copy leaked");
+            assert_eq!(keeper.next_seq(), next_seq_before + 3, "fill {fill}: the stale slot took no sequence");
+        }
+    }
+
+    /// The byte-axis publish (`commit_through`) checks the epoch and compare-and-swaps the write
+    /// offset like `commit`: a writer fenced between reserving and publishing moves neither the
+    /// write offset nor `next_seq`.
+    #[cfg(unix)]
+    #[test]
+    fn rawlog_commit_through_refuses_a_fenced_writer() {
+        use std::os::fd::AsFd;
+        let mut keeper = RawLog::create_shm(MIN_CAPACITY).unwrap();
+        keeper.claim_writer(WriterRole::Keeper).unwrap();
+        keeper.set_next_seq(0).unwrap();
+        keeper.release_writer().unwrap();
+        let mut daemon = RawLog::open_shm(keeper.shm_fd().unwrap().as_fd().try_clone_to_owned().unwrap()).unwrap();
+        daemon.claim_writer(WriterRole::Daemon).unwrap();
+        let meta = RecordMeta { seq: Some(0), ..RecordMeta::default() };
+        let mut slot = daemon.begin_record(&meta, 4).unwrap();
+        slot.payload_mut().copy_from_slice(b"late");
+        keeper.take_over_writer(WriterRole::Daemon, WriterRole::Keeper, 4).unwrap();
+        let fenced_end = keeper.write_offset();
+        assert!(matches!(slot.commit_through(4, 4), Err(RawLogError::Fenced { .. })));
+        assert_eq!(keeper.write_offset(), fenced_end);
+        assert_eq!(keeper.next_seq(), 0);
+        assert!(keeper.read(0, usize::MAX).unwrap().records.is_empty());
+    }
+
+    /// A writer killed inside its critical section leaves the header lock set; the next writer
+    /// presumes it dead after the steal deadline instead of waiting forever.
+    #[cfg(unix)]
+    #[test]
+    fn rawlog_a_lock_left_by_a_killed_writer_is_taken_over() {
+        let mut log = RawLog::create_shm(MIN_CAPACITY).unwrap();
+        log.claim_writer(WriterRole::Daemon).unwrap();
+        log.h().flags.fetch_or(HEADER_WRITER_LOCK, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        log.take_over_writer(WriterRole::Daemon, WriterRole::Keeper, 64).unwrap();
+        assert!(started.elapsed() >= WRITER_LOCK_STEAL_AFTER);
+        assert_eq!(log.h().flags.load(Ordering::SeqCst) & HEADER_WRITER_LOCK, 0, "released after the step");
+        log.append(&plain(), b"alive").unwrap();
+        assert_eq!(log.read(0, usize::MAX).unwrap().records.last().unwrap().bytes, b"alive");
     }
 }

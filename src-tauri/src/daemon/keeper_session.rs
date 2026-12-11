@@ -710,72 +710,39 @@ impl RecoveredSession {
 /// ordering cosmetic, which is what this type removes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeeperOutput {
-    /// Bytes the keeper retained, in keeper order.
-    Bytes(Vec<u8>),
+    /// Bytes from the keeper's output log, in log order, starting at absolute log `offset`. The
+    /// receiver records the offset with the publish, which is what a checkpoint later names.
+    Bytes { offset: u64, data: Vec<u8> },
     /// The keeper no longer holds the bytes before this point: reset the parser here.
     Gap,
 }
 
-/// Where a pump's output goes.
-///
-/// Two receivers exist because the two entry points promise different things. A spawn starts at
-/// offset 0 of a brand-new session and can never report a gap, so it keeps the `Vec<u8>` shape a
-/// direct PTY produces and every existing caller is untouched. An attach *can* report one, and
-/// gets [`KeeperOutput`] so the seam is in-band.
+/// Where a pump's output goes: one ordered channel for the bytes (with their log offsets) and the
+/// seams between them, for spawned and reattached sessions alike.
 #[derive(Debug)]
-enum PumpSink {
-    Bytes(tokio::sync::mpsc::Sender<Vec<u8>>),
-    Typed(tokio::sync::mpsc::Sender<KeeperOutput>),
-}
-
-/// A sink handed to the pump thread: owned, `'static`, and the only thing that queues output.
-#[derive(Debug)]
-enum OwnedPumpSink {
-    Bytes(tokio::sync::mpsc::Sender<Vec<u8>>),
-    Typed(tokio::sync::mpsc::Sender<KeeperOutput>),
-}
+struct PumpSink(tokio::sync::mpsc::Sender<KeeperOutput>);
 
 impl PumpSink {
-    /// Queues the seam without waiting. `false` means the sink cannot carry one.
+    /// Queues the seam without waiting (the caller is a Tokio worker). `false` means the
+    /// receiver is gone.
     fn try_gap(&self) -> bool {
-        match self {
-            Self::Bytes(_) => false,
-            Self::Typed(tx) => tx.try_send(KeeperOutput::Gap).is_ok(),
-        }
+        self.0.try_send(KeeperOutput::Gap).is_ok()
     }
 
     /// Queues the first chunk without waiting. `false` means the receiver is gone.
-    fn try_bytes(&self, bytes: Vec<u8>) -> bool {
-        match self {
-            Self::Bytes(tx) => tx.try_send(bytes).is_ok(),
-            Self::Typed(tx) => tx.try_send(KeeperOutput::Bytes(bytes)).is_ok(),
-        }
+    fn try_bytes(&self, offset: u64, data: Vec<u8>) -> bool {
+        self.0.try_send(KeeperOutput::Bytes { offset, data }).is_ok()
     }
 
-    fn into_owned(self) -> OwnedPumpSink {
-        match self {
-            Self::Bytes(tx) => OwnedPumpSink::Bytes(tx),
-            Self::Typed(tx) => OwnedPumpSink::Typed(tx),
-        }
-    }
-}
-
-impl OwnedPumpSink {
     /// Queues the seam, blocking on a full channel: the pump must not run ahead of its reader's
-    /// knowledge that the stream is discontinuous. `false` means the sink cannot carry one.
+    /// knowledge that the stream is discontinuous. `false` means the receiver is gone.
     fn blocking_gap(&self) -> bool {
-        match self {
-            Self::Bytes(_) => false,
-            Self::Typed(tx) => tx.blocking_send(KeeperOutput::Gap).is_ok(),
-        }
+        self.0.blocking_send(KeeperOutput::Gap).is_ok()
     }
 
     /// Queues bytes, blocking on a full channel. `false` means the receiver is gone.
-    fn blocking_bytes(&self, bytes: Vec<u8>) -> bool {
-        match self {
-            Self::Bytes(tx) => tx.blocking_send(bytes).is_ok(),
-            Self::Typed(tx) => tx.blocking_send(KeeperOutput::Bytes(bytes)).is_ok(),
-        }
+    fn blocking_bytes(&self, offset: u64, data: Vec<u8>) -> bool {
+        self.0.blocking_send(KeeperOutput::Bytes { offset, data }).is_ok()
     }
 }
 
@@ -1542,8 +1509,9 @@ pub fn checkpoint_id_for(epoch: u64, offset: u64) -> String {
 /// Runs one checkpoint attempt against the keeper: read the serialized state, name the offset that
 /// state covers, and install it.
 ///
-/// The offset comes from the same observation as the bytes (see [`CheckpointSource`]), converted
-/// through `bias` and clamped to what this pump has actually delivered. A commit only advances the
+/// The offset comes from the same observation as the bytes (see [`CheckpointSource`]): the
+/// absolute offset in the keeper's output log just past the last byte the state applied, clamped to
+/// what this pump has actually delivered. A commit only advances the
 /// session's durable offset; a failure records the backoff so the next frame does not immediately
 /// re-serialize and re-upload the whole state.
 fn run_checkpoint(
@@ -1553,7 +1521,6 @@ fn run_checkpoint(
     session_id: &str,
     epoch: u64,
     delivered_offset: u64,
-    bias: KeeperOffsetBias,
 ) {
     let now = Instant::now();
     let Some(source) = checkpoints.read().clone() else {
@@ -1565,9 +1532,9 @@ fn run_checkpoint(
         ownership.checkpoint_postponed(session_id, now);
         return;
     };
-    // The hub can never have applied more than this pump delivered; clamping is what keeps a
-    // mis-measured bias from committing an offset that covers bytes the state never saw.
-    let offset = bias.apply(snapshot.applied_offset).min(delivered_offset);
+    // The hub can never have applied more than this pump delivered; clamping keeps a source that
+    // misreports from committing an offset that covers bytes the state never saw.
+    let offset = snapshot.log_offset.min(delivered_offset);
     let committed = ownership.committed_offset(session_id);
     if offset == 0 || offset <= committed || snapshot.bytes.is_empty() {
         ownership.checkpoint_postponed(session_id, now);
@@ -1641,41 +1608,6 @@ pub fn replay_events(reply: ReplayReply) -> Vec<AttachedEvent> {
             AttachedEvent::Gap { .. } => true,
         })
         .collect()
-}
-
-/// Translates the hub's cumulative published-byte counter into the keeper's output offset.
-///
-/// The two axes differ by a constant known only when the pump starts: the hub has published
-/// `hub_base` bytes and the keeper's next byte is at `keeper_base`. After that every published byte
-/// advances both by one, so the pair stays exact for the life of the pump. A checkpoint must name an
-/// offset derived through this, never the pump's own read count: the pump runs ahead of the hub by
-/// however much sits in the channel, and committing the pump's offset against a state that covers
-/// less makes the keeper truncate replay past what the state knows, silently dropping those bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct KeeperOffsetBias {
-    hub_base: u64,
-    keeper_base: u64,
-}
-
-impl KeeperOffsetBias {
-    pub fn new(hub_base: u64, keeper_base: u64) -> Self {
-        Self {
-            hub_base,
-            keeper_base,
-        }
-    }
-
-    /// The keeper offset of the byte just past the hub's `applied_offset`.
-    pub fn apply(&self, applied_offset: u64) -> u64 {
-        if applied_offset >= self.hub_base {
-            self.keeper_base
-                .saturating_add(applied_offset - self.hub_base)
-        } else {
-            // The hub went backwards (an import resets its counter). Nothing above the base is
-            // covered by this pump, so the honest answer is the base itself.
-            self.keeper_base
-        }
-    }
 }
 
 /// One thing a reader got out of the keeper's output: a page's bytes, or the gap that says the
@@ -1856,9 +1788,9 @@ impl KeeperOwnership {
 /// embedder holding the parser can produce. Implementors run on the keeper path's own thread and
 /// must be cheap, because a slow source delays the session's output pump.
 pub trait CheckpointSource: Send + Sync {
-    /// The serialized terminal state of `session_id` **and** the exact output offset whose bytes
-    /// that state has applied, or `None` when this runtime has no state for the session yet (the
-    /// checkpoint is then skipped, never faked).
+    /// The serialized terminal state of `session_id` **and** the absolute keeper log offset just
+    /// past the last byte that state has applied, or `None` when this runtime has no state for the
+    /// session yet or no log position describes it (the checkpoint is then skipped, never faked).
     ///
     /// The offset is returned by the same call that serializes the state, and both are taken under
     /// whatever lock the implementor already holds while publishing, so the pair is one atomic
@@ -1878,13 +1810,14 @@ where
     }
 }
 
-/// A serialized terminal state together with the offset it covers.
+/// A serialized terminal state together with the keeper log offset it covers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckpointSnapshot {
     /// The serialized terminal state.
     pub bytes: Vec<u8>,
-    /// Every output byte below this offset is reflected in `bytes`; none at or above it is.
-    pub applied_offset: u64,
+    /// Absolute offset in the session's keeper output log: every log byte below it is reflected
+    /// in `bytes`; none at or above it is. This is the offset the checkpoint is committed at.
+    pub log_offset: u64,
 }
 
 /// What one keeper-backed session is doing right now.
@@ -1935,9 +1868,6 @@ pub type KeeperVaultRevoker = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 pub struct KeeperRuntime {
     host: KeeperSessionHost,
     ownership: Arc<KeeperOwnership>,
-    /// How the receiver is told the keeper dropped bytes, so it resets its parser at the seam
-    /// instead of hiding a discontinuity behind a seamless byte stream.
-    gap_sink: Arc<dyn Fn(&str) + Send + Sync>,
     /// How the committed checkpoint's bytes are applied on recovery, before the retained suffix
     /// that continues from them.
     restore: RestoreHook,
@@ -1957,10 +1887,9 @@ pub struct KeeperRuntime {
     /// publishes is already everything that hub can hold. `None` leaves the keeper's own page as the
     /// only bound, which is what a runtime with no hub behind it needs.
     ring_capacity_bytes: Option<u64>,
-    /// How many bytes the receiver's hub has already published for a session. Read once when a pump
-    /// starts, to convert the hub's byte counter into the keeper's output offset (see
-    /// [`KeeperOffsetBias`]). `None` on a runtime with no hub, which leaves the delivery offset as
-    /// the only available answer.
+    /// How many bytes the receiver's hub has already published for a session, `None` when it holds
+    /// no state for it. Only presence is used: it decides whether a pump resumes from the recorded
+    /// offset (the hub already holds the bytes before it) or recovers the whole retained log.
     hub_published: HubPublishedReader,
     /// How a keeper pane's vault capability is retired when the pane ends. A no-op until the daemon
     /// wires the vault in, so a runtime with no vault simply revokes nothing.
@@ -2144,17 +2073,13 @@ enum DirectEnd {
 struct KeeperPump {
     session_id: String,
     epoch: u64,
-    sink: OwnedPumpSink,
-    gap_sink: Arc<dyn Fn(&str) + Send + Sync>,
+    sink: PumpSink,
     ownership: Arc<KeeperOwnership>,
     checkpoints: Arc<parking_lot::RwLock<Option<Arc<dyn CheckpointSource>>>>,
     statuses: Arc<parking_lot::Mutex<BTreeMap<String, KeeperSessionStatus>>>,
     host: KeeperSessionHost,
     floor: Option<u64>,
     offset: u64,
-    hub_expected: u64,
-    /// Re-measured by a gap: the bias has to absorb the jump the keeper's log made.
-    bias: KeeperOffsetBias,
 }
 
 impl KeeperPump {
@@ -2334,15 +2259,12 @@ impl KeeperPump {
                 // plan rev5 requires: reset the parser, then consume.
                 self.offset = available_from_sequence;
                 self.floor = Some(available_from_sequence);
-                // The keeper jumped its offset over the bytes it dropped while the hub never
-                // published them. The bias has to absorb that jump, or every later checkpoint would
-                // name an offset the serialized state does not cover.
-                self.bias = KeeperOffsetBias::new(self.hub_expected, available_from_sequence);
                 // Queued on the reader's own channel, so it lands between exactly the bytes
-                // forwarded before the keeper dropped them and the bytes after. A byte-only
-                // receiver cannot express it and keeps the runtime hook.
+                // forwarded before the keeper dropped them and the bytes after. The receiver
+                // forgets its log position at the seam, so no checkpoint names one until the next
+                // bytes arrive with theirs.
                 if !self.sink.blocking_gap() {
-                    (self.gap_sink)(&self.session_id);
+                    return None;
                 }
                 if let Some(status) = self.statuses.lock().get_mut(&self.session_id) {
                     status.parser_reset_required = true;
@@ -2368,9 +2290,8 @@ impl KeeperPump {
                     status.sequence_offset = self.offset;
                 }
                 let produced = data.len() as u64;
-                self.hub_expected = self.hub_expected.saturating_add(produced);
                 // A dropped receiver means nobody will read this session again.
-                if !self.sink.blocking_bytes(data) {
+                if !self.sink.blocking_bytes(sequence_offset, data) {
                     return None;
                 }
                 if self
@@ -2401,7 +2322,6 @@ impl KeeperPump {
             &self.session_id,
             self.epoch,
             self.offset,
-            self.bias,
         );
     }
 }
@@ -2501,7 +2421,6 @@ impl KeeperRuntime {
         Self {
             host,
             ownership,
-            gap_sink: Arc::new(|_| {}),
             restore: Arc::new(|_, _| Ok(())),
             ring_capacity_bytes: None,
             checkpoints: Arc::new(parking_lot::RwLock::new(None)),
@@ -2525,11 +2444,6 @@ impl KeeperRuntime {
         self.handoff.resume();
     }
 
-    /// Installs the hook called when the keeper dropped output, so the session's parser is reset.
-    pub fn set_gap_sink(&mut self, sink: Arc<dyn Fn(&str) + Send + Sync>) {
-        self.gap_sink = sink;
-    }
-
     /// Declares how many trailing bytes a recovery may read: the capacity of the hub it feeds.
     pub fn set_ring_capacity_bytes(&mut self, capacity: usize) {
         self.ring_capacity_bytes = u64::try_from(capacity).ok().filter(|bytes| *bytes > 0);
@@ -2540,11 +2454,8 @@ impl KeeperRuntime {
         self.restore = restore;
     }
 
-    /// Installs the reader of the receiver's cumulative published-byte counter for a session.
-    ///
-    /// This is what lets a checkpoint name the offset its own serialized state covers instead of
-    /// the pump's byte count. Without it the pump cannot know where the hub has got to, and a
-    /// checkpoint would have to be skipped rather than committed against a guessed offset.
+    /// Installs the reader of the receiver's published-byte counter for a session (see
+    /// `hub_published`).
     pub fn set_hub_published(&mut self, read: HubPublishedReader) {
         self.hub_published = read;
     }
@@ -2694,25 +2605,23 @@ impl KeeperRuntime {
         self.statuses.lock().keys().cloned().collect()
     }
 
-    /// Spawns a keeper-owned session and starts its output pump. The returned receiver is the same
-    /// shape a direct-owned session produces, so the caller's output registration is unchanged.
+    /// Spawns a keeper-owned session and starts its output pump. The receiver carries the same
+    /// [`KeeperOutput`] items as a reattached session's, so every byte reaches the hub with its log
+    /// offset and every seam in band.
     pub fn spawn(
         &self,
         spec: &KeeperSpawnSpec,
-    ) -> Result<(OwnershipRecord, tokio::sync::mpsc::Receiver<Vec<u8>>), KeeperSessionError> {
+    ) -> Result<(OwnershipRecord, tokio::sync::mpsc::Receiver<KeeperOutput>), KeeperSessionError> {
         let record = self
             .host
             .spawn(self.ownership.store(), spec, self.ownership.next_epoch())?;
-        // A spawn starts at offset 0 of a brand-new session, so its recovery can never report a
-        // gap. The byte-only sink is therefore lossless here, and it keeps the caller's receiver
-        // the same `Vec<u8>` shape a direct PTY produces.
-        let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(KEEPER_OUTPUT_CAPACITY);
+        let (tx, rx) = tokio::sync::mpsc::channel::<KeeperOutput>(KEEPER_OUTPUT_CAPACITY);
         let (_, status) = self.start_pump(
             &record.session_id,
             record.checkpoint_offset,
             record.pid,
             record.process_start_time,
-            PumpSink::Bytes(tx),
+            PumpSink(tx),
         )?;
         self.statuses.lock().insert(record.session_id.clone(), status);
         Ok((record, rx))
@@ -2766,7 +2675,7 @@ impl KeeperRuntime {
             });
         }
         // A recovery can report a gap, and that gap must reach the reader *between* the bytes it
-        // separates. A typed sink is what makes that ordering structural rather than a race
+        // separates. One ordered channel is what makes that ordering structural rather than a race
         // between the pump thread and the task draining this channel.
         let (tx, rx) = tokio::sync::mpsc::channel::<KeeperOutput>(KEEPER_OUTPUT_CAPACITY);
         let (recovered, status) = self.start_pump(
@@ -2774,7 +2683,7 @@ impl KeeperRuntime {
             self.resume_offset(session_id, stored.checkpoint_offset),
             stored.pid,
             stored.process_start_time,
-            PumpSink::Typed(tx),
+            PumpSink(tx),
         )?;
         self.statuses.lock().insert(session_id.to_string(), status);
         Ok((recovered, rx))
@@ -2943,16 +2852,21 @@ impl KeeperRuntime {
             (self.restore)(session_id, bytes).map_err(KeeperSessionError::Incompatible)?;
         }
         // The seam is the first item on the same channel as the bytes it precedes, so the consumer
-        // cannot observe a post-gap byte before the reset. A byte-only sink (a spawn, which never
-        // has a gap) cannot carry it and falls back to the runtime's hook.
-        if recovered.requires_parser_reset() && !sink.try_gap() {
-            (self.gap_sink)(session_id);
-        }
+        // cannot observe a post-gap byte before the reset.
+        //
         // `try_send`, not `blocking_send`: this runs on the spawn caller's thread, which is a Tokio
         // worker, where blocking on a channel panics. The channel is empty and sized for far more
         // than one chunk, so the only failure that can happen here is a dropped receiver.
+        if recovered.requires_parser_reset() && !sink.try_gap() {
+            return Err(KeeperSessionError::Incompatible(format!(
+                "the recovery seam of {session_id} could not be queued for its reader"
+            )));
+        }
+        let delivered = recovered.sequence_offset;
         let replayed_len = recovered.replayed.len() as u64;
-        if !recovered.replayed.is_empty() && !sink.try_bytes(recovered.replayed.clone()) {
+        // The replay is the log suffix ending at `delivered`, so it starts at this log offset.
+        let keeper_base = delivered.saturating_sub(replayed_len);
+        if !recovered.replayed.is_empty() && !sink.try_bytes(keeper_base, recovered.replayed.clone()) {
             return Err(KeeperSessionError::Incompatible(format!(
                 "the recovered tail of {session_id} could not be queued for its reader"
             )));
@@ -2960,16 +2874,6 @@ impl KeeperRuntime {
         self.pump_epochs.lock().insert(session_id.to_string(), epoch);
         self.wakes.lock().insert(session_id.to_string(), wake_tx);
         let gap = recovered.replay_gap;
-        let delivered = recovered.sequence_offset;
-        // The hub's published-byte counter and the keeper's output offset are two axes over the
-        // same byte stream. The bias between them is measured here, from the counts as they stand
-        // before any of this pump's bytes reach the hub: the hub has published `hub_base` bytes and
-        // the first byte it will apply next is the one the keeper numbered `delivered -
-        // replayed_len`, because the queued replay is exactly `replayed_len` bytes long. From there
-        // `hub_expected` advances by the length of every chunk this pump forwards, which keeps the
-        // mapping exact even while chunks are still in flight.
-        let hub_base = (self.hub_published)(session_id).unwrap_or(0);
-        let keeper_base = delivered.saturating_sub(replayed_len);
         // What the keeper already holds a checkpoint at, when that is knowable: the retained suffix
         // begins exactly where the committed state ends, so `delivered - replayed_len` is that
         // offset whenever a checkpoint exists and no gap truncated the suffix. Seeding the cadence
@@ -2983,8 +2887,7 @@ impl KeeperRuntime {
         let pump = KeeperPump {
             session_id: session_id.to_string(),
             epoch,
-            sink: sink.into_owned(),
-            gap_sink: Arc::clone(&self.gap_sink),
+            sink,
             ownership: Arc::clone(&self.ownership),
             checkpoints: Arc::clone(&self.checkpoints),
             statuses: Arc::clone(&self.statuses),
@@ -2993,8 +2896,6 @@ impl KeeperRuntime {
             // resumes at it instead of waiting for a reattach that may never come.
             floor: gap.map(|gap| gap.available_from_sequence),
             offset: delivered,
-            hub_expected: hub_base,
-            bias: KeeperOffsetBias::new(hub_base, keeper_base),
         };
         let handoff = Arc::clone(&self.handoff);
         std::thread::Builder::new()
@@ -3517,7 +3418,7 @@ mod tests {
         };
 
         let error = runtime
-            .begin_pump("refused", 7, recovered, 4242, None, PumpSink::Typed(tx))
+            .begin_pump("refused", 7, recovered, 4242, None, PumpSink(tx))
             .expect_err("a checkpoint the hook cannot apply must fail the pump");
         assert!(
             matches!(error, KeeperSessionError::Incompatible(ref detail)
@@ -3975,23 +3876,6 @@ mod tests {
     }
 
     #[test]
-    fn the_hub_counter_maps_to_the_keeper_offset_through_its_bias() {
-        // The hub had published 100 bytes when the pump started, and its next byte is keeper byte
-        // 40_000: the two axes differ by a constant that the bias must preserve.
-        let bias = KeeperOffsetBias::new(100, 40_000);
-        assert_eq!(bias.apply(100), 40_000);
-        assert_eq!(bias.apply(150), 40_050);
-        assert_eq!(bias.apply(1000), 40_900);
-        // A hub that went backwards cannot name an offset below the base: that would commit state
-        // covering bytes this pump never delivered.
-        assert_eq!(bias.apply(0), 40_000);
-        assert_eq!(bias.apply(99), 40_000);
-        // No overflow at the top of the range.
-        let edge = KeeperOffsetBias::new(0, u64::MAX - 1);
-        assert_eq!(edge.apply(10), u64::MAX);
-    }
-
-    #[test]
     fn a_checkpoint_id_is_derived_from_the_epoch_and_offset() {
         assert_eq!(checkpoint_id_for(0x1f, 0x2000), "cp-1f-2000");
         // The same state under the same epoch names the same upload, so a retry releases the
@@ -4111,27 +3995,18 @@ mod tests {
     }
 
     #[test]
-    fn a_byte_only_sink_cannot_carry_a_gap_and_a_typed_one_keeps_it_in_band() {
-        // A spawn starts at offset 0 and can never report a gap, so it keeps the `Vec<u8>` shape a
-        // direct PTY produces. Asking it to carry a seam must be an explicit `false`, never a
-        // silently dropped item.
-        let (bytes_tx, mut bytes_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
-        let byte_sink = PumpSink::Bytes(bytes_tx);
-        assert!(!byte_sink.try_gap());
-        assert!(byte_sink.try_bytes(vec![1, 2, 3]));
-        drop(byte_sink);
-        assert_eq!(bytes_rx.try_recv().expect("the bytes were queued"), vec![1, 2, 3]);
-
-        // A recovery can report one, and the seam must sit between the bytes it separates.
-        let (typed_tx, mut typed_rx) = tokio::sync::mpsc::channel::<KeeperOutput>(4);
-        let typed_sink = PumpSink::Typed(typed_tx);
-        assert!(typed_sink.try_bytes(vec![7]));
-        assert!(typed_sink.try_gap());
-        assert!(typed_sink.try_bytes(vec![9]));
-        drop(typed_sink);
-        assert_eq!(typed_rx.try_recv().expect("first bytes"), KeeperOutput::Bytes(vec![7]));
-        assert_eq!(typed_rx.try_recv().expect("the seam, in order"), KeeperOutput::Gap);
-        assert_eq!(typed_rx.try_recv().expect("post-gap bytes"), KeeperOutput::Bytes(vec![9]));
+    fn the_sink_keeps_the_seam_in_band_and_each_chunk_with_its_log_offset() {
+        // The seam must sit between the bytes it separates, and every chunk carries the absolute
+        // log offset its first byte has, which is what the hub records for a checkpoint.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<KeeperOutput>(4);
+        let sink = PumpSink(tx);
+        assert!(sink.try_bytes(40, vec![7]));
+        assert!(sink.try_gap());
+        assert!(sink.try_bytes(90, vec![9]));
+        drop(sink);
+        assert_eq!(rx.try_recv().expect("first bytes"), KeeperOutput::Bytes { offset: 40, data: vec![7] });
+        assert_eq!(rx.try_recv().expect("the seam, in order"), KeeperOutput::Gap);
+        assert_eq!(rx.try_recv().expect("post-gap bytes"), KeeperOutput::Bytes { offset: 90, data: vec![9] });
     }
 
     #[test]
@@ -4139,10 +4014,10 @@ mod tests {
         // The pump treats `false` as "this session's reader is gone, end the pump". A closed channel
         // must produce that answer for both item kinds.
         let (typed_tx, typed_rx) = tokio::sync::mpsc::channel::<KeeperOutput>(1);
-        let typed_sink = PumpSink::Typed(typed_tx);
+        let typed_sink = PumpSink(typed_tx);
         drop(typed_rx);
         assert!(!typed_sink.try_gap());
-        assert!(!typed_sink.try_bytes(vec![1]));
+        assert!(!typed_sink.try_bytes(0, vec![1]));
     }
 
     #[test]
@@ -4258,12 +4133,24 @@ mod direct_read_tests {
         std::thread::spawn(move || ferryx_ptykeeper::server::serve(listener, state, endpoint));
     }
 
-    fn await_bytes(rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>, seen: &mut Vec<u8>, needle: &[u8]) {
+    /// Appends one received item to `seen`. A spawned session starts at log offset 0 and has no
+    /// gap here, so every chunk must start exactly at the log offset the bytes before it end at.
+    fn take(item: KeeperOutput, seen: &mut Vec<u8>) {
+        match item {
+            KeeperOutput::Bytes { offset, data } => {
+                assert_eq!(offset, seen.len() as u64, "a chunk carries the log offset of its first byte");
+                seen.extend(data);
+            }
+            KeeperOutput::Gap => panic!("no gap was expected"),
+        }
+    }
+
+    fn await_bytes(rx: &mut tokio::sync::mpsc::Receiver<KeeperOutput>, seen: &mut Vec<u8>, needle: &[u8]) {
         let deadline = Instant::now() + WAIT;
         while !seen.windows(needle.len()).any(|window| window == needle) {
             assert!(Instant::now() < deadline, "{:?} never reached the receiver", String::from_utf8_lossy(needle));
             match rx.try_recv() {
-                Ok(bytes) => seen.extend(bytes),
+                Ok(item) => take(item, seen),
                 Err(_) => std::thread::yield_now(),
             }
         }
@@ -4331,8 +4218,8 @@ mod direct_read_tests {
                     AttachedEvent::Gap { .. } => panic!("no gap was expected"),
                 })
                 .collect();
-            while let Ok(bytes) = rx.try_recv() {
-                seen.extend(bytes);
+            while let Ok(item) = rx.try_recv() {
+                take(item, &mut seen);
             }
             if logged == seen {
                 break;

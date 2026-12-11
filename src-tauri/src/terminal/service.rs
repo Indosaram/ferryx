@@ -54,6 +54,35 @@ fn spawn_program_status_replies(
     });
 }
 
+/// Publishes a keeper pane's output into its hub until the pump ends. Bytes are published with
+/// their keeper log offset, which is the position a checkpoint of the hub state later names; a
+/// seam arrives in band and is applied exactly between the bytes it separates, as a `ReplayGap` on
+/// the hub's own sequence axis so a reader resyncs instead of assuming it missed nothing.
+#[cfg(unix)]
+async fn drain_keeper_output(
+    output_hub: &Arc<TerminalOutputHub>,
+    reply_service: &TerminalService,
+    session_id: &str,
+    rx: &mut tokio::sync::mpsc::Receiver<crate::daemon::keeper_session::KeeperOutput>,
+) {
+    while let Some(item) = rx.recv().await {
+        match item {
+            crate::daemon::keeper_session::KeeperOutput::Gap => {
+                output_hub.publish_gap(session_id);
+            }
+            crate::daemon::keeper_session::KeeperOutput::Bytes { offset, data } => {
+                let read_unix_micros =
+                    crate::terminal::metrics::take_pty_read_timestamp(session_id, data.len());
+                if let Some((_chunk, replies)) =
+                    output_hub.publish_logged_with_replies(session_id, offset, data, read_unix_micros)
+                {
+                    spawn_program_status_replies(reply_service, session_id, replies);
+                }
+            }
+        }
+    }
+}
+
 /// Runs one keeper verb without stalling the Tokio worker that called it.
 ///
 /// Every keeper verb is a socket round trip behind a bounded pool: the pool waits on a condvar for
@@ -294,20 +323,22 @@ impl TerminalService {
         }
     }
 
-    /// [`Self::checkpoint_bytes`] paired with the exact output offset the state it returns covers:
-    /// `(serialized state, published_bytes)`, both read under one hub lock.
+    /// [`Self::checkpoint_bytes`] paired with the absolute keeper log offset the state it returns
+    /// covers: `(serialized state, log offset)`, both read under one hub lock.
     ///
-    /// A keeper commits a checkpoint at this offset and may then truncate its replay buffer up to
-    /// it. The pair must therefore be one observation: the hub applies chunks on another thread, so
-    /// a state read and a separately read offset can disagree, and committing the larger number
-    /// would truncate replay past bytes the state never applied.
+    /// A keeper commits a checkpoint at this offset and stops serving the log below it. The pair
+    /// must therefore be one observation: the hub applies chunks on another thread, so a state read
+    /// and a separately read offset can disagree, and committing the larger number would drop log
+    /// bytes the state never applied. `None` when the hub holds no state for the session or no log
+    /// position describes it yet (nothing logged since registration, an import or a gap).
     #[cfg(unix)]
     pub fn checkpoint_snapshot(&self, session_id: &str) -> Option<(Vec<u8>, u64)> {
-        let (snapshot, applied_offset) = self
+        let (snapshot, log_offset) = self
             .output_hub
-            .export_session_state_with_offset(session_id)?;
+            .export_session_state_with_log_offset(session_id)?;
+        let log_offset = log_offset?;
         match serde_json::to_vec(&snapshot) {
-            Ok(bytes) => Some((bytes, applied_offset)),
+            Ok(bytes) => Some((bytes, log_offset)),
             Err(error) => {
                 tracing::warn!(session_id, %error, "terminal state did not serialize for a checkpoint");
                 None
@@ -386,30 +417,7 @@ impl TerminalService {
         let reply_service = self.clone();
         let session_id = session_id.to_string();
         tokio::spawn(async move {
-            while let Some(item) = rx.recv().await {
-                match item {
-                    crate::daemon::keeper_session::KeeperOutput::Gap => {
-                        // The seam arrived in-band, so it is applied here, between the bytes before
-                        // it and the bytes after. `publish_gap` puts the `ReplayGap` on the hub's
-                        // own sequence axis, so a reader resyncs instead of assuming it missed
-                        // nothing.
-                        output_hub.publish_gap(&session_id);
-                    }
-                    crate::daemon::keeper_session::KeeperOutput::Bytes(chunk) => {
-                        let read_unix_micros = crate::terminal::metrics::take_pty_read_timestamp(
-                            &session_id,
-                            chunk.len(),
-                        );
-                        if let Some((_chunk, replies)) = output_hub.publish_with_replies(
-                            &session_id,
-                            chunk,
-                            read_unix_micros,
-                        ) {
-                            spawn_program_status_replies(&reply_service, &session_id, replies);
-                        }
-                    }
-                }
-            }
+            drain_keeper_output(&output_hub, &reply_service, &session_id, &mut rx).await;
             reply_service.revoke_keeper_vault_capability(&session_id);
             end_output(&output_hub, &session_id);
             let mut registry = lifecycle.lock();
@@ -907,9 +915,22 @@ impl TerminalService {
         let lifecycle = Arc::clone(&self.lifecycle);
         let session_id_clone = session_id.clone();
         let publish_ack = self.pty_manager.take_publish_ack(&session_id);
+        // A keeper-owned pane's output arrives on its own channel, with log offsets and seams.
+        #[cfg(unix)]
+        let keeper_rx = self.pty_manager.take_keeper_output(&session_id);
         tokio::spawn(async move {
             let _lifecycle_tx = lifecycle_tx;
-            while let Some(chunk) = pty_rx.recv().await {
+            #[cfg(unix)]
+            let drained_keeper = match keeper_rx {
+                Some(mut rx) => {
+                    drain_keeper_output(&output_hub, &reply_service, &session_id_clone, &mut rx).await;
+                    true
+                }
+                None => false,
+            };
+            #[cfg(not(unix))]
+            let drained_keeper = false;
+            while let Some(chunk) = if drained_keeper { None } else { pty_rx.recv().await } {
                 let read_unix_micros = crate::terminal::metrics::take_pty_read_timestamp(
                     &session_id_clone,
                     chunk.len(),
@@ -979,21 +1000,10 @@ impl TerminalService {
         });
     }
 
-    /// Records that output for `session_id` was lost, so a later attach is told the history has a
-    /// hole instead of being served a silent, seamless-looking splice.
-    ///
-    /// The gap is published on the same sequence axis as real output: the seam chunk carries the
-    /// [`crate::terminal::output_hub::ReplayGap`] and the screen mirror shows the seam text, so a
-    /// client that receives it resyncs rather than assuming it missed nothing. Nothing is recorded
-    /// for a session the hub has never seen, and the caller gets `false`.
-    pub fn mark_replay_gap(&self, session_id: &str) -> bool {
-        self.output_hub.publish_gap(session_id).is_some()
-    }
-
     /// Records that a recovered session's history begins **mid-stream**, so a later attach is told
     /// its first byte is not the session's first byte.
     ///
-    /// Unlike [`Self::mark_replay_gap`] this publishes no seam: the missed prefix was never in this
+    /// Unlike a keeper seam ([`TerminalOutputHub::publish_gap`]) this publishes no seam: the missed prefix was never in this
     /// hub, so there is no splice to show a reader, and inserting seam text would shift every later
     /// byte off the keeper offset axis a checkpoint is named against.
     pub fn mark_history_gap(&self, session_id: &str) -> bool {
@@ -1892,7 +1902,7 @@ mod keeper_install_tests {
             .attach_with_sequence_ranges("recovered-1", None)
             .expect("the pump registered the hub");
 
-        tx.send(KeeperOutput::Bytes(QUERY.to_vec()))
+        tx.send(KeeperOutput::Bytes { offset: 0, data: QUERY.to_vec() })
             .await
             .expect("the pump is still reading");
         let mut receiver = attachment.receiver;

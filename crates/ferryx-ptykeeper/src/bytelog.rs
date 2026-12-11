@@ -186,7 +186,9 @@ impl ByteLog {
     pub fn take_over(&mut self, expected: WriterRole, role: WriterRole) -> Result<bool, RawLogError> {
         match self.log.writer()?.0 {
             WriterRole::None => self.log.claim_writer(role)?,
-            _ => self.log.take_over_writer(expected, role)?,
+            // A daemon writer reserves its slot for one direct read; fence that much in case it is
+            // alive but fenced and still copying into the slot.
+            _ => self.log.take_over_writer(expected, role, crate::handoff::DIRECT_READ_BYTES)?,
         };
         let published_end = self.published_end()?;
         if published_end > self.head() {
