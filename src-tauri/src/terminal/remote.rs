@@ -1175,6 +1175,37 @@ impl RemoteRuntime {
         Ok(())
     }
 
+    /// Releases local ownership of an SSH session without stopping the remote PTY target.
+    ///
+    /// Used when a retiring predecessor daemon cooperatively hands a retained SSH session back
+    /// to the successor: the local SSH bridge is closed cleanly (no orphan `ssh` process), the
+    /// session is removed from this daemon's registry and output hub, and the remote PTY keeps
+    /// running so the successor can immediately reattach via `restore()`.
+    pub async fn release_local(&self, id: &str) -> Result<(), RemoteFailure> {
+        let Ok(e) = self.entry(id) else {
+            self.settled.lock().forget(id);
+            return Ok(());
+        };
+        let _gate = e.control.lock().await;
+        let transport = {
+            let mut s = e.state.lock();
+            if let Some(t) = s.task.take() {
+                t.abort();
+            }
+            s.details.generation += 1;
+            s.details.state = RemoteConnectionState::Disconnected;
+            s.closing = true;
+            let c = s.transport.take();
+            Entry::notify(&s);
+            c
+        };
+        drop(transport);
+        self.sessions.lock().remove(id);
+        self.settled.lock().forget(id);
+        self.hub.remove_session(id);
+        Ok(())
+    }
+
     /// Live-imports a transferred session into this runtime.
     ///
     /// Distinct from `RemoteRuntime::restore`:

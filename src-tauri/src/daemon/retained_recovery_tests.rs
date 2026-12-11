@@ -160,3 +160,136 @@ async fn retained_recovery_rearms_paired_actor_with_unchanged_remote_identity() 
     assert_eq!(daemon.terminal_service.paired().list(), vec![id.clone()]);
     daemon.terminal_service.paired().detach(&id).await.unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cooperative_drain_releases_ssh_session_from_draining_predecessor_and_restores_on_successor() {
+    let (dir, _) = fixture();
+    let (_pred_reads, pred_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_, pred_inner_rx) = tokio::sync::mpsc::unbounded_channel();
+    let pred_helper = Arc::new(RetryHelper {
+        inner: LiveFakeHelper {
+            reads: tokio::sync::Mutex::new(pred_inner_rx),
+            written: tokio::sync::watch::channel(Vec::new()).0,
+        },
+        reads: tokio::sync::Mutex::new(pred_rx),
+    });
+    let pred_terminals = Arc::new(TerminalService::with_remote_connector_for_test(Arc::new(
+        RetryConnector(pred_helper),
+    )));
+    let predecessor = Arc::new(DaemonServer::new_with_terminal_service(
+        Some(dir.path().join("pred-config")),
+        Some(dir.path().join("pred-auth")),
+        Some(pred_terminals),
+    ));
+    let record = handover_persistence_record("drain-ssh", "existing-target");
+    predecessor
+        .terminal_service
+        .remote()
+        .restore(record.descriptor.clone())
+        .unwrap();
+    assert!(predecessor.terminal_service.remote().contains("drain-ssh"));
+
+    // Mark predecessor as draining (after handover commit) with a no-op retirement action.
+    let retired_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let retired_flag_clone = Arc::clone(&retired_flag);
+    predecessor.handover_manager.set_retirement_action(move || {
+        retired_flag_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    let legacy_sock = dir.path().join(format!("legacy-{}-1.sock", std::process::id()));
+    let listener = tokio::net::UnixListener::bind(&legacy_sock).unwrap();
+    let pred_serving = Arc::clone(&predecessor);
+    let pred_task = tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            pred_serving.handle_client(stream).await;
+        }
+    });
+
+    // Put predecessor into draining state.
+    predecessor.handover_manager.force_prepared_for_test(legacy_sock.clone());
+    predecessor
+        .handover_manager
+        .commit_handover(&predecessor.terminal_service)
+        .unwrap();
+    assert!(predecessor.handover_manager.is_draining());
+
+    // Build successor with the same durable remote session descriptor and legacy route.
+    let (_succ_reads, succ_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_, succ_inner_rx) = tokio::sync::mpsc::unbounded_channel();
+    let succ_helper = Arc::new(RetryHelper {
+        inner: LiveFakeHelper {
+            reads: tokio::sync::Mutex::new(succ_inner_rx),
+            written: tokio::sync::watch::channel(Vec::new()).0,
+        },
+        reads: tokio::sync::Mutex::new(succ_rx),
+    });
+    let succ_terminals = Arc::new(TerminalService::with_remote_connector_for_test(Arc::new(
+        RetryConnector(succ_helper),
+    )));
+    let successor = Arc::new(DaemonServer::new_with_terminal_service(
+        Some(dir.path().join("succ-config")),
+        Some(dir.path().join("succ-auth")),
+        Some(succ_terminals),
+    ));
+    persist_ssh(&successor, "drain-ssh");
+    let peer = Arc::new(crate::daemon::proxy::LegacyPeer::new(
+        legacy_sock,
+        vec!["drain-ssh".into()],
+    ));
+    successor.session_router.add_legacy_peer(peer);
+
+    let drained = successor
+        .session_service
+        .drain_retained_sessions(&successor.paired_hosts)
+        .await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), pred_task).await;
+
+    assert_eq!(drained, 1, "expected 1 retained SSH session to be cooperatively drained");
+    assert!(
+        !predecessor.terminal_service.remote().contains("drain-ssh"),
+        "predecessor must release local ownership of drained SSH session"
+    );
+    assert!(
+        retired_flag.load(std::sync::atomic::Ordering::SeqCst),
+        "predecessor must trigger retirement once its last retained session drains"
+    );
+    assert!(
+        successor.terminal_service.remote().contains("drain-ssh"),
+        "successor must restore the drained SSH session locally"
+    );
+    assert!(
+        successor.session_router.find_legacy_peer_for_session("drain-ssh").is_none(),
+        "legacy route must be pruned after cooperative drain"
+    );
+    successor.terminal_service.remote().close("drain-ssh").await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cooperative_drain_refuses_when_predecessor_is_not_draining() {
+    let (dir, predecessor) = fixture();
+    let legacy_sock = dir.path().join(format!("legacy-{}-2.sock", std::process::id()));
+    let listener = tokio::net::UnixListener::bind(&legacy_sock).unwrap();
+    let pred_serving = Arc::clone(&predecessor);
+    let pred_task = tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            pred_serving.handle_client(stream).await;
+        }
+    });
+
+    let (_dir2, successor) = fixture();
+    persist_ssh(&successor, "active-ssh");
+    successor.session_router.add_legacy_peer(Arc::new(
+        crate::daemon::proxy::LegacyPeer::new(legacy_sock, vec!["active-ssh".into()]),
+    ));
+
+    let drained = successor
+        .session_service
+        .drain_retained_sessions(&successor.paired_hosts)
+        .await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), pred_task).await;
+
+    assert_eq!(drained, 0);
+    assert!(!successor.terminal_service.remote().contains("active-ssh"));
+    assert!(successor.session_router.find_legacy_peer_for_session("active-ssh").is_some());
+}

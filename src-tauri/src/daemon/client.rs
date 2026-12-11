@@ -952,6 +952,7 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::TransferSessions { .. } => "transferSessions",
         DaemonRequest::CommitHandover { .. } => "commitHandover",
         DaemonRequest::AbortHandover => "abortHandover",
+        DaemonRequest::ReleaseRetainedSession { .. } => "releaseRetainedSession",
         DaemonRequest::UploadClipboardImage { .. } => "uploadClipboardImage",
         DaemonRequest::SubscribeDag { .. } => "subscribeDag",
         DaemonRequest::UnsubscribeDag { .. } => "unsubscribeDag",

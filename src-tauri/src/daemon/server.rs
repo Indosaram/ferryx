@@ -7362,6 +7362,7 @@ impl DaemonServer {
                         {
                             tracing::error!(%error, "Handover committed, but restoring the predecessor's SSH/remote sessions failed; they will reattach on the next daemon start");
                         }
+                        self.clone().spawn_post_handover_drain();
                     }
                     Err(reason) => {
                         if commit_started {
@@ -8171,7 +8172,10 @@ impl DaemonServer {
                     line.shrink_to(CONNECTION_BUFFER_RETAIN);
                     let should_check_retirement = matches!(
                         req.as_ref(),
-                        Ok(DaemonRequest::Close { .. }) | Ok(DaemonRequest::Hibernate { .. }) | Ok(DaemonRequest::CommitHandover { .. })
+                        Ok(DaemonRequest::Close { .. })
+                            | Ok(DaemonRequest::Hibernate { .. })
+                            | Ok(DaemonRequest::CommitHandover { .. })
+                            | Ok(DaemonRequest::ReleaseRetainedSession { .. })
                     );
                     #[cfg(test)]
                     let is_close = matches!(req.as_ref(), Ok(DaemonRequest::Close { .. }));
@@ -10699,6 +10703,47 @@ impl DaemonServer {
                         Err(e) => handover_failure_response(None, e.to_string()),
                     }
                 }
+                Ok(DaemonRequest::ReleaseRetainedSession { session_id }) => {
+                    if !self.handover_manager.is_draining() {
+                        DaemonResponse::Error {
+                            code: "NOT_DRAINING".to_string(),
+                            message: format!(
+                                "Refusing to release retained session '{session_id}': daemon is not draining"
+                            ),
+                        }
+                    } else if crate::terminal::paired_runtime::Runtime::owns(&session_id) {
+                        match self.terminal_service.paired().detach(&session_id).await {
+                            Ok(()) => {
+                                self.session_service.session_metadata.write().remove(&session_id);
+                                self.session_router.remove_workspace(&session_id);
+                                DaemonResponse::ReleaseRetainedSessionOk
+                            }
+                            Err(error) => DaemonResponse::Error {
+                                code: "RELEASE_FAILED".to_string(),
+                                message: format!("Failed to detach retained paired session '{session_id}': {error}"),
+                            },
+                        }
+                    } else if self.terminal_service.remote().contains(&session_id) {
+                        match self.terminal_service.remote().release_local(&session_id).await {
+                            Ok(()) => {
+                                self.session_service.session_metadata.write().remove(&session_id);
+                                self.session_router.remove_workspace(&session_id);
+                                DaemonResponse::ReleaseRetainedSessionOk
+                            }
+                            Err(error) => DaemonResponse::Error {
+                                code: "RELEASE_FAILED".to_string(),
+                                message: format!("Failed to release retained SSH session '{session_id}': {error}"),
+                            },
+                        }
+                    } else {
+                        DaemonResponse::Error {
+                            code: "SESSION_NOT_OWNED".to_string(),
+                            message: format!(
+                                "Retained session '{session_id}' is not an SSH or paired session owned by this daemon"
+                            ),
+                        }
+                    }
+                }
                 Ok(DaemonRequest::AbortHandover) => {
                     // `abort_handover` writes the decision transaction with create_new + fsync +
                     // rename + parent-directory fsync, so it is offloaded exactly like the commit
@@ -11571,6 +11616,71 @@ impl DaemonServer {
     fn serves_paired_here(&self, session_id: &str) -> bool {
         crate::terminal::paired_runtime::Runtime::owns(session_id)
             && self.session_router.find_legacy_peer_for_session(session_id).is_none()
+    }
+
+    /// Background post-handover cleanup:
+    /// 1. Cooperatively drains any retained SSH/paired sessions from adopted legacy peers so the
+    ///    retiring predecessor reaches zero live sessions and exits instead of staying resident.
+    /// 2. Once the predecessor exits (or after a bounded wait), re-runs login generation
+    ///    registration so `retire_older_generations()` prunes now-idle old LaunchAgent plists.
+    fn spawn_post_handover_drain(self: Arc<Self>) {
+        tokio::spawn(async move {
+            let peers = self.session_router.legacy_peers();
+            if !peers.is_empty() {
+                let drained = self
+                    .session_service
+                    .drain_retained_sessions(&self.paired_hosts)
+                    .await;
+                if drained > 0 {
+                    tracing::info!(
+                        drained,
+                        "Cooperatively drained retained SSH/paired sessions from retiring predecessor"
+                    );
+                }
+            }
+            #[cfg(unix)]
+            {
+                // Wait briefly for the retiring predecessor to exit so `launchctl print` sees
+                // `RegisteredIdle` and `retire_older_generations()` can delete its stale plist.
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+                loop {
+                    let all_dead = {
+                        let mut dead = true;
+                        for peer in &peers {
+                            if !peer.confirmed_dead().await {
+                                dead = false;
+                                break;
+                            }
+                        }
+                        dead
+                    };
+                    if all_dead || tokio::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                match crate::ipc::run_blocking(|| {
+                    crate::daemon::supervisor::register_running_generation_for_login()
+                        .map_err(crate::ipc::IpcError::internal)
+                })
+                .await
+                {
+                    Ok(changed) => {
+                        if changed {
+                            tracing::info!(
+                                "Pruned retired predecessor LaunchAgent plist after handover drain"
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        tracing::debug!(
+                            %error,
+                            "Post-handover LaunchAgent retirement sweep did not update plists"
+                        );
+                    }
+                }
+            }
+        });
     }
 
     /// Publishes owner.json naming this daemon; failures are retried on a 1 s task.
