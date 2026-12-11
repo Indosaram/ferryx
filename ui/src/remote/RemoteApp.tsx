@@ -3,17 +3,37 @@ import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useStat
 import { Toaster } from "../components/ui/sonner";
 import { createCoalescedRunner } from "./coalescedRunner";
 import {
-  DEFAULT_PROBE_TIMEOUT_MS,
+  createEndpointRefreshController,
+  detectDirectRuntime,
+  fetchCapabilitiesPublishedOrigins,
   normalizeDirectCandidateOrigin,
   type CandidateEndpoint,
   type CandidateEndpointType,
+  type EndpointRefreshController,
+  type TransportPreference,
 } from "../lib/directPathUpgrade";
+import { classifySchemaCompatibility } from "../lib/canonicalOutcome";
+import { SCHEMA_MAJOR, type SchemaCompatibility, type SchemaGate } from "../lib/scopedContracts";
+import {
+  createDiagnosticsUploader,
+  deviceDiagnosticsRing,
+  DEVICE_LOGS_PATH,
+  recordDeviceDiagnostic,
+} from "../lib/deviceDiagnostics";
 import {
   clearRemoteAuthToken,
   getRemoteAuthToken,
   setRemoteAuthToken,
 } from "../lib/remoteClient";
-import { remoteHostKey, remoteHostStore, selectActiveHost } from "../state/remoteHostStore";
+import {
+  getHostTransportPreference,
+  remoteHostKey,
+  remoteHostStore,
+  replaceHostPublishedOrigins,
+  selectActiveHost,
+  setCachedDirectRoute,
+  setHostTransportPreference,
+} from "../state/remoteHostStore";
 import { MobileHostDrawer } from "./MobileHostDrawer";
 import {
   contextName,
@@ -161,10 +181,31 @@ import {
   servesAccountApi,
 } from "./PairingPage";
 import {
+  connectionFailureGraceMs,
+  rankConnectionFailure,
   useAccountWorktrees,
   type AccountWorktreeOption,
   type AcquireConnectionOutcome,
 } from "./useAccountWorktrees";
+import {
+  cookieSessionLabel,
+  credentialOrNull,
+  currentPageHostname,
+  onCookieSessionExpired,
+  probeCookieSession,
+  setActiveCookieSession,
+  shouldProbeCookieSession,
+  type CookieSession,
+} from "./cookieAuth";
+import { useBoundedRead } from "./useBoundedRead";
+import {
+  HISTORY_SEARCH_CAPABILITY,
+  RemoteSearchSheet,
+  searchRemoteHistory,
+  sessionIdForProviderSession,
+  type RemoteHistoryHit,
+  type RemoteHistorySearchRequest,
+} from "./RemoteSearchSheet";
 import {
   mergeSessionInventory,
   parseInventoryEvent,
@@ -262,11 +303,12 @@ import {
 import { WidePanel } from "./supervisorPanel/WidePanel";
 import { supervisorLeaseCards } from "./supervisorPanel/leaseCards";
 import { WorktreesHome } from "./home/WorktreesHome";
-import type { TunnelTransport, TunnelWebSocket } from "./attachTunnel";
+import { raceNativeDirectRoute, type TunnelTransport, type TunnelWebSocket } from "./attachTunnel";
 import { getOrCreateAttachKey } from "./accountAttach";
 import {
   openRelayE2ETransport,
   registerRelayE2E,
+  remoteFetchE2E,
   RelayRepairRequiredError,
   relayE2EState,
   REPAIR_REQUIRED,
@@ -386,16 +428,30 @@ const CONFIRMATION_TIMEOUT_MS = 6000;
 const TUNNEL_PROBE_TIMEOUT_MS = 5000;
 /** A reconnect that failed keeps its structured reason so the strip can word it and offer one action. */
 type ReconnectFailure = Extract<AcquireConnectionOutcome, { ok: false }>;
+const DIRECT_ROUTE_FAILURE: ReconnectFailure = {
+  ok: false,
+  code: "DIRECT_ROUTE_UNAVAILABLE",
+  message: "No direct route to this computer answered.",
+};
+const MACHINE_KEY_CHANGED_FAILURE: ReconnectFailure = {
+  ok: false,
+  code: "MACHINE_KEY_CHANGED",
+  message: userFacingError({ code: "MACHINE_KEY_CHANGED" }),
+};
 
 /** What the connection strip offers besides its sentence; null means no button helps right now. */
 type ReconnectAction =
   | { readonly kind: "sign-in"; readonly label: string }
   | { readonly kind: "retry-machine"; readonly label: string }
-  | { readonly kind: "reconnect"; readonly label: string };
+  | { readonly kind: "reconnect"; readonly label: string }
+  | { readonly kind: "retry-direct"; readonly label: string }
+  | { readonly kind: "use-relay"; readonly label: string };
 
 type ConnectionStripModel = {
   readonly text: string;
   readonly action: ReconnectAction | null;
+  /** A second, explicit choice; a forced direct route never falls back to the relay by itself. */
+  readonly secondaryAction?: ReconnectAction;
 };
 
 /**
@@ -432,6 +488,19 @@ function connectionStrip(input: {
         text: `${input.machineName}'s security key changed. Sign in again to pair this phone with it.`,
         action: signIn,
       };
+    case "RATE_LIMITED":
+      return {
+        text: failure.retryAfterSeconds
+          ? `Too many reconnect attempts. Try ${input.machineName} again in ${failure.retryAfterSeconds}s.`
+          : `Too many reconnect attempts. Wait a moment, then try ${input.machineName} again.`,
+        action: { kind: "reconnect", label: "Retry" },
+      };
+    case "DIRECT_ROUTE_UNAVAILABLE":
+      return {
+        text: `No direct route to ${input.machineName} answered. Ferryx stays off the relay until you choose it.`,
+        action: { kind: "retry-direct", label: "Retry direct" },
+        secondaryAction: { kind: "use-relay", label: "Use relay" },
+      };
     case "MACHINE_OFFLINE":
       return { text: `${input.machineName} is offline.`, action: retry };
     case "MISSING_MACHINE":
@@ -448,7 +517,27 @@ function connectionStrip(input: {
 }
 
 /** A dropped events socket is shown only once it stays down this long; brief blips stay quiet. */
-const CONNECTION_STRIP_DELAY_MS = 3000;
+const CONNECTION_STRIP_DELAY_MS = 2500;
+
+/** The client's own schema gate; the host's answer is classified against it. */
+const LOCAL_SCHEMA_GATE: SchemaGate = { schemaMajor: SCHEMA_MAJOR };
+
+/** `incompatible` only on a major mismatch; a host that publishes no schema is a skew, never a block. */
+export function remoteSchemaCompatibility(
+  identity: Pick<ChatGatewayIdentity, "schemaMajor" | "schemaFingerprint">,
+  local: SchemaGate = LOCAL_SCHEMA_GATE,
+): SchemaCompatibility {
+  return classifySchemaCompatibility(local, {
+    ...(identity.schemaMajor === undefined ? {} : { schemaMajor: identity.schemaMajor }),
+    ...(identity.schemaFingerprint === undefined ? {} : { schemaFingerprint: identity.schemaFingerprint }),
+  });
+}
+
+const ROUTE_LABEL: Record<CandidateEndpointType, string> = {
+  lan: "LAN direct",
+  tailscale: "Tailscale direct",
+  relay: "Relay",
+};
 /** The key a shell overlay's history entry carries; the phone screens use their own key. */
 const OVERLAY_HISTORY_KEY = "ferryxOverlay";
 /** How long a tapped phone alert waits for its session before it is reported as gone. */
@@ -805,6 +894,8 @@ export interface ChatGatewayIdentity {
   readonly machineId: string | null;
   /** Advertised host capabilities. Empty when the payload omits the list. */
   readonly capabilities: readonly string[];
+  readonly schemaMajor?: number;
+  readonly schemaFingerprint?: string;
 }
 
 /** Field names a gateway may publish its reference host id under. */
@@ -844,6 +935,7 @@ export function parseChatGatewayIdentity(raw: unknown): ChatGatewayIdentity | nu
       break;
     }
   }
+  const schemaFingerprint = chatText(body.schemaFingerprint);
   return {
     daemonEpoch,
     ...(typeof body.platform === "string" ? { platform: body.platform } : {}),
@@ -851,6 +943,8 @@ export function parseChatGatewayIdentity(raw: unknown): ChatGatewayIdentity | nu
     referenceOwnerId: chatText(body[CHAT_OWNER_ID_FIELD]),
     machineId: chatText(body.machineId),
     capabilities: chatCapabilityList(body.capabilities),
+    ...(typeof body.schemaMajor === "number" && Number.isInteger(body.schemaMajor) ? { schemaMajor: body.schemaMajor } : {}),
+    ...(schemaFingerprint === null ? {} : { schemaFingerprint }),
   };
 }
 
@@ -1618,6 +1712,28 @@ export const RemoteApp: React.FC = () => {
   const [relayMarkerAtEntry] = useState(() => relayEntryRequested(window.location.search));
   const pageIsRelay = relayMarkerAtEntry ||
     isDefaultRelayOrigin(window.location.origin) || servesAccountApiAtOrigin;
+  /* A loopback browser the desktop opened holds no bearer: its credential is the HttpOnly cookie
+     session, probed once at entry and kept in memory only. Its end (a 401) returns to sign-in. */
+  const [cookieProbeWanted] = useState(() => !approveRoute && !pairRoute && shouldProbeCookieSession({
+    hostname: currentPageHostname(),
+    pageIsRelay: relayMarkerAtEntry || isDefaultRelayOrigin(window.location.origin),
+    hasStoredDeviceToken: hasLocalDirectToken || Boolean(selectActiveHost(remoteHostStore.getState())?.deviceToken),
+    hasStoredAccountToken: getStoredAccountSessionToken(window.location.origin) !== null,
+  }));
+  const [cookieProbePending, setCookieProbePending] = useState(cookieProbeWanted);
+  const [cookieSession, setCookieSession] = useState<CookieSession | null>(null);
+  useEffect(() => {
+    if (!cookieProbeWanted) return;
+    const controller = new AbortController();
+    void probeCookieSession(undefined, controller.signal).then((session) => {
+      if (controller.signal.aborted) return;
+      setActiveCookieSession(session);
+      setCookieSession(session);
+      setCookieProbePending(false);
+    });
+    return () => controller.abort();
+  }, [cookieProbeWanted]);
+  useEffect(() => onCookieSessionExpired(() => setCookieSession(null)), []);
   useEffect(() => {
     if (pageIsRelay) return;
     if (hasLocalDirectToken && !pairRoute && !probeOriginRequested) return;
@@ -1684,11 +1800,24 @@ export const RemoteApp: React.FC = () => {
   const hostId = (bypassSavedHost ? null : state.activeHostId) ?? `local:${window.location.origin}`;
   const address = host?.address ?? window.location.origin;
   const relayUrl = new URL(address.includes("://") ? address : `http://${address}`).origin;
+  if (cookieProbePending) {
+    return (
+      <div
+        data-testid="remote-cookie-session-probe"
+        role="status"
+        aria-live="polite"
+        className="flex min-h-dvh items-center justify-center bg-background text-sm text-muted-foreground"
+      >
+        Checking this browser's sign-in...
+      </div>
+    );
+  }
   return (
     <RemoteHostConnection
-      key={`${hostId}:${relayUrl}`}
+      key={`${hostId}:${relayUrl}:${cookieSession ? cookieSessionLabel(cookieSession) : ""}`}
       hostId={hostId}
       relayUrl={relayUrl}
+      cookieSession={cookieSession}
       readUrlHints={state.activeHostId === null || magicLinkOverridden}
       viewMode={viewMode}
       onViewModeChange={setViewMode}
@@ -1765,13 +1894,16 @@ export const RemoteHostConnection: React.FC<{
   onPairWithCode?: () => void;
   /** This host's page was reached through the relay: the local computer is not a selectable host. */
   pageIsRelay?: boolean;
+  /** The loopback cookie session this page booted with; its stand-in replaces a bearer token. */
+  cookieSession?: CookieSession | null;
   /** A surface needs the relay classification; a page holding a direct token skipped the mount probe. */
   onNeedRelayClassification?: () => void;
-}> = ({ hostId, relayUrl, readUrlHints, viewMode: controlledViewMode, onViewModeChange, initialMagicLinkRequested = false, onMagicLinkConsumed, onPairWithCode, pageIsRelay = false, onNeedRelayClassification }) => {
+}> = ({ hostId, relayUrl, readUrlHints, viewMode: controlledViewMode, onViewModeChange, initialMagicLinkRequested = false, onMagicLinkConsumed, onPairWithCode, pageIsRelay = false, onNeedRelayClassification, cookieSession = null }) => {
   const desktopSidebar = useRemoteDesktopSidebar();
   const [magicLinkActive, setMagicLinkActive] = useState(initialMagicLinkRequested);
   const [token, setToken] = useState<string | null>(() => {
     if (initialMagicLinkRequested) return null;
+    if (cookieSession) return cookieSessionLabel(cookieSession);
     const storedHost = remoteHostStore.getState().hosts[hostId];
     const scoped = storedHost?.deviceToken ?? getRemoteAuthToken(hostId);
     if (scoped || !readUrlHints) return scoped;
@@ -1948,6 +2080,15 @@ export const RemoteHostConnection: React.FC<{
   const [transport, setTransport] = useState<CandidateEndpoint>(() => relayEndpoint(relayUrl));
   const remoteHostState = useSyncExternalStore(remoteHostStore.subscribe, remoteHostStore.getState);
   const activeHost = remoteHostState.hosts[hostId] ?? null;
+  /* The per-host route choice. Only the native mobile shell races direct routes; the web/PWA page
+     is locked to the relay. A forced `direct` that cannot be reached is reported with explicit
+     choices, never silently replaced by the relay. */
+  const [directRuntime] = useState(() => detectDirectRuntime());
+  const [transportPreference, setTransportPreference] = useState<TransportPreference>(() => getHostTransportPreference(hostId));
+  const transportPreferenceRef = useRef(transportPreference);
+  transportPreferenceRef.current = transportPreference;
+  const [directRouteFailure, setDirectRouteFailure] = useState<ReconnectFailure | null>(null);
+  const [routeRaceAttempt, setRouteRaceAttempt] = useState(0);
   const [optimisticSessionId, setOptimisticSessionId] = useState<string | null>(null);
   const [terminalRetry, setTerminalRetry] = useState<{ generation: number; takeoverSessionId: string | null }>({
     generation: 0, takeoverSessionId: null,
@@ -2004,6 +2145,13 @@ export const RemoteHostConnection: React.FC<{
     chatGatewayAnswer !== null && token && chatGatewayAnswer.scope === chatGatewayScope(token, transportBaseUrl)
       ? chatGatewayAnswer.identity
       : null;
+  /* The host's schema answer from the same authenticated capabilities read. Only a major
+     mismatch blocks: the shell then stops dialing and asks for an update instead of spinning. */
+  const schemaCompatibility: SchemaCompatibility | null = chatGateway ? remoteSchemaCompatibility(chatGateway) : null;
+  const schemaBlocked = schemaCompatibility === "incompatible";
+  useEffect(() => {
+    if (schemaCompatibility !== null) recordDeviceDiagnostic("schema_gate", { schema: schemaCompatibility });
+  }, [schemaCompatibility]);
   // The transferred tunnel is owned here: close it when it is replaced or on unmount.
   // AccountConnection.close is idempotent, so explicit closes elsewhere are safe.
   useEffect(() => {
@@ -2597,6 +2745,10 @@ export const RemoteHostConnection: React.FC<{
   ]);
 
   const rollbackTransport = useCallback(() => {
+    if (transportPreferenceRef.current === "direct") {
+      setDirectRouteFailure(DIRECT_ROUTE_FAILURE);
+      return;
+    }
     setTransport((current) => current.url === relayUrl ? current : relayEndpoint(relayUrl));
   }, [relayUrl]);
 
@@ -2862,34 +3014,124 @@ export const RemoteHostConnection: React.FC<{
     if (token) void refreshWorkspace();
   }, [refreshWorkspace, token]);
 
-  // Candidate discovery is deliberately credential-free. The current health contract
-  // only proves reachability, not paired-machine identity, so a successful probe must
-  // not release the device token or upgrade away from the relay.
+  /* The authenticated direct route race (native mobile shell only). A route counts only once its
+     Noise IK handshake proves the attach key pinned at pairing; a plain reachability answer never
+     moves this phone off the relay. */
+  const raceMachineId = activeHost?.machineId ?? null;
+  const raceEnrollmentEpoch = activeHost?.enrollmentEpoch ?? null;
+  const raceAttachKey = activeHost?.attachPublicKey ?? null;
+  const raceCandidates = activeHost?.directHints ?? directHints;
   useEffect(() => {
-    if (!token || typeof fetch !== "function") return;
-    const candidates = directHints.filter((candidate) =>
-      normalizeDirectCandidateOrigin(candidate.url) !== null);
-    if (candidates.length === 0) return;
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), DEFAULT_PROBE_TIMEOUT_MS);
-    void Promise.all(candidates.map(async (candidate) => {
-      try {
-        await fetch(`${candidate.url}/api/v1/health`, {
-          signal: controller.signal,
-          cache: "no-store",
-          credentials: "omit",
-          redirect: "error",
-          mode: "cors",
-        });
-      } catch (error) {
-        if (!controller.signal.aborted) console.warn("Direct host reachability probe failed", error);
+    if (!token || directRuntime !== "native-mobile" || transportPreference === "relay") return;
+    if (!raceMachineId || !raceEnrollmentEpoch || !raceAttachKey) return;
+    let disposed = false;
+    const startedAt = Date.now();
+    recordDeviceDiagnostic("route_race_start", { attempt: routeRaceAttempt });
+    void raceNativeDirectRoute({
+      candidates: raceCandidates,
+      machineId: raceMachineId,
+      enrollmentEpoch: raceEnrollmentEpoch,
+      machineAttachPublicKey: raceAttachKey,
+      transportPreference,
+      runtime: directRuntime,
+    }).then((decision) => {
+      if (disposed) return;
+      const durationMs = Date.now() - startedAt;
+      switch (decision.transport) {
+        case "direct":
+          recordDeviceDiagnostic("route_race_winner", { route: decision.candidate.type, durationMs });
+          setCachedDirectRoute(hostId, decision.route);
+          setDirectRouteFailure(null);
+          setTransport(decision.candidate);
+          return;
+        case "relay":
+          recordDeviceDiagnostic("route_race_fail", { route: "relay", code: decision.reason, durationMs });
+          setDirectRouteFailure(null);
+          return;
+        case "none":
+          recordDeviceDiagnostic("route_race_fail", { route: "none", code: decision.code, durationMs });
+          setDirectRouteFailure(decision.machineKeyChanged ? MACHINE_KEY_CHANGED_FAILURE : DIRECT_ROUTE_FAILURE);
+          return;
+        default: {
+          const unreachable: never = decision;
+          return unreachable;
+        }
       }
-    })).finally(() => clearTimeout(timeout));
+    }, (error: unknown) => {
+      if (disposed) return;
+      console.warn("Direct route race failed", error);
+      recordDeviceDiagnostic("route_race_fail", { code: "RACE_FAILED", durationMs: Date.now() - startedAt });
+      if (transportPreference === "direct") setDirectRouteFailure(DIRECT_ROUTE_FAILURE);
+    });
     return () => {
-      controller.abort();
-      clearTimeout(timeout);
+      disposed = true;
     };
-  }, [directHints, token]);
+  }, [
+    directRuntime,
+    hostId,
+    raceAttachKey,
+    raceCandidates,
+    raceEnrollmentEpoch,
+    raceMachineId,
+    routeRaceAttempt,
+    token,
+    transportPreference,
+  ]);
+
+  /* Every 5 minutes while connected and visible, the host's published routes are re-read from its
+     authenticated capabilities, so a changed LAN address heals without re-pairing. */
+  const eventsUpRef = useRef(eventsDownSince === null);
+  eventsUpRef.current = eventsDownSince === null;
+  const endpointRefreshRef = useRef<EndpointRefreshController | null>(null);
+  useEffect(() => {
+    if (!token || directRuntime !== "native-mobile" || !raceMachineId) return;
+    const base = transportBaseUrl;
+    const bearer = token;
+    const controller = createEndpointRefreshController({
+      fetchPublishedOrigins: (signal) => fetchCapabilitiesPublishedOrigins(async (path, init) => {
+        const response = await remoteFetch(base, path, { headers: { Authorization: `Bearer ${bearer}` }, signal: init.signal });
+        return { status: response.status, body: await response.text() };
+      }, signal),
+      replaceHints: (origins) => {
+        replaceHostPublishedOrigins(remoteHostStore, hostId, origins);
+      },
+      onError: (error) => console.warn("Endpoint refresh failed", error),
+    });
+    endpointRefreshRef.current = controller;
+    controller.setConnected(eventsUpRef.current);
+    return () => {
+      endpointRefreshRef.current = null;
+      controller.dispose();
+    };
+  }, [directRuntime, hostId, raceMachineId, token, transportBaseUrl]);
+  useEffect(() => {
+    endpointRefreshRef.current?.setConnected(eventsDownSince === null);
+  }, [eventsDownSince]);
+
+  /* Redacted connection diagnostics go to the host only inside the paired end-to-end channel, on
+     an authenticated reconnect and at most once every 30 seconds. */
+  const diagnosticsTargetRef = useRef<{ baseUrl: string; token: string } | null>(null);
+  const [diagnosticsUploader] = useState(() => createDiagnosticsUploader({
+    ring: deviceDiagnosticsRing(),
+    send: (body) => {
+      const target = diagnosticsTargetRef.current;
+      if (!target) return Promise.reject(new Error("E2E_CHANNEL_REQUIRED"));
+      return remoteFetchE2E(target.baseUrl, DEVICE_LOGS_PATH, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${target.token}`, "Content-Type": "application/json" },
+        body,
+      });
+    },
+  }));
+  const e2eChannelUp = Boolean(token) && relayE2EBase !== null && relayE2EBase === transportBaseUrl;
+  useEffect(() => {
+    if (!token || !e2eChannelUp || eventsDownSince !== null) {
+      diagnosticsTargetRef.current = null;
+      return;
+    }
+    diagnosticsTargetRef.current = { baseUrl: transportBaseUrl, token };
+    void diagnosticsUploader.flush();
+  }, [diagnosticsUploader, e2eChannelUp, eventsDownSince, token, transportBaseUrl]);
 
   useEffect(() => {
     if (!token) {
@@ -3008,6 +3250,7 @@ export const RemoteHostConnection: React.FC<{
   useEffect(() => {
     if (!token) return;
     if (planLimitNotice) return;
+    if (schemaBlocked) return;
     if (!activeTunnelConnection && typeof WebSocket === "undefined") return;
     let socket: WebSocket | TunnelWebSocket | null = null;
     let retry: ReturnType<typeof setTimeout> | null = null;
@@ -3133,6 +3376,7 @@ export const RemoteHostConnection: React.FC<{
       current.onopen = () => {
         if (disposed || socket !== current) return;
         attempt = 0;
+        recordDeviceDiagnostic("tunnel_open", { route: activeTunnelConnection ? "relay" : transport.type });
         setEventsDownSince(null);
         workspaceRefreshVersionRef.current += 1;
         if (eventsOpened) chatHistoryReconnectRef.current?.();
@@ -3154,6 +3398,7 @@ export const RemoteHostConnection: React.FC<{
       current.onclose = (event?: unknown) => {
         if (disposed || socket !== current) return;
         socket = null;
+        recordDeviceDiagnostic("tunnel_close", { route: activeTunnelConnection ? "relay" : transport.type, attempt });
         setEventsDownSince((since) => since ?? Date.now());
         const limitState = planLimitStateFromCloseEvent(event);
         if (limitState) {
@@ -3191,7 +3436,7 @@ export const RemoteHostConnection: React.FC<{
       window.removeEventListener("online", recover);
       document.removeEventListener("visibilitychange", recover);
     };
-  }, [activeTunnelConnection, clearPendingSelection, confirmSelection, refreshWorkspace, token, transport.url, transportBaseUrl, relayUrl, rollbackTransport, handlePlanLimit, planLimitNotice]);
+  }, [activeTunnelConnection, clearPendingSelection, confirmSelection, refreshWorkspace, token, transport.url, transport.type, transportBaseUrl, relayUrl, rollbackTransport, handlePlanLimit, planLimitNotice, schemaBlocked]);
 
   clearPendingSelectionRef.current = clearPendingSelection;
 
@@ -3897,6 +4142,7 @@ export const RemoteHostConnection: React.FC<{
           new Promise<boolean>((resolve) => setTimeout(() => resolve(false), TUNNEL_PROBE_TIMEOUT_MS)),
         ]);
       }
+      recordDeviceDiagnostic("tunnel_resume_probe", { code: force ? "FORCED" : alive ? "ALIVE" : "DEAD" });
       if (!stillCurrent() || (alive && !force)) return;
       setTunnelResume("reconnecting");
       setTunnelResumeFailure(null);
@@ -3909,6 +4155,7 @@ export const RemoteHostConnection: React.FC<{
         return;
       }
       if (!outcome.ok) {
+        recordDeviceDiagnostic("tunnel_resume_probe", { code: outcome.code });
         setTunnelResumeFailure(outcome);
         setTunnelResume("failed");
         return;
@@ -3978,18 +4225,48 @@ export const RemoteHostConnection: React.FC<{
   }, [eventsDownSince]);
   const connectionHealth: "connected" | "reconnecting" | "offline" = !browserOnline
     ? "offline"
-    : tunnelResume !== "idle" || eventsDownLong
+    : tunnelResume !== "idle" || eventsDownLong || directRouteFailure !== null
       ? "reconnecting"
       : "connected";
   const connectionMachineName = activeTunnelConnection?.machine.displayName || "your computer";
+  /* Several failures can be known at once (a refused resume, a forced direct route that did not
+     answer); the strip names the one with the highest precedence. A transient one waits out its
+     grace so a blip never flashes; a stale or changed credential shows at once. */
+  const rankedFailure = useMemo<ReconnectFailure | null>(() => {
+    const known = [tunnelResume === "failed" ? tunnelResumeFailure : null, directRouteFailure]
+      .filter((failure): failure is ReconnectFailure => failure !== null);
+    const code = rankConnectionFailure(known.map((failure) => failure.code));
+    return known.find((failure) => failure.code === code) ?? null;
+  }, [directRouteFailure, tunnelResume, tunnelResumeFailure]);
+  const [graceElapsedFor, setGraceElapsedFor] = useState<ReconnectFailure | null>(null);
+  useEffect(() => {
+    if (rankedFailure === null) return;
+    const graceMs = connectionFailureGraceMs(rankedFailure.code);
+    if (graceMs === 0) return;
+    const timer = setTimeout(() => setGraceElapsedFor(rankedFailure), graceMs);
+    return () => clearTimeout(timer);
+  }, [rankedFailure]);
+  const visibleFailure = rankedFailure !== null
+    && (connectionFailureGraceMs(rankedFailure.code) === 0 || graceElapsedFor === rankedFailure)
+    ? rankedFailure
+    : null;
   /* A paired/direct link has no account outcome to report: its stall is the events socket being
      down long enough to matter, and its one action is re-dialing that socket. */
-  const connectionStripModel = connectionStrip({
-    health: connectionHealth,
-    machineName: connectionMachineName,
-    failure: tunnelResume === "failed" ? tunnelResumeFailure : null,
-    directLinkDown: !isAccountMode && eventsDownLong,
-  });
+  const connectionStripModel = rankedFailure !== null && visibleFailure === null
+    ? null
+    : connectionStrip({
+      health: connectionHealth,
+      machineName: connectionMachineName,
+      failure: visibleFailure,
+      directLinkDown: !isAccountMode && eventsDownLong,
+    });
+  /* The user's explicit route choice, stored per host. Choosing the relay switches to it now;
+     auto or direct re-runs the authenticated race. */
+  const changeTransportPreference = (next: TransportPreference) => {
+    setTransportPreference(setHostTransportPreference(hostId, next));
+    setDirectRouteFailure(null);
+    if (next === "relay") setTransport((current) => current.url === relayUrl ? current : relayEndpoint(relayUrl));
+  };
   const runConnectionStripAction = (action: ReconnectAction) => {
     switch (action.kind) {
       case "sign-in":
@@ -4006,6 +4283,14 @@ export const RemoteHostConnection: React.FC<{
       case "reconnect":
         if (isAccountMode) void resumeTunnel(true);
         else eventsReconnectRef.current?.();
+        return;
+      case "retry-direct":
+        setDirectRouteFailure(null);
+        setRouteRaceAttempt((attempt) => attempt + 1);
+        eventsReconnectRef.current?.();
+        return;
+      case "use-relay":
+        changeTransportPreference("relay");
         return;
       default: {
         const unreachable: never = action;
@@ -5811,7 +6096,8 @@ export const RemoteHostConnection: React.FC<{
   const structuredChatTransport = useMemo(() => remoteStructuredChatTransport(), []);
 
   useEffect(() => {
-    bindStructuredChatRemote(token ? { baseUrl: transportBaseUrl, token } : null);
+    const credential = credentialOrNull(token);
+    bindStructuredChatRemote(credential ? { baseUrl: transportBaseUrl, credential } : null);
   }, [token, transportBaseUrl]);
 
   const normalizedChatProvider = (chatAgentType ?? "").trim().toLowerCase();
@@ -6570,6 +6856,51 @@ export const RemoteHostConnection: React.FC<{
     [token, phonePushRequest],
   );
 
+  /* The account inventory's first read is bounded: after 10 s it is reported as stalled, naming
+     what timed out and offering Retry and the connection details instead of a spinner. */
+  const accountInventoryReading = isAccountMode && (accountDiscovery.loading
+    || Object.values(accountDiscovery.machineStatuses).some((status) => status.status === "tunneling"));
+  const [accountReadAttempt, setAccountReadAttempt] = useState(0);
+  const accountInventoryRead = useBoundedRead(
+    accountInventoryReading ? `accountWorktrees:${accountReadAttempt}` : null,
+    !accountInventoryReading,
+  );
+  useEffect(() => {
+    if (accountInventoryRead === "stalled") recordDeviceDiagnostic("stalled_read", { read: "accountWorktrees" });
+  }, [accountInventoryRead]);
+  const retryStalledAccountRead = () => {
+    setAccountReadAttempt((attempt) => attempt + 1);
+    for (const machine of accountDiscovery.machines) void accountDiscovery.retryMachine(machine.machineId);
+  };
+
+  /* History search runs only inside the paired end-to-end channel, against a host that advertises
+     it. A hit opens its session's chat and then jumps to the matched message. */
+  const [searchOpen, setSearchOpen] = useState(false);
+  const historySearchAvailable = e2eChannelUp && chatGateway?.capabilities.includes(HISTORY_SEARCH_CAPABILITY) === true;
+  const searchHistory = useCallback((request: RemoteHistorySearchRequest, signal: AbortSignal) => {
+    if (!token) return Promise.reject(new Error("NOT_CONNECTED"));
+    return searchRemoteHistory({ baseUrl: transportBaseUrl, token, request, signal });
+  }, [token, transportBaseUrl]);
+  const openSearchHitSession = useCallback((hit: RemoteHistoryHit): boolean => {
+    const sessionId = sessionIdForProviderSession(chatSessionRows, hit.providerSessionId);
+    if (!sessionId) {
+      toast.error("That conversation isn't open in a session on this computer.");
+      return false;
+    }
+    setSearchOpen(false);
+    setViewMode("chat");
+    if (model.context.activeTerminal?.sessionId !== sessionId) setAlertSessionId(sessionId);
+    return true;
+  }, [chatSessionRows, model.context.activeTerminal?.sessionId, setViewMode]);
+  const [pendingJumpMessageId, setPendingJumpMessageId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!pendingJumpMessageId || viewMode !== "chat") return;
+    const target = document.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(pendingJumpMessageId)}"]`);
+    if (!target) return;
+    target.scrollIntoView({ block: "start" });
+    setPendingJumpMessageId(null);
+  }, [chatMessages, chatOlderMessages, pendingJumpMessageId, viewMode]);
+
   if ((!token && !accountSessionToken) || magicLinkActive) {
     return (
       <AccountLoginPage
@@ -6585,6 +6916,26 @@ export const RemoteHostConnection: React.FC<{
           onMagicLinkConsumed?.();
         }}
       />
+    );
+  }
+
+  if (schemaBlocked) {
+    return (
+      <div
+        data-testid="remote-schema-incompatible"
+        className="flex min-h-dvh flex-col items-center justify-center gap-3 bg-chat-screen p-6 text-center text-chat-foreground"
+      >
+        <p role="alert" className="max-w-sm text-sm leading-relaxed">
+          Client and host versions are incompatible — update Ferryx to reconnect safely.
+        </p>
+        <button
+          type="button"
+          onClick={() => void refreshChatIdentity()}
+          className="flex h-11 items-center rounded-lg bg-chat-surface-raised px-4 text-sm font-medium transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        >
+          Check again
+        </button>
+      </div>
     );
   }
 
@@ -6629,11 +6980,32 @@ export const RemoteHostConnection: React.FC<{
         <button type="button" aria-label="Retry session restore" onClick={() => retryPointerRead.current?.()}
           className="h-11 px-3 text-sm font-medium">Retry session restore</button>
       ) : null}
-      {accountInventoryLoading ? (
+      {accountInventoryLoading && accountInventoryRead !== "stalled" ? (
         <div role="status" aria-label="Loading worktrees" className="space-y-1.5 px-2 py-1">
           {[0, 1, 2].map((row) => (
             <div key={row} aria-hidden="true" className="h-11 rounded-lg bg-chat-surface-raised animate-pulse motion-reduce:animate-none" />
           ))}
+        </div>
+      ) : null}
+      {accountInventoryLoading && accountInventoryRead === "stalled" ? (
+        <div data-testid="remote-account-inventory-stalled" className="space-y-1 px-2 py-1 text-sm text-chat-foreground">
+          <p role="status">Loading worktrees from your computers is taking longer than expected.</p>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={retryStalledAccountRead}
+              className="flex h-11 items-center rounded-lg px-3 text-sm font-medium hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              Retry
+            </button>
+            <button
+              type="button"
+              onClick={() => setMenuOpen(true)}
+              className="flex h-11 items-center rounded-lg px-3 text-sm font-medium hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              View connection details
+            </button>
+          </div>
         </div>
       ) : null}
       {accountDiscovery.error ? (
@@ -6795,6 +7167,19 @@ export const RemoteHostConnection: React.FC<{
     lan: "LAN",
     tailscale: "Tailscale",
   };
+  /* The route this page's traffic takes right now. A browser page served by the computer itself
+     has no route to name; a browser page through the relay is locked there. */
+  const routeViaRelay = Boolean(activeTunnelConnection) || Boolean(activeHost?.relayOrigin) || pageIsRelay;
+  const activeRouteKind: CandidateEndpointType | null = activeTunnelConnection
+    ? "relay"
+    : transport.type !== "relay"
+      ? transport.type
+      : routeViaRelay ? "relay" : null;
+  const activeRouteLabel = activeRouteKind === null
+    ? null
+    : directRuntime !== "native-mobile" && activeRouteKind === "relay"
+      ? "Relay (browser)"
+      : ROUTE_LABEL[activeRouteKind];
 
   const terminalTabs =
     effectiveModel.context.terminalTabs ?? model.context.terminalTabs ?? [];
@@ -7235,11 +7620,48 @@ export const RemoteHostConnection: React.FC<{
         />
       ) : null}
 
+      {token && !accountPreselection && (activeRouteLabel !== null || historySearchAvailable) ? (
+        <div data-testid="remote-route-row" className="mx-3 mt-1 flex min-h-8 items-center gap-2 text-xs text-chat-foreground-secondary">
+          {activeRouteLabel !== null ? (
+            <span
+              data-testid="remote-active-route"
+              data-route={activeRouteKind}
+              title={directRuntime === "native-mobile" ? undefined : "Browsers reach your computer only through the relay."}
+            >
+              {activeRouteLabel}
+            </span>
+          ) : null}
+          {directRuntime === "native-mobile" && !isAccountMode ? (
+            <select
+              aria-label="Connection route"
+              data-testid="remote-transport-preference"
+              value={transportPreference}
+              onChange={(event) => changeTransportPreference(event.target.value as TransportPreference)}
+              className="h-8 rounded border border-chat-border bg-chat-surface px-1 text-xs text-chat-foreground"
+            >
+              <option value="auto">Auto</option>
+              <option value="relay">Relay</option>
+              <option value="direct">Direct</option>
+            </select>
+          ) : null}
+          {historySearchAvailable ? (
+            <button
+              type="button"
+              data-testid="remote-open-history-search"
+              onClick={() => setSearchOpen(true)}
+              className="ml-auto flex h-8 items-center rounded px-2 font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              Search history
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
       {connectionStripModel && token ? (
         <div
           data-testid="remote-connection-strip"
           data-health={connectionHealth}
-          data-reason={tunnelResume === "failed" ? tunnelResumeFailure?.code ?? null : null}
+          data-reason={visibleFailure?.code ?? null}
           role="status"
           className="mx-3 mt-2 flex min-h-11 items-center gap-3 rounded-lg bg-chat-surface-raised px-3 py-2 text-sm text-chat-foreground"
         >
@@ -7258,6 +7680,20 @@ export const RemoteHostConnection: React.FC<{
               className="flex h-11 shrink-0 items-center rounded-lg px-3 text-sm font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             >
               {connectionStripModel.action.label}
+            </button>
+          ) : null}
+          {connectionStripModel.secondaryAction ? (
+            <button
+              type="button"
+              data-testid="remote-connection-secondary-action"
+              data-action={connectionStripModel.secondaryAction.kind}
+              onClick={() => {
+                const action = connectionStripModel.secondaryAction;
+                if (action) runConnectionStripAction(action);
+              }}
+              className="flex h-11 shrink-0 items-center rounded-lg px-3 text-sm font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              {connectionStripModel.secondaryAction.label}
             </button>
           ) : null}
         </div>
@@ -7692,6 +8128,16 @@ export const RemoteHostConnection: React.FC<{
       />
 
       <RemoteAppearanceSheet open={appearanceOpen} onOpenChange={setAppearanceOpen} />
+
+      <RemoteSearchSheet
+        open={searchOpen}
+        available={historySearchAvailable}
+        search={searchHistory}
+        onOpenHit={(hit) => {
+          if (openSearchHitSession(hit)) setPendingJumpMessageId(hit.messageId);
+        }}
+        onClose={() => setSearchOpen(false)}
+      />
 
       {token ? (
         <MobileSheet

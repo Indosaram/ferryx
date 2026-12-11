@@ -3,11 +3,17 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  ClipboardPaste,
   CornerDownLeft,
+  Delete,
+  GripVertical,
   Lock,
+  Maximize2,
+  Minimize2,
+  Move,
   SlidersHorizontal,
 } from "lucide-react";
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 
 export type DockModifierState = "off" | "oneshot" | "locked";
 
@@ -19,6 +25,36 @@ export const NO_DOCK_MODIFIERS: DockModifiers = { ctrl: "off", alt: "off", shift
 
 /** A second tap on a one-shot modifier within this window locks it. */
 export const MODIFIER_LOCK_WINDOW_MS = 350;
+/** Holding a modifier this long locks it without a second tap. */
+export const MODIFIER_LONG_PRESS_MS = 400;
+/** A held arrow or Backspace starts repeating after this delay, then every interval. */
+export const HOLD_REPEAT_INITIAL_DELAY_MS = 380;
+export const HOLD_REPEAT_INTERVAL_MS = 55;
+/** Trackpad drags shorter than the deadzone send nothing; past it, every step sends one arrow. */
+export const TRACKPAD_DEADZONE_PX = 14;
+export const TRACKPAD_STEP_PX = 18;
+
+type ArrowAction = "up" | "down" | "left" | "right";
+
+/**
+ * Arrow keys for a trackpad drag of (dx, dy) from its anchor: the dominant axis only, one key per
+ * whole step, nothing inside the deadzone. `consumedX`/`consumedY` is how far the anchor moves.
+ */
+export function trackpadSteps(
+  dx: number,
+  dy: number,
+): { readonly action: ArrowAction | null; readonly count: number; readonly consumedX: number; readonly consumedY: number } {
+  if (Math.max(Math.abs(dx), Math.abs(dy)) < TRACKPAD_DEADZONE_PX) {
+    return { action: null, count: 0, consumedX: 0, consumedY: 0 };
+  }
+  const horizontal = Math.abs(dx) >= Math.abs(dy);
+  const delta = horizontal ? dx : dy;
+  const count = Math.floor(Math.abs(delta) / TRACKPAD_STEP_PX);
+  if (count === 0) return { action: null, count: 0, consumedX: 0, consumedY: 0 };
+  const action: ArrowAction = horizontal ? (dx > 0 ? "right" : "left") : (dy > 0 ? "down" : "up");
+  const consumed = Math.sign(delta) * count * TRACKPAD_STEP_PX;
+  return { action, count, consumedX: horizontal ? consumed : 0, consumedY: horizontal ? 0 : consumed };
+}
 
 /** Advance one modifier through off -> one-shot -> (double tap) locked -> off. */
 export function nextModifierState(
@@ -87,12 +123,38 @@ type MobileKeyDockProps = {
   compact?: boolean;
   /** The soft keyboard already sits over the home indicator, so the bottom safe-area inset is dropped. */
   keyboardOpen?: boolean;
+  /** Receives clipboard text read on an explicit Paste tap; the Paste key is shown only with it. */
+  onPasteText?: (text: string) => void;
 };
 
 /** Keys that already carry their chord and ignore latched modifiers. */
-const FIXED_CHORD_ACTIONS = new Set(["ctrl-c", "ctrl-d", "ctrl-z"]);
+const FIXED_CHORD_ACTIONS = new Set([
+  "ctrl-c", "ctrl-d", "ctrl-z", "ctrl-a", "ctrl-e", "ctrl-r", "ctrl-l", "ctrl-k", "ctrl-w", "shift-tab",
+]);
+
+const CHORD_KEYS: ReadonlyArray<readonly [label: string, action: string]> = [
+  ["Ctrl+A", "ctrl-a"],
+  ["Ctrl+E", "ctrl-e"],
+  ["Ctrl+R", "ctrl-r"],
+  ["Ctrl+L", "ctrl-l"],
+  ["Ctrl+K", "ctrl-k"],
+  ["Ctrl+W", "ctrl-w"],
+  ["Shift+Tab", "shift-tab"],
+];
 
 const ARROW_ICON = "size-4";
+const MINI_DOCK_EDGE_GAP_PX = 8;
+
+type MiniDockPosition = { readonly side: "left" | "right"; readonly top: number };
+
+type ViewportBox = { readonly left: number; readonly top: number; readonly width: number; readonly height: number };
+
+function viewportBox(): ViewportBox {
+  const viewport = window.visualViewport;
+  return viewport
+    ? { left: viewport.offsetLeft, top: viewport.offsetTop, width: viewport.width, height: viewport.height }
+    : { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
+}
 
 export const MobileKeyDock: React.FC<MobileKeyDockProps> = ({
   onSendKey,
@@ -102,15 +164,54 @@ export const MobileKeyDock: React.FC<MobileKeyDockProps> = ({
   onInputModeChange,
   compact = false,
   keyboardOpen = false,
+  onPasteText,
 }) => {
   const [isExpanded, setIsExpanded] = useState(false);
+  const [trackpadOpen, setTrackpadOpen] = useState(false);
+  const [miniPosition, setMiniPosition] = useState<MiniDockPosition | null>(null);
   const [ownModifiers, setOwnModifiers] = useState<DockModifiers>(NO_DOCK_MODIFIERS);
   const lastTapRef = useRef<Record<DockModifierName, number>>({ ctrl: 0, alt: 0, shift: 0 });
   const modifiers = controlledModifiers ?? ownModifiers;
+  // Repeat and long-press timers fire after the render that armed them, so they read the latest
+  // modifiers and callbacks through refs rather than a stale closure.
+  const modifiersRef = useRef(modifiers);
+  modifiersRef.current = modifiers;
+  const onSendKeyRef = useRef(onSendKey);
+  onSendKeyRef.current = onSendKey;
+  const onModifiersChangeRef = useRef(onModifiersChange);
+  onModifiersChangeRef.current = onModifiersChange;
+  const controlledRef = useRef(controlledModifiers !== undefined);
+  controlledRef.current = controlledModifiers !== undefined;
+
+  const repeatDelayRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const repeatIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const longPressRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const longPressFiredRef = useRef(false);
+  const trackpadAnchorRef = useRef<{ x: number; y: number } | null>(null);
+  const miniDragRef = useRef<{ startY: number; startTop: number; lastX: number } | null>(null);
+  const miniDockRef = useRef<HTMLDivElement | null>(null);
+
+  const stopGestureTimers = useCallback(() => {
+    if (repeatDelayRef.current !== null) clearTimeout(repeatDelayRef.current);
+    if (repeatIntervalRef.current !== null) clearInterval(repeatIntervalRef.current);
+    if (longPressRef.current !== null) clearTimeout(longPressRef.current);
+    repeatDelayRef.current = null;
+    repeatIntervalRef.current = null;
+    longPressRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    window.addEventListener("blur", stopGestureTimers);
+    return () => {
+      window.removeEventListener("blur", stopGestureTimers);
+      stopGestureTimers();
+    };
+  }, [stopGestureTimers]);
 
   const updateModifiers = (next: DockModifiers) => {
-    if (controlledModifiers === undefined) setOwnModifiers(next);
-    onModifiersChange?.(next);
+    modifiersRef.current = next;
+    if (!controlledRef.current) setOwnModifiers(next);
+    onModifiersChangeRef.current?.(next);
   };
 
   const vibrate = () => {
@@ -124,25 +225,172 @@ export const MobileKeyDock: React.FC<MobileKeyDockProps> = ({
   };
 
   const toggleModifier = (name: DockModifierName) => {
+    if (longPressFiredRef.current) {
+      // The click that ends a long press must not undo the lock it just set.
+      longPressFiredRef.current = false;
+      return;
+    }
     vibrate();
     const now = Date.now();
     const sinceLastTap = now - lastTapRef.current[name];
     lastTapRef.current[name] = now;
-    updateModifiers({ ...modifiers, [name]: nextModifierState(modifiers[name], sinceLastTap) });
+    const current = modifiersRef.current;
+    updateModifiers({ ...current, [name]: nextModifierState(current[name], sinceLastTap) });
+  };
+
+  const startModifierLongPress = (name: DockModifierName) => {
+    stopGestureTimers();
+    longPressFiredRef.current = false;
+    longPressRef.current = setTimeout(() => {
+      longPressRef.current = null;
+      longPressFiredRef.current = true;
+      lastTapRef.current[name] = 0;
+      vibrate();
+      updateModifiers({ ...modifiersRef.current, [name]: "locked" });
+    }, MODIFIER_LONG_PRESS_MS);
   };
 
   const triggerKey = (action: string) => {
     vibrate();
     if (FIXED_CHORD_ACTIONS.has(action)) {
-      onSendKey(action);
+      onSendKeyRef.current(action);
       return;
     }
-    const prefix = modifierPrefix(modifiers);
-    if (prefix.length > 0) updateModifiers(releaseOneShotModifiers(modifiers));
-    onSendKey(`${prefix}${action}`);
+    const current = modifiersRef.current;
+    const prefix = modifierPrefix(current);
+    if (prefix.length > 0) updateModifiers(releaseOneShotModifiers(current));
+    onSendKeyRef.current(`${prefix}${action}`);
   };
 
+  /** The first key goes out on press; holding repeats it until any release signal. */
+  const startRepeat = (action: string) => {
+    stopGestureTimers();
+    triggerKey(action);
+    repeatDelayRef.current = setTimeout(() => {
+      repeatDelayRef.current = null;
+      repeatIntervalRef.current = setInterval(() => triggerKey(action), HOLD_REPEAT_INTERVAL_MS);
+    }, HOLD_REPEAT_INITIAL_DELAY_MS);
+  };
+
+  const paste = () => {
+    if (!onPasteText) return;
+    const read = navigator.clipboard?.readText?.bind(navigator.clipboard);
+    if (!read) return;
+    vibrate();
+    read().then(
+      (text) => { if (text.length > 0) onPasteText(text); },
+      () => undefined,
+    );
+  };
+
+  const handleTrackpadMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    const anchor = trackpadAnchorRef.current;
+    if (!anchor) return;
+    const step = trackpadSteps(event.clientX - anchor.x, event.clientY - anchor.y);
+    if (step.action === null) return;
+    trackpadAnchorRef.current = { x: anchor.x + step.consumedX, y: anchor.y + step.consumedY };
+    for (let index = 0; index < step.count; index += 1) triggerKey(step.action);
+  };
+
+  const enterMiniDock = () => {
+    stopGestureTimers();
+    const box = viewportBox();
+    setMiniPosition({ side: "right", top: Math.round(box.top + box.height / 2) });
+  };
+
+  const exitMiniDock = () => {
+    stopGestureTimers();
+    miniDragRef.current = null;
+    setMiniPosition(null);
+  };
+
+  const handleMiniDragMove = (event: React.PointerEvent<HTMLElement>) => {
+    const drag = miniDragRef.current;
+    if (!drag) return;
+    drag.lastX = event.clientX;
+    const box = viewportBox();
+    const height = miniDockRef.current?.getBoundingClientRect().height ?? 0;
+    const minTop = box.top + MINI_DOCK_EDGE_GAP_PX;
+    const maxTop = Math.max(minTop, box.top + box.height - height - MINI_DOCK_EDGE_GAP_PX);
+    const top = Math.min(maxTop, Math.max(minTop, drag.startTop + event.clientY - drag.startY));
+    setMiniPosition((current) => (current ? { ...current, top } : current));
+  };
+
+  const endMiniDrag = () => {
+    const drag = miniDragRef.current;
+    miniDragRef.current = null;
+    if (!drag) return;
+    const box = viewportBox();
+    const side = drag.lastX < box.left + box.width / 2 ? "left" : "right";
+    setMiniPosition((current) => (current ? { ...current, side } : current));
+  };
+
+  if (miniPosition !== null) {
+    return (
+      <div
+        ref={miniDockRef}
+        data-testid="mobile-key-dock-mini"
+        data-side={miniPosition.side}
+        className="fixed z-40 flex select-none touch-none flex-col gap-1 rounded-lg border border-chat-border bg-chat-surface p-1 shadow-lg"
+        style={miniPosition.side === "left"
+          ? { top: miniPosition.top, left: MINI_DOCK_EDGE_GAP_PX }
+          : { top: miniPosition.top, right: MINI_DOCK_EDGE_GAP_PX }}
+      >
+        <button
+          type="button"
+          data-testid="mobile-key-dock-mini-handle"
+          aria-label="Move key dock"
+          title="Drag to move"
+          className="flex h-6 items-center justify-center rounded text-chat-foreground-secondary"
+          onPointerDown={(event) => {
+            event.preventDefault();
+            (event.currentTarget as Element).setPointerCapture?.(event.pointerId);
+            miniDragRef.current = { startY: event.clientY, startTop: miniPosition.top, lastX: event.clientX };
+          }}
+          onPointerMove={handleMiniDragMove}
+          onPointerUp={endMiniDrag}
+          onPointerCancel={endMiniDrag}
+          onLostPointerCapture={endMiniDrag}
+        >
+          <GripVertical className="size-4" aria-hidden="true" />
+        </button>
+        <KeyButton label="Esc" onClick={() => triggerKey("esc")} />
+        <ModifierButton
+          label="Ctrl"
+          state={modifiers.ctrl}
+          onClick={() => toggleModifier("ctrl")}
+          onPress={() => startModifierLongPress("ctrl")}
+          onRelease={stopGestureTimers}
+        />
+        <KeyButton
+          icon={<CornerDownLeft className={ARROW_ICON} aria-hidden="true" />}
+          ariaLabel="Enter"
+          title="Enter"
+          onClick={() => triggerKey("enter")}
+        />
+        <KeyButton
+          icon={<Maximize2 className={ARROW_ICON} aria-hidden="true" />}
+          ariaLabel="Expand key dock"
+          title="Expand key dock"
+          onClick={exitMiniDock}
+        />
+      </div>
+    );
+  }
+
   const showNavigationRow = !compact || isExpanded;
+  const repeatKey = (action: string, ariaLabel: string, icon: React.ReactNode) => (
+    <KeyButton
+      icon={icon}
+      ariaLabel={ariaLabel}
+      onClick={(event) => {
+        // A pointer press already sent the key; only keyboard activation (detail 0) sends here.
+        if (event.detail === 0) triggerKey(action);
+      }}
+      onPress={() => startRepeat(action)}
+      onRelease={stopGestureTimers}
+    />
+  );
 
   return (
     <div
@@ -165,15 +413,74 @@ export const MobileKeyDock: React.FC<MobileKeyDockProps> = ({
           <KeyButton label="End" onClick={() => triggerKey("end")} />
           <KeyButton label="Ctrl-Z" onClick={() => triggerKey("ctrl-z")} />
           <KeyButton label="Ctrl-D" onClick={() => triggerKey("ctrl-d")} />
+          {CHORD_KEYS.map(([label, action]) => (
+            <KeyButton key={action} label={label} onClick={() => triggerKey(action)} />
+          ))}
+          {onPasteText ? (
+            <KeyButton
+              icon={<ClipboardPaste className={ARROW_ICON} aria-hidden="true" />}
+              ariaLabel="Paste"
+              title="Paste"
+              onClick={paste}
+            />
+          ) : null}
+          <KeyButton
+            icon={<Move className={ARROW_ICON} aria-hidden="true" />}
+            ariaLabel="Arrow pad"
+            title="Arrow pad"
+            active={trackpadOpen}
+            pressed={trackpadOpen}
+            onClick={() => setTrackpadOpen(!trackpadOpen)}
+          />
+          <KeyButton
+            icon={<Minimize2 className={ARROW_ICON} aria-hidden="true" />}
+            ariaLabel="Mini dock"
+            title="Shrink to a floating mini dock"
+            onClick={enterMiniDock}
+          />
         </div>
       )}
+
+      {isExpanded && trackpadOpen ? (
+        <div className="grid grid-cols-[auto_1fr] gap-2 px-2 pt-2">
+          <div className="grid grid-cols-3 gap-1" aria-label="Arrow keys">
+            <span aria-hidden="true" />
+            {repeatKey("up", "Pad up", <ArrowUp className={ARROW_ICON} aria-hidden="true" />)}
+            <span aria-hidden="true" />
+            {repeatKey("left", "Pad left", <ArrowLeft className={ARROW_ICON} aria-hidden="true" />)}
+            {repeatKey("down", "Pad down", <ArrowDown className={ARROW_ICON} aria-hidden="true" />)}
+            {repeatKey("right", "Pad right", <ArrowRight className={ARROW_ICON} aria-hidden="true" />)}
+          </div>
+          <div
+            data-testid="mobile-key-dock-trackpad"
+            aria-label="Arrow trackpad: drag to move the cursor"
+            className="min-h-24 touch-none rounded border border-dashed border-chat-border bg-chat-surface-raised"
+            onPointerDown={(event) => {
+              event.preventDefault();
+              (event.currentTarget as Element).setPointerCapture?.(event.pointerId);
+              trackpadAnchorRef.current = { x: event.clientX, y: event.clientY };
+            }}
+            onPointerMove={handleTrackpadMove}
+            onPointerUp={() => { trackpadAnchorRef.current = null; }}
+            onPointerCancel={() => { trackpadAnchorRef.current = null; }}
+            onLostPointerCapture={() => { trackpadAnchorRef.current = null; }}
+          />
+        </div>
+      ) : null}
 
       <div className="grid grid-cols-[repeat(auto-fill,minmax(2.75rem,1fr))] gap-1 px-2 pt-1.5">
         <KeyButton label="Esc" onClick={() => triggerKey("esc")} />
         <KeyButton label="Tab" onClick={() => triggerKey("tab")} />
-        <ModifierButton label="Ctrl" state={modifiers.ctrl} onClick={() => toggleModifier("ctrl")} />
-        <ModifierButton label="Alt" state={modifiers.alt} onClick={() => toggleModifier("alt")} />
-        <ModifierButton label="Shift" state={modifiers.shift} onClick={() => toggleModifier("shift")} />
+        {(["ctrl", "alt", "shift"] as const).map((name) => (
+          <ModifierButton
+            key={name}
+            label={name === "ctrl" ? "Ctrl" : name === "alt" ? "Alt" : "Shift"}
+            state={modifiers[name]}
+            onClick={() => toggleModifier(name)}
+            onPress={() => startModifierLongPress(name)}
+            onRelease={stopGestureTimers}
+          />
+        ))}
         <KeyButton label="Ctrl-C" onClick={() => triggerKey("ctrl-c")} className="font-bold text-chat-danger" />
         <KeyButton
           icon={<SlidersHorizontal className="size-4" aria-hidden="true" />}
@@ -200,10 +507,11 @@ export const MobileKeyDock: React.FC<MobileKeyDockProps> = ({
 
       {showNavigationRow ? (
         <div data-testid="mobile-key-dock-navigation" className="grid grid-cols-[repeat(auto-fill,minmax(2.75rem,1fr))] gap-1 px-2 pt-1">
-          <KeyButton icon={<ArrowLeft className={ARROW_ICON} aria-hidden="true" />} ariaLabel="Left" onClick={() => triggerKey("left")} />
-          <KeyButton icon={<ArrowUp className={ARROW_ICON} aria-hidden="true" />} ariaLabel="Up" onClick={() => triggerKey("up")} />
-          <KeyButton icon={<ArrowDown className={ARROW_ICON} aria-hidden="true" />} ariaLabel="Down" onClick={() => triggerKey("down")} />
-          <KeyButton icon={<ArrowRight className={ARROW_ICON} aria-hidden="true" />} ariaLabel="Right" onClick={() => triggerKey("right")} />
+          {repeatKey("left", "Left", <ArrowLeft className={ARROW_ICON} aria-hidden="true" />)}
+          {repeatKey("up", "Up", <ArrowUp className={ARROW_ICON} aria-hidden="true" />)}
+          {repeatKey("down", "Down", <ArrowDown className={ARROW_ICON} aria-hidden="true" />)}
+          {repeatKey("right", "Right", <ArrowRight className={ARROW_ICON} aria-hidden="true" />)}
+          {repeatKey("backspace", "Backspace", <Delete className={ARROW_ICON} aria-hidden="true" />)}
           <KeyButton
             icon={<CornerDownLeft className={ARROW_ICON} aria-hidden="true" />}
             ariaLabel="Enter"
@@ -222,10 +530,14 @@ function ModifierButton({
   label,
   state,
   onClick,
+  onPress,
+  onRelease,
 }: {
   label: string;
   state: DockModifierState;
   onClick: () => void;
+  onPress?: () => void;
+  onRelease?: () => void;
 }) {
   return (
     <KeyButton
@@ -234,7 +546,9 @@ function ModifierButton({
       pressed={state !== "off"}
       dataState={state}
       onClick={onClick}
-      title={state === "locked" ? `${label} locked` : state === "oneshot" ? `${label} for the next key` : undefined}
+      onPress={onPress}
+      onRelease={onRelease}
+      title={state === "locked" ? `${label} locked` : state === "oneshot" ? `${label} for the next key` : "Tap for the next key, double-tap or hold to lock"}
       className="font-semibold"
       indicator={
         state === "locked" ? (
@@ -252,6 +566,8 @@ function KeyButton({
   icon,
   active,
   onClick,
+  onPress,
+  onRelease,
   className = "",
   title,
   ariaLabel,
@@ -263,7 +579,11 @@ function KeyButton({
   label?: string;
   icon?: React.ReactNode;
   active?: boolean;
-  onClick: () => void;
+  onClick: (event: React.MouseEvent<HTMLButtonElement>) => void;
+  /** Pointer press, for hold-to-repeat and long-press; focus stays where it was either way. */
+  onPress?: () => void;
+  /** Every way a press can end, so no repeat or long-press timer outlives the finger. */
+  onRelease?: () => void;
   className?: string;
   title?: string;
   ariaLabel?: string;
@@ -278,7 +598,13 @@ function KeyButton({
       onClick={onClick}
       onPointerDown={(e) => {
         e.preventDefault();
+        onPress?.();
       }}
+      onPointerUp={onRelease}
+      onPointerCancel={onRelease}
+      onPointerLeave={onRelease}
+      onLostPointerCapture={onRelease}
+      onBlur={onRelease}
       title={title}
       aria-label={ariaLabel}
       aria-pressed={pressed}

@@ -54,6 +54,8 @@ pub mod qa_producers;
 #[cfg(feature = "local-split-qa")]
 pub mod qa_build_salt;
 pub mod resource_usage;
+// Heavy/quiet workload windows: the daemon semaphore behind `ferryx-cli run --window`.
+pub mod workload_window;
 // The production daemon rollback: the plan's rule that a build without keeper support cannot become
 // the running daemon while any keeper-owned session lives, refusing with the typed count, plus the
 // plist-only switch that a successful rollback performs. `service rollback` reaches this, and nothing

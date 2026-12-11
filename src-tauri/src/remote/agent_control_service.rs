@@ -1157,6 +1157,10 @@ async fn dispatch_with_runtime(
         AgentControlOp::Triage(payload) => team_triage(state, payload).await,
         AgentControlOp::ScheduledSend(payload) => team_scheduled_send(state, payload, None).await,
         AgentControlOp::ClearUnknownDraft(payload) => team_clear_unknown_draft(state, payload).await,
+        // A read of this machine's resource pressure for lane placement; changes nothing.
+        AgentControlOp::HostResources(_) => crate::remote::resources_api::host_resources()
+            .await
+            .map_err(|error| reference_chat_scope(ScopeErrorCode::Unsupported, error.message)),
     }
 }
 

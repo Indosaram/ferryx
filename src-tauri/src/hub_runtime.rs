@@ -69,7 +69,18 @@ pub fn to_agent_control_op(op: &AgentOp) -> Result<AgentControlOp, String> {
             timeout_ms: *timeout_ms,
         },
         AgentOp::Events { instance, after } => AgentControlOp::Events { instance: instance.clone(), after: *after },
+        // A read; its request id only correlates the reply, so a fresh one is minted.
+        AgentOp::HostResources => AgentControlOp::HostResources(crate::agent_control::HostResourcesPayload {
+            request_id: uuid::Uuid::new_v4().to_string(),
+        }),
     })
+}
+
+/// The lane admission gate's reading of this machine: the daemon's shared resource sampler,
+/// host-wide, in the shape placement scores. Blocking; `None` only if the shape cannot parse.
+fn hub_resource_sample() -> Option<ferryx_hub::lanes::placement::ResourceSample> {
+    let snapshot = crate::remote::resources_api::sample_host_blocking();
+    serde_json::from_value(crate::remote::resources_api::placement_value(snapshot)).ok()
 }
 
 /// Text lines from a ferryx transcript parser. Callers that only have a screen use the
@@ -2134,6 +2145,8 @@ async fn start_generation(
     launch: &HubLaunch,
 ) -> Result<bool, HubStartError> {
     let lease = lease_gate();
+    // The admission gate reads this daemon's sampler instead of its own `/proc` probes.
+    ferryx_hub::lanes::guard::install_resource_source(Box::new(hub_resource_sample));
     gated_start(running, &launch.hub.pool, lease.as_deref(), || open_generation(launch)).await
 }
 
@@ -8557,6 +8570,25 @@ mod tests {
         assert!(claude.is_empty());
         let codex = history_lines("codex", "");
         assert!(codex.is_empty());
+    }
+
+    #[test]
+    fn a_host_resources_op_maps_to_the_daemon_read_with_a_fresh_request_id() {
+        let first = to_agent_control_op(&AgentOp::HostResources).unwrap();
+        let second = to_agent_control_op(&AgentOp::HostResources).unwrap();
+        let (AgentControlOp::HostResources(first), AgentControlOp::HostResources(second)) = (first, second) else {
+            panic!("expected host resource reads");
+        };
+        assert!(!first.request_id.is_empty());
+        assert_ne!(first.request_id, second.request_id);
+    }
+
+    #[test]
+    fn the_hub_admission_reading_parses_into_a_placement_sample() {
+        let sample = hub_resource_sample().expect("the shared sampler's shape parses");
+        assert!(sample.cpu_count >= 1);
+        assert!(sample.sampled_at_ms > 0);
+        assert!(sample.held_cores >= 0.0);
     }
 
     #[test]

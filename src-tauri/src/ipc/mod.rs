@@ -131,6 +131,7 @@ pub mod worktree;
 pub mod worktree_disk;
 #[cfg(all(test, feature = "desktop"))]
 mod worktree_disk_tests;
+pub mod worktree_custody;
 
 pub(crate) async fn run_blocking<T, F>(operation: F) -> Result<T, error::IpcError>
 where

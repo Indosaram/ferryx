@@ -17,6 +17,7 @@ import { MachinePlatformMark } from "../components/sidebar/MachinePlatformMark";
 import { cn } from "../lib/cn";
 import { openExternalUrl } from "../lib/browserTauri";
 import { userFacingError } from "./userFacingError";
+import { useBoundedRead } from "./useBoundedRead";
 import type { RemoteSidebarSection } from "./useRemoteSidebarModel";
 
 export const REMOTE_COLLAPSED_KEY_PREFIX = "ferryx.remote.sidebarCollapsed.";
@@ -80,6 +81,8 @@ export type RemoteSidebarProps = {
   readonly pending: RemoteSidebarPending | null;
   readonly onSelect: (target: RemoteSidebarTarget) => void;
   readonly onRetrySection?: (machineId: string) => void;
+  /** Opens the connection details for a machine whose read stalled. */
+  readonly onViewConnectionDetails?: (machineId: string) => void;
   readonly onSelectedMachineChange?: (machineId: string | "all") => void;
   readonly view: SidebarViewId;
   readonly onViewChange?: (view: SidebarViewId) => void;
@@ -98,7 +101,27 @@ function isPendingRow(pending: RemoteSidebarPending | null, machineId: string, n
 function SectionState({ section, sidebar }: { readonly section: RemoteSidebarSection; readonly sidebar: RemoteSidebarProps }) {
   const touch = sidebar.density === "touch";
   const classes = cn("px-3 py-2 text-muted-foreground", touch ? "text-sm" : "text-[11px]");
-  if (section.state === "loading") {
+  const loading = section.state === "loading";
+  const read = useBoundedRead(loading ? `sidebar.section:${section.machineId}` : null, !loading);
+  const actionClasses = cn("rounded px-2 underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring", touch ? "min-h-11" : "min-h-6");
+  if (read === "stalled") {
+    return (
+      <div data-testid="remote-sidebar-section-stalled" className={classes}>
+        <p role="status">Loading worktrees is taking longer than expected.</p>
+        {sidebar.onRetrySection ? (
+          <button type="button" onClick={() => sidebar.onRetrySection?.(section.machineId)} className={actionClasses}>
+            Retry
+          </button>
+        ) : null}
+        {sidebar.onViewConnectionDetails ? (
+          <button type="button" onClick={() => sidebar.onViewConnectionDetails?.(section.machineId)} className={actionClasses}>
+            View connection details
+          </button>
+        ) : null}
+      </div>
+    );
+  }
+  if (loading) {
     return <p role="status" className={classes}>Loading worktrees…</p>;
   }
   if (!section.error && section.state !== "offline" && section.state !== "error") return null;
@@ -111,7 +134,7 @@ function SectionState({ section, sidebar }: { readonly section: RemoteSidebarSec
     <div className={classes}>
       <p role="status">{section.model ? `${text} Showing the last list.` : text}</p>
       {sidebar.onRetrySection && (section.state === "error" || section.state === "offline") ? (
-        <button type="button" onClick={() => sidebar.onRetrySection?.(section.machineId)} className={cn("rounded px-2 underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring", touch ? "min-h-11" : "min-h-6")}>
+        <button type="button" onClick={() => sidebar.onRetrySection?.(section.machineId)} className={actionClasses}>
           Retry
         </button>
       ) : null}

@@ -107,15 +107,18 @@ fn snapshot_from_fields(platform: RemotePlatform, fields: &[&str]) -> HostResour
     }
     unavailable.push("cpuUtilization".to_string());
     unavailable.push("uptimeSeconds".to_string());
+    unavailable.push("memory_pressure".to_string());
 
     HostResourceSnapshot {
         sampled_at_ms: now_millis(),
         platform: platform_name(platform).to_string(),
         cpu_count: cpu_count.unwrap_or(0),
         cpu_utilization: None,
+        cpu_idle_ratio: None,
         load_average_1m,
         memory_total_bytes,
         memory_used_bytes,
+        memory_pressure: None,
         swap_total_bytes,
         swap_used_bytes,
         uptime_seconds: None,

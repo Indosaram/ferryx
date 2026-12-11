@@ -1,16 +1,24 @@
-// Decision deep links. A decision push opens `/?panel=decision&session=<sessionRef>` (see
-// ferryx-hub supervisor::push_policy::decision_deep_link). The service worker either opens a
-// window on that URL or, when a window is already open, posts `ferryx:open-url` to it. Both
-// land here: the link becomes one `DecisionFocus` that navigation consumes exactly once.
+// Decision and session deep links. A decision push opens `/?panel=decision&session=<sessionRef>`
+// and a finished/error push `/?panel=session&session=<sessionRef>` (see ferryx-hub
+// supervisor::push_policy::{decision_deep_link, session_deep_link} and the APNs payload, which
+// carries the same link). The service worker either opens a window on that URL or, when a window
+// is already open, posts `ferryx:open-url` to it; the native iOS/Android shell forwards a tapped
+// notification as a `ferryx:native-open-url` window event (and queues cold-launch links in
+// `window.__ferryxPendingOpenUrls`). All of them land here: the link becomes one `DecisionFocus`
+// that navigation consumes exactly once, after the exact row is on screen.
 //
 // Wrong-session routing is the failure this module exists to prevent:
-//  - a link that is not for this origin, not the decision panel, or malformed never routes;
+//  - a link that is not for this origin, not a decision/session panel, or malformed never routes;
 //  - a `session` that is not a `<hostId>:<backendSessionId>` ref opens the panel alone, it never
 //    guesses a card;
 //  - the newest link wins, and a focus no card claims is dropped after a while, so a card that
 //    appears later does not steal focus from where the person has since gone;
 //  - the link is stripped from the address bar once read, so a reload does not replay it.
+// Notifications delivered before the canonical links shipped carry `/#/supervisor?session=<ref>`;
+// that legacy form is still read during a rolling upgrade.
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+
+import type { DeepLinkPanel } from "../lib/scopedContracts";
 
 /** Where the panel focuses: one card, or just the panel when no valid session is named. */
 export type DecisionFocus = {
@@ -18,9 +26,18 @@ export type DecisionFocus = {
   readonly sessionRef: string | null;
   /** Bumps per link, so the same card tapped twice focuses twice. */
   readonly seq: number;
+  /** Which panel the link opens; absent means `decision`. */
+  readonly panel?: DeepLinkPanel;
 };
 
-export type DecisionLinkTarget = { readonly sessionRef: string | null };
+export type DecisionLinkTarget = { readonly sessionRef: string | null; readonly panel?: DeepLinkPanel };
+
+/** The window event the native shell dispatches for a tapped notification (`detail.url`). */
+export const NATIVE_OPEN_URL_EVENT = "ferryx:native-open-url";
+/** Where the native shell queues links tapped before the page listened (cold launch). */
+export const NATIVE_PENDING_OPEN_URLS_KEY = "__ferryxPendingOpenUrls";
+/** The service-worker message for an alert that arrived while this page was in front. */
+export const FOREGROUND_ALERT_MESSAGE = "ferryx:alert-chip";
 
 /** How long an unclaimed focus stays before it is dropped. */
 export const DECISION_FOCUS_TTL_MS = 10_000;
@@ -36,7 +53,8 @@ export function backendSessionId(sessionRef: string): string | null {
   return isSessionRef(sessionRef) ? sessionRef.slice(sessionRef.indexOf(":") + 1) : null;
 }
 
-/** Reads a decision deep link. Null for anything that is not one for `origin`. */
+/** Reads a decision or session deep link (or the legacy `/#/supervisor?session=` form). Null for
+ * anything that is not one for `origin`. */
 export function parseDecisionLink(raw: string, origin: string = window.location.origin): DecisionLinkTarget | null {
   let url: URL;
   try {
@@ -44,9 +62,23 @@ export function parseDecisionLink(raw: string, origin: string = window.location.
   } catch {
     return null;
   }
-  if (url.origin !== origin || url.searchParams.get("panel") !== "decision") return null;
-  const session = url.searchParams.get("session");
-  return { sessionRef: session !== null && isSessionRef(session) ? session : null };
+  if (url.origin !== origin) return null;
+  const panel = url.searchParams.get("panel");
+  if (panel === "decision" || panel === "session") {
+    const session = url.searchParams.get("session");
+    return { sessionRef: session !== null && isSessionRef(session) ? session : null, panel };
+  }
+  const legacy = legacySupervisorSession(url.hash);
+  if (legacy === undefined) return null;
+  return { sessionRef: legacy !== null && isSessionRef(legacy) ? legacy : null, panel: "decision" };
+}
+
+/** The `session` of a legacy `#/supervisor?session=` hash: undefined when the hash is not that
+ * route, null when it names no session. */
+function legacySupervisorSession(hash: string): string | null | undefined {
+  if (hash !== "#/supervisor" && !hash.startsWith("#/supervisor?")) return undefined;
+  const query = hash.indexOf("?");
+  return query < 0 ? null : new URLSearchParams(hash.slice(query + 1)).get("session");
 }
 
 /** `search` without the decision-link parameters, other parameters kept. */
@@ -85,10 +117,10 @@ export function useDecisionDeepLink(
   const seqRef = useRef(0);
   // Read without side effects: a strict-mode double render must see the same link twice.
   const [focus, setFocus] = useState<DecisionFocus | null>(() => {
-    const target = parseDecisionLink(window.location.pathname + window.location.search);
+    const target = parseDecisionLink(window.location.pathname + window.location.search + window.location.hash);
     if (!target) return null;
     seqRef.current = 1;
-    return { sessionRef: target.sessionRef, seq: 1 };
+    return { sessionRef: target.sessionRef, seq: 1, panel: target.panel };
   });
   const onLinkRef = useRef(onLink);
   onLinkRef.current = onLink;
@@ -97,29 +129,42 @@ export function useDecisionDeepLink(
 
   // Strip the link from the address bar once read, so a reload does not replay it.
   useEffect(() => {
-    if (!parseDecisionLink(window.location.pathname + window.location.search)) return;
-    window.history.replaceState(
-      window.history.state,
-      "",
-      window.location.pathname + withoutDecisionParams(window.location.search) + window.location.hash,
-    );
+    const { pathname, search, hash } = window.location;
+    if (!parseDecisionLink(pathname + search + hash)) return;
+    const keptHash = legacySupervisorSession(hash) === undefined ? hash : "";
+    window.history.replaceState(window.history.state, "", pathname + withoutDecisionParams(search) + keptHash);
   }, []);
 
   useEffect(() => {
-    const worker = navigator.serviceWorker;
-    if (!worker) return;
-    const onMessage = (event: MessageEvent) => {
-      const data = event.data as { type?: unknown; url?: unknown } | null;
-      if (data?.type !== "ferryx:open-url" || typeof data.url !== "string") return;
-      const target = parseDecisionLink(data.url);
+    const follow = (url: unknown) => {
+      if (typeof url !== "string") return;
+      const target = parseDecisionLink(url);
       if (!target) return;
       seqRef.current += 1;
-      const next = { sessionRef: target.sessionRef, seq: seqRef.current };
+      const next = { sessionRef: target.sessionRef, seq: seqRef.current, panel: target.panel };
       setFocus(next);
       onLinkRef.current?.(next);
     };
-    worker.addEventListener("message", onMessage);
-    return () => worker.removeEventListener("message", onMessage);
+    const worker = navigator.serviceWorker;
+    const onMessage = (event: MessageEvent) => {
+      const data = event.data as { type?: unknown; url?: unknown } | null;
+      if (data?.type === "ferryx:open-url") follow(data.url);
+    };
+    const onNative = (event: Event) => follow((event as CustomEvent<{ url?: unknown } | null>).detail?.url);
+    worker?.addEventListener("message", onMessage);
+    // Listen before draining the native cold-launch queue, so a link forwarded in between is
+    // neither lost nor read twice.
+    window.addEventListener(NATIVE_OPEN_URL_EVENT, onNative);
+    const host = window as unknown as Record<string, unknown>;
+    const pending = host[NATIVE_PENDING_OPEN_URLS_KEY];
+    if (Array.isArray(pending)) {
+      host[NATIVE_PENDING_OPEN_URLS_KEY] = [];
+      for (const url of pending) follow(url);
+    }
+    return () => {
+      worker?.removeEventListener("message", onMessage);
+      window.removeEventListener(NATIVE_OPEN_URL_EVENT, onNative);
+    };
   }, []);
 
   // The link this page opened on is reported once, at mount. Mount-only on purpose: an effect
@@ -157,19 +202,90 @@ export function decisionForFocus(focus: DecisionFocus | null, cardRefs: readonly
   return cardRefs.includes(focus.sessionRef) ? focus.sessionRef : null;
 }
 
+/** `rows` with the row a focus targets moved first: the targeted row bypasses hold ordering, so
+ * the link lands on it even while the panel holds its order. Otherwise unchanged. */
+export function withFocusedRowFirst<T extends { readonly sessionRef: string }>(rows: readonly T[], sessionRef: string | null): T[] {
+  const at = sessionRef === null ? -1 : rows.findIndex((row) => row.sessionRef === sessionRef);
+  if (at <= 0) return [...rows];
+  return [rows[at], ...rows.slice(0, at), ...rows.slice(at + 1)];
+}
+
+/** Whether the row for `sessionRef` is in the DOM (`data-session-ref`), compared exactly. */
+export function isSessionRefRendered(sessionRef: string, root: ParentNode = document): boolean {
+  for (const element of Array.from(root.querySelectorAll("[data-session-ref]"))) {
+    if (element.getAttribute("data-session-ref") === sessionRef) return true;
+  }
+  return false;
+}
+
+export type FocusedDecisionOptions = {
+  /** Spend the focus only once a `[data-session-ref]` element for the target is rendered. */
+  readonly requireRendered?: boolean;
+  readonly root?: ParentNode;
+};
+
 /**
  * For the panel's decision list: the sessionRef of the card to bring into view, once its card is
- * on the panel. `done` spends the focus after the card was scrolled to and highlighted. A link
- * that names no session is spent as soon as the panel shows.
+ * on the panel. `done` spends the focus after the card was scrolled to and highlighted; it never
+ * spends it while the card is gone from the list (or, with `requireRendered`, not in the DOM), and
+ * says whether it did. A link that names no session is spent as soon as the panel shows.
  */
-export function useFocusedDecision(cardRefs: readonly string[]): { sessionRef: string; done: () => void } | null {
+export function useFocusedDecision(
+  cardRefs: readonly string[],
+  options: FocusedDecisionOptions = {},
+): { sessionRef: string; done: () => boolean } | null {
   const { focus, acknowledge } = useDecisionFocus();
   const target = decisionForFocus(focus, cardRefs);
   const panelOnly = focus !== null && focus.sessionRef === null;
   const seq = focus?.seq;
+  const latestRefs = useRef(cardRefs);
+  latestRefs.current = cardRefs;
+  const { requireRendered = false, root } = options;
   useEffect(() => {
     if (panelOnly && seq !== undefined) acknowledge(seq);
   }, [panelOnly, seq, acknowledge]);
   if (!focus || target === null) return null;
-  return { sessionRef: target, done: () => acknowledge(focus.seq) };
+  return {
+    sessionRef: target,
+    done: () => {
+      if (!latestRefs.current.includes(target)) return false;
+      if (requireRendered && !isSessionRefRendered(target, root)) return false;
+      acknowledge(focus.seq);
+      return true;
+    },
+  };
+}
+
+/** An alert the service worker showed in-app instead of as an OS notification. */
+export type ForegroundAlert = {
+  readonly title: string;
+  readonly body: string;
+  readonly state: string;
+  readonly url: string | null;
+};
+
+/** Reads a `ferryx:alert-chip` message; null for anything else. */
+export function parseForegroundAlert(data: unknown): ForegroundAlert | null {
+  if (!data || typeof data !== "object") return null;
+  const message = data as Record<string, unknown>;
+  if (message.type !== FOREGROUND_ALERT_MESSAGE) return null;
+  const text = (value: unknown) => (typeof value === "string" ? value : "");
+  const url = typeof message.url === "string" && parseDecisionLink(message.url) ? message.url : null;
+  return { title: text(message.title), body: text(message.body), state: text(message.state), url };
+}
+
+/** Calls `onAlert` for each alert the service worker turned into an in-app chip. */
+export function useForegroundAlerts(onAlert: (alert: ForegroundAlert) => void): void {
+  const onAlertRef = useRef(onAlert);
+  onAlertRef.current = onAlert;
+  useEffect(() => {
+    const worker = navigator.serviceWorker;
+    if (!worker) return;
+    const onMessage = (event: MessageEvent) => {
+      const alert = parseForegroundAlert(event.data);
+      if (alert) onAlertRef.current(alert);
+    };
+    worker.addEventListener("message", onMessage);
+    return () => worker.removeEventListener("message", onMessage);
+  }, []);
 }

@@ -7,10 +7,17 @@ import {
   DecisionFocusContext,
   backendSessionId,
   decisionForFocus,
+  FOREGROUND_ALERT_MESSAGE,
+  NATIVE_OPEN_URL_EVENT,
+  NATIVE_PENDING_OPEN_URLS_KEY,
   isSessionRef,
+  isSessionRefRendered,
   parseDecisionLink,
+  parseForegroundAlert,
   useDecisionDeepLink,
   useFocusedDecision,
+  useForegroundAlerts,
+  withFocusedRowFirst,
   withoutDecisionParams,
 } from "./decisionDeepLink";
 
@@ -18,15 +25,29 @@ const ORIGIN = "https://phone.example.test";
 
 describe("parseDecisionLink", () => {
   it("reads the card from the exact link the gateway pushes", () => {
-    expect(parseDecisionLink("/?panel=decision&session=mac%3As1", ORIGIN)).toEqual({ sessionRef: "mac:s1" });
+    expect(parseDecisionLink("/?panel=decision&session=mac%3As1", ORIGIN)).toEqual({ sessionRef: "mac:s1", panel: "decision" });
     // A backend id may hold ':' itself: only the first colon splits host and session.
-    expect(parseDecisionLink("/?panel=decision&session=win%3Aa%3Ab", ORIGIN)).toEqual({ sessionRef: "win:a:b" });
+    expect(parseDecisionLink("/?panel=decision&session=win%3Aa%3Ab", ORIGIN)).toEqual({ sessionRef: "win:a:b", panel: "decision" });
+  });
+
+  it("reads the session link finished and error alerts carry, APNs and Web Push alike", () => {
+    expect(parseDecisionLink("/?panel=session&session=mac%3As1", ORIGIN)).toEqual({ sessionRef: "mac:s1", panel: "session" });
+    expect(parseDecisionLink("/?panel=session", ORIGIN)).toEqual({ sessionRef: null, panel: "session" });
+  });
+
+  it("still reads the legacy supervisor hash an already delivered notification carries", () => {
+    expect(parseDecisionLink("/#/supervisor?session=mac%3As1", ORIGIN)).toEqual({ sessionRef: "mac:s1", panel: "decision" });
+    // The old fixture named a bare backend id: it opens the panel and never guesses a card.
+    expect(parseDecisionLink("/#/supervisor?session=s1", ORIGIN)).toEqual({ sessionRef: null, panel: "decision" });
+    expect(parseDecisionLink("/#/supervisor", ORIGIN)).toEqual({ sessionRef: null, panel: "decision" });
+    expect(parseDecisionLink("/#/supervisorx?session=mac%3As1", ORIGIN)).toBeNull();
+    expect(parseDecisionLink("/#session=mac%3As1", ORIGIN)).toBeNull();
   });
 
   it("opens the panel alone when no valid session is named, never guessing a card", () => {
-    expect(parseDecisionLink("/?panel=decision", ORIGIN)).toEqual({ sessionRef: null });
+    expect(parseDecisionLink("/?panel=decision", ORIGIN)).toEqual({ sessionRef: null, panel: "decision" });
     for (const bad of ["", "nocolon", ":s1", "mac:"]) {
-      expect(parseDecisionLink(`/?panel=decision&session=${encodeURIComponent(bad)}`, ORIGIN), bad).toEqual({ sessionRef: null });
+      expect(parseDecisionLink(`/?panel=decision&session=${encodeURIComponent(bad)}`, ORIGIN), bad).toEqual({ sessionRef: null, panel: "decision" });
     }
   });
 
@@ -95,9 +116,9 @@ describe("useDecisionDeepLink", () => {
     const onLink = vi.fn();
     installWorker();
     const { result } = renderHook(() => useDecisionDeepLink(onLink));
-    expect(result.current.focus).toEqual({ sessionRef: "mac:s1", seq: 1 });
+    expect(result.current.focus).toEqual({ sessionRef: "mac:s1", seq: 1, panel: "decision" });
     expect(onLink).toHaveBeenCalledTimes(1);
-    expect(onLink).toHaveBeenCalledWith({ sessionRef: "mac:s1", seq: 1 });
+    expect(onLink).toHaveBeenCalledWith({ sessionRef: "mac:s1", seq: 1, panel: "decision" });
     expect(window.location.search).toBe("?keep=1");
     expect(window.location.hash).toBe("#h");
   });
@@ -115,9 +136,9 @@ describe("useDecisionDeepLink", () => {
     const onLink = vi.fn();
     const { result } = renderHook(() => useDecisionDeepLink(onLink));
     worker.post({ type: "ferryx:open-url", url: "/?panel=decision&session=mac%3As1" });
-    expect(result.current.focus).toEqual({ sessionRef: "mac:s1", seq: 1 });
+    expect(result.current.focus).toEqual({ sessionRef: "mac:s1", seq: 1, panel: "decision" });
     worker.post({ type: "ferryx:open-url", url: "/?panel=decision&session=win%3As2" });
-    expect(result.current.focus).toEqual({ sessionRef: "win:s2", seq: 2 });
+    expect(result.current.focus).toEqual({ sessionRef: "win:s2", seq: 2, panel: "decision" });
     worker.post({ type: "ferryx:open-url", url: "/?panel=decision&session=win%3As2" });
     expect(result.current.focus?.seq).toBe(3);
     expect(onLink).toHaveBeenCalledTimes(3);
@@ -169,7 +190,7 @@ describe("useDecisionDeepLink", () => {
     act(() => void vi.advanceTimersByTime(1));
     expect(result.current.focus).toBeNull();
     expect(onExpire).toHaveBeenCalledTimes(1);
-    expect(onExpire).toHaveBeenCalledWith({ sessionRef: "mac:s1", seq: 1 });
+    expect(onExpire).toHaveBeenCalledWith({ sessionRef: "mac:s1", seq: 1, panel: "decision" });
   });
 
   it("restarts the ttl for a newer link instead of expiring it early", () => {
@@ -222,5 +243,144 @@ describe("useFocusedDecision", () => {
     const { result, acknowledge } = render(null, ["mac:s1"]);
     expect(result.current).toBeNull();
     expect(acknowledge).not.toHaveBeenCalled();
+  });
+});
+
+describe("useDecisionDeepLink with session and native links", () => {
+  const host = window as unknown as Record<string, unknown>;
+  beforeEach(() => {
+    vi.useFakeTimers();
+    window.history.replaceState(null, "", "/");
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    Reflect.deleteProperty(navigator, "serviceWorker");
+    Reflect.deleteProperty(host, NATIVE_PENDING_OPEN_URLS_KEY);
+    window.history.replaceState(null, "", "/");
+  });
+
+  it("focuses the session row a finished alert opened on and strips the link", () => {
+    window.history.replaceState(null, "", "/?panel=session&session=mac%3As1");
+    installWorker();
+    const { result } = renderHook(() => useDecisionDeepLink());
+    expect(result.current.focus).toEqual({ sessionRef: "mac:s1", seq: 1, panel: "session" });
+    expect(window.location.search).toBe("");
+  });
+
+  it("reads and strips a legacy supervisor hash on a cold start", () => {
+    window.history.replaceState(null, "", "/?keep=1#/supervisor?session=mac%3As1");
+    installWorker();
+    const { result } = renderHook(() => useDecisionDeepLink());
+    expect(result.current.focus).toEqual({ sessionRef: "mac:s1", seq: 1, panel: "decision" });
+    expect(window.location.search).toBe("?keep=1");
+    expect(window.location.hash).toBe("");
+  });
+
+  it("follows links the native shell forwards, including ones queued before the page listened", () => {
+    host[NATIVE_PENDING_OPEN_URLS_KEY] = ["/?panel=decision&session=mac%3As1", 7, "https://evil.example/?panel=decision"];
+    const onLink = vi.fn();
+    const { result } = renderHook(() => useDecisionDeepLink(onLink));
+    expect(result.current.focus).toEqual({ sessionRef: "mac:s1", seq: 1, panel: "decision" });
+    expect(host[NATIVE_PENDING_OPEN_URLS_KEY]).toEqual([]);
+
+    act(() => {
+      window.dispatchEvent(new CustomEvent(NATIVE_OPEN_URL_EVENT, { detail: { url: "/?panel=session&session=win%3As2" } }));
+    });
+    expect(result.current.focus).toEqual({ sessionRef: "win:s2", seq: 2, panel: "session" });
+    act(() => {
+      window.dispatchEvent(new CustomEvent(NATIVE_OPEN_URL_EVENT, { detail: { url: "/?panel=inbox" } }));
+      window.dispatchEvent(new CustomEvent(NATIVE_OPEN_URL_EVENT, { detail: null }));
+    });
+    expect(result.current.focus?.seq).toBe(2);
+    expect(onLink).toHaveBeenCalledTimes(2);
+  });
+
+  it("stops listening for native links on unmount", () => {
+    const onLink = vi.fn();
+    const { unmount } = renderHook(() => useDecisionDeepLink(onLink));
+    unmount();
+    window.dispatchEvent(new CustomEvent(NATIVE_OPEN_URL_EVENT, { detail: { url: "/?panel=decision&session=mac%3As1" } }));
+    expect(onLink).not.toHaveBeenCalled();
+  });
+});
+
+describe("focused row consumption", () => {
+  function render(
+    focus: { sessionRef: string | null; seq: number } | null,
+    cards: string[],
+    options: Parameters<typeof useFocusedDecision>[1] = {},
+  ) {
+    const acknowledge = vi.fn();
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(DecisionFocusContext.Provider, { value: { focus, acknowledge } }, children);
+    return { acknowledge, ...renderHook(({ refs }) => useFocusedDecision(refs, options), { wrapper, initialProps: { refs: cards } }) };
+  }
+
+  it("does not spend the focus when its row left the list before done", () => {
+    const { result, rerender, acknowledge } = render({ sessionRef: "mac:s1", seq: 3 }, ["mac:s1"]);
+    const focused = result.current!;
+    rerender({ refs: ["win:s1"] });
+    let spent = true;
+    act(() => {
+      spent = focused.done();
+    });
+    expect(spent).toBe(false);
+    expect(acknowledge).not.toHaveBeenCalled();
+  });
+
+  it("waits for the exact row in the DOM before spending the focus when asked to", () => {
+    const root = document.createElement("div");
+    const { result, acknowledge } = render({ sessionRef: "mac:s1", seq: 5 }, ["mac:s1"], { requireRendered: true, root });
+    const neighbour = document.createElement("div");
+    neighbour.setAttribute("data-session-ref", "mac:s10");
+    root.append(neighbour);
+    act(() => void result.current!.done());
+    expect(acknowledge).not.toHaveBeenCalled();
+    expect(isSessionRefRendered("mac:s1", root)).toBe(false);
+
+    const row = document.createElement("div");
+    row.setAttribute("data-session-ref", "mac:s1");
+    root.append(row);
+    expect(isSessionRefRendered("mac:s1", root)).toBe(true);
+    act(() => void result.current!.done());
+    expect(acknowledge).toHaveBeenCalledWith(5);
+  });
+
+  it("moves the targeted row ahead of the held order and leaves other orders alone", () => {
+    const rows = [{ sessionRef: "a:1" }, { sessionRef: "b:2" }, { sessionRef: "c:3" }];
+    expect(withFocusedRowFirst(rows, "c:3").map((row) => row.sessionRef)).toEqual(["c:3", "a:1", "b:2"]);
+    expect(withFocusedRowFirst(rows, "a:1")).toEqual(rows);
+    expect(withFocusedRowFirst(rows, "z:9")).toEqual(rows);
+    expect(withFocusedRowFirst(rows, null)).toEqual(rows);
+  });
+});
+
+describe("foreground alerts", () => {
+  afterEach(() => {
+    Reflect.deleteProperty(navigator, "serviceWorker");
+  });
+
+  it("reads only well-formed chip messages and drops foreign links", () => {
+    expect(
+      parseForegroundAlert({ type: FOREGROUND_ALERT_MESSAGE, title: "Turn finished", body: "Claude", state: "finished", url: "/?panel=session&session=mac%3As1" }),
+    ).toEqual({ title: "Turn finished", body: "Claude", state: "finished", url: "/?panel=session&session=mac%3As1" });
+    expect(parseForegroundAlert({ type: FOREGROUND_ALERT_MESSAGE, url: "https://evil.example/?panel=decision" })).toEqual({
+      title: "",
+      body: "",
+      state: "",
+      url: null,
+    });
+    expect(parseForegroundAlert({ type: "ferryx:open-url", url: "/?panel=decision" })).toBeNull();
+    expect(parseForegroundAlert(null)).toBeNull();
+  });
+
+  it("hands each chip message to the listener", () => {
+    const worker = installWorker();
+    const onAlert = vi.fn();
+    renderHook(() => useForegroundAlerts(onAlert));
+    worker.post({ type: FOREGROUND_ALERT_MESSAGE, title: "t", body: "b", state: "error", url: "/?panel=session&session=mac%3As1" });
+    worker.post({ type: "ferryx:open-url", url: "/?panel=decision" });
+    expect(onAlert).toHaveBeenCalledTimes(1);
+    expect(onAlert).toHaveBeenCalledWith({ title: "t", body: "b", state: "error", url: "/?panel=session&session=mac%3As1" });
   });
 });

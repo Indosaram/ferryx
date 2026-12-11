@@ -53,6 +53,8 @@ pub enum AgentOp {
         #[serde(default, skip_serializing_if = "is_zero")]
         after: u64,
     },
+    /// The host's resource sample for lane placement (`placement::ResourceSample`). A read.
+    HostResources,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -298,6 +300,8 @@ pub struct RecordingControl {
     pub result: Mutex<Value>,
     pub hang: AtomicBool,
     pub fail_hosts: Mutex<HashSet<String>>,
+    /// The answer to `AgentOp::HostResources` when set; `result` otherwise.
+    pub host_resources: Mutex<Option<Value>>,
     /// What [`AgentControl::deliver`] reports. `None` (the default) is the trait default: no
     /// causal observer, nothing recorded or sent.
     pub receipts: Mutex<Option<ReceiptScript>>,
@@ -319,6 +323,7 @@ impl Default for RecordingControl {
             result: Mutex::new(json!({"ok": true})),
             hang: AtomicBool::new(false),
             fail_hosts: Mutex::new(HashSet::new()),
+            host_resources: Mutex::new(None),
             receipts: Mutex::new(None),
         }
     }
@@ -355,11 +360,14 @@ impl AgentControl for RecordingControl {
                 return Err(HubError::message(format!("host {host} failed")));
             }
         }
+        let resources = matches!(op, AgentOp::HostResources)
+            .then(|| self.host_resources.lock().expect("host resources").clone())
+            .flatten();
         self.ops
             .lock()
             .expect("ops")
             .push((host_id.map(str::to_owned), op));
-        Ok(self.result.lock().expect("result").clone())
+        Ok(resources.unwrap_or_else(|| self.result.lock().expect("result").clone()))
     }
 
     async fn deliver(&self, send: &WorkerSend) -> Delivery {

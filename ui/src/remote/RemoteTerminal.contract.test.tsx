@@ -4,7 +4,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   RemoteTerminal,
+  attachRoutesForHost,
+  clearAttachRouteFailures,
   controlConflictCopy,
+  NON_FINAL_ROUTE_BUDGET_MS,
+  PATH_FAILURE_SKIP_MS,
   terminalOutcomeCopy,
 } from "./RemoteTerminal";
 import { TunnelError } from "./attachTunnel";
@@ -904,7 +908,7 @@ describe("remote terminal grid contract", () => {
     await act(async () => { dial.fail(new TunnelError("STALE_GENERATION", "refused", 409)); });
 
     let expected = 1;
-    for (const delay of [1000, 2000, 4000, 8000, 10000, 10000]) {
+    for (const delay of [1000, 2000, 4000, 8000, 16000, 30000]) {
       // Nothing is dialed before the delay elapses, then exactly one re-admission is.
       await act(async () => { await vi.advanceTimersByTimeAsync(delay - 1); });
       expect(dial.dialed).toBe(expected);
@@ -1317,13 +1321,13 @@ describe("remote terminal grid contract", () => {
     expect(MockWebSocket.instances).toHaveLength(2);
   });
 
-  it("caps fast backoff at 10s, then keeps retrying once every 30s", async () => {
+  it("caps fast backoff at 30s, then keeps retrying once every 30s", async () => {
     vi.useFakeTimers();
     vi.stubGlobal("WebSocket", MockWebSocket);
 
     render(<RemoteTerminal sessionId="session-123" token="token-abc" />);
 
-    for (const [index, delay] of [1000, 2000, 4000, 8000, 10000, 10000].entries()) {
+    for (const [index, delay] of [1000, 2000, 4000, 8000, 16000, 30000].entries()) {
       const current = socket();
       await current.waitForHandlers();
       const created = MockWebSocket.nextCreation();
@@ -1356,7 +1360,7 @@ describe("remote terminal grid contract", () => {
 
     render(<RemoteTerminal sessionId="session-wake" token="token-abc" />);
 
-    for (const delay of [1000, 2000, 4000, 8000, 10000, 10000]) {
+    for (const delay of [1000, 2000, 4000, 8000, 16000, 30000]) {
       const current = socket();
       await current.waitForHandlers();
       const created = MockWebSocket.nextCreation();
@@ -3982,5 +3986,302 @@ describe("remote terminal grid contract", () => {
 
       view.unmount();
     });
+  });
+});
+
+describe("sequenced input, multi-route attach and redaction", () => {
+  const SHA256_A = "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb";
+  const SHA256_B = "3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d";
+  const RELAY = "http://localhost:3000";
+  const DIRECT = "http://192.168.1.20:8080";
+  const directHost = { directHints: [{ type: "lan" as const, url: DIRECT, priority: 30 }] };
+
+  beforeEach(() => {
+    localStorage.removeItem(REMOTE_TERMINAL_INPUT_MODE_STORAGE_KEY);
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.hasAttribute("data-terminal-cell-measure")) return rect(10, 20);
+      if (this.getAttribute("data-testid") === "remote-terminal-grid") return rect(800, 400);
+      return rect(0, 0);
+    });
+    clearAttachRouteFailures();
+  });
+
+  afterEach(() => {
+    abortLiveProbes();
+    cleanup();
+    MockWebSocket.latest = null;
+    MockWebSocket.instances = [];
+    MockWebSocket.creationResolvers = [];
+    clearAttachRouteFailures();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  type WriteFrame = {
+    type: "remoteWrite";
+    generation: string;
+    data: string;
+    clientInstanceId?: string;
+    ptyIncarnation?: string;
+    inputEpoch?: number;
+    inputSeq?: number;
+    payloadSha256?: string;
+  };
+
+  function writes(ws: MockWebSocket): WriteFrame[] {
+    return ws.send.mock.calls
+      .map(([data]) => (typeof data === "string" ? JSON.parse(data) : null))
+      .filter((frame): frame is WriteFrame => frame?.type === "remoteWrite");
+  }
+
+  function attach(ws: MockWebSocket, generation: string, status: Record<string, unknown> = {}) {
+    act(() => {
+      ws.onopen?.();
+      ws.onmessage?.({ data: JSON.stringify({ type: "remoteStatus", state: "connected", generation, ...status }) });
+      ws.onmessage?.({ data: JSON.stringify({ type: "grid", cols: 80, rows: 20, cursor: hiddenCursor, lines: [] }) });
+    });
+  }
+
+  const sequenced = (inputEpoch = 1, ptyIncarnation = "inc-1") => ({ capabilities: ["inputAckV1"], ptyIncarnation, inputEpoch });
+
+  function deliver(ws: MockWebSocket, frame: Record<string, unknown>) {
+    act(() => ws.onmessage?.({ data: JSON.stringify(frame) }));
+  }
+
+  function reconnect(previous: MockWebSocket): MockWebSocket {
+    act(() => previous.onclose?.());
+    act(() => vi.advanceTimersByTime(1000));
+    const next = socket();
+    expect(next).not.toBe(previous);
+    return next;
+  }
+
+  it("keeps frames until committedSeq, never acceptedSeq, and replays them verbatim on an intact reconnect", () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    render(<RemoteTerminal sessionId="seq" token="token-abc" />);
+    const ws1 = socket();
+    attach(ws1, "g1", sequenced());
+
+    fireEvent.keyDown(surface(), { key: "a" });
+    fireEvent.keyDown(surface(), { key: "b" });
+    const sent = writes(ws1);
+    const clientInstanceId = sent[0]?.clientInstanceId;
+    expect(typeof clientInstanceId).toBe("string");
+    expect(sent).toEqual([
+      { type: "remoteWrite", generation: "g1", data: "a", clientInstanceId, ptyIncarnation: "inc-1", inputEpoch: 1, inputSeq: 1, payloadSha256: SHA256_A },
+      { type: "remoteWrite", generation: "g1", data: "b", clientInstanceId, ptyIncarnation: "inc-1", inputEpoch: 1, inputSeq: 2, payloadSha256: SHA256_B },
+    ]);
+    const ack = (ws: MockWebSocket, acceptedSeq: number, committedSeq: number) =>
+      deliver(ws, { type: "inputAck", clientInstanceId, ptyIncarnation: "inc-1", inputEpoch: 1, acceptedSeq, committedSeq });
+
+    // Accepted is not committed: both frames stay pending across the dropped connection.
+    ack(ws1, 2, 0);
+    const ws2 = reconnect(ws1);
+    attach(ws2, "g2", sequenced());
+    expect(writes(ws2)).toEqual(sent.map((frame) => ({ ...frame, generation: "g2" })));
+
+    // Only the committed prefix is released; the rest replays with its original number and digest.
+    ack(ws2, 2, 1);
+    const ws3 = reconnect(ws2);
+    attach(ws3, "g3", sequenced());
+    expect(writes(ws3)).toEqual([{ ...sent[1], generation: "g3" }]);
+
+    ack(ws3, 2, 2);
+    const ws4 = reconnect(ws3);
+    attach(ws4, "g4", sequenced());
+    expect(writes(ws4)).toEqual([]);
+    fireEvent.keyDown(surface(), { key: "a" });
+    expect(writes(ws4)).toEqual([{ ...sent[0], generation: "g4", inputSeq: 3 }]);
+    expect(screen.queryByTestId("remote-terminal-input-unknown-held")).toBeNull();
+  });
+
+  it("ignores an ack for another client, incarnation or epoch", () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    render(<RemoteTerminal sessionId="seq-foreign" token="token-abc" />);
+    const ws1 = socket();
+    attach(ws1, "g1", sequenced());
+    fireEvent.keyDown(surface(), { key: "a" });
+    const [frame] = writes(ws1);
+    for (const foreign of [
+      { clientInstanceId: "someone-else", ptyIncarnation: "inc-1", inputEpoch: 1 },
+      { clientInstanceId: frame.clientInstanceId, ptyIncarnation: "inc-0", inputEpoch: 1 },
+      { clientInstanceId: frame.clientInstanceId, ptyIncarnation: "inc-1", inputEpoch: 9 },
+    ]) {
+      deliver(ws1, { type: "inputAck", ...foreign, acceptedSeq: 1, committedSeq: 1 });
+    }
+    const ws2 = reconnect(ws1);
+    attach(ws2, "g2", sequenced());
+    expect(writes(ws2)).toEqual([{ ...frame, generation: "g2" }]);
+  });
+
+  it.each(["writeOutcomeUnknown", "write_outcome_unknown"])(
+    "freezes the ambiguous span as unknown(held) on InputReset(%s) with zero resend",
+    (reason) => {
+      vi.useFakeTimers();
+      vi.stubGlobal("WebSocket", MockWebSocket);
+      render(<RemoteTerminal sessionId="seq-unknown" token="token-abc" />);
+      const ws1 = socket();
+      attach(ws1, "g1", sequenced());
+      fireEvent.keyDown(surface(), { key: "x" });
+      fireEvent.keyDown(surface(), { key: "y" });
+      const [first] = writes(ws1);
+      deliver(ws1, { type: "inputAck", clientInstanceId: first.clientInstanceId, ptyIncarnation: "inc-1", inputEpoch: 1, acceptedSeq: 2, committedSeq: 1 });
+      deliver(ws1, { type: "inputReset", ptyIncarnation: "inc-1", nextEpoch: 2, reason });
+
+      const banner = screen.getByTestId("remote-terminal-input-unknown-held");
+      expect(banner).toHaveAttribute("data-input-state", "unknown(held)");
+      expect(banner).toHaveTextContent("y");
+      expect(banner).not.toHaveTextContent("x");
+
+      // Nothing from the ambiguous span goes out again, not even after a reconnect.
+      const ws2 = reconnect(ws1);
+      attach(ws2, "g2", sequenced(2));
+      expect(writes(ws2)).toEqual([]);
+
+      // New keystrokes continue on the adopted epoch from sequence 1.
+      fireEvent.keyDown(surface(), { key: "z" });
+      expect(writes(ws2)).toMatchObject([{ data: "z", inputEpoch: 2, inputSeq: 1 }]);
+
+      fireEvent.click(screen.getByTestId("remote-terminal-discard-unknown-held"));
+      expect(screen.queryByTestId("remote-terminal-input-unknown-held")).toBeNull();
+      expect(writes(ws2)).toHaveLength(1);
+    },
+  );
+
+  it("holds unacknowledged input as unknown when the reconnect lands on another PTY incarnation", () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    render(<RemoteTerminal sessionId="seq-incarnation" token="token-abc" />);
+    const ws1 = socket();
+    attach(ws1, "g1", sequenced());
+    fireEvent.keyDown(surface(), { key: "k" });
+    const ws2 = reconnect(ws1);
+    attach(ws2, "g2", sequenced(1, "inc-2"));
+    expect(writes(ws2)).toEqual([]);
+    expect(screen.getByTestId("remote-terminal-input-unknown-held")).toHaveTextContent("k");
+    fireEvent.keyDown(surface(), { key: "a" });
+    expect(writes(ws2)).toMatchObject([{ data: "a", ptyIncarnation: "inc-2", inputSeq: 1 }]);
+  });
+
+  it("offers a reset that admitted nothing back through the explicit Send bar", () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    render(<RemoteTerminal sessionId="seq-stale" token="token-abc" />);
+    const ws1 = socket();
+    attach(ws1, "g1", sequenced());
+    fireEvent.keyDown(surface(), { key: "a" });
+    deliver(ws1, { type: "inputReset", ptyIncarnation: "inc-1", nextEpoch: 4, reason: "staleEpoch" });
+    expect(screen.queryByTestId("remote-terminal-input-unknown-held")).toBeNull();
+    expect(screen.getByTestId("remote-terminal-dropped-input-bar")).toHaveTextContent("a");
+    ws1.send.mockClear();
+    fireEvent.click(screen.getByTestId("remote-terminal-resend-dropped"));
+    expect(writes(ws1)).toMatchObject([{ data: "a", inputEpoch: 4, inputSeq: 1 }]);
+  });
+
+  it("shows backpressure instead of sending past the daemon's in-flight bound", () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    render(<RemoteTerminal sessionId="seq-full" token="token-abc" />);
+    const ws1 = socket();
+    attach(ws1, "g1", sequenced());
+    const huge = "a".repeat(256 * 1024 + 1);
+    fireEvent.paste(surface(), { clipboardData: { getData: () => huge } });
+    expect(writes(ws1)).toEqual([]);
+    expect(screen.getByTestId("remote-terminal-input-backpressure")).toBeInTheDocument();
+    expect(screen.getByTestId("remote-terminal-dropped-input-bar")).toBeInTheDocument();
+  });
+
+  it("keeps the legacy remoteWrite frame when the host does not offer inputAckV1", () => {
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    render(<RemoteTerminal sessionId="legacy" token="token-abc" />);
+    const ws1 = socket();
+    attach(ws1, "g1");
+    fireEvent.keyDown(surface(), { key: "q" });
+    expect(ws1.send).toHaveBeenCalledWith(JSON.stringify({ type: "remoteWrite", generation: "g1", data: "q" }));
+  });
+
+  it("orders host routes direct first and relay last, and honours relay-only and direct-only modes", () => {
+    expect(attachRoutesForHost(directHost, RELAY, "auto")).toEqual([
+      { kind: "direct", origin: DIRECT },
+      { kind: "relay", origin: RELAY },
+    ]);
+    expect(attachRoutesForHost(directHost, RELAY, "relay")).toEqual([{ kind: "relay", origin: RELAY }]);
+    expect(attachRoutesForHost(directHost, RELAY, "direct")).toEqual([{ kind: "direct", origin: DIRECT }]);
+    expect(attachRoutesForHost(null, RELAY, "direct")).toEqual([]);
+  });
+
+  it("gives a non-final route 1.5s, the final route 10s, and skips a failed route for 5 minutes", () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    const routes = attachRoutesForHost(directHost, RELAY, "auto");
+    render(<RemoteTerminal sessionId="routes" token="token-abc" transportUrl={RELAY} hostId="host-1" attachRoutes={routes} />);
+
+    const direct = socket();
+    expect(direct.url).toContain("192.168.1.20:8080");
+    act(() => vi.advanceTimersByTime(NON_FINAL_ROUTE_BUDGET_MS - 1));
+    expect(MockWebSocket.instances).toHaveLength(1);
+    act(() => vi.advanceTimersByTime(1));
+    expect(direct.close).toHaveBeenCalled();
+    expect(MockWebSocket.instances).toHaveLength(2);
+    const relay = socket();
+    expect(relay.url).toContain("localhost:3000");
+
+    // The final route keeps the full handshake budget.
+    act(() => vi.advanceTimersByTime(9_999));
+    expect(MockWebSocket.instances).toHaveLength(2);
+    establishReady(relay);
+    expect(connectionStatus()).toHaveTextContent("Live");
+
+    // Within the cooldown the failed direct route is not dialed again.
+    const skipped = reconnect(relay);
+    expect(skipped.url).toContain("localhost:3000");
+    establishReady(skipped);
+
+    // Once the cooldown has passed, the direct route is tried first again.
+    act(() => vi.advanceTimersByTime(PATH_FAILURE_SKIP_MS));
+    const retried = reconnect(skipped);
+    expect(retried.url).toContain("192.168.1.20:8080");
+  });
+
+  it("never dials the relay when the direct-only route fails", () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    const routes = attachRoutesForHost(directHost, RELAY, "direct");
+    render(<RemoteTerminal sessionId="direct-only" token="token-abc" transportUrl={RELAY} hostId="host-2" attachRoutes={routes} />);
+
+    const first = socket();
+    act(() => vi.advanceTimersByTime(NON_FINAL_ROUTE_BUDGET_MS));
+    expect(MockWebSocket.instances).toHaveLength(1);
+    act(() => first.onclose?.());
+    act(() => vi.advanceTimersByTime(1000));
+    act(() => socket().onclose?.());
+    act(() => vi.advanceTimersByTime(2000));
+    expect(MockWebSocket.instances).toHaveLength(3);
+    expect(MockWebSocket.instances.every((ws) => ws.url.includes("192.168.1.20:8080"))).toBe(true);
+  });
+
+  it("blocks with a reason instead of falling back when direct-only has no route", () => {
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    render(<RemoteTerminal sessionId="no-direct" token="token-abc" transportUrl={RELAY} hostId="host-3" attachRoutes={[]} />);
+    expect(MockWebSocket.instances).toHaveLength(0);
+    expect(screen.getByTestId("remote-terminal-outcome")).toHaveTextContent("No direct route");
+  });
+
+  it("never surfaces tokens, fragments or PINs from a close reason", () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    render(<RemoteTerminal sessionId="redact" token="token-abc" />);
+    act(() => socket().onclose?.({ reason: "denied wss://relay.example.com/t?token=SECRET123#frag pin 482913" }));
+    const logged = JSON.stringify(warn.mock.calls);
+    expect(logged).not.toContain("SECRET123");
+    expect(logged).not.toContain("482913");
+    expect(logged).not.toContain("#frag");
+    expect(logged).toContain("wss://relay.example.com/t");
+    expect(document.body.textContent).not.toContain("SECRET123");
   });
 });

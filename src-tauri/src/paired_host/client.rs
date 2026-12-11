@@ -807,6 +807,12 @@ impl Operation {
                 r.capability = Some(crate::agent_control::AGENT_CONTROL_REMOTE_CAPABILITY);
                 match op {
                     crate::agent_control::AgentControlOp::List => {}
+                    // Placement's resource read is answered by the host's resources route,
+                    // which every host with `resourceUsageV1` serves.
+                    crate::agent_control::AgentControlOp::HostResources(_) => {
+                        path = "resources";
+                        r.capability = Some(crate::remote::resources_api::RESOURCE_USAGE_CAPABILITY);
+                    }
                     crate::agent_control::AgentControlOp::Read { session_id }
                     | crate::agent_control::AgentControlOp::Send { session_id, .. }
                     | crate::agent_control::AgentControlOp::Deliver { session_id, .. }
@@ -945,7 +951,8 @@ impl Operation {
                 }
                 crate::agent_control::AgentControlOp::List
                 | crate::agent_control::AgentControlOp::Events { .. }
-                | crate::agent_control::AgentControlOp::Spawn { .. } => {}
+                | crate::agent_control::AgentControlOp::Spawn { .. }
+                | crate::agent_control::AgentControlOp::HostResources(_) => {}
                 // The team-machine route names its op in the path; its body names the pane.
                 crate::agent_control::AgentControlOp::Ask(_)
                 | crate::agent_control::AgentControlOp::InboxAnswer(_)
@@ -1053,6 +1060,8 @@ impl Operation {
                 r.body = Some(serde_json::to_vec(&serde_json::json!({ "expectedEpisode": episode }))
                     .map_err(|_| ClientError::local("INVALID_REQUEST"))?);
             }
+            // A plain read of `GET /api/v1/resources`: no body, no journal.
+            Self::AgentControl { op: crate::agent_control::AgentControlOp::HostResources(_), .. } => {}
             Self::AgentControl { op, fence }
                 if op.is_input_mutation() || op.team_machine_op().is_some() =>
             {
@@ -3277,7 +3286,8 @@ fn agent_control_body(
         | crate::agent_control::AgentControlOp::Read { .. }
         | crate::agent_control::AgentControlOp::Wait { .. }
         | crate::agent_control::AgentControlOp::Events { .. }
-        | crate::agent_control::AgentControlOp::Acknowledge { .. } => serde_json::Value::Null,
+        | crate::agent_control::AgentControlOp::Acknowledge { .. }
+        | crate::agent_control::AgentControlOp::HostResources(_) => serde_json::Value::Null,
     };
     if let (Some(fence), Some(fields)) = (fence, body.as_object_mut()) {
         fields.insert("supervisorFence".into(), serde_json::json!(fence.fence));

@@ -1,11 +1,21 @@
-//! Admission gate for launching another lane pane. Metrics are supplied by the caller.
-//! The gateway's SSH metric probe is not ported.
+//! Admission gate for launching another lane pane on this machine. The metrics come from the
+//! daemon's shared resource sampler (installed with [`install_resource_source`]); the load
+//! average is never read. Without an installed source (the standalone `ferryx-cli mcp`
+//! process) memory and disk are read directly and CPU is unknown.
 
+use std::sync::OnceLock;
+
+use super::placement::{MemoryPressure, ResourceSample};
+
+/// Refusal threshold for [`HostLoad::load`], the busy share of all cores in percent. Above
+/// 100, so CPU alone never refuses a lane by default: the lane budget and the memory and disk
+/// floors do.
 pub const DEFAULT_LOAD_ALERT: f64 = 150.0;
 pub const DEFAULT_LOAD_OK: f64 = 80.0;
 pub const DEFAULT_MEM_FREE_MIN_PCT: u32 = 20;
 pub const DEFAULT_DISK_FREE_MIN_GB: u64 = 50;
 pub const DEFAULT_LANES_MAX: u64 = 6;
+const BYTES_PER_GIB: u64 = 1_073_741_824;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct GuardThresholds {
@@ -64,22 +74,54 @@ fn env_u64(primary: &str, legacy: &str, default: u64) -> u64 {
     env_f64(primary, legacy, default as f64) as u64
 }
 
+/// This machine's resource reading, as the daemon's shared sampler takes it. Blocking.
+pub type ResourceSource = Box<dyn Fn() -> Option<ResourceSample> + Send + Sync>;
+
+static RESOURCE_SOURCE: OnceLock<ResourceSource> = OnceLock::new();
+
+/// Installs the daemon's sampler as the gate's reading. The first install wins; a later one
+/// returns false and changes nothing.
+pub fn install_resource_source(source: ResourceSource) -> bool {
+    RESOURCE_SOURCE.set(source).is_ok()
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct HostLoad {
+    /// Busy share of all cores in percent (`(1 - cpu_idle_ratio) * 100`), `0` when unknown.
     pub load: f64,
     pub mem_free_pct: u32,
+    /// Free GiB on the runtime volume.
     pub disk_free_gb: u64,
     pub active_lanes: u64,
 }
 
 impl HostLoad {
-    /// Reads `/proc` on Linux and `statvfs` everywhere else it is available.
-    /// A metric that cannot be read admits, so a missing proc file does not stall lanes.
+    /// Samples through the installed resource source, else directly. A metric that cannot be
+    /// read admits, so a missing reading does not stall lanes.
     pub fn sample(active_lanes: u64) -> Self {
+        match RESOURCE_SOURCE.get().and_then(|source| source()) {
+            Some(sample) => Self::from_sample(&sample, active_lanes),
+            None => Self {
+                load: 0.0,
+                mem_free_pct: read_mem_free_pct().unwrap_or(100),
+                disk_free_gb: read_disk_free_gb().unwrap_or(u64::MAX),
+                active_lanes,
+            },
+        }
+    }
+
+    /// The gate's view of one resource sample. `Critical` memory pressure is no free memory
+    /// whatever the byte counts say, so it refuses under any memory floor.
+    pub fn from_sample(sample: &ResourceSample, active_lanes: u64) -> Self {
+        let mem_free_pct = if sample.memory_pressure == Some(MemoryPressure::Critical) {
+            0
+        } else {
+            sample.memory_free_pct().unwrap_or(100)
+        };
         Self {
-            load: read_load().unwrap_or(0.0),
-            mem_free_pct: read_mem_free_pct().unwrap_or(100),
-            disk_free_gb: read_disk_free_gb().unwrap_or(100),
+            load: sample.idle_ratio().map_or(0.0, |idle| (1.0 - idle) * 100.0),
+            mem_free_pct,
+            disk_free_gb: sample.disk_free_bytes.map_or(u64::MAX, |free| free / BYTES_PER_GIB),
             active_lanes,
         }
     }
@@ -90,10 +132,6 @@ impl HostLoad {
             && self.mem_free_pct >= thresholds.mem_free_min_pct
             && self.disk_free_gb >= thresholds.disk_free_min_gb
     }
-}
-
-pub fn parse_loadavg(text: &str) -> Option<f64> {
-    text.split_whitespace().next()?.parse().ok()
 }
 
 pub fn parse_meminfo(text: &str) -> Option<u32> {
@@ -118,11 +156,6 @@ pub fn parse_meminfo(text: &str) -> Option<u32> {
     Some(((available.saturating_mul(100)) / total) as u32)
 }
 
-fn read_load() -> Option<f64> {
-    let text = std::fs::read_to_string("/proc/loadavg").ok()?;
-    parse_loadavg(&text)
-}
-
 fn read_mem_free_pct() -> Option<u32> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     parse_meminfo(&text)
@@ -131,21 +164,25 @@ fn read_mem_free_pct() -> Option<u32> {
 fn read_disk_free_gb() -> Option<u64> {
     let path = std::ffi::CString::new("/").ok()?;
     let (_total, free) = crate::readiness::disk_sample(&path)?;
-    Some(free / 1_000_000_000)
+    Some(free / BYTES_PER_GIB)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_full_lane_budget_or_a_hot_host_is_refused() {
-        let thresholds = GuardThresholds {
+    fn thresholds() -> GuardThresholds {
+        GuardThresholds {
             load_alert: 10.0,
             mem_free_min_pct: 20,
             disk_free_min_gb: 5,
             lanes_max: 2,
-        };
+        }
+    }
+
+    #[test]
+    fn a_full_lane_budget_or_a_hot_host_is_refused() {
+        let thresholds = thresholds();
         let ok = HostLoad {
             load: 1.0,
             mem_free_pct: 40,
@@ -164,13 +201,61 @@ mod tests {
             ..ok
         }
         .admit(&thresholds));
+        assert!(!HostLoad { disk_free_gb: 4, ..ok }.admit(&thresholds));
+    }
+
+    fn sample() -> ResourceSample {
+        ResourceSample {
+            sampled_at_ms: 1,
+            cpu_count: 8,
+            cpu_idle_ratio: Some(0.95),
+            load_average_1m: Some(99.0),
+            memory_pressure: Some(MemoryPressure::Nominal),
+            memory_total_bytes: Some(100 * BYTES_PER_GIB),
+            memory_used_bytes: Some(40 * BYTES_PER_GIB),
+            disk_free_bytes: Some(20 * BYTES_PER_GIB),
+            ..ResourceSample::default()
+        }
     }
 
     #[test]
-    fn proc_parsers_read_load_and_available_memory() {
-        assert_eq!(parse_loadavg("1.25 0.9 0.8 1/2 3"), Some(1.25));
+    fn the_gate_reads_the_shared_resource_metrics_and_ignores_the_load_average() {
+        let load = HostLoad::from_sample(&sample(), 1);
+        assert!((load.load - 5.0).abs() < 1e-9, "busy share, not the load average: {}", load.load);
+        assert_eq!(load.mem_free_pct, 60);
+        assert_eq!(load.disk_free_gb, 20);
+        assert!(load.admit(&thresholds()), "a run queue of 99 with idle cores is admitted");
+
+        let critical = ResourceSample { memory_pressure: Some(MemoryPressure::Critical), ..sample() };
+        assert_eq!(HostLoad::from_sample(&critical, 1).mem_free_pct, 0);
+        assert!(!HostLoad::from_sample(&critical, 1).admit(&thresholds()));
+
+        let low_disk = ResourceSample { disk_free_bytes: Some(4 * BYTES_PER_GIB), ..sample() };
+        assert!(!HostLoad::from_sample(&low_disk, 1).admit(&thresholds()));
+
+        let busy = ResourceSample { cpu_idle_ratio: Some(0.0), ..sample() };
+        assert!(!HostLoad::from_sample(&busy, 1).admit(&thresholds()), "every core busy is over 10%");
+        assert!(
+            HostLoad::from_sample(&busy, 1).admit(&GuardThresholds { load_alert: DEFAULT_LOAD_ALERT, ..thresholds() }),
+            "by default CPU alone never refuses"
+        );
+    }
+
+    #[test]
+    fn unreadable_metrics_admit() {
+        let blank = ResourceSample { sampled_at_ms: 1, cpu_count: 4, ..ResourceSample::default() };
+        let load = HostLoad::from_sample(&blank, 0);
+        assert_eq!(load.load, 0.0);
+        assert_eq!(load.mem_free_pct, 100);
+        assert_eq!(load.disk_free_gb, u64::MAX);
+        assert!(load.admit(&thresholds()));
+    }
+
+    #[test]
+    fn meminfo_parser_reads_available_memory() {
         let meminfo = "MemTotal: 1000 kB\nMemAvailable: 250 kB\n";
         assert_eq!(parse_meminfo(meminfo), Some(25));
+        assert_eq!(parse_meminfo("MemTotal: 0 kB\nMemAvailable: 0 kB\n"), None);
         let sample = HostLoad::sample(0);
         assert!(sample.mem_free_pct <= 100);
     }

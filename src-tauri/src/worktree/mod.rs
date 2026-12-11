@@ -1,7 +1,9 @@
 pub mod changes;
+pub mod checkpoint;
 pub mod custody;
 pub mod disk;
 pub mod git;
+pub mod hydrate;
 pub mod manager;
 pub mod model;
 pub mod naming;

@@ -18,6 +18,11 @@ import {
   REMOTE_TERMINAL_INPUT_MODE_STORAGE_KEY,
 } from "../lib/storageKeys";
 import { MobileSheet } from "./chat/MobileSheet";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { parseInputControlMessage, type InputAckMessage, type InputResetMessage } from "../lib/terminalProtocol";
+import type { TransportPreference } from "../lib/directPathUpgrade";
+import type { HostEndpoint } from "../state/remoteHostStore";
+import { redactError, redactErrorText } from "./redactUrl";
 import { isScreenWakeLockSupported, useScreenWakeLock } from "./useScreenWakeLock";
 import { observeWebOwner } from "./webRecoveryObservation";
 import {
@@ -97,6 +102,13 @@ type RemoteTerminalProps = {
   /** Dials a local transport instead of a gateway socket (desktop compatibility renderer). */
   readonly createLocalSocket?: (sessionId: string) => WebSocketLike;
   readonly connectionNoticeShown?: boolean;
+  /** Paired host the attach belongs to; keys the failed-route memory (defaults to the transport URL). */
+  readonly hostId?: string;
+  /**
+   * Ordered gateway routes for this attach (see `attachRoutesForHost`); the relay at `transportUrl`
+   * alone when omitted. Read at each dial, so a refreshed list never tears down a live socket.
+   */
+  readonly attachRoutes?: readonly AttachRoute[];
 };
 
 export const MIN_TERMINAL_FONT_SIZE = 10;
@@ -147,13 +159,151 @@ type TerminalOutcomeFrame = {
 const MAX_GRID_COLS = 512;
 const MAX_GRID_ROWS = 256;
 const HANDSHAKE_TIMEOUT_MS = 10000;
-const MAX_BACKOFF_DELAY_MS = 10000;
+/** Handshake budget of every route but the last one an attach tries; the last gets the full one. */
+export const NON_FINAL_ROUTE_BUDGET_MS = 1_500;
+/** A non-final route that failed is skipped for this long, unless every route is cooling down. */
+export const PATH_FAILURE_SKIP_MS = 300_000;
+const MAX_BACKOFF_DELAY_MS = 30_000;
 const BASE_BACKOFF_DELAY_MS = 1000;
 const MAX_AUTO_RECONNECT_ATTEMPTS = 6;
 // Past the fast budget a pane keeps one redial in flight at a slow steady cadence. A fence race
 // is not a decision, so it must never leave the pane dead until someone finds the Retry button.
 const SLOW_REDIAL_DELAY_MS = 30000;
 const MAX_HELD_DROPPED_CHARS = 1024;
+/** The daemon's in-flight input bounds (`MAX_INFLIGHT_INPUT_BYTES` / `_FRAMES` in `input_ack.rs`). */
+const MAX_UNACKED_INPUT_BYTES = 256 * 1024;
+const MAX_UNACKED_INPUT_FRAMES = 1_024;
+const INPUT_ACK_CAPABILITY = "inputAckV1";
+
+export type AttachRoute = { readonly kind: "direct" | "relay"; readonly origin: string };
+
+/** Attach routes in dial order: direct candidates first and the relay last; `direct` drops the relay. */
+export function orderAttachRoutes(
+  relayOrigin: string,
+  directOrigins: readonly string[],
+  preference: TransportPreference,
+): AttachRoute[] {
+  const relay: AttachRoute = { kind: "relay", origin: relayOrigin };
+  if (preference === "relay") return [relay];
+  // An https page cannot open a plain http/ws origin (mixed content), so such candidates are dropped.
+  const securePage = typeof window !== "undefined" && window.location.protocol === "https:";
+  const direct = [...new Set(directOrigins)]
+    .filter((origin) => origin !== relayOrigin && !(securePage && origin.startsWith("http:")))
+    .map((origin): AttachRoute => ({ kind: "direct", origin }));
+  return preference === "direct" ? direct : [...direct, relay];
+}
+
+/**
+ * A paired host's routes from its `remoteHostStore` entry: the cached direct winner, then direct
+ * hints by priority, then the relay, filtered by the host's transport mode
+ * (`getHostTransportPreference`, which is always `relay` on the web/PWA).
+ */
+export function attachRoutesForHost(
+  host: Pick<HostEndpoint, "cachedDirectRoute" | "directHints"> | null | undefined,
+  relayOrigin: string,
+  preference: TransportPreference,
+): AttachRoute[] {
+  const directOrigins = [
+    ...(host?.cachedDirectRoute ? [host.cachedDirectRoute.origin] : []),
+    ...[...(host?.directHints ?? [])].sort((left, right) => right.priority - left.priority).map((hint) => hint.url),
+  ];
+  return orderAttachRoutes(relayOrigin, directOrigins, preference);
+}
+
+/** Per host (or transport origin), when each failed route may be tried again. */
+const routeFailures = new Map<string, Map<string, number>>();
+
+export function clearAttachRouteFailures(): void {
+  routeFailures.clear();
+}
+
+function routesOutsideCooldown(hostKey: string, routes: readonly AttachRoute[], now: number): AttachRoute[] {
+  const failures = routeFailures.get(hostKey);
+  if (!failures) return [...routes];
+  const usable = routes.filter((route) => (failures.get(route.origin) ?? 0) <= now);
+  // Every route cooling down must not leave the pane with nothing to dial.
+  return usable.length > 0 ? usable : [...routes];
+}
+
+function markRouteFailed(hostKey: string, origin: string, now: number): void {
+  const failures = routeFailures.get(hostKey) ?? new Map<string, number>();
+  failures.set(origin, now + PATH_FAILURE_SKIP_MS);
+  routeFailures.set(hostKey, failures);
+}
+
+/** One sequenced input frame the host has not committed yet; replayed byte-for-byte. */
+type UnackedInputFrame = {
+  readonly inputSeq: number;
+  readonly data: string;
+  readonly payloadSha256: string;
+  readonly byteLength: number;
+};
+
+type SequencedInputStream = {
+  readonly ptyIncarnation: string;
+  readonly inputEpoch: number;
+  nextSeq: number;
+  acceptedSeq: number;
+  committedSeq: number;
+  unacked: UnackedInputFrame[];
+  unackedBytes: number;
+};
+
+function newInputStream(ptyIncarnation: string, inputEpoch: number): SequencedInputStream {
+  return { ptyIncarnation, inputEpoch, nextSeq: 1, acceptedSeq: 0, committedSeq: 0, unacked: [], unackedBytes: 0 };
+}
+
+function utf8ByteLength(text: string): number {
+  return new TextEncoder().encode(text).byteLength;
+}
+
+/** Lowercase hex SHA-256 of the UTF-8 payload, computed synchronously so sequence order is kept. */
+export function payloadSha256Hex(data: string): string {
+  return Array.from(sha256(new TextEncoder().encode(data)), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function newClientInstanceId(): string {
+  const cryptoApi = globalThis.crypto;
+  if (typeof cryptoApi?.randomUUID === "function") return cryptoApi.randomUUID();
+  const bytes = new Uint8Array(16);
+  cryptoApi.getRandomValues(bytes);
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+/** The sequenced-input binding a `remoteStatus` frame advertises, or null on an older host. */
+function parseInputAckHandshake(frame: Record<string, unknown>): { ptyIncarnation: string; inputEpoch: number | null } | null {
+  const capabilities = frame.capabilities;
+  if (!Array.isArray(capabilities) || !capabilities.includes(INPUT_ACK_CAPABILITY)) return null;
+  const ptyIncarnation = frame.ptyIncarnation;
+  if (typeof ptyIncarnation !== "string" || ptyIncarnation.length === 0) return null;
+  const epoch = frame.inputEpoch;
+  const inputEpoch = typeof epoch === "number" && Number.isSafeInteger(epoch) && epoch >= 1 ? epoch : null;
+  return { ptyIncarnation, inputEpoch };
+}
+
+/** `writeOutcomeUnknown`, `write_outcome_unknown` and `WriteOutcomeUnknown` all name one reason. */
+function normalizeInputResetReason(reason: string): string {
+  const camel = reason.replace(/[_-]([a-z])/gi, (_match, letter: string) => letter.toUpperCase());
+  return camel.charAt(0).toLowerCase() + camel.slice(1);
+}
+
+function sequencedWriteFrame(
+  generation: string,
+  clientInstanceId: string,
+  stream: SequencedInputStream,
+  frame: UnackedInputFrame,
+): string {
+  return JSON.stringify({
+    type: "remoteWrite",
+    generation,
+    data: frame.data,
+    clientInstanceId,
+    ptyIncarnation: stream.ptyIncarnation,
+    inputEpoch: stream.inputEpoch,
+    inputSeq: frame.inputSeq,
+    payloadSha256: frame.payloadSha256,
+  });
+}
 
 const KEY_SEQUENCES = {
   tab: "\t",
@@ -474,6 +624,7 @@ function runStyle(
 const BLOCKED_REASON_COPY: Record<string, string> = {
   unauthorized: userFacingError({ code: "UNAUTHORIZED" }),
   permission_denied: "Your computer refused access to this terminal.",
+  DIRECT_ROUTE_UNAVAILABLE: "No direct route to this computer is known. Switch the connection to Auto or Relay to continue.",
   STALE_EPOCH: userFacingError({ code: "STALE_EPOCH" }),
   STALE_GENERATION: "This terminal's connection changed or is still recovering. Retry to reconnect. Unsent input was discarded.",
   SESSION_EXPIRED: userFacingError({ code: "SESSION_EXPIRED" }),
@@ -727,6 +878,8 @@ export function RemoteTerminal({
   showKeyDock = true,
   createLocalSocket,
   connectionNoticeShown = false,
+  hostId,
+  attachRoutes,
 }: RemoteTerminalProps) {
   const socketRef = useRef<WebSocket | WebSocketLike | null>(null);
   const dialEpochRef = useRef(0);
@@ -813,6 +966,16 @@ export function RemoteTerminal({
   const droppedInputBytesRef = useRef(0);
   const [heldDroppedInput, setHeldDroppedInput] = useState("");
   const [retryDelaySec, setRetryDelaySec] = useState<number | null>(null);
+  // Sequenced input (`inputAckV1`): one client identity for this terminal's lifetime, a stream that
+  // outlives sockets so unacknowledged frames replay verbatim, and a negotiation flag per socket.
+  const clientInstanceIdRef = useRef("");
+  if (clientInstanceIdRef.current === "") clientInstanceIdRef.current = newClientInstanceId();
+  const inputStreamRef = useRef<SequencedInputStream | null>(null);
+  const attachRoutesRef = useRef(attachRoutes);
+  attachRoutesRef.current = attachRoutes;
+  const inputAckActiveRef = useRef(false);
+  const [heldUnknownInput, setHeldUnknownInput] = useState<string | null>(null);
+  const [inputAckBackpressure, setInputAckBackpressure] = useState(false);
   const { settings, refreshNativePreferences } = useTerminalSettings(
     isTauriRuntime() ? undefined : { baseUrl: transportUrl, token },
   );
@@ -861,6 +1024,41 @@ export function RemoteTerminal({
     setPendingInputBytes(outboundBytesRef.current);
   }, [onInputDrop, onInputOverflow]);
 
+  const holdDroppedInput = useCallback((text: string, byteLength: number) => {
+    if (text.length > 0) {
+      setHeldDroppedInput((prev) => {
+        const combined = prev + text;
+        return combined.length > MAX_HELD_DROPPED_CHARS ? combined.slice(-MAX_HELD_DROPPED_CHARS) : combined;
+      });
+    }
+    droppedInputBytesRef.current += byteLength;
+    setDroppedInputBytes(droppedInputBytesRef.current);
+    setInputOverflow(true);
+    onInputOverflow?.(byteLength);
+    onInputDrop?.(byteLength);
+  }, [onInputDrop, onInputOverflow]);
+
+  /** Frames whose write outcome is unknown: shown for Copy or Discard, never resent automatically. */
+  const holdUnknownInput = useCallback((frames: readonly UnackedInputFrame[]) => {
+    if (frames.length === 0) return;
+    const text = frames.map((frame) => frame.data).join("");
+    setHeldUnknownInput((prev) => (prev ?? "") + text);
+  }, []);
+
+  const sendSequencedInput = useCallback((generation: string, stream: SequencedInputStream, data: string) => {
+    const byteLength = utf8ByteLength(data);
+    if (stream.unacked.length >= MAX_UNACKED_INPUT_FRAMES || stream.unackedBytes + byteLength > MAX_UNACKED_INPUT_BYTES) {
+      setInputAckBackpressure(true);
+      holdDroppedInput(data, byteLength);
+      return;
+    }
+    const frame: UnackedInputFrame = { inputSeq: stream.nextSeq, data, payloadSha256: payloadSha256Hex(data), byteLength };
+    stream.nextSeq += 1;
+    stream.unacked.push(frame);
+    stream.unackedBytes += byteLength;
+    sendPayload(sequencedWriteFrame(generation, clientInstanceIdRef.current, stream, frame));
+  }, [holdDroppedInput, sendPayload]);
+
   const sendInput = useCallback((payload: string | Uint8Array) => {
     // Pre-readiness user input is rejected rather than carried into the next generation; desired geometry is retained separately.
     if (!isTerminalReadyRef.current) {
@@ -868,26 +1066,75 @@ export function RemoteTerminal({
         ? new TextEncoder().encode(payload).byteLength
         : payload.byteLength;
       const text = typeof payload === "string" ? payload : new TextDecoder().decode(payload);
-      if (text.length > 0) {
-        setHeldDroppedInput((prev) => {
-          const combined = prev + text;
-          return combined.length > MAX_HELD_DROPPED_CHARS ? combined.slice(-MAX_HELD_DROPPED_CHARS) : combined;
-        });
-      }
-      droppedInputBytesRef.current += byteLength;
-      setDroppedInputBytes(droppedInputBytesRef.current);
-      setInputOverflow(true);
-      onInputOverflow?.(byteLength);
-      onInputDrop?.(byteLength);
+      holdDroppedInput(text, byteLength);
       return;
     }
     if (generationRef.current !== null) {
       const data = typeof payload === "string" ? payload : new TextDecoder().decode(payload);
+      const stream = inputStreamRef.current;
+      if (inputAckActiveRef.current && stream !== null) {
+        sendSequencedInput(generationRef.current, stream, data);
+        return;
+      }
       sendPayload(JSON.stringify({ type: "remoteWrite", generation: generationRef.current, data }));
       return;
     }
     sendPayload(payload);
-  }, [sendPayload]);
+  }, [holdDroppedInput, sendPayload, sendSequencedInput]);
+
+  /** Applies an `inputAck` / `inputReset` from the host to the sequenced-input stream. */
+  const applyInputControl = useCallback((control: InputAckMessage | InputResetMessage) => {
+    const stream = inputStreamRef.current;
+    if (control.type === "inputAck") {
+      if (
+        stream === null ||
+        control.clientInstanceId !== clientInstanceIdRef.current ||
+        control.ptyIncarnation !== stream.ptyIncarnation ||
+        control.inputEpoch !== stream.inputEpoch
+      ) return;
+      stream.acceptedSeq = Math.max(stream.acceptedSeq, control.acceptedSeq);
+      // Accepted bytes may still be lost before the PTY write; only a commit releases a frame.
+      if (control.committedSeq > stream.committedSeq) {
+        stream.committedSeq = control.committedSeq;
+        stream.unacked = stream.unacked.filter((frame) => frame.inputSeq > stream.committedSeq);
+        stream.unackedBytes = stream.unacked.reduce((total, frame) => total + frame.byteLength, 0);
+        setInputAckBackpressure(false);
+      }
+      return;
+    }
+    const pending = stream?.unacked ?? [];
+    if (normalizeInputResetReason(control.reason) === "writeOutcomeUnknown") {
+      holdUnknownInput(pending);
+    } else if (pending.length > 0) {
+      // Every other reset admitted none of these bytes, so the user may send them again explicitly.
+      const text = pending.map((frame) => frame.data).join("");
+      holdDroppedInput(text, utf8ByteLength(text));
+    }
+    inputStreamRef.current = newInputStream(control.ptyIncarnation, control.nextEpoch);
+    setInputAckBackpressure(false);
+  }, [holdDroppedInput, holdUnknownInput]);
+
+  /** Binds sequenced input to a socket's `remoteStatus`; an intact stream replays its frames verbatim. */
+  const negotiateSequencedInput = useCallback((frame: Record<string, unknown>, generation: string) => {
+    const handshake = parseInputAckHandshake(frame);
+    inputAckActiveRef.current = handshake !== null;
+    if (handshake === null) return;
+    const stream = inputStreamRef.current;
+    if (
+      stream !== null &&
+      stream.ptyIncarnation === handshake.ptyIncarnation &&
+      (handshake.inputEpoch === null || handshake.inputEpoch === stream.inputEpoch)
+    ) {
+      for (const pending of stream.unacked) {
+        sendPayload(sequencedWriteFrame(generation, clientInstanceIdRef.current, stream, pending));
+      }
+      return;
+    }
+    // Another PTY incarnation or epoch: whether the unacknowledged bytes were written is unknown.
+    if (stream !== null) holdUnknownInput(stream.unacked);
+    inputStreamRef.current = newInputStream(handshake.ptyIncarnation, handshake.inputEpoch ?? stream?.inputEpoch ?? 1);
+    setInputAckBackpressure(false);
+  }, [holdUnknownInput, sendPayload]);
 
   /* Machine controls queue until the `attached` boundary names the generation: resize is
      re-driven by that boundary, while an interrupt or scroll typed in the gap is held
@@ -989,6 +1236,14 @@ export function RemoteTerminal({
     setLineDraft("");
     setDockModifiers(NO_DOCK_MODIFIERS);
   }, [sessionId, activeTabId]);
+
+  useLayoutEffect(() => {
+    // The sequenced-input stream belongs to one PTY session; another session starts its own.
+    inputStreamRef.current = null;
+    inputAckActiveRef.current = false;
+    setHeldUnknownInput(null);
+    setInputAckBackpressure(false);
+  }, [sessionId]);
 
   useLayoutEffect(() => {
     // Software keyboards must be opened by an explicit tap, not lifecycle work.
@@ -1160,6 +1415,11 @@ export function RemoteTerminal({
     let wakeMicrotask = false;
     let attemptAbort: AbortController | null = null;
     const abort = new AbortController();
+    // Only a gateway socket dialed by URL can choose its origin; tunnels and local sockets have one.
+    const gatewayRoutes = !createLocalSocket && !isAccountSession && !createWebSocket;
+    const routeHostKey = hostId ?? transportUrl;
+    let attemptRoutes: AttachRoute[] = [{ kind: "relay", origin: transportUrl }];
+    let routeIndex = 0;
     let pendingCompletion = false;
     let presentationSequence = 0;
     let identityConfirmed = false;
@@ -1367,7 +1627,7 @@ export function RemoteTerminal({
       if (refusal !== null && REFUSAL_REASONS.has(refusal)) {
         outcomeGatesRetry = true;
         const refusalDetailRaw = error && typeof error === "object" ? (error as { detail?: unknown }).detail : undefined;
-        const refusalDetail = typeof refusalDetailRaw === "string" && refusalDetailRaw.trim() !== "" ? refusalDetailRaw.trim() : null;
+        const refusalDetail = typeof refusalDetailRaw === "string" && refusalDetailRaw.trim() !== "" ? redactErrorText(refusalDetailRaw.trim()) : null;
         latestValidatedOutcome = {
           type: "terminalOutcome",
           target: {
@@ -1397,6 +1657,16 @@ export function RemoteTerminal({
         return;
       }
 
+      // A non-final route that cannot be reached hands over to the next one at once, inside the
+      // same attempt, and is skipped by later attempts until its cooldown ends.
+      if (routeIndex < attemptRoutes.length - 1) {
+        markRouteFailed(routeHostKey, attemptRoutes[routeIndex].origin, Date.now());
+        console.warn("Terminal route failed, trying the next route", redactError(error));
+        routeIndex += 1;
+        dial(false, true);
+        return;
+      }
+
       if (onTransportFailure) {
         try {
           onTransportFailure();
@@ -1408,16 +1678,30 @@ export function RemoteTerminal({
       // If parent does not unmount/rebind (e.g. callback no-op, failed, or fallback already selected),
       // terminal ownership resumes and schedules the next retry.
       if (!disposed && attemptSeq === dialSequence) {
-        console.warn("Terminal socket connection failed, scheduling retry", error);
+        console.warn("Terminal socket connection failed, scheduling retry", redactError(error));
         scheduleRedial();
       }
     };
 
-    const dial = (automatic = false) => {
+    const dial = (automatic = false, nextRoute = false) => {
       cancelAttemptObservation();
       clearReconnectTimer();
       clearHandshakeTimer();
       if (disposed) return;
+      if (!nextRoute) {
+        attemptRoutes = gatewayRoutes
+          ? routesOutsideCooldown(routeHostKey, attachRoutesRef.current ?? [{ kind: "relay", origin: transportUrl }], Date.now())
+          : [{ kind: "relay", origin: transportUrl }];
+        routeIndex = 0;
+      }
+      if (attemptRoutes.length === 0) {
+        // `direct` was chosen and no direct route is known: never fall back to the relay silently.
+        stopRecovery("DIRECT_ROUTE_UNAVAILABLE");
+        return;
+      }
+      const route = attemptRoutes[routeIndex];
+      const handshakeBudgetMs = routeIndex < attemptRoutes.length - 1 ? NON_FINAL_ROUTE_BUDGET_MS : HANDSHAKE_TIMEOUT_MS;
+      inputAckActiveRef.current = false;
       if (automatic) {
         reconnectAttempts += 1;
       }
@@ -1468,7 +1752,7 @@ export function RemoteTerminal({
           try { currentSocket.close(); } catch { /* ignore */ }
         }
         handleDialFailure(new Error("Handshake deadline exceeded"), sequence);
-      }, HANDSHAKE_TIMEOUT_MS);
+      }, handshakeBudgetMs);
 
       observation?.publish();
 
@@ -1524,7 +1808,7 @@ export function RemoteTerminal({
           }
           requestResizeRef.current();
         };
-        socket.onclose = () => {
+        socket.onclose = (event?: { reason?: unknown }) => {
           if (disposed || sequence !== dialSequence || socketRef.current !== socket) return;
           const current = socketRef.current;
           socketRef.current = null;
@@ -1534,7 +1818,8 @@ export function RemoteTerminal({
           onSocketLifecycle?.(socketRequest.sessionId, "closed");
           if (failureHandled) return;
           failureHandled = true;
-          handleDialFailure(new Error("Socket closed"), sequence);
+          const reason = typeof event?.reason === "string" && event.reason !== "" ? `: ${redactErrorText(event.reason)}` : "";
+          handleDialFailure(new Error(`Socket closed${reason}`), sequence);
         };
         socket.onmessage = (event: any) => {
           if (disposed || sequence !== dialSequence || socketRef.current !== socket || outcomeGatesRetry) return;
@@ -1611,6 +1896,11 @@ export function RemoteTerminal({
           if (!data.startsWith('{"type":"grid')) {
             try {
               const parsed = JSON.parse(data);
+              const inputControl = parseInputControlMessage(parsed);
+              if (inputControl !== null) {
+                applyInputControl(inputControl);
+                return;
+              }
               if (parsed?.type === "agent_state") {
                 const state = parseMachineAgentStateFrame(parsed);
                 const epoch = daemonEpoch == null ? null : String(daemonEpoch).trim();
@@ -1632,6 +1922,7 @@ export function RemoteTerminal({
               if (parsed?.type === "remoteStatus" && typeof parsed.generation === "string") {
                 generationRef.current = parsed.generation;
                 lastSentGenerationRef.current = null;
+                negotiateSequencedInput(parsed, parsed.generation);
                 requestResizeRef.current();
                 // remoteStatus generation alone is NOT sufficient to establish presentation readiness.
                 return;
@@ -1851,7 +2142,7 @@ export function RemoteTerminal({
           socketRequest.sessionId,
           socketRequest.token,
           socketRequest.geometry,
-          transportUrl,
+          route.origin,
           attemptAbort.signal,
           followHostSize,
         );
@@ -1966,7 +2257,7 @@ export function RemoteTerminal({
       }
       currentSocket?.close();
     };
-  }, [onSocketLifecycle, socketRequest, transportUrl, onTransportFailure, isAccountSession, attachKey, createWebSocket, daemonEpoch, followHostSize, onAgentStateFrame, createLocalSocket]);
+  }, [onSocketLifecycle, socketRequest, transportUrl, onTransportFailure, isAccountSession, attachKey, createWebSocket, daemonEpoch, followHostSize, onAgentStateFrame, createLocalSocket, hostId]);
 
   const handleWheel = (event: React.WheelEvent<HTMLDivElement>) => {
     const socket = socketRef.current;
@@ -2385,6 +2676,20 @@ export function RemoteTerminal({
     sendInput(new TextEncoder().encode(sequence));
   };
 
+  /// Clipboard text from a paste event or the dock's Paste key. Always verbatim UTF-8: routing it
+  /// through sendKey would let literal text like "up", "ctrl-c", or "toString" become key commands.
+  const pasteText = (text: string) => {
+    // Text typed before the paste must not be overtaken by it.
+    flushSinkText();
+    if (!text) return;
+    const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    if (normalized.includes("\n")) {
+      sendText(`\x1b[200~${normalized}\x1b[201~`);
+    } else {
+      sendText(normalized);
+    }
+  };
+
   /// Line mode: the whole edited line goes out at once, followed by Enter. Hangul in it is sent as
   /// the IME composed it; the dock's modifiers do not apply to a line.
   const submitLine = () => {
@@ -2450,6 +2755,12 @@ export function RemoteTerminal({
               <span>Some typing was dropped</span>
             </span>
           ) : null}
+          {inputAckBackpressure ? (
+            <span data-testid="remote-terminal-input-backpressure" role="status" className={`${chip} text-status-warning`}>
+              <span className="size-1.5 rounded-full bg-current" aria-hidden="true" />
+              <span>Waiting for the terminal to take typed keys</span>
+            </span>
+          ) : null}
           {pendingInputBytes > 0 ? (
             <span data-testid="remote-terminal-buffered-indicator" className={`${chip} text-status-warning`}>
               <span className="size-1.5 rounded-full bg-current" aria-hidden="true" />
@@ -2498,6 +2809,37 @@ export function RemoteTerminal({
           )}
         </span>
       </div>
+      {heldUnknownInput !== null ? (
+        <div
+          data-testid="remote-terminal-input-unknown-held"
+          data-input-state="unknown(held)"
+          role="alert"
+          className="flex shrink-0 flex-wrap items-center gap-2 border-b border-chat-border bg-chat-surface px-2.5 py-1.5 text-xs text-chat-foreground"
+        >
+          <span className="min-w-0 flex-1 truncate text-status-warning" title={heldUnknownInput}>
+            Not sure this reached the terminal, so it was not resent:{" "}
+            <span className="font-mono text-chat-foreground-secondary">{heldUnknownInput.replace(/\r\n|\r|\n/g, "↵")}</span>
+          </span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              data-testid="remote-terminal-copy-unknown-held"
+              onClick={() => { void navigator.clipboard?.writeText(heldUnknownInput).catch(() => undefined); }}
+              className="rounded border border-chat-border px-2 py-0.5 text-chat-foreground transition-colors hover:bg-chat-surface-hover"
+            >
+              Copy
+            </button>
+            <button
+              type="button"
+              data-testid="remote-terminal-discard-unknown-held"
+              onClick={() => setHeldUnknownInput(null)}
+              className="rounded px-1.5 py-0.5 text-chat-foreground-secondary transition-colors hover:text-chat-foreground"
+            >
+              Discard
+            </button>
+          </div>
+        </div>
+      ) : null}
       {heldDroppedInput.length > 0 ? (
         <div
           data-testid="remote-terminal-dropped-input-bar"
@@ -2640,21 +2982,11 @@ export function RemoteTerminal({
         }}
         onPaste={(event) => {
           event.preventDefault();
-          // Text typed before the paste must not be overtaken by it.
-          flushSinkText();
-          const text =
+          pasteText(
             event.clipboardData?.getData("text/plain") ||
             event.clipboardData?.getData("text") ||
-            "";
-          if (!text) return;
-          const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-          // Paste is always verbatim UTF-8: routing through sendKey would let literal
-          // text like "up", "ctrl-c", or "toString" be interpreted as key commands.
-          if (normalized.includes("\n")) {
-            sendText(`\x1b[200~${normalized}\x1b[201~`);
-          } else {
-            sendText(normalized);
-          }
+            "",
+          );
         }}
         className={`relative min-h-0 flex-1 ${followHostSize ? "overflow-x-auto overflow-y-hidden" : "overflow-hidden"} bg-terminal outline-none motion-reduce:transition-none`}
         style={{
@@ -2865,6 +3197,7 @@ export function RemoteTerminal({
           onInputModeChange={setInputMode}
           compact={lineMode && lineFocused}
           keyboardOpen={keyboardOpen}
+          onPasteText={pasteText}
         />
       ) : null}
       {showKeyDock ? (

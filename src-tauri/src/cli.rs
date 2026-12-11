@@ -15,6 +15,7 @@ use host_ref::HostRefusal;
 pub mod billing;
 pub mod direct_trust;
 pub mod join_link;
+pub mod run_window;
 pub mod supervisor_engine;
 pub mod supervisor_goal;
 pub mod supervisor_dispatch;

@@ -13,7 +13,15 @@ const SW_SOURCE = readFileSync(
 type Listener = (event: Record<string, unknown>) => void;
 
 /** Runs the shipped sw.js in a bare worker-like global and captures its event listeners. */
-function loadServiceWorker(windows: Array<{ url: string; focus: () => Promise<unknown>; postMessage: (m: unknown) => void }> = []) {
+type TestWindow = {
+  url: string;
+  focus: () => Promise<unknown>;
+  postMessage: (m: unknown) => void;
+  visibilityState?: string;
+  focused?: boolean;
+};
+
+function loadServiceWorker(windows: TestWindow[] = []) {
   const listeners = new Map<string, Listener>();
   const showNotification = vi.fn(async () => undefined);
   const openWindow = vi.fn(async () => null);
@@ -154,5 +162,60 @@ describe("service worker push handling", () => {
     const sw = loadServiceWorker([{ url: "https://phone.example.test/", focus: vi.fn(async () => undefined), postMessage }]);
     await sw.dispatch("notificationclick", { notification: { close: vi.fn(), data: { sessionId: "s1", state: "waiting_input" } } });
     expect(postMessage).toHaveBeenCalledWith({ type: "ferryx:open-session", sessionId: "s1" });
+  });
+
+  it("opens the session row for finished and error alerts on both tap paths", async () => {
+    const url = "/?panel=session&session=mac%3As1";
+    const cold = loadServiceWorker([]);
+    await cold.dispatch("push", {
+      data: pushData({ agent_id: "mac:s1", state: "error", title: "Agent stopped with an error", body: "Claude", url, loudness: "active" }),
+    });
+    expect(cold.showNotification).toHaveBeenCalledWith("Agent stopped with an error", expect.objectContaining({
+      tag: "mac:s1",
+      data: { sessionId: "mac:s1", state: "error", url },
+    }));
+    await cold.dispatch("notificationclick", { notification: { close: vi.fn(), data: { sessionId: "mac:s1", state: "error", url } } });
+    expect(cold.openWindow).toHaveBeenCalledWith("https://phone.example.test" + url);
+
+    const postMessage = vi.fn();
+    const warm = loadServiceWorker([{ url: "https://phone.example.test/", focus: vi.fn(async () => undefined), postMessage }]);
+    await warm.dispatch("notificationclick", { notification: { close: vi.fn(), data: { sessionId: "mac:s1", state: "finished", url } } });
+    expect(postMessage).toHaveBeenCalledWith({ type: "ferryx:open-url", url });
+
+    // A finished alert whose link was lost opens the session list, never a backend-id route.
+    postMessage.mockClear();
+    await warm.dispatch("notificationclick", { notification: { close: vi.fn(), data: { sessionId: "mac:s1", state: "finished" } } });
+    expect(postMessage).toHaveBeenCalledWith({ type: "ferryx:open-url", url: "/?panel=session" });
+  });
+
+  it("maps loudness to how hard the notification interrupts, not to its state", async () => {
+    const sw = loadServiceWorker([]);
+    await sw.dispatch("push", { data: pushData({ agent_id: "mac:s1", state: "finished", title: "t", body: "b", loudness: "passive" }) });
+    expect(sw.showNotification).toHaveBeenLastCalledWith("t", expect.objectContaining({ silent: true, renotify: false }));
+    await sw.dispatch("push", { data: pushData({ agent_id: "mac:s1", state: "decision", title: "t", body: "b", loudness: "timeSensitive" }) });
+    expect(sw.showNotification).toHaveBeenLastCalledWith("t", expect.objectContaining({ requireInteraction: true }));
+    const last = sw.showNotification.mock.calls.at(-1) as unknown as [string, { data: { state: string } }];
+    expect(last[1].data.state).toBe("decision");
+  });
+
+  it("shows an in-app chip instead of a notification while the app is in front", async () => {
+    const postMessage = vi.fn();
+    const url = "/?panel=decision&session=mac%3As1";
+    const sw = loadServiceWorker([
+      { url: "https://phone.example.test/", focus: vi.fn(async () => undefined), postMessage, visibilityState: "visible", focused: true },
+    ]);
+    await sw.dispatch("push", { data: pushData({ agent_id: "mac:s1", state: "decision", title: "Decision needed", body: "Claude", url }) });
+    expect(sw.showNotification).not.toHaveBeenCalled();
+    expect(postMessage).toHaveBeenCalledTimes(1);
+    expect(postMessage).toHaveBeenCalledWith({ type: "ferryx:alert-chip", title: "Decision needed", body: "Claude", state: "decision", url });
+
+    // A hidden or unfocused window still gets the OS notification, and no chip.
+    const hiddenPost = vi.fn();
+    const hidden = loadServiceWorker([
+      { url: "https://phone.example.test/", focus: vi.fn(async () => undefined), postMessage: hiddenPost, visibilityState: "hidden", focused: false },
+    ]);
+    await hidden.dispatch("push", { data: pushData({ agent_id: "mac:s1", state: "decision", title: "Decision needed", body: "Claude", url }) });
+    expect(hidden.showNotification).toHaveBeenCalledTimes(1);
+    expect(hiddenPost).not.toHaveBeenCalled();
   });
 });

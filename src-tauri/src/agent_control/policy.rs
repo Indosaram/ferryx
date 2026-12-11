@@ -419,6 +419,7 @@ pub fn audit_op_name(op: &AgentControlOp) -> &'static str {
         AgentControlOp::Triage(_) => TeamMachineOp::Triage.op_name(),
         AgentControlOp::ScheduledSend(_) => TeamMachineOp::ScheduledSend.op_name(),
         AgentControlOp::ClearUnknownDraft(_) => TeamMachineOp::ClearUnknownDraft.op_name(),
+        AgentControlOp::HostResources(_) => TeamMachineOp::HostResources.op_name(),
     }
 }
 
@@ -437,7 +438,7 @@ pub fn audit_session(op: &AgentControlOp) -> Option<String> {
         | AgentControlOp::ScheduledSend(_)
         | AgentControlOp::ClearUnknownDraft(_) => op.team_session_id().map(str::to_string),
         AgentControlOp::InboxAnswer(_) | AgentControlOp::InboxCancel(_) => None,
-        AgentControlOp::List | AgentControlOp::Events { .. } => None,
+        AgentControlOp::List | AgentControlOp::Events { .. } | AgentControlOp::HostResources(_) => None,
     }
 }
 
@@ -459,7 +460,8 @@ pub fn audit_request(op: &AgentControlOp) -> Option<String> {
         | AgentControlOp::Read { .. }
         | AgentControlOp::Wait { .. }
         | AgentControlOp::Events { .. }
-        | AgentControlOp::Acknowledge { .. } => None,
+        | AgentControlOp::Acknowledge { .. }
+        | AgentControlOp::HostResources(_) => None,
     }
 }
 
@@ -506,7 +508,8 @@ pub fn audit_text(op: &AgentControlOp) -> Option<String> {
         | AgentControlOp::InboxAnswer(_)
         | AgentControlOp::InboxCancel(_)
         | AgentControlOp::Triage(_)
-        | AgentControlOp::ClearUnknownDraft(_) => return None,
+        | AgentControlOp::ClearUnknownDraft(_)
+        | AgentControlOp::HostResources(_) => return None,
     };
     let line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.is_empty() {

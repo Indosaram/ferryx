@@ -1,4 +1,10 @@
 import type { HostEndpoint } from "../state/remoteHostStore";
+import {
+  authorizeRequestInit,
+  noteCookieSessionResponse,
+  resolveCredential,
+  type RemoteAuthCredential,
+} from "./cookieAuth";
 
 // Host API calls go through these: a relay base with an encrypted session never sees plaintext.
 export { remoteFetch, remoteOpenSocket, remoteSocketTarget } from "./relayE2E";
@@ -98,26 +104,31 @@ export function noteTokenRotation(previous: string, response: Response): void {
   for (const listener of tokenRotationListeners) listener(previous, fresh);
 }
 
-/** Each dial (including retries) gets its own target-bound, single-use ticket. */
+/**
+ * Each dial (including retries) gets its own target-bound, single-use ticket. A cookie session
+ * asks for it with the same-origin cookie and `X-Ferryx-Csrf`, never a bearer.
+ */
 export async function remoteSocketUrl(
   baseUrl: string,
   target: string,
-  deviceToken: string,
+  auth: string | RemoteAuthCredential,
   signal?: AbortSignal,
 ): Promise<string> {
+  const credential = resolveCredential(auth);
   const base = new URL(baseUrl);
   const socket = new URL(`${baseUrl}${target}`);
   socket.protocol = base.protocol === "https:" ? "wss:" : "ws:";
-  const response = await fetchWithDeadline(`${baseUrl}/api/v1/socket-ticket`, {
+  const response = await fetchWithDeadline(`${baseUrl}/api/v1/socket-ticket`, authorizeRequestInit(credential, {
     method: "POST",
-    headers: { Authorization: `Bearer ${deviceToken}`, "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ target }),
     signal,
-  });
+  }));
+  noteCookieSessionResponse(credential, response.status);
   if (!response.ok) {
     throw new SocketTicketError(response.status, `Socket ticket request failed (${response.status})`);
   }
-  noteTokenRotation(deviceToken, response);
+  if (credential.mode === "bearer") noteTokenRotation(credential.token, response);
   const data: unknown = await response.json();
   if (!data || typeof data !== "object" || !("ticket" in data)
     || typeof data.ticket !== "string" || !data.ticket) throw new Error("Invalid socket ticket response");

@@ -56,6 +56,8 @@ mod shortcut_dispatch;
 pub mod ssh;
 pub mod terminal;
 pub mod theme;
+#[cfg(feature = "desktop")]
+pub mod tray;
 pub mod util;
 pub mod vault;
 #[cfg(feature = "desktop")]

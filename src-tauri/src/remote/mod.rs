@@ -16,6 +16,7 @@ pub mod browser_ws;
 pub mod cloud_socket;
 pub mod companion_state;
 pub mod dag_api;
+pub mod device_logs;
 pub mod direct_api;
 pub mod direct_lease;
 pub mod discovery;

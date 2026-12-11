@@ -70,6 +70,9 @@ default = ["desktop", "hub-slack", "hub-discord", "hub-voice", "hub-telegram", "
 desktop = [
     "native-terminal",
     "dep:tauri",
+    # The cross-platform tray (src/tray) and its summon hotkey are GUI-only.
+    "tauri/tray-icon",
+    "dep:tauri-plugin-global-shortcut",
     "dep:tauri-plugin-notification",
     "dep:tauri-plugin-dialog",
     "dep:tauri-plugin-process",
@@ -250,6 +253,9 @@ openssl = { version = "=0.10.81", features = ["vendored"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
 tauri-plugin-updater = { version = "2", optional = true }
+# Summon hotkey (src/tray/hotkey.rs). 2.4 requires tauri ^2.12; stay on 2.3.x until tauri
+# itself is bumped.
+tauri-plugin-global-shortcut = { version = "~2.3", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 ferryx-rd-decode = { path = "../crates/ferryx-rd/ferryx-rd-decode", optional = true, features = ["ffmpeg", "videotoolbox"] }

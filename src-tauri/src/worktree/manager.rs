@@ -8,6 +8,7 @@ use crate::worktree::model::{
 };
 use crate::worktree::naming;
 use super::custody;
+use super::hydrate;
 use super::model::{RetirementReceipt, RetirementTier, RetirementState, RetirementPurgePreview};
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -696,6 +697,7 @@ impl WorktreeManager {
         )?;
 
         let target_canonical = self.canonical_allowed_path(&options.path)?;
+        self.hydrate_new_worktree(&target_canonical);
         let result = inspect_worktree(&target_canonical).unwrap_or_else(|_| Worktree {
             path: target_canonical,
             head: String::new(),
@@ -707,6 +709,31 @@ impl WorktreeManager {
         });
         self.bump_revision();
         Ok(result)
+    }
+
+    /// Best-effort: copies the primary checkout's `.worktreeinclude` entries into a new worktree.
+    /// A missing include file is a no-op, the primary checkout is only read, and a failure is
+    /// logged without failing the creation that already succeeded.
+    fn hydrate_new_worktree(&self, worktree_path: &Path) {
+        match hydrate::hydrate_worktree(&self.repo_root, worktree_path) {
+            Ok(report) => {
+                if report.copied_entries > 0 || !report.rejected.is_empty() || report.truncated {
+                    tracing::info!(
+                        path = %worktree_path.display(),
+                        copied = report.copied_entries,
+                        method = ?report.method,
+                        rejected = report.rejected.len(),
+                        truncated = report.truncated,
+                        "hydrated worktree from .worktreeinclude"
+                    );
+                }
+            }
+            Err(error) => tracing::warn!(
+                path = %worktree_path.display(),
+                %error,
+                "worktree hydration from .worktreeinclude failed"
+            ),
+        }
     }
 
     /// Best-effort: lists the managed worktree dir that holds `worktree_path` (and any legacy

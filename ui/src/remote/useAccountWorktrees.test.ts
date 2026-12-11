@@ -1,7 +1,13 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import * as accountAttachModule from "./accountAttach";
-import { useAccountWorktrees } from "./useAccountWorktrees";
+import {
+  connectionFailureGraceMs,
+  rankConnectionFailure,
+  retryAfterSecondsFrom,
+  TRANSIENT_FAILURE_GRACE_MS,
+  useAccountWorktrees,
+} from "./useAccountWorktrees";
 import {
   listMachines,
   allocateSession,
@@ -254,6 +260,9 @@ describe("useAccountWorktrees machine discovery and plan limits", () => {
     { failure: new TypeError("network unavailable"), code: "TRANSPORT_ERROR" },
     { failure: new AccountSessionError(PLAN_LIMIT_REACHED, "limit", 402), code: "PLAN_LIMIT" },
     { failure: new AttachTunnelRefusedError(REMOTE_SUSPENDED), code: "PLAN_LIMIT" },
+    { failure: new AccountSessionError("RATE_LIMITED", "slow down", 429), code: "RATE_LIMITED" },
+    { failure: new TunnelError("TOO_MANY_REQUESTS", "slow down", 429), code: "RATE_LIMITED" },
+    { failure: new TunnelError("DIRECT_ROUTE_UNAVAILABLE", "no direct route"), code: "DIRECT_ROUTE_UNAVAILABLE" },
   ])("returns $code when acquisition fails with $failure.name / $failure.message", async ({ failure, code }) => {
     // Given a discovered machine whose initial probe failed before opening a tunnel.
     const listed = createDeferred<AccountMachineView[]>();
@@ -438,5 +447,32 @@ describe("useAccountWorktrees machine discovery and plan limits", () => {
       }),
     );
     expect(onPlanLimit).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("connection failure classification", () => {
+  it("ranks a stale credential over a rate limit over a forced direct route over transport noise", () => {
+    expect(rankConnectionFailure(["MACHINE_OFFLINE", "TRANSPORT_ERROR", "RATE_LIMITED"])).toBe("RATE_LIMITED");
+    expect(rankConnectionFailure(["RATE_LIMITED", "UNAUTHORIZED"])).toBe("UNAUTHORIZED");
+    expect(rankConnectionFailure(["DIRECT_ROUTE_UNAVAILABLE", "MACHINE_KEY_CHANGED"])).toBe("MACHINE_KEY_CHANGED");
+    expect(rankConnectionFailure(["TRANSPORT_ERROR", "DIRECT_ROUTE_UNAVAILABLE"])).toBe("DIRECT_ROUTE_UNAVAILABLE");
+    expect(rankConnectionFailure(["DIRECT_ROUTE_UNAVAILABLE", "RATE_LIMITED"])).toBe("RATE_LIMITED");
+    expect(rankConnectionFailure([])).toBeNull();
+  });
+
+  it("gives transient failures a 2.5 s grace and shows credential failures at once", () => {
+    expect(TRANSIENT_FAILURE_GRACE_MS).toBe(2_500);
+    expect(connectionFailureGraceMs("RATE_LIMITED")).toBe(2_500);
+    expect(connectionFailureGraceMs("TRANSPORT_ERROR")).toBe(2_500);
+    expect(connectionFailureGraceMs("MACHINE_OFFLINE")).toBe(2_500);
+    expect(connectionFailureGraceMs("UNAUTHORIZED")).toBe(0);
+    expect(connectionFailureGraceMs("MACHINE_KEY_CHANGED")).toBe(0);
+  });
+
+  it("reads a positive Retry-After in whole seconds from the error or its details", () => {
+    expect(retryAfterSecondsFrom({ retryAfterSeconds: 12 })).toBe(12);
+    expect(retryAfterSecondsFrom({ details: { retryAfter: "2.2" } })).toBe(3);
+    expect(retryAfterSecondsFrom({ retryAfter: 0 })).toBeUndefined();
+    expect(retryAfterSecondsFrom(null)).toBeUndefined();
   });
 });

@@ -201,6 +201,9 @@ pub enum AgentControlOp {
     ScheduledSend(ScheduledSendPayload),
     /// Resolves a send held with an unknown outcome and drops the unknown human draft.
     ClearUnknownDraft(ClearUnknownDraftPayload),
+    /// Reads the machine's resource pressure for lane placement. Changes nothing; a paired host
+    /// answers it from `GET /api/v1/resources`.
+    HostResources(HostResourcesPayload),
 }
 
 fn is_zero_u64(value: &u64) -> bool {
@@ -217,6 +220,7 @@ impl AgentControlOp {
             | Self::Deliver { .. }
             | Self::Spawn { .. } => true,
             Self::List | Self::Read { .. } | Self::Wait { .. } | Self::Events { .. } | Self::Acknowledge { .. } => false,
+            Self::HostResources(_) => false,
             Self::Ask(_)
             | Self::InboxAnswer(_)
             | Self::InboxCancel(_)
@@ -240,7 +244,12 @@ impl AgentControlOp {
             | Self::Triage(TriagePayload { request_id, .. })
             | Self::ScheduledSend(ScheduledSendPayload { request_id, .. })
             | Self::ClearUnknownDraft(ClearUnknownDraftPayload { request_id, .. }) => Some(request_id.clone()),
-            Self::List | Self::Read { .. } | Self::Wait { .. } | Self::Events { .. } | Self::Acknowledge { .. } => None,
+            Self::List
+            | Self::Read { .. }
+            | Self::Wait { .. }
+            | Self::Events { .. }
+            | Self::Acknowledge { .. }
+            | Self::HostResources(_) => None,
         };
         id.filter(|id| !id.is_empty())
     }
@@ -254,6 +263,7 @@ impl AgentControlOp {
             Self::Triage(_) => Some(TeamMachineOp::Triage),
             Self::ScheduledSend(_) => Some(TeamMachineOp::ScheduledSend),
             Self::ClearUnknownDraft(_) => Some(TeamMachineOp::ClearUnknownDraft),
+            Self::HostResources(_) => Some(TeamMachineOp::HostResources),
             Self::List
             | Self::Read { .. }
             | Self::Send { .. }
@@ -275,7 +285,7 @@ impl AgentControlOp {
             | Self::Triage(TriagePayload { session_id, .. })
             | Self::ScheduledSend(ScheduledSendPayload { session_id, .. })
             | Self::ClearUnknownDraft(ClearUnknownDraftPayload { session_id, .. }) => Some(session_id),
-            Self::InboxAnswer(_) | Self::InboxCancel(_) => None,
+            Self::InboxAnswer(_) | Self::InboxCancel(_) | Self::HostResources(_) => None,
             Self::List
             | Self::Read { .. }
             | Self::Send { .. }
@@ -1426,5 +1436,23 @@ mod tests {
         for op in TeamMachineOp::ALL {
             assert!(!(op.is_input_mutation() && op.is_state_mutation()), "{op:?}");
         }
+    }
+
+    #[test]
+    fn host_resources_is_a_read_gated_by_resource_pressure() {
+        let op: AgentControlOp =
+            serde_json::from_value(serde_json::json!({"op": "hostResources", "requestId": "r-1"})).unwrap();
+        assert_eq!(op, AgentControlOp::HostResources(HostResourcesPayload { request_id: "r-1".into() }));
+        assert_eq!(op.team_machine_op(), Some(TeamMachineOp::HostResources));
+        assert!(!op.is_input_mutation());
+        assert_eq!(op.mutation_request_id(), None);
+        assert_eq!(op.team_session_id(), None);
+        assert_eq!(
+            required_capability(&op, Some("other-host")),
+            crate::daemon::protocol::RESOURCE_PRESSURE_V1
+        );
+        assert_eq!(policy::audit_op_name(&op), "hostResources");
+        assert_eq!(policy::audit_session(&op), None);
+        assert_eq!(policy::audit_text(&op), None);
     }
 }

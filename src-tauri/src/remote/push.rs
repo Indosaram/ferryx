@@ -1,8 +1,14 @@
 //! Phone push: VAPID keys, subscriptions persisted per paired device, and the sender.
 //!
-//! The payload names the agent, its worktree and the state. Terminal content never enters it.
-//! Push is for decision cards only (plan D13): a new supervisor escalation, deep-linked to its
-//! card, never progress, retries or finished sessions.
+//! The payload names the agent, its worktree and the state. Terminal content never enters it:
+//! no screen text, transcript, command, secret or host path ([`AgentStateNotification::public`]
+//! scrubs every free-text field at the send boundary).
+//! Approved policy A6 supersedes the earlier decision-only plan D13: a new supervisor
+//! escalation pushes as [`PushKind::Decision`], a finished turn as [`PushKind::Finished`]
+//! (gated by [`FinishedMode`], default [`FinishedMode::LongTurns`]) and a session error as
+//! [`PushKind::Error`] (on by default). Progress and retries never push. Each alert episode takes
+//! at most one surface per subscription (hub `push_policy::DecisionGate::claim_alert_surface`),
+//! and its loudness ([`AlertLoudness`]) is independent of its severity.
 //! Sending goes through the async reqwest client; key and store disk I/O runs on blocking
 //! workers.
 
@@ -13,6 +19,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+pub use ferryx_hub::supervisor::push_policy::{
+    AlertLoudness, AlertSurface, RecipientPresence, SuppressReason,
+};
 /// Stored next to the auth store.
 pub const PUSH_SUBSCRIPTIONS_FILE: &str = "push-subscriptions.json";
 pub const PUSH_VAPID_FILE: &str = "push-vapid.json";
@@ -39,7 +48,7 @@ pub struct AgentStateNotification {
     pub agent_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<String>,
-    pub state: String, // "decision" or "test"
+    pub state: String, // "decision", "finished", "error" or "test"
     pub title: String,
     pub body: String,
     /// Where a tap goes (a path on the phone's own origin). Absent for the test alert.
@@ -47,8 +56,117 @@ pub struct AgentStateNotification {
     pub url: Option<String>,
 }
 
+/// Longest free-text field a push carries, in characters.
+const PUSH_TEXT_MAX_CHARS: usize = 120;
+
+impl AgentStateNotification {
+    /// The alert kind this notification's state names; `None` for the test alert.
+    pub fn kind(&self) -> Option<PushKind> {
+        match self.state.as_str() {
+            "decision" => Some(PushKind::Decision),
+            "finished" => Some(PushKind::Finished),
+            "error" => Some(PushKind::Error),
+            _ => None,
+        }
+    }
+
+    /// How loud this alert is for a subscription with `overrides`. The test alert is `Active`.
+    pub fn loudness(&self, overrides: &LoudnessOverrides) -> AlertLoudness {
+        self.kind().map_or(AlertLoudness::Active, |kind| overrides.resolve(kind))
+    }
+
+    /// The payload allowlist, applied at every send: free text is scrubbed of host paths, URL
+    /// credentials and queries, bearer tokens, PIN-like numbers and control or bidi characters,
+    /// and bounded; a tap target that is not one of our own panel paths is dropped.
+    pub fn public(&self) -> Self {
+        Self {
+            agent_id: self.agent_id.chars().filter(|c| !is_hidden_char(*c)).collect(),
+            agent_name: scrub_push_text(&self.agent_name),
+            worktree: self.worktree.as_deref().map(scrub_push_text).filter(|label| !label.is_empty()),
+            state: self.state.clone(),
+            title: scrub_push_text(&self.title),
+            body: scrub_push_text(&self.body),
+            url: self.url.clone().filter(|url| is_panel_link(url)),
+        }
+    }
+}
+
+/// A tap target we issued: a same-origin `/?panel=` path with no control characters.
+fn is_panel_link(url: &str) -> bool {
+    url.starts_with("/?panel=") && url.len() <= 2048 && !url.chars().any(|c| c.is_control() || c == '\\')
+}
+
+fn is_hidden_char(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// One whitespace-free token of push text, made safe to show on a lock screen.
+fn scrub_token(token: &str) -> String {
+    let lower = token.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return match url::Url::parse(token) {
+            Ok(mut url) => {
+                let _ = url.set_username("");
+                let _ = url.set_password(None);
+                url.set_query(None);
+                url.set_fragment(None);
+                url.to_string()
+            }
+            Err(_) => "[link]".to_string(),
+        };
+    }
+    let digits = token.trim_matches(|c: char| !c.is_ascii_digit());
+    if digits.len() == 6 && digits.chars().all(|c| c.is_ascii_digit()) {
+        return token.replace(digits, "[redacted]");
+    }
+    token.to_string()
+}
+
+/// The free-text scrub every push field goes through (see [`AgentStateNotification::public`]).
+pub fn scrub_push_text(raw: &str) -> String {
+    let visible: String = raw.chars().map(|c| if is_hidden_char(c) { ' ' } else { c }).collect();
+    let without_paths = crate::remote::browser_security::sanitize_public_string(&visible);
+    let mut out: Vec<String> = Vec::new();
+    let mut redact_next = false;
+    for token in without_paths.split_whitespace() {
+        if redact_next {
+            out.push("[redacted]".to_string());
+            redact_next = false;
+            continue;
+        }
+        if token.eq_ignore_ascii_case("bearer") {
+            redact_next = true;
+            out.push(token.to_string());
+            continue;
+        }
+        out.push(scrub_token(token));
+    }
+    let joined = out.join(" ");
+    match joined.char_indices().nth(PUSH_TEXT_MAX_CHARS) {
+        Some((cut, _)) => format!("{}...", &joined[..cut]),
+        None => joined,
+    }
+}
+
 pub fn format_agent_push_payload(notif: &AgentStateNotification) -> Result<String, String> {
     serde_json::to_string(notif).map_err(|e| e.to_string())
+}
+
+/// The Web Push body: the notification plus its `loudness`, which the service worker maps to
+/// `silent` / `requireInteraction`.
+pub fn format_agent_push_payload_with_loudness(
+    notif: &AgentStateNotification,
+    loudness: AlertLoudness,
+) -> Result<String, String> {
+    let mut value = serde_json::to_value(notif).map_err(|e| e.to_string())?;
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            "loudness".to_string(),
+            serde_json::to_value(loudness).map_err(|e| e.to_string())?,
+        );
+    }
+    serde_json::to_string(&value).map_err(|e| e.to_string())
 }
 
 /// When a finished turn is pushed.
@@ -73,6 +191,41 @@ impl FinishedMode {
 
 fn default_true() -> bool {
     true
+}
+
+/// The owner's loudness per alert kind on one subscription; an unset kind uses its default
+/// ([`AlertLoudness`] is decoupled from severity, so this never changes a badge or state).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoudnessOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<AlertLoudness>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished: Option<AlertLoudness>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<AlertLoudness>,
+}
+
+impl LoudnessOverrides {
+    /// The owner's choice for `kind`, if any.
+    pub fn get(&self, kind: PushKind) -> Option<AlertLoudness> {
+        match kind {
+            PushKind::Decision => self.decision,
+            PushKind::Finished => self.finished,
+            PushKind::Error => self.error,
+        }
+    }
+
+    pub fn resolve(&self, kind: PushKind) -> AlertLoudness {
+        self.get(kind).unwrap_or(kind.default_loudness())
+    }
+
+    /// Applies the kinds `update` names, keeping the rest.
+    pub fn merge(&mut self, update: &LoudnessOverrides) {
+        self.decision = update.decision.or(self.decision);
+        self.finished = update.finished.or(self.finished);
+        self.error = update.error.or(self.error);
+    }
 }
 
 /// Body of `POST /api/push/subscribe`: the browser subscription plus the alert preferences.
@@ -105,6 +258,11 @@ pub struct PushPreferences {
     pub phone_needs_input: Option<bool>,
     #[serde(default)]
     pub phone_finished_mode: Option<FinishedMode>,
+    #[serde(default)]
+    pub phone_error_enabled: Option<bool>,
+    /// Per-kind loudness; kinds left unset keep their stored choice.
+    #[serde(default)]
+    pub phone_loudness: Option<LoudnessOverrides>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -115,6 +273,11 @@ pub struct StoredSubscription {
     pub keys: PushSubscriptionKeys,
     pub needs_input: bool,
     pub finished_mode: FinishedMode,
+    /// Error alerts are on unless the owner turned them off.
+    #[serde(default = "default_true")]
+    pub error_enabled: bool,
+    #[serde(default)]
+    pub loudness: LoudnessOverrides,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -260,6 +423,8 @@ impl PushStore {
             {
                 return Err(PushStoreError::ForeignEndpoint);
             }
+            // A re-subscribe refreshes keys; the error switch and loudness it does not carry stay.
+            let previous = subs.get(&request.endpoint).cloned();
             subs.insert(
                 request.endpoint.clone(),
                 StoredSubscription {
@@ -268,6 +433,8 @@ impl PushStore {
                     keys: request.keys,
                     needs_input: request.phone_needs_input,
                     finished_mode: request.phone_finished_mode,
+                    error_enabled: previous.as_ref().is_none_or(|stored| stored.error_enabled),
+                    loudness: previous.map(|stored| stored.loudness).unwrap_or_default(),
                 },
             );
             Ok(())
@@ -296,13 +463,28 @@ impl PushStore {
                 if let Some(mode) = prefs.phone_finished_mode {
                     stored.finished_mode = mode;
                 }
+                if let Some(error_enabled) = prefs.phone_error_enabled {
+                    stored.error_enabled = error_enabled;
+                }
+                if let Some(loudness) = &prefs.phone_loudness {
+                    stored.loudness.merge(loudness);
+                }
                 count += 1;
             }
-            // An iOS install has no Web Push subscription, so its only row is the APNs token.
-            // APNs carries no finished-turn mode, so only the needs-input switch applies.
+            // An iOS install has no Web Push subscription, so its only row is the APNs token,
+            // and the same preferences apply to it.
             for stored in apns.values_mut().filter(|stored| stored.device_id == device_id) {
                 if let Some(needs_input) = prefs.phone_needs_input {
                     stored.needs_input = needs_input;
+                }
+                if let Some(mode) = prefs.phone_finished_mode {
+                    stored.finished_mode = mode;
+                }
+                if let Some(error_enabled) = prefs.phone_error_enabled {
+                    stored.error_enabled = error_enabled;
+                }
+                if let Some(loudness) = &prefs.phone_loudness {
+                    stored.loudness.merge(loudness);
                 }
                 count += 1;
             }
@@ -410,6 +592,7 @@ impl PushStore {
             if apns.get(token).is_some_and(|stored| stored.device_id != device_id) {
                 return Err(PushStoreError::ForeignEndpoint);
             }
+            let previous = apns.get(token).cloned();
             apns.insert(
                 token.to_string(),
                 crate::remote::apns::ApnsSubscription {
@@ -417,6 +600,9 @@ impl PushStore {
                     token: token.to_string(),
                     environment,
                     needs_input,
+                    finished_mode: previous.as_ref().map(|stored| stored.finished_mode).unwrap_or_default(),
+                    error_enabled: previous.as_ref().is_none_or(|stored| stored.error_enabled),
+                    loudness: previous.map(|stored| stored.loudness).unwrap_or_default(),
                 },
             );
             Ok(())
@@ -614,10 +800,13 @@ impl PushService {
         .map_err(|error| error.message)
     }
 
-    /// Encrypts and posts one message, deleting the subscription on 404/410.
+    /// Encrypts and posts one message, deleting the subscription on 404/410. The payload passes
+    /// the allowlist ([`AgentStateNotification::public`]) and carries the subscription's loudness.
     pub async fn send(self: &Arc<Self>, sub: &StoredSubscription, notif: &AgentStateNotification) -> SendOutcome {
+        let notif = notif.public();
+        let loudness = notif.loudness(&sub.loudness);
         let outcome = match self.vapid().await {
-            Ok(vapid) => match encrypt_request(&vapid, sub, notif) {
+            Ok(vapid) => match encrypt_request(&vapid, sub, &notif, loudness) {
                 Ok(request) => self.post(request).await,
                 Err(error) => SendOutcome::Failed(error),
             },
@@ -658,6 +847,16 @@ impl PushService {
         self.apns.get_or_init(|| probed).clone()
     }
 
+    /// Whether APNs is set up on this install: `Unconfigured` without `FERRYX_APNS_*`, which is
+    /// the normal state of a third-party install (Web Push still works).
+    pub async fn apns_status(self: &Arc<Self>) -> ApnsStatus {
+        if self.apns().await.is_some() {
+            ApnsStatus::Configured
+        } else {
+            ApnsStatus::Unconfigured
+        }
+    }
+
     /// The synchronous half of [`Self::apns`]: `FERRYX_APNS_*` plus the key file. Blocking only.
     fn probe_apns(&self) -> Option<crate::remote::apns::SharedApns> {
         match crate::remote::apns::ApnsSender::from_env(self.client.clone()) {
@@ -690,11 +889,13 @@ impl PushService {
         sub: &crate::remote::apns::ApnsSubscription,
         notif: &AgentStateNotification,
     ) -> SendOutcome {
-        let payload = crate::remote::apns::ApnsPayload::decision(
+        let notif = notif.public();
+        let payload = crate::remote::apns::ApnsPayload::alert(
             &notif.title,
             &notif.body,
             notif.url.clone(),
             Some(notif.agent_id.clone()).filter(|id| !id.is_empty()),
+            notif.loudness(&sub.loudness),
         );
         let outcome = sender.send(sub, &payload).await;
         if outcome == crate::remote::apns::ApnsOutcome::Gone {
@@ -744,13 +945,14 @@ fn encrypt_request(
     vapid: &VapidKeys,
     sub: &StoredSubscription,
     notif: &AgentStateNotification,
+    loudness: AlertLoudness,
 ) -> Result<EncryptedRequest, String> {
     let info = web_push::SubscriptionInfo::new(
         sub.endpoint.as_str(),
         sub.keys.p256dh.as_str(),
         sub.keys.auth.as_str(),
     );
-    let payload = format_agent_push_payload(notif)?;
+    let payload = format_agent_push_payload_with_loudness(notif, loudness)?;
     let signature = web_push::VapidSignatureBuilder::from_base64(&vapid.private_key, &info)
         .and_then(|mut builder| {
             builder.add_claim("sub", VAPID_SUBJECT);
@@ -778,17 +980,146 @@ fn encrypt_request(
     })
 }
 
-/// The only phone alert: a new decision card for the owner.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Whether APNs can send on this install.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ApnsStatus {
+    Configured,
+    Unconfigured,
+}
+
+impl ApnsStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ApnsStatus::Configured => "configured",
+            ApnsStatus::Unconfigured => "unconfigured",
+        }
+    }
+}
+
+/// The phone alert kinds (policy A6): a new decision card, a finished turn, a session error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PushKind {
     Decision,
+    Finished,
+    Error,
 }
 
 impl PushKind {
-    pub fn wanted_by(self, sub: &StoredSubscription) -> bool {
+    /// Whether a Web Push subscription wants this kind. `turn_duration_ms` is the daemon-measured
+    /// length of the turn a `Finished` alert is for; an unknown length is not a long turn.
+    pub fn wanted_by(self, sub: &StoredSubscription, turn_duration_ms: Option<u64>) -> bool {
+        self.wanted(sub.needs_input, sub.finished_mode, sub.error_enabled, turn_duration_ms)
+    }
+
+    /// [`Self::wanted_by`] for an APNs registration.
+    pub fn wanted_by_apns(self, sub: &crate::remote::apns::ApnsSubscription, turn_duration_ms: Option<u64>) -> bool {
+        self.wanted(sub.needs_input, sub.finished_mode, sub.error_enabled, turn_duration_ms)
+    }
+
+    fn wanted(self, needs_input: bool, finished_mode: FinishedMode, error_enabled: bool, turn_duration_ms: Option<u64>) -> bool {
         match self {
-            PushKind::Decision => sub.needs_input,
+            PushKind::Decision => needs_input,
+            PushKind::Finished => match turn_duration_ms {
+                Some(ms) => finished_mode.allows(Duration::from_millis(ms)),
+                None => finished_mode == FinishedMode::EveryTurn,
+            },
+            PushKind::Error => error_enabled,
         }
+    }
+
+    /// The hub policy's name for this kind.
+    pub fn alert_kind(self) -> ferryx_hub::supervisor::push_policy::AlertKind {
+        use ferryx_hub::supervisor::push_policy::AlertKind;
+        match self {
+            PushKind::Decision => AlertKind::Decision,
+            PushKind::Finished => AlertKind::Finished,
+            PushKind::Error => AlertKind::Error,
+        }
+    }
+
+    pub fn from_alert_kind(kind: ferryx_hub::supervisor::push_policy::AlertKind) -> Self {
+        use ferryx_hub::supervisor::push_policy::AlertKind;
+        match kind {
+            AlertKind::Decision => PushKind::Decision,
+            AlertKind::Finished => PushKind::Finished,
+            AlertKind::Error => PushKind::Error,
+        }
+    }
+
+    /// `Decision` is time-sensitive, `Error` active, `Finished` passive, unless the owner chose.
+    pub fn default_loudness(self) -> AlertLoudness {
+        self.alert_kind().default_loudness()
+    }
+
+    /// The notification `state` (the severity a client badges), independent of loudness.
+    pub fn state(self) -> &'static str {
+        match self {
+            PushKind::Decision => "decision",
+            PushKind::Finished => "finished",
+            PushKind::Error => "error",
+        }
+    }
+}
+
+/// The single surface for one alert on one subscription (hub `push_policy`, see there).
+pub fn arbitrate_alert_surface(
+    presence: &RecipientPresence,
+    desktop_focused: bool,
+    kind: PushKind,
+    already_dispatched: bool,
+) -> AlertSurface {
+    ferryx_hub::supervisor::push_policy::arbitrate_alert_surface(
+        presence,
+        desktop_focused,
+        kind.alert_kind(),
+        already_dispatched,
+    )
+}
+
+/// The notification for a finished turn or a session error: one names its agent and worktree
+/// and opens its session row; several held by the batch window collapse into one that opens
+/// the session list. Nothing from the screen or the transcript is carried.
+pub fn attention_notification(
+    kind: PushKind,
+    refs: &[String],
+    agent: &str,
+    worktree: Option<&str>,
+) -> AgentStateNotification {
+    let failed = kind == PushKind::Error;
+    let (agent_id, agent_name, worktree, title, body, url) = match refs {
+        [only] => (
+            only.clone(),
+            agent.to_string(),
+            worktree.map(str::to_string),
+            if failed { "Agent stopped with an error" } else { "Turn finished" }.to_string(),
+            match worktree {
+                Some(worktree) => format!("{agent} in {worktree}"),
+                None => agent.to_string(),
+            },
+            ferryx_hub::supervisor::push_policy::session_deep_link(only),
+        ),
+        _ => (
+            String::new(),
+            "Ferryx".to_string(),
+            None,
+            if failed { "Agents stopped with errors" } else { "Turns finished" }.to_string(),
+            if failed {
+                format!("{} sessions stopped with an error", refs.len())
+            } else {
+                format!("{} sessions finished", refs.len())
+            },
+            ferryx_hub::supervisor::push_policy::SESSION_PANEL_DEEP_LINK.to_string(),
+        ),
+    };
+    AgentStateNotification {
+        agent_id,
+        agent_name,
+        worktree,
+        state: kind.state().to_string(),
+        title,
+        body,
+        url: Some(url),
     }
 }
 
@@ -829,7 +1160,7 @@ pub fn decision_notification(refs: &[String], agent: &str, worktree: Option<&str
 
 /// How long a desktop "focused" report stays believed. A GUI that stops reporting (crashed,
 /// detached, asleep) must not silence the phone forever.
-pub const DESKTOP_FOCUS_STALE: Duration = Duration::from_secs(120);
+pub const DESKTOP_FOCUS_STALE: Duration = ferryx_hub::supervisor::push_policy::DESKTOP_FOCUS_STALE;
 
 /// Whether the last desktop window-focus report still suppresses phone pushes at `now`.
 pub fn desktop_focus_suppresses(report: Option<(bool, std::time::Instant)>, now: std::time::Instant) -> bool {
