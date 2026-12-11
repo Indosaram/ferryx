@@ -27,7 +27,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child as StdChild, Command as StdCommand, Stdio};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -177,14 +177,14 @@ impl Drop for MuxHandle {
 }
 
 struct MuxProcess {
-    child: StdChild,
+    exited: Arc<AtomicBool>,
     control: OwnedFd,
     supervisor_pid: u32,
 }
 
 impl MuxProcess {
     fn reap_dead(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(Some(_)))
+        self.exited.load(Ordering::Acquire)
     }
 }
 
@@ -389,12 +389,23 @@ impl MuxSupervisorPool {
             });
         }
 
-        let child = command.spawn()?;
+        let mut child = command.spawn()?;
         let supervisor_pid = child.id();
         drop(child_sock);
 
+        // Reap the mux supervisor as soon as it exits (e.g. after idle-exit) so it never lingers
+        // as a `<defunct>` zombie waiting for the next `spawn_transport()` call.
+        let exited = Arc::new(AtomicBool::new(false));
+        let exited_flag = Arc::clone(&exited);
+        let _ = std::thread::Builder::new()
+            .name("ferryx-ssh-mux-reaper".to_string())
+            .spawn(move || {
+                let _ = child.wait();
+                exited_flag.store(true, Ordering::Release);
+            });
+
         state.process = Some(MuxProcess {
-            child,
+            exited,
             control: parent_sock,
             supervisor_pid,
         });
@@ -402,10 +413,11 @@ impl MuxSupervisorPool {
     }
 
     fn drop_process_locked(&self, state: &mut MuxPoolState) {
-        if let Some(mut proc) = state.process.take() {
+        if let Some(proc) = state.process.take() {
+            // Closing the parent end of the control socketpair wakes the mux supervisor's poll()
+            // with EOF/POLLHUP, causing it to kill & reap every child and exit; the background
+            // reaper thread immediately reaps the supervisor itself.
             drop(proc.control);
-            let _ = proc.child.kill();
-            let _ = proc.child.wait();
         }
     }
 }
