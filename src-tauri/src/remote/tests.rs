@@ -1919,6 +1919,7 @@ async fn test_grid_render_attach_sends_full_frame_with_session_dimensions() {
         .spawn(command, 93, 27)
         .expect("spawn grid mirror session");
     hub.register_session(&session_id);
+    hub.record_initial_size(&session_id, 93, 27);
     let publish_session_id = session_id.clone();
     let publish_hub = Arc::clone(&hub);
     tokio::spawn(async move {

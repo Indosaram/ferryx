@@ -1333,7 +1333,7 @@ mod tests {
             assert_eq!(hub.grid_frame(name, &mut subscriber).unwrap(), old.full_frame().unwrap());
             for part in bytes.chunks(7) {
                 hub.publish(name, part.to_vec()).unwrap();
-                assert_eq!(hub.grid_frame(name, &mut subscriber).unwrap(), old.feed(part).unwrap(), "{name}");
+                assert_eq!(serde_json::to_value(hub.grid_frame(name, &mut subscriber).unwrap()).unwrap(), serde_json::to_value(old.feed(part).unwrap()).unwrap(), "{name}");
             }
             hub.record_resize(name, 60, 12).unwrap();
             subscriber.resize(60, 12);

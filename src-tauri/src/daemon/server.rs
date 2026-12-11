@@ -4324,6 +4324,7 @@ fn request_session_id(request: &DaemonRequest) -> Option<&str> {
         | DaemonRequest::Resume { session_id, .. }
         | DaemonRequest::DescribeSession { session_id }
         | DaemonRequest::Attach { session_id, .. }
+        | DaemonRequest::SubscribeGrid { session_id, .. }
         | DaemonRequest::RemoteWrite { session_id, .. }
         | DaemonRequest::RemoteResize { session_id, .. } => Some(session_id.as_str()),
         _ => None,
