@@ -15,9 +15,11 @@ pub const CRON_TITLE_PREFIX: &str = "Fix cron ";
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
-/// Goals that are open, or that were updated on or after a coarse day bound: the exact
-/// `since_ms` cut is applied after the timestamps are parsed, so any UTC offset passes.
-const LISTED: &str = "g.run_state NOT IN ('completed','cancelled') OR g.updated_at >= ?";
+/// Goals whose lane is open (the lane's status is the lifecycle authority), or that were updated
+/// on or after a coarse day bound: the exact `since_ms` cut is applied after the timestamps are
+/// parsed, so any UTC offset passes.
+const LISTED: &str =
+    "l.status NOT IN ('verified_done','closed','failed') OR g.updated_at >= ?";
 
 /// [`WorkSource`] over the hub's SQLite pool.
 #[derive(Clone)]
@@ -62,6 +64,7 @@ impl WorkSource for SqliteWorkList {
         let requirements: Vec<(String, String)> = sqlx::query_as(&format!(
             "SELECT q.lane_key, q.text FROM lane_goal_requirements q
                JOIN supervisor_goals g ON g.lane_key = q.lane_key
+               JOIN lanes l ON l.key = g.lane_key
               WHERE {LISTED}
               ORDER BY q.rowid"
         ))

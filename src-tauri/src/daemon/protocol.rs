@@ -2965,6 +2965,10 @@ pub struct AgentStateReport {
     /// Present when the agent can name what it is blocked on, so the inbox can show the question.
     #[serde(default)]
     pub detail: Option<String>,
+    /// The model the agent said it started on (claude and codex SessionStart), so a supervisor
+    /// lane can read back a pinned model. Absent from older reporters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// Serialize one daemon streaming message using the production newline-delimited JSON frame.

@@ -1,7 +1,8 @@
 #![cfg(unix)]
 use super::*;
 use crate::ssh::bridge::{BridgeConnection, PROTOCOL_VERSION};
-use crate::ssh::helper_runtime::process::{bridge_mux_with_idle_timeout, serve_test_daemon};
+use crate::ssh::helper_runtime::process::mux::bridge_mux_with_idle_timeout;
+use crate::ssh::helper_runtime::process::serve_test_daemon;
 use std::time::Duration;
 
 const BOUND: Duration = Duration::from_secs(10);

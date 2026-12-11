@@ -1083,10 +1083,9 @@ pub(crate) fn serve_test_daemon(root: &Path, host: &str) -> Arc<Runtime> {
 }
 
 #[cfg(test)]
-pub(crate) use mux::bridge_mux_with_idle_timeout;
-
-#[cfg(test)]
-use super::helper::reactor::{accept_retry_delay, AcceptBackoff};
+use super::helper::reactor::accept_retry_delay;
+#[cfg(all(test, unix))]
+use super::helper::reactor::AcceptBackoff;
 
 #[cfg(test)]
 #[path = "helper_service_tests.rs"]

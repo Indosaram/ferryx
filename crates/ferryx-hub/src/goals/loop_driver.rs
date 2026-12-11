@@ -785,6 +785,10 @@ mod tests {
     }
 
     /// A lane whose contract names `verifier`; `file marker` passes because the lane writes one.
+    /// A check that fails: a hashed file that does not exist (a bare file existence is no check).
+    const ABSENT_MARKER: &str =
+        "file absent-marker sha256=0000000000000000000000000000000000000000000000000000000000000000";
+
     async fn lane_pool_with(mode: Option<GoalMode>, verifier: &str) -> SqlitePool {
         let pool = crate::storage::memory().await.unwrap();
         let cwd = std::env::temp_dir().join(format!("ferryx-goal-loop-{}", std::process::id()));
@@ -1227,7 +1231,7 @@ mod tests {
     /// `verified_done`, and is told the failing check.
     #[tokio::test]
     async fn a_loop_converged_lane_with_a_failing_check_is_not_verified_done() {
-        let pool = lane_pool_with(Some(GoalMode::Full), "file absent-marker").await;
+        let pool = lane_pool_with(Some(GoalMode::Full), ABSENT_MARKER).await;
         let model = ScriptedModel::new(&[COMPLETE, CONVERGED]);
         let control = FakeControl::default();
         let outcome = on_turn_settled(&pool, &judge(&pool, &model), &control, LANE, true)
@@ -1273,7 +1277,7 @@ mod tests {
         assert!(crate::lanes::settle::close_intent(&pool, LANE).await.unwrap().is_none());
 
         let mut poisoned = goal(&pool).await;
-        poisoned.requirements[0].verifier = "file absent-marker".into();
+        poisoned.requirements[0].verifier = ABSENT_MARKER.into();
         let outcome = finish(&pool, &poisoned, &verdicts).await.unwrap();
 
         assert_eq!(outcome.stop_reason, Some(StopReason::CompletionEvidenceMissing));

@@ -1,0 +1,38 @@
+======================================================================
+bun [90059]: 64-bit    Footprint: 4273 KB (16384 bytes per page)
+======================================================================
+
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+1984 KB        0 B       192 KB         15    App-Specific Tag 1
+ 480 KB        0 B          0 B          9    Malloc Metadata
+ 433 KB        0 B          0 B          1    page table
+ 352 KB        0 B          0 B          5    Untagged
+ 281 KB      16 KB          0 B         36    __DATA
+ 192 KB        0 B          0 B          4    Malloc Small
+ 139 KB        0 B          0 B         73    __DATA_DIRTY
+ 112 KB        0 B          0 B         32    WebAssembly Memory
+  96 KB        0 B          0 B          4    Stack
+  56 KB        0 B          0 B        216    unused dyld shared cache area
+  32 KB        0 B          0 B          1    Malloc Tiny
+  32 KB        0 B          0 B          4    __TPRO_CONST
+  20 KB        0 B          0 B          1    __OBJC_RW
+  16 KB        0 B          0 B          1    Deferred Reclaim
+  16 KB        0 B          0 B          3    JS JIT Generated Code
+  16 KB        0 B          0 B          1    Malloc Nano
+  16 KB        0 B          0 B          1    OS Alloc Once
+    0 B    5008 KB          0 B         85    __TEXT
+    0 B     544 KB          0 B         41    __DATA_CONST
+    0 B      16 KB          0 B          1    __BUN
+    0 B      16 KB          0 B          2    __LINKEDIT
+    0 B        0 B          0 B         42    __AUTH_CONST
+    0 B        0 B          0 B         12    __AUTH
+    0 B        0 B          0 B          1    __OBJC_RO
+    0 B        0 B          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+4273 KB    5600 KB       192 KB        594    TOTAL
+
+Auxiliary data:
+    phys_footprint: 4273 KB
+    phys_footprint_peak: 4465 KB
+

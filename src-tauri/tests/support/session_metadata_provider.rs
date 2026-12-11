@@ -75,6 +75,7 @@ pub async fn publish_discovered(owner: &DaemonServer, root: &Path, session: &Val
             id: provider_id.clone(),
             transcript_path: None,
         }),
+        model: None,
     };
     use tokio::io::AsyncWriteExt;
     let path = ferryx_lib::daemon::server::agent_state_socket_path();

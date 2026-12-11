@@ -17,7 +17,7 @@ const OWNERSHIP_TEXT: &str = "The Ferryx supervisor owns completion of this lane
 /// Gap assessment rules 1-7.
 pub const GAP_ASSESS_RULES: &str = "Rules:
 1. Assess the current state first, then the target state in the contract, then the gaps between them.
-2. Use only attested evidence refs to judge a requirement met. An unattested ref (an agent claim) never shows a requirement met on its own.
+2. Use only attested evidence refs to judge a requirement met. An unattested ref (an agent claim or a screen excerpt) never shows a requirement met on its own.
 3. A claim of missing access without an observed attempt is a work gap, not external_input.
 4. Choices within the lane's scope are work gaps. Use external_input only for input only the owner can give.
 5. Return exactly one decision. A continue carries ONE instruction of at most 4000 characters plus the gap_ids it closes; every gap id must be a gap you listed, and every gap's requirement_ids must be contract requirement ids.

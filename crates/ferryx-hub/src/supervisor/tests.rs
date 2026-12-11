@@ -17,6 +17,7 @@
 //! atomic lane settlement of a terminal goal, and the repair of disagreeing rows.
 //! `work_list` covers the panel's list of supervisor goals (plan todo 16).
 //! `behaviour` runs the supervisor behaviour scenarios s01-s20 (plan todo 20).
+//! `paired_lane` covers supervisor lanes on a paired host: launch, refusals and an unreachable host.
 mod admission;
 mod auto_retry;
 mod behaviour;
@@ -27,6 +28,7 @@ mod fence;
 mod lifecycle;
 mod memory;
 mod memory_import;
+mod paired_lane;
 mod receipts;
 mod recovery;
 mod request;

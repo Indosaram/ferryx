@@ -33,6 +33,7 @@ use super::discovery;
 use super::panel_contract::SessionRef;
 use super::{goal_of, identity_of, ChannelProvider, ExecutionKind};
 use crate::goals::contract::RequirementSpec;
+use crate::lanes::signals::DoneSignal;
 use crate::meta::mhc_fault::SupervisorFault;
 use crate::meta::mhc_profile::ConversationScope;
 use crate::meta::mhc_supervisor::{
@@ -122,34 +123,158 @@ pub fn app_scope() -> ConversationScope {
     APP_TURNS.scope()
 }
 
-/// The requirement a worker is graded against for one piece of the owner's own text: `r1`-style
-/// ids in call order, the text trimmed, and the one verifier wording every natural-language
-/// requirement gets. The app's `submit` and the panel's handover both build contracts this way,
-/// so a handed-over goal is graded exactly like an app-requested one.
-pub fn requirement_spec(index: usize, text: &str) -> RequirementSpec {
-    let text = text.trim();
+/// Rejection code of a submit whose requirement has no check, or a check admission refuses. The
+/// message names the requirement and the accepted forms, so the model fixes it in the same turn.
+pub const SUPERVISOR_CHECK_INVALID: &str = "SUPERVISOR_CHECK_INVALID";
+
+/// Requirement `r<index+1>` with `text`, graded by `check` (stored as its typed JSON). The app's
+/// `submit`, the chat adapters and the panel's handover all build contracts this way, so a
+/// handed-over goal is graded exactly like an app-requested one.
+pub fn requirement_spec(index: usize, text: &str, check: &DoneSignal) -> RequirementSpec {
     RequirementSpec {
         id: format!("r{}", index + 1),
-        text: text.to_owned(),
-        verifier: format!("independent verification that: {text}"),
+        text: text.trim().to_owned(),
+        verifier: crate::lanes::checks::canonical(check),
     }
+}
+
+/// The explicit last resort for a requirement nothing can run: the owner is asked whether it is
+/// done. Never a prose verifier the hub pretends to check.
+pub fn owner_confirmation(text: &str) -> DoneSignal {
+    DoneSignal::OwnerConfirms {
+        question: format!("Is this done: {}?", text.trim().trim_end_matches(['.', '?'])),
+    }
+}
+
+/// What a requirement without a check becomes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingCheck {
+    /// The call is refused: the model states a check and submits again.
+    Refuse,
+    /// The owner confirms it ([`owner_confirmation`]): a handover, where the owner's own
+    /// instruction names work the hub cannot run a check for.
+    AskOwner,
+}
+
+/// Builds the contract of a `submit` call: each requirement string, with its check from
+/// `checks` (an object with a `kind`, or a spec string; an optional 1-based `requirement` names
+/// the requirement, otherwise checks pair with requirements in order) or stated inline
+/// (`<text> | check: <spec>`). Every check is parsed and admitted here
+/// ([`crate::lanes::checks::admit_check`]): an invalid one, or (with [`MissingCheck::Refuse`])
+/// a requirement with none, refuses the call with the requirement and the accepted forms.
+pub fn requirements_from_call(
+    requirements: &[String],
+    checks: &[Value],
+    missing: MissingCheck,
+) -> Result<Vec<RequirementSpec>, WorkToolRejection> {
+    use crate::lanes::checks::{admitted_check, quoted_requirement, split_inline, CHECK_SYNTAX};
+    let refuse = |message: String| {
+        WorkToolRejection::new(SUPERVISOR_CHECK_INVALID, &format!("{message}. {CHECK_SYNTAX}"))
+    };
+    let mut assigned: Vec<Option<DoneSignal>> = vec![None; requirements.len()];
+    let positional = checks
+        .iter()
+        .all(|check| check.get("requirement").is_none());
+    for (position, check) in checks.iter().enumerate() {
+        let index = match check.get("requirement") {
+            Some(named) => named
+                .as_u64()
+                .and_then(|number| usize::try_from(number).ok())
+                .filter(|number| *number >= 1)
+                .map(|number| number - 1)
+                .ok_or_else(|| refuse(format!("check {} names requirement {named}, which is not a 1-based number", position + 1)))?,
+            None if positional => position,
+            None => {
+                return Err(refuse(format!(
+                    "check {} names no requirement while others do; give every check a `requirement`",
+                    position + 1
+                )))
+            }
+        };
+        if index >= requirements.len() {
+            return Err(refuse(format!(
+                "check {} is for requirement {}, but only {} were given",
+                position + 1,
+                index + 1,
+                requirements.len()
+            )));
+        }
+        let spec = match check {
+            Value::String(spec) => spec.clone(),
+            Value::Object(fields) => {
+                let mut fields = fields.clone();
+                fields.remove("requirement");
+                Value::Object(fields).to_string()
+            }
+            other => return Err(refuse(format!("check {} is not an object or a spec string: {other}", position + 1))),
+        };
+        let signal = admitted_check(&spec)
+            .map_err(|reason| refuse(format!("requirement r{}: {reason}", index + 1)))?;
+        if assigned[index].replace(signal).is_some() {
+            return Err(refuse(format!(
+                "requirement r{} has two checks; split it into two requirements",
+                index + 1
+            )));
+        }
+    }
+    let mut specs = Vec::with_capacity(requirements.len());
+    for (index, requirement) in requirements.iter().enumerate() {
+        let (text, inline) = split_inline(requirement);
+        let check = match (assigned[index].take(), inline) {
+            (Some(_), Some(_)) => {
+                return Err(refuse(format!(
+                    "requirement r{} has a check in `checks` and another inline; keep one",
+                    index + 1
+                )))
+            }
+            (Some(check), None) => check,
+            (None, Some(spec)) => admitted_check(spec)
+                .map_err(|reason| refuse(format!("requirement r{} ({}): {reason}", index + 1, quoted_requirement(text))))?,
+            (None, None) => match missing {
+                MissingCheck::AskOwner => owner_confirmation(text),
+                MissingCheck::Refuse => {
+                    return Err(refuse(format!(
+                        "requirement r{} ({}) has no check Ferryx can run, so it could never be verified",
+                        index + 1,
+                        quoted_requirement(text)
+                    )))
+                }
+            },
+        };
+        specs.push(requirement_spec(index, text, &check));
+    }
+    Ok(specs)
+}
+
+/// The one requirement of a handed-over pane: the owner's instruction, graded by the check it
+/// states inline (`<text> | check: <spec>`), or else confirmed by the owner. Never a prose
+/// verifier.
+pub fn handover_requirement(instruction: &str) -> Result<RequirementSpec, WorkToolRejection> {
+    requirements_from_call(&[instruction.to_owned()], &[], MissingCheck::AskOwner)
+        .map(|mut specs| specs.remove(0))
 }
 
 /// The model's `submit` call as an untrusted [`SubmitWork`] proposal. It declares only the
 /// baseline operations a natural-language execution request carries; anything wider needs the
 /// owner's explicit choice. A reply in a thread the owner started keeps that root as the request
-/// and the reply as its follow-up.
+/// and the reply as its follow-up. Its checks are admitted here ([`requirements_from_call`]): a
+/// handover or a pause/resume in the owner's own words asks the owner for a requirement with no
+/// check, every other submit is refused until each requirement has one.
 pub fn submit_from_call(
     title: &str,
     requirements: &[String],
+    checks: &[Value],
     worker: WorkerPreference,
     actor: &ActorContext,
-) -> SubmitWork {
-    let requirements: Vec<RequirementSpec> = requirements
-        .iter()
-        .enumerate()
-        .map(|(index, text)| requirement_spec(index, text))
-        .collect();
+) -> Result<SubmitWork, WorkToolRejection> {
+    let missing = if asks_for_handover(&actor.source_body)
+        || OwnershipCommand::of(&actor.source_body).is_some()
+    {
+        MissingCheck::AskOwner
+    } else {
+        MissingCheck::Refuse
+    };
+    let requirements = requirements_from_call(requirements, checks, missing)?;
     let source = actor.source_body.trim();
     let instruction = match actor.original_body.as_deref().map(str::trim) {
         Some(original) if original != source => {
@@ -157,7 +282,7 @@ pub fn submit_from_call(
         }
         _ => format!("{}\n\n{source}", title.trim()),
     };
-    SubmitWork {
+    Ok(SubmitWork {
         project_id: None,
         host_id: None,
         kind: match worker {
@@ -171,7 +296,7 @@ pub fn submit_from_call(
         cwd: None,
         operations: OperationClass::BASELINE.to_vec(),
         turn_limit: None,
-    }
+    })
 }
 
 /// The owner's own words that hand a session to the supervisor; matched case-insensitively.
@@ -1333,9 +1458,10 @@ impl WorkToolHandler for AppWorkTools {
                 worker,
                 project,
                 cwd,
+                checks,
             } => {
                 let actor = turn_actor(&self.channel, &owner, turn).ok_or_else(no_turn)?;
-                let mut work = submit_from_call(&title, &requirements, worker, &actor);
+                let mut work = submit_from_call(&title, &requirements, &checks, worker, &actor)?;
                 if let Some(identity) = identity_of(&self.pool, &owner).await.map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))? {
                     if let Some(hinted) = project_of_hints(
                         &self.pool,
@@ -1540,11 +1666,40 @@ impl WorkToolHandler for AppWorkTools {
                     WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string())
                 })
             }
+            WorkToolCall::RecommendOption {
+                question_id,
+                option_index,
+                reason,
+            } => {
+                // Only the owner's own live turn recommends: a hub event never asks him.
+                turn_actor(&self.channel, &owner, turn).ok_or_else(no_turn)?;
+                let (shown, now) = super::questions::recommend(
+                    &self.pool,
+                    &owner,
+                    &question_id,
+                    option_index,
+                    &reason,
+                )
+                .await
+                .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?;
+                if let Some(generation) = turn {
+                    if let Some(live) = registry().live.get_mut(&generation) {
+                        super::questions::show_recommendation(&mut live.outcomes, &shown, &now);
+                    }
+                }
+                Ok(json!({ "questionId": question_id, "recommended": option_index, "question": now }))
+            }
             WorkToolCall::Correct { goal_id, text } => {
                 // Only the owner's own live turn corrects: a hub event or a forwarded message
                 // was refused above.
                 let actor = turn_actor(&self.channel, &owner, turn).ok_or_else(no_turn)?;
                 correct_for_actor(&self.pool, &actor, &goal_id, &text).await
+            }
+            WorkToolCall::Secretary(call) => {
+                // The owner's own live turn only: a hub event or a forwarded message was refused
+                // above.
+                let actor = turn_actor(&self.channel, &owner, turn).ok_or_else(no_turn)?;
+                crate::secretary::handle_installed(&self.pool, &actor, call).await
             }
             WorkToolCall::Status { goal_id: None } => {
                 // This turn's own outcomes: not a statement about earlier work.
@@ -1620,16 +1775,16 @@ mod tests {
             channel_binding_id: None,
             choices: OwnerChoices::default(),
         };
-        let work = submit_from_call("Collect", &[], WorkerPreference::Any, &actor);
+        let work = submit_from_call("Collect", &[], &[], WorkerPreference::Any, &actor).unwrap();
         assert_eq!(
             work.instruction,
             "Collect\n\nyakugaku에서 과거문 수집해줘\n\nOwner follow-up:\nproject 폴더 밑에 있어"
         );
         actor.original_body = Some(actor.source_body.clone());
-        let same = submit_from_call("Collect", &[], WorkerPreference::Any, &actor);
+        let same = submit_from_call("Collect", &[], &[], WorkerPreference::Any, &actor).unwrap();
         assert_eq!(same.instruction, "Collect\n\nproject 폴더 밑에 있어");
         actor.original_body = None;
-        let plain = submit_from_call("Collect", &[], WorkerPreference::Any, &actor);
+        let plain = submit_from_call("Collect", &[], &[], WorkerPreference::Any, &actor).unwrap();
         assert_eq!(plain.instruction, "Collect\n\nproject 폴더 밑에 있어");
     }
 
@@ -1798,10 +1953,11 @@ mod tests {
     fn submit() -> WorkToolCall {
         WorkToolCall::Submit {
             title: "Write result.txt".into(),
-            requirements: vec!["result.txt contains READY".into()],
+            requirements: vec!["result.txt contains READY | check: command [\"cargo\",\"test\"]".into()],
             worker: WorkerPreference::Any,
             project: None,
             cwd: None,
+            checks: Vec::new(),
         }
     }
 
@@ -1812,6 +1968,7 @@ mod tests {
                 requirements,
                 worker,
                 cwd,
+                checks,
                 ..
             } => WorkToolCall::Submit {
                 title,
@@ -1819,6 +1976,7 @@ mod tests {
                 worker,
                 project: Some(project.into()),
                 cwd,
+                checks,
             },
             other => other,
         }
@@ -2469,6 +2627,7 @@ mod tests {
             WorkToolCall::Submit { title, requirements, worker, project, .. } => WorkToolCall::Submit {
                 title, requirements, worker, project,
                 cwd: Some("/home/owner/code/pane/src".into()),
+                checks: Vec::new(),
             },
             other => other,
         };
@@ -2488,10 +2647,11 @@ mod tests {
         let turn = AppTurnGuard::begin("req-n2", WORK);
         let titled = WorkToolCall::Submit {
             title: "Fix the typo in pane's README".into(),
-            requirements: vec!["the typo is fixed".into()],
+            requirements: vec!["the typo is fixed | check: command [\"cargo\",\"test\"]".into()],
             worker: WorkerPreference::Any,
             project: None,
             cwd: None,
+            checks: Vec::new(),
         };
 
         tools.handle(app(Some(turn.token()), titled)).await.unwrap();
@@ -2626,10 +2786,11 @@ mod tests {
         let answer = AppTurnGuard::begin("req-c5", "ferryx");
         let titled = WorkToolCall::Submit {
             title: "Fix the typo in pane's README".into(),
-            requirements: vec!["the typo is fixed".into()],
+            requirements: vec!["the typo is fixed | check: command [\"cargo\",\"test\"]".into()],
             worker: WorkerPreference::Any,
             project: None,
             cwd: None,
+            checks: Vec::new(),
         };
 
         tools.handle(app(Some(answer.token()), titled)).await.unwrap();
@@ -2647,10 +2808,11 @@ mod tests {
         let turn = AppTurnGuard::begin("req-c6", "ferryx");
         let titled = WorkToolCall::Submit {
             title: "Fix the typo in pane's README".into(),
-            requirements: vec!["the typo is fixed".into()],
+            requirements: vec!["the typo is fixed | check: command [\"cargo\",\"test\"]".into()],
             worker: WorkerPreference::Any,
             project: None,
             cwd: None,
+            checks: Vec::new(),
         };
 
         let outcome = tools.handle(app(Some(turn.token()), titled)).await.unwrap();
@@ -2763,7 +2925,7 @@ mod tests {
                 ..OwnerChoices::default()
             },
         };
-        let mut work = submit_from_call("Work on ferryx", &["done".into()], WorkerPreference::Any, &actor);
+        let mut work = submit_from_call("Work on ferryx", &[r#"done | check: command ["cargo","test"]"#.into()], &[], WorkerPreference::Any, &actor).unwrap();
         work.project_id = Some(project_id_of(&projects, "ferryx").to_owned());
 
         let resolved = resolve_for_turn(
@@ -3130,5 +3292,116 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status, "answered");
+    }
+    fn refusal(requirements: &[&str], checks: &[Value]) -> WorkToolRejection {
+        let requirements: Vec<String> = requirements.iter().map(|text| (*text).to_owned()).collect();
+        requirements_from_call(&requirements, checks, MissingCheck::Refuse)
+            .expect_err("the submit is refused")
+    }
+
+    /// A requirement with only prose has nothing Ferryx can run: the submit is refused at
+    /// admission with the requirement named and the accepted forms, so the model fixes it in
+    /// the same turn.
+    #[test]
+    fn a_prose_only_requirement_is_refused_at_admission() {
+        let refused = refusal(&["the README is clearer"], &[]);
+        assert_eq!(refused.code, SUPERVISOR_CHECK_INVALID);
+        assert!(refused.message.contains("r1 (the README is clearer)"), "{}", refused.message);
+        assert!(refused.message.contains(crate::lanes::checks::CHECK_SYNTAX), "{}", refused.message);
+    }
+
+    /// A check the worker could satisfy by writing a file is refused, inline or in `checks`.
+    #[test]
+    fn an_agent_creatable_check_is_refused_at_admission() {
+        let inline = refusal(&["the build is done | check: file done.txt"], &[]);
+        assert_eq!(inline.code, SUPERVISOR_CHECK_INVALID);
+        assert!(inline.message.contains("r1"), "{}", inline.message);
+        let typed = refusal(
+            &["tests pass", "the result is written"],
+            &[
+                json!({"kind": "command", "argv": ["cargo", "test"]}),
+                json!("file result.txt"),
+            ],
+        );
+        assert!(typed.message.contains("requirement r2"), "{}", typed.message);
+        let shell = refusal(&["tests pass"], &[json!({"kind": "command", "argv": ["sh", "-c", "cargo test"]})]);
+        assert!(shell.message.contains("shell"), "{}", shell.message);
+    }
+
+    /// Malformed checks say what is wrong: an unknown kind, a requirement number out of range,
+    /// two checks for one requirement.
+    #[test]
+    fn an_invalid_check_is_refused_at_admission() {
+        assert!(refusal(&["tests pass | check: tests pass"], &[]).message.contains("unknown signal kind"));
+        assert!(refusal(&["a"], &[json!({"requirement": 2, "kind": "command", "argv": ["cargo", "test"]})])
+            .message
+            .contains("only 1 were given"));
+        let twice = refusal(
+            &[r#"a | check: command ["cargo","test"]"#],
+            &[json!({"kind": "command", "argv": ["cargo", "test"]})],
+        );
+        assert!(twice.message.contains("another inline"), "{}", twice.message);
+    }
+
+    /// Typed checks pair with requirements in order or by their 1-based `requirement`, and are
+    /// stored as the canonical typed JSON the settlement re-runs.
+    #[test]
+    fn typed_checks_become_the_requirements_verifiers() {
+        let requirements = vec!["tests pass".to_owned(), "the PR is merged".to_owned()];
+        let specs = requirements_from_call(
+            &requirements,
+            &[
+                json!({"requirement": 2, "kind": "pr_merged", "repo": "acme/app", "number": 3}),
+                json!({"requirement": 1, "kind": "command", "argv": ["cargo", "test"]}),
+            ],
+            MissingCheck::Refuse,
+        )
+        .unwrap();
+        assert_eq!(specs[0].id, "r1");
+        assert_eq!(specs[0].text, "tests pass");
+        assert!(matches!(
+            crate::lanes::checks::stored_check(&specs[0].verifier),
+            Some(DoneSignal::Command { .. })
+        ));
+        assert!(matches!(
+            crate::lanes::checks::stored_check(&specs[1].verifier),
+            Some(DoneSignal::Merged { .. })
+        ));
+        assert!(specs.iter().all(|spec| !spec.verifier.contains("independent verification")));
+    }
+
+    /// A handover in the owner's own words keeps a requirement nothing can run as an explicit
+    /// owner confirmation instead of refusing it.
+    #[test]
+    fn a_handover_without_a_check_asks_the_owner() {
+        let spec = handover_requirement("finish the release notes").unwrap();
+        assert_eq!(
+            crate::lanes::checks::stored_check(&spec.verifier),
+            Some(owner_confirmation("finish the release notes"))
+        );
+    }
+
+    /// The submit tool's refusal reaches the model as a rejection, and nothing is admitted.
+    #[tokio::test]
+    async fn a_submit_without_checks_is_refused_and_admits_nothing() {
+        let pool = many_project_pool().await;
+        let tools = AppWorkTools::new(pool.clone());
+        let turn = AppTurnGuard::begin("req-k1", "make ferryx's README clearer");
+        let prose = WorkToolCall::Submit {
+            title: "Clarify the README".into(),
+            requirements: vec!["the README is clearer".into()],
+            worker: WorkerPreference::Any,
+            project: Some("ferryx".into()),
+            cwd: None,
+            checks: Vec::new(),
+        };
+
+        let refused = tools
+            .handle(app(Some(turn.token()), prose))
+            .await
+            .expect_err("a prose-only submit is refused");
+
+        assert_eq!(refused.code, SUPERVISOR_CHECK_INVALID);
+        assert_eq!(goals(&pool).await, 0);
     }
 }
