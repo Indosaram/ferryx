@@ -805,3 +805,65 @@ fn ssh_helper_upgrade_whose_new_image_fails_late_hands_every_pty_back() {
     assert!(leftovers.is_empty(), "resume state left behind: {leftovers:?}");
 }
 
+/// An agent-state report still being read holds the exec: its connection is not carried across,
+/// so the update would be lost. Once the report ends it is applied and the upgrade goes ahead.
+#[cfg(unix)]
+#[test]
+fn ssh_helper_upgrade_waits_for_an_agent_state_report_in_flight() {
+    use std::net::TcpStream;
+    let dir = private_tempdir();
+    let project = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let runtime = serve(dir.path());
+    register(dir.path(), project.path());
+    let target = spawn(dir.path(), shell()).unwrap()["target"].clone();
+    let session = target["backendSessionId"].as_str().unwrap().to_string();
+    let server = runtime.agent_state_server().expect("agent state server").clone();
+    let token = runtime.session_token(&session).expect("agent state token");
+    let report = |state: &str| {
+        format!(
+            "{}\n",
+            json!({
+                "type": "agentState",
+                "sessionId": session,
+                "state": state,
+                "agent": "omo",
+                "token": token,
+            })
+        )
+    };
+
+    // Half a report stays in flight. A complete one on a later connection is accepted after
+    // it, so once that one is applied the event loop is reading the half one.
+    let line = report("working");
+    let (head, tail) = line.as_bytes().split_at(line.len() / 2);
+    let mut in_flight = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+    in_flight.write_all(head).unwrap();
+    let mut probe = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+    probe.write_all(report("idle").as_bytes()).unwrap();
+    drop(probe);
+    assert!(server.wait_for_agent_revision_for_test(&session, 1, Duration::from_secs(5)));
+
+    // Well inside the report's own deadline (TOTAL_DEADLINE).
+    let error = request(
+        dir.path(),
+        "upgrade",
+        json!({ "binary": vanishing_binary(scratch.path()), "waitMs": 200 }),
+    )
+    .unwrap_err();
+    assert!(error.starts_with("REMOTE_BUSY"), "{error}");
+
+    in_flight.write_all(tail).unwrap();
+    drop(in_flight);
+    assert!(
+        server.wait_for_agent_revision_for_test(&session, 2, Duration::from_secs(5)),
+        "the report in flight during the upgrade wait was lost"
+    );
+    let error = request(
+        dir.path(),
+        "upgrade",
+        json!({ "binary": vanishing_binary(scratch.path()), "waitMs": 5000 }),
+    )
+    .unwrap_err();
+    assert!(error.starts_with("UPGRADE_FAILED: execve"), "{error}");
+}
