@@ -81,17 +81,29 @@ impl GridSubscriber {
     pub fn frame(&mut self, frame: crate::terminal::screen_mirror::MirrorFrame) -> RemoteGridFrame {
         let cols = self.cols.min(frame.cols);
         let rows = self.rows.min(frame.rows);
-        let current: Vec<_> = frame.lines.iter().take(usize::from(rows)).enumerate().map(|(index, cells)| {
+        let mut current: Vec<_> = frame.lines.iter().take(usize::from(rows)).enumerate().map(|(index, cells)| {
             if self.epoch == Some(frame.epoch)
                 && self.source_rows.get(index).is_some_and(|old| std::sync::Arc::ptr_eq(old, cells))
             {
                 if let Some(runs) = self.baseline.get(index) { return runs.clone(); }
             }
-            let mut runs = build_runs(&cells[..usize::from(cols).min(cells.len())]);
-            let text: String = runs.iter().map(|run| run.text.as_str()).collect();
-            if text.trim() == crate::terminal::screen_mirror::GAP_SEAM_TEXT { runs.clear(); }
-            runs
+            build_runs(&cells[..usize::from(cols).min(cells.len())])
         }).collect();
+        let text: Vec<String> = frame.lines.iter().map(|cells| {
+            cells.iter().map(|cell| cell.text.as_str()).collect()
+        }).collect();
+        let seam: String = crate::terminal::screen_mirror::GAP_SEAM_TEXT.split_whitespace().collect();
+        for start in 0..text.len() {
+            let mut joined = String::new();
+            for end in start..text.len() {
+                joined.extend(text[end].split_whitespace());
+                if joined.is_empty() || !seam.starts_with(&joined) { break; }
+                if joined == seam {
+                    for runs in current.iter_mut().take(end + 1).skip(start) { runs.clear(); }
+                    break;
+                }
+            }
+        }
         let full = self.epoch != Some(frame.epoch) || self.baseline.len() != current.len();
         let lines = current.iter().enumerate().filter_map(|(index, runs)| {
             (full || self.baseline.get(index) != Some(runs)).then(|| RemoteGridLine {
