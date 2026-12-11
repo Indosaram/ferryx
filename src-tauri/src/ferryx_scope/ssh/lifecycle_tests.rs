@@ -655,9 +655,7 @@ fn ssh_helper_upgrade_serves_requests_arriving_while_it_waits_and_keeps_every_co
     )
     .unwrap_or_else(|error| panic!("request during the upgrade wait was dropped: {error}"));
     assert_eq!(late["accepted"], true, "{late}");
-    Reader::new(&target).until(&old_root, |text, _| {
-        text.split('\n').any(|line| line.trim_end_matches('\r') == "MARKER")
-    });
+    Reader::new(&target).until(&old_root, |text, _| text.replace("MARK''ER", "").contains("MARKER"));
 
     partial.write_all(tail).unwrap();
     let answered = read_frame(&mut partial).unwrap().expect("half-sent request lost");
