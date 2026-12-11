@@ -800,6 +800,8 @@ pub struct RemoteGatewayState {
     pub history_watch: Arc<crate::remote::reference_chat::watch::ReferenceHistoryWatch>,
     /// Dropped with the gateway so the watch poller stops. Not held by the poller.
     _history_watch_stop: crate::remote::reference_chat::watch::HistoryWatchStop,
+    /// Per-session memo of reference-chat screen reconstructions.
+    pub reference_screens: Arc<crate::remote::reference_chat::screen_cache::ReferenceScreenCache>,
     /// Output-driven per-session observer. Installed by the daemon after the gateway exists.
     pub agent_observers: Arc<crate::daemon::agent_observer::AgentObserverHub>,
     /// Machine switch on top of the machine Control grant, plus excluded devices. Off on a fresh
@@ -1226,6 +1228,8 @@ impl RemoteGatewayState {
             agent_events,
             history_watch,
             _history_watch_stop: history_watch_stop,
+            reference_screens:
+                crate::remote::reference_chat::screen_cache::ReferenceScreenCache::new(),
             agent_observers,
             agent_control_policy,
             agent_control_path,

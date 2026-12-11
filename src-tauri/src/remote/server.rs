@@ -7940,7 +7940,7 @@ use crate::remote::reference_chat::history as reference_history;
 use crate::remote::reference_chat::input::{self as reference_input, ReferenceInputClock};
 use crate::remote::reference_chat::payload as reference_payload;
 use crate::remote::reference_chat::prompts as reference_prompts;
-use crate::remote::reference_chat::screen as reference_screen;
+use crate::remote::reference_chat::screen_cache as reference_screen_cache;
 use crate::remote::reference_chat::types as reference_types;
 use crate::remote::reference_chat::watch as reference_watch;
 use crate::scoped_contracts::{
@@ -8107,11 +8107,12 @@ impl ReferenceChatPromptSession {
 /// reference_prompts::ReferenceAnswerScreenReader over the authenticated backend's own
 /// segmented history.
 ///
-/// It attaches read-only, rebuilds the pane's screen in a fresh mirror and never resizes,
-/// scrolls or writes: the only backend methods it calls are describe_session and
-/// attach_with_sequence.
+/// It attaches read-only, rebuilds the pane's screen through the gateway's reconstruction memo
+/// and never resizes, scrolls or writes: the only backend methods it calls are describe_session
+/// and attach_with_sequence.
 struct ReferenceGatewayScreenReader {
     backend: Arc<dyn RemoteSessionBackend>,
+    screens: Arc<reference_screen_cache::ReferenceScreenCache>,
 }
 
 impl reference_prompts::ReferenceAnswerScreenReader for ReferenceGatewayScreenReader {
@@ -8120,19 +8121,10 @@ impl reference_prompts::ReferenceAnswerScreenReader for ReferenceGatewayScreenRe
         target: &'a reference_types::ReferenceTargetRef,
     ) -> BoxFuture<'a, Result<reference_types::ReferenceScreenSnapshot, String>> {
         Box::pin(async move {
-            let session_id = target.target.backend_session_id.as_str();
-            let details = self.backend.describe_session(session_id).await?;
-            let attachment = self.backend.attach_with_sequence(session_id, None).await?;
-            let mut mirror = RemoteTerminalMirror::new(details.cols, details.rows)
-                .map_err(|error| error.to_string())?;
-            // A replay gap means the history could not be reconstructed: the snapshot is marked
-            // gapped rather than rendered from a hole, and so is history that lost output to a
-            // gap without a full-screen reset since. Each segment replays at the size it was
-            // recorded at, then the mirror returns to the pane's live geometry.
-            let segments = (attachment.snapshot.gap.is_none()
-                && !attachment.snapshot.history_incomplete)
-                .then_some(attachment.snapshot.history_segments.as_slice());
-            reference_screen::snapshot_reference_screen_segments(&mut mirror, segments)
+            self.screens
+                .read(self.backend.as_ref(), target.target.backend_session_id.as_str())
+                .await
+                .map_err(reference_screen_cache::ReferenceScreenReadError::into_message)
         })
     }
 }
@@ -8746,35 +8738,22 @@ async fn reference_chat_snapshot_screen(
     state: &Arc<RemoteGatewayState>,
     target: &reference_types::ReferenceTargetRef,
 ) -> Result<reference_types::ReferenceScreenSnapshot, ScopeError> {
-    let session_id = target.target.backend_session_id.as_str();
-    let details = state
-        .session_backend
-        .describe_session(session_id)
+    use reference_screen_cache::ReferenceScreenReadError;
+    state
+        .reference_screens
+        .read(state.session_backend.as_ref(), target.target.backend_session_id.as_str())
         .await
-        .map_err(|message| reference_chat_scope(ScopeErrorCode::NotFound, message))?;
-    let attachment = state
-        .session_backend
-        .attach_with_sequence(session_id, None)
-        .await
-        .map_err(|message| reference_chat_scope(ScopeErrorCode::Timeout, message))?;
-    // History that lost output to a replay gap, with no full-screen reset since, is not the
-    // whole screen even on a full attach: it is read as gapped.
-    let whole = attachment.snapshot.gap.is_none() && !attachment.snapshot.history_incomplete;
-    let history_segments = attachment.snapshot.history_segments;
-    // The VT replay is synchronous CPU work over the whole retained history: off the reactor.
-    crate::ipc::run_blocking(move || {
-        Ok::<_, crate::ipc::error::IpcError>((|| -> Result<_, ScopeError> {
-            let mut mirror =
-                RemoteTerminalMirror::new(details.cols, details.rows).map_err(|error| {
-                    reference_chat_scope(ScopeErrorCode::Unsupported, error.to_string())
-                })?;
-            let segments = whole.then_some(history_segments.as_slice());
-            reference_screen::snapshot_reference_screen_segments(&mut mirror, segments)
-                .map_err(|message| reference_chat_scope(ScopeErrorCode::Unsupported, message))
-        })())
-    })
-    .await
-    .map_err(|error| reference_chat_scope(ScopeErrorCode::Unsupported, error.message))?
+        .map_err(|error| match error {
+            ReferenceScreenReadError::Describe(message) => {
+                reference_chat_scope(ScopeErrorCode::NotFound, message)
+            }
+            ReferenceScreenReadError::Attach(message) => {
+                reference_chat_scope(ScopeErrorCode::Timeout, message)
+            }
+            ReferenceScreenReadError::Replay(message) => {
+                reference_chat_scope(ScopeErrorCode::Unsupported, message)
+            }
+        })
 }
 
 /// The original session's own record for the prompt detectors.

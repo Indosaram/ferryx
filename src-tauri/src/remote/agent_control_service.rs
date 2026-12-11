@@ -1904,7 +1904,10 @@ async fn deliver_durable_answer(
             alive: &alive,
         };
         let step = reference_prompts::ReferenceQueueStep::new(&runtime.input);
-        let screen = ReferenceGatewayScreenReader { backend: Arc::clone(&state_owned.session_backend) };
+        let screen = ReferenceGatewayScreenReader {
+            backend: Arc::clone(&state_owned.session_backend),
+            screens: Arc::clone(&state_owned.reference_screens),
+        };
         let writer = reference_input::ReferenceSessionWriter::new(
             state_owned.session_backend.as_ref(),
             &state_owned.agent_events,
