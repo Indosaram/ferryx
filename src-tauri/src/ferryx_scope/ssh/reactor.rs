@@ -18,7 +18,7 @@
 use super::agent_state::{AgentStateServer, MAX_CONCURRENT_HANDLERS, MAX_REPORT_BYTES, TOTAL_DEADLINE};
 #[cfg(unix)]
 use super::PtyIo;
-use super::{Handled, Runtime, Wait, MAX_FRAME};
+use super::{Handled, Runtime, StopReason, Wait, MAX_FRAME};
 use super::super::process::mux::{
     decode_mux_frame, write_mux_frame, Inbound, Kind, MuxFrame, Outbox, MUX_ATTACH_OP,
     MUX_MAX_CHANNELS, MUX_PROTOCOL,
@@ -109,6 +109,20 @@ enum Command {
     WantWrite(String),
     #[cfg(unix)]
     ForgetPty(String),
+    /// The connection that asked for an in-place upgrade, carried across `execve`: it gets the
+    /// new image's answer and is then served like any other.
+    #[cfg(unix)]
+    Resumed {
+        stream: IpcStream,
+        runtime: Weak<Runtime>,
+        reply: Vec<u8>,
+    },
+    #[cfg(unix)]
+    Carried {
+        stream: IpcStream,
+        runtime: Weak<Runtime>,
+        mux: Option<(String, Vec<u32>)>,
+    },
     Handled {
         conn: usize,
         channel: Option<u32>,
@@ -129,11 +143,12 @@ impl Reactor {
     /// Starts the loop thread. The agent-state listener, when there is one, is served from the
     /// first iteration.
     pub(crate) fn start(agent: Option<Arc<AgentStateServer>>) -> std::io::Result<Arc<Self>> {
+        let poller = Arc::new(Poller::new()?);
         let reactor = Arc::new(Self {
-            poller: Arc::new(Poller::new()?),
+            pool: Arc::new(Pool::new(poller.clone())),
+            poller,
             commands: Mutex::new(Vec::new()),
             stopped: AtomicBool::new(false),
-            pool: Arc::new(Pool::default()),
             exited: Arc::new((Mutex::new(false), Condvar::new())),
         });
         let event_loop = Loop::new(reactor.clone(), agent)?;
@@ -185,6 +200,32 @@ impl Reactor {
     #[cfg(unix)]
     pub(crate) fn add_pty(&self, io: Arc<PtyIo>) {
         self.send(Command::AddPty(io));
+    }
+
+    /// Serves the connection an in-place upgrade carried over, answering it with `reply` first.
+    #[cfg(unix)]
+    pub(crate) fn adopt_resumed(&self, stream: IpcStream, runtime: Weak<Runtime>, reply: Vec<u8>) {
+        self.send(Command::Resumed {
+            stream,
+            runtime,
+            reply,
+        });
+    }
+
+    /// Serves an idle client connection an in-place upgrade carried over, in the mode (plain or
+    /// mux with its open channels) it had in the previous image.
+    #[cfg(unix)]
+    pub(crate) fn adopt_carried(
+        &self,
+        stream: IpcStream,
+        runtime: Weak<Runtime>,
+        mux: Option<(String, Vec<u32>)>,
+    ) {
+        self.send(Command::Carried {
+            stream,
+            runtime,
+            mux,
+        });
     }
 
     /// The PTY has input the child has not taken yet: write it as the PTY drains.
@@ -260,10 +301,12 @@ enum Work {
 type Job = Box<dyn FnOnce() + Send>;
 
 /// Bounded worker pool: threads are started on demand up to [`WORKERS`] and kept.
-#[derive(Default)]
 struct Pool {
     state: Mutex<PoolState>,
     ready: Condvar,
+    poller: Arc<Poller>,
+    /// Set while an upgrade waits for the pool to go idle: the last job to finish wakes the loop.
+    quiescing: AtomicBool,
 }
 
 #[derive(Default)]
@@ -271,10 +314,29 @@ struct PoolState {
     jobs: VecDeque<Job>,
     threads: usize,
     idle: usize,
+    running: usize,
     stopped: bool,
 }
 
 impl Pool {
+    fn new(poller: Arc<Poller>) -> Self {
+        Self {
+            state: Mutex::default(),
+            ready: Condvar::new(),
+            poller,
+            quiescing: AtomicBool::new(false),
+        }
+    }
+
+    /// True while a job is queued or running.
+    #[cfg(unix)]
+    fn busy(&self) -> bool {
+        self.state
+            .lock()
+            .map(|state| state.running > 0 || !state.jobs.is_empty())
+            .unwrap_or(true)
+    }
+
     fn submit(self: &Arc<Self>, job: Job) {
         let Ok(mut state) = self.state.lock() else {
             return;
@@ -302,12 +364,20 @@ impl Pool {
         };
         loop {
             if let Some(job) = state.jobs.pop_front() {
+                state.running += 1;
                 drop(state);
                 job();
                 state = match self.state.lock() {
                     Ok(state) => state,
                     Err(_) => return,
                 };
+                state.running -= 1;
+                if state.running == 0
+                    && state.jobs.is_empty()
+                    && self.quiescing.load(Ordering::SeqCst)
+                {
+                    let _ = self.poller.notify();
+                }
                 continue;
             }
             if state.stopped {
@@ -577,7 +647,33 @@ struct Loop {
     ptys: HashMap<String, usize>,
     parked: Vec<Parked>,
     reports: usize,
+    /// The runtime the listeners serve, for idle exit and `retire`.
+    runtime: Weak<Runtime>,
+    /// Something that can change the live-session count happened since the last check.
+    lifecycle_dirty: bool,
+    /// When the next lifecycle check is due: the idle-exit deadline, or (Windows) a recheck
+    /// for a child exit no ConPTY reader reported.
+    lifecycle_at: Option<Instant>,
+    idle_since: Option<Instant>,
+    /// Exit was requested; nothing new is accepted.
+    stopping: bool,
+    #[cfg(unix)]
+    upgrade: Option<PendingUpgrade>,
 }
+
+/// An `upgrade` waiting for every other connection to go idle.
+#[cfg(unix)]
+struct PendingUpgrade {
+    conn: usize,
+    connection: u64,
+    request: super::upgrade::UpgradeRequest,
+    deadline: Instant,
+}
+
+/// How often a helper with live sessions and no connection rechecks them on Windows, where a
+/// ConPTY does not report its child's exit.
+#[cfg(windows)]
+const LIFECYCLE_RECHECK: Duration = Duration::from_secs(5);
 
 impl Loop {
     fn new(reactor: Arc<Reactor>, agent: Option<Arc<AgentStateServer>>) -> std::io::Result<Self> {
@@ -590,6 +686,13 @@ impl Loop {
             ptys: HashMap::new(),
             parked: Vec::new(),
             reports: 0,
+            runtime: Weak::new(),
+            lifecycle_dirty: true,
+            lifecycle_at: None,
+            idle_since: None,
+            stopping: false,
+            #[cfg(unix)]
+            upgrade: None,
         };
         if let Some(listener) = event_loop.agent.as_ref().and_then(|a| a.take_listener()) {
             event_loop.insert(Source::AgentListener(Acceptor {
@@ -647,6 +750,9 @@ impl Loop {
             }
             self.service_timers();
             self.service_parked();
+            self.service_lifecycle();
+            #[cfg(unix)]
+            self.service_upgrade();
         }
         self.teardown();
     }
@@ -682,6 +788,9 @@ impl Loop {
         for parked in &self.parked {
             consider(parked.deadline);
         }
+        consider(self.lifecycle_at);
+        #[cfg(unix)]
+        consider(self.upgrade.as_ref().map(|pending| pending.deadline));
         next
     }
 
@@ -690,6 +799,9 @@ impl Loop {
             Ok(mut commands) => std::mem::take(&mut *commands),
             Err(_) => return,
         };
+        if !commands.is_empty() {
+            self.lifecycle_dirty = true;
+        }
         for command in commands {
             match command {
                 Command::Listen {
@@ -701,6 +813,7 @@ impl Loop {
                         journal(&format!("listener setup failed: {error}"));
                         continue;
                     }
+                    self.runtime = runtime.clone();
                     let source = Source::Listener(Listening {
                         acceptor: Acceptor {
                             listener,
@@ -747,6 +860,55 @@ impl Loop {
                         }
                     }
                 }
+                #[cfg(unix)]
+                Command::Resumed {
+                    stream,
+                    runtime,
+                    reply,
+                } => {
+                    if stream.set_nonblocking(true).is_err() {
+                        continue;
+                    }
+                    let mut conn = Conn::new(stream, runtime, None);
+                    conn.wbuf = reply;
+                    match self.insert(Source::Conn(conn)) {
+                        Ok(key) => self.refresh(key),
+                        Err(error) => eprintln!("SSH_HELPER_CONNECTION: {error}"),
+                    }
+                }
+                #[cfg(unix)]
+                Command::Carried {
+                    stream,
+                    runtime,
+                    mux,
+                } => {
+                    if stream.set_nonblocking(true).is_err() {
+                        continue;
+                    }
+                    let mut conn = Conn::new(stream, runtime, None);
+                    if let Some((token, channels)) = mux {
+                        conn.mode = Mode::Mux(MuxConn {
+                            token,
+                            channels: channels
+                                .into_iter()
+                                .map(|id| {
+                                    let channel = Channel {
+                                        connection: next_connection_id(),
+                                        inbound: Inbound::default(),
+                                        queue: VecDeque::new(),
+                                        busy: false,
+                                    };
+                                    (id, channel)
+                                })
+                                .collect(),
+                            outbox: Outbox::default(),
+                        });
+                    }
+                    match self.insert(Source::Conn(conn)) {
+                        Ok(key) => self.refresh(key),
+                        Err(error) => eprintln!("SSH_HELPER_CONNECTION: {error}"),
+                    }
+                }
                 Command::Handled {
                     conn,
                     channel,
@@ -754,6 +916,8 @@ impl Loop {
                     handled,
                 } => match handled {
                     Handled::Done(result) => self.reply(conn, channel, connection, result),
+                    #[cfg(unix)]
+                    Handled::Upgrade(request) => self.begin_upgrade(conn, channel, connection, request),
                     Handled::Park(wait, deadline) => {
                         if self.target_alive(conn, channel, connection) {
                             self.parked.push(Parked {
@@ -978,6 +1142,7 @@ impl Loop {
         if let Some(Source::Pty(pty)) = self.remove(key) {
             self.ptys.remove(&pty.io.session_id);
             pty.io.exited(self.agent.as_deref());
+            self.lifecycle_dirty = true;
         }
     }
 
@@ -1031,6 +1196,7 @@ impl Loop {
         let Some(Source::Conn(conn)) = self.remove(key) else {
             return;
         };
+        self.lifecycle_dirty = true;
         self.parked.retain(|p| p.conn != key);
         if let Some(runtime) = conn.runtime.upgrade() {
             for connection in conn.connection_ids() {
@@ -1130,10 +1296,15 @@ impl Loop {
 
     fn service_parked(&mut self) {
         let now = Instant::now();
+        // An upgrade waits for idle connections: a parked read or `dag.next` is answered now,
+        // as its deadline would have; a parked write still needs its child to read.
+        let hurry = self.holding();
         let mut index = 0;
         while index < self.parked.len() {
-            let due = self.parked[index].deadline.is_some_and(|d| d <= now)
-                || self.parked[index].wait.ready();
+            let parked = &self.parked[index];
+            let due = parked.deadline.is_some_and(|d| d <= now)
+                || parked.wait.ready()
+                || (hurry && !matches!(parked.wait, Wait::Flush { .. }));
             if !due {
                 index += 1;
                 continue;
@@ -1150,9 +1321,240 @@ impl Loop {
             );
         }
     }
+    /// True while an upgrade holds new requests back.
+    fn holding(&self) -> bool {
+        #[cfg(unix)]
+        let holding = self.upgrade.is_some();
+        #[cfg(not(unix))]
+        let holding = false;
+        holding
+    }
+
+    fn has_connections(&self) -> bool {
+        self.sources.values().any(|source| matches!(source, Source::Conn(_)))
+    }
+
+    /// Idle exit and `retire`: asks the runtime to exit once it owns no live PTY and, for idle
+    /// exit, no connection either for its idle-exit period.
+    fn service_lifecycle(&mut self) {
+        if self.stopping || self.holding() {
+            return;
+        }
+        let Some(runtime) = self.runtime.upgrade() else {
+            return;
+        };
+        let retiring = runtime.retiring();
+        let idle_exit = runtime.idle_exit();
+        let connected = self.has_connections();
+        if !retiring && (idle_exit.is_none() || connected) {
+            // Checked again once that changes: a connection closing, or the idle period set.
+            self.lifecycle_dirty = true;
+            self.idle_since = None;
+            self.lifecycle_at = None;
+            return;
+        }
+        let now = Instant::now();
+        if !self.lifecycle_dirty && self.lifecycle_at.is_none_or(|at| at > now) {
+            return;
+        }
+        self.lifecycle_dirty = false;
+        self.lifecycle_at = None;
+        let live = runtime.live_sessions();
+        let flushed = self
+            .sources
+            .values()
+            .all(|source| !matches!(source, Source::Conn(c) if c.wants_write()));
+        let reason = if retiring && live == 0 {
+            if !flushed {
+                // The `retire` answer is still on its way out; writability brings us back.
+                self.lifecycle_dirty = true;
+                return;
+            }
+            Some(StopReason::Retired)
+        } else if let (Some(after), false, 0) = (idle_exit, connected, live) {
+            let since = *self.idle_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= after {
+                Some(StopReason::Idle)
+            } else {
+                self.lifecycle_at = Some(since + after);
+                None
+            }
+        } else {
+            self.idle_since = None;
+            #[cfg(windows)]
+            if live > 0 {
+                self.lifecycle_at = Some(now + LIFECYCLE_RECHECK);
+            }
+            None
+        };
+        let Some(reason) = reason else {
+            return;
+        };
+        self.stopping = true;
+        // From here nothing new is accepted; the runtime removes the sockets and exits.
+        let listeners: Vec<usize> = self
+            .sources
+            .iter()
+            .filter(|(_, source)| matches!(source, Source::Listener(_)))
+            .map(|(key, _)| *key)
+            .collect();
+        for key in listeners {
+            if let Some(Source::Listener(listening)) = self.remove(key) {
+                (listening.journal)(&format!("exit requested: {reason}"));
+            }
+        }
+        runtime.request_stop(reason);
+    }
+
+    #[cfg(unix)]
+    fn begin_upgrade(
+        &mut self,
+        conn: usize,
+        channel: Option<u32>,
+        connection: u64,
+        request: super::upgrade::UpgradeRequest,
+    ) {
+        let refused = if channel.is_some() {
+            Some("UNSUPPORTED: upgrade is not a bridge operation")
+        } else if self.upgrade.is_some() {
+            Some("REMOTE_BUSY: an upgrade is already in progress")
+        } else if self.stopping {
+            Some("REMOTE_UNAVAILABLE: helper is exiting")
+        } else {
+            None
+        };
+        if let Some(error) = refused {
+            self.reply(conn, channel, connection, Err(error.into()));
+            return;
+        }
+        self.journal(&format!("upgrade requested: {}", request.binary.display()));
+        self.reactor.pool.quiescing.store(true, Ordering::SeqCst);
+        self.upgrade = Some(PendingUpgrade {
+            conn,
+            connection,
+            deadline: Instant::now() + request.wait,
+            request,
+        });
+    }
+
+    /// Re-executes the helper once nothing is in flight: no job on the pool, no parked request,
+    /// no request or reply on any other connection. Gives up after the request's wait.
+    #[cfg(unix)]
+    fn service_upgrade(&mut self) {
+        let Some(pending) = &self.upgrade else {
+            return;
+        };
+        let (conn, connection) = (pending.conn, pending.connection);
+        let expired = (Instant::now() >= pending.deadline).then(|| {
+            format!(
+                "REMOTE_BUSY: connections stayed busy for {}s; retry the upgrade later",
+                pending.request.wait.as_secs()
+            )
+        });
+        if !self.target_alive(conn, None, connection) {
+            self.finish_upgrade(None);
+            return;
+        }
+        if expired.is_some() {
+            self.finish_upgrade(expired);
+            return;
+        }
+        if self.reactor.pool.busy() || !self.parked.is_empty() {
+            return;
+        }
+        // Checked in the same loop turn as the exec, so nothing is read in between: bytes a
+        // client sends from here on stay in its socket, which the new image inherits.
+        let mut clients = Vec::new();
+        for (key, source) in &self.sources {
+            let Source::Conn(c) = source else {
+                continue;
+            };
+            if !c.rbuf.is_empty() || c.wants_write() {
+                return;
+            }
+            if *key == conn {
+                continue;
+            }
+            let mux = match &c.mode {
+                Mode::Plain { busy: true } => return,
+                Mode::Plain { busy: false } => None,
+                Mode::Mux(mux) => {
+                    let quiet = mux.outbox.is_empty()
+                        && mux.channels.values().all(|channel| {
+                            !channel.busy && channel.queue.is_empty() && channel.inbound.is_empty()
+                        });
+                    if !quiet {
+                        return;
+                    }
+                    Some((mux.token.clone(), mux.channels.keys().copied().collect()))
+                }
+            };
+            if !c.eof {
+                clients.push(super::upgrade::ResumeClient {
+                    fd: std::os::fd::AsRawFd::as_raw_fd(&c.stream),
+                    mux,
+                });
+            }
+        }
+        let Some(runtime) = self.runtime.upgrade() else {
+            self.finish_upgrade(Some("REMOTE_UNAVAILABLE: helper runtime stopped".into()));
+            return;
+        };
+        let requester = match self.sources.get(&conn) {
+            Some(Source::Conn(c)) => std::os::fd::AsRawFd::as_raw_fd(&c.stream),
+            _ => return,
+        };
+        let agent_listener = self.sources.values().find_map(|source| match source {
+            Source::AgentListener(a) => Some(std::os::fd::AsRawFd::as_raw_fd(&a.listener)),
+            _ => None,
+        });
+        // Returns only when the new image could not be started.
+        let Some(pending) = &self.upgrade else {
+            return;
+        };
+        let error =
+            super::upgrade::exec(&runtime, &pending.request, requester, agent_listener, clients);
+        self.journal(&error);
+        self.finish_upgrade(Some(error));
+    }
+
+    /// Ends a pending upgrade that did not happen: answers the requester (when `error` is set and
+    /// it is still connected) and lets every held request through.
+    #[cfg(unix)]
+    fn finish_upgrade(&mut self, error: Option<String>) {
+        let Some(pending) = self.upgrade.take() else {
+            return;
+        };
+        self.reactor.pool.quiescing.store(false, Ordering::SeqCst);
+        if let Some(error) = error {
+            self.reply(pending.conn, None, pending.connection, Err(error));
+        }
+        let conns: Vec<usize> = self
+            .sources
+            .iter()
+            .filter(|(_, source)| matches!(source, Source::Conn(_)))
+            .map(|(key, _)| *key)
+            .collect();
+        for key in conns {
+            self.refresh(key);
+        }
+    }
+
+    /// Records a line in the lifecycle journal of the first root this loop serves.
+    #[cfg(unix)]
+    fn journal(&self, line: &str) {
+        if let Some(Source::Listener(listening)) = self
+            .sources
+            .values()
+            .find(|source| matches!(source, Source::Listener(_)))
+        {
+            (listening.journal)(line);
+        }
+    }
 }
 
 /// Dispatches every complete request a connection has buffered. `Err` ends the connection.
+/// Requests keep being dispatched while an upgrade waits; the upgrade waits for them instead.
 fn process(
     reactor: &Arc<Reactor>,
     key: usize,

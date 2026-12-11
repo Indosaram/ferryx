@@ -1,0 +1,54 @@
+# ferryx_scope/ssh (remote helper)
+
+## OVERVIEW
+The remote helper (`ferryx-remote-helper`, built from this directory by `remote-helper/`) owns PTYs
+on an SSH host. One daemon per `(host, runtime root)` serves `<versions>/<HELPER_VERSION>/<name>`
+over `helper.sock` (Unix) or loopback TCP (Windows), published in `endpoint.json` with a token.
+
+## HELPER LIFECYCLE
+- **Idle exit**: a daemon with no live PTY and no open connection exits after `IDLE_EXIT_AFTER`
+  (600 s); `FERRYX_HELPER_IDLE_EXIT_SECS` overrides it (`0` = never). It unpublishes
+  `endpoint.json`/`helper.sock` for every root it holds before exiting.
+- **`retire` op** (all platforms): refuses new `pty.spawn` with `REMOTE_RETIRED`, keeps serving
+  existing sessions, and exits once the last one ends. Never kills a PTY.
+- **`upgrade{binary, root?, waitMs?}` op** (Unix only; Windows answers `UNSUPPORTED`): re-executes
+  the same PID as `binary` with `daemon --root <root> --host-id <host> --resume-state <file>`.
+
+## MIGRATION CONTRACT (in-place upgrade)
+- The GUI starts the bundled helper with `start ... --upgrade-older` (`ssh/helper_setup.rs`). A
+  `start` that finds live helpers of an older CalVer for the same host under sibling version dirs
+  sends each `upgrade` (Unix) or `retire` (Windows) instead of leaving them running.
+- Before exec, the old helper runs `binary --resume-state-format` and requires exactly
+  `STATE_FORMAT` (`upgrade.rs`). A binary that cannot resume this format is refused with
+  `UPGRADE_FAILED` and nothing changes. **Bump `STATE_FORMAT` whenever `ResumeState` changes
+  incompatibly**; a new binary must keep accepting every format it advertises.
+- While the upgrade waits, requests keep being dispatched and answered; the upgrade waits for
+  them. It execs only when, in one event-loop turn, the worker pool is idle, no request is parked
+  and every connection has an empty read and write buffer (no partial frame, no queued reply,
+  no busy or half-received mux channel). If that never holds within `waitMs` (default 30 s) it
+  answers `REMOTE_BUSY` and the caller retries later.
+- Every client connection survives the exec: plain connections and mux bridge connections (token
+  and open channel ids) are carried by fd and restored as connections in the new image, so no
+  client is disconnected; bytes a client sends during the exec wait in its socket. Not carried:
+  DAG subscriptions and other per-connection subscriptions (clients re-subscribe).
+- What survives exec: PID, every PTY child (they stay children of the same PID, so exit codes are
+  still reaped), PTY master fds, every held root's listener socket and `runtime.lock`, the agent
+  state listener, every client connection, owner id, epoch, token, projects, completed spawn
+  records, ring contents with sequence numbers, pending input, exit codes and agent state.
+  `generation` increments. Inherited fds are passed by number in `resume-<uuid>.json` under the
+  primary root; the file is deleted after it is read, and any left by a crashed upgrade is
+  deleted when a helper next takes the root's lock.
+- `FD_CLOEXEC` is cleared only while `hygiene::FORK_GUARD` is held; anything that forks in the
+  helper takes that lock, so no child inherits the handed-over descriptors.
+- If the new image cannot read the state (another format), it re-executes the previous binary
+  once with the same state so the PTYs are kept; a failure after descriptors are adopted exits.
+- After exec the helper serves both the old root and the new root (same PID, same sessions); the
+  requester gets `{upgraded, pid, generation, helperVersion}` on its original connection.
+- If `execve` fails the old image restores `FD_CLOEXEC`, deletes the state file, answers
+  `UPGRADE_FAILED: execve ...` and keeps serving everything unchanged.
+- Windows has no exec: an older helper is retired and exits when its sessions end; new sessions go
+  to the new helper.
+
+## TESTS
+- `lifecycle_tests.rs`: idle exit, retire, exit codes, execve failure, busy timeout, and a real
+  in-place upgrade of a helper process started from the test binary itself (no bundled helper).

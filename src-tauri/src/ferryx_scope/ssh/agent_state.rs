@@ -99,6 +99,37 @@ impl AgentStateServer {
         self.port
     }
 
+    /// Serves reports on a listener this process already owns: the one an in-place upgrade
+    /// kept open, so sessions keep reporting to the port in their environment.
+    #[cfg(unix)]
+    pub(crate) fn from_listener(listener: TcpListener) -> Result<Self, String> {
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("Failed to read local port: {e}"))?
+            .port();
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("Failed to configure TCP listener: {e}"))?;
+        Ok(Self {
+            port,
+            listener: Mutex::new(Some(listener)),
+            registry: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Every registered session and its report token, for an in-place upgrade to carry over.
+    #[cfg(unix)]
+    pub(super) fn registrations(&self) -> Vec<(String, String)> {
+        self.registry
+            .lock()
+            .map(|reg| {
+                reg.iter()
+                    .map(|(id, registration)| (id.clone(), registration.token.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// The non-blocking report listener, for the event loop that serves it.
     pub(crate) fn take_listener(&self) -> Option<TcpListener> {
         self.listener.lock().ok().and_then(|mut listener| listener.take())
