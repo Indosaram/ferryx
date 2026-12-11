@@ -77,6 +77,8 @@ describe('child watch on a real process', () => {
     expect(summary.forks).toBeLessThanOrEqual(spawned);
     expect(summary.longLived).toEqual([]);
     expect(entry.scans).toBeGreaterThan(100);
+    // Windows sees 5 ms children only once the watcher runs at a 1 ms timer resolution.
+    if (process.platform === 'win32') expect(entry.method).toBe('toolhelp32-snapshot-1ms');
   }, 30_000);
 
   test('Sampler.childSummary reports the same forks for a sampled role', async () => {

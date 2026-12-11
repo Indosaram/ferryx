@@ -3,7 +3,7 @@
   "scenario": "idle",
   "platform": "win32-x64",
   "gitSha": "229fbc47a391428ced004a1f55359edd3f57aca6",
-  "harnessGitSha": "b7fbbf7b0acd247a8d3abc1ca73187f9b8de3638",
+  "harnessGitSha": "bf3996b610a0e69ea16229f17cfeebcfdfb8c960",
   "params": {
     "sessions": 20,
     "minutes": 10,
@@ -14,7 +14,7 @@
     "bins": {
       "daemon": {
         "path": "C:\\Users\\sook\\ferryx-wt\\.target\\debug\\ferryx.exe",
-        "sha256": "fd396f94a520ebd71ac107f87d813aa6c3108cf3f5445ffe969647138fbddd89"
+        "sha256": "f88dad1bccd80f4815de9735e181ef3a81534c872586ed036cb3b8dd5179b6b5"
       }
     },
     "liveSessions": 20,
@@ -25,15 +25,15 @@
   },
   "processes": {
     "daemon": {
-      "cpuPctAvg": 6.2552,
+      "cpuPctAvg": 6.3804,
       "cpuSecPerMiBOut": null,
-      "threadsMax": 67,
-      "footprintMiBP50": 76.38,
-      "footprintMiBMax": 119.49,
-      "wakeupsPerSec": 81.553,
-      "childForks": 280,
+      "threadsMax": 65,
+      "footprintMiBP50": 86.51,
+      "footprintMiBMax": 126.64,
+      "wakeupsPerSec": 105.419,
+      "childForks": 282,
       "childSpawnsLongLived": 0,
-      "pid": 5968
+      "pid": 14260
     }
   },
   "tunnelSidecarWrites": 0,
@@ -43,9 +43,9 @@
       "samples": 601,
       "cpuObservations": 600,
       "footprintObservations": 600,
-      "wakeupObservations": 585,
-      "forkWatchScans": 38348,
-      "forkWatchMaxGapMs": 23,
+      "wakeupObservations": 582,
+      "forkWatchScans": 114634,
+      "forkWatchMaxGapMs": 14,
       "samplerTimeouts": 1
     }
   },
@@ -55,25 +55,26 @@
   "notes": [
     "teardown: swept 40 descendant process(es) of the spawned roots"
   ],
-  "startedAt": "2026-12-10T12:42:52.044Z",
-  "endedAt": "2026-12-10T12:53:04.852Z",
+  "startedAt": "2026-12-10T23:37:16.699Z",
+  "endedAt": "2026-12-10T23:47:29.653Z",
   "output": {
     "requestedBytes": 0,
     "observedBytes": 0,
     "gaps": 0,
-    "readerErrors": 0
+    "readerErrors": 0,
+    "cursorReports": 20
   },
   "childWatch": {
     "daemon": {
-      "forks": 280,
+      "forks": 282,
       "longLived": [],
       "byName": {
-        "powershell.exe": 280
+        "powershell.exe": 282
       },
       "baselineChildren": 40,
-      "scans": 38348,
-      "maxGapMs": 23,
-      "method": "toolhelp32-snapshot"
+      "scans": 114634,
+      "maxGapMs": 14,
+      "method": "toolhelp32-snapshot-1ms"
     }
   },
   "comparison": null,
