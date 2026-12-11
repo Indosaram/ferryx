@@ -1904,6 +1904,68 @@ async fn read_grid_text_frame(stream: &mut tokio::net::TcpStream) -> serde_json:
 }
 
 #[tokio::test]
+#[cfg(target_os = "linux")]
+async fn test_grid_three_phone_sockets_busy_measurement() {
+    let mut command = portable_pty::CommandBuilder::new("/bin/sh");
+    command.arg("-c");
+    command.arg("sleep 60");
+    let harness = GridSocketTestHarness::start(command, 80, 24).await;
+    let mut readers = Vec::new();
+    let counts: Vec<_> = (0..3).map(|_| Arc::new(std::sync::atomic::AtomicUsize::new(0))).collect();
+    for count in &counts {
+        let mut socket = open_grid_socket(&harness).await;
+        assert_eq!(read_grid_text_frame(&mut socket).await["type"], "grid");
+        let count = Arc::clone(count);
+        readers.push(tokio::spawn(async move {
+            loop {
+                match tokio::time::timeout(std::time::Duration::from_secs(2), read_server_ws_frame(&mut socket)).await {
+                    Ok(ServerWebSocketFrame::Text(text)) => {
+                        let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        assert!(matches!(frame["type"].as_str(), Some("grid" | "gridDiff")));
+                        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    _ => break,
+                }
+            }
+        }));
+    }
+    let cpu_ticks = || {
+        let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+        let fields: Vec<_> = stat.rsplit_once(')').unwrap().1.split_whitespace().collect();
+        fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
+    };
+    let mut payload = Vec::new();
+    for row in 0..160 {
+        payload.extend_from_slice(format!("\x1b[{};1H\x1b[32m{row:04} busy terminal redraw {:064}\x1b[0m", row % 24 + 1, row).as_bytes());
+    }
+    let hub = harness.terminal_service.output_hub();
+    let mut ingest = Vec::new();
+    let cpu_before = cpu_ticks();
+    let start = std::time::Instant::now();
+    for _ in 0..300 {
+        let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as u64;
+        let published = hub.publish_with_read_timestamp(&harness.session_id, payload.clone(), Some(timestamp)).unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as u64;
+        ingest.push(now - published.metrics_read_unix_micros.unwrap());
+        tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+    }
+    let cpu = cpu_ticks() - cpu_before;
+    let elapsed = start.elapsed().as_secs_f64();
+    ingest.sort_unstable();
+    let p99 = ingest[ingest.len() * 99 / 100];
+    let counts: Vec<_> = counts.iter().map(|count| count.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    assert!(counts.iter().all(|count| *count >= 100), "every viewer must receive the busy stream: {counts:?}");
+    for reader in readers { reader.abort(); }
+    println!("L24_MEASUREMENT {}", serde_json::json!({
+        "viewers": 3, "samples": ingest.len(), "cpu_ticks": cpu,
+        "elapsed_s": elapsed, "ingest_p99_us": p99,
+        "payload_bytes": payload.len(), "ticks_per_second": cpu as f64 / elapsed,
+        "frames_per_viewer": counts,
+    }));
+    harness.stop().await;
+}
+
+#[tokio::test]
 async fn test_grid_render_attach_sends_full_frame_with_session_dimensions() {
     let pty = Arc::new(crate::terminal::PtyManager::new());
     let hub = Arc::new(crate::terminal::TerminalOutputHub::default());
