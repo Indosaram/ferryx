@@ -1338,6 +1338,9 @@ mod tests {
             hub.record_resize(name, 60, 12).unwrap();
             subscriber.resize(60, 12);
             assert_eq!(hub.grid_frame(name, &mut subscriber).unwrap(), old.resize(60, 12).unwrap(), "resize {name}");
+            let tail = b"\x1b[?1049l\r\nafter resize\x1b[31mred\x1b[0m";
+            hub.publish(name, tail.to_vec()).unwrap();
+            assert_eq!(serde_json::to_value(hub.grid_frame(name, &mut subscriber).unwrap()).unwrap(), serde_json::to_value(old.feed(tail).unwrap()).unwrap(), "post-resize {name}");
         }
     }
 
