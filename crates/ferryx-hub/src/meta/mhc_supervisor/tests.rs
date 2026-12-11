@@ -2949,22 +2949,21 @@ fn a_recommend_option_call_is_parsed_and_validated() {
 }
 
 /// Plan todo 15 review: the contract the sessions read matches what the launched engine can do.
-/// The pinned engine's capabilities leave the follow-up rule out (it has no tool that sends
-/// `correct`); an engine advertising the capability gets the rule at its handshake, before the
-/// first session opens.
+/// The pinned engine advertises the capability and gets the follow-up rule at its handshake,
+/// before the first session opens; an older engine without it (no tool that sends `correct`)
+/// gets the contract without the rule.
 #[tokio::test]
 async fn the_handshake_writes_the_contract_the_engine_can_follow() {
     use crate::meta::mhc_profile::{
         engine_contract, PINNED_ENGINE_CAPABILITIES, WORK_CORRECT_CAPABILITY,
     };
     for corrects in [false, true] {
-        let mut capabilities: Vec<String> = PINNED_ENGINE_CAPABILITIES
+        let capabilities: Vec<String> = PINNED_ENGINE_CAPABILITIES
             .iter()
+            .filter(|capability| corrects || **capability != WORK_CORRECT_CAPABILITY)
             .map(|capability| (*capability).to_owned())
             .collect();
-        if corrects {
-            capabilities.push(WORK_CORRECT_CAPABILITY.to_owned());
-        }
+        assert_eq!(crate::meta::mhc_profile::engine_corrects(&capabilities), corrects);
         let harness = Harness::new(&format!("contract-{corrects}"), capabilities.clone());
         let supervisor = harness.supervisor();
         supervisor.profile().prepare().unwrap();

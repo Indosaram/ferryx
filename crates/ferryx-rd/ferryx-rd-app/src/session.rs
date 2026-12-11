@@ -528,6 +528,16 @@ impl ClientSession {
         Ok(id)
     }
 
+    /// Clears `sas_pending` when a caller abandons waiting for `request_id` (e.g. timeout),
+    /// leaving any newer request untouched so Secure Attention cannot wedge as `NotReady`.
+    pub fn clear_pending_secure_attention(&self, request_id: u32) {
+        if let Ok(mut state) = self.state.lock() {
+            if state.parity.sas_pending == Some(request_id) {
+                state.parity.sas_pending = None;
+            }
+        }
+    }
+
     pub fn set_clipboard_enabled(&self, enabled: bool) -> Result<(), SessionError> {
         let mut state = self.state.lock().map_err(|_| SessionError::Poisoned)?;
         state.parity.clipboard_enabled = enabled;

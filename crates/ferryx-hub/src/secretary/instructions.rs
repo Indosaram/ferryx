@@ -1,7 +1,7 @@
 //! The secretary part of the supervisor contract (`AGENTS.md` of the engine's profile), added
 //! only for an engine that advertises [`CAPABILITY`]: an engine whose tools send the secretary
-//! work actions. The pinned engine registers only `supervisor_submit_work` and
-//! `supervisor_work_status`, so it is not told about tools it cannot call.
+//! work actions. An older engine that registers only `supervisor_submit_work` and
+//! `supervisor_work_status` is not told about tools it cannot call.
 
 /// Engine capability saying it registers tools that send the secretary work actions
 /// (`supervisor_remind`, `supervisor_watch`, `supervisor_schedule`, `supervisor_jobs`,
@@ -26,7 +26,7 @@ times such as `2026-12-10 09:00` in the owner's time zone.
 - `supervisor_schedule`: `title`, `cron` (five to seven fields), optional `timezone`, and either
   `post` (a message to send at each run) or `goal` (`title`, `requirements`, optional `project`:
   work admitted for the owner at each run; every requirement states its check inline as
-  `<text> | check: <spec>`, the same check forms `supervisor_submit` takes).
+  `<text> | check: <spec>`, the same check forms `supervisor_submit_work` takes).
 - `supervisor_jobs` lists his reminders, watches and schedules; `supervisor_cancel_job` takes a
   `jobId` from that list.
 - `calendar_list`: optional `from`, `days` and `freeBusy`. Answer from what it returns.
@@ -59,7 +59,7 @@ mod tests {
             .iter()
             .map(|name| (*name).to_owned())
             .collect();
-        // The pinned engine (mhc v2026.12.10.3) registers the secretary tools.
+        // The pinned engine (mhc v2026.12.10.4) registers the secretary tools.
         assert_eq!(section(&pinned), INSTRUCTIONS);
         let older: Vec<String> = pinned.into_iter().filter(|name| name != CAPABILITY).collect();
         assert_eq!(section(&older), "");

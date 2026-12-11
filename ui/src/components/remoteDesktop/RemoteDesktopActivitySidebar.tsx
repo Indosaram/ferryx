@@ -7,7 +7,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
-import { ChevronRight, LayoutGrid, Monitor, Moon, PanelRight, ScreenShare, Server, Terminal, Wifi, WifiOff } from "lucide-react";
+import { ChevronRight, LayoutGrid, Maximize2, Monitor, Moon, PanelRight, ScreenShare, Server, Terminal, Wifi, WifiOff } from "lucide-react";
 
 import { cn } from "../../lib/cn";
 import { onRdHostConsent, rdErrorMessage, rdHostState, useRemoteDesktopSupported, type RdHostState } from "../../lib/remoteDesktop";
@@ -399,6 +399,11 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
   const isSsh = host.transport === "sshTunnel";
   const transportLabel = formatTransportLabel(host.transport);
   const dotClass = statusDotClass(host.online, status);
+  const openFullscreen = () => {
+    remoteDesktopStore.requestFullscreen(host.hostId);
+    if (live) onSelect(host.hostId);
+    else onConnect(host);
+  };
 
   // Compact Ferryx-native sidebar row
   if (!library) {
@@ -482,6 +487,15 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
                 <PanelRight aria-hidden="true" className="size-3.5" />
               </IconButton>
             ) : null}
+            <IconButton
+              size="sm"
+              label={`Open ${name} in fullscreen`}
+              data-testid={`rd-open-fullscreen-${id}`}
+              disabled={!live && block !== null}
+              onClick={openFullscreen}
+            >
+              <Maximize2 aria-hidden="true" className="size-3.5" />
+            </IconButton>
             {live ? (
               <Button
                 type="button"
@@ -688,6 +702,16 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
               <PanelRight aria-hidden="true" className="size-3.5" />
             </IconButton>
           ) : null}
+          <IconButton
+            size="sm"
+            className="size-7"
+            label={`Open ${name} in fullscreen`}
+            data-testid={`rd-open-fullscreen-${id}`}
+            disabled={!live && block !== null}
+            onClick={openFullscreen}
+          >
+            <Maximize2 aria-hidden="true" className="size-3.5" />
+          </IconButton>
           {live ? (
             <>
               <Button

@@ -4484,6 +4484,7 @@ function WorkspaceApp({
     let unlisten: (() => void) | null = null;
     let cancelled = false;
     void onNewTerminalTabMenu(() => {
+      if (!activeRemoteHostRef.current && forwardCapturedRemoteDesktopShortcut("cmdT")) return;
       // Browser mode shows no worktree layout, so the macOS monitor's Cmd+T (and the menu item)
       // opens a Maho tab instead of an invisible terminal tab.
       if (!activeRemoteHostRef.current && routeActionToBrowserMode("tab-new-browser", activityModeRef.current)) return;
@@ -5043,7 +5044,10 @@ function WorkspaceApp({
   useEffect(() => {
     let active = true;
     let unlisten: () => void = () => undefined;
-    void onNewWindowMenu(handleNewWindow).then((dispose) => {
+    void onNewWindowMenu(() => {
+      if (!activeRemoteHostRef.current && forwardCapturedRemoteDesktopShortcut("cmdN")) return;
+      handleNewWindow();
+    }).then((dispose) => {
       if (!active) dispose();
       else unlisten = dispose;
     });

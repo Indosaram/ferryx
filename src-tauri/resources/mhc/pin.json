@@ -2,12 +2,12 @@
   "schemaVersion": 1,
   "mhc": {
     "repo": "Indosaram/mhc",
-    "tag": "v2026.12.10.3",
+    "tag": "v2026.12.10.4",
     "publicKey": "untrusted comment: minisign public key DDF3224671031878\nRWR4GANxRiLz3QbBlgDTEW7J++qZ1fVmYPhYEN7cAnSsW4IJJ/smaLju\n",
     "assets": {
-      "aarch64-apple-darwin": { "name": "mhc-macos-aarch64.tar.gz", "sha256": "a18b43a9b5f9187077aedb65654f3f792b20a953eaed2c23b992dff7f6281714" },
-      "x86_64-unknown-linux-gnu": { "name": "mhc-linux-x86_64.tar.gz", "sha256": "f0818846fdefc4523857ada56ec25ebb8a53c9ffade462aa065875f5de032c90" },
-      "x86_64-pc-windows-msvc": { "name": "mhc-windows-x86_64.zip", "sha256": "28d4680a3588ef16912d0cbd85b42ab38d75e597631350cb930131cb38323627" }
+      "aarch64-apple-darwin": { "name": "mhc-macos-aarch64.tar.gz", "sha256": "d88b70ac4744de1ad13211bd26c6934a2ca63e7018d1a773ce8b13d9bf6f34f1" },
+      "x86_64-unknown-linux-gnu": { "name": "mhc-linux-x86_64.tar.gz", "sha256": "f1a79ac0f445f946fcaea21d3affdccecaff1e97fc3f00c4cf91103040249643" },
+      "x86_64-pc-windows-msvc": { "name": "mhc-windows-x86_64.zip", "sha256": "1ce58da61971c6109b6bf5554ef025c25d2f20a49442ce3c4b89ac6fca830f4d" }
     }
   },
   "bun": {

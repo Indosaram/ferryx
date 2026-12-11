@@ -1,8 +1,21 @@
 use super::*;
 use base64::Engine as _;
+use std::os::windows::io::AsRawHandle as _;
 use std::os::windows::process::CommandExt as _;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+
+/// How often readiness is re-probed while the new helper is still starting.
+const READY_PROBE: Duration = Duration::from_millis(20);
+
+/// Waits until `process` exits or `timeout` passes; true when it exited.
+fn wait_for_exit(process: HANDLE, timeout: Duration) -> bool {
+    let millis = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+    // SAFETY: `process` is a live handle with SYNCHRONIZE access for the whole call.
+    unsafe { WaitForSingleObject(process, millis) == WAIT_OBJECT_0 }
+}
 
 /// Also compiled into the standalone helper, which has no `crate::util`.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -60,14 +73,44 @@ pub(super) fn start(root: &Path, host: &str) -> Result<(), String> {
         .and_then(|pid| u32::try_from(pid).ok())
         .filter(|pid| *pid != 0)
         .ok_or("REMOTE_RUNTIME_SPAWN_FAILED: missing Windows process ID")?;
+    let ready = || -> Result<(), String> {
+        println!("{}", json!({"event":"ready","protocol":1}));
+        std::io::stdout().flush().map_err(|e| e.to_string())
+    };
+    // SAFETY: OpenProcess takes no pointers; a null handle is handled below.
+    let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if process.is_null() {
+        // The new helper is already gone; it may have lost the runtime lock to a helper that is
+        // serving this root.
+        return if is_live(root, host) {
+            ready()
+        } else {
+            Err("REMOTE_RUNTIME_EXITED: helper daemon exited before it became ready".into())
+        };
+    }
     let deadline = Instant::now() + Duration::from_secs(5);
+    let mut exited = false;
     while Instant::now() < deadline {
         if is_live(root, host) {
-            println!("{}", json!({"event":"ready","protocol":1}));
-            std::io::stdout().flush().map_err(|e| e.to_string())?;
-            return Ok(());
+            // SAFETY: `process` came from OpenProcess and is closed exactly once.
+            unsafe { CloseHandle(process) };
+            return ready();
         }
-        std::thread::sleep(Duration::from_millis(20));
+        // Sleeps between probes, but wakes at once if the helper exits instead.
+        let slice = READY_PROBE.min(deadline.saturating_duration_since(Instant::now()));
+        if wait_for_exit(process, slice) {
+            exited = true;
+            break;
+        }
+    }
+    // SAFETY: `process` came from OpenProcess and is closed exactly once.
+    unsafe { CloseHandle(process) };
+    if exited {
+        return if is_live(root, host) {
+            ready()
+        } else {
+            Err("REMOTE_RUNTIME_EXITED: helper daemon exited before it became ready".into())
+        };
     }
     run(&format!(
         "$ErrorActionPreference='Stop';$p=Get-CimInstance Win32_Process -Filter 'ProcessId={pid}';\
@@ -92,19 +135,10 @@ fn run(script: &str) -> Result<Vec<u8>, String> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("REMOTE_RUNTIME_SPAWN_FAILED: {e}"))?;
-    let deadline = Instant::now() + Duration::from_secs(6);
-    loop {
-        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
-            break;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(
-                "REMOTE_RUNTIME_START_TIMEOUT: Windows process command did not return".into(),
-            );
-        }
-        std::thread::sleep(Duration::from_millis(10));
+    if !wait_for_exit(child.as_raw_handle() as HANDLE, Duration::from_secs(6)) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("REMOTE_RUNTIME_START_TIMEOUT: Windows process command did not return".into());
     }
     let output = child.wait_with_output().map_err(|e| e.to_string())?;
     if !output.status.success() {

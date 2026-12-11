@@ -6,6 +6,7 @@ import {
   canResumeAgent,
   MACHINE_SPAWN_ADMITTED_AGENTS,
   normalizeAgentProviderSession,
+  reconcileResumeAgentType,
   verifiedContinuationModes,
 } from "./agentResume";
 import { isPairedWorkspaceId, isRemoteWorkspaceId } from "./remoteProject";
@@ -98,13 +99,15 @@ export function findConflictingActiveSession(
   if (!targetNorm) return null;
 
   const sessionList = Array.isArray(allSessions) ? allSessions : Object.values(allSessions);
-  const targetAgent = session.agentType.trim().toLowerCase();
+  const targetAgent = reconcileResumeAgentType(session.agentType, targetNorm);
 
   for (const candidate of sessionList) {
     if (candidate.id === session.id) continue;
-    if (!candidate.agentType || candidate.agentType.trim().toLowerCase() !== targetAgent) continue;
+    if (!candidate.agentType) continue;
     const candidateNorm = extractNormalizedProviderSession(candidate);
-    if (!candidateNorm || !agentProviderSessionsEqual(targetAgent, targetNorm, candidateNorm)) continue;
+    if (!candidateNorm) continue;
+    if (reconcileResumeAgentType(candidate.agentType, candidateNorm) !== targetAgent) continue;
+    if (!agentProviderSessionsEqual(targetAgent, targetNorm, candidateNorm)) continue;
 
     const isLive = hasLiveBackend(candidate) || candidate.lifecycle !== "exited";
     const isReconnecting =
@@ -153,7 +156,9 @@ export function getAgentReconnectAffordance(
     });
   }
 
-  const argv = buildResumeArgv({ agentType, providerSession });
+  const effectiveAgentType = reconcileResumeAgentType(agentType, providerSession);
+  const resolvedAgentType = effectiveAgentType !== agentType.toLowerCase() ? effectiveAgentType : agentType;
+  const argv = buildResumeArgv({ agentType: resolvedAgentType, providerSession });
   if (!argv) {
     return affordance("missing_reference", session, {
       canReconnect: false,
@@ -165,6 +170,7 @@ export function getAgentReconnectAffordance(
   if (session.lifecycle !== "exited" || hasLiveBackend(session)) {
     return affordance("none", session, {
       canReconnect: false,
+      agentType: resolvedAgentType,
       providerSession,
       reconnectLifecycle: "idle",
       reason: "Session is already active",
@@ -176,6 +182,7 @@ export function getAgentReconnectAffordance(
   if (conflicting) {
     return affordance("conflict", session, {
       canReconnect: false,
+      agentType: resolvedAgentType,
       providerSession,
       reason: `Agent session "${providerSession.id}" is already active in another pane (${conflicting.id}).`,
       conflictingSessionId: conflicting.id,
@@ -188,6 +195,7 @@ export function getAgentReconnectAffordance(
     return affordance("reconnecting", session, {
       canReconnect: false,
       isReconnecting: true,
+      agentType: resolvedAgentType,
       providerSession,
       reconnectLifecycle,
       argv,
@@ -198,6 +206,7 @@ export function getAgentReconnectAffordance(
     return affordance("failed", session, {
       canReconnect: true,
       canRetry: true,
+      agentType: resolvedAgentType,
       providerSession,
       reconnectLifecycle: "failed",
       error: session.reconnectError ?? null,
@@ -207,6 +216,7 @@ export function getAgentReconnectAffordance(
   }
 
   return affordance("idle", session, {
+    agentType: resolvedAgentType,
     canReconnect: true,
     providerSession,
     reconnectLifecycle: "idle",

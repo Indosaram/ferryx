@@ -2559,16 +2559,16 @@ async fn a_second_submit_in_a_bound_thread_with_live_work_names_the_running_goal
     assert_ne!(next.receipt.goal_id, goal_id);
     assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 4);
 
-    // The pinned engine cannot send `correct`: its follow-up in a live thread is new work, and
+    // An engine older than the pinned one cannot send `correct`: its follow-up in a live thread is new work, and
     // so is a submit that does not come from an engine turn.
-    let pinned = bound_actor_factory(&pool, "C3", "1700.000003").await;
-    let live = admitted(handle_message(&pool, &bound(&pinned, "C3/1", BODY), Some(&work()), false).await.unwrap());
+    let older = bound_actor_factory(&pool, "C3", "1700.000003").await;
+    let live = admitted(handle_message(&pool, &bound(&older, "C3/1", BODY), Some(&work()), false).await.unwrap());
     let follow_up = admitted(
-        handle_message(&pool, &bound(&pinned, "C3/2", "Also log the result."), Some(&work()), false)
+        handle_message(&pool, &bound(&older, "C3/2", "Also log the result."), Some(&work()), false)
             .await
             .unwrap(),
     );
-    let direct = admitted(submit_work(&pool, &bound(&pinned, "C3/3", "Write notes.txt."), &work()).await.unwrap());
+    let direct = admitted(submit_work(&pool, &bound(&older, "C3/3", "Write notes.txt."), &work()).await.unwrap());
     assert_ne!(follow_up.receipt.goal_id, live.receipt.goal_id);
     assert_ne!(direct.receipt.goal_id, live.receipt.goal_id);
     assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 7);

@@ -21,6 +21,9 @@ pub mod dag_stream;
 #[path = "agent_state.rs"]
 pub mod agent_state;
 
+#[path = "reactor.rs"]
+pub(crate) mod reactor;
+
 pub const MAX_FRAME: usize = 1024 * 1024;
 pub const RING_BYTES: usize = 512 * 1024;
 const MAX_COMPLETED_SPAWNS: usize = 1024;
@@ -85,15 +88,366 @@ pub(crate) struct Output {
     pub(crate) agent_state: Option<agent_state::AgentStateSnapshot>,
 }
 
+impl Output {
+    fn new() -> Self {
+        Self {
+            next: 1,
+            bytes: 0,
+            chunks: VecDeque::new(),
+            exited: false,
+            exited_at: None,
+            agent_revision: 0,
+            agent_state: None,
+        }
+    }
+
+    fn append(&mut self, bytes: &[u8]) {
+        let seq = self.next;
+        self.next += 1;
+        self.bytes += bytes.len();
+        self.chunks.push_back((seq, bytes.to_vec()));
+        while self.bytes > RING_BYTES {
+            let Some((_, dropped)) = self.chunks.pop_front() else {
+                break;
+            };
+            self.bytes -= dropped.len();
+        }
+    }
+
+    fn mark_exited(&mut self) {
+        self.exited = true;
+        if self.exited_at.is_none() {
+            self.exited_at = Some(std::time::Instant::now());
+        }
+    }
+
+    /// True once a `pty.read` after `after` (and `agent_after`) would return without waiting.
+    fn ready(&self, after: u64, agent_after: Option<u64>) -> bool {
+        let no_output = self.next <= after.saturating_add(1);
+        let revision_unchanged = match agent_after {
+            None => true,
+            Some(requested) => self.agent_revision == requested,
+        };
+        !(no_output && !self.exited && revision_unchanged)
+    }
+}
+
+/// Input written to a PTY but not yet taken by it. A `pty.write` is answered once its bytes
+/// are written, without a thread blocked on a child that is not reading.
+#[derive(Default)]
+struct PtyInput {
+    queue: VecDeque<u8>,
+    enqueued: u64,
+    written: u64,
+    failed: Option<String>,
+    /// Test seam: holds queued input back, as a child that stopped reading would.
+    #[cfg(test)]
+    held: bool,
+}
+
+/// The I/O side of one PTY session, shared by the session and whatever moves its bytes: the
+/// event loop on Unix, one reader and one writer thread per ConPTY on Windows.
+pub(crate) struct PtyIo {
+    session_id: String,
+    output: Arc<(Mutex<Output>, Condvar)>,
+    input: Mutex<PtyInput>,
+    input_changed: Condvar,
+    /// The master, non-blocking. Owned here, so it stays open while the loop watches it.
+    #[cfg(unix)]
+    fd: std::os::fd::OwnedFd,
+}
+
+impl PtyIo {
+    fn push_output(&self, bytes: &[u8]) {
+        let (lock, signal) = &*self.output;
+        if let Ok(mut state) = lock.lock() {
+            state.append(bytes);
+        }
+        signal.notify_all();
+    }
+
+    /// The child side closed: readers see `exited`, its agent token stops working and pending
+    /// input fails instead of waiting forever.
+    fn exited(&self, agent: Option<&agent_state::AgentStateServer>) {
+        let (lock, signal) = &*self.output;
+        if let Ok(mut state) = lock.lock() {
+            state.mark_exited();
+        }
+        signal.notify_all();
+        if let Some(server) = agent {
+            server.revoke(&self.session_id);
+        }
+        self.close_input("PTY closed");
+    }
+
+    /// Queues input and returns the ticket that is done once every byte up to it is written.
+    fn enqueue(&self, bytes: &[u8]) -> Result<u64, String> {
+        let mut input = self.input.lock().map_err(|e| e.to_string())?;
+        if let Some(error) = &input.failed {
+            return Err(error.clone());
+        }
+        input.queue.extend(bytes);
+        input.enqueued += bytes.len() as u64;
+        let ticket = input.enqueued;
+        drop(input);
+        self.input_changed.notify_all();
+        Ok(ticket)
+    }
+
+    fn ticket_done(&self, ticket: u64) -> Option<Result<(), String>> {
+        let input = match self.input.lock() {
+            Ok(input) => input,
+            Err(error) => return Some(Err(error.to_string())),
+        };
+        if input.written >= ticket {
+            return Some(Ok(()));
+        }
+        input.failed.clone().map(Err)
+    }
+
+    fn wait_ticket(&self, ticket: u64) -> Result<(), String> {
+        let mut input = self.input.lock().map_err(|e| e.to_string())?;
+        loop {
+            if input.written >= ticket {
+                return Ok(());
+            }
+            if let Some(error) = &input.failed {
+                return Err(error.clone());
+            }
+            input = self.input_changed.wait(input).map_err(|e| e.to_string())?;
+        }
+    }
+
+    fn close_input(&self, reason: &str) {
+        if let Ok(mut input) = self.input.lock() {
+            if input.failed.is_none() {
+                input.failed = Some(reason.to_string());
+            }
+            input.queue.clear();
+        }
+        self.input_changed.notify_all();
+    }
+
+    /// Writes as much queued input as the PTY takes without blocking; true while some remains.
+    #[cfg(unix)]
+    fn flush(&self) -> bool {
+        use std::os::fd::AsRawFd as _;
+        let Ok(mut input) = self.input.lock() else {
+            return false;
+        };
+        #[cfg(test)]
+        if input.held {
+            // Nothing to do until the test releases it; `release_input_for_test` flushes.
+            return false;
+        }
+        let mut progressed = false;
+        while !input.queue.is_empty() && input.failed.is_none() {
+            let (chunk, _) = input.queue.as_slices();
+            // SAFETY: the descriptor is open for the life of `self`, and `chunk` is valid for
+            // reads of its whole length.
+            let n = unsafe { libc::write(self.fd.as_raw_fd(), chunk.as_ptr().cast(), chunk.len()) };
+            if n >= 0 {
+                let n = n as usize;
+                input.queue.drain(..n);
+                input.written += n as u64;
+                progressed = true;
+                continue;
+            }
+            let error = std::io::Error::last_os_error();
+            match error.kind() {
+                std::io::ErrorKind::Interrupted => continue,
+                std::io::ErrorKind::WouldBlock => break,
+                _ => {
+                    input.failed = Some(error.to_string());
+                    input.queue.clear();
+                    progressed = true;
+                }
+            }
+        }
+        let pending = !input.queue.is_empty() && input.failed.is_none();
+        drop(input);
+        if progressed {
+            self.input_changed.notify_all();
+        }
+        pending
+    }
+
+    /// Windows: the writer thread's loop. ConPTY pipes cannot be watched by the event loop, so
+    /// each session has one small thread that blocks on its own pipe and nothing else.
+    #[cfg(windows)]
+    fn pump_input(&self, writer: &mut dyn Write, wake: &(dyn Fn() + Send + Sync)) {
+        loop {
+            let batch: Vec<u8> = {
+                let Ok(mut input) = self.input.lock() else {
+                    return;
+                };
+                loop {
+                    if input.failed.is_some() {
+                        return;
+                    }
+                    #[cfg(test)]
+                    let held = input.held;
+                    #[cfg(not(test))]
+                    let held = false;
+                    if !input.queue.is_empty() && !held {
+                        break;
+                    }
+                    input = match self.input_changed.wait(input) {
+                        Ok(input) => input,
+                        Err(_) => return,
+                    };
+                }
+                input.queue.iter().copied().collect()
+            };
+            let result = writer.write_all(&batch).and_then(|_| writer.flush());
+            if let Ok(mut input) = self.input.lock() {
+                match result {
+                    Ok(()) => {
+                        let taken = batch.len().min(input.queue.len());
+                        input.queue.drain(..taken);
+                        input.written += batch.len() as u64;
+                    }
+                    Err(error) => {
+                        input.failed = Some(error.to_string());
+                        input.queue.clear();
+                    }
+                }
+            }
+            self.input_changed.notify_all();
+            wake();
+        }
+    }
+
+    #[cfg(test)]
+    fn hold_input(&self, held: bool) {
+        if let Ok(mut input) = self.input.lock() {
+            input.held = held;
+        }
+        self.input_changed.notify_all();
+    }
+
+    /// Test seam: waits until some written input is still queued.
+    #[cfg(test)]
+    fn wait_input_pending(&self, timeout: std::time::Duration) -> bool {
+        let Ok(input) = self.input.lock() else {
+            return false;
+        };
+        self.input_changed
+            .wait_timeout_while(input, timeout, |input| input.enqueued == input.written)
+            .map(|(input, _)| input.enqueued > input.written)
+            .unwrap_or(false)
+    }
+}
+
+/// A duplicate of the PTY master for the event loop, switched to non-blocking. The flag is
+/// shared with portable-pty's own descriptor, which on Unix is only used for resize.
+#[cfg(unix)]
+fn nonblocking_master(fd: std::os::fd::RawFd) -> Result<std::os::fd::OwnedFd, String> {
+    use std::os::fd::FromRawFd as _;
+    // SAFETY: fcntl on a descriptor this process owns; F_DUPFD_CLOEXEC returns a new one that
+    // nothing else owns, so handing it to OwnedFd is sound.
+    let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if duplicate < 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    // SAFETY: `duplicate` is a fresh descriptor owned by nothing else.
+    let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(duplicate) };
+    // SAFETY: plain flag manipulation on the descriptor just created.
+    let flags = unsafe { libc::fcntl(duplicate, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(duplicate, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(owned)
+}
+
+/// Windows: one reader and one writer thread per ConPTY, each with a small stack. The reader
+/// wakes the event loop after every chunk so parked reads are answered.
+#[cfg(windows)]
+fn start_conpty_io(
+    io: Arc<PtyIo>,
+    mut reader: Box<dyn Read + Send>,
+    mut writer: Box<dyn Write + Send>,
+    agent: Option<Arc<agent_state::AgentStateServer>>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+) -> Result<(), String> {
+    const STACK: usize = 64 * 1024;
+    let input = io.clone();
+    let input_wake = wake.clone();
+    std::thread::Builder::new()
+        .name("ferryx-ssh-pty-input".into())
+        .stack_size(STACK)
+        .spawn(move || input.pump_input(&mut *writer, &*input_wake))
+        .map_err(|e| e.to_string())?;
+    std::thread::Builder::new()
+        .name("ferryx-ssh-pty-output".into())
+        .stack_size(STACK)
+        .spawn(move || {
+            let mut buffer = [0; 8192];
+            while let Ok(n) = reader.read(&mut buffer) {
+                if n == 0 {
+                    break;
+                }
+                io.push_output(&buffer[..n]);
+                wake();
+            }
+            io.exited(agent.as_deref());
+            wake();
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// The outcome of a request the event loop dispatched: answered, or parked until `Wait` is
+/// ready or its deadline passes.
+enum Handled {
+    Done(Result<Value, String>),
+    Park(Wait, Option<std::time::Instant>),
+}
+
+/// A request that cannot be answered yet. Each variant holds what answering needs, so a
+/// session stopped while a read is parked still answers with `exited`.
+enum Wait {
+    Read {
+        target: TargetRef,
+        session: Arc<Session>,
+        params: Value,
+        after: u64,
+        agent_after: Option<u64>,
+    },
+    Dag(dag_stream::DagWait),
+    #[cfg_attr(windows, allow(dead_code))]
+    Flush { io: Arc<PtyIo>, ticket: u64 },
+}
+
+impl Wait {
+    fn ready(&self) -> bool {
+        match self {
+            Wait::Read {
+                session,
+                after,
+                agent_after,
+                ..
+            } => session
+                .output
+                .0
+                .lock()
+                .map(|state| state.ready(*after, *agent_after))
+                .unwrap_or(true),
+            Wait::Dag(wait) => wait.ready(),
+            Wait::Flush { io, ticket } => io.ticket_done(*ticket).is_some(),
+        }
+    }
+}
+
 struct Session {
     target: TargetRef,
     pid: u32,
     cwd: PathBuf,
     dimensions: Mutex<(u16, u16)>,
     master: Mutex<Box<dyn portable_pty::MasterPty + Send>>,
-    writer: Mutex<Box<dyn Write + Send>>,
     child: Mutex<Box<dyn portable_pty::Child + Send + Sync>>,
     output: Arc<(Mutex<Output>, Condvar)>,
+    io: Arc<PtyIo>,
 }
 
 #[derive(Clone)]
@@ -185,8 +539,15 @@ pub struct Runtime {
     spawns_cv: Condvar,
     dag_streams: dag_stream::DagStreams,
     pub(crate) agent_state: Option<Arc<agent_state::AgentStateServer>>,
+    reactor: Arc<reactor::Reactor>,
     #[cfg(test)]
     spawn_hook: Mutex<Option<SpawnHook>>,
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        self.reactor.shutdown();
+    }
 }
 
 impl Runtime {
@@ -208,6 +569,8 @@ impl Runtime {
                 None
             }
         };
+        let reactor = reactor::Reactor::start(agent_state.clone())
+            .map_err(|e| format!("REMOTE_RUNTIME_INVALID: helper event loop: {e}"))?;
         Ok(Self {
             root: root.canonicalize().map_err(|e| e.to_string())?,
             host,
@@ -218,11 +581,166 @@ impl Runtime {
             projects: Mutex::new(HashMap::new()),
             spawns: Mutex::new(SpawnRegistry::default()),
             spawns_cv: Condvar::new(),
-            dag_streams: dag_stream::DagStreams::new(),
+            dag_streams: dag_stream::DagStreams::with_wake(reactor.waker()),
             agent_state,
+            reactor,
             #[cfg(test)]
             spawn_hook: Mutex::new(None),
         })
+    }
+
+    /// Serves every connection `listener` accepts on the event loop.
+    pub(crate) fn listen(self: &Arc<Self>, listener: reactor::IpcListener, journal: reactor::Journal) {
+        self.reactor.listen(listener, Arc::downgrade(self), journal);
+    }
+
+    /// Serves one accepted connection on the event loop; `closed` fires when it ends.
+    #[cfg(test)]
+    pub(crate) fn adopt(
+        self: &Arc<Self>,
+        stream: reactor::IpcStream,
+        closed: Option<std::sync::mpsc::Sender<()>>,
+    ) {
+        self.reactor.adopt(stream, Arc::downgrade(self), closed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reactor_for_test(&self) -> &Arc<reactor::Reactor> {
+        &self.reactor
+    }
+
+    fn authorize(&self, request: &Request) -> Result<(), String> {
+        if request.protocol != 1 {
+            return Err("UNSUPPORTED: helper protocol requires version 1".into());
+        }
+        if request.token != self.token {
+            return Err("UNAUTHORIZED".into());
+        }
+        Ok(())
+    }
+
+    /// Authenticates a `mux.attach` request and returns the token its channels run under.
+    fn attach_mux(&self, request: Value) -> Result<String, String> {
+        let request: Request = serde_json::from_value(request).map_err(|e| e.to_string())?;
+        self.authorize(&request)?;
+        Ok(self.token.clone())
+    }
+
+    /// The event loop's entry: answers the request, or parks it when it would wait.
+    fn handle_parkable(&self, request: Value, connection: u64) -> Handled {
+        let request = match serde_json::from_value::<Request>(request) {
+            Ok(request) => request,
+            Err(error) => return Handled::Done(Err(error.to_string())),
+        };
+        if let Err(error) = self.authorize(&request) {
+            return Handled::Done(Err(error));
+        }
+        match self.park(&request.op, &request.params) {
+            Ok(Some(handled)) => handled,
+            Ok(None) => Handled::Done(self.dispatch_on_connection(
+                &request.op,
+                &request.params,
+                connection,
+            )),
+            Err(error) => Handled::Done(Err(error)),
+        }
+    }
+
+    /// `Some` for the requests that would otherwise hold a thread while they wait.
+    fn park(&self, op: &str, p: &Value) -> Result<Option<Handled>, String> {
+        let now = std::time::Instant::now();
+        let parked = match op {
+            "pty.read" => {
+                let wait = read_wait_ms(p);
+                if wait == 0 {
+                    return Ok(None);
+                }
+                let (target, session) = self.lookup_session(p)?;
+                let after = parse_cursor(p)?;
+                let agent_after = parse_agent_after_revision(p)?;
+                let parked = Wait::Read {
+                    target,
+                    session,
+                    params: p.clone(),
+                    after,
+                    agent_after,
+                };
+                (parked, Some(now + std::time::Duration::from_millis(wait)))
+            }
+            "dag.next" => {
+                let wait_ms = p.get("waitMs").and_then(Value::as_u64).unwrap_or(0);
+                if wait_ms == 0 {
+                    return Ok(None);
+                }
+                let wait = self.dag_streams.begin_wait(text(p, "subscriptionId")?)?;
+                (
+                    Wait::Dag(wait),
+                    Some(now + dag_stream::DagStreams::wait_bound(wait_ms)),
+                )
+            }
+            #[cfg(unix)]
+            "pty.write" => {
+                let (_, session) = self.lookup_session(p)?;
+                let ticket = session.io.enqueue(&write_payload(p)?)?;
+                if session.io.flush() {
+                    self.reactor.want_write(&session.io.session_id);
+                }
+                (
+                    Wait::Flush {
+                        io: session.io.clone(),
+                        ticket,
+                    },
+                    None,
+                )
+            }
+            _ => return Ok(None),
+        };
+        let (wait, deadline) = parked;
+        Ok(Some(if wait.ready() {
+            Handled::Done(self.resume(wait))
+        } else {
+            Handled::Park(wait, deadline)
+        }))
+    }
+
+    /// Answers a parked request once it is ready or its deadline passed.
+    fn resume(&self, wait: Wait) -> Result<Value, String> {
+        match wait {
+            Wait::Read {
+                target,
+                session,
+                params,
+                ..
+            } => self.read_session(&target, &session, &params, 0),
+            Wait::Dag(wait) => self.dag_streams.finish_wait(wait),
+            Wait::Flush { io, ticket } => match io.ticket_done(ticket) {
+                Some(result) => result.map(|()| json!({ "accepted": true })),
+                None => Err("REMOTE_UNAVAILABLE: PTY input still pending".into()),
+            },
+        }
+    }
+
+    fn lookup_session(&self, p: &Value) -> Result<(TargetRef, Arc<Session>), String> {
+        let target: TargetRef = serde_json::from_value(
+            p.get("target")
+                .cloned()
+                .ok_or("INVALID_REQUEST: target required")?,
+        )
+        .map_err(|e| e.to_string())?;
+
+        if target.host_id != self.host || target.owner_id != self.owner || target.epoch != self.epoch
+        {
+            return Err("TARGET_EXPIRED".into());
+        }
+
+        let session = {
+            let sessions = self.sessions.lock().map_err(|e| e.to_string())?;
+            sessions
+                .get(&target.backend_session_id)
+                .cloned()
+                .ok_or("NOT_FOUND")?
+        };
+        Ok((target, session))
     }
 
     pub fn handle(&self, request: Request) -> Result<Value, String> {
@@ -232,12 +750,7 @@ impl Runtime {
     /// Handles a request on behalf of a specific bridge connection. DAG
     /// subscriptions opened here are released when that connection closes.
     pub fn handle_on_connection(&self, request: Request, connection: u64) -> Result<Value, String> {
-        if request.protocol != 1 {
-            return Err("UNSUPPORTED: helper protocol requires version 1".into());
-        }
-        if request.token != self.token {
-            return Err("UNAUTHORIZED".into());
-        }
+        self.authorize(&request)?;
         self.dispatch_on_connection(&request.op, &request.params, connection)
     }
 
@@ -289,6 +802,7 @@ impl Runtime {
                 .collect()
         };
         for session in evicted {
+            self.reactor.forget_pty(&session.io.session_id);
             let (lock, _) = &*session.output;
             if let Ok(mut state) = lock.lock() {
                 state.chunks.clear();
@@ -308,11 +822,162 @@ impl Runtime {
         self.agent_state.as_ref()
     }
 
+    /// Test seam: holds a session's queued input back, as a child that stopped reading would.
+    #[cfg(test)]
+    pub(crate) fn hold_input_for_test(&self, session_id: &str) -> Arc<PtyIo> {
+        let io = self.sessions.lock().unwrap()[session_id].io.clone();
+        io.hold_input(true);
+        io
+    }
+
+    /// Test seam: lets held input through and writes it.
+    #[cfg(test)]
+    pub(crate) fn release_input_for_test(&self, io: &PtyIo) {
+        io.hold_input(false);
+        #[cfg(unix)]
+        if io.flush() {
+            self.reactor.want_write(&io.session_id);
+        }
+    }
+
     #[cfg(test)]
     pub fn session_token(&self, session_id: &str) -> Option<String> {
         self.agent_state
             .as_ref()
             .and_then(|s| s.get_token(session_id))
+    }
+
+    /// `pty.read` on a resolved session, waiting up to `wait` ms on this thread.
+    fn read_session(
+        &self,
+        target: &TargetRef,
+        session: &Arc<Session>,
+        p: &Value,
+        wait: u64,
+    ) -> Result<Value, String> {
+        let output = session.output.clone();
+        let pid = session.pid;
+        let cwd = session.cwd.clone();
+
+        let after = parse_cursor(p)?;
+        let agent_after_revision = parse_agent_after_revision(p)?;
+
+        let (first, next, exited, agent_state_snapshot, raw_chunks) = {
+            let (lock, signal) = &*output;
+            let state = lock.lock().map_err(|e| e.to_string())?;
+
+            if let Some(requested) = agent_after_revision {
+                if requested > state.agent_revision {
+                    return Err(
+                        "INVALID_REQUEST: agentAfterRevision exceeds current revision"
+                            .into(),
+                    );
+                }
+            }
+
+            let (state, _) = signal
+                .wait_timeout_while(
+                    state,
+                    std::time::Duration::from_millis(wait),
+                    |s| !s.ready(after, agent_after_revision),
+                )
+                .map_err(|e| e.to_string())?;
+
+            let first = state
+                .chunks
+                .front()
+                .map(|(seq, _)| *seq)
+                .unwrap_or(state.next);
+            let next = state.next;
+            let exited = state.exited;
+            let agent_state_snapshot = match agent_after_revision {
+                Some(requested) if state.agent_revision > requested => {
+                    state.agent_state.clone()
+                }
+                _ => None,
+            };
+
+            // Copy only bounded raw chunks under the lock using exact Base64
+            // size math; Base64 encoding and JSON assembly run after unlock.
+            let max_response_len: usize = 900 * 1024;
+            let mut raw_chunks: Vec<(u64, Vec<u8>)> = Vec::new();
+            let mut current_size_estimate: usize = 256;
+
+            for (seq, chunk_bytes) in
+                state.chunks.iter().filter(|(seq, _)| *seq > after)
+            {
+                let chunk_est = base64_encoded_len(chunk_bytes.len()) + 80;
+                if !raw_chunks.is_empty()
+                    && current_size_estimate + chunk_est > max_response_len
+                {
+                    break;
+                }
+                current_size_estimate += chunk_est;
+                raw_chunks.push((*seq, chunk_bytes.clone()));
+            }
+
+            (first, next, exited, agent_state_snapshot, raw_chunks)
+        };
+
+        let gap = after.saturating_add(1) < first;
+        let agent_state_json = agent_state_snapshot.map(|s| s.to_response_json());
+        let initial_cursor = after.max(next.saturating_sub(1));
+
+        let mut response = json!({
+            "target": target,
+            "pid": pid,
+            "cwd": cwd,
+            "cursor": initial_cursor.to_string(),
+            "afterSequence": initial_cursor,
+            "gap": gap,
+            "exited": exited,
+            "chunks": [],
+        });
+        if let Some(agent_state) = agent_state_json {
+            response["agentState"] = agent_state;
+        }
+
+        // Measure empty-chunks envelope once outside the lock (+40B slack for
+        // u64 decimal cursor/afterSequence width) and bound chunks in O(N).
+        let envelope_len =
+            serde_json::to_vec(&response).map(|v| v.len()).unwrap_or(0) + 40;
+        let chunk_budget = MAX_FRAME.saturating_sub(1).saturating_sub(envelope_len);
+
+        let mut response_chunks = Vec::with_capacity(raw_chunks.len());
+        let mut used_chunk_bytes: usize = 0;
+        let mut last_seq = after;
+
+        for (seq, chunk_bytes) in raw_chunks {
+            let seq_str = seq.to_string();
+            let b64 = BASE64_STANDARD.encode(&chunk_bytes);
+            // Exact JSON bytes for {"cursor":"<s1>","sequence":<s1>,"data":"<b64>"}
+            // plus 1 byte for the comma separator after the first element.
+            let item_len = 35
+                + seq_str.len() * 2
+                + b64.len()
+                + usize::from(!response_chunks.is_empty());
+            if used_chunk_bytes + item_len > chunk_budget {
+                break;
+            }
+            used_chunk_bytes += item_len;
+            last_seq = seq;
+            response_chunks.push(json!({
+                "cursor": seq_str,
+                "sequence": seq,
+                "data": b64,
+            }));
+        }
+
+        let cursor_num = if response_chunks.is_empty() {
+            initial_cursor
+        } else {
+            last_seq
+        };
+        response["cursor"] = json!(cursor_num.to_string());
+        response["afterSequence"] = json!(cursor_num);
+        response["chunks"] = Value::Array(response_chunks);
+
+        Ok(response)
     }
 
     fn dispatch_on_connection(
@@ -608,18 +1273,7 @@ impl Runtime {
 
                 let id = uuid::Uuid::new_v4().to_string();
 
-                let output = Arc::new((
-                    Mutex::new(Output {
-                        next: 1,
-                        bytes: 0,
-                        chunks: VecDeque::new(),
-                        exited: false,
-                        exited_at: None,
-                        agent_revision: 0,
-                        agent_state: None,
-                    }),
-                    Condvar::new(),
-                ));
+                let output = Arc::new((Mutex::new(Output::new()), Condvar::new()));
 
                 // The daemon's integration opt-out arrives as `agentIntegration: false`; the pane
                 // then gets no agent-state registration, port, or token.
@@ -685,43 +1339,39 @@ impl Runtime {
                     guard.defuse();
                 }
 
-                let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
-                let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
-                let sink = output.clone();
-                let agent_server_for_exit = self.agent_state.clone();
-                let session_id_for_exit = id.clone();
-                std::thread::spawn(move || {
-                    let mut buffer = [0; 8192];
-                    loop {
-                        let read = reader.read(&mut buffer);
-                        let (lock, signal) = &*sink;
-                        let mut state = lock.lock().expect("output mutex poisoned");
-                        match read {
-                            Ok(n) if n > 0 => {
-                                let seq = state.next;
-                                state.next += 1;
-                                state.bytes += n;
-                                state.chunks.push_back((seq, buffer[..n].to_vec()));
-                                while state.bytes > RING_BYTES {
-                                    let (_, bytes) = state.chunks.pop_front().unwrap();
-                                    state.bytes -= bytes.len();
-                                }
-                            }
-                            _ => {
-                                state.exited = true;
-                                if state.exited_at.is_none() {
-                                    state.exited_at = Some(std::time::Instant::now());
-                                }
-                                signal.notify_all();
-                                break;
-                            }
-                        }
-                        signal.notify_all();
-                    }
-                    if let Some(server) = agent_server_for_exit {
-                        server.revoke(&session_id_for_exit);
-                    }
-                });
+                #[cfg(unix)]
+                let io = {
+                    let master = pair
+                        .master
+                        .as_raw_fd()
+                        .ok_or("REMOTE_SPAWN_FAILED: PTY master has no descriptor")?;
+                    Arc::new(PtyIo {
+                        session_id: id.clone(),
+                        output: output.clone(),
+                        input: Mutex::new(PtyInput::default()),
+                        input_changed: Condvar::new(),
+                        fd: nonblocking_master(master)?,
+                    })
+                };
+                #[cfg(unix)]
+                self.reactor.add_pty(io.clone());
+                #[cfg(windows)]
+                let io = {
+                    let io = Arc::new(PtyIo {
+                        session_id: id.clone(),
+                        output: output.clone(),
+                        input: Mutex::new(PtyInput::default()),
+                        input_changed: Condvar::new(),
+                    });
+                    start_conpty_io(
+                        io.clone(),
+                        pair.master.try_clone_reader().map_err(|e| e.to_string())?,
+                        pair.master.take_writer().map_err(|e| e.to_string())?,
+                        self.agent_state.clone(),
+                        self.reactor.waker(),
+                    )?;
+                    io
+                };
 
                 let target = TargetRef {
                     host_id: self.host.clone(),
@@ -738,9 +1388,9 @@ impl Runtime {
                         cwd,
                         dimensions: Mutex::new((cols, rows)),
                         master: Mutex::new(pair.master),
-                        writer: Mutex::new(writer),
                         child: Mutex::new(child),
                         output,
+                        io,
                     }),
                 );
 
@@ -790,27 +1440,7 @@ impl Runtime {
                 Ok(json!(list))
             }
             "pty.read" | "pty.write" | "pty.resize" | "pty.stop" | "pty.describe" => {
-                let target: TargetRef = serde_json::from_value(
-                    p.get("target")
-                        .cloned()
-                        .ok_or("INVALID_REQUEST: target required")?,
-                )
-                .map_err(|e| e.to_string())?;
-
-                if target.host_id != self.host
-                    || target.owner_id != self.owner
-                    || target.epoch != self.epoch
-                {
-                    return Err("TARGET_EXPIRED".into());
-                }
-
-                let session = {
-                    let sessions = self.sessions.lock().map_err(|e| e.to_string())?;
-                    sessions
-                        .get(&target.backend_session_id)
-                        .cloned()
-                        .ok_or("NOT_FOUND")?
-                };
+                let (target, session) = self.lookup_session(p)?;
 
                 match op {
                     "pty.describe" => {
@@ -829,22 +1459,12 @@ impl Runtime {
                         }))
                     }
                     "pty.write" => {
-                        let bytes: Vec<u8> = if let Some(b64) =
-                            p.get("data").and_then(Value::as_str)
-                        {
-                            BASE64_STANDARD
-                                .decode(b64)
-                                .map_err(|e| format!("INVALID_REQUEST: invalid base64 data: {e}"))?
-                        } else if let Some(txt) = p.get("text").and_then(Value::as_str) {
-                            txt.as_bytes().to_vec()
-                        } else {
-                            return Err("INVALID_REQUEST: data (base64) or text required".into());
-                        };
-                        let mut writer = session.writer.lock().map_err(|e| e.to_string())?;
-                        writer
-                            .write_all(&bytes)
-                            .and_then(|_| writer.flush())
-                            .map_err(|e| e.to_string())?;
+                        let ticket = session.io.enqueue(&write_payload(p)?)?;
+                        #[cfg(unix)]
+                        if session.io.flush() {
+                            self.reactor.want_write(&session.io.session_id);
+                        }
+                        session.io.wait_ticket(ticket)?;
                         Ok(json!({ "accepted": true }))
                     }
                     "pty.resize" => {
@@ -895,148 +1515,14 @@ impl Runtime {
                         if let Some(server) = &self.agent_state {
                             server.revoke(&target.backend_session_id);
                         }
+                        session.io.close_input("PTY stopped");
+                        self.reactor.forget_pty(&target.backend_session_id);
                         if let Ok(mut sessions) = self.sessions.lock() {
                             sessions.remove(&target.backend_session_id);
                         }
                         Ok(json!({ "stopped": true }))
                     }
-                    _ => {
-                        let output = session.output.clone();
-                        let pid = session.pid;
-                        let cwd = session.cwd.clone();
-
-                        let after = parse_cursor(p)?;
-                        let agent_after_revision = parse_agent_after_revision(p)?;
-                        let wait = p
-                            .get("waitMs")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0)
-                            .min(10000);
-
-                        let (first, next, exited, agent_state_snapshot, raw_chunks) = {
-                            let (lock, signal) = &*output;
-                            let state = lock.lock().map_err(|e| e.to_string())?;
-
-                            if let Some(requested) = agent_after_revision {
-                                if requested > state.agent_revision {
-                                    return Err(
-                                        "INVALID_REQUEST: agentAfterRevision exceeds current revision"
-                                            .into(),
-                                    );
-                                }
-                            }
-
-                            let (state, _) = signal
-                                .wait_timeout_while(
-                                    state,
-                                    std::time::Duration::from_millis(wait),
-                                    |s| {
-                                        let no_output = s.next <= after.saturating_add(1);
-                                        let revision_unchanged = match agent_after_revision {
-                                            None => true,
-                                            Some(req) => s.agent_revision == req,
-                                        };
-                                        no_output && !s.exited && revision_unchanged
-                                    },
-                                )
-                                .map_err(|e| e.to_string())?;
-
-                            let first = state
-                                .chunks
-                                .front()
-                                .map(|(seq, _)| *seq)
-                                .unwrap_or(state.next);
-                            let next = state.next;
-                            let exited = state.exited;
-                            let agent_state_snapshot = match agent_after_revision {
-                                Some(requested) if state.agent_revision > requested => {
-                                    state.agent_state.clone()
-                                }
-                                _ => None,
-                            };
-
-                            // Copy only bounded raw chunks under the lock using exact Base64
-                            // size math; Base64 encoding and JSON assembly run after unlock.
-                            let max_response_len: usize = 900 * 1024;
-                            let mut raw_chunks: Vec<(u64, Vec<u8>)> = Vec::new();
-                            let mut current_size_estimate: usize = 256;
-
-                            for (seq, chunk_bytes) in
-                                state.chunks.iter().filter(|(seq, _)| *seq > after)
-                            {
-                                let chunk_est = base64_encoded_len(chunk_bytes.len()) + 80;
-                                if !raw_chunks.is_empty()
-                                    && current_size_estimate + chunk_est > max_response_len
-                                {
-                                    break;
-                                }
-                                current_size_estimate += chunk_est;
-                                raw_chunks.push((*seq, chunk_bytes.clone()));
-                            }
-
-                            (first, next, exited, agent_state_snapshot, raw_chunks)
-                        };
-
-                        let gap = after.saturating_add(1) < first;
-                        let agent_state_json = agent_state_snapshot.map(|s| s.to_response_json());
-                        let initial_cursor = after.max(next.saturating_sub(1));
-
-                        let mut response = json!({
-                            "target": target,
-                            "pid": pid,
-                            "cwd": cwd,
-                            "cursor": initial_cursor.to_string(),
-                            "afterSequence": initial_cursor,
-                            "gap": gap,
-                            "exited": exited,
-                            "chunks": [],
-                        });
-                        if let Some(agent_state) = agent_state_json {
-                            response["agentState"] = agent_state;
-                        }
-
-                        // Measure empty-chunks envelope once outside the lock (+40B slack for
-                        // u64 decimal cursor/afterSequence width) and bound chunks in O(N).
-                        let envelope_len =
-                            serde_json::to_vec(&response).map(|v| v.len()).unwrap_or(0) + 40;
-                        let chunk_budget = MAX_FRAME.saturating_sub(1).saturating_sub(envelope_len);
-
-                        let mut response_chunks = Vec::with_capacity(raw_chunks.len());
-                        let mut used_chunk_bytes: usize = 0;
-                        let mut last_seq = after;
-
-                        for (seq, chunk_bytes) in raw_chunks {
-                            let seq_str = seq.to_string();
-                            let b64 = BASE64_STANDARD.encode(&chunk_bytes);
-                            // Exact JSON bytes for {"cursor":"<s1>","sequence":<s1>,"data":"<b64>"}
-                            // plus 1 byte for the comma separator after the first element.
-                            let item_len = 35
-                                + seq_str.len() * 2
-                                + b64.len()
-                                + usize::from(!response_chunks.is_empty());
-                            if used_chunk_bytes + item_len > chunk_budget {
-                                break;
-                            }
-                            used_chunk_bytes += item_len;
-                            last_seq = seq;
-                            response_chunks.push(json!({
-                                "cursor": seq_str,
-                                "sequence": seq,
-                                "data": b64,
-                            }));
-                        }
-
-                        let cursor_num = if response_chunks.is_empty() {
-                            initial_cursor
-                        } else {
-                            last_seq
-                        };
-                        response["cursor"] = json!(cursor_num.to_string());
-                        response["afterSequence"] = json!(cursor_num);
-                        response["chunks"] = Value::Array(response_chunks);
-
-                        Ok(response)
-                    }
+                    _ => self.read_session(&target, &session, p, read_wait_ms(p)),
                 }
             }
             _ => Err("UNSUPPORTED: operation not allowlisted".into()),
@@ -1104,6 +1590,24 @@ fn parse_agent_after_revision(p: &Value) -> Result<Option<u64>, String> {
         Some(_) => Err(
             "INVALID_REQUEST: agentAfterRevision must be canonical decimal u64 string".into(),
         ),
+    }
+}
+
+/// `waitMs` of a `pty.read`, capped at ten seconds.
+fn read_wait_ms(p: &Value) -> u64 {
+    p.get("waitMs").and_then(Value::as_u64).unwrap_or(0).min(10000)
+}
+
+/// The bytes a `pty.write` carries: base64 `data`, else UTF-8 `text`.
+fn write_payload(p: &Value) -> Result<Vec<u8>, String> {
+    if let Some(b64) = p.get("data").and_then(Value::as_str) {
+        BASE64_STANDARD
+            .decode(b64)
+            .map_err(|e| format!("INVALID_REQUEST: invalid base64 data: {e}"))
+    } else if let Some(txt) = p.get("text").and_then(Value::as_str) {
+        Ok(txt.as_bytes().to_vec())
+    } else {
+        Err("INVALID_REQUEST: data (base64) or text required".into())
     }
 }
 

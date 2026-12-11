@@ -2,10 +2,15 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as ShortcutsModule from "../lib/shortcuts";
 
-const { invoke, channels, platform } = vi.hoisted(() => ({
+const { invoke, channels, platform, windowFullscreen } = vi.hoisted(() => ({
   invoke: vi.fn(),
   channels: [] as Array<{ onmessage: (payload: unknown) => void }>,
   platform: { mac: false },
+  windowFullscreen: {
+    active: false,
+    isFullscreen: vi.fn(async () => false),
+    setFullscreen: vi.fn(async (_next: boolean) => undefined),
+  },
 }));
 vi.mock("../lib/shortcuts", async (importOriginal) => {
   const actual = (await importOriginal()) as typeof ShortcutsModule;
@@ -23,6 +28,12 @@ vi.mock("@tauri-apps/api/core", () => ({
   },
 }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => undefined) }));
+vi.mock("@tauri-apps/api/window", () => ({
+  getCurrentWindow: () => ({
+    isFullscreen: windowFullscreen.isFullscreen,
+    setFullscreen: windowFullscreen.setFullscreen,
+  }),
+}));
 
 import { RemoteDesktopPane } from "./RemoteDesktopPane";
 import { remoteDesktopStore } from "../state/remoteDesktopStore";
@@ -34,6 +45,7 @@ import {
   RD_FRAME_KIND_NATIVE_PRESENTED,
   RD_FRAME_KIND_STATUS,
   RD_FRAME_KIND_VIDEO,
+  RD_MAX_UNICODE_TEXT_UNITS,
   type RdInputEvent,
   type RdSessionMeta,
 } from "../lib/remoteDesktop";
@@ -232,6 +244,11 @@ function rdStatsFixture() {
 
 beforeEach(() => {
   platform.mac = false;
+  windowFullscreen.active = false;
+  windowFullscreen.isFullscreen.mockReset().mockImplementation(async () => windowFullscreen.active);
+  windowFullscreen.setFullscreen.mockReset().mockImplementation(async (next: boolean) => {
+    windowFullscreen.active = next;
+  });
   window.localStorage.clear();
   // Default: the host declines the native surface, so the Canvas 2D path (and every pre-existing
   // frame-drawing test) stays the baseline.
@@ -1449,5 +1466,200 @@ describe("RemoteDesktopPane toolbar and stats HUD wiring", () => {
       remotePath: "~/report.pdf",
     }));
     expect(await screen.findByTestId("rd-files-history")).toHaveTextContent("report.pdf");
+  });
+});
+
+describe("RemoteDesktopPane IME proxy, caps, fullscreen and control layout", () => {
+  async function renderConnected(backend: "canvas2d" | "wgpu" = "canvas2d") {
+    const sessionId = backend === "wgpu" ? "rd-wgpu" : "rd-1";
+    surfaceBackend(backend, null, sessionId);
+    const view = render(<RemoteDesktopPane hostId="host-1" label="Studio" visible />);
+    const pane = screen.getByTestId("remote-desktop-pane");
+    if (backend === "wgpu") await waitFor(() => expect(pane).toHaveAttribute("data-rd-native", "true"));
+    else await waitFor(() => expect(remoteDesktopStore.getSession("host-1")?.rdSessionId).toBe(sessionId));
+    act(() => channels[0].onmessage(statusFrame("connected")));
+    await waitFor(() => expect(pane).toHaveAttribute("data-rd-interactive", "true"));
+    return { view, pane, sessionId };
+  }
+
+  it("forwards IME composition and non-composition proxy changes without double-sending and routes cmdT/cmdN", async () => {
+    await renderConnected();
+    const imeProxy = screen.getByTestId("remote-desktop-ime-proxy") as HTMLTextAreaElement;
+    expect(imeProxy).toHaveAttribute("data-rd-capture-keys", "true");
+
+    fireEvent.compositionStart(imeProxy);
+    fireEvent.change(imeProxy, { target: { value: "안" } });
+    fireEvent.compositionEnd(imeProxy, { data: "안녕" });
+    fireEvent.change(imeProxy, { target: { value: "안녕" } });
+    fireEvent.change(imeProxy, { target: { value: "😀" } });
+    fireEvent.change(imeProxy, { target: { value: "😀" } });
+    fireEvent.change(imeProxy, { target: { value: "café" } });
+
+    await waitFor(() => expect(sentInputEvents()).toEqual([
+      { kind: "unicodeText", text: "안녕" },
+      { kind: "unicodeText", text: "😀" },
+      { kind: "unicodeText", text: "😀" },
+      { kind: "unicodeText", text: "café" },
+    ]));
+    expect(imeProxy.value).toBe("");
+
+    act(() => { imeProxy.focus(); });
+    expect(forwardCapturedRemoteDesktopShortcut("cmdT")).toBe(true);
+    expect(forwardCapturedRemoteDesktopShortcut("cmdN")).toBe(true);
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("cmd_rd_special_key", {
+      rdSessionId: "rd-1",
+      action: "cmdT",
+    }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("cmd_rd_special_key", {
+      rdSessionId: "rd-1",
+      action: "cmdN",
+    }));
+  });
+
+  it("chunks Unicode composer text across 64 UTF-16 code units without splitting surrogate pairs and rejects over 4096 units", async () => {
+    await renderConnected();
+    const payload = `${"a".repeat(63)}😀b`;
+    fireEvent.click(screen.getByTestId("rd-keys-trigger"));
+    fireEvent.change(screen.getByTestId("rd-ime-input"), { target: { value: payload } });
+    fireEvent.click(screen.getByTestId("rd-ime-send"));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("cmd_rd_input", {
+      rdSessionId: "rd-1",
+      events: [
+        { kind: "unicodeText", text: "a".repeat(63) },
+        { kind: "unicodeText", text: "😀b" },
+      ],
+    }));
+    expect(await screen.findByTestId("rd-toolbar-notice")).toHaveTextContent("Sent text input");
+
+    invoke.mockClear();
+    const oversized = "x".repeat(RD_MAX_UNICODE_TEXT_UNITS + 1);
+    fireEvent.click(screen.getByTestId("rd-keys-trigger"));
+    fireEvent.change(screen.getByTestId("rd-ime-input"), { target: { value: oversized } });
+    fireEvent.click(screen.getByTestId("rd-ime-send"));
+    expect(invoke).not.toHaveBeenCalledWith("cmd_rd_input", expect.anything());
+    const notice = screen.getByTestId("rd-toolbar-notice");
+    expect(notice).toHaveAttribute("role", "alert");
+    expect(notice).toHaveTextContent(`exceeds the ${RD_MAX_UNICODE_TEXT_UNITS} UTF-16 code unit limit`);
+    expect(notice).not.toHaveTextContent("Sent text input");
+    expect(screen.getByTestId("rd-ime-input")).toHaveValue(oversized);
+  });
+
+  it("rejects clipboard text exceeding 4096 UTF-8 bytes while preserving the draft", async () => {
+    await renderConnected();
+    const oversized = "한".repeat(1366);
+    fireEvent.click(screen.getByTestId("rd-clipboard-trigger"));
+    fireEvent.change(screen.getByTestId("rd-clipboard-input"), { target: { value: oversized } });
+    fireEvent.click(screen.getByTestId("rd-clipboard-send-text"));
+
+    expect(invoke).not.toHaveBeenCalledWith("cmd_rd_send_clipboard", expect.anything());
+    const notice = screen.getByTestId("rd-toolbar-notice");
+    expect(notice).toHaveAttribute("role", "alert");
+    expect(notice).toHaveTextContent("Clipboard text exceeds the 4 KiB remote desktop limit.");
+    expect(screen.getByTestId("rd-clipboard-input")).toHaveValue(oversized);
+  });
+
+  it("consumes a pending fullscreen request when visible and toggles Tauri window fullscreen", async () => {
+    remoteDesktopStore.requestFullscreen("host-1");
+    const pane = render(<RemoteDesktopPane hostId="host-1" label="Studio" visible />).getByTestId("remote-desktop-pane");
+    expect(pane).toHaveAttribute("data-rd-fullscreen", "true");
+    await waitFor(() => expect(windowFullscreen.setFullscreen).toHaveBeenCalledWith(true));
+
+    fireEvent.click(screen.getByTestId("rd-fullscreen-toggle"));
+    expect(pane).toHaveAttribute("data-rd-fullscreen", "false");
+    await waitFor(() => expect(windowFullscreen.setFullscreen).toHaveBeenCalledWith(false));
+  });
+
+  it("minimizes session controls immediately and suppresses hover re-expand until mouse leave or pill click", async () => {
+    await renderConnected();
+    act(() => channels[0].onmessage(nativePresentedFrame(400, 200)));
+    const controls = screen.getByTestId("remote-desktop-session-controls");
+    fireEvent.mouseEnter(controls);
+
+    fireEvent.click(screen.getByTestId("rd-controls-minimize"));
+    expect(screen.getByRole("button", { name: "Session controls" })).toBeInTheDocument();
+
+    fireEvent.mouseEnter(controls);
+    expect(screen.getByRole("button", { name: "Session controls" })).toBeInTheDocument();
+
+    fireEvent.mouseLeave(controls);
+    fireEvent.mouseEnter(controls);
+    expect(screen.queryByRole("button", { name: "Session controls" })).toBeNull();
+
+    fireEvent.click(screen.getByTestId("rd-controls-minimize"));
+    fireEvent.click(screen.getByRole("button", { name: "Session controls" }));
+    expect(screen.queryByRole("button", { name: "Session controls" })).toBeNull();
+  });
+
+  it("docks controls in flow and hides the native surface when Details opens off macOS in wgpu mode", async () => {
+    const { pane } = await renderConnected("wgpu");
+    act(() => channels[0].onmessage(nativePresentedFrame(1280, 720)));
+    const controls = screen.getByTestId("remote-desktop-session-controls");
+    expect(pane).toHaveAttribute("data-rd-surface-visible", "true");
+    expect(controls).toHaveAttribute("data-rd-controls-docked", "true");
+    expect(controls).toHaveClass("relative");
+    expect(controls).not.toHaveClass("absolute");
+
+    fireEvent.click(screen.getByTestId("rd-session-details-toggle"));
+    expect(pane).toHaveAttribute("data-rd-surface-visible", "false");
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("cmd_rd_surface_update_bounds", {
+      rdSessionId: "rd-wgpu",
+      bounds: null,
+      visible: false,
+    }));
+  });
+
+  it("flips dropdown menus up and left when the trigger sits in the bottom-left quadrant", async () => {
+    const { pane } = await renderConnected();
+    vi.spyOn(pane, "getBoundingClientRect").mockReturnValue(paneRect(800, 600));
+    const trigger = screen.getByTestId("rd-keys-trigger");
+    vi.spyOn(trigger, "getBoundingClientRect").mockReturnValue({
+      left: 24,
+      top: 540,
+      right: 84,
+      bottom: 568,
+      width: 60,
+      height: 28,
+      x: 24,
+      y: 540,
+      toJSON: () => ({}),
+    });
+
+    fireEvent.click(trigger);
+    const menu = screen.getByTestId("rd-keys-menu");
+    expect(menu).toHaveAttribute("data-menu-vertical", "up");
+    expect(menu).toHaveAttribute("data-menu-horizontal", "left");
+    expect(menu).toHaveClass("bottom-full", "left-0");
+  });
+
+  it("does not suppress the next pill click when a drag ends with pointercancel", async () => {
+    const { pane } = await renderConnected();
+    act(() => channels[0].onmessage(nativePresentedFrame(400, 200)));
+    fireEvent.click(screen.getByTestId("rd-controls-minimize"));
+    const controls = screen.getByTestId("remote-desktop-session-controls");
+    const pill = screen.getByRole("button", { name: "Session controls" });
+    Object.defineProperty(pane, "clientWidth", { configurable: true, value: 800 });
+    Object.defineProperty(pane, "clientHeight", { configurable: true, value: 600 });
+    Object.defineProperty(controls, "offsetWidth", { configurable: true, value: 180 });
+    Object.defineProperty(controls, "offsetHeight", { configurable: true, value: 32 });
+    vi.spyOn(pane, "getBoundingClientRect").mockReturnValue(paneRect(800, 600));
+    vi.spyOn(controls, "getBoundingClientRect").mockReturnValue({
+      left: 300,
+      top: 12,
+      width: 180,
+      height: 32,
+      right: 480,
+      bottom: 44,
+      x: 300,
+      y: 12,
+      toJSON: () => ({}),
+    });
+
+    fireEvent.pointerDown(pill, { button: 0, clientX: 320, clientY: 20, pointerId: 9 });
+    fireEvent.pointerMove(pill, { button: 0, clientX: 380, clientY: 90, pointerId: 9 });
+    fireEvent.pointerCancel(pill, { button: 0, clientX: 380, clientY: 90, pointerId: 9 });
+    expect(controls.style.left).toBe("360px");
+
+    fireEvent.click(pill);
+    expect(screen.queryByRole("button", { name: "Session controls" })).toBeNull();
   });
 });
