@@ -16,6 +16,27 @@ pub enum AgentActivity {
     Idle,
 }
 
+impl AgentActivity {
+    /// The name an agent-state frame carries for this activity.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Working => "working",
+            Self::Blocked => "blocked",
+            Self::Idle => "idle",
+        }
+    }
+
+    /// The activity an agent-state frame names, if it names one of these three.
+    pub fn from_wire(state: &str) -> Option<Self> {
+        match state {
+            "working" => Some(Self::Working),
+            "blocked" => Some(Self::Blocked),
+            "idle" => Some(Self::Idle),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Detection {

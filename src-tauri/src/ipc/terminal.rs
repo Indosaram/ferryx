@@ -506,6 +506,7 @@ pub fn start_managed_pump_token<R: Runtime>(
                                 let _ = app.emit("terminal_remote_status", serde_json::json!({"sessionId":session_id_clone,"state":state,"generation":generation,"failure":failure,"replayGap":replay_gap,"descriptor":descriptor}));
                             }
                             Ok(DaemonStreamMessage::AgentState { .. })
+                            | Ok(DaemonStreamMessage::AgentScreen { .. })
                             | Ok(DaemonStreamMessage::DagRunUpdated { .. })
                             | Ok(DaemonStreamMessage::DagInventory { .. })
                             | Ok(DaemonStreamMessage::Mail { .. }) => {}
@@ -589,6 +590,7 @@ pub fn start_managed_pump_token<R: Runtime>(
                     let _ = app.emit("terminal_remote_status", serde_json::json!({"sessionId":session_id_clone,"state":state,"generation":generation,"failure":failure,"replayGap":replay_gap,"descriptor":descriptor}));
                 }
                 Some(DaemonStreamMessage::AgentState { .. })
+                | Some(DaemonStreamMessage::AgentScreen { .. })
                 | Some(DaemonStreamMessage::DagRunUpdated { .. })
                 | Some(DaemonStreamMessage::DagInventory { .. })
                 | Some(DaemonStreamMessage::Mail { .. }) => {}

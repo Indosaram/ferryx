@@ -2826,6 +2826,22 @@ pub enum DaemonStreamMessage<'a> {
         )]
         kind: Option<AgentBlockedKind>,
     },
+    /// What the daemon reads on this session's screen (its mirror): the agent the screen names and,
+    /// on a reading the agent observer published, the activity the screen shows (`working`,
+    /// `blocked`, `idle`). Without `state` it only refreshes the screen's agent, sent ahead of a
+    /// report that names an engine (`omo`, `pi`) or nobody so the pane can name the real agent.
+    /// The GUI runs no screen detection of its own. A client that predates this frame decodes it as
+    /// unrecognized and skips it.
+    #[serde(rename_all = "camelCase")]
+    AgentScreen {
+        session_id: Cow<'a, str>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state: Option<Cow<'a, str>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<Cow<'a, str>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rule_id: Option<Cow<'a, str>>,
+    },
     #[serde(rename_all = "camelCase")]
     RemoteStatus {
         session_id: Cow<'a, str>,
@@ -3433,6 +3449,32 @@ mod tests {
         assert_eq!(DAEMON_PROTOCOL_VERSION, 6);
         #[cfg(feature = "qa-protocol-bump")]
         assert_eq!(DAEMON_PROTOCOL_VERSION, 7);
+    }
+
+    #[test]
+    fn agent_screen_frame_round_trips_and_omits_absent_fields() {
+        let reading = DaemonStreamMessage::AgentScreen {
+            session_id: "s".into(),
+            state: Some("blocked".into()),
+            agent: Some("claude".into()),
+            rule_id: Some("claude-approval".into()),
+        };
+        let wire = serde_json::to_value(&reading).expect("encode reading");
+        assert_eq!(
+            wire,
+            serde_json::json!({"type":"agentScreen","sessionId":"s","state":"blocked",
+                "agent":"claude","ruleId":"claude-approval"})
+        );
+        assert_eq!(decode_daemon_stream_frame(&wire.to_string()).expect("decode reading"), reading);
+        let identity = DaemonStreamMessage::AgentScreen {
+            session_id: "s".into(),
+            state: None,
+            agent: None,
+            rule_id: None,
+        };
+        let wire = serde_json::to_string(&identity).expect("encode identity");
+        assert_eq!(wire, r#"{"type":"agentScreen","sessionId":"s"}"#);
+        assert_eq!(decode_daemon_stream_frame(&wire).expect("decode identity"), identity);
     }
 
     #[test]
