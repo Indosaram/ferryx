@@ -1399,6 +1399,12 @@ fn spawn_attach_stream_reader(
     (rx, task)
 }
 
+/// A daemon grid stream: its frames and the sender for resizes on the same connection.
+pub type GridSubscription = (
+    mpsc::Receiver<crate::remote::protocol::RemoteGridFrame>,
+    mpsc::Sender<(u16, u16)>,
+);
+
 pub struct DaemonAttachment {
     pub session_id: String,
     pub epoch: u64,
@@ -4645,13 +4651,11 @@ impl DaemonClient {
             .await
     }
 
-    /// Subscribes with an optional paired binding. With a binding the daemon streams
-    /// from the authenticated remote host rather than scanning `project_path` locally.
-    /// Opens the daemon's mail event stream. The receiver ends when the daemon closes it or
-    /// the receiver is dropped. `None`: this daemon predates the mail backend.
+    /// Opens a `SubscribeGrid` frame stream and the sender for its resizes. `None`: this daemon
+    /// predates `gridFramesV1`, and nothing but the capability query was sent to it.
     pub async fn subscribe_grid(
         &self, session_id: &str, cols: u16, rows: u16,
-    ) -> Result<(mpsc::Receiver<crate::remote::protocol::RemoteGridFrame>, mpsc::Sender<(u16, u16)>), IpcError> {
+    ) -> Result<Option<GridSubscription>, IpcError> {
         let ActiveConnection { mut reader, mut writer } = self.connect_and_handshake().await?;
         let mut line = String::new();
         for request in [DaemonRequest::GetCapabilities, DaemonRequest::SubscribeGrid {
@@ -4667,7 +4671,7 @@ impl DaemonClient {
             match response {
                 DaemonResponse::CapabilitiesOk { capabilities } => {
                     if !capabilities.iter().any(|c| c == super::protocol::GRID_FRAMES_CAPABILITY) {
-                        return Err(IpcError::internal("Daemon does not support gridFramesV1"));
+                        return Ok(None);
                     }
                 }
                 DaemonResponse::SubscribeGridOk => {},
@@ -4695,9 +4699,13 @@ impl DaemonClient {
                 }
             }
         });
-        Ok((rx, control_tx))
+        Ok(Some((rx, control_tx)))
     }
 
+    /// Subscribes with an optional paired binding. With a binding the daemon streams
+    /// from the authenticated remote host rather than scanning `project_path` locally.
+    /// Opens the daemon's mail event stream. The receiver ends when the daemon closes it or
+    /// the receiver is dropped. `None`: this daemon predates the mail backend.
     pub async fn subscribe_mail(
         &self,
     ) -> Result<Option<mpsc::Receiver<ferryx_mail::host::MailEvent>>, IpcError> {
