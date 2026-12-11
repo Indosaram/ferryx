@@ -11,8 +11,10 @@
 //!   `memfd_create` object on Linux/Android, or a `shm_open` object with a short random name that
 //!   is `shm_unlink`ed immediately on macOS and the other Unixes. The object is reachable only
 //!   through its fd, which can be sent over `SCM_RIGHTS` ([`RawLog::shm_fd`]) and mapped
-//!   `MAP_SHARED` by the receiver. Fixed at [`SHM_CAPACITY`] by convention: a macOS shm object
-//!   cannot be resized after its first `ftruncate`, so it is sized once at creation.
+//!   `MAP_SHARED` by the receiver. Sized once at creation for its largest ring ([`SHM_CAPACITY`]
+//!   by convention), because a macOS shm object cannot be resized after its first `ftruncate`;
+//!   the ring in use starts smaller and grows (see *Growth* below), so a session only makes
+//!   resident the pages its retained output needs.
 //! - **Heap** ([`RawLog::heap`]): an in-process allocation, used on Windows and for sessions no
 //!   keeper owns. Only the header is initialised; the data area is left uninitialised (no zero
 //!   fill), so it becomes resident only as records are written. Its capacity need not be a power
@@ -55,7 +57,7 @@
 //! 1. advances `tail_offset` past every record whose bytes the new record will overwrite
 //!    (store, then a release fence), setting `lost_since_checkpoint` when the tail passes
 //!    `checkpoint_floor`;
-//! 2. copies the record into `data[off % capacity ..]`;
+//! 2. copies the record into `data[off % ring ..]` (the ring in use, see *Growth*);
 //! 3. advances `next_seq` (`fetch_max`), then publishes `write_offset = off + n` with a
 //!    compare-and-swap from the offset the record was reserved at, so a fenced writer can never
 //!    move `write_offset` backwards over its successor's records.
@@ -82,6 +84,22 @@
 //! The data bytes themselves are copied without atomics; torn copies are detected and discarded by
 //! the tail re-check above, which is the standard seqlock argument (the writer's release fence
 //! after the tail store pairs with the reader's acquire fence before the re-load).
+//!
+//! # Growth
+//!
+//! A shared-memory log wraps at its *ring* size, which starts at [`SHM_INITIAL_CAPACITY`] and
+//! doubles up to the mapped capacity, mirroring the old `ReplayLog`'s lazily doubling buffer: it
+//! grows only when an append would otherwise overwrite a record at or above `checkpoint_floor`
+//! (output no checkpoint covers yet) or would not fit. Every page the writer touches stays
+//! resident in both processes that map the object, so a ring sized for the checkpointed window
+//! rather than for the mapping is what bounds a busy session's footprint. A heap log never grows.
+//!
+//! The ring size lives in the header flags ([`RING_SHIFT_MASK`]). Physical position is
+//! `offset % ring`, so a growth from `r` to `2r` keeps one half of the live window where it is and
+//! copies the other half (the part that would map elsewhere under `2r`) before publishing the new
+//! size; a reader therefore finds every published record under either size. A reader that copied
+//! under the old size re-loads it after its copy, together with the tail, and retries if it
+//! changed, since the writer may since have reused bytes only the old size mapped.
 //!
 //! # Checkpoints
 //!
@@ -111,13 +129,17 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 /// `"FXRL"` little endian.
 pub const MAGIC: u32 = u32::from_le_bytes(*b"FXRL");
-pub const VERSION: u32 = 1;
+/// Version 2: the ring size in use is the header's [`RING_SHIFT_MASK`] bits, not `capacity`.
+pub const VERSION: u32 = 2;
 pub const HEADER_LEN: usize = 64;
 pub const RECORD_HEADER_LEN: usize = 16;
 pub const RECORD_ALIGN: usize = 16;
 pub const MIN_CAPACITY: usize = 4096;
 /// Capacity of a keeper-owned shared-memory log.
 pub const SHM_CAPACITY: usize = 4 * 1024 * 1024;
+/// Ring a shared-memory log starts with; it doubles up to its capacity as retention requires
+/// (the old `ReplayLog`'s initial buffer was the same 64 KiB).
+pub const SHM_INITIAL_CAPACITY: usize = 64 * 1024;
 /// Ring bytes one record can take beyond its payload: header, the largest metadata and the
 /// alignment padding.
 pub const MAX_RECORD_OVERHEAD: usize = RECORD_HEADER_LEN + 24 + RECORD_ALIGN;
@@ -154,6 +176,9 @@ const HEADER_LOST_SINCE_CHECKPOINT: u32 = 1;
 const HEADER_READ_IN_PROGRESS: u32 = 1 << 1;
 /// Held for every writer-side mutation; see the writer protocol.
 const HEADER_WRITER_LOCK: u32 = 1 << 2;
+/// `log2` of the ring in use; `0` means the whole capacity (every heap log).
+const RING_SHIFT_POS: u32 = 24;
+pub const RING_SHIFT_MASK: u32 = 0x3f << RING_SHIFT_POS;
 
 /// How long a writer-side step waits for the header lock before it presumes the holder was killed
 /// inside its critical section (a few stores, no syscall) and proceeds.
@@ -462,10 +487,18 @@ impl Region {
         h.magic.store(MAGIC, Ordering::Release);
     }
 
-    /// Copies `out.len()` bytes starting at absolute offset `start`, wrapping at the capacity.
-    fn copy_out(&self, start: u64, out: &mut [u8]) {
-        let phys = (start % self.capacity as u64) as usize;
-        let first = out.len().min(self.capacity - phys);
+    /// The ring in use: the capacity, or a smaller power of two a shared-memory log grows from.
+    fn ring(&self) -> usize {
+        match (self.header().flags.load(Ordering::Acquire) & RING_SHIFT_MASK) >> RING_SHIFT_POS {
+            0 => self.capacity,
+            shift => 1 << shift,
+        }
+    }
+
+    /// Copies `out.len()` bytes starting at absolute offset `start`, wrapping at `ring`.
+    fn copy_out(&self, start: u64, out: &mut [u8], ring: usize) {
+        let phys = (start % ring as u64) as usize;
+        let first = out.len().min(ring - phys);
         // SAFETY: both ranges lie inside the data area; see the seqlock note for the race.
         unsafe {
             std::ptr::copy_nonoverlapping(self.data().add(phys), out.as_mut_ptr(), first);
@@ -583,6 +616,11 @@ impl RawLogReader {
         self.region.capacity
     }
 
+    /// The ring in use, at most [`Self::capacity`]; see the module docs on growth.
+    pub fn ring_capacity(&self) -> usize {
+        self.region.ring()
+    }
+
     pub fn write_offset(&self) -> u64 {
         self.h().write_offset.load(Ordering::Acquire)
     }
@@ -639,9 +677,15 @@ impl RawLogReader {
             }
             let start = cursor.max(tail);
             let end = write_offset.min(start.saturating_add(want as u64));
+            // Loaded after the write offset: a size published before the records being read is
+            // seen here, and one published during the copy is caught by the re-load below.
+            let ring = self.region.ring();
             let mut copied = vec![0u8; (end - start) as usize];
-            self.region.copy_out(start, &mut copied);
+            self.region.copy_out(start, &mut copied, ring);
             fence(Ordering::Acquire);
+            if self.region.ring() != ring {
+                continue;
+            }
             let tail_after = self.h().tail_offset.load(Ordering::Relaxed);
             let (start, copied) = if tail_after > start {
                 if tail_after >= end {
@@ -822,6 +866,13 @@ impl RawLog {
             backing: Backing::Shm { fd },
         };
         region.init_header(capacity);
+        if capacity > SHM_INITIAL_CAPACITY {
+            // Nobody else holds the fd yet, so a plain store is the whole publication.
+            region.header().flags.store(
+                SHM_INITIAL_CAPACITY.trailing_zeros() << RING_SHIFT_POS,
+                Ordering::Release,
+            );
+        }
         Ok(Self {
             shared: RawLogReader {
                 region: Arc::new(region),
@@ -858,6 +909,10 @@ impl RawLog {
             return Err(RawLogError::Corrupt("capacity exceeds the mapping"));
         }
         region.capacity = capacity;
+        let ring = region.ring();
+        if !(MIN_CAPACITY..=capacity).contains(&ring) {
+            return Err(RawLogError::Corrupt("ring size outside the capacity"));
+        }
         Ok(Self {
             shared: RawLogReader {
                 region: Arc::new(region),
@@ -926,7 +981,7 @@ impl RawLog {
         if payload == 0 {
             return Ok(());
         }
-        let capacity = self.capacity();
+        let capacity = self.ring_capacity();
         let slot = record_size(MAX_META_LEN + payload);
         if slot > capacity {
             // `begin_record` refuses a slot this large, so the old writer cannot hold one.
@@ -1060,11 +1115,10 @@ impl RawLog {
     }
 
     fn header_at(&self, offset: u64) -> Result<(RawHeader, usize), RawLogError> {
-        let capacity = self.capacity();
-        let phys = (offset % capacity as u64) as usize;
+        let phys = (offset % self.ring_capacity() as u64) as usize;
         // SAFETY: the caller holds the writer role, so nobody overwrites these bytes.
         let header = RawHeader::parse(unsafe { self.shared.region.slice(phys, RECORD_HEADER_LEN) });
-        let size = header.size(capacity)?;
+        let size = header.size(self.capacity())?;
         Ok((header, size))
     }
 
@@ -1073,6 +1127,16 @@ impl RawLog {
     /// offset it last saw), and a tail resting just past the padding would report a gap to that
     /// reader although no record it needed was lost.
     fn evict_to(&self, target: u64) -> Result<(usize, usize), RawLogError> {
+        let (tail, records, bytes) = self.eviction(target)?;
+        if tail != self.h().tail_offset.load(Ordering::Relaxed) {
+            self.set_tail(tail);
+        }
+        Ok((records, bytes))
+    }
+
+    /// The tail [`Self::evict_to`] would leave for `target`, and the records and payload bytes it
+    /// would drop, without moving anything.
+    fn eviction(&self, target: u64) -> Result<(u64, usize, usize), RawLogError> {
         let write_offset = self.h().write_offset.load(Ordering::Relaxed);
         let mut tail = self.h().tail_offset.load(Ordering::Relaxed);
         let (mut records, mut bytes) = (0, 0);
@@ -1086,10 +1150,44 @@ impl RawLog {
             }
             tail += size as u64;
         }
-        if tail != self.h().tail_offset.load(Ordering::Relaxed) {
-            self.set_tail(tail);
+        Ok((tail, records, bytes))
+    }
+
+    /// Doubles the ring (writer only, under the lock). The live window `[tail, write_offset)` lies
+    /// in the last lap: the part of it that maps elsewhere under the doubled ring is copied there
+    /// first, so every published record reads the same under either size, and only then is the new
+    /// size published. Which part moves depends on the lap's parity: an odd lap keeps its older
+    /// part and moves the newer one up; an even lap keeps the newer part and moves the older one up.
+    fn grow(&self, ring: usize) -> usize {
+        let h = self.h();
+        let write_offset = h.write_offset.load(Ordering::Relaxed);
+        let tail = h.tail_offset.load(Ordering::Relaxed).min(write_offset);
+        let lap_start = write_offset - write_offset % ring as u64;
+        let (from, to) = if (lap_start / ring as u64) % 2 == 1 {
+            (tail.max(lap_start), write_offset)
+        } else {
+            (tail.max(lap_start.saturating_sub(ring as u64)), lap_start.min(write_offset))
+        };
+        if from < to {
+            let src = (from % ring as u64) as usize;
+            let len = (to - from) as usize;
+            // SAFETY: `[src, src + len)` lies in one lap of the old ring and its destination in the
+            // upper half of the doubled one, both inside the data area and disjoint; only the
+            // writer copies, and readers of the destination are fenced by the size re-check.
+            unsafe {
+                let data = self.shared.region.data();
+                std::ptr::copy_nonoverlapping(data.add(src), data.add(src + ring), len);
+            }
         }
-        Ok((records, bytes))
+        let grown = ring * 2;
+        let shift = grown.trailing_zeros() << RING_SHIFT_POS;
+        let _ = h.flags.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |flags| {
+            Some((flags & !RING_SHIFT_MASK) | shift)
+        });
+        // As for the tail: the size is published before any data write that reuses bytes only the
+        // old size mapped.
+        fence(Ordering::Release);
+        grown
     }
 
     /// Drops the oldest record (and any padding before it). Used by a ring with a byte budget
@@ -1129,7 +1227,6 @@ impl RawLog {
     pub fn begin_record(&mut self, meta: &RecordMeta, max_len: usize) -> Result<RecordSlot<'_>, RawLogError> {
         let _lock = self.lock_writer();
         self.check()?;
-        let capacity = self.capacity();
         let next = self.next_seq();
         let seq = match meta.seq {
             Some(requested) if requested < next => {
@@ -1140,10 +1237,37 @@ impl RawLog {
         };
         let (meta_bytes, meta_len) = meta.encode();
         let size = record_size(meta_len + max_len);
-        if size > capacity || max_len > u32::MAX as usize {
-            return Err(RawLogError::RecordTooLarge { len: max_len, capacity });
+        let max = self.capacity();
+        if size > max || max_len > u32::MAX as usize {
+            return Err(RawLogError::RecordTooLarge { len: max_len, capacity: max });
         }
         let write_offset = self.h().write_offset.load(Ordering::Relaxed);
+        let mut capacity = self.ring_capacity();
+        // Grow (see the module docs) while the record would not fit, would force the jump below,
+        // or would evict output no checkpoint covers yet.
+        while capacity < max {
+            let phys = (write_offset % capacity as u64) as usize;
+            let to_end = capacity - phys;
+            let target = if size <= to_end {
+                Some(write_offset + size as u64)
+            } else if to_end + size <= capacity {
+                Some(write_offset + (to_end + size) as u64)
+            } else {
+                None
+            };
+            let loses = match target {
+                None => true,
+                Some(end) => {
+                    let (tail, _, _) = self.eviction(end.saturating_sub(capacity as u64))?;
+                    tail > self.h().tail_offset.load(Ordering::Relaxed)
+                        && tail > self.h().checkpoint_floor.load(Ordering::SeqCst)
+                }
+            };
+            if !loses {
+                break;
+            }
+            capacity = self.grow(capacity);
+        }
         let phys = (write_offset % capacity as u64) as usize;
         let to_end = capacity - phys;
         let (evicted_records, evicted_payload_bytes, start) = if size <= to_end {
@@ -1164,8 +1288,8 @@ impl RawLog {
         } else {
             // Padding plus the record would overlap themselves: drop everything and restart at the
             // ring start with an empty window. Readers see a gap here even if they had consumed
-            // every record, since the skipped tail cannot be parsed any more; with the 4 MiB shm
-            // ring and <= 64 KiB PTY reads this never happens.
+            // every record, since the skipped tail cannot be parsed any more. A shm ring grows
+            // instead until it reaches its 4 MiB capacity, where <= 64 KiB PTY reads never jump.
             let start = write_offset + to_end as u64;
             let (records, bytes) = self.evict_to(write_offset)?;
             self.set_tail(start);
@@ -1175,7 +1299,8 @@ impl RawLog {
         // First lap of a heap ring: the slot may cover never-written bytes. Zero from the mark to
         // the slot end (bytes about to be written anyway), so the mark only moves over
         // initialised memory and `payload_mut` never exposes uninitialised heap.
-        let slot_end = (start % capacity as u64) as usize + size;
+        let phys = (start % capacity as u64) as usize;
+        let slot_end = phys + size;
         if slot_end > self.initialised {
             self.shared.region.zero_at(self.initialised, slot_end - self.initialised);
             self.initialised = slot_end;
@@ -1188,6 +1313,7 @@ impl RawLog {
             meta_bytes,
             meta_len,
             start,
+            phys,
             max_len,
             evicted_records,
             evicted_payload_bytes,
@@ -1216,6 +1342,9 @@ pub struct RecordSlot<'a> {
     meta_bytes: [u8; 24],
     meta_len: usize,
     start: u64,
+    /// Where `start` sits in the ring the slot was reserved under. Only this writer grows the ring,
+    /// and a successor that grows it fences this slot's publish first.
+    phys: usize,
     max_len: usize,
     evicted_records: usize,
     evicted_payload_bytes: usize,
@@ -1227,7 +1356,7 @@ impl RecordSlot<'_> {
     }
 
     fn payload_phys(&self) -> usize {
-        (self.start % self.log.capacity() as u64) as usize + RECORD_HEADER_LEN + self.meta_len
+        self.phys + RECORD_HEADER_LEN + self.meta_len
     }
 
     /// The payload area, `max_len` bytes, contiguous.
@@ -1249,7 +1378,7 @@ impl RecordSlot<'_> {
         // its successor already published.
         let _lock = log.lock_writer();
         log.check()?;
-        let phys = (self.start % log.capacity() as u64) as usize;
+        let phys = self.phys;
         let header = RawHeader {
             seq: self.seq,
             len,
@@ -1299,7 +1428,7 @@ impl RecordSlot<'_> {
         // `write_offset` over its successor's records.
         let _lock = log.lock_writer();
         log.check()?;
-        let phys = (self.start % log.capacity() as u64) as usize;
+        let phys = self.phys;
         let header = RawHeader {
             seq: self.seq,
             len,
@@ -1334,7 +1463,7 @@ impl RecordSlot<'_> {
     /// between the copy and the `write_offset` store.
     #[cfg(test)]
     fn copy_without_publish(self, len: usize) {
-        let phys = (self.start % self.log.capacity() as u64) as usize;
+        let phys = self.phys;
         let header = RawHeader {
             seq: self.seq,
             len,
@@ -1364,7 +1493,7 @@ impl<'a> Iterator for Records<'a> {
             if header.flags & RECORD_PADDING != 0 {
                 continue;
             }
-            let phys = (offset % log.capacity() as u64) as usize;
+            let phys = (offset % log.ring_capacity() as u64) as usize;
             // SAFETY: the writer holds `&RawLog`, so these published bytes cannot change.
             let body = unsafe { log.shared.region.slice(phys + RECORD_HEADER_LEN, size - RECORD_HEADER_LEN) };
             let meta = meta_len(header.flags);
@@ -1770,6 +1899,133 @@ mod tests {
         assert_eq!(log.next_seq(), iterations + 1);
     }
 
+    /// Appends `seq` with a pseudo-random length and moves the checkpoint floor to the oldest record
+    /// that starts within `window` bytes of the head, so everything older is checkpointed.
+    #[cfg(unix)]
+    fn append_under_window(
+        log: &mut RawLog,
+        offsets: &mut std::collections::VecDeque<(u64, u64)>,
+        seq: u64,
+        window: u64,
+    ) -> u64 {
+        let len = 1 + (seq.wrapping_mul(0x9e37_79b9) % 6000) as usize;
+        let appended = log.append(&plain(), &payload(seq, len)).unwrap();
+        offsets.push_back((appended.offset, seq));
+        while offsets.len() > 1 && offsets[0].0 + window < appended.end {
+            offsets.pop_front();
+        }
+        log.set_checkpoint_floor(offsets[0].0);
+        offsets[0].1
+    }
+
+    /// A shared-memory ring starts at [`SHM_INITIAL_CAPACITY`] and doubles only while the output
+    /// above the checkpoint floor would not fit, so it settles at the window the checkpoints leave
+    /// rather than at its capacity. Every growth keeps every record above the floor readable, by
+    /// this handle and by a peer that mapped the object before it grew, whichever half of the live
+    /// window had to move.
+    #[cfg(unix)]
+    #[test]
+    fn rawlog_shm_ring_grows_only_for_uncheckpointed_output_and_keeps_every_such_record() {
+        use std::os::fd::AsFd;
+        let mut log = RawLog::create_shm(SHM_CAPACITY).unwrap();
+        let peer = RawLog::open_shm(log.shm_fd().unwrap().as_fd().try_clone_to_owned().unwrap()).unwrap();
+        log.claim_writer(WriterRole::Keeper).unwrap();
+        assert_eq!(log.ring_capacity(), SHM_INITIAL_CAPACITY);
+        assert_eq!(peer.ring_capacity(), SHM_INITIAL_CAPACITY);
+
+        let mut offsets = std::collections::VecDeque::new();
+        let mut rings = vec![log.ring_capacity()];
+        let mut window = 20 * 1024;
+        for seq in 1..=12_000u64 {
+            if seq % 2000 == 0 {
+                // A window that widens mid-lap, at a different phase each time.
+                window = window * 2 + seq * 3;
+            }
+            let oldest = append_under_window(&mut log, &mut offsets, seq, window);
+            let grew = log.ring_capacity() != *rings.last().unwrap();
+            if grew {
+                rings.push(log.ring_capacity());
+            }
+            if grew || seq % 97 == 0 {
+                for reader in [&*log, &*peer] {
+                    let batch = reader.resume_from_checkpoint(usize::MAX).unwrap();
+                    assert_eq!(batch.gap, None, "seq {seq}: nothing above the floor was lost");
+                    assert_eq!(
+                        batch.records.iter().map(|r| r.seq).collect::<Vec<_>>(),
+                        (oldest..=seq).collect::<Vec<_>>(),
+                        "seq {seq}: ring {}",
+                        reader.ring_capacity()
+                    );
+                    assert!(batch.records.iter().all(|r| r.bytes == payload(r.seq, r.bytes.len())), "seq {seq}");
+                }
+            }
+        }
+        assert!(!log.lost_since_checkpoint());
+        assert!(rings.len() >= 4, "the widening window forced several growths: {rings:?}");
+        assert!(rings.windows(2).all(|pair| pair[1] == pair[0] * 2), "{rings:?}");
+        assert!(
+            *rings.last().unwrap() < SHM_CAPACITY,
+            "the ring settled at the checkpoint window, not the capacity: {rings:?}"
+        );
+
+        // With nothing checkpointed it grows to the capacity and only then overwrites.
+        let mut log = RawLog::create_shm(SHM_CAPACITY).unwrap();
+        log.claim_writer(WriterRole::Keeper).unwrap();
+        let mut seq = 0;
+        while !log.lost_since_checkpoint() {
+            seq += 1;
+            log.append(&plain(), &payload(seq, 4000)).unwrap();
+            assert!(log.lost_since_checkpoint() || log.read(0, 0).unwrap().gap.is_none(), "seq {seq}");
+        }
+        assert_eq!(log.ring_capacity(), SHM_CAPACITY);
+        assert!(seq as usize * 4000 > SHM_CAPACITY - SHM_CAPACITY / 64);
+    }
+
+    /// Readers racing a growing ring never see a torn or misplaced record: one that copied under
+    /// the old size while the writer published a new one retries.
+    #[cfg(unix)]
+    #[test]
+    fn rawlog_readers_racing_a_growing_ring_never_see_a_torn_record() {
+        for round in 0..8u64 {
+            let mut log = RawLog::create_shm(SHM_CAPACITY).unwrap();
+            log.claim_writer(WriterRole::Keeper).unwrap();
+            let reader = log.reader();
+            let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let writer_done = done.clone();
+            let writer = std::thread::spawn(move || {
+                let mut offsets = std::collections::VecDeque::new();
+                let mut window = 8 * 1024 + round * 1000;
+                let mut seq = 0;
+                while log.ring_capacity() < SHM_CAPACITY {
+                    seq += 1;
+                    if seq % 300 == 0 {
+                        window += window / 3;
+                    }
+                    append_under_window(&mut log, &mut offsets, seq, window);
+                }
+                writer_done.store(true, Ordering::Release);
+                seq
+            });
+            let (mut cursor, mut last, mut verified) = (0u64, 0u64, 0u64);
+            loop {
+                let finished = done.load(Ordering::Acquire);
+                let batch = reader.read(cursor, 16 * 1024).unwrap();
+                for record in &batch.records {
+                    assert!(record.seq > last, "round {round}: records stay ordered");
+                    assert_eq!(record.bytes, payload(record.seq, record.bytes.len()), "round {round}: torn record");
+                    last = record.seq;
+                    verified += 1;
+                }
+                cursor = batch.next_cursor;
+                if finished && cursor == reader.write_offset() {
+                    break;
+                }
+            }
+            let appended = writer.join().unwrap();
+            assert_eq!(last, appended, "round {round}");
+            assert!(verified > 0);
+        }
+    }
     #[cfg(unix)]
     #[test]
     fn rawlog_writer_role_handoff_and_epoch_fence() {
