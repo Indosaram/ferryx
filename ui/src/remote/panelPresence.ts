@@ -8,10 +8,25 @@ import { jsonPost, type PushRequest } from "../lib/pushSubscription";
 
 export const PANEL_PRESENCE_HEARTBEAT_MS = 45_000;
 
+/** Privacy signals sent with a presence report; a field left undefined is not sent. */
+export type PanelPresencePrivacy = {
+  /** The screen is being captured or mirrored. */
+  readonly screenCaptured?: boolean;
+  /** The person asked for pushes to stay silent. */
+  readonly privacySilence?: boolean;
+};
+
 /** One report. Resolves false on any failure: presence is best effort, never user-facing. */
-export async function reportPanelVisible(request: PushRequest, visible: boolean): Promise<boolean> {
+export async function reportPanelVisible(
+  request: PushRequest,
+  visible: boolean,
+  privacy: PanelPresencePrivacy = {},
+): Promise<boolean> {
+  const body: { visible: boolean; screenCaptured?: boolean; privacySilence?: boolean } = { visible };
+  if (privacy.screenCaptured !== undefined) body.screenCaptured = privacy.screenCaptured;
+  if (privacy.privacySilence !== undefined) body.privacySilence = privacy.privacySilence;
   try {
-    const res = await request("/api/v1/push/panel-presence", jsonPost({ visible }));
+    const res = await request("/api/v1/push/panel-presence", jsonPost(body));
     return res.ok;
   } catch {
     return false;

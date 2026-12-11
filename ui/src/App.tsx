@@ -114,7 +114,12 @@ import { planOrphanAdoption } from "./state/orphanAdoption";
 import { movedEverySession, planTabMove } from "./state/windowMove";
 import { persistedSessionFingerprint, serializeWorkspaceState, sessionPersistenceKey } from "./lib/sessionPersistence";
 import { setLocalSplitPersistence } from "./lib/localSplitLifecycle";
-import { isBrowserModeBlockedByModal, isBrowserModeLayoutAction, isMacShortcutPlatform, NATIVE_BROWSER_MODE_SWALLOW, resolvedShortcuts, routeBrowserModeShortcut, routeNativeBrowserModeShortcut, shortcutLabel, useShortcuts } from "./lib/shortcuts";
+import { buildNativeMenuTable, isBrowserModeBlockedByModal, isBrowserModeLayoutAction, isMacShortcutPlatform, NATIVE_BROWSER_MODE_SWALLOW, resolvedShortcuts, routeBrowserModeShortcut, routeNativeBrowserModeShortcut, shortcutLabel, useShortcuts, type ShortcutActionId, type ShortcutBinding, type ShortcutCommandContext } from "./lib/shortcuts";
+import { pushNativeMenuTable } from "./lib/nativeShortcutTable";
+import { executePaletteOpenInSplit, planPaletteOpenInSplit } from "./lib/paletteSplit";
+import { markStartupSettled, useStartupSettled } from "./state/startupSettled";
+import { paneBroadcastStore, usePaneBroadcastSelection } from "./state/paneBroadcast";
+import { BroadcastBanner } from "./components/BroadcastBanner";
 import { useShortcutOverrides, useShortcutPreset } from "./lib/shortcutOverrides";
 import { initUpdateToasts } from "./lib/updateToast";
 // Wave 3a cross-platform onboarding, release notes, and getting started checklist
@@ -237,6 +242,7 @@ import {
   type RegisteredProject,
   type RemoteSelectionRequestedPayload,
   type SpawnTerminalRequest,
+  type HotkeyRegistrationStatus,
 } from "./lib/tauri";
 import * as tauriApi from "./lib/tauri";
 import { dagRemoteWatchTargets, useDagWatchLifecycle } from "./lib/useDagWatchLifecycle";
@@ -322,6 +328,31 @@ let settingsDialogLoad: Promise<{ default: typeof import("./components/SettingsD
 const loadSettingsDialog = () =>
   (settingsDialogLoad ??= import("./components/SettingsDialog").then((m) => ({ default: m.SettingsDialog })));
 const SettingsDialog = lazy(loadSettingsDialog);
+const ShortcutsHelpDialog = lazy(() =>
+  import("./components/ShortcutsHelpDialog").then((m) => ({ default: m.ShortcutsHelpDialog })),
+);
+
+/** `tauri-plugin-global-shortcut` accelerator text for a recorded summon binding. */
+function summonAccelerator(binding: ShortcutBinding | undefined): string | null {
+  if (!binding?.key) return null;
+  const key = binding.key === " " ? "Space" : binding.key.length === 1 ? binding.key.toUpperCase() : binding.key;
+  return [binding.mod ? "CmdOrCtrl" : null, binding.control ? "Ctrl" : null, binding.alt ? "Alt" : null,
+    binding.shift ? "Shift" : null, key].filter(Boolean).join("+");
+}
+
+function hotkeyStatusLabel(status: HotkeyRegistrationStatus | null | undefined): string | undefined {
+  if (!status || typeof status.status !== "string") return undefined;
+  switch (status.status) {
+    case "registered":
+      return `Active system-wide as ${status.accelerator}`;
+    case "unbound":
+      return undefined;
+    case "conflict":
+      return `${status.accelerator} is already taken by another application`;
+    case "unavailable":
+      return `Unavailable: ${status.message}`;
+  }
+}
 const SystemResourcesDialog = lazy(() =>
   import("./components/SystemResourcesDialog").then((m) => ({ default: m.SystemResourcesDialog }))
 );
@@ -3463,6 +3494,7 @@ function WorkspaceApp({
   const [isCreateOpen, setIsCreateOpen] = useState(false);
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [isShortcutsHelpOpen, setIsShortcutsHelpOpen] = useState(false);
   const [isResourcesOpen, setIsResourcesOpen] = useState(false);
   const [onboardingSteps, setOnboardingSteps] = useState<OnboardingStepId[] | null>(null);
   const [onboardingInitialStepIndex, setOnboardingInitialStepIndex] = useState(0);
@@ -5670,6 +5702,25 @@ function WorkspaceApp({
     handleSplitWithMail(target.tabId, target.leafId, "horizontal");
   }, [handleSplitWithMail, paletteSplitTarget, refuseTerminalOpen]);
 
+  /** Moving an existing tab beside the focused pane; refused when the split would be redundant. */
+  const planPaletteTabSplit = useCallback((tabId: string) => {
+    const target = paletteSplitTarget();
+    const root = target ? stateRef.current.layout.layoutsByTabId?.[target.tabId]?.root : undefined;
+    return target && root ? planPaletteOpenInSplit(root, tabId, target.tabId, target.leafId) : null;
+  }, [paletteSplitTarget, stateRef]);
+
+  const handlePaletteOpenInSplit = useCallback((tabId: string) => {
+    const plan = planPaletteTabSplit(tabId);
+    if (!plan || !executePaletteOpenInSplit(plan, moveTabToSplit)) {
+      refuseTerminalOpen("no-terminal-tab", "Tab was not opened in a split: there is no other pane to put it beside.");
+    }
+  }, [moveTabToSplit, planPaletteTabSplit, refuseTerminalOpen]);
+
+  const canPaletteOpenInSplit = useCallback(
+    (tabId: string) => planPaletteTabSplit(tabId)?.ok === true,
+    [planPaletteTabSplit],
+  );
+
   /**
    * Remote Desktop surfaces that name a machine (the activity sidebar row, a canvas host tab):
    * put that machine in a pane beside the focused terminal. The target leaf is resolved the same
@@ -6801,6 +6852,7 @@ function WorkspaceApp({
         "activity.mode2": () => selectActivityMode("worktrees"),
         "activity.mode3": () => selectActivityMode("browser"),
         "activity.mode4": () => selectActivityMode("remoteDesktop"),
+        "help.showShortcuts": () => setIsShortcutsHelpOpen(true),
       };
     },
     [
@@ -6846,7 +6898,68 @@ function WorkspaceApp({
   );
   const { overrides: shortcutOverrides } = useShortcutOverrides();
   const { preset: shortcutPreset } = useShortcutPreset();
-  useShortcuts(shortcutHandlers, { overrides: shortcutOverrides, preset: shortcutPreset, browserMode: activityMode === "browser" });
+  const shortcutContext = useMemo<ShortcutCommandContext>(() => ({
+    isMac: isMacShortcutPlatform(),
+    isDesktop: isNativeRuntime,
+    hasActiveTab: Boolean(state.layout.activeTabId),
+    hasMultipleTabs: state.layout.tabs.length > 1,
+    hasActiveWorktree: Boolean(activeWorktree),
+    canSplitActiveLeaf: Boolean(activeWorktree) && state.layout.tabs.length > 0,
+    hasRemoteConnection: Boolean(activeRemoteHost),
+  }), [activeRemoteHost, activeWorktree, isNativeRuntime, state.layout.activeTabId, state.layout.tabs.length]);
+  useShortcuts(shortcutHandlers, {
+    overrides: shortcutOverrides,
+    preset: shortcutPreset,
+    browserMode: activityMode === "browser",
+    context: shortcutContext,
+  });
+
+  // The menu bar is app-wide, so only the primary window pushes it; Rust skips identical pushes.
+  useEffect(() => {
+    if (!isNativeRuntime || !isPrimary) return;
+    pushNativeMenuTable(buildNativeMenuTable(resolvedShortcuts(shortcutOverrides, shortcutPreset), shortcutContext))
+      .catch((error: unknown) => console.warn("Native menu table push failed", error));
+  }, [isNativeRuntime, isPrimary, shortcutContext, shortcutOverrides, shortcutPreset]);
+
+  // Startup settles on meaningful content only, never on the boot splash: a restored workspace,
+  // the empty-project welcome view, or the actionable "Workspace unavailable" panel.
+  useEffect(() => {
+    if (activeRemoteHost) return;
+    if (projects.length === 0) markStartupSettled("empty-project");
+    else if (activeWorktree && workspaceRestoreStatus !== "idle" && workspaceRestoreStatus !== "loading") {
+      markStartupSettled("first-meaningful-paint");
+    } else if (!activeWorktree && runtimeError) markStartupSettled("boot-error");
+  }, [activeRemoteHost, activeWorktree, projects.length, runtimeError, workspaceRestoreStatus]);
+
+  const startupSettled = useStartupSettled().settled;
+  const summonBinding = useMemo(
+    () => summonAccelerator(resolvedShortcuts(shortcutOverrides, shortcutPreset).find((s) => s.id === "global.summonFerryx")?.binding),
+    [shortcutOverrides, shortcutPreset],
+  );
+  const [globalHotkeyStatus, setGlobalHotkeyStatus] = useState<string | undefined>(undefined);
+  useEffect(() => {
+    if (!isNativeRuntime || !isPrimary || !startupSettled) return;
+    let cancelled = false;
+    tauriApi.setGlobalHotkey(summonBinding).then(
+      (status) => { if (!cancelled) setGlobalHotkeyStatus(hotkeyStatusLabel(status)); },
+      (error: unknown) => {
+        if (!cancelled) setGlobalHotkeyStatus(`Unavailable: ${error instanceof Error ? error.message : String(error)}`);
+      },
+    );
+    return () => { cancelled = true; };
+  }, [isNativeRuntime, isPrimary, startupSettled, summonBinding]);
+
+  const broadcastSelection = usePaneBroadcastSelection();
+  const broadcastSessionCount = useMemo(() => {
+    const sessions = new Set<string>();
+    for (const layout of Object.values(state.layout.layoutsByTabId ?? {})) {
+      for (const leafId of broadcastSelection) {
+        const sessionId = layout?.sessionIdsByLeafId?.[leafId];
+        if (sessionId) sessions.add(state.sessions[sessionId]?.backendSessionId || sessionId);
+      }
+    }
+    return sessions.size;
+  }, [broadcastSelection, state.layout.layoutsByTabId, state.sessions]);
 
   const setupProgressItems = useMemo(() => {
     if (!setupProgressCtx) return [];
@@ -7060,7 +7173,7 @@ function WorkspaceApp({
       {isNativeRuntime ? <VaultApprovalCard /> : null}
       <ShortcutHints
         preset={shortcutPreset}
-        enabledActions={resolvedShortcuts(shortcutOverrides, shortcutPreset).filter((shortcut) => shortcutHandlers[shortcut.id]).map((shortcut) => shortcut.id)}
+        enabledActions={resolvedShortcuts(shortcutOverrides, shortcutPreset).filter((shortcut) => (shortcutHandlers as Partial<Record<ShortcutActionId, (() => void) | undefined>>)[shortcut.id]).map((shortcut) => shortcut.id)}
         getContext={() => {
           const current = stateRef.current;
           const group = current.layout.focusedGroupId ? current.layout.tabGroups?.[current.layout.focusedGroupId] : undefined;
@@ -7297,6 +7410,16 @@ function WorkspaceApp({
             </Button>
           </div>
         ) : null}
+        {!activeRemoteHost ? (
+          <BroadcastBanner
+            selectedLeafIds={broadcastSelection}
+            targetSessionCount={broadcastSessionCount}
+            // No send path in this window produces a receipt yet, so the banner offers no retry.
+            receipt={null}
+            onRetryFailed={() => undefined}
+            onExit={() => paneBroadcastStore.clear()}
+          />
+        ) : null}
         {!activeRemoteHost ? <DesktopSupervisorSetupBanner projects={setupProjects} className="mx-3 mt-2" /> : null}
         {activeRemoteHost ? (
           <div className="flex-1 flex flex-col min-h-0 bg-background overflow-hidden">
@@ -7433,6 +7556,10 @@ function WorkspaceApp({
           onSplitWithMail={handlePaletteSplitWithMail}
           onOpenMail={handleOpenMail}
           appearance={{ ...paletteAppearance, onOpen: () => handleOpenSettings("appearance") }}
+          shortcutHandlers={shortcutHandlers}
+          shortcutContext={shortcutContext}
+          onOpenTabInSplit={handlePaletteOpenInSplit}
+          canOpenTabInSplit={canPaletteOpenInSplit}
           onClose={handleCloseCommandPalette}
         />
       ) : null}
@@ -7450,7 +7577,22 @@ function WorkspaceApp({
           <SettingsDialog open initialSection={settingsInitialSection} onClose={handleCloseSettings}
             onOpenSshProject={handleOpenSshProject} onOpenMachineProject={handleOpenMachineProject}
             onOpenRemoteDesktop={handleOpenRemoteDesktop}
-            remoteContext={settingsRemoteContext} />
+            remoteContext={settingsRemoteContext} globalHotkeyStatus={globalHotkeyStatus} />
+        </Suspense>
+      ) : null}
+      {isShortcutsHelpOpen ? (
+        <Suspense fallback={null}>
+          <ShortcutsHelpDialog
+            isMac={isMacShortcutPlatform()}
+            isWeb={!isNativeRuntime}
+            overrides={shortcutOverrides}
+            preset={shortcutPreset}
+            onClose={() => setIsShortcutsHelpOpen(false)}
+            onOpenShortcutSettings={() => {
+              setIsShortcutsHelpOpen(false);
+              handleOpenSettings("shortcuts");
+            }}
+          />
         </Suspense>
       ) : null}
       {isResourcesOpen ? (

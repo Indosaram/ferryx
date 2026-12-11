@@ -337,6 +337,40 @@ interface ReferenceFileStagePayload {
 * A changed screen fails with `REQUEST_CONFLICT` (`staleScreen`); a replayed answer fails
   the same way. The answer is single-use.
 
+### Answer — caret-verified commit (additive, Team Machine todo 15)
+
+No wire field changes; this tightens how the host keys an answer in. Source of truth:
+`src-tauri/src/remote/reference_chat/prompts.rs`.
+
+* An answer's key plan splits into the leading arrow **moves**, the **commit** key that acts on
+  the highlighted row, and what follows it. Keys inside one answer stay
+  `REFERENCE_PROMPT_STEP_GAP_MS = 30` apart.
+* After the moves, and still inside the pane's serialized step, the host re-reads the screen
+  every `REFERENCE_PROMPT_CARET_POLL_MS = 20` ms for at most
+  `REFERENCE_PROMPT_CARET_BUDGET_MS = 600` ms on the transaction's injected clock. The commit
+  goes out only when the **same asking** (occurrence id, text and options) shows the planned row
+  highlighted; for a Codex model list the footer must also still name the commit key.
+  Authorization and caller liveness are re-checked before every read.
+* A swallowed move, a card that left or was replaced, a revoke, or a budget that runs out
+  withholds the commit. Because the moves already reached the pane, the outcome is
+  `OutcomeUnknown` (`OPERATION_OUTCOME_UNKNOWN`), never a retryable refusal.
+* A card whose highlight is not drawn in text (`selected_index` is `None`) is never walked: an
+  answer that would move it is refused **before any key** as `NotTyped` with
+  `code: UNSUPPORTED`, `retryable: false` and
+  `details.refusalCode = "CARET_VERIFICATION_UNSUPPORTED"`.
+* **No swallowed-Enter retry (A4).** Nothing after a dispatched key is retried automatically:
+  not the commit, not Enter, not any input that ended in `OutcomeUnknown`. This supersedes any
+  earlier wording that suggested an automatic resend.
+
+### Dialog clear debounce (additive, Team Machine todo 15)
+
+* A card nobody answered stays `showing` (the pane keeps `awaiting_answer`) until
+  `DIALOG_CLEAR_MISSES = 5` reads of **distinct** screen revisions miss it. Reading the same
+  unchanged revision again never counts as a second miss, and any read that finds the card
+  resets the count.
+* A card answered through Ferryx is settled by that answer: the first distinct revision
+  without it clears it.
+
 ### Files — owner-host, bounded
 
 * Staging happens on the **owning host**; `ReferenceFileReceipt.attachmentId` is the
@@ -938,3 +972,108 @@ Machine scope. An unknown create outcome is not retried automatically.
   typed input as a mid-turn steer. Queue is advertised for Claude, Codex, and Grok.
 * **Slash catalog.** Only Claude init `slash_commands` seen by the probe. Other
   providers stay empty.
+
+---
+
+## 12. Team Machine contracts that reference chat shares (frozen, additive)
+
+The Team Machine plan (`team-machine-adoption-20261210`, Waves 1–6 at `b1eed85b5`) added
+contracts that reference-chat clients and hosts now meet. They are frozen on the same terms as
+§6: no rename or re-shape without a revision of this file. Operator setup lives in
+[`docs/operations/team-machine-adoption-setup.md`](../operations/team-machine-adoption-setup.md).
+
+### 12.1 Persistence
+
+* **`machine-operations.v1.json`** (`remote/machine_operation_journal.rs`) stays the
+  baseline-compatible v1 projection. `Record` and `Store` keep `#[serde(deny_unknown_fields)]`:
+  an older daemon does **not** ignore populated new fields, so new state never goes here.
+* **`team-machine-state.v1.json`** (`remote/companion_state.rs`, `SCHEMA_STEP = 57`) holds all
+  new state: inbox items, queued/scheduled sends, session triage marks, custody, git write
+  receipts and attribution tokens. Every persisted type is `deny_unknown_fields`. Completed receipts
+  are purged after `RETENTION_MS` (7 days); open asks, pending sends, active custody and
+  unresolved unknown outcomes are never purged. Worktree custody uses a per-repository instance
+  at `<git-common-dir>/ferryx-companion-state.json`.
+* **Replay classes** after a restart (`ReplayClass`, closed): `pureStateMutation`
+  (`settleSession`, `snoozeSession`, `markSessionSeen`; replay-safe), `queuedInputIntent`
+  (`queueSend`; resumable only after re-checking authorization, target and draft),
+  `dispatchedInput` (`sendInput`, `answerInput`) and `externalSideEffect` (everything else,
+  including git and GitHub writes). The last two are never replayed and become terminal
+  `OutcomeUnknown`. A mutation the host acknowledged and then could not apply emits
+  `mutation.failed` `{ requestId, kind, code, message, rollbackRevision? }`.
+
+### 12.2 `canonicalOutcome`
+
+One closed delivery taxonomy (`agent_control/outcome.rs`, mirrored by
+`ui/src/lib/canonicalOutcome.ts` and `scopedContracts.ts`):
+
+```ts
+type CanonicalDeliveryState =
+  | { state: "sent"; receipt: { requestId: string; sessionId?: string; runId?: string } }
+  | { state: "queued"; reason: string }
+  | { state: "failed"; code: string; message: string }
+  | { state: "unknown"; code: string; message: string; held: true };
+```
+
+Any code containing `OPERATION_OUTCOME_UNKNOWN` maps to `unknown` (held), never `failed`, and is
+never retried or discarded automatically. Anything outside the taxonomy parses to `null`. The
+schema gate (`SchemaGate { schemaMajor?, schemaFingerprint? }`, `SCHEMA_MAJOR = 1`) classifies a
+peer as `exact`, `compatibleSkew` or `incompatible`. Canonical deep links are
+`/?panel=decision&session=<ref>` and `/?panel=session&session=<ref>`.
+
+### 12.3 Sequenced terminal input: `InputAck` / `InputReset`
+
+`ClientControlMessage::RemoteWrite` keeps `{ generation, data }` and gains optional
+`{ clientInstanceId, ptyIncarnation, inputEpoch, inputSeq, payloadSha256 }` (all or none; a
+client that did not negotiate `inputAckV1` sends exactly the old frame). The host answers:
+
+```ts
+{ type: "inputAck", clientInstanceId: string, ptyIncarnation: string,
+  inputEpoch: number, acceptedSeq: number, committedSeq: number }
+{ type: "inputReset", ptyIncarnation: string, nextEpoch: number,
+  reason: "incarnationChanged" | "writeOutcomeUnknown" | "sequenceOutsideDedupWindow" | "staleEpoch" }
+```
+
+`acceptedSeq` is validated and queued; `committedSeq` reached the PTY writer. Dedup is keyed by
+`(clientInstanceId, backendSessionId, ptyIncarnation, inputEpoch, inputSeq)` plus the payload
+digest; a reused sequence with other bytes is refused. Socket `generation` only fences stale
+sockets and is never the dedup key. After `inputReset` the client drops unacknowledged input and
+resumes at `nextEpoch`, sequence 1. This aligns with the FXSH `InputAck` contract without
+linking `crates/ferryx-host`.
+
+### 12.4 `PrLaneStatus`
+
+`crates/ferryx-hub/src/supervisor/pr_lane.rs`, tagged `kind`, snake_case:
+`ok | no_pull_request | tool_missing | unauthenticated | query_error { code }`. Only `ok` and
+`no_pull_request` describe GitHub; the others mean the lane could not be read, so an empty
+`prs` list must not be shown as "nothing waits". `prs` is empty whenever the status is not `ok`.
+
+### 12.5 `WriteConfirmation`
+
+`src-tauri/src/ipc/github_pr_write.rs`, camelCase, `deny_unknown_fields`:
+
+```ts
+{ repoId: string; headBranch: string; baseBranch: string; expectedHeadSha: string;
+  action: WriteAction; requestId: string; prNumber?: number; confirmationDigest: string }
+```
+
+`confirmationDigest` is the SHA-256 of the canonical other fields, so a confirmation cannot be
+replayed onto another branch, head, PR or action. It gates `gh pr create`, `gh pr merge --squash`
+and isolated Land. `HubAutonomous` callers are refused outright; phone callers need a durable
+approval for the exact digest. The read-only `ipc/github_pr.rs` contract is unchanged.
+
+### 12.6 `SessionPreviewLine`
+
+`ui/src/components/SessionPreviewLine.tsx`, shared by the desktop sidebar and the phone session
+list: props `{ title?, activity?, summariesEnabled = false, now?, className? }`. It renders the
+deterministic `lastAction` chip, or an opted-in hub summary with its age ("Summary · 5m ago")
+or "Stale", and renders nothing when the preview would repeat the title. It never needs the hub.
+
+### 12.7 Out of scope
+
+* **Tier 3:** sync-replica replacement, an encrypted at-rest cloud relay index, VNC screen
+  share, Sparkle / Move-to-Applications, VS Code theme import (theming stays t3code ThemeFile v1
+  only) and signed OTA mobile web bundles.
+* **FXSH:** the full `crates/ferryx-host` rollout. Only the minimal sequenced input contract in
+  §12.3 is in scope; `ferryx-host`, `fxsh` and `session-core` are not linked into `src-tauri`.
+* No plaintext relay route is added for inbox, secret hand-off, transcript search, device
+  diagnostics, dev-server preview or git/GitHub writes; they travel only inside the E2E tunnel.

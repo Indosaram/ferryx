@@ -972,7 +972,6 @@ pub async fn cmd_worktree_land<R: Runtime>(
 
 /// Phone pull-request creation (mounted by todo 39). Never takes a path; the caller's origin and
 /// approval ledger decide whether it may run at all.
-#[allow(dead_code)] // Unused in every build until todo 39 mounts it.
 pub(crate) async fn github_pr_create_for_remote(
     registry: WorkspaceRegistry,
     store: Arc<CompanionStateStore>,
@@ -1000,7 +999,6 @@ pub(crate) async fn github_pr_create_for_remote(
 
 /// Phone squash merge (mounted by todo 39). `VcsProtected`: a per-request approval, never a
 /// class precedent.
-#[allow(dead_code)] // Unused in every build until todo 39 mounts it.
 pub(crate) async fn github_pr_merge_for_remote(
     registry: WorkspaceRegistry,
     store: Arc<CompanionStateStore>,
@@ -1025,7 +1023,6 @@ pub(crate) async fn github_pr_merge_for_remote(
 }
 
 /// Phone Land (mounted by todo 39). A phone caller cannot supply a check command.
-#[allow(dead_code)] // Unused in every build until todo 39 mounts it.
 pub(crate) async fn worktree_land_for_remote(
     registry: WorkspaceRegistry,
     store: Arc<CompanionStateStore>,

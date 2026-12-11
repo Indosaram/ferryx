@@ -1,7 +1,7 @@
 import { isDesktopShell } from "./clientRuntime";
 import type { SidebarModel } from "../components/sidebar/sidebarModel";
 import type { DagRunSnapshot } from "./dagTypes";
-import type { CommitOwner, DeepLinkPanel, DeliveryReceipt, RunTarget } from "./scopedContracts";
+import type { DeliveryReceipt, RunTarget } from "./scopedContracts";
 import type { PanelEvent, PanelSnapshot, PrLane } from "./supervisorPanel/contract";
 import { emptyPanelSnapshot } from "./supervisorPanel/emptySnapshot";
 export const DEFAULT_TERMINAL_FONT_STACK = 'MesloLGS NF, "Noto Sans KR", monospace';
@@ -587,16 +587,41 @@ function worktreeWriteFence(request: WorktreeWriteFence): WorktreeWriteFence {
   };
 }
 
-export type RemoteOpenInBrowserRequest = { panel?: DeepLinkPanel; sessionRef?: string };
-export type AttributionWhy = { commitSha: string; owner?: CommitOwner; reasons: string[] };
-export type MenuTableEntry = { id: string; label: string; accelerator?: string; enabled: boolean };
-export type TrayStatus = { attentionCount: number; waitingCount: number; runningCount: number };
-export type GlobalHotkeyResult = { accelerator: string | null; registered: boolean; error?: string };
+/** `cmd_remote_open_in_browser`: the sign-in ticket itself never reaches the renderer. */
+export type RemoteOpenInBrowserResult = { expiresAtMs: number };
+/** `attribution::WhyReport`; the Rust DTO serializes its field names unchanged (snake_case). */
+export type AttributionWhy = {
+  sha: string;
+  committed_at_ms: number;
+  files: string[];
+  candidates: AttributionCandidate[];
+};
+export type AttributionCandidate = {
+  session_id: string | null;
+  token: string | null;
+  agent: string | null;
+  confidence: number;
+  source: "trailer" | "note" | "file_overlap";
+  evidence: {
+    matched_files: string[];
+    delta_ms: number | null;
+    session_alive: boolean | null;
+    public_model: string | null;
+  };
+};
+/** `tray::TrayStatus`: whether this platform shows a tray, why not, and the attention count. */
+export type TrayStatus = { supported: boolean; reason: string | null; count: number };
+/** `tray::hotkey::HotkeyRegistrationStatus`. */
+export type HotkeyRegistrationStatus =
+  | { status: "registered"; accelerator: string }
+  | { status: "unbound" }
+  | { status: "unavailable"; code: string; message: string }
+  | { status: "conflict"; accelerator: string };
+/** `ferryx_scope::history::index::IndexStatus`. */
 export type AgentHistoryIndexStatus = {
-  state: "idle" | "building" | "ready" | "failed";
-  indexedSessions: number;
-  builtAtMs?: number;
-  error?: string;
+  coverage: { indexedSources: number; evictedSources: number; excludedRoots: string[]; capReached: boolean };
+  scanComplete: boolean;
+  scanEpoch: number;
 };
 
 /**
@@ -645,24 +670,25 @@ export async function pushWorktree(request: WorktreePushRequest) {
   });
 }
 
-/** Opens this machine's remote web client in the system browser, optionally at a deep link. */
-export async function openRemoteInBrowser(request: RemoteOpenInBrowserRequest = {}) {
-  await invokeCommand<void>("cmd_remote_open_in_browser", { request });
+/**
+ * Opens this machine's remote web client in the system browser, signed in through a one-time
+ * ticket. Rejects when the remote gateway is not serving on loopback.
+ */
+export async function openRemoteInBrowser() {
+  return invokeCommand<RemoteOpenInBrowserResult>("cmd_remote_open_in_browser");
 }
 
-/** Why a commit is attributed to the session it is attributed to. */
-export async function getAttributionWhy(request: { workspaceId: string; commitSha: string }) {
-  return invokeCommand<AttributionWhy>("cmd_attribution_why", { request });
+/** Why a commit in `repo` is attributed to the sessions it is attributed to. */
+export async function getAttributionWhy(request: { repo: string; sha: string }) {
+  return invokeCommand<AttributionWhy>("cmd_attribution_why", { repo: request.repo, sha: request.sha });
 }
 
-/** Replaces the native menu's dynamic entries. */
-export async function setMenuTable(entries: readonly MenuTableEntry[]) {
-  await invokeCommand<void>("cmd_menu_set_table", { entries });
-}
-
-/** Brings the main window forward, optionally focused on one session. */
-export async function revealWindow(request: { sessionRef?: string } = {}) {
-  await invokeCommand<void>("cmd_window_reveal", { request });
+/**
+ * Shows the hidden main window once startup painted meaningful content. Resolves `false` when
+ * the window was already shown (deadline, tray) or this is a secondary window.
+ */
+export async function revealWindow() {
+  return invokeCommand<boolean>("cmd_window_reveal");
 }
 
 export async function getTrayStatus() {
@@ -671,7 +697,7 @@ export async function getTrayStatus() {
 
 /** Registers the global hotkey; `null` unregisters it. */
 export async function setGlobalHotkey(accelerator: string | null) {
-  return invokeCommand<GlobalHotkeyResult>("cmd_global_hotkey_set", { accelerator });
+  return invokeCommand<HotkeyRegistrationStatus>("cmd_global_hotkey_set", { accelerator });
 }
 
 export async function getAgentHistoryIndexStatus() {

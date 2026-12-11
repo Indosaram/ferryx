@@ -349,7 +349,7 @@ fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, event: MenuEvent) {
 }
 
 fn toggle_main_window<R: Runtime>(app: &AppHandle<R>) {
-    let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
+    let Some(window) = app.get_window(MAIN_WINDOW_LABEL) else {
         return;
     };
     let shown = window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false);
@@ -387,7 +387,7 @@ pub fn main_window_revealed<R: Runtime>(app: &AppHandle<R>) -> bool {
 /// Shows, unminimizes and focuses the main window. Idempotent; returns whether the window
 /// exists.
 pub fn reveal_main_window<R: Runtime>(app: &AppHandle<R>) -> bool {
-    let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
+    let Some(window) = app.get_window(MAIN_WINDOW_LABEL) else {
         return false;
     };
     mark_main_window_revealed(app);

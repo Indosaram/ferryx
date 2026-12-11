@@ -320,6 +320,153 @@ pub fn install_agent_state_extension_if_enabled(setting: &AgentIntegration) -> b
     install_targets_if_enabled(setting, extension_dirs(), plugin_dirs(), &hooks, exe.as_deref())
 }
 
+/// The host-wide agent guard snapshot a pane's PreToolUse hook reads through
+/// `FERRYX_GUARD_SNAPSHOT`, kept in the Ferryx data directory.
+pub const AGENT_GUARD_SNAPSHOT_FILE_NAME: &str = "agent-guard-rules.json";
+
+/// `<data>/agent-guard-rules.json`.
+pub fn agent_guard_snapshot_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(AGENT_GUARD_SNAPSHOT_FILE_NAME)
+}
+
+/// What the daemon staged at boot for its panes' git guard and commit attribution. Each field
+/// is absent when that piece could not be staged; a pane then runs without it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitGuardStaging {
+    pub guard_snapshot_path: Option<PathBuf>,
+    pub git_hooks_dir: Option<PathBuf>,
+    pub git_shim_dir: Option<PathBuf>,
+    pub real_git_path: Option<PathBuf>,
+    pub attribution_bin: Option<PathBuf>,
+}
+
+impl GitGuardStaging {
+    /// The pane environment inputs these staged paths produce.
+    pub fn pane_env_inputs(&self, agent_integration_enabled: bool) -> crate::terminal::spawn_env::PaneEnvInputs {
+        crate::terminal::spawn_env::PaneEnvInputs {
+            agent_integration_enabled,
+            resolved_account_home: None,
+            guard_snapshot_path: self.guard_snapshot_path.clone(),
+            git_shim_dir: self.git_shim_dir.clone(),
+            real_git_path: self.real_git_path.clone(),
+            git_hooks_dir: self.git_hooks_dir.clone(),
+            attribution_bin: self.attribution_bin.clone(),
+        }
+    }
+}
+
+/// Installs the managed git hook wrappers into `<data>/git-hooks` and writes the initial guard
+/// snapshot when none exists, so a pane's hook always reads a valid, hashed snapshot. An
+/// existing snapshot is never replaced here: it carries the owner's rules and revision.
+/// Blocking: async callers use [`stage_git_guard`].
+fn stage_git_hooks_and_snapshot(data_dir: &Path, exe: Option<&Path>) -> GitGuardStaging {
+    let mut staged = GitGuardStaging::default();
+    if let Err(error) = std::fs::create_dir_all(data_dir) {
+        tracing::warn!(dir = %data_dir.display(), %error, "Cannot create the Ferryx data directory; skipping git guard staging");
+        return staged;
+    }
+    if let Some(exe) = exe {
+        let hooks = crate::daemon::git_hook_install::git_hooks_dir(data_dir);
+        match crate::daemon::git_hook_install::install_git_hooks(&hooks, exe) {
+            Ok(changed) => {
+                tracing::info!(dir = %hooks.display(), changed, "Staged Ferryx git hook wrappers");
+                staged.git_hooks_dir = Some(hooks);
+                staged.attribution_bin = Some(exe.to_path_buf());
+            }
+            Err(error) => tracing::warn!(dir = %hooks.display(), %error, "Failed to stage Ferryx git hook wrappers"),
+        }
+    }
+    let snapshot = agent_guard_snapshot_path(data_dir);
+    if snapshot.exists() {
+        staged.guard_snapshot_path = Some(snapshot);
+        return staged;
+    }
+    // Revision 1 with no custom rules: the locked baseline rules are merged in on every read.
+    match crate::ssh::helper_runtime::agent_guard_core::GuardRuleSnapshot::new(1, None, Vec::new())
+        .and_then(|initial| initial.write_atomic(&snapshot))
+    {
+        Ok(()) => staged.guard_snapshot_path = Some(snapshot),
+        Err(error) => tracing::warn!(path = %snapshot.display(), %error, "Failed to write the initial agent guard snapshot"),
+    }
+    staged
+}
+
+/// The daemon's boot staging of the git guard: hook wrappers, the `git` PATH shim, the initial
+/// guard snapshot, and a login-shell self-check that runs in the background and only reports.
+/// Skipped entirely while the agent integration is turned off.
+pub async fn stage_git_guard(setting: &AgentIntegration, data_dir: PathBuf, runtime_dir: PathBuf) -> GitGuardStaging {
+    if !setting.enabled() {
+        tracing::info!("Agent state integration is turned off; skipping the git guard staging");
+        return GitGuardStaging::default();
+    }
+    // A dev or QA daemon runs from a throwaway executable and runtime directory; naming them in
+    // the user's real data directory would leave every later pane's hooks pointing nowhere.
+    let production = crate::daemon::launchd::agent_management_supported_for(
+        crate::daemon::server::is_dev_runtime(),
+        isolated_runtime_from_env(),
+    );
+    if !production && std::env::var_os("FERRYX_DATA_DIR").is_none() {
+        tracing::info!("Isolated or dev daemon with the user's real data directory; skipping the git guard staging");
+        return GitGuardStaging::default();
+    }
+    let exe = std::env::current_exe().ok();
+    let hooks_data_dir = data_dir.clone();
+    let mut staged =
+        match crate::ipc::run_blocking(move || Ok(stage_git_hooks_and_snapshot(&hooks_data_dir, exe.as_deref()))).await {
+            Ok(staged) => staged,
+            Err(error) => {
+                tracing::warn!(error = %error.message, "Git hook staging did not finish");
+                GitGuardStaging::default()
+            }
+        };
+    match crate::daemon::git_shim_install::stage_git_shims(data_dir, runtime_dir).await {
+        Ok(shim_dir) => {
+            let path_var = std::env::var_os("PATH").unwrap_or_default();
+            let lookup_dir = shim_dir.clone();
+            staged.real_git_path = match crate::ipc::run_blocking(move || {
+                Ok(crate::daemon::git_shim_install::resolve_real_git(&path_var, &lookup_dir))
+            })
+            .await
+            {
+                Ok(real_git) => real_git,
+                Err(error) => {
+                    tracing::warn!(error = %error.message, "Could not resolve the real git behind the shim");
+                    None
+                }
+            };
+            staged.git_shim_dir = Some(shim_dir);
+        }
+        Err(error) => tracing::warn!(error = %error.message, "Failed to stage the Ferryx git shim"),
+    }
+    spawn_login_shell_path_check(staged.pane_env_inputs(true));
+    staged
+}
+
+/// Asks the user's login shell, in the background, whether `git` still resolves to the shim
+/// once its profiles ran. The answer is only reported: no profile is ever edited.
+fn spawn_login_shell_path_check(inputs: crate::terminal::spawn_env::PaneEnvInputs) {
+    use crate::daemon::git_shim_install::{check_login_shell_path_order, ShimPathStatus};
+    if inputs.git_shim_dir.is_none() {
+        return;
+    }
+    let shell = std::env::var_os("SHELL").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/bin/sh"));
+    let inherited: Vec<(String, String)> = std::env::vars().collect();
+    drop(tokio::spawn(async move {
+        match check_login_shell_path_order(shell, inherited, inputs).await {
+            ShimPathStatus::InOrder { .. } => tracing::debug!("Login shell resolves git to the Ferryx shim"),
+            ShimPathStatus::Reordered { expected, actual } => tracing::warn!(
+                expected = %expected.display(),
+                actual = %actual.display(),
+                "A login profile puts another git ahead of the Ferryx shim; the agent hook stays the guard"
+            ),
+            ShimPathStatus::NotFound => tracing::warn!("The login shell resolves no git at all"),
+            ShimPathStatus::Unavailable { reason } => {
+                tracing::info!(?reason, "The login shell git self-check could not run")
+            }
+        }
+    }));
+}
+
 /// Whether this runtime was started with a runtime-dir override, the mark of a QA or test fixture
 /// (the same signals `launchd::agent_management_supported` uses).
 fn isolated_runtime_from_env() -> bool {
@@ -793,6 +940,29 @@ mod tests {
 #[cfg(test)]
 mod p09_tests {
     use super::*;
+
+    #[test]
+    fn boot_staging_writes_hooks_and_an_initial_snapshot_but_never_replaces_one() {
+        use crate::ssh::helper_runtime::agent_guard_core::{read_snapshot, GuardRuleSnapshot};
+        let root = temp_root("git-guard");
+        let data = root.path().join("data");
+        let exe = root.path().join("bin").join("ferryx");
+        let staged = stage_git_hooks_and_snapshot(&data, Some(&exe));
+        let snapshot = agent_guard_snapshot_path(&data);
+        assert_eq!(staged.guard_snapshot_path.as_deref(), Some(snapshot.as_path()));
+        assert_eq!(staged.git_hooks_dir, Some(crate::daemon::git_hook_install::git_hooks_dir(&data)));
+        assert_eq!(staged.attribution_bin.as_deref(), Some(exe.as_path()));
+        let loaded = read_snapshot(&snapshot, 0);
+        assert_eq!((loaded.revision, loaded.policy_degraded), (Some(1), None));
+
+        GuardRuleSnapshot::new(7, None, Vec::new()).unwrap().write_atomic(&snapshot).unwrap();
+        let again = stage_git_hooks_and_snapshot(&data, None);
+        assert_eq!(read_snapshot(&snapshot, 0).revision, Some(7), "the owner's snapshot is kept");
+        assert_eq!((again.git_hooks_dir, again.attribution_bin), (None, None), "no exe, no hooks");
+        let inputs = staged.pane_env_inputs(true);
+        assert_eq!(inputs.guard_snapshot_path, Some(snapshot));
+        assert!(inputs.agent_integration_enabled);
+    }
 
     fn temp_root(tag: &str) -> tempfile::TempDir {
         tempfile::Builder::new()

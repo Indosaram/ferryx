@@ -8,7 +8,7 @@ use ferryx_lib::cli::{
     run_session_cli, AccountCliError, LaunchMode, SESSION_EXIT_INVALID_OR_UNAVAILABLE,
 };
 
-const USAGE: &str = "ferryx-cli <up [--key-stdin|--key-env] [--email <hint>] [--origin <url>] [--name <name>] [--no-service] [--json]|service <install|status|uninstall> [--json]|daemon crash-report [--ips <path>] [--dsym <dir>] [--out <dir>] [--json]|agents|supervisor goal <set|show|mode|approve|discard|accept-revision|reject-revision>|supervisor setup --owner <p> --project <name> --repo-identity <id> --host <id> --git-common-dir <dir>|mcp|hub migrate --from-omo <db>|account <enroll|login>|cloud <create|list|stop|resume|delete|socket|exec|reconcile>|vault <mcp|list|add|edit|rm|reveal|request|exec|http|leases|revoke|policy|audit|import|devices|status|whoami>|pair|remote|session <list|send --id <sessionId> <text>> [--json]|direct-trust|browser|file cp <src> <dst> [--json]|exec --host <id> -- <cmd...>|tunnel --host <id> -L <local:remote_host:remote_port>|theme <show|set|clear|guide>|mail import-maho [--from <dir>]|api <list|describe <command>>|--daemon>";
+const USAGE: &str = "ferryx-cli <up [--key-stdin|--key-env] [--email <hint>] [--origin <url>] [--name <name>] [--no-service] [--json]|service <install|status|uninstall> [--json]|daemon crash-report [--ips <path>] [--dsym <dir>] [--out <dir>] [--json]|agents|supervisor goal <set|show|mode|approve|discard|accept-revision|reject-revision>|supervisor setup --owner <p> --project <name> --repo-identity <id> --host <id> --git-common-dir <dir>|mcp|hub migrate --from-omo <db>|account <enroll|login>|cloud <create|list|stop|resume|delete|socket|exec|reconcile>|vault <mcp|list|add|edit|rm|reveal|request|exec|http|leases|revoke|policy|audit|import|devices|status|whoami>|pair|remote|session <list|send --id <sessionId> <text>> [--json]|direct-trust|browser|file cp <src> <dst> [--json]|exec --host <id> -- <cmd...>|tunnel --host <id> -L <local:remote_host:remote_port>|theme <show|set|clear|guide>|mail import-maho [--from <dir>]|api <list|describe <command>>|ask \"<question>\" [--option <text>] [--no-wait] [--json]|ask --secret <name> [--reason <text>] [--raw]|why <sha> [--repo <path>] [--json]|run --window <heavy|quiet> [--timeout <secs>] -- <cmd...>|--daemon>";
 
 fn main() -> std::process::ExitCode {
     // The daemon, the hub runtime and every relay command run from this binary; install the
@@ -41,6 +41,10 @@ fn main() -> std::process::ExitCode {
     if args.get(1).is_some_and(|arg| arg == "rd-bridge") {
         std::process::exit(ferryx_lib::cli::run_rd_bridge_cli());
     }
+    // Internal, like `agent-hook`: the managed git hooks call it and it is never a CLI group.
+    if args.get(1).is_some_and(|arg| arg == ferryx_lib::cli::why::COMMIT_OWNER_SUBCOMMAND) {
+        std::process::exit(ferryx_lib::cli::why::run_commit_owner_cli(&args));
+    }
     // `ferryx-cli <host> <group> ...`: the paired host may lead, and a group that cannot
     // reach one is refused here instead of running against this machine under a host name.
     let args = match ferryx_lib::cli::host_ref::apply_host_prefix(&args) {
@@ -62,6 +66,15 @@ fn main() -> std::process::ExitCode {
     let group = args.get(1).map(String::as_str).filter(|arg| CLI_GROUPS.contains(arg));
     if group == Some("api") {
         std::process::exit(run_api_cli(&args));
+    }
+    if group == Some("ask") {
+        std::process::exit(ferryx_lib::cli::ask::run_ask_cli(&args));
+    }
+    if group == Some(ferryx_lib::cli::why::WHY_SUBCOMMAND) {
+        std::process::exit(ferryx_lib::cli::why::run_why_cli(&args));
+    }
+    if group == Some(ferryx_lib::cli::run_window::RUN_SUBCOMMAND) {
+        std::process::exit(ferryx_lib::cli::run_window::run_window_cli(&args));
     }
     if group == Some("theme") {
         std::process::exit(ferryx_lib::cli::theme::run_theme_cli(&args));

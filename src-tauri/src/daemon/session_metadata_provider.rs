@@ -5,7 +5,9 @@ use crate::daemon::{
 };
 use crate::remote::companion_state::{CompanionState, CompanionStateStore, FileEditStamp};
 use crate::remote::machine_protocol::{RemoteTerminalTarget, Session};
-use std::sync::Arc;
+use crate::worktree::turn_snapshots::{TurnBoundaryKind, TurnSnapshotRecorder};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
 
 /// Most file edits the companion state keeps per session; the oldest stamps fall off first.
 pub(crate) const MAX_SESSION_FILE_EDITS: usize = 500;
@@ -108,7 +110,50 @@ pub(crate) fn strip_path_for_legacy_peer(mut report: AgentStateReport) -> AgentS
     report
 }
 
+/// This daemon's PTY turn snapshots, fed by [`DaemonSessionService::record_turn_boundary`].
+pub(crate) fn turn_snapshot_recorder() -> &'static TurnSnapshotRecorder {
+    static RECORDER: LazyLock<TurnSnapshotRecorder> = LazyLock::new(TurnSnapshotRecorder::default);
+    &RECORDER
+}
+
+/// Whether each pane is inside an agent turn, by the hook states it last reported.
+static IN_TURN: LazyLock<parking_lot::Mutex<HashMap<String, bool>>> =
+    LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
+
+/// The turn edge one hook state marks for `session_id`. A hook reports `working` for its
+/// `UserPromptSubmit` and again for every tool event of the same turn, so only the first
+/// `working` or `blocked` after `idle` starts a turn, and only the `idle` of its `Stop` that
+/// follows ends it. Updates the pane's turn state.
+pub(crate) fn turn_edge(session_id: &str, state: &str) -> Option<TurnBoundaryKind> {
+    let in_turn = match state {
+        "working" | "blocked" => true,
+        "idle" => false,
+        _ => return None,
+    };
+    let previous = IN_TURN.lock().insert(session_id.to_owned(), in_turn).unwrap_or(false);
+    match (previous, in_turn) {
+        (false, true) => Some(TurnBoundaryKind::Start),
+        (true, false) => Some(TurnBoundaryKind::End),
+        _ => None,
+    }
+}
+
 impl DaemonSessionService {
+    /// Snapshots the pane's working tree at the turn edge an admitted hook state marks (see
+    /// [`turn_edge`]). A pane this daemon does not own, or a checkout that cannot be snapshotted,
+    /// records nothing; the snapshot runs git on the blocking pool.
+    pub(crate) async fn record_turn_boundary(&self, session_id: &str, state: &str) {
+        let Some(kind) = turn_edge(session_id, state) else {
+            return;
+        };
+        let Some(cwd) = self.session_metadata.read().get(session_id).map(|meta| meta.cwd.clone()) else {
+            return;
+        };
+        if let Err(error) = turn_snapshot_recorder().on_turn_boundary(session_id, &cwd, kind).await {
+            tracing::debug!(session_id, ?kind, %error, "Turn snapshot failed");
+        }
+    }
+
     /// Local authenticated IPC only: no HTTP metadata mutation surface exists.
     pub async fn validate_machine_agent_report(
         self: &Arc<Self>,
@@ -390,6 +435,18 @@ impl DaemonSessionService {
 #[cfg(test)]
 mod tests {
     use crate::terminal::resume_cwd::machine_admits_agent;
+
+    #[test]
+    fn only_the_first_working_after_idle_starts_a_turn_and_the_next_idle_ends_it() {
+        use super::turn_edge;
+        use crate::worktree::turn_snapshots::TurnBoundaryKind::{End, Start};
+        let pane = "turn-edge-pane";
+        let edges: Vec<_> = ["idle", "working", "working", "blocked", "working", "idle", "idle", "done", "blocked"]
+            .into_iter()
+            .map(|state| turn_edge(pane, state))
+            .collect();
+        assert_eq!(edges, [None, Some(Start), None, None, None, Some(End), None, None, Some(Start)]);
+    }
 
     /// A path a pre-upgrade peer would reject must not reach it.
     ///

@@ -1,0 +1,341 @@
+// The phone's confirmation sheet for git writes on the paired computer. It only ever travels the
+// paired end-to-end channel (`remoteFetchE2E`), addresses the worktree by `workspaceId` + slug
+// (never a path), and shares the desktop's request-id, HEAD-fence and held-outcome rules.
+import { useCallback, useMemo, useState } from "react";
+
+import {
+  buildWriteConfirmation,
+  confirmBlocker,
+  GIT_ACTION_LABEL,
+  GIT_HEAD_MOVED,
+  GitWriteOutcomeView,
+  GitWritePhaseNotice,
+  GitWriteSummary,
+  isIrreversibleAction,
+  isWriteAction,
+  useGitWriteAttempt,
+  writeRepoId,
+  type GitHeadState,
+  type GitHubPrWriteReceipt,
+  type GitLandingAction,
+  type GitWriteOutcome,
+  type GitWriteReceipt,
+  type LandResult,
+  type WriteConfirmation,
+} from "../components/GitLandingConfirmModal";
+import { Sheet, SheetContent, SheetDescription, SheetTitle } from "../components/ui/sheet";
+import { OPERATION_OUTCOME_UNKNOWN } from "../lib/canonicalOutcome";
+import { cn } from "../lib/cn";
+import type { StructuredIpcError } from "../lib/types";
+import { E2E_CHANNEL_REQUIRED, relayE2EFor, remoteFetchE2E } from "./relayE2E";
+
+/** The host routes; each is E2E-only on the relay (`E2E_ONLY_ROUTES`). */
+export const REMOTE_GIT_WRITE_PATH: Record<GitLandingAction, string> = {
+  commit: "/api/v1/worktrees/commit",
+  push: "/api/v1/worktrees/push",
+  land: "/api/v1/worktrees/land",
+  prCreate: "/api/v1/github/pr/create",
+  prMergeSquash: "/api/v1/github/pr/merge",
+};
+
+export interface RemoteGitWriteInput {
+  readonly action: GitLandingAction;
+  readonly workspaceId: string;
+  readonly slug: string;
+  readonly requestId: string;
+  readonly head: GitHeadState & { readonly branch: string };
+  readonly commitMessage: string;
+  readonly title: string;
+  readonly body: string;
+  readonly confirmation: WriteConfirmation | null;
+  readonly approvalReceiptId: string | null;
+}
+
+/** The JSON body one write sends: ids, the fence and the confirmation; never a filesystem path. */
+export function remoteGitWriteBody(input: RemoteGitWriteInput): Record<string, unknown> {
+  const target = { workspaceId: input.workspaceId, slug: input.slug };
+  const fence = { requestId: input.requestId, expectedHead: input.head.head, expectedBranch: input.head.branch };
+  const approval = input.approvalReceiptId ? { approvalReceiptId: input.approvalReceiptId } : {};
+  switch (input.action) {
+    case "commit":
+      return { ...target, ...fence, message: input.commitMessage };
+    case "push":
+      return { ...target, ...fence };
+    case "prCreate":
+      return { ...target, title: input.title.trim(), body: input.body, confirmation: input.confirmation, ...approval };
+    case "prMergeSquash":
+    case "land":
+      return { ...target, confirmation: input.confirmation, ...approval };
+  }
+}
+
+function structured(code: string, message: string): StructuredIpcError {
+  return { code, message, details: {} };
+}
+
+function errorFromBody(data: unknown, status: number): StructuredIpcError {
+  if (data && typeof data === "object") {
+    const record = data as { code?: unknown; message?: unknown; error?: { code?: unknown; message?: unknown } };
+    const source = typeof record.code === "string" ? record : record.error && typeof record.error === "object" ? record.error : null;
+    if (source && typeof source.code === "string") {
+      return structured(source.code, typeof source.message === "string" ? source.message : source.code);
+    }
+  }
+  // A gateway that dropped the computer's reply cannot say whether the write ran.
+  if (status === 502 || status === 504) {
+    return structured(OPERATION_OUTCOME_UNKNOWN, "The computer's reply was lost; the write may have happened.");
+  }
+  return structured(`HTTP_${status}`, `The computer refused the write (HTTP ${status}).`);
+}
+
+function outcomeFromReceipt(action: "commit" | "push", receipt: GitWriteReceipt): GitWriteOutcome {
+  if (receipt.status === "unknown") throw structured(OPERATION_OUTCOME_UNKNOWN, "The outcome of this write is unknown.");
+  if (receipt.status === "rejected") {
+    throw action === "push"
+      ? structured("GIT_PUSH_REJECTED", "The remote rejected the push.")
+      : structured(GIT_HEAD_MOVED, "HEAD moved since the write was confirmed.");
+  }
+  if (action === "commit") {
+    return { kind: "commit", requestId: receipt.requestId, branch: receipt.branch, sha: receipt.resultingHead ?? "" };
+  }
+  const remote = receipt.remoteRef?.split(":")[0] ?? "";
+  return { kind: "push", requestId: receipt.requestId, remote, branch: receipt.branch, setUpstream: false };
+}
+
+/**
+ * Sends one write over the paired channel. No channel: refused before anything is sent. Once the
+ * request may have left, a transport failure is an unknown outcome, never a retryable error.
+ */
+export async function sendRemoteGitWrite(baseUrl: string, token: string, input: RemoteGitWriteInput): Promise<GitWriteOutcome> {
+  if (!relayE2EFor(baseUrl)) {
+    throw structured(E2E_CHANNEL_REQUIRED, "Git writes are only sent over the paired end-to-end channel.");
+  }
+  let response: Response;
+  try {
+    response = await remoteFetchE2E(baseUrl, REMOTE_GIT_WRITE_PATH[input.action], {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(remoteGitWriteBody(input)),
+    });
+  } catch {
+    throw structured(OPERATION_OUTCOME_UNKNOWN, "The connection dropped while the write was sent; it may have happened.");
+  }
+  let data: unknown = null;
+  try {
+    data = await response.json();
+  } catch {
+    data = null;
+  }
+  if (!response.ok) throw errorFromBody(data, response.status);
+  if (data === null) throw structured(OPERATION_OUTCOME_UNKNOWN, "The computer answered without a receipt.");
+  switch (input.action) {
+    case "commit":
+    case "push":
+      return outcomeFromReceipt(input.action, data as GitWriteReceipt);
+    case "prCreate":
+    case "prMergeSquash":
+      return { kind: "pr", receipt: data as GitHubPrWriteReceipt };
+    case "land":
+      return { kind: "land", requestId: input.requestId, result: data as LandResult };
+  }
+}
+
+export interface RemoteGitConfirmSheetProps {
+  /** The paired computer's transport base; it must have a registered end-to-end channel. */
+  baseUrl: string;
+  token: string;
+  workspaceId: string;
+  slug: string;
+  action: GitLandingAction;
+  /** HEAD and branch as the phone last read them. */
+  head: GitHeadState;
+  baseBranch?: string;
+  commitMessage?: string;
+  prNumber?: number | null;
+  /** The owner approval of this exact confirmation that a phone PR write, merge or Land needs. */
+  approvalReceiptId?: string | null;
+  /** Re-reads HEAD and branch on the computer. */
+  refreshGitState: () => Promise<GitHeadState>;
+  onClose: () => void;
+  onCompleted?: (outcome: GitWriteOutcome) => void;
+}
+
+const INPUT_CLASS =
+  "min-h-11 w-full rounded-md border border-input bg-transparent px-3 text-sm outline-none placeholder:text-muted-foreground focus-visible:ring-1 focus-visible:ring-ring";
+
+export function RemoteGitConfirmSheet({
+  baseUrl,
+  token,
+  workspaceId,
+  slug,
+  action,
+  head: initialHead,
+  baseBranch: initialBase = "main",
+  commitMessage = "",
+  prNumber: initialPrNumber = null,
+  approvalReceiptId = null,
+  refreshGitState,
+  onClose,
+  onCompleted,
+}: RemoteGitConfirmSheetProps) {
+  const [head, setHead] = useState<GitHeadState>(initialHead);
+  const [refreshing, setRefreshing] = useState(false);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
+  const [baseBranch, setBaseBranch] = useState(initialBase);
+  const [title, setTitle] = useState("");
+  const [body, setBody] = useState("");
+  const [prNumberText, setPrNumberText] = useState(initialPrNumber ? String(initialPrNumber) : "");
+  const prNumber = /^\d+$/.test(prNumberText.trim()) ? Number(prNumberText.trim()) : null;
+  const e2eReady = relayE2EFor(baseUrl) !== null;
+
+  const refresh = useCallback(async () => {
+    setRefreshing(true);
+    try {
+      setHead(await refreshGitState());
+      setRefreshError(null);
+    } catch (error) {
+      setRefreshError(error instanceof Error ? error.message : "The git state could not be read.");
+    } finally {
+      setRefreshing(false);
+    }
+  }, [refreshGitState]);
+
+  const key = JSON.stringify([
+    action,
+    head.head,
+    head.branch,
+    isWriteAction(action) ? baseBranch.trim() : null,
+    action === "prMergeSquash" ? prNumber : null,
+    action === "prCreate" ? [title, body] : null,
+    action === "commit" ? commitMessage : null,
+  ]);
+  const { requestId, phase, submit, canSubmit } = useGitWriteAttempt(key);
+  const blocker = e2eReady
+    ? confirmBlocker({ action, head, slug, baseBranch, prNumber, title, message: commitMessage })
+    : "Git writes need the paired end-to-end channel.";
+
+  const confirmation = useMemo<WriteConfirmation | null>(() => {
+    if (!isWriteAction(action) || !head.branch || blocker) return null;
+    return buildWriteConfirmation({
+      repoId: writeRepoId(workspaceId, slug),
+      headBranch: head.branch,
+      baseBranch: baseBranch.trim(),
+      expectedHeadSha: head.head,
+      action,
+      requestId,
+      prNumber: action === "prMergeSquash" ? prNumber : null,
+    });
+  }, [action, baseBranch, blocker, head, prNumber, requestId, slug, workspaceId]);
+
+  const confirm = () => {
+    const branch = head.branch;
+    if (blocker || !canSubmit || !branch) return;
+    void submit(
+      (id) =>
+        sendRemoteGitWrite(baseUrl, token, {
+          action,
+          workspaceId,
+          slug,
+          requestId: id,
+          head: { head: head.head, branch },
+          commitMessage,
+          title,
+          body,
+          confirmation,
+          approvalReceiptId,
+        }),
+      refresh,
+    ).then((outcome) => {
+      if (outcome) onCompleted?.(outcome);
+    });
+  };
+
+  const label = GIT_ACTION_LABEL[action];
+  const submitting = phase.kind === "submitting";
+  return (
+    <Sheet open onOpenChange={(open) => (!open && !submitting ? onClose() : undefined)}>
+      <SheetContent data-testid="remote-git-confirm" data-action={action}>
+        <SheetTitle className="text-base">{label}</SheetTitle>
+        <SheetDescription className="text-sm">
+          {isIrreversibleAction(action)
+            ? "This rewrites the base branch on the remote and cannot be undone from here."
+            : "This runs once on your computer, only at the head shown here."}
+        </SheetDescription>
+
+        {!e2eReady ? (
+          <div role="alert" data-testid="remote-git-e2e-required" data-error-code={E2E_CHANNEL_REQUIRED} className="rounded-md border border-status-warning/50 bg-status-warning/10 px-3 py-2 text-sm text-status-warning">
+            Git writes are only sent over the paired end-to-end channel. Reconnect to your computer and try again.
+          </div>
+        ) : null}
+
+        <GitWriteSummary
+          action={action}
+          head={head}
+          baseBranch={isWriteAction(action) ? baseBranch.trim() : null}
+          requestId={requestId}
+          confirmation={confirmation}
+          touch
+        />
+
+        {action === "commit" ? (
+          <div className="rounded-md border border-border px-3 py-2 font-mono text-sm whitespace-pre-wrap break-words">{commitMessage}</div>
+        ) : null}
+        {isWriteAction(action) ? (
+          <label className="flex flex-col gap-1 text-sm text-muted-foreground">
+            Base branch
+            <input aria-label="Base branch" value={baseBranch} disabled={submitting} onChange={(event) => setBaseBranch(event.target.value)} className={INPUT_CLASS} />
+          </label>
+        ) : null}
+        {action === "prCreate" ? (
+          <>
+            <label className="flex flex-col gap-1 text-sm text-muted-foreground">
+              Title
+              <input aria-label="Pull request title" value={title} disabled={submitting} onChange={(event) => setTitle(event.target.value)} className={INPUT_CLASS} />
+            </label>
+            <label className="flex flex-col gap-1 text-sm text-muted-foreground">
+              Description
+              <textarea
+                aria-label="Pull request description"
+                value={body}
+                rows={3}
+                disabled={submitting}
+                onChange={(event) => setBody(event.target.value)}
+                className="w-full resize-y rounded-md border border-input bg-transparent px-3 py-2 text-sm outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              />
+            </label>
+          </>
+        ) : null}
+        {action === "prMergeSquash" ? (
+          <label className="flex flex-col gap-1 text-sm text-muted-foreground">
+            Pull request number
+            <input aria-label="Pull request number" inputMode="numeric" value={prNumberText} disabled={submitting} onChange={(event) => setPrNumberText(event.target.value)} className={INPUT_CLASS} />
+          </label>
+        ) : null}
+
+        {refreshError ? <p role="alert" className="text-sm text-destructive">{refreshError}</p> : null}
+        <GitWritePhaseNotice phase={phase} refreshing={refreshing} onRefresh={() => void refresh()} />
+        {phase.kind === "done" ? <GitWriteOutcomeView outcome={phase.outcome} /> : null}
+        {blocker && e2eReady ? <p data-testid="git-write-blocker" className="text-sm text-muted-foreground">{blocker}</p> : null}
+
+        <div className="mt-auto flex flex-col gap-2">
+          {phase.kind === "done" ? null : (
+            <button
+              type="button"
+              onClick={confirm}
+              disabled={Boolean(blocker) || !canSubmit}
+              className={cn(
+                "min-h-11 rounded-md px-4 text-sm font-medium disabled:pointer-events-none disabled:opacity-50",
+                isIrreversibleAction(action) ? "bg-destructive text-destructive-foreground" : "bg-primary text-primary-foreground",
+              )}
+            >
+              {submitting ? "Working..." : phase.kind === "retryable" ? `Retry ${label.toLowerCase()}` : `Confirm ${label.toLowerCase()}`}
+            </button>
+          )}
+          <button type="button" onClick={onClose} disabled={submitting} className="min-h-11 rounded-md border border-border px-4 text-sm disabled:pointer-events-none disabled:opacity-50">
+            {phase.kind === "done" ? "Close" : "Cancel"}
+          </button>
+        </div>
+      </SheetContent>
+    </Sheet>
+  );
+}

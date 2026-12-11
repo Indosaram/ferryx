@@ -70,21 +70,40 @@ async function boot() {
     const stopNativeShortcutTablePush = installNativeShortcutTablePush();
     import.meta.hot?.dispose(stopNativeShortcutTablePush);
     const { bootstrapPairedHostInventory } = await import("./lib/pairedHostInventory");
-    void bootstrapPairedHostInventory();
     const { bootstrapPairedHostReachability } = await import("./lib/pairedHostReachability");
-    void bootstrapPairedHostReachability();
     const { bootstrapPairedHostPlatforms } = await import("./lib/pairedHostPlatform");
-    void bootstrapPairedHostPlatforms();
     const { bootstrapPairedHostRoute } = await import("./lib/pairedHostRoute");
-    void bootstrapPairedHostRoute();
-    // Tailscale discovery publishes the app-global SSH host inventory; only the primary window
-    // runs it so a secondary window ("ws-<id>") does not race it.
     const { isPrimaryWindow } = await import("./lib/windowIdentity");
-    if (isPrimaryWindow()) {
-      const { startTailscaleDiscovery } = await import("./lib/tailscaleDiscovery");
-      const stopDiscovery = startTailscaleDiscovery();
-      import.meta.hot?.dispose(stopDiscovery);
+    const { startTailscaleDiscovery } = await import("./lib/tailscaleDiscovery");
+    // Paired-host probes and Tailscale discovery are secondary: they wait until the window has
+    // painted its first meaningful content (or settled on an empty project or a boot error), so
+    // they never compete with the session restore that decides when the window is revealed.
+    const { getStartupSettledSnapshot, subscribeStartupSettled } = await import("./state/startupSettled");
+    let stopDiscovery: (() => void) | null = null;
+    const runSecondaryBootstraps = () => {
+      void bootstrapPairedHostInventory();
+      void bootstrapPairedHostReachability();
+      void bootstrapPairedHostPlatforms();
+      void bootstrapPairedHostRoute();
+      // Tailscale discovery publishes the app-global SSH host inventory; only the primary window
+      // runs it so a secondary window ("ws-<id>") does not race it.
+      if (isPrimaryWindow()) stopDiscovery = startTailscaleDiscovery();
+    };
+    let unsubscribeSettled: (() => void) | null = null;
+    if (getStartupSettledSnapshot().settled) {
+      runSecondaryBootstraps();
+    } else {
+      unsubscribeSettled = subscribeStartupSettled(() => {
+        if (!getStartupSettledSnapshot().settled) return;
+        unsubscribeSettled?.();
+        unsubscribeSettled = null;
+        runSecondaryBootstraps();
+      });
     }
+    import.meta.hot?.dispose(() => {
+      unsubscribeSettled?.();
+      stopDiscovery?.();
+    });
     const { installDesktopLaneLifecycleTransport } = await import("./lib/desktopLaneLifecycle");
     installDesktopLaneLifecycleTransport();
     const { default: App } = await import("./App");

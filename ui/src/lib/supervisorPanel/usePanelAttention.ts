@@ -8,7 +8,6 @@ import { useSessionStatusSnapshot } from "../sessionStatusStore";
 import type { FleetSession, PanelEvent, PanelSnapshot, SessionRef, UndoHandle } from "./contract";
 import {
   commitReorder,
-  EMPTY_HOLD_ORDER,
   freezeListMembership,
   orderedKeys,
   reconcileHoldOrder,

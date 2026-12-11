@@ -16,6 +16,12 @@ fn main() {
     if std::env::args_os().nth(1).is_some_and(|arg| arg == ferryx_lib::cli::agent_hook::AGENT_HOOK_SUBCOMMAND) {
         std::process::exit(ferryx_lib::cli::agent_hook::run(std::env::args_os().skip(2)));
     }
+    // Internal, like `agent-hook`: the managed git hooks ask it for the commit owner on every
+    // commit, so it runs before any other setup.
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == ferryx_lib::cli::why::COMMIT_OWNER_SUBCOMMAND) {
+        let args: Vec<String> = std::env::args().collect();
+        std::process::exit(ferryx_lib::cli::why::run_commit_owner_cli(&args));
+    }
     // Both launch modes need this before anything opens a file: launchd gives an app a soft
     // descriptor limit of 256, and a terminal daemon spends roughly three descriptors per live
     // session, so the inherited default is exhausted after a few dozen sessions and the next
@@ -25,6 +31,15 @@ fn main() {
         std::process::exit(code);
     }
     let args: Vec<String> = std::env::args().collect();
+    // The pane commands answer exactly as `ferryx-cli` does: same parsers, same exit codes.
+    match args.get(1).map(String::as_str) {
+        Some("ask") => std::process::exit(ferryx_lib::cli::ask::run_ask_cli(&args)),
+        Some(ferryx_lib::cli::why::WHY_SUBCOMMAND) => std::process::exit(ferryx_lib::cli::why::run_why_cli(&args)),
+        Some(ferryx_lib::cli::run_window::RUN_SUBCOMMAND) => {
+            std::process::exit(ferryx_lib::cli::run_window::run_window_cli(&args))
+        }
+        _ => {}
+    }
     // The remote desktop host used to be its own binary, which meant its own
     // code signature and so its own Screen Recording grant on macOS. It runs
     // here instead, so exactly one signed image ever asks for capture.

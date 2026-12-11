@@ -13,7 +13,8 @@
         "acceptFirstMouse": true,
         "hiddenTitle": false,
         "titleBarStyle": "Visible",
-        "transparent": false
+        "transparent": false,
+        "visible": false
       }
     ]
   }

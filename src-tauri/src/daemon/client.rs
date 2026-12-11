@@ -815,7 +815,25 @@ fn request_is_retry_safe(req: &DaemonRequest) -> bool {
             | DaemonRequest::ReferenceChatIdentity
             // Readiness never mutates and answers the same either side of a handover gap.
             | DaemonRequest::VaultStatusV1
-    )
+    ) || team_machine_kind(req).is_some_and(TeamMachineRequestKind::is_retry_safe)
+}
+
+/// The frozen team-machine contract of `req`, or `None` for every other request.
+fn team_machine_kind(req: &DaemonRequest) -> Option<TeamMachineRequestKind> {
+    Some(match req {
+        DaemonRequest::AgentGuardRulesGet { .. } => TeamMachineRequestKind::AgentGuardRulesGet,
+        DaemonRequest::AgentGuardRulesSet { .. } => TeamMachineRequestKind::AgentGuardRulesSet,
+        DaemonRequest::CommitOwnerResolve { .. } => TeamMachineRequestKind::CommitOwnerResolve,
+        DaemonRequest::HistorySearchCrossProvider { .. } => TeamMachineRequestKind::HistorySearchCrossProvider,
+        DaemonRequest::WorkloadWindowAcquire { .. } => TeamMachineRequestKind::WorkloadWindowAcquire,
+        DaemonRequest::WorkloadWindowRelease { .. } => TeamMachineRequestKind::WorkloadWindowRelease,
+        DaemonRequest::AccountProfilesList { .. } => TeamMachineRequestKind::AccountProfilesList,
+        DaemonRequest::AccountProfilesUpsert { .. } => TeamMachineRequestKind::AccountProfilesUpsert,
+        DaemonRequest::AccountProfilesDelete { .. } => TeamMachineRequestKind::AccountProfilesDelete,
+        DaemonRequest::AccountProfilesSetChain { .. } => TeamMachineRequestKind::AccountProfilesSetChain,
+        DaemonRequest::TerminalInputAckSnapshot { .. } => TeamMachineRequestKind::TerminalInputAckSnapshot,
+        _ => return None,
+    })
 }
 
 fn request_type_name(req: &DaemonRequest) -> &'static str {
@@ -990,6 +1008,17 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::ReferenceChat { .. } => "referenceChat",
         DaemonRequest::Browser { .. } => "browser",
         DaemonRequest::HostCapabilities { .. } => "hostCapabilities",
+        DaemonRequest::AgentGuardRulesGet { .. } => "agentGuardRulesGet",
+        DaemonRequest::AgentGuardRulesSet { .. } => "agentGuardRulesSet",
+        DaemonRequest::CommitOwnerResolve { .. } => "commitOwnerResolve",
+        DaemonRequest::HistorySearchCrossProvider { .. } => "historySearchCrossProvider",
+        DaemonRequest::WorkloadWindowAcquire { .. } => "workloadWindowAcquire",
+        DaemonRequest::WorkloadWindowRelease { .. } => "workloadWindowRelease",
+        DaemonRequest::AccountProfilesList { .. } => "accountProfilesList",
+        DaemonRequest::AccountProfilesUpsert { .. } => "accountProfilesUpsert",
+        DaemonRequest::AccountProfilesDelete { .. } => "accountProfilesDelete",
+        DaemonRequest::AccountProfilesSetChain { .. } => "accountProfilesSetChain",
+        DaemonRequest::TerminalInputAckSnapshot { .. } => "terminalInputAckSnapshot",
     }
 }
 
@@ -1103,6 +1132,71 @@ mod team_machine_request_kind_tests {
         types.sort_unstable();
         types.dedup();
         assert_eq!(types.len(), TeamMachineRequestKind::ALL.len(), "wire types are distinct");
+    }
+
+    #[test]
+    fn every_kind_names_the_wire_tag_its_request_serializes_with() {
+        use crate::daemon::protocol::*;
+        use crate::daemon::protocol::DaemonRequest as R;
+        let requests = [
+            R::AgentGuardRulesGet { request: AgentGuardRulesGetReq { request_id: "r".into(), session_id: None } },
+            R::AgentGuardRulesSet {
+                request: AgentGuardRulesSetReq { request_id: "r".into(), rules: Vec::new(), expected_revision: None },
+            },
+            R::CommitOwnerResolve {
+                request: CommitOwnerResolveReq { request_id: "r".into(), repo_id: "ws".into(), commit_sha: "abc".into() },
+            },
+            R::HistorySearchCrossProvider {
+                request: HistorySearchCrossProviderReq {
+                    request_id: "r".into(),
+                    query: "q".into(),
+                    providers: Vec::new(),
+                    limit: 1,
+                    cursor: None,
+                },
+            },
+            R::WorkloadWindowAcquire {
+                request: WorkloadWindowAcquireReq { request_id: "r".into(), workload: "heavy".into(), weight: 1, ttl_ms: 1 },
+            },
+            R::WorkloadWindowRelease {
+                request: WorkloadWindowReleaseReq { request_id: "r".into(), window_id: "w".into() },
+            },
+            R::AccountProfilesList { request: AccountProfilesListReq { request_id: "r".into(), provider: None } },
+            R::AccountProfilesUpsert {
+                request: AccountProfilesUpsertReq {
+                    request_id: "r".into(),
+                    profile: AccountProfile {
+                        id: "a".into(),
+                        provider: "claude".into(),
+                        label: "A".into(),
+                        email_hint: None,
+                    },
+                },
+            },
+            R::AccountProfilesDelete { request: AccountProfilesDeleteReq { request_id: "r".into(), profile_id: "a".into() } },
+            R::AccountProfilesSetChain {
+                request: AccountProfilesSetChainReq { request_id: "r".into(), provider: "claude".into(), chain: Vec::new() },
+            },
+            R::TerminalInputAckSnapshot {
+                key: crate::remote::input_ack::InputStreamKey {
+                    client_instance_id: "c".into(),
+                    backend_session_id: "s".into(),
+                    pty_incarnation: "i".into(),
+                    input_epoch: 1,
+                },
+            },
+        ];
+        assert_eq!(requests.len(), TeamMachineRequestKind::ALL.len());
+        for request in &requests {
+            let kind = super::team_machine_kind(request).expect("team-machine request");
+            let wire = serde_json::to_value(request).unwrap();
+            assert_eq!(wire["type"], kind.wire_type(), "{kind:?}");
+            assert_eq!(super::request_type_name(request), kind.wire_type());
+            assert_eq!(super::request_is_retry_safe(request), kind.is_retry_safe(), "{kind:?}");
+            let decoded: DaemonRequest = serde_json::from_value(wire).unwrap();
+            assert_eq!(super::team_machine_kind(&decoded), Some(kind));
+        }
+        assert_eq!(super::team_machine_kind(&R::Ping), None);
     }
 }
 
@@ -3885,6 +3979,56 @@ impl DaemonClient {
             DaemonRequest::LaneLifecycle { operation, body },
         )
         .await
+    }
+
+    /// One team-machine request on a connection that first confirms the daemon advertises
+    /// `kind`'s capability. An older daemon is reported as `DAEMON_UPGRADE_REQUIRED` and never
+    /// receives a variant it cannot parse.
+    async fn team_machine_request(
+        &self,
+        kind: TeamMachineRequestKind,
+        request: DaemonRequest,
+    ) -> Result<DaemonResponse, IpcError> {
+        self.negotiated_optional_request(kind.capability(), request).await?.ok_or_else(|| {
+            IpcError::new(
+                IpcErrorCode::DaemonUpgradeRequired,
+                format!("The running Ferryx daemon predates {}; it works after the daemon restarts", kind.wire_type()),
+            )
+        })
+    }
+
+    /// Takes or renews a workload window lease (`ferryx run --window`).
+    pub async fn workload_window_acquire(
+        &self,
+        request: crate::daemon::protocol::WorkloadWindowAcquireReq,
+    ) -> Result<crate::daemon::protocol::WorkloadWindowResp, IpcError> {
+        match self
+            .team_machine_request(
+                TeamMachineRequestKind::WorkloadWindowAcquire,
+                DaemonRequest::WorkloadWindowAcquire { request },
+            )
+            .await?
+        {
+            DaemonResponse::WorkloadWindowOk { response } => Ok(response),
+            response => Err(tunnel_response_error(response)),
+        }
+    }
+
+    /// Gives a workload window lease back.
+    pub async fn workload_window_release(
+        &self,
+        request: crate::daemon::protocol::WorkloadWindowReleaseReq,
+    ) -> Result<crate::daemon::protocol::WorkloadWindowResp, IpcError> {
+        match self
+            .team_machine_request(
+                TeamMachineRequestKind::WorkloadWindowRelease,
+                DaemonRequest::WorkloadWindowRelease { request },
+            )
+            .await?
+        {
+            DaemonResponse::WorkloadWindowOk { response } => Ok(response),
+            response => Err(tunnel_response_error(response)),
+        }
     }
 
     /// One request on its own fresh connection, dropped afterwards: a long reference-chat

@@ -308,6 +308,7 @@ fn valid_socket_target(target: &str) -> bool {
         || target == super::cloud_socket::SOCKET_FORWARD_TARGET
         || target == super::exec_api::EXEC_SOCKET_TARGET
         || target == super::tcp_forward::TCP_FORWARD_TARGET
+        || target == super::tcp_forward::PREVIEW_FORWARD_TARGET
 }
 
 /// Mints a single-use ticket for one WebSocket upgrade.
@@ -4011,6 +4012,7 @@ async fn handle_terminal_socket(
                     });
                     if can_control && !is_outage && !is_ssh {
                         agent_control_service::note_raw_write(&input_marks, &session_id_clone);
+                        agent_control_service::note_human_keystrokes_bytes(&session_id_clone, &bytes);
                         let _ = session_backend.write_input(&session_id_clone, &bytes).await;
                         // A chat submit right behind these keys waits for the pane to read them.
                         reference_chat_runtime().input.note_raw_input(
@@ -4676,6 +4678,7 @@ async fn handle_terminal_grid_socket(
                     });
                     if can_control && !is_outage && !is_ssh {
                         agent_control_service::note_raw_write(&input_marks, &session_id_clone);
+                        agent_control_service::note_human_keystrokes_bytes(&session_id_clone, &bytes);
                         let _ = session_backend.write_input(&session_id_clone, &bytes).await;
                         // A chat submit right behind these keys waits for the pane to read them.
                         reference_chat_runtime().input.note_raw_input(
@@ -5230,8 +5233,15 @@ async fn push_session_mute(
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct PanelPresenceRequest {
     visible: bool,
+    /// The client's screen is being captured or mirrored (absent: not reported).
+    #[serde(default)]
+    screen_captured: Option<bool>,
+    /// The client asked for every alert to stay silent (absent: off).
+    #[serde(default)]
+    privacy_silence: Option<bool>,
 }
 
 /// A paired client says whether it shows the panel (on show, on hide, and on a heartbeat while
@@ -5242,7 +5252,14 @@ async fn push_panel_presence(
     Json(payload): Json<PanelPresenceRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let device = push_device(&state, &headers)?;
-    state.set_panel_visible(&device.id, payload.visible);
+    state.set_panel_presence(
+        &device.id,
+        payload.visible,
+        crate::notification::capture_guard::CaptureGuard::from_report(
+            payload.screen_captured,
+            payload.privacy_silence,
+        ),
+    );
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -5731,8 +5748,17 @@ async fn get_capabilities(
     {
         capability_names.push(crate::daemon::protocol::REMOTE_DESKTOP_CAPABILITY);
     }
+    // The team-machine flags travel to a machine peer that may control this host, the only caller
+    // that can reach their operations (inbox, triage, guard rules, history search, landing).
+    if device.access_scope == DeviceAccessScope::Machine
+        && device.permission == DevicePermission::Control
+    {
+        capability_names.extend(crate::daemon::protocol::TEAM_MACHINE_CAPABILITIES);
+    }
     let mut document = serde_json::json!({
         "apiVersion": 1,
+        "schemaMajor": super::machine_protocol::SCHEMA_MAJOR,
+        "schemaFingerprint": super::machine_protocol::schema_fingerprint(),
         "daemonEpoch": state.daemon_epoch.load(std::sync::atomic::Ordering::Acquire).to_string(),
         "platform": std::env::consts::OS,
         "accessScope": device.access_scope,
@@ -11866,6 +11892,498 @@ async fn vault_remote_revocations_stream(
         .into_response())
 }
 
+/// The host's sequenced-input authority (`inputAckV1`), shared by every terminal socket of this
+/// process and by the daemon's handover export and import.
+pub(crate) fn input_ack_authority(
+) -> &'static parking_lot::Mutex<super::input_ack::InputAckAuthority> {
+    static AUTHORITY: std::sync::LazyLock<parking_lot::Mutex<super::input_ack::InputAckAuthority>> =
+        std::sync::LazyLock::new(Default::default);
+    &AUTHORITY
+}
+
+/// This process's web login service, set once by [`ensure_web_login_service`].
+static WEB_LOGIN_SERVICE: std::sync::OnceLock<Arc<super::web_login::WebLoginService>> =
+    std::sync::OnceLock::new();
+
+/// Loads the web login service once from the signing key in the Ferryx data directory, the same
+/// file the desktop's `Open in browser` reads, so a session cookie signed by either process
+/// verifies at the other. The key file is read on a blocking worker.
+async fn ensure_web_login_service() -> Option<Arc<super::web_login::WebLoginService>> {
+    if let Some(service) = WEB_LOGIN_SERVICE.get() {
+        return Some(Arc::clone(service));
+    }
+    let data_dir = crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key))?;
+    let loaded = crate::ipc::run_blocking(move || {
+        super::web_login::WebLoginService::load_or_create(
+            super::web_login::web_login_hmac_path(&data_dir),
+            Arc::new(super::web_login::SystemWebLoginClock),
+        )
+        .map_err(crate::ipc::IpcError::internal)
+    })
+    .await;
+    match loaded {
+        Ok(service) => Some(Arc::clone(WEB_LOGIN_SERVICE.get_or_init(|| Arc::new(service)))),
+        Err(error) => {
+            tracing::error!(error = %error.message, "Web login key unavailable; browser login is disabled");
+            None
+        }
+    }
+}
+
+/// Refuses an end-to-end route with `error`'s code and message on the machine error envelope.
+fn ipc_refusal(error: crate::ipc::IpcError) -> Response {
+    use crate::ipc::IpcErrorCode as Code;
+    let status = match &error.code {
+        Code::InvalidArgument | Code::InvalidRequest | Code::InvalidPath => StatusCode::BAD_REQUEST,
+        Code::PermissionDenied => StatusCode::FORBIDDEN,
+        Code::NotFound
+        | Code::WorkspaceNotFound
+        | Code::WorktreeNotFound
+        | Code::SessionNotFound => StatusCode::NOT_FOUND,
+        Code::RequestConflict
+        | Code::GitNothingToCommit
+        | Code::GitPushRejected
+        | Code::DirtyWorktree => StatusCode::CONFLICT,
+        Code::Timeout | Code::OperationOutcomeUnknown => StatusCode::GATEWAY_TIMEOUT,
+        Code::Custom(code)
+            if code == crate::ipc::github_pr_write::APPROVAL_RECEIPT_INVALID
+                || code == crate::ipc::github_pr_write::AUTONOMOUS_MERGE_FORBIDDEN =>
+        {
+            StatusCode::FORBIDDEN
+        }
+        Code::Custom(code)
+            if code == crate::ipc::github_pr_write::CONFIRMATION_DIGEST_MISMATCH
+                || code == crate::ipc::github_pr_write::REQUEST_IN_PROGRESS =>
+        {
+            StatusCode::CONFLICT
+        }
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    let details = match error.details {
+        Some(serde_json::Value::Object(details)) => details,
+        _ => serde_json::Map::new(),
+    };
+    machine_error_with_details(status, &error.code.to_string(), &error.message, details)
+}
+
+/// A machine-scoped caller that may control this host: every end-to-end write requires one.
+fn machine_control_device(state: &RemoteGatewayState, headers: &HeaderMap) -> Result<DeviceInfo, Response> {
+    let device = authenticate_machine_request(state, headers).map_err(|response| *response)?;
+    if device.access_scope != DeviceAccessScope::Machine
+        || device.permission != DevicePermission::Control
+    {
+        return Err(machine_error(StatusCode::FORBIDDEN, "MACHINE_ACCESS_REQUIRED"));
+    }
+    Ok(device)
+}
+
+fn ferryx_data_dir() -> Result<PathBuf, Response> {
+    crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key))
+        .ok_or_else(|| machine_error(StatusCode::SERVICE_UNAVAILABLE, "MACHINE_SERVICE_UNAVAILABLE"))
+}
+
+/// Runs one team-machine operation named by an end-to-end REST route: the route's path id is
+/// written into the body under `id_field` and the operation goes through the same handler as
+/// `/api/v1/agent-control/team/{opName}`.
+async fn team_route(
+    state: Arc<RemoteGatewayState>,
+    headers: HeaderMap,
+    op_name: &str,
+    path_id: Option<(&str, String)>,
+    body: Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let body = body.map(|Json(mut value)| {
+        if let (Some(fields), Some((field, id))) = (value.as_object_mut(), path_id) {
+            fields.insert(field.into(), serde_json::Value::String(id));
+        }
+        Json(value)
+    });
+    agent_control_service::http_team(State(state), headers, AxumPath(op_name.to_string()), body).await
+}
+
+type TeamBody = Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>;
+
+/// `POST /api/v1/agent-control/inbox`: one inbox ask.
+async fn inbox_ask_route(State(state): State<Arc<RemoteGatewayState>>, headers: HeaderMap, body: TeamBody) -> Response {
+    team_route(state, headers, "ask", None, body).await
+}
+
+/// `POST /api/v1/agent-control/inbox/secret`: an ask whose answer is sealed to the asker.
+async fn inbox_secret_route(State(state): State<Arc<RemoteGatewayState>>, headers: HeaderMap, body: TeamBody) -> Response {
+    team_route(state, headers, "ask", None, body).await
+}
+
+/// `POST /api/v1/agent-control/inbox/{askId}/answer`.
+async fn inbox_answer_route(
+    State(state): State<Arc<RemoteGatewayState>>,
+    AxumPath(ask_id): AxumPath<String>,
+    headers: HeaderMap,
+    body: TeamBody,
+) -> Response {
+    team_route(state, headers, "inboxAnswer", Some(("askId", ask_id)), body).await
+}
+
+/// `POST /api/v1/agent-control/inbox/{askId}/cancel`.
+async fn inbox_cancel_route(
+    State(state): State<Arc<RemoteGatewayState>>,
+    AxumPath(ask_id): AxumPath<String>,
+    headers: HeaderMap,
+    body: TeamBody,
+) -> Response {
+    team_route(state, headers, "inboxCancel", Some(("askId", ask_id)), body).await
+}
+
+/// `POST /api/v1/agent-control/sessions/{sessionId}/triage`.
+async fn session_triage_route(
+    State(state): State<Arc<RemoteGatewayState>>,
+    AxumPath(session_id): AxumPath<String>,
+    headers: HeaderMap,
+    body: TeamBody,
+) -> Response {
+    team_route(state, headers, "triage", Some(("sessionId", session_id)), body).await
+}
+
+/// `POST /api/v1/agent-control/sessions/{sessionId}/scheduled-send`.
+async fn session_scheduled_send_route(
+    State(state): State<Arc<RemoteGatewayState>>,
+    AxumPath(session_id): AxumPath<String>,
+    headers: HeaderMap,
+    body: TeamBody,
+) -> Response {
+    team_route(state, headers, "scheduledSend", Some(("sessionId", session_id)), body).await
+}
+
+/// `POST /api/v1/device-logs`: the caller's own diagnostic events, stored under its device id.
+async fn device_logs_route(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let device = match authenticate_machine_request(&state, &headers) {
+        Ok(device) => device,
+        Err(response) => return *response,
+    };
+    let data_dir = match ferryx_data_dir() {
+        Ok(dir) => dir,
+        Err(response) => return response,
+    };
+    match super::device_logs::ingest_device_logs(data_dir, &device.id, body).await {
+        Ok(receipt) => ([(header::CACHE_CONTROL, "no-store")], Json(receipt)).into_response(),
+        Err(error) => {
+            let code = match error {
+                super::device_logs::DeviceLogsError::InvalidDeviceId
+                | super::device_logs::DeviceLogsError::MalformedPayload => "INVALID_REQUEST",
+                super::device_logs::DeviceLogsError::PayloadTooLarge => "PAYLOAD_TOO_LARGE",
+                super::device_logs::DeviceLogsError::Storage(_) => "INTERNAL_ERROR",
+            };
+            machine_error_with_details(error.status(), code, &error.to_string(), serde_json::Map::new())
+        }
+    }
+}
+
+/// The largest history page one end-to-end search answers.
+const HISTORY_SEARCH_PAGE_MAX: usize = 100;
+
+/// `GET /api/v1/agent-history/search`: one sanitized page of this host's indexed history. Tags
+/// repeat (`tags=a&tags=b`), so the query string is parsed here rather than by `Query`.
+async fn agent_history_search_route(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+) -> Response {
+    let device = match authenticate_machine_request(&state, &headers) {
+        Ok(device) => device,
+        Err(response) => return *response,
+    };
+    if device.access_scope != DeviceAccessScope::Machine {
+        return machine_error(StatusCode::FORBIDDEN, "MACHINE_ACCESS_REQUIRED");
+    }
+    let (mut query, mut provider, mut cursor, mut tags) = (String::new(), None, None, Vec::new());
+    let (mut limit, mut human_only) = (30usize, false);
+    for (key, value) in url::form_urlencoded::parse(raw.unwrap_or_default().as_bytes()) {
+        match key.as_ref() {
+            "query" => query = value.into_owned(),
+            "provider" => provider = Some(value.into_owned()),
+            "cursor" => cursor = Some(value.into_owned()),
+            "tags" => tags.push(value.into_owned()),
+            "humanOnly" => human_only = value == "true",
+            "limit" => match value.parse::<usize>() {
+                Ok(parsed) => limit = parsed.min(HISTORY_SEARCH_PAGE_MAX),
+                Err(_) => return machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST"),
+            },
+            _ => {}
+        }
+    }
+    let page = crate::ipc::run_blocking(move || {
+        crate::ipc::agent_history::search_for_remote(crate::agent_history::history::index::IndexedSearchQuery {
+            provider: provider.as_deref(),
+            account_id: None,
+            cwd: None,
+            tags: &tags,
+            human_only,
+            query: &query,
+            cursor: cursor.as_deref(),
+            limit,
+        })
+    })
+    .await;
+    match page {
+        Ok(page) => ([(header::CACHE_CONTROL, "no-store")], Json(page)).into_response(),
+        Err(error) => ipc_refusal(error),
+    }
+}
+
+/// Splits the managed worktree a remote git write targets (`workspaceId`, `slug`) off its body;
+/// the rest is the write request itself. The target is never a path.
+fn worktree_write_target<T: serde::de::DeserializeOwned>(
+    body: TeamBody,
+) -> Result<(String, String, T), Response> {
+    let invalid = || machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST");
+    let Ok(Json(mut value)) = body else {
+        return Err(invalid());
+    };
+    let fields = value.as_object_mut().ok_or_else(invalid)?;
+    let mut take = |name: &str| match fields.remove(name) {
+        Some(serde_json::Value::String(text)) if !text.is_empty() => Some(text),
+        _ => None,
+    };
+    let (Some(workspace_id), Some(slug)) = (take("workspaceId"), take("slug")) else {
+        return Err(invalid());
+    };
+    let request = serde_json::from_value(value).map_err(|_| invalid())?;
+    Ok((workspace_id, slug, request))
+}
+
+async fn companion_store() -> Result<Arc<super::companion_state::CompanionStateStore>, Response> {
+    let data_dir = ferryx_data_dir()?;
+    crate::ipc::run_blocking(move || {
+        super::companion_state::CompanionStateStore::open(crate::attribution::companion_state_path(&data_dir))
+            .map(Arc::new)
+            .map_err(crate::ipc::IpcError::internal)
+    })
+    .await
+    .map_err(ipc_refusal)
+}
+
+/// `POST /api/v1/worktrees/commit`: a fenced commit in one managed worktree, with a receipt.
+async fn worktree_commit_route(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    body: TeamBody,
+) -> Response {
+    if let Err(response) = machine_control_device(&state, &headers) {
+        return response;
+    }
+    let (workspace_id, slug, request) = match worktree_write_target(body) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let store = match companion_store().await {
+        Ok(store) => store,
+        Err(response) => return response,
+    };
+    match crate::ipc::worktree::commit_for_remote(state.workspace_registry.clone(), store, workspace_id, slug, request).await {
+        Ok(receipt) => ([(header::CACHE_CONTROL, "no-store")], Json(receipt)).into_response(),
+        Err(error) => ipc_refusal(error),
+    }
+}
+
+/// `POST /api/v1/worktrees/push`: a fenced, never forced push of one managed worktree.
+async fn worktree_push_route(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    body: TeamBody,
+) -> Response {
+    if let Err(response) = machine_control_device(&state, &headers) {
+        return response;
+    }
+    let (workspace_id, slug, request) = match worktree_write_target(body) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let store = match companion_store().await {
+        Ok(store) => store,
+        Err(response) => return response,
+    };
+    match crate::ipc::worktree::push_for_remote(state.workspace_registry.clone(), store, workspace_id, slug, request).await {
+        Ok(receipt) => ([(header::CACHE_CONTROL, "no-store")], Json(receipt)).into_response(),
+        Err(error) => ipc_refusal(error),
+    }
+}
+
+/// The owner-approval ledger a phone create, merge or Land is checked against. `CompanionState`
+/// has no owner-approval record yet and nothing on this host issues one, so no receipt id can
+/// match: every phone protected write is refused with `APPROVAL_RECEIPT_INVALID`, never approved.
+struct CompanionApprovalLedger;
+
+impl crate::ipc::github_pr_write::ApprovalLedger for CompanionApprovalLedger {
+    fn approves(&self, _approval_receipt_id: &str, _confirmation_digest: &str) -> bool {
+        false
+    }
+}
+
+/// `RemoteGitConfirmSheet`'s create body after the target is split off.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RemotePrCreateBody {
+    title: String,
+    #[serde(default)]
+    body: String,
+    confirmation: crate::ipc::github_pr_write::WriteConfirmation,
+    #[serde(default)]
+    approval_receipt_id: Option<String>,
+}
+
+/// `RemoteGitConfirmSheet`'s merge and Land body after the target is split off.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RemoteConfirmedWriteBody {
+    confirmation: crate::ipc::github_pr_write::WriteConfirmation,
+    #[serde(default)]
+    approval_receipt_id: Option<String>,
+}
+
+/// The paired phone as a write caller; a missing receipt id is an empty one, which never matches.
+fn phone_origin(approval_receipt_id: Option<String>) -> crate::ipc::github_pr_write::CallerOrigin {
+    crate::ipc::github_pr_write::CallerOrigin::PhoneE2e {
+        approval_receipt_id: approval_receipt_id.unwrap_or_default(),
+    }
+}
+
+/// `POST /api/v1/worktrees/land`: a confirmed, owner-approved Land of one managed worktree.
+async fn worktree_land_route(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    body: TeamBody,
+) -> Response {
+    if let Err(response) = machine_control_device(&state, &headers) {
+        return response;
+    }
+    let (workspace_id, slug, request): (_, _, RemoteConfirmedWriteBody) = match worktree_write_target(body) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let store = match companion_store().await {
+        Ok(store) => store,
+        Err(response) => return response,
+    };
+    match crate::ipc::github_pr_write::worktree_land_for_remote(
+        state.workspace_registry.clone(),
+        store,
+        Arc::new(CompanionApprovalLedger),
+        phone_origin(request.approval_receipt_id),
+        workspace_id,
+        slug,
+        request.confirmation,
+    )
+    .await
+    {
+        Ok(result) => ([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response(),
+        Err(error) => ipc_refusal(error),
+    }
+}
+
+/// `POST /api/v1/github/pr/create`: a confirmed, owner-approved pull request for one worktree.
+async fn github_pr_create_route(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    body: TeamBody,
+) -> Response {
+    if let Err(response) = machine_control_device(&state, &headers) {
+        return response;
+    }
+    let (workspace_id, slug, request): (_, _, RemotePrCreateBody) = match worktree_write_target(body) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let store = match companion_store().await {
+        Ok(store) => store,
+        Err(response) => return response,
+    };
+    let origin = phone_origin(request.approval_receipt_id);
+    let create = crate::ipc::github_pr_write::RemotePrCreateRequest {
+        title: request.title,
+        body: request.body,
+        confirmation: request.confirmation,
+    };
+    match crate::ipc::github_pr_write::github_pr_create_for_remote(
+        state.workspace_registry.clone(),
+        store,
+        Arc::new(CompanionApprovalLedger),
+        origin,
+        workspace_id,
+        slug,
+        create,
+    )
+    .await
+    {
+        Ok(receipt) => ([(header::CACHE_CONTROL, "no-store")], Json(receipt)).into_response(),
+        Err(error) => ipc_refusal(error),
+    }
+}
+
+/// `POST /api/v1/github/pr/merge`: a confirmed, owner-approved squash merge for one worktree.
+async fn github_pr_merge_route(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    body: TeamBody,
+) -> Response {
+    if let Err(response) = machine_control_device(&state, &headers) {
+        return response;
+    }
+    let (workspace_id, slug, request): (_, _, RemoteConfirmedWriteBody) = match worktree_write_target(body) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let store = match companion_store().await {
+        Ok(store) => store,
+        Err(response) => return response,
+    };
+    match crate::ipc::github_pr_write::github_pr_merge_for_remote(
+        state.workspace_registry.clone(),
+        store,
+        Arc::new(CompanionApprovalLedger),
+        phone_origin(request.approval_receipt_id),
+        workspace_id,
+        slug,
+        request.confirmation,
+    )
+    .await
+    {
+        Ok(receipt) => ([(header::CACHE_CONTROL, "no-store")], Json(receipt)).into_response(),
+        Err(error) => ipc_refusal(error),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AccountToggleBody {
+    account_id: String,
+    enabled: bool,
+}
+
+/// `POST /api/v1/agent-accounts/toggle`: enables or disables one account profile on this host.
+async fn agent_account_toggle_route(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    body: Result<Json<AccountToggleBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if let Err(response) = machine_control_device(&state, &headers) {
+        return response;
+    }
+    let Ok(Json(AccountToggleBody { account_id, enabled })) = body else {
+        return machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST");
+    };
+    let toggled = crate::ipc::run_blocking(move || {
+        Ok(crate::agent_accounts::AgentAccountStore::from_env()?.set_enabled(&account_id, enabled)?)
+    })
+    .await;
+    match toggled {
+        Ok(profile) => ([(header::CACHE_CONTROL, "no-store")], Json(profile)).into_response(),
+        Err(error) => ipc_refusal(error),
+    }
+}
+
 pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
     let cors_state = Arc::clone(&state);
     let cors = CorsLayer::new()
@@ -12438,6 +12956,65 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             "/api/v1/tunnel/tcp",
             get(super::tcp_forward::ws_tcp_forward_handler),
         )
+        // Team-machine routes. Each is listed in `relay_server::E2E_ONLY_ROUTES`, so the relay's
+        // plaintext proxy never forwards it and it is reachable only inside a paired E2E channel
+        // or on this host's own listeners.
+        .route(
+            "/api/v1/agent-control/team/{opName}",
+            post(agent_control_service::http_team)
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/v1/agent-control/inbox",
+            post(inbox_ask_route).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/v1/agent-control/inbox/secret",
+            post(inbox_secret_route).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/v1/agent-control/inbox/{askId}/answer",
+            post(inbox_answer_route).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/v1/agent-control/inbox/{askId}/cancel",
+            post(inbox_cancel_route).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/v1/agent-control/sessions/{sessionId}/triage",
+            post(session_triage_route).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/v1/agent-control/sessions/{sessionId}/scheduled-send",
+            post(session_scheduled_send_route)
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(super::device_logs::DEVICE_LOGS_PATH, post(device_logs_route))
+        .route("/api/v1/agent-history/search", get(agent_history_search_route))
+        .route(
+            "/api/v1/worktrees/commit",
+            post(worktree_commit_route).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/v1/worktrees/push",
+            post(worktree_push_route).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/v1/worktrees/land",
+            post(worktree_land_route).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/v1/github/pr/create",
+            post(github_pr_create_route).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/v1/github/pr/merge",
+            post(github_pr_merge_route).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/v1/agent-accounts/toggle",
+            post(agent_account_toggle_route).layer(axum::extract::DefaultBodyLimit::max(4 * 1024)),
+        )
         .route("/api/v1/push/test", post(push_test))
         .route("/api/v1/push/session-mute", post(push_session_mute))
         .route("/api/v1/push/panel-presence", post(push_panel_presence))
@@ -12472,6 +13049,18 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         router = router.merge(super::remote_desktop::router(Arc::clone(&state)));
     }
 
+    // Loopback browser login (ticket, bootstrap page, cookie exchange, session, rotation,
+    // logout). Each route runs its own bearer or strict-loopback cookie check.
+    if let Some(service) = WEB_LOGIN_SERVICE.get() {
+        router = router.merge(super::web_login::web_login_router(
+            super::web_login::WebLoginRouteState {
+                service: Arc::clone(service),
+                authority: Arc::clone(&state.auth_manager) as Arc<dyn super::web_login::WebLoginBearerAuthority>,
+                bound_port: state.config.read().port,
+            },
+        ));
+    }
+
     if cfg!(not(test)) {
         let auth = Arc::clone(&state.auth_manager);
         // The gateway this router belongs to: the port its loopback listener binds
@@ -12502,12 +13091,25 @@ fn is_reconnect_route(path: &str) -> bool {
 /// maps the failure to a generic 401. A successful reconnect inside the last week of the token's
 /// lifetime answers the replacement in [`ROTATED_TOKEN_HEADER`]; the presented token keeps working
 /// until its own expiry, so a client that misses the header loses nothing and retries next time.
+///
+/// A request without a bearer that carries this listener's browser session cookie is held to the
+/// cookie rules here: a strict loopback peer and `Host`, and for a write or a WebSocket upgrade a
+/// loopback `Origin` plus the session's `X-Ferryx-Csrf` value. A Bearer header always wins.
 async fn token_lifetime_middleware(
     State(state): State<Arc<RemoteGatewayState>>,
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
     let token = extract_token(request.headers());
+    if token.is_none() {
+        if let Err(rejection) = web_session_cookie_check(&state, &request) {
+            let code = match rejection {
+                super::web_login::WebAuthRejection::Unauthorized => "UNAUTHORIZED",
+                super::web_login::WebAuthRejection::Forbidden => "PERMISSION_DENIED",
+            };
+            return machine_error(rejection.status(), code);
+        }
+    }
     if token
         .as_deref()
         .is_some_and(|token| state.auth_manager.token_is_expired(token))
@@ -12531,6 +13133,40 @@ async fn token_lifetime_middleware(
         Err(error) => tracing::warn!("device token rotation failed: {error}"),
     }
     response
+}
+
+/// Checks the loopback browser session cookie of a bearer-less request, when it carries one.
+fn web_session_cookie_check(
+    state: &RemoteGatewayState,
+    request: &axum::extract::Request,
+) -> Result<(), super::web_login::WebAuthRejection> {
+    let Some(service) = WEB_LOGIN_SERVICE.get() else {
+        return Ok(());
+    };
+    let bound_port = state.config.read().port;
+    let cookie_prefix = format!("{}=", super::web_login::session_cookie_name(bound_port));
+    let carries_cookie = request
+        .headers()
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|value| value.split(';').any(|pair| pair.trim_start().starts_with(&cookie_prefix)));
+    if !carries_cookie {
+        return Ok(());
+    }
+    let peer = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .map(|info| info.0)
+        .ok_or(super::web_login::WebAuthRejection::Unauthorized)?;
+    let is_ws_upgrade = request
+        .headers()
+        .get(header::UPGRADE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
+    service
+        .authenticate_request(peer, request.method(), is_ws_upgrade, request.headers(), bound_port)
+        .map(|_| ())
 }
 
 pub static ALLOW_INSECURE_DIRECT: std::sync::atomic::AtomicBool =
@@ -12832,12 +13468,25 @@ pub async fn start_remote_server_with_resolver_and_insecure_opt_in(
     // Baseline listener: always loopback, never the wildcard address.
     let loopback_addr: SocketAddr = (std::net::Ipv4Addr::LOCALHOST, config.port).into();
     reference_chat_sweep_recorded_staging(&state);
+    ensure_web_login_service().await;
     let router = create_remote_router(Arc::clone(&state));
     let (primary_local_addr, shutdown_tx) =
         bind_and_serve(loopback_addr, Arc::clone(&state), router, true).await?;
 
     *state.is_running.write() = true;
     *state.bound_address.write() = Some(primary_local_addr.to_string());
+
+    // Open the team machine now, not on the first team op: its send-queue worker recovers
+    // persisted scheduled sends (a mid-dispatch send becomes unknown) and triage marks are
+    // re-seeded as soon as the gateway is back after a daemon restart.
+    if state.machine_services.is_some() {
+        let team_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            if let Err(error) = agent_control_service::team_machine(&team_state).await {
+                tracing::warn!(error = %error.message, "team machine did not open at gateway startup");
+            }
+        });
+    }
 
     let mut extra_shutdown_txs = Vec::new();
 

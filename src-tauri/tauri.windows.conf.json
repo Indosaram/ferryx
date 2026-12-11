@@ -11,7 +11,8 @@
         "minHeight": 600,
         "resizable": true,
         "fullscreen": false,
-        "transparent": false
+        "transparent": false,
+        "visible": false
       }
     ]
   }

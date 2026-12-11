@@ -694,6 +694,10 @@ pub struct DaemonRemoteStatus {
     /// Live pairing code state; absent from a daemon that predates it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pairing_window: Option<crate::remote::auth::PairingWindowStatus>,
+    /// Origins the gateway's listeners publish for a paired device to dial without the relay;
+    /// empty for a loopback-only or stopped gateway and from a daemon that predates the field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub published_origins: Vec<crate::paired_host::inventory::PublishedOrigin>,
 }
 
 /// One action on a lane's goal contract, as the desktop (`cmd_supervisor_goal`), the CLI
@@ -2049,6 +2053,36 @@ pub enum DaemonRequest {
     ReferenceChat {
         request: DesktopReferenceChatRequest,
     },
+    /// The agent guard rules in effect. Gated by [`AGENT_GUARD_V1`].
+    #[serde(rename_all = "camelCase")]
+    AgentGuardRulesGet { request: AgentGuardRulesGetReq },
+    /// Replaces the host-wide agent guard rules (compare-and-set on the revision).
+    #[serde(rename_all = "camelCase")]
+    AgentGuardRulesSet { request: AgentGuardRulesSetReq },
+    /// Names the session that wrote a commit. Gated by [`COMMIT_ATTRIBUTION_V1`].
+    #[serde(rename_all = "camelCase")]
+    CommitOwnerResolve { request: CommitOwnerResolveReq },
+    /// Searches the indexed agent history of every provider. Gated by [`HISTORY_SEARCH_V1`].
+    #[serde(rename_all = "camelCase")]
+    HistorySearchCrossProvider { request: HistorySearchCrossProviderReq },
+    /// Takes or renews a workload window lease. Gated by [`RESOURCE_PRESSURE_V1`].
+    #[serde(rename_all = "camelCase")]
+    WorkloadWindowAcquire { request: WorkloadWindowAcquireReq },
+    /// Gives a workload window lease back.
+    #[serde(rename_all = "camelCase")]
+    WorkloadWindowRelease { request: WorkloadWindowReleaseReq },
+    /// Lists provider account profiles. Gated by [`ACCOUNT_PROFILES_V1`].
+    #[serde(rename_all = "camelCase")]
+    AccountProfilesList { request: AccountProfilesListReq },
+    #[serde(rename_all = "camelCase")]
+    AccountProfilesUpsert { request: AccountProfilesUpsertReq },
+    #[serde(rename_all = "camelCase")]
+    AccountProfilesDelete { request: AccountProfilesDeleteReq },
+    #[serde(rename_all = "camelCase")]
+    AccountProfilesSetChain { request: AccountProfilesSetChainReq },
+    /// The input fence the host holds for one sequenced input stream. Gated by [`INPUT_ACK_V1`].
+    #[serde(rename_all = "camelCase")]
+    TerminalInputAckSnapshot { key: crate::remote::input_ack::InputStreamKey },
 }
 
 /// The allowlist: files, control, screen and payload kinds do not deserialize.
@@ -2219,7 +2253,12 @@ impl DaemonRequest {
             | Self::SupervisorHubStart
             | Self::AgentControlEnableOwner
             | Self::VaultOwnerV1 { .. }
-            | Self::SupervisorHandOver { .. } => true,
+            | Self::SupervisorHandOver { .. }
+            // A pane's agent must not rewrite the guard that judges it, nor the accounts it runs as.
+            | Self::AgentGuardRulesSet { .. }
+            | Self::AccountProfilesUpsert { .. }
+            | Self::AccountProfilesDelete { .. }
+            | Self::AccountProfilesSetChain { .. } => true,
             Self::SupervisorSettings { enabled } => enabled.is_some(),
             _ => false,
         }
@@ -2748,6 +2787,23 @@ pub enum DaemonResponse {
     #[serde(rename_all = "camelCase")]
     ReferenceChatOk {
         reply: DesktopReferenceChatReply,
+    },
+    #[serde(rename_all = "camelCase")]
+    AgentGuardRulesOk { response: AgentGuardRulesResp },
+    #[serde(rename_all = "camelCase")]
+    CommitOwnerResolveOk { response: CommitOwnerResolveResp },
+    #[serde(rename_all = "camelCase")]
+    HistorySearchCrossProviderOk { response: HistorySearchCrossProviderResp },
+    #[serde(rename_all = "camelCase")]
+    WorkloadWindowOk { response: WorkloadWindowResp },
+    /// Answers every `AccountProfiles*` request with the profiles and chains after it.
+    #[serde(rename_all = "camelCase")]
+    AccountProfilesOk { response: AccountProfilesListResp },
+    /// `snapshot` is absent when the host holds no stream under that key.
+    #[serde(rename_all = "camelCase")]
+    TerminalInputAckSnapshotOk {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot: Option<TerminalInputAckSnapshotResp>,
     },
     #[serde(rename_all = "camelCase")]
     Error {
@@ -4589,6 +4645,7 @@ mod tests {
                 insecure_modes: Vec::new(),
                 token_configured: false,
                 pairing_window: None,
+                published_origins: Vec::new(),
             },
         };
         let status_json = serde_json::to_string(&remote_status_resp).expect("serialize status");

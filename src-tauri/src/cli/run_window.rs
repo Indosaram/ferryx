@@ -93,6 +93,35 @@ impl WorkloadWindowLeaseClient for WorkloadWindowManager {
     }
 }
 
+/// The daemon's own window manager, reached over `DaemonRequest::WorkloadWindowAcquire` /
+/// `Release`, so every `ferryx run` on this host shares one set of windows.
+#[async_trait]
+impl WorkloadWindowLeaseClient for crate::daemon::DaemonClient {
+    async fn acquire(&self, request: WorkloadWindowAcquireReq) -> Result<WorkloadWindowResp, String> {
+        self.workload_window_acquire(request).await.map_err(|error| format!("{}: {}", error.code, error.message))
+    }
+
+    async fn release(&self, request: WorkloadWindowReleaseReq) -> Result<WorkloadWindowResp, String> {
+        self.workload_window_release(request).await.map_err(|error| format!("{}: {}", error.code, error.message))
+    }
+}
+
+/// How long `ferryx run` waits for an already running daemon; it never starts one.
+const DAEMON_WAIT: Duration = Duration::from_secs(2);
+
+/// `ferryx run`: [`run_with_client`] against this host's daemon. Returns the process exit code.
+pub fn run_window_cli(args: &[String]) -> i32 {
+    let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("ferryx run: cannot start the async runtime: {error}");
+            return EXIT_WINDOW_UNAVAILABLE;
+        }
+    };
+    let client = crate::daemon::DaemonClient::existing_only(DAEMON_WAIT);
+    runtime.block_on(run_with_client(args, &client))
+}
+
 /// Why no window was held.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LeaseFailure {

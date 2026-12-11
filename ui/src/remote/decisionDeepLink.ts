@@ -161,7 +161,19 @@ export function useDecisionDeepLink(
       host[NATIVE_PENDING_OPEN_URLS_KEY] = [];
       for (const url of pending) follow(url);
     }
+    // The native shell also keeps the cold-launch tap in its own slot (`PendingTapUrl`); drain it
+    // once. The command takes the link, so a remount does not replay it.
+    let cancelled = false;
+    if ("__TAURI_INTERNALS__" in window) {
+      void import("@tauri-apps/api/core")
+        .then(({ invoke }) => invoke<string | null>("take_pending_notification_url"))
+        .then((url) => {
+          if (!cancelled) follow(url);
+        })
+        .catch(() => {});
+    }
     return () => {
+      cancelled = true;
       worker?.removeEventListener("message", onMessage);
       window.removeEventListener(NATIVE_OPEN_URL_EVENT, onNative);
     };

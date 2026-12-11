@@ -1,20 +1,28 @@
 // Todo 10: the panel's Pull requests section. The order comes from the hub's lane, the check
 // state is shown in words, and "Hand to agent" reaches the worktree already on the PR's branch
 // with the plan's exact prompt. A PR whose branch no worktree holds is refused and spawns nothing.
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { PanelActions } from '../../lib/supervisorPanel/actions';
 import type { PrLane, PullRequest } from '../../lib/supervisorPanel/contract';
 import {
   buildPrLaneView,
+  handOffCheckPrompt,
   handOffPrompt,
   noWorktreeMessage,
   worktreeFor,
+  type PrCheck,
 } from '../../lib/supervisorPanel/prLane';
 import { PrSection } from './PrSection';
 
-afterEach(cleanup);
+const opener = vi.hoisted(() => ({ openExternal: vi.fn(async (_url: string) => true) }));
+vi.mock('../../lib/externalLinks', () => opener);
+
+afterEach(() => {
+  cleanup();
+  opener.openExternal.mockClear();
+});
 
 function pr(overrides: Partial<PullRequest> = {}): PullRequest {
   return {
@@ -169,5 +177,90 @@ describe('PrSection', () => {
   it('offers no action when the surface cannot spawn', () => {
     render(<PrSection view={buildPrLaneView(lane([pr({ number: 1 })]), WORKTREES)} actions={actions(undefined)} />);
     expect(screen.queryByRole('button', { name: 'Hand to agent' })).toBeNull();
+  });
+});
+
+describe('PrSection per-check triage', () => {
+  const failing = (name: string, detailsUrl: string | null): PrCheck => ({ name, state: 'failing', detailsUrl, truncatedHint: false });
+  const passing = (name: string): PrCheck => ({ name, state: 'passing', detailsUrl: 'https://ci.example/ok', truncatedHint: false });
+
+  function renderWithChecks(checks: readonly PrCheck[], handOffPr?: PanelActions['handOffPr'], number = 1, headRefName = 'fix/relay-backoff') {
+    return render(
+      <PrSection
+        view={buildPrLaneView(lane([pr({ number, headRefName, checks: 'failure', lane: 'failing' })]), WORKTREES)}
+        actions={actions(handOffPr)}
+        checks={{ [number]: checks }}
+      />,
+    );
+  }
+
+  it('lists failing checks first and summarizes the rest', () => {
+    renderWithChecks([passing('lint'), failing('test', 'https://ci.example/test'), passing('build')], vi.fn());
+    const items = screen.getAllByTestId(/^pr-check-1-/);
+    expect(items).toHaveLength(1);
+    expect(items[0]).toHaveTextContent('test');
+    expect(items[0].getAttribute('data-state')).toBe('failing');
+    expect(screen.getByTestId('pr-check-list-1')).toHaveTextContent('2 passing');
+  });
+
+  it('opens an https check link through the opener and offers no link otherwise', () => {
+    renderWithChecks([failing('test', 'https://ci.example/test'), failing('deploy', 'javascript:alert(1)')], vi.fn());
+    const [withLink, withoutLink] = screen.getAllByTestId(/^pr-check-1-/);
+    fireEvent.click(within(withLink).getByRole('button', { name: 'Open check' }));
+    expect(opener.openExternal).toHaveBeenCalledWith('https://ci.example/test');
+    expect(within(withoutLink).queryByRole('button', { name: 'Open check' })).toBeNull();
+  });
+
+  it('hands one failing check to the agent with the check prompt', async () => {
+    const handOffPr = vi.fn(async () => ({ ok: true as const }));
+    const check = failing('test\nrm -rf /', 'https://ci.example/test');
+    renderWithChecks([check], handOffPr);
+    fireEvent.click(within(screen.getByTestId('pr-check-1-0')).getByRole('button', { name: 'Ask agent' }));
+    await waitFor(() => expect(handOffPr).toHaveBeenCalledTimes(1));
+    expect(handOffPr).toHaveBeenCalledWith({
+      number: 1,
+      headRefName: 'fix/relay-backoff',
+      worktreePath: '/repo/wt/relay',
+      prompt: handOffCheckPrompt(1, check),
+    });
+  });
+
+  it('refuses to ask about a check when no worktree holds the branch', async () => {
+    const handOffPr = vi.fn(async () => ({ ok: true as const }));
+    renderWithChecks([failing('test', null)], handOffPr, 9, 'feat/missing');
+    fireEvent.click(within(screen.getByTestId('pr-check-9-0')).getByRole('button', { name: 'Ask agent' }));
+    expect(await screen.findByTestId('pr-check-error-9-0')).toHaveTextContent('No worktree is on feat/missing');
+    expect(handOffPr).not.toHaveBeenCalled();
+  });
+});
+
+describe('PrSection lane status', () => {
+  const rowsView = () => buildPrLaneView(lane([pr({ number: 1, checks: 'success' })]), WORKTREES);
+
+  it.each([
+    [{ kind: 'tool_missing' } as const, 'not installed'],
+    [{ kind: 'unauthenticated' } as const, 'not signed in'],
+    [{ kind: 'query_error', code: 'graphql_error' } as const, 'graphql_error'],
+  ])('draws %o as its own state, never as "No PR" or "Checks passing"', (status, words) => {
+    render(<PrSection view={rowsView()} actions={actions(vi.fn())} status={status} />);
+    const notice = screen.getByTestId('supervisor-prs-status');
+    expect(notice.getAttribute('data-status')).toBe(status.kind);
+    expect(notice).toHaveTextContent(words);
+    expect(screen.getByTestId('supervisor-prs')).not.toHaveTextContent('No pull request');
+    expect(screen.getByTestId('supervisor-prs')).not.toHaveTextContent('Checks passing');
+    expect(screen.queryAllByTestId(/^pr-row-/)).toHaveLength(0);
+  });
+
+  it('says plainly when the branch has no pull request', () => {
+    render(<PrSection view={buildPrLaneView(lane([]))} actions={actions(vi.fn())} status={{ kind: 'no_pull_request' }} />);
+    const notice = screen.getByTestId('supervisor-prs-status');
+    expect(notice.getAttribute('data-status')).toBe('no_pull_request');
+    expect(notice).toHaveTextContent('No pull request is open for this branch.');
+  });
+
+  it('renders the rows as before when the lane status is ok', () => {
+    render(<PrSection view={rowsView()} actions={actions(vi.fn())} status={{ kind: 'ok' }} />);
+    expect(screen.queryByTestId('supervisor-prs-status')).toBeNull();
+    expect(screen.getByTestId('pr-checks-1')).toHaveTextContent('Checks passing');
   });
 });

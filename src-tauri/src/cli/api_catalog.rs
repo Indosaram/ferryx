@@ -33,6 +33,9 @@ pub const CLI_GROUPS: &[&str] = &[
     "theme",
     "capabilities",
     "api",
+    "ask",
+    "why",
+    "run",
 ];
 
 /// A positional argument.
@@ -631,6 +634,56 @@ pub const CATALOG: &[Command] = &[
         subcommands: &[sub!("list", &[], &[]), sub!("describe", &[arg!("name", "command-group")], &[])],
         exit_codes: &[("0", "ok"), ("2", "unknown command group or usage error")],
     },
+    Command {
+        name: "ask",
+        summary: "Ask the person a question, or for a secret, from inside a Ferryx pane",
+        output: "the answer as text, or json (--json)",
+        subcommands: &[sub!(
+            "",
+            &[opt_arg!("question", "string")],
+            &[
+                value!("--option"),
+                switch!("--no-wait"),
+                value!("--key"),
+                value!("--timeout"),
+                value!("--secret"),
+                value!("--reason"),
+                switch!("--raw"),
+                JSON,
+            ]
+        )],
+        exit_codes: DAEMON_JSON_EXIT_CODES,
+    },
+    Command {
+        name: "why",
+        summary: "Name the Ferryx session that most likely wrote a commit",
+        output: "text or json (--json)",
+        subcommands: &[sub!("", &[arg!("sha", "commit")], &[value!("--repo"), JSON])],
+        exit_codes: &[
+            ("0", "ok, possibly with no candidate"),
+            ("1", "git or state failure"),
+            ("2", "invalid request"),
+            ("3", "unknown commit"),
+        ],
+    },
+    Command {
+        name: "run",
+        summary: "Run one command inside a heavy or quiet workload window",
+        output: "the command's own stdio",
+        subcommands: &[sub!(
+            "",
+            &[arg!("command", "argv after --")],
+            &[required!("--window"), value!("--timeout")]
+        )],
+        exit_codes: &[
+            ("0", "the command exited 0; any other command exit code is passed through"),
+            ("2", "usage error"),
+            ("69", "the window service refused or is unreachable"),
+            ("75", "no window was granted before the timeout"),
+            ("126", "the command could not be executed"),
+            ("127", "the command was not found"),
+        ],
+    },
 ];
 
 const API_USAGE: &str = "usage: ferryx-cli api list | ferryx-cli api describe <command>";
@@ -770,6 +823,26 @@ mod tests {
             "events must accept --instance: {events}"
         );
         assert_eq!(entry["exitCodes"].as_object().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn run_documents_every_exit_code_the_runner_returns() {
+        use crate::cli::run_window::{
+            EXIT_NOT_EXECUTABLE, EXIT_NOT_FOUND, EXIT_USAGE, EXIT_WINDOW_BUSY, EXIT_WINDOW_UNAVAILABLE,
+        };
+        let entry = describe_json("run").unwrap();
+        for code in [EXIT_USAGE, EXIT_WINDOW_UNAVAILABLE, EXIT_WINDOW_BUSY, EXIT_NOT_EXECUTABLE, EXIT_NOT_FOUND] {
+            assert!(entry["exitCodes"][code.to_string()].is_string(), "run exit code {code}");
+        }
+        let ask = describe_json("ask").unwrap();
+        for code in [
+            crate::agent_control::EXIT_INVALID,
+            crate::agent_control::EXIT_NOT_FOUND,
+            crate::agent_control::EXIT_REFUSED,
+            crate::agent_control::EXIT_OTHER,
+        ] {
+            assert!(ask["exitCodes"][code.to_string()].is_string(), "ask exit code {code}");
+        }
     }
 
     #[test]

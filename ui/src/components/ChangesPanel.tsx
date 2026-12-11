@@ -1,4 +1,19 @@
-import { Bot, Columns2, GitCommitHorizontal, MessageSquare, Pencil, Plus, RefreshCw, Rows2, Trash2, Upload } from "lucide-react";
+import { invoke } from "@tauri-apps/api/core";
+import {
+  Bot,
+  Columns2,
+  GitCommitHorizontal,
+  GitMerge,
+  GitPullRequest,
+  MessageSquare,
+  Pencil,
+  PlaneLanding,
+  Plus,
+  RefreshCw,
+  Rows2,
+  Trash2,
+  Upload,
+} from "lucide-react";
 import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { cn } from "../lib/cn";
@@ -20,11 +35,9 @@ import { isStandbyBackendSessionId } from "../lib/sessionLifecycle";
 import { HAND_OFF_AGENT } from "../lib/supervisorPanel/prLane";
 import { staticTabLabel } from "../lib/tabTitle";
 import {
-  commitWorktree,
   deliverToAgent,
   getWorktreeDiff,
   getChangesStatus,
-  pushWorktree,
   spawnAgent,
   stageWorktreePaths,
   toIpcError,
@@ -34,8 +47,29 @@ import {
 } from "../lib/tauri";
 import { isTerminalTab, type DirtyFile, type StructuredIpcError, type WorktreeIdentity } from "../lib/types";
 import { listWorkspaceSnapshots } from "../state/workspaceSnapshotCache";
+import { AgentHistoryDialog, type AgentHistoryDialogProps } from "./AgentHistoryDialog";
+import { GIT_ACTION_LABEL, GitLandingConfirmModal, shortSha, type GitLandingAction, type GitWriteOutcome } from "./GitLandingConfirmModal";
 import { normalizeWorktreePath } from "./sidebar/sidebarSupervisor";
 import { SegmentedControl } from "./ui/SegmentedControl";
+
+/** Wire reason of a session that reported no turn boundaries (`turn_snapshots.rs`). */
+export const NO_TURN_BOUNDARY_SIGNAL = "NO_TURN_BOUNDARY_SIGNAL";
+
+/** Mirrors `TurnSnapshot` in `src-tauri/src/worktree/turn_snapshots.rs`. */
+export type TurnSnapshot = {
+  turnId: string;
+  beforeTreeOid: string;
+  afterTreeOid?: string | null;
+  capturedAtMs: number;
+};
+
+/** Mirrors `TurnDiffAvailability` (`tag = "state"`): never an empty list. */
+export type TurnDiffAvailability =
+  | { state: "available"; turns: TurnSnapshot[] }
+  | { state: "unavailable"; reason: string };
+
+/** One session's turn snapshots: the structured chat's, or a terminal (PTY) agent's. */
+export type TurnDiffSource = { label: string; availability: TurnDiffAvailability };
 
 export type ChangesPanelProps = {
   workspaceId: string;
@@ -44,6 +78,15 @@ export type ChangesPanelProps = {
   worktreePath: string;
   /** The tab is on screen; becoming visible refreshes the file list. */
   active?: boolean;
+  /** The branch Branch scope, pull requests and Land compare against. */
+  baseBranch?: string;
+  /** Turn snapshots of the sessions in this worktree; none reads as no turn boundary signal. */
+  turnSources?: readonly TurnDiffSource[];
+  /** The open pull request of this branch, prefilled into Squash merge. */
+  pullRequestNumber?: number | null;
+  /** Focuses a live session's pane; without it a commit's session opens in history. */
+  onOpenSession?: (backendSessionId: string) => void;
+  onResumeHistory?: AgentHistoryDialogProps["onResume"];
 };
 
 type ChangeGroup = "workingTree" | "staged";
@@ -55,6 +98,22 @@ export type ChangeEntry = {
 };
 
 type Selection = { group: ChangeGroup; path: string };
+
+/** What the Changes panel compares. Uncommitted holds staged and unstaged edits alike. */
+export type ReviewScope = "uncommitted" | "staged" | "branch" | "turn" | "commit";
+
+const SCOPE_LABEL: Record<ReviewScope, string> = {
+  uncommitted: "Uncommitted",
+  staged: "Staged",
+  branch: "Branch (vs base)",
+  turn: "Turn",
+  commit: "Commit",
+};
+
+/** Every `GitDiffScope` the backend accepts, including branch and turn (tree) diffs. */
+type ReviewDiffScope = GitDiffScope | { kind: "branch"; base: string } | { kind: "tree"; from: string; to?: string };
+
+type PatchFile = { path: string; patch: string };
 
 type DiffRowKind = "add" | "del" | "ctx" | "hunk" | "meta";
 
@@ -98,6 +157,7 @@ function noteDraftForRows(filePath: string, picked: readonly DiffRow[]): DiffNot
 }
 
 const CROSS_FILE_RANGE_MESSAGE = "A note range must stay within one file. Click a row in this file to start a new note.";
+const NO_TURN_SIGNAL_TEXT = "Unavailable \u2014 no turn boundary signal for this session";
 
 /** Splits `git status --porcelain` rows into the unstaged and staged sides. */
 export function groupChanges(files: readonly DirtyFile[]): Record<ChangeGroup, ChangeEntry[]> {
@@ -163,6 +223,59 @@ export function parseUnifiedDiff(patch: string): DiffRow[] {
   return rows;
 }
 
+/** One multi-file patch as one patch per file, in patch order. */
+export function splitPatchByFile(patch: string): PatchFile[] {
+  const files: PatchFile[] = [];
+  let current: { path: string; lines: string[] } | null = null;
+  const flush = () => {
+    if (current) files.push({ path: current.path, patch: `${current.lines.join("\n")}\n` });
+  };
+  for (const line of patch.split(/\r\n|\r|\n/)) {
+    const header = /^diff --git a\/.* b\/(.*)$/.exec(line);
+    if (header) {
+      flush();
+      current = { path: header[1], lines: [line] };
+      continue;
+    }
+    if (!current) continue;
+    if (line.startsWith("+++ b/")) current.path = line.slice("+++ b/".length);
+    current.lines.push(line);
+  }
+  flush();
+  return files;
+}
+
+/**
+ * The prompt that asks an agent about one hunk: the file (absolute, normalized), its line range
+ * and the hunk itself in a fence longer than any backtick run inside it.
+ */
+export function formatHunkPrompt(worktreePath: string, filePath: string, hunk: readonly DiffRow[]): string {
+  const location = normalizeWorktreePath(`${worktreePath}/${filePath}`, false);
+  const newLines = hunk.filter((row) => row.kind === "add" || row.kind === "ctx").map((row) => row.newLine as number);
+  const oldLines = hunk.filter((row) => row.kind === "del").map((row) => row.oldLine as number);
+  const onNewSide = newLines.length > 0;
+  const lines = onNewSide ? newLines : oldLines;
+  const low = Math.min(...lines);
+  const high = Math.max(...lines);
+  const prefix = onNewSide ? "" : "old ";
+  const range = lines.length === 0 ? "hunk" : low === high ? `${prefix}line ${low}` : `${prefix}lines ${low}-${high}`;
+  const body = hunk.map((row) => row.text).join("\n");
+  const longestRun = Math.max(0, ...(body.match(/`+/g) ?? []).map((run) => run.length));
+  const fence = "`".repeat(Math.max(3, longestRun + 1));
+  return `Look at this diff hunk in ${location} (${range}) and explain or fix any problem you see:\n\n${fence}diff\n${body}\n${fence}`;
+}
+
+/** The rows of the hunk whose header row sits at `start` in `rows`. */
+function hunkRows(rows: readonly DiffRow[], start: number): DiffRow[] {
+  const picked = [rows[start]];
+  for (let i = start + 1; i < rows.length; i++) {
+    const row = rows[i];
+    if (row.kind === "hunk" || (row.kind === "meta" && !row.text.startsWith("\\"))) break;
+    picked.push(row);
+  }
+  return picked;
+}
+
 type SplitRow = { left: DiffRow | null; right: DiffRow | null; full?: DiffRow };
 
 function splitRows(rows: readonly DiffRow[]): SplitRow[] {
@@ -191,20 +304,6 @@ function splitRows(rows: readonly DiffRow[]): SplitRow[] {
   return result;
 }
 
-/** Friendly inline text for the structured codes todo 12 returns; anything else keeps its message. */
-function errorText(error: StructuredIpcError): string {
-  switch (error.code) {
-    case "GIT_NOTHING_TO_COMMIT":
-      return "Nothing is staged. Tick files under Working tree to stage them, then commit.";
-    case "GIT_NO_REMOTE":
-      return "This branch has no upstream and the repository has no 'origin' remote to push to.";
-    case "GIT_PUSH_REJECTED":
-      return "The remote rejected the push. Pull or rebase onto the remote branch, then push again.";
-    default:
-      return error.message;
-  }
-}
-
 const ROW_TONE: Record<DiffRowKind, string> = {
   add: "bg-emerald-500/15",
   del: "bg-red-500/15",
@@ -221,16 +320,64 @@ const GUTTER_TONE: Record<DiffRowKind, string> = {
   meta: "border-l-2 border-transparent",
 };
 
-export function ChangesPanel({ workspaceId, worktree, worktreePath, active = true }: ChangesPanelProps) {
+/** A whole-patch diff of a non-file scope (branch, turn tree, commit). */
+async function loadReviewDiff(target: ChangesTarget, scope: ReviewDiffScope): Promise<string> {
+  try {
+    return await invoke<string>("cmd_worktree_diff", { request: { ...target, scope, file: null } });
+  } catch (error) {
+    throw toIpcError(error);
+  }
+}
+
+type ScopeResult = { files: PatchFile[]; error: StructuredIpcError | null; loaded: boolean };
+const EMPTY_SCOPE_RESULT: ScopeResult = { files: [], error: null, loaded: false };
+
+type TurnPick = { source: number; turnId: string };
+
+/** The picked turn, else the newest turn of the first source that has any. */
+function effectiveTurn(sources: readonly TurnDiffSource[], pick: TurnPick | null): { source: number; turn: TurnSnapshot } | null {
+  if (pick) {
+    const availability = sources[pick.source]?.availability;
+    const turn = availability?.state === "available" ? availability.turns.find((candidate) => candidate.turnId === pick.turnId) : undefined;
+    if (turn) return { source: pick.source, turn };
+  }
+  for (let source = 0; source < sources.length; source++) {
+    const availability = sources[source].availability;
+    if (availability.state === "available" && availability.turns.length > 0) {
+      return { source, turn: availability.turns[availability.turns.length - 1] };
+    }
+  }
+  return null;
+}
+
+export function ChangesPanel({
+  workspaceId,
+  worktree,
+  worktreePath,
+  active = true,
+  baseBranch = "main",
+  turnSources = [],
+  pullRequestNumber = null,
+  onOpenSession,
+  onResumeHistory,
+}: ChangesPanelProps) {
   const [groups, setGroups] = useState<Record<ChangeGroup, ChangeEntry[]>>({ workingTree: [], staged: [] });
   const [loaded, setLoaded] = useState(false);
   const [selection, setSelection] = useState<Selection | null>(null);
   const [patch, setPatch] = useState<string | null>(null);
   const [diffError, setDiffError] = useState<StructuredIpcError | null>(null);
   const [mode, setMode] = useState<DiffViewMode>("unified");
-  const [busy, setBusy] = useState<null | "stage" | "commit" | "push">(null);
+  const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<StructuredIpcError | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [scope, setScope] = useState<ReviewScope>("uncommitted");
+  const [branchBase, setBranchBase] = useState(baseBranch);
+  const [commitSha, setCommitSha] = useState("");
+  const [turnPick, setTurnPick] = useState<TurnPick | null>(null);
+  const [scopeResult, setScopeResult] = useState<ScopeResult>(EMPTY_SCOPE_RESULT);
+  const [scopePath, setScopePath] = useState<string | null>(null);
+  const [write, setWrite] = useState<{ action: GitLandingAction; message: string; candidate: AgentTarget | null } | null>(null);
+  const [composerKey, setComposerKey] = useState(0);
   const wsId = worktree?.wsId;
   const slug = worktree?.slug;
   const request = useMemo<ChangesTarget>(
@@ -239,9 +386,11 @@ export function ChangesPanel({ workspaceId, worktree, worktreePath, active = tru
   );
   const refreshSeq = useRef(0);
   const diffSeq = useRef(0);
-  // `busy` state lags a render behind; this ref stops a second action (e.g. a repeated
-  // Cmd+Enter) from starting while one is still in flight.
+  const scopeSeq = useRef(0);
+  // `busy` state lags a render behind; this ref stops a second stage toggle from starting while
+  // one is still in flight.
   const inFlight = useRef(false);
+  const listScope = scope === "uncommitted" || scope === "staged";
 
   const refresh = useCallback(async () => {
     const seq = ++refreshSeq.current;
@@ -265,6 +414,12 @@ export function ChangesPanel({ workspaceId, worktree, worktreePath, active = tru
     }
   }, [request]);
 
+  // Staged scope shows only the index side; its selection falls back to the first staged file.
+  const listSelection = useMemo<Selection | null>(() => {
+    if (scope !== "staged" || selection?.group === "staged") return selection;
+    return groups.staged[0] ? { group: "staged", path: groups.staged[0].path } : null;
+  }, [groups, scope, selection]);
+
   const loadDiff = useCallback(async (target: Selection | null) => {
     const seq = ++diffSeq.current;
     if (!target) {
@@ -272,9 +427,9 @@ export function ChangesPanel({ workspaceId, worktree, worktreePath, active = tru
       setDiffError(null);
       return;
     }
-    const scope: GitDiffScope = { kind: target.group };
+    const diffScope: GitDiffScope = { kind: target.group };
     try {
-      const text = await getWorktreeDiff({ ...request, scope, file: target.path });
+      const text = await getWorktreeDiff({ ...request, scope: diffScope, file: target.path });
       if (seq !== diffSeq.current) return;
       setPatch(text);
       setDiffError(null);
@@ -298,14 +453,41 @@ export function ChangesPanel({ workspaceId, worktree, worktreePath, active = tru
 
   // Reload the diff whenever the selection or the file list changes while active.
   useEffect(() => {
+    if (!active || !listScope) return;
+    void loadDiff(listSelection);
+  }, [active, groups, listScope, listSelection, loadDiff]);
+
+  const pickedTurn = useMemo(() => effectiveTurn(turnSources, turnPick), [turnPick, turnSources]);
+  const turnFrom = pickedTurn?.turn.beforeTreeOid ?? null;
+  const turnTo = pickedTurn?.turn.afterTreeOid ?? null;
+  const scopeDiff = useMemo<ReviewDiffScope | null>(() => {
+    if (scope === "branch") return branchBase.trim() ? { kind: "branch", base: branchBase.trim() } : null;
+    if (scope === "commit") return commitSha ? { kind: "commit", sha: commitSha } : null;
+    if (scope === "turn" && turnFrom) return turnTo ? { kind: "tree", from: turnFrom, to: turnTo } : { kind: "tree", from: turnFrom };
+    return null;
+  }, [branchBase, commitSha, scope, turnFrom, turnTo]);
+
+  useEffect(() => {
     if (!active) return;
-    void loadDiff(selection);
-  }, [active, groups, loadDiff, selection]);
+    const seq = ++scopeSeq.current;
+    if (!scopeDiff) {
+      setScopeResult(EMPTY_SCOPE_RESULT);
+      return;
+    }
+    loadReviewDiff(request, scopeDiff).then(
+      (text) => {
+        if (seq === scopeSeq.current) setScopeResult({ files: splitPatchByFile(text), error: null, loaded: true });
+      },
+      (error: unknown) => {
+        if (seq === scopeSeq.current) setScopeResult({ files: [], error: toIpcError(error), loaded: true });
+      },
+    );
+  }, [active, request, scopeDiff]);
 
   const toggleStage = async (group: ChangeGroup, path: string) => {
     if (inFlight.current) return;
     inFlight.current = true;
-    setBusy("stage");
+    setBusy(true);
     setActionError(null);
     setNotice(null);
     try {
@@ -315,51 +497,35 @@ export function ChangesPanel({ workspaceId, worktree, worktreePath, active = tru
       setActionError(toIpcError(error));
     } finally {
       inFlight.current = false;
-      setBusy(null);
+      setBusy(false);
       await refresh();
     }
   };
 
-  const commit = useCallback(async (message: string, onSuccess: () => void) => {
-    const trimmed = message.trim();
-    if (!trimmed || inFlight.current) return;
-    inFlight.current = true;
-    setBusy("commit");
+  const requestWrite = useCallback((action: GitLandingAction, message = "") => {
     setActionError(null);
     setNotice(null);
-    try {
-      const sha = await commitWorktree({ ...request, message });
-      onSuccess();
-      setNotice(`Committed ${sha.slice(0, 8)}`);
-    } catch (error) {
-      setActionError(toIpcError(error));
-    } finally {
-      inFlight.current = false;
-      setBusy(null);
-      await refresh();
-    }
-  }, [refresh, request]);
+    setWrite({ action, message, candidate: liveAgentTargets(worktreePath)[0] ?? null });
+  }, [worktreePath]);
 
-  const push = useCallback(async () => {
-    if (inFlight.current) return;
-    inFlight.current = true;
-    setBusy("push");
-    setActionError(null);
-    setNotice(null);
-    try {
-      const result = await pushWorktree(request);
-      setNotice(`Pushed ${result.branch} to ${result.remote}`);
-    } catch (error) {
-      setActionError(toIpcError(error));
-    } finally {
-      inFlight.current = false;
-      setBusy(null);
-      await refresh();
+  const writeCompleted = useCallback((outcome: GitWriteOutcome) => {
+    if (outcome.kind === "commit") {
+      setComposerKey((key) => key + 1);
+      setNotice(`Committed ${shortSha(outcome.sha)}`);
+    } else if (outcome.kind === "push") {
+      setNotice(`Pushed ${outcome.branch} to ${outcome.remote || "its upstream"}`);
     }
-  }, [refresh, request]);
+    void refresh();
+  }, [refresh]);
 
   const empty = loaded && groups.workingTree.length === 0 && groups.staged.length === 0;
-  const selectionUntracked = Boolean(selection && selection.group === "workingTree" && isUntracked(groups, selection.path));
+  const selectionUntracked = Boolean(listSelection && listSelection.group === "workingTree" && isUntracked(groups, listSelection.path));
+  const scopeFile = scopeResult.files.find((file) => file.path === scopePath) ?? scopeResult.files[0] ?? null;
+  const viewPath = listScope ? listSelection?.path ?? null : scopeFile?.path ?? null;
+  const viewLabel = listScope ? (listSelection?.group === "staged" ? "Staged" : "Working tree") : SCOPE_LABEL[scope];
+  const file = useMemo(() => (viewPath === null ? null : { path: viewPath, label: viewLabel }), [viewLabel, viewPath]);
+  const turnUnavailableReason = scope === "turn" && !pickedTurn ? turnUnavailableReasonOf(turnSources) : null;
+  const visibleGroups: readonly ChangeGroup[] = scope === "staged" ? ["staged"] : ["staged", "workingTree"];
 
   return (
     <div data-testid="changes-panel" data-worktree-path={worktreePath} className="flex h-full min-h-0 w-full flex-col bg-background text-foreground">
@@ -376,106 +542,454 @@ export function ChangesPanel({ workspaceId, worktree, worktreePath, active = tru
               <RefreshCw className="size-3" />
             </button>
           </div>
+          <ScopeSelect value={scope} onChange={setScope} />
           <div className="min-h-0 flex-1 overflow-y-auto py-1 scrollbar-sleek">
-            {empty ? (
-              <div role="status" className="px-3 py-4 text-xs text-muted-foreground">No changes in this worktree.</div>
-            ) : null}
-            {(["staged", "workingTree"] as const).map((group) =>
-              groups[group].length > 0 ? (
-                <section key={group} aria-label={group === "staged" ? "Staged" : "Working tree"} className="mb-1">
-                  <h3 className="flex items-center justify-between px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-                    <span>{group === "staged" ? "Staged" : "Working tree"}</span>
-                    <span className="tabular-nums">{groups[group].length}</span>
-                  </h3>
-                  <ul className="m-0 list-none p-0">
-                    {groups[group].map((entry) => {
-                      const selected = selection?.group === group && selection.path === entry.path;
-                      return (
-                        <li
-                          key={`${group}:${entry.path}`}
-                          className={cn(
-                            "flex items-center gap-1.5 px-2 text-xs",
-                            selected ? "bg-accent text-foreground" : "text-muted-foreground hover:bg-accent/50",
-                          )}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={group === "staged"}
-                            disabled={busy !== null}
-                            aria-label={group === "staged" ? `Unstage ${entry.path}` : `Stage ${entry.path}`}
-                            onChange={() => void toggleStage(group, entry.path)}
-                            className="size-3 shrink-0 accent-primary"
-                          />
-                          <button
-                            type="button"
-                            aria-pressed={selected}
-                            onClick={() => setSelection({ group, path: entry.path })}
-                            title={entry.path}
-                            className="flex h-6 min-w-0 flex-1 items-center gap-1.5 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                          >
-                            <span className="min-w-0 flex-1 truncate font-mono">{entry.path}</span>
-                            <span className={cn("shrink-0 font-mono text-[10px]", statusTone(entry.status))}>{entry.status}</span>
-                          </button>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                </section>
-              ) : null,
+            {listScope ? (
+              <>
+                {empty ? (
+                  <div role="status" className="px-3 py-4 text-xs text-muted-foreground">No changes in this worktree.</div>
+                ) : scope === "staged" && loaded && groups.staged.length === 0 ? (
+                  <div role="status" className="px-3 py-4 text-xs text-muted-foreground">Nothing is staged.</div>
+                ) : null}
+                {visibleGroups.map((group) =>
+                  groups[group].length > 0 ? (
+                    <section key={group} aria-label={group === "staged" ? "Staged" : "Working tree"} className="mb-1">
+                      <h3 className="flex items-center justify-between px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                        <span>{group === "staged" ? "Staged" : "Working tree"}</span>
+                        <span className="tabular-nums">{groups[group].length}</span>
+                      </h3>
+                      <ul className="m-0 list-none p-0">
+                        {groups[group].map((entry) => {
+                          const selected = listSelection?.group === group && listSelection.path === entry.path;
+                          return (
+                            <li
+                              key={`${group}:${entry.path}`}
+                              className={cn(
+                                "flex items-center gap-1.5 px-2 text-xs",
+                                selected ? "bg-accent text-foreground" : "text-muted-foreground hover:bg-accent/50",
+                              )}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={group === "staged"}
+                                disabled={busy}
+                                aria-label={group === "staged" ? `Unstage ${entry.path}` : `Stage ${entry.path}`}
+                                onChange={() => void toggleStage(group, entry.path)}
+                                className="size-3 shrink-0 accent-primary"
+                              />
+                              <button
+                                type="button"
+                                aria-pressed={selected}
+                                onClick={() => setSelection({ group, path: entry.path })}
+                                title={entry.path}
+                                className="flex h-6 min-w-0 flex-1 items-center gap-1.5 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                              >
+                                <span className="min-w-0 flex-1 truncate font-mono">{entry.path}</span>
+                                <span className={cn("shrink-0 font-mono text-[10px]", statusTone(entry.status))}>{entry.status}</span>
+                              </button>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    </section>
+                  ) : null,
+                )}
+              </>
+            ) : (
+              <ScopeColumn
+                scope={scope}
+                workspaceId={workspaceId}
+                worktreePath={worktreePath}
+                branchBase={branchBase}
+                onBranchBase={setBranchBase}
+                commitSha={commitSha}
+                onCommitSha={setCommitSha}
+                turnSources={turnSources}
+                pickedTurn={pickedTurn}
+                onPickTurn={setTurnPick}
+                result={scopeResult}
+                selectedPath={scopeFile?.path ?? null}
+                onSelectPath={setScopePath}
+                onOpenSession={onOpenSession}
+                onResumeHistory={onResumeHistory}
+              />
             )}
           </div>
         </div>
 
         <ChangesDiffView
           worktreePath={worktreePath}
-          selection={selection}
+          file={file}
           mode={mode}
           onModeChange={setMode}
-          patch={patch}
-          diffError={diffError}
-          selectionUntracked={selectionUntracked}
+          patch={listScope ? patch : scopeFile?.patch ?? null}
+          diffError={listScope ? diffError : scopeResult.error}
+          emptyText={listScope && selectionUntracked ? "New untracked file with no text preview (empty, binary or too large)." : "No textual diff for this file."}
+          unavailableReason={turnUnavailableReason}
         />
       </div>
 
       <CommitComposer
-        disabled={busy !== null}
+        key={composerKey}
+        disabled={busy}
+        managed={worktree !== null}
         actionError={actionError}
         notice={notice}
-        onCommit={commit}
-        onPush={push}
+        onRequestWrite={requestWrite}
       />
+
+      {write ? (
+        <GitLandingConfirmModal
+          action={write.action}
+          workspaceId={workspaceId}
+          worktree={worktree}
+          worktreePath={worktreePath}
+          target={request}
+          baseBranch={branchBase}
+          commitMessage={write.message}
+          prNumber={pullRequestNumber}
+          attributionCandidate={write.candidate}
+          onClose={() => setWrite(null)}
+          onCompleted={writeCompleted}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+function turnUnavailableReasonOf(sources: readonly TurnDiffSource[]): string {
+  for (const source of sources) {
+    if (source.availability.state === "unavailable") return source.availability.reason;
+  }
+  return NO_TURN_BOUNDARY_SIGNAL;
+}
+
+const ScopeSelect = memo(function ScopeSelect({ value, onChange }: { value: ReviewScope; onChange: (scope: ReviewScope) => void }) {
+  return (
+    <div className="border-b border-border px-2 py-1.5">
+      <select
+        aria-label="Diff scope"
+        value={value}
+        onChange={(event) => onChange(event.target.value as ReviewScope)}
+        className="h-6 w-full rounded-md border border-input bg-background px-1.5 text-xs text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      >
+        {(Object.keys(SCOPE_LABEL) as ReviewScope[]).map((scope) => (
+          <option key={scope} value={scope}>{SCOPE_LABEL[scope]}</option>
+        ))}
+      </select>
+    </div>
+  );
+});
+
+type ScopeColumnProps = {
+  scope: ReviewScope;
+  workspaceId: string;
+  worktreePath: string;
+  branchBase: string;
+  onBranchBase: (base: string) => void;
+  commitSha: string;
+  onCommitSha: (sha: string) => void;
+  turnSources: readonly TurnDiffSource[];
+  pickedTurn: { source: number; turn: TurnSnapshot } | null;
+  onPickTurn: (pick: TurnPick) => void;
+  result: ScopeResult;
+  selectedPath: string | null;
+  onSelectPath: (path: string) => void;
+  onOpenSession?: (backendSessionId: string) => void;
+  onResumeHistory?: AgentHistoryDialogProps["onResume"];
+};
+
+/** The left column of a non-file scope: its controls, then the files of its patch. */
+function ScopeColumn(props: ScopeColumnProps) {
+  const { scope, result, selectedPath, onSelectPath } = props;
+  return (
+    <div className="flex flex-col gap-1">
+      {scope === "branch" ? (
+        <RefForm
+          label="Base branch"
+          initial={props.branchBase}
+          submitLabel="Compare"
+          onSubmit={props.onBranchBase}
+        />
+      ) : null}
+      {scope === "commit" ? (
+        <>
+          <RefForm label="Commit" initial={props.commitSha} submitLabel="Show" placeholder="sha" onSubmit={props.onCommitSha} />
+          {props.commitSha ? (
+            <CommitAttribution
+              key={props.commitSha}
+              workspaceId={props.workspaceId}
+              worktreePath={props.worktreePath}
+              sha={props.commitSha}
+              onOpenSession={props.onOpenSession}
+              onResumeHistory={props.onResumeHistory}
+            />
+          ) : null}
+        </>
+      ) : null}
+      {scope === "turn" ? <TurnList sources={props.turnSources} picked={props.pickedTurn} onPick={props.onPickTurn} /> : null}
+      {result.error ? (
+        <div role="alert" data-error-code={result.error.code} className="px-3 py-1 text-xs text-destructive">{result.error.message}</div>
+      ) : result.loaded && result.files.length === 0 ? (
+        <div role="status" className="px-3 py-2 text-xs text-muted-foreground">No changes in this scope.</div>
+      ) : null}
+      {result.files.length > 0 ? (
+        <ul aria-label={`${SCOPE_LABEL[scope]} files`} className="m-0 list-none p-0">
+          {result.files.map((file) => {
+            const selected = file.path === selectedPath;
+            return (
+              <li key={file.path}>
+                <button
+                  type="button"
+                  aria-pressed={selected}
+                  title={file.path}
+                  onClick={() => onSelectPath(file.path)}
+                  className={cn(
+                    "flex h-6 w-full items-center px-2 text-left font-mono text-xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                    selected ? "bg-accent text-foreground" : "text-muted-foreground hover:bg-accent/50",
+                  )}
+                >
+                  <span className="min-w-0 flex-1 truncate">{file.path}</span>
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      ) : null}
+    </div>
+  );
+}
+
+function RefForm({
+  label,
+  initial,
+  submitLabel,
+  placeholder,
+  onSubmit,
+}: {
+  label: string;
+  initial: string;
+  submitLabel: string;
+  placeholder?: string;
+  onSubmit: (value: string) => void;
+}) {
+  const [draft, setDraft] = useState(initial);
+  return (
+    <form
+      className="flex items-center gap-1 px-2 py-1"
+      onSubmit={(event) => {
+        event.preventDefault();
+        const value = draft.trim();
+        if (value) onSubmit(value);
+      }}
+    >
+      <input
+        aria-label={label}
+        value={draft}
+        placeholder={placeholder ?? label}
+        onChange={(event) => setDraft(event.target.value)}
+        className="h-6 min-w-0 flex-1 rounded-md border border-input bg-transparent px-1.5 font-mono text-xs outline-none placeholder:text-muted-foreground focus-visible:ring-1 focus-visible:ring-ring"
+      />
+      <button type="submit" disabled={draft.trim().length === 0} className="h-6 rounded-md border border-input px-2 text-xs hover:bg-accent disabled:pointer-events-none disabled:opacity-50">
+        {submitLabel}
+      </button>
+    </form>
+  );
+}
+
+function TurnList({
+  sources,
+  picked,
+  onPick,
+}: {
+  sources: readonly TurnDiffSource[];
+  picked: { source: number; turn: TurnSnapshot } | null;
+  onPick: (pick: TurnPick) => void;
+}) {
+  if (sources.length === 0) {
+    return (
+      <div role="status" data-testid="turn-diff-unavailable" data-reason={NO_TURN_BOUNDARY_SIGNAL} className="px-3 py-2 text-xs text-muted-foreground">
+        {NO_TURN_SIGNAL_TEXT}
+      </div>
+    );
+  }
+  return (
+    <div className="flex flex-col gap-1">
+      {sources.map((source, sourceIndex) => (
+        <section key={`${source.label}:${sourceIndex}`} aria-label={`${source.label} turns`}>
+          <h3 className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">{source.label}</h3>
+          {source.availability.state === "unavailable" ? (
+            <div role="status" data-testid="turn-diff-unavailable" data-reason={source.availability.reason} className="px-3 pb-1 text-xs text-muted-foreground">
+              {NO_TURN_SIGNAL_TEXT}
+            </div>
+          ) : (
+            <ul className="m-0 list-none p-0">
+              {source.availability.turns.map((turn, turnIndex) => {
+                const selected = picked?.source === sourceIndex && picked.turn.turnId === turn.turnId;
+                return (
+                  <li key={turn.turnId}>
+                    <button
+                      type="button"
+                      aria-pressed={selected}
+                      onClick={() => onPick({ source: sourceIndex, turnId: turn.turnId })}
+                      className={cn(
+                        "flex h-6 w-full items-center gap-1.5 px-2 text-left text-xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                        selected ? "bg-accent text-foreground" : "text-muted-foreground hover:bg-accent/50",
+                      )}
+                    >
+                      <span className="flex-1">Turn {turnIndex + 1}</span>
+                      <span className="text-[10px] tabular-nums">
+                        {turn.afterTreeOid ? new Date(turn.capturedAtMs).toLocaleTimeString() : "running"}
+                      </span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </section>
+      ))}
+    </div>
+  );
+}
+
+/** Mirrors `WhyReport` in `src-tauri/src/attribution.rs` (serialized with Rust field names). */
+type AttributionSource = "trailer" | "note" | "file_overlap";
+type AttributionCandidate = {
+  session_id: string | null;
+  agent: string | null;
+  confidence: number;
+  source: AttributionSource;
+  evidence: { matched_files: string[]; session_alive: boolean | null };
+};
+type WhyReport = { sha: string; committed_at_ms: number; files: string[]; candidates: AttributionCandidate[] };
+
+const ATTRIBUTION_SOURCE_LABEL: Record<AttributionSource, string> = {
+  trailer: "Trailer",
+  note: "Note",
+  file_overlap: "File overlap",
+};
+
+export function attributionPillText(candidate: Pick<AttributionCandidate, "source" | "confidence">): string {
+  const percent = candidate.source === "trailer" ? 100 : Math.round(Math.min(1, Math.max(0, candidate.confidence)) * 100);
+  return `${ATTRIBUTION_SOURCE_LABEL[candidate.source]} \u00b7 ${percent}%`;
+}
+
+/** The commit header: which session made it (`ferryx why`), with a jump to that session. */
+function CommitAttribution({
+  workspaceId,
+  worktreePath,
+  sha,
+  onOpenSession,
+  onResumeHistory,
+}: {
+  workspaceId: string;
+  worktreePath: string;
+  sha: string;
+  onOpenSession?: (backendSessionId: string) => void;
+  onResumeHistory?: AgentHistoryDialogProps["onResume"];
+}) {
+  const [report, setReport] = useState<WhyReport | null>(null);
+  const [error, setError] = useState<StructuredIpcError | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
+
+  useEffect(() => {
+    let live = true;
+    invoke<WhyReport>("cmd_attribution_why", { repo: worktreePath, sha }).then(
+      (next) => {
+        if (live) setReport(next);
+      },
+      (raw: unknown) => {
+        if (live) setError(toIpcError(raw));
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [sha, worktreePath]);
+
+  if (error) {
+    return <div role="alert" data-testid="commit-attribution-error" data-error-code={error.code} className="px-3 py-1 text-xs text-destructive">{error.message}</div>;
+  }
+  if (!report) return <div role="status" className="px-3 py-1 text-xs text-muted-foreground">Reading attribution...</div>;
+  const best = report.candidates.reduce<AttributionCandidate | null>(
+    (top, candidate) => (top === null || candidate.confidence > top.confidence ? candidate : top),
+    null,
+  );
+  if (!best) {
+    return <div data-testid="commit-attribution" data-source="none" className="px-3 py-1 text-xs text-muted-foreground">No session is attributed to {shortSha(report.sha)}.</div>;
+  }
+  const sessionId = best.session_id;
+  const live = sessionId !== null && (best.evidence.session_alive === true || liveAgentTargets(worktreePath).some((target) => target.backendSessionId === sessionId));
+  const projectName = worktreePath.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || worktreePath;
+  return (
+    <div data-testid="commit-attribution" data-source={best.source} className="flex flex-wrap items-center gap-1.5 px-2 py-1 text-xs">
+      <span
+        data-testid="attribution-pill"
+        title={best.evidence.matched_files.length > 0 ? best.evidence.matched_files.join("\n") : undefined}
+        className="rounded-full border border-border bg-muted/40 px-2 py-0.5 text-[11px] text-foreground"
+      >
+        {attributionPillText(best)}
+      </span>
+      {best.agent ? <span className="text-muted-foreground">{agentDisplayNameForType(best.agent) || best.agent}</span> : null}
+      {live && onOpenSession && sessionId ? (
+        <button type="button" onClick={() => onOpenSession(sessionId)} className="h-6 rounded-md border border-input px-2 hover:bg-accent">
+          Open session
+        </button>
+      ) : (
+        <button type="button" onClick={() => setHistoryOpen(true)} className="h-6 rounded-md border border-input px-2 hover:bg-accent">
+          {"Exited \u2014 open in history"}
+        </button>
+      )}
+      {historyOpen ? (
+        <AgentHistoryDialog
+          workspaceId={workspaceId}
+          projectName={projectName}
+          cwd={worktreePath}
+          onClose={() => setHistoryOpen(false)}
+          onResume={(entry) => {
+            setHistoryOpen(false);
+            onResumeHistory?.(entry);
+          }}
+        />
+      ) : null}
     </div>
   );
 }
 
 type ChangesDiffViewProps = {
   worktreePath: string;
-  selection: Selection | null;
+  file: { path: string; label: string } | null;
   mode: DiffViewMode;
   onModeChange: (mode: DiffViewMode) => void;
   patch: string | null;
   diffError: StructuredIpcError | null;
-  selectionUntracked: boolean;
+  emptyText: string;
+  /** A turn scope with no snapshot: its reason is shown instead of a blank diff. */
+  unavailableReason: string | null;
 };
 
 const ChangesDiffView = memo(function ChangesDiffView({
   worktreePath,
-  selection,
+  file,
   mode,
   onModeChange,
   patch,
   diffError,
-  selectionUntracked,
+  emptyText,
+  unavailableReason,
 }: ChangesDiffViewProps) {
   const rows = useMemo(() => (patch ? parseUnifiedDiff(patch) : []), [patch]);
   const split = useMemo(() => (mode === "split" ? splitRows(rows) : []), [mode, rows]);
   const highlighted = useMemo(() => (patch ? highlightLines(patch, "diff") : null), [patch]);
   const notes = useDiffNotes(worktreePath);
-  const filePath = selection?.path ?? null;
+  const delivery = useAgentDelivery(worktreePath);
+  const filePath = file?.path ?? null;
   // The shift-click anchor outlives file switches so a range across two files can be refused.
   const [anchor, setAnchor] = useState<{ filePath: string; index: number } | null>(null);
   const [composer, setComposer] = useState<{ draft: DiffNoteDraft; afterIndex: number } | null>(null);
   const [noteError, setNoteError] = useState<string | null>(null);
+  const [sentNotice, setSentNotice] = useState<string | null>(null);
   const notedLines = useMemo(() => {
     const keys = new Set<string>();
     for (const note of notes) {
@@ -505,6 +1019,28 @@ const ChangesDiffView = memo(function ChangesDiffView({
     setComposer({ draft: noteDraftForRows(filePath, [row]), afterIndex: row.index });
   };
 
+  const askAboutHunk = (row: DiffRow) => {
+    if (!filePath) return;
+    const start = rows.indexOf(row);
+    if (start < 0) return;
+    setSentNotice(null);
+    delivery.request(formatHunkPrompt(worktreePath, filePath, hunkRows(rows, start)), (title) => setSentNotice(`Sent to ${title}`));
+  };
+
+  const hunkAction = (row: DiffRow) =>
+    row.kind === "hunk" ? (
+      <button
+        type="button"
+        aria-label={`Ask agent about hunk at line ${hunkStartLine(row.text)}`}
+        onClick={() => askAboutHunk(row)}
+        disabled={delivery.sending}
+        className="sticky right-0 ml-auto mr-2 inline-flex h-5 shrink-0 items-center gap-1 rounded-md border border-border bg-background px-1.5 font-sans text-[11px] text-foreground hover:bg-accent disabled:pointer-events-none disabled:opacity-50"
+      >
+        <Bot className="size-3" />
+        Ask agent
+      </button>
+    ) : null;
+
   const composerFor = (index: number | undefined) =>
     composer && composer.draft.filePath === filePath && composer.afterIndex === index ? (
       <div className="border-y border-border bg-muted/30 px-3 py-2 font-sans">
@@ -524,12 +1060,8 @@ const ChangesDiffView = memo(function ChangesDiffView({
     <div className="flex min-w-0 flex-1 flex-col">
       <div className="flex h-8 shrink-0 items-center gap-2 border-b border-border px-3">
         <span className="min-w-0 flex-1 truncate font-mono text-xs">
-          {selection ? selection.path : ""}
-          {selection ? (
-            <span className="ml-2 font-sans text-[10px] text-muted-foreground">
-              {selection.group === "staged" ? "Staged" : "Working tree"}
-            </span>
-          ) : null}
+          {file ? file.path : ""}
+          {file ? <span className="ml-2 font-sans text-[10px] text-muted-foreground">{file.label}</span> : null}
         </span>
         <SegmentedControl<DiffViewMode>
           label="Diff layout"
@@ -542,19 +1074,20 @@ const ChangesDiffView = memo(function ChangesDiffView({
           ]}
         />
       </div>
-      <DiffNotesBar worktreePath={worktreePath} notes={notes} />
+      <DiffNotesBar worktreePath={worktreePath} notes={notes} delivery={delivery} />
+      <AgentDeliveryStatus delivery={delivery} sentNotice={sentNotice} />
       <div data-testid="changes-diff" data-mode={mode} className="min-h-0 flex-1 overflow-auto font-mono text-xs leading-5 scrollbar-sleek">
         {noteError ? (
           <div role="alert" data-testid="diff-note-error" className="px-3 py-1.5 font-sans text-destructive">{noteError}</div>
         ) : null}
-        {diffError ? (
-          <div role="alert" data-error-code={diffError.code} className="px-3 py-2 text-destructive">{errorText(diffError)}</div>
-        ) : !selection ? null : rows.length === 0 && patch !== null ? (
-          <div role="status" className="px-3 py-4 font-sans text-muted-foreground">
-            {selectionUntracked
-              ? "New untracked file with no text preview (empty, binary or too large)."
-              : "No textual diff for this file."}
+        {unavailableReason ? (
+          <div role="status" data-testid="turn-diff-unavailable-view" data-reason={unavailableReason} className="px-3 py-4 font-sans text-muted-foreground">
+            {NO_TURN_SIGNAL_TEXT}
           </div>
+        ) : diffError ? (
+          <div role="alert" data-error-code={diffError.code} className="px-3 py-2 text-destructive">{diffError.message}</div>
+        ) : !file ? null : rows.length === 0 && patch !== null ? (
+          <div role="status" className="px-3 py-4 font-sans text-muted-foreground">{emptyText}</div>
         ) : mode === "unified" ? (
           <div className="min-w-max py-1">
             {rows.map((row) => (
@@ -564,6 +1097,7 @@ const ChangesDiffView = memo(function ChangesDiffView({
                   <span aria-hidden className="w-10 shrink-0 select-none pr-1 text-right text-muted-foreground/70 tabular-nums">{row.oldLine ?? ""}</span>
                   <span aria-hidden className="w-10 shrink-0 select-none pr-2 text-right text-muted-foreground/70 tabular-nums">{row.newLine ?? ""}</span>
                   <DiffText row={row} html={highlighted?.[row.index]} />
+                  {hunkAction(row)}
                 </div>
                 {composerFor(row.index)}
               </Fragment>
@@ -577,6 +1111,7 @@ const ChangesDiffView = memo(function ChangesDiffView({
                   <div data-testid="diff-row" data-kind={pair.full.kind} className={cn("flex", ROW_TONE[pair.full.kind])}>
                     <span className="w-14 shrink-0" />
                     <DiffText row={pair.full} html={highlighted?.[pair.full.index]} />
+                    {hunkAction(pair.full)}
                   </div>
                 ) : (
                   <div className="grid grid-cols-2">
@@ -595,32 +1130,39 @@ const ChangesDiffView = memo(function ChangesDiffView({
   );
 });
 
+function hunkStartLine(header: string): number {
+  const match = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(header);
+  return match ? Number(match[2]) : 0;
+}
+
 type CommitComposerProps = {
   disabled: boolean;
+  /** A managed worktree can also open, merge and land a pull request. */
+  managed: boolean;
   actionError: StructuredIpcError | null;
   notice: string | null;
-  onCommit: (message: string, onSuccess: () => void) => Promise<void>;
-  onPush: () => Promise<void>;
+  onRequestWrite: (action: GitLandingAction, message?: string) => void;
 };
 
 const CommitComposer = memo(function CommitComposer({
   disabled,
+  managed,
   actionError,
   notice,
-  onCommit,
-  onPush,
+  onRequestWrite,
 }: CommitComposerProps) {
   const [message, setMessage] = useState("");
   const submitCommit = () => {
     if (message.trim().length === 0) return;
-    void onCommit(message, () => setMessage(""));
+    onRequestWrite("commit", message);
   };
+  const secondary = "inline-flex h-7 items-center gap-1 rounded-md border border-input px-2.5 text-xs hover:bg-accent disabled:pointer-events-none disabled:opacity-50";
 
   return (
     <div className="shrink-0 border-t border-border p-2">
       {actionError ? (
         <div role="alert" data-error-code={actionError.code} className="mb-2 rounded border border-destructive/40 bg-destructive/10 px-2 py-1.5 text-xs text-destructive">
-          {errorText(actionError)}
+          {actionError.message}
         </div>
       ) : notice ? (
         <div role="status" className="mb-2 px-1 text-xs text-muted-foreground">{notice}</div>
@@ -650,17 +1192,28 @@ const CommitComposer = memo(function CommitComposer({
             <GitCommitHorizontal className="size-3.5" />
             Commit
           </button>
-          <button
-            type="button"
-            onClick={() => void onPush()}
-            disabled={disabled}
-            className="inline-flex h-7 items-center gap-1 rounded-md border border-input px-3 text-xs hover:bg-accent disabled:pointer-events-none disabled:opacity-50"
-          >
+          <button type="button" onClick={() => onRequestWrite("push")} disabled={disabled} className={secondary}>
             <Upload className="size-3.5" />
             Push
           </button>
         </div>
       </div>
+      {managed ? (
+        <div className="mt-1.5 flex flex-wrap justify-end gap-1">
+          <button type="button" onClick={() => onRequestWrite("prCreate")} disabled={disabled} className={secondary}>
+            <GitPullRequest className="size-3.5" />
+            {GIT_ACTION_LABEL.prCreate}
+          </button>
+          <button type="button" onClick={() => onRequestWrite("prMergeSquash")} disabled={disabled} className={secondary}>
+            <GitMerge className="size-3.5" />
+            {GIT_ACTION_LABEL.prMergeSquash}
+          </button>
+          <button type="button" onClick={() => onRequestWrite("land")} disabled={disabled} className={secondary}>
+            <PlaneLanding className="size-3.5" />
+            {GIT_ACTION_LABEL.land}
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 });
@@ -819,19 +1372,22 @@ function liveAgentTargets(worktreePath: string): AgentTarget[] {
   return targets;
 }
 
-/** Every note on this worktree, across files, with edit and delete. The header row holds the bar's actions. */
-function DiffNotesBar({ worktreePath, notes }: { worktreePath: string; notes: readonly DiffNote[] }) {
-  const [editingId, setEditingId] = useState<string | null>(null);
+type AgentDelivery = ReturnType<typeof useAgentDelivery>;
+
+/**
+ * The one send path of the Changes panel (review notes and per-hunk questions): a live agent in
+ * this worktree through `cmd_agent_deliver`, else a new hand-off agent. One request id per
+ * (target, text): a retry of the same send reuses it so the daemon deduplicates it; a changed
+ * text or another target is a new send.
+ */
+function useAgentDelivery(worktreePath: string) {
   const [sending, setSending] = useState(false);
-  const [picker, setPicker] = useState<AgentTarget[] | null>(null);
+  const [picker, setPicker] = useState<{ targets: AgentTarget[]; text: string; onSent: (title: string) => void } | null>(null);
   const [sendError, setSendError] = useState<StructuredIpcError | null>(null);
-  // One request id per (target, text): a retry of the same send reuses it so the daemon
-  // deduplicates it; a changed note or another target is a new send.
   const attempt = useRef<{ key: string; requestId: string } | null>(null);
 
-  const send = async (target: AgentTarget | null) => {
+  const deliver = async (target: AgentTarget | null, text: string, onSent: (title: string) => void) => {
     if (sending) return;
-    const text = AGENT_NOTES_PREFIX + formatDiffNotes(notes);
     const key = `${target?.backendSessionId ?? "spawn"}\u0000${text}`;
     if (attempt.current?.key !== key) attempt.current = { key, requestId: crypto.randomUUID() };
     const { requestId } = attempt.current;
@@ -841,7 +1397,7 @@ function DiffNotesBar({ worktreePath, notes }: { worktreePath: string; notes: re
     try {
       if (target) {
         const { delivery } = await deliverToAgent({ sessionId: target.backendSessionId, text, requestId });
-        // `notReady` typed nothing: keep the notes and the request id so "Send" can be retried.
+        // `notReady` typed nothing: keep the text and the request id so the send can be retried.
         if (delivery.stage === "notReady") {
           setSendError({ code: delivery.code, message: "The agent is busy, try again when it is idle.", details: {} });
           return;
@@ -851,7 +1407,7 @@ function DiffNotesBar({ worktreePath, notes }: { worktreePath: string; notes: re
         await spawnAgent({ agent: HAND_OFF_AGENT, cwd: worktreePath, prompt: text, requestId });
       }
       attempt.current = null;
-      clearNotes(worktreePath);
+      onSent(target?.title ?? `a new ${agentDisplayNameForType(HAND_OFF_AGENT) || HAND_OFF_AGENT} pane`);
     } catch (error) {
       setSendError(toIpcError(error));
     } finally {
@@ -859,14 +1415,60 @@ function DiffNotesBar({ worktreePath, notes }: { worktreePath: string; notes: re
     }
   };
 
-  const sendToAgent = () => {
+  const request = (text: string, onSent: (title: string) => void) => {
     const targets = liveAgentTargets(worktreePath);
     if (targets.length > 1) {
       setSendError(null);
-      setPicker(targets);
+      setPicker({ targets, text, onSent });
       return;
     }
-    void send(targets[0] ?? null);
+    void deliver(targets[0] ?? null, text, onSent);
+  };
+
+  return { sending, picker, sendError, deliver, request, cancelPicker: () => setPicker(null) };
+}
+
+/** The agent picker when several agents run here, and the last refused send. */
+function AgentDeliveryStatus({ delivery, sentNotice }: { delivery: AgentDelivery; sentNotice: string | null }) {
+  const { picker, sendError } = delivery;
+  if (!picker && !sendError && !sentNotice) return null;
+  return (
+    <div className="shrink-0 border-b border-border px-3 py-1 text-xs">
+      {picker ? (
+        <div role="group" aria-label="Choose an agent" className="mb-1 flex flex-wrap items-center gap-1 rounded border border-border bg-background px-2 py-1">
+          <span className="text-[11px] text-muted-foreground">Several agents run in this worktree:</span>
+          {picker.targets.map((target) => (
+            <button
+              key={target.backendSessionId}
+              type="button"
+              onClick={() => void delivery.deliver(target, picker.text, picker.onSent)}
+              className="h-6 max-w-56 truncate rounded-md border border-input px-2 text-xs hover:bg-accent"
+            >
+              {target.title}
+            </button>
+          ))}
+          <button type="button" onClick={delivery.cancelPicker} className="h-6 rounded-md px-2 text-xs text-muted-foreground hover:bg-accent">
+            Cancel
+          </button>
+        </div>
+      ) : null}
+      {sendError ? (
+        <div role="alert" data-testid="diff-notes-send-error" data-error-code={sendError.code} className="mb-1 rounded border border-destructive/40 bg-destructive/10 px-2 py-1 text-destructive">
+          Not sent ({sendError.code}): {sendError.message}
+        </div>
+      ) : sentNotice ? (
+        <div role="status" data-testid="agent-delivery-sent" className="text-muted-foreground">{sentNotice}</div>
+      ) : null}
+    </div>
+  );
+}
+
+/** Every note on this worktree, across files, with edit and delete. The header row holds the bar's actions. */
+function DiffNotesBar({ worktreePath, notes, delivery }: { worktreePath: string; notes: readonly DiffNote[]; delivery: AgentDelivery }) {
+  const [editingId, setEditingId] = useState<string | null>(null);
+
+  const sendToAgent = () => {
+    delivery.request(AGENT_NOTES_PREFIX + formatDiffNotes(notes), () => clearNotes(worktreePath));
   };
 
   if (notes.length === 0) return null;
@@ -877,36 +1479,13 @@ function DiffNotesBar({ worktreePath, notes }: { worktreePath: string; notes: re
         <button
           type="button"
           onClick={sendToAgent}
-          disabled={sending}
+          disabled={delivery.sending}
           className="inline-flex h-6 items-center gap-1 rounded-md bg-primary px-2 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:pointer-events-none disabled:opacity-50"
         >
           <Bot className="size-3.5" />
-          {sending ? "Sending..." : "Send to agent"}
+          {delivery.sending ? "Sending..." : "Send to agent"}
         </button>
       </div>
-      {picker ? (
-        <div role="group" aria-label="Choose an agent" className="mb-1 flex flex-wrap items-center gap-1 rounded border border-border bg-background px-2 py-1">
-          <span className="text-[11px] text-muted-foreground">Several agents run in this worktree:</span>
-          {picker.map((target) => (
-            <button
-              key={target.backendSessionId}
-              type="button"
-              onClick={() => void send(target)}
-              className="h-6 max-w-56 truncate rounded-md border border-input px-2 text-xs hover:bg-accent"
-            >
-              {target.title}
-            </button>
-          ))}
-          <button type="button" onClick={() => setPicker(null)} className="h-6 rounded-md px-2 text-xs text-muted-foreground hover:bg-accent">
-            Cancel
-          </button>
-        </div>
-      ) : null}
-      {sendError ? (
-        <div role="alert" data-testid="diff-notes-send-error" data-error-code={sendError.code} className="mb-1 rounded border border-destructive/40 bg-destructive/10 px-2 py-1 text-destructive">
-          Not sent ({sendError.code}): {sendError.message}
-        </div>
-      ) : null}
       <ul className="m-0 list-none p-0">
         {notes.map((note) => (
           <li key={note.id} data-testid="diff-note" className="py-1">
