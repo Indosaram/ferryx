@@ -10849,11 +10849,8 @@ impl DaemonServer {
                             tokio::select! {
                                 read = reader.read_line(&mut control) => {
                                     if !matches!(read, Ok(n) if n > 0) { return; }
-                                    let Ok(value) = serde_json::from_str::<serde_json::Value>(&control) else { return; };
-                                    if let (Some(cols), Some(rows)) = (value["cols"].as_u64(), value["rows"].as_u64()) {
-                                        let (Ok(cols), Ok(rows)) = (u16::try_from(cols), u16::try_from(rows)) else { return; };
-                                        subscriber.resize(cols, rows);
-                                    }
+                                    let Ok(size) = serde_json::from_str::<super::protocol::GridResize>(&control) else { return; };
+                                    subscriber.resize(size.cols, size.rows);
                                 }
                                 chunk = output.recv() => {
                                     match chunk {

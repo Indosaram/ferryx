@@ -4683,8 +4683,9 @@ impl DaemonClient {
                     _ = tx.closed() => break,
                     control = controls.recv() => {
                         let Some((cols, rows)) = control else { break; };
-                        let json = format!("{{\"cols\":{cols},\"rows\":{rows}}}\n");
-                        if writer.write_all(json.as_bytes()).await.is_err() || writer.flush().await.is_err() { break; }
+                        let Ok(mut json) = serde_json::to_vec(&super::protocol::GridResize { cols, rows }) else { break; };
+                        json.push(b'\n');
+                        if writer.write_all(&json).await.is_err() || writer.flush().await.is_err() { break; }
                     }
                     read = reader.read_line(&mut line) => {
                         if !matches!(read, Ok(n) if n > 0) { break; }

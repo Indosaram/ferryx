@@ -12,6 +12,13 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::path::PathBuf;
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GridResize {
+    pub cols: u16,
+    pub rows: u16,
+}
+
 #[cfg(not(any(feature = "qa-protocol-bump", feature = "qa-protocol-next")))]
 pub const DAEMON_PROTOCOL_VERSION: u32 = 6;
 /// QA build only (feature qa-protocol-bump): a future protocol, to test the mismatch path.
