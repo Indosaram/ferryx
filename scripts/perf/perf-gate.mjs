@@ -108,6 +108,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -1389,8 +1390,10 @@ async function main(argv = process.argv.slice(2)) {
         const seed = `PERFGATESEED${Date.now().toString(36)}`;
         const sessionFile = path.join(layout.sessions, 'session_state.json');
         guiSessionFile = sessionFile;
+        // The GUI registers the project by its canonical path (macOS /tmp is /private/tmp); a seeded
+        // worktree path that differs makes it detach every restored pane as another worktree's.
         writeFileSync(sessionFile, JSON.stringify(guiSessionState({
-          workspaceId: WORKSPACE_ID, repoRoot: layout.project, backendIds: sessionIds, daemonEpoch: connected.handshake.epoch, seed, now: Date.now(),
+          workspaceId: WORKSPACE_ID, repoRoot: realpathSync(layout.project), backendIds: sessionIds, daemonEpoch: connected.handshake.epoch, seed, now: Date.now(),
           incarnations: sessionIncarnations,
           split: options.guiCycleTabs,
         })));
