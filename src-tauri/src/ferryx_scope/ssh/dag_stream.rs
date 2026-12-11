@@ -1,21 +1,33 @@
 //! Helper-owned DAG subscription streaming.
 //!
-//! Change detection is owned by the helper process: one watcher thread per
-//! subscription scans the project's journal directory, compares full checkpoint
-//! *content* hashes (so a rewrite that preserves mtime is still an update), and
-//! parks on a condvar between scans. Consumers block in `dag.next` and are woken
-//! by that watcher, so the desktop never drives a periodic RPC poll and never
-//! resends its known-run set: dedup state lives here, per subscription.
+//! Change detection is owned by the helper process: every subscription on one
+//! journal directory (keyed by its canonical path) shares one watcher. The
+//! watcher sleeps on filesystem change notifications (`notify`), scans the
+//! directory only when one arrives, compares full checkpoint *content* hashes
+//! (so a rewrite that preserves mtime is still an update), and hands each
+//! change to every subscription on that directory. A full content-hash sweep
+//! runs every 5 minutes as a safety net; where notifications are unavailable
+//! the watcher polls once a second instead. Consumers block in `dag.next` and
+//! are woken by that watcher, so the desktop never drives a periodic RPC poll
+//! and never resends its known-run set: dedup state lives here, per
+//! subscription.
 //!
 //! Subscriptions are strictly independent of PTY sessions. A watcher thread
 //! never reads or mutates `Runtime::sessions`, never owns a PTY, and its exit
 //! has no effect on any running child process.
+use notify::{
+    event::{AccessKind, AccessMode},
+    EventKind, RecursiveMode, Watcher,
+};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, Weak},
-    time::Duration,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Condvar, Mutex, Weak,
+    },
+    time::{Duration, Instant},
 };
 
 use super::dag_journal::parse_run_checkpoint;
@@ -46,13 +58,18 @@ pub const MAX_WAIT_MS: u64 = 10_000;
 /// `MAX_WAIT_MS` later), and this TTL covers any consumer that stops calling
 /// without closing its connection at all.
 pub const IDLE_TTL: Duration = Duration::from_secs(60);
-/// Watcher rescan interval. The consumer is woken immediately on change, so this
-/// only bounds detection latency inside the helper, never client round trips.
-const WATCH_INTERVAL: Duration = Duration::from_millis(120);
-/// Full content-hash sweep interval. Between sweeps the watcher only probes a
-/// checkpoint whose (len, mtime, inode) changed; the sweep still catches a
-/// rewrite that preserves all three.
-const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
+/// Full content-hash sweep interval while change notifications cover the
+/// directory. A notification already names the file it is about, so this is
+/// only a safety net for a change the platform failed to report.
+const SAFETY_SWEEP_INTERVAL: Duration = Duration::from_secs(300);
+/// Rescan interval while no notifications cover the directory: `notify` could
+/// not start, the watch could not be added, or the directory is absent.
+const POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// Full content-hash sweep interval while polling. Between sweeps a poll only
+/// probes a checkpoint whose (len, mtime, inode) changed.
+const POLL_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
+/// The watcher thread only stats, reads and hashes files.
+const WATCH_THREAD_STACK: usize = 256 * 1024;
 
 type Stamp = (u64, Option<std::time::SystemTime>, u64);
 
@@ -89,6 +106,7 @@ struct State {
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 struct Subscription {
+    /// Canonical runs directory; also the key of the watcher it shares.
     runs_dir: PathBuf,
     owner: u64,
     state: Mutex<State>,
@@ -105,9 +123,17 @@ impl Subscription {
     }
 }
 
+/// Lock order: `subscriptions`, then `watchers`, then a watcher's
+/// `subscribers`, then a subscription's `state`.
+struct Shared {
+    subscriptions: Mutex<HashMap<String, Arc<Subscription>>>,
+    watchers: Mutex<HashMap<PathBuf, Arc<DirWatch>>>,
+}
+
 pub struct DagStreams {
-    subscriptions: Arc<Mutex<HashMap<String, Arc<Subscription>>>>,
+    shared: Arc<Shared>,
     wake: Wake,
+    idle_ttl: Duration,
 }
 
 /// A consumer waiting for the next frame of one subscription without holding a thread. It
@@ -233,14 +259,23 @@ impl DagStreams {
     }
 
     pub fn with_wake(wake: Wake) -> Self {
+        Self::with_idle_ttl(wake, IDLE_TTL)
+    }
+
+    fn with_idle_ttl(wake: Wake, idle_ttl: Duration) -> Self {
         Self {
-            subscriptions: Arc::new(Mutex::new(HashMap::new())),
+            shared: Arc::new(Shared {
+                subscriptions: Mutex::new(HashMap::new()),
+                watchers: Mutex::new(HashMap::new()),
+            }),
             wake,
+            idle_ttl,
         }
     }
 
     fn get(&self, id: &str) -> Result<Arc<Subscription>, String> {
-        self.subscriptions
+        self.shared
+            .subscriptions
             .lock()
             .map_err(|e| e.to_string())?
             .get(id)
@@ -251,6 +286,9 @@ impl DagStreams {
     /// Opens a subscription on `runs_dir` and returns the first frame, which
     /// carries the current inventory (bounded; `more` signals a continuation).
     pub fn subscribe(&self, runs_dir: PathBuf, owner: u64) -> Result<Value, String> {
+        // Every spelling of one directory shares its watcher. A directory that does
+        // not exist yet keeps the path it was given.
+        let runs_dir = std::fs::canonicalize(&runs_dir).unwrap_or(runs_dir);
         let id = uuid::Uuid::new_v4().to_string();
         let subscription = Arc::new(Subscription {
             runs_dir,
@@ -271,7 +309,11 @@ impl DagStreams {
         });
 
         {
-            let mut subscriptions = self.subscriptions.lock().map_err(|e| e.to_string())?;
+            let mut subscriptions = self
+                .shared
+                .subscriptions
+                .lock()
+                .map_err(|e| e.to_string())?;
             // Reap anything the watcher closed on its own (idle TTL) so an
             // abandoned subscription never consumes a slot.
             subscriptions.retain(|_, s| !s.state.lock().map(|st| st.closed).unwrap_or(true));
@@ -281,10 +323,14 @@ impl DagStreams {
             subscriptions.insert(id.clone(), subscription.clone());
         }
 
-        let watched = subscription.clone();
-        let watched_id = id.clone();
-        let registry = Arc::downgrade(&self.subscriptions);
-        std::thread::spawn(move || watch(watched, watched_id, registry));
+        // Attached before the first frame reads the directory, so a change made
+        // after that read is always reported.
+        if let Err(error) = attach(&self.shared, &subscription, self.idle_ttl) {
+            if let Ok(mut subscriptions) = self.shared.subscriptions.lock() {
+                subscriptions.remove(&id);
+            }
+            return Err(error);
+        }
 
         deliver(&subscription, &id)
     }
@@ -339,7 +385,7 @@ impl DagStreams {
             drop(state);
             // Terminal frame: the id is retired, so the next call is
             // NOT_FOUND rather than an endless closed-frame loop.
-            if let Ok(mut subscriptions) = self.subscriptions.lock() {
+            if let Ok(mut subscriptions) = self.shared.subscriptions.lock() {
                 subscriptions.remove(&id);
             }
             return Ok(json!({
@@ -358,14 +404,17 @@ impl DagStreams {
 
     pub fn unsubscribe(&self, id: &str) -> Result<Value, String> {
         let removed = {
-            let mut subscriptions = self.subscriptions.lock().map_err(|e| e.to_string())?;
-            subscriptions.retain(|key, s| {
-                key == id || !s.state.lock().map(|st| st.closed).unwrap_or(true)
-            });
+            let mut subscriptions = self
+                .shared
+                .subscriptions
+                .lock()
+                .map_err(|e| e.to_string())?;
+            subscriptions
+                .retain(|key, s| key == id || !s.state.lock().map(|st| st.closed).unwrap_or(true));
             subscriptions.remove(id)
         };
         let subscription = removed.ok_or_else(|| "NOT_FOUND".to_string())?;
-        close(&subscription);
+        close(&self.shared, &subscription);
         Ok(json!({ "subscriptionId": id, "closed": true }))
     }
 
@@ -375,7 +424,7 @@ impl DagStreams {
             return;
         }
         let mut closing = Vec::new();
-        if let Ok(mut subscriptions) = self.subscriptions.lock() {
+        if let Ok(mut subscriptions) = self.shared.subscriptions.lock() {
             subscriptions.retain(|_, subscription| {
                 if subscription.owner == owner {
                     closing.push(subscription.clone());
@@ -386,13 +435,36 @@ impl DagStreams {
             });
         }
         for subscription in closing {
-            close(&subscription);
+            close(&self.shared, &subscription);
         }
     }
 
     #[cfg(test)]
     pub fn subscription_count(&self) -> usize {
-        self.subscriptions.lock().map(|s| s.len()).unwrap_or(0)
+        self.shared
+            .subscriptions
+            .lock()
+            .map(|s| s.len())
+            .unwrap_or(0)
+    }
+
+    /// Directory watchers currently running; one per watched runs directory.
+    #[cfg(test)]
+    pub fn watcher_count(&self) -> usize {
+        self.shared.watchers.lock().map(|w| w.len()).unwrap_or(0)
+    }
+
+    /// Whether `id`'s directory is covered by change notifications rather than
+    /// the polling fallback.
+    #[cfg(test)]
+    pub fn notifications_active(&self, id: &str) -> bool {
+        let Ok(subscription) = self.get(id) else {
+            return false;
+        };
+        let watchers = self.shared.watchers.lock().expect("dag watchers poisoned");
+        watchers
+            .get(&subscription.runs_dir)
+            .is_some_and(|watch| watch.notifying.load(Ordering::SeqCst))
     }
 
     /// Test-only: reproduces the watcher/delivery overlap deterministically by
@@ -437,7 +509,60 @@ impl Default for DagStreams {
     }
 }
 
-fn close(subscription: &Arc<Subscription>) {
+impl Drop for DagStreams {
+    fn drop(&mut self) {
+        if let Ok(mut watchers) = self.shared.watchers.lock() {
+            for (_, watch) in watchers.drain() {
+                watch.stop();
+            }
+        }
+    }
+}
+
+/// Adds `subscription` to the watcher of its directory, starting one if none runs.
+fn attach(
+    shared: &Arc<Shared>,
+    subscription: &Arc<Subscription>,
+    idle_ttl: Duration,
+) -> Result<(), String> {
+    let mut watchers = shared.watchers.lock().map_err(|e| e.to_string())?;
+    if let Some(watch) = watchers.get(&subscription.runs_dir) {
+        watch
+            .subscribers
+            .lock()
+            .map_err(|e| e.to_string())?
+            .push(subscription.clone());
+        return Ok(());
+    }
+    let watch = DirWatch::start(subscription.clone(), Arc::downgrade(shared), idle_ttl)?;
+    watchers.insert(subscription.runs_dir.clone(), watch);
+    Ok(())
+}
+
+/// Removes `subscription` from its directory's watcher and stops the watcher
+/// once nothing subscribes to that directory.
+fn detach(shared: &Shared, subscription: &Arc<Subscription>) {
+    let Ok(mut watchers) = shared.watchers.lock() else {
+        return;
+    };
+    let Some(watch) = watchers.get(&subscription.runs_dir).cloned() else {
+        return;
+    };
+    let empty = match watch.subscribers.lock() {
+        Ok(mut subscribers) => {
+            subscribers.retain(|s| !Arc::ptr_eq(s, subscription));
+            subscribers.is_empty()
+        }
+        Err(_) => true,
+    };
+    if empty {
+        watchers.remove(&subscription.runs_dir);
+        watch.stop();
+    }
+}
+
+fn close(shared: &Shared, subscription: &Arc<Subscription>) {
+    detach(shared, subscription);
     if let Ok(mut state) = subscription.state.lock() {
         state.closed = true;
     }
@@ -664,40 +789,407 @@ fn deliver(subscription: &Arc<Subscription>, id: &str) -> Result<Value, String> 
     Ok(frame)
 }
 
-fn watch(
-    subscription: Arc<Subscription>,
-    id: String,
-    registry: Weak<Mutex<HashMap<String, Arc<Subscription>>>>,
-) {
-    watch_with_ttl(subscription, id, registry, IDLE_TTL);
+enum WatchMsg {
+    Fs(notify::Result<notify::Event>),
+    Stop,
 }
 
-fn watch_with_ttl(
-    subscription: Arc<Subscription>,
-    id: String,
-    registry: Weak<Mutex<HashMap<String, Arc<Subscription>>>>,
-    idle_ttl: Duration,
-) {
-    let mut stamps: HashMap<String, Stamp> = HashMap::new();
-    let mut last_sweep = std::time::Instant::now();
-    let watch_interval = WATCH_INTERVAL.min(idle_ttl.max(Duration::from_millis(1)));
-    loop {
-        {
-            let Ok(state) = subscription.state.lock() else {
-                return;
-            };
-            if state.closed {
+/// One watcher per runs directory, shared by every subscription on it.
+struct DirWatch {
+    subscribers: Mutex<Vec<Arc<Subscription>>>,
+    stopped: AtomicBool,
+    /// Whether change notifications currently cover the directory (else it polls).
+    notifying: AtomicBool,
+    control: mpsc::Sender<WatchMsg>,
+}
+
+impl DirWatch {
+    fn start(
+        first: Arc<Subscription>,
+        shared: Weak<Shared>,
+        idle_ttl: Duration,
+    ) -> Result<Arc<Self>, String> {
+        let (control, events) = mpsc::channel();
+        let notices = control.clone();
+        // Platforms or filesystems without change notifications fall back to polling.
+        let notifier = notify::recommended_watcher(move |event| {
+            let _ = notices.send(WatchMsg::Fs(event));
+        })
+        .ok();
+        // The watch is added here, before the first frame reads the directory.
+        let scanner = Scanner::new(first.runs_dir.clone(), notifier);
+        let watch = Arc::new(DirWatch {
+            subscribers: Mutex::new(vec![first]),
+            stopped: AtomicBool::new(false),
+            notifying: AtomicBool::new(scanner.watching),
+            control,
+        });
+        let runner = watch.clone();
+        std::thread::Builder::new()
+            .name("ferryx-dag-watch".into())
+            .stack_size(WATCH_THREAD_STACK)
+            .spawn(move || runner.run(scanner, events, shared, idle_ttl))
+            .map_err(|e| format!("RESOURCE_EXHAUSTED: dag watcher: {e}"))?;
+        Ok(watch)
+    }
+
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        let _ = self.control.send(WatchMsg::Stop);
+    }
+
+    fn subscribers(&self) -> Vec<Arc<Subscription>> {
+        self.subscribers
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default()
+    }
+
+    fn run(
+        self: Arc<Self>,
+        mut scanner: Scanner,
+        events: mpsc::Receiver<WatchMsg>,
+        shared: Weak<Shared>,
+        idle_ttl: Duration,
+    ) {
+        // The opening subscription's first frame may predate the watch: start with a
+        // full sweep so nothing changed in between is missed.
+        let mut batch = Batch {
+            touched: true,
+            full: true,
+            ..Batch::default()
+        };
+        loop {
+            if self.stopped.load(Ordering::SeqCst) {
                 return;
             }
-        }
+            self.expire_idle(&shared, idle_ttl);
+            if self.stopped.load(Ordering::SeqCst) {
+                return;
+            }
+            if batch.root_gone {
+                // The directory the watch was added to went away. A recreated one is
+                // normally a new identity, replaced below; one that reused the old
+                // identity gets the watch re-added and a full sweep for what it missed.
+                // The event may also be a late one about an instance already replaced,
+                // so it never forces a resync on its own.
+                scanner.rewatch_same_instance();
+                batch.full = true;
+            }
+            if batch.touched || scanner.sweep_due() {
+                match scanner.refresh_presence() {
+                    Presence::Absent => {}
+                    Presence::Same => {
+                        let full = batch.full || scanner.sweep_due();
+                        let observed = scanner.scan(full, &batch.named);
+                        self.distribute(observed, false);
+                    }
+                    Presence::Fresh { replaced } => {
+                        // A replaced directory leaves every subscriber's known set
+                        // stale: resync them. A directory seen for the first time is
+                        // just new files.
+                        let observed = scanner.scan(true, &HashSet::new());
+                        self.distribute(observed, replaced);
+                    }
+                }
+                self.notifying.store(scanner.watching, Ordering::SeqCst);
+                batch = Batch::default();
+            }
 
-        let sweep = last_sweep.elapsed() >= SWEEP_INTERVAL;
-        if sweep {
-            last_sweep = std::time::Instant::now();
+            let timeout = self
+                .next_deadline(&scanner, idle_ttl)
+                .saturating_duration_since(Instant::now());
+            match events.recv_timeout(timeout) {
+                Ok(message) => {
+                    batch.absorb(message, &scanner.runs_dir);
+                    // Coalesce a burst (write, close, rename) into one scan.
+                    while let Ok(message) = events.try_recv() {
+                        batch.absorb(message, &scanner.runs_dir);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if !scanner.watching {
+                        batch.touched = true;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    }
+
+    /// The earliest of the next sweep, the next poll and the next idle-TTL expiry.
+    fn next_deadline(&self, scanner: &Scanner, idle_ttl: Duration) -> Instant {
+        let now = Instant::now();
+        let mut deadline = scanner.last_sweep + scanner.sweep_interval();
+        if !scanner.watching {
+            deadline = deadline.min(now + POLL_INTERVAL);
+        }
+        for subscription in self.subscribers() {
+            let Ok(state) = subscription.state.lock() else {
+                continue;
+            };
+            if state.closed {
+                continue;
+            }
+            // A parked consumer keeps the subscription alive; its TTL restarts when it
+            // returns, so re-check one TTL from now.
+            let idle_since = if state.waiters > 0 {
+                now
+            } else {
+                state.last_activity
+            };
+            deadline = deadline.min(idle_since + idle_ttl);
+        }
+        deadline
+    }
+
+    /// Releases every subscription nobody has used for `idle_ttl`.
+    fn expire_idle(&self, shared: &Weak<Shared>, idle_ttl: Duration) {
+        for subscription in self.subscribers() {
+            let expired = match subscription.state.lock() {
+                Ok(mut state)
+                    if !state.closed
+                        && state.waiters == 0
+                        && state.last_activity.elapsed() >= idle_ttl =>
+                {
+                    state.closed = true;
+                    true
+                }
+                _ => false,
+            };
+            if !expired {
+                continue;
+            }
+            // Abandoned subscription: remove it from the registry rather than leaking
+            // it until another call, then wake anything still holding it.
+            if let Some(shared) = shared.upgrade() {
+                if let Ok(mut subscriptions) = shared.subscriptions.lock() {
+                    subscriptions.retain(|_, current| !Arc::ptr_eq(current, &subscription));
+                }
+                detach(&shared, &subscription);
+            }
+            subscription.changed();
+        }
+    }
+
+    /// Hands one scan's results to every subscription on the directory.
+    fn distribute(&self, observed: Vec<(String, u64)>, resync: bool) {
+        if observed.is_empty() && !resync {
+            return;
+        }
+        for subscription in self.subscribers() {
+            let Ok(mut state) = subscription.state.lock() else {
+                continue;
+            };
+            if state.closed {
+                continue;
+            }
+            let mut changed = false;
+            if resync {
+                state.pending.clear();
+                state.resync = true;
+                state.resync_cursor = None;
+                changed = true;
+            } else {
+                for (name, hash) in &observed {
+                    if state.known.get(name) == Some(hash) || state.pending.contains(name) {
+                        continue;
+                    }
+                    if state.pending.len() >= MAX_PENDING_FILES {
+                        // Bounded queue: collapse to a resync instead of growing.
+                        state.pending.clear();
+                        state.resync = true;
+                        state.resync_cursor = None;
+                        changed = true;
+                        break;
+                    }
+                    state.pending.insert(name.clone());
+                    changed = true;
+                }
+            }
+            drop(state);
+            if changed {
+                subscription.changed();
+            }
+        }
+    }
+}
+
+/// Notifications received since the last scan.
+#[derive(Default)]
+struct Batch {
+    touched: bool,
+    full: bool,
+    /// The watched directory itself was removed or renamed.
+    root_gone: bool,
+    /// File names a notification reported; probed even if their stamp is unchanged.
+    named: HashSet<String>,
+}
+
+impl Batch {
+    fn absorb(&mut self, message: WatchMsg, runs_dir: &Path) {
+        match message {
+            WatchMsg::Stop => {}
+            WatchMsg::Fs(Err(_)) => {
+                self.touched = true;
+                self.full = true;
+            }
+            WatchMsg::Fs(Ok(event)) => {
+                if event.need_rescan() {
+                    self.touched = true;
+                    self.full = true;
+                    return;
+                }
+                // Reads (including this watcher's own) are not changes.
+                if let EventKind::Access(kind) = event.kind {
+                    if kind != AccessKind::Close(AccessMode::Write) {
+                        return;
+                    }
+                }
+                self.touched = true;
+                let root_event = matches!(
+                    event.kind,
+                    EventKind::Remove(_) | EventKind::Modify(notify::event::ModifyKind::Name(_))
+                );
+                for path in event.paths {
+                    if root_event && path == runs_dir {
+                        self.root_gone = true;
+                    }
+                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                        self.named.insert(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Identity of one instance of a directory, so a deleted and recreated
+/// directory is told apart from the original.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DirIdentity {
+    inode: u64,
+    created: Option<std::time::SystemTime>,
+}
+
+fn dir_identity(path: &Path) -> Option<DirIdentity> {
+    let meta = std::fs::metadata(path).ok().filter(|m| m.is_dir())?;
+    #[cfg(unix)]
+    let inode = std::os::unix::fs::MetadataExt::ino(&meta);
+    #[cfg(not(unix))]
+    let inode = 0;
+    Some(DirIdentity {
+        inode,
+        created: meta.created().ok(),
+    })
+}
+
+enum Presence {
+    Absent,
+    Same,
+    Fresh { replaced: bool },
+}
+
+struct Scanner {
+    runs_dir: PathBuf,
+    notifier: Option<notify::RecommendedWatcher>,
+    /// Whether change notifications currently cover the directory.
+    watching: bool,
+    /// The directory instance being watched; `None` while it is absent.
+    identity: Option<DirIdentity>,
+    /// Whether any instance of the directory has been seen.
+    seen: bool,
+    stamps: HashMap<String, Stamp>,
+    last_sweep: Instant,
+}
+
+impl Scanner {
+    fn new(runs_dir: PathBuf, notifier: Option<notify::RecommendedWatcher>) -> Self {
+        let mut scanner = Self {
+            runs_dir,
+            notifier,
+            watching: false,
+            identity: None,
+            seen: false,
+            stamps: HashMap::new(),
+            last_sweep: Instant::now(),
+        };
+        scanner.identity = dir_identity(&scanner.runs_dir);
+        scanner.seen = scanner.identity.is_some();
+        if scanner.seen {
+            scanner.watch();
+        }
+        scanner
+    }
+
+    fn watch(&mut self) {
+        self.watching = self.notifier.as_mut().is_some_and(|notifier| {
+            notifier
+                .watch(&self.runs_dir, RecursiveMode::NonRecursive)
+                .is_ok()
+        });
+    }
+
+    fn rewatch_same_instance(&mut self) {
+        if self.identity.is_none() || dir_identity(&self.runs_dir) != self.identity {
+            return;
+        }
+        if let Some(notifier) = self.notifier.as_mut() {
+            let _ = notifier.unwatch(&self.runs_dir);
+        }
+        self.watch();
+    }
+
+    fn sweep_interval(&self) -> Duration {
+        if self.watching {
+            SAFETY_SWEEP_INTERVAL
+        } else {
+            POLL_SWEEP_INTERVAL
+        }
+    }
+
+    fn sweep_due(&self) -> bool {
+        self.last_sweep.elapsed() >= self.sweep_interval()
+    }
+
+    /// Notices a deleted, created or replaced directory and moves the watch to the
+    /// instance that exists now.
+    fn refresh_presence(&mut self) -> Presence {
+        let current = dir_identity(&self.runs_dir);
+        if current == self.identity {
+            if current.is_none() {
+                // Nothing to sweep while absent; the poll keeps checking.
+                self.last_sweep = Instant::now();
+                return Presence::Absent;
+            }
+            return Presence::Same;
+        }
+        if let Some(notifier) = self.notifier.as_mut() {
+            let _ = notifier.unwatch(&self.runs_dir);
+        }
+        self.watching = false;
+        self.stamps.clear();
+        self.identity = current;
+        if current.is_none() {
+            self.last_sweep = Instant::now();
+            return Presence::Absent;
+        }
+        let replaced = self.seen;
+        self.seen = true;
+        self.watch();
+        Presence::Fresh { replaced }
+    }
+
+    /// Returns the content hash of every checkpoint that may have changed: all of
+    /// them on a `full` sweep, else those whose stamp moved or that a notification
+    /// named.
+    fn scan(&mut self, full: bool, named: &HashSet<String>) -> Vec<(String, u64)> {
+        if full {
+            self.last_sweep = Instant::now();
         }
         let mut seen: HashMap<String, Stamp> = HashMap::new();
         let mut observed: Vec<(String, u64)> = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(&subscription.runs_dir) {
+        if let Ok(entries) = std::fs::read_dir(&self.runs_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if !is_checkpoint(&path) {
@@ -707,8 +1199,8 @@ fn watch_with_ttl(
                     continue;
                 };
                 let current = stamp(&path);
-                if !sweep {
-                    if let Some(unchanged) = current.filter(|c| stamps.get(&name) == Some(c)) {
+                if !full && !named.contains(&name) {
+                    if let Some(unchanged) = current.filter(|c| self.stamps.get(&name) == Some(c)) {
                         seen.insert(name, unchanged);
                         continue;
                     }
@@ -723,62 +1215,8 @@ fn watch_with_ttl(
                 }
             }
         }
-        stamps = seen;
-
-        {
-            let Ok(mut state) = subscription.state.lock() else {
-                return;
-            };
-            if state.closed {
-                return;
-            }
-            if state.waiters == 0 && state.last_activity.elapsed() >= idle_ttl {
-                // Abandoned subscription: release the watcher and remove the expired
-                // entry from the registry rather than leaking it until another call.
-                state.closed = true;
-                subscription.changed();
-                drop(state);
-                if let Some(subscriptions) = registry.upgrade() {
-                    if let Ok(mut map) = subscriptions.lock() {
-                        if map.get(&id).is_some_and(|cur| Arc::ptr_eq(cur, &subscription)) {
-                            map.remove(&id);
-                        }
-                    }
-                }
-                return;
-            }
-            let mut changed = false;
-            for (name, hash) in observed {
-                if state.known.get(&name) == Some(&hash) || state.pending.contains(&name) {
-                    continue;
-                }
-                if state.pending.len() >= MAX_PENDING_FILES {
-                    // Bounded queue: collapse to a resync instead of growing.
-                    state.pending.clear();
-                    state.resync = true;
-                    state.resync_cursor = None;
-                    changed = true;
-                    break;
-                }
-                state.pending.insert(name);
-                changed = true;
-            }
-            if changed {
-                subscription.changed();
-            }
-        }
-
-        let Ok(state) = subscription.state.lock() else {
-            return;
-        };
-        if subscription
-            .signal
-            .wait_timeout_while(state, watch_interval, |s| !s.closed)
-            .map(|(s, _)| s.closed)
-            .unwrap_or(true)
-        {
-            return;
-        }
+        self.stamps = seen;
+        observed
     }
 }
 
@@ -804,7 +1242,8 @@ mod budget_and_ttl_tests {
             );
         }
         for i in 0..3 {
-            let drop = json!({ "file": format!("bad-{i}.json"), "error": "INVALID_CHECKPOINT_JSON" });
+            let drop =
+                json!({ "file": format!("bad-{i}.json"), "error": "INVALID_CHECKPOINT_JSON" });
             tracked += incremental_addition(json_byte_len(&drop), dropped.len());
             dropped.push(drop);
             assert_eq!(
@@ -815,41 +1254,30 @@ mod budget_and_ttl_tests {
     }
 
     #[test]
-    fn watch_removes_expired_subscription_from_registry_on_idle_ttl() {
+    fn watcher_removes_expired_subscription_from_registry_on_idle_ttl() {
         let dir = tempfile::tempdir().unwrap();
-        let streams = DagStreams::new();
-        let id = "sub-expire".to_string();
-        let subscription = Arc::new(Subscription {
-            runs_dir: dir.path().to_path_buf(),
-            owner: DETACHED_CONNECTION,
-            state: Mutex::new(State {
-                known: HashMap::new(),
-                pending: BTreeSet::new(),
-                resync: false,
-                resync_cursor: None,
-                sequence: 1,
-                closed: false,
-                waiters: 0,
-                last_activity: std::time::Instant::now() - Duration::from_secs(5),
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let tx = Mutex::new(tx);
+        let streams = DagStreams::with_idle_ttl(
+            Arc::new(move || {
+                let _ = tx.lock().unwrap().send(());
             }),
-            signal: Condvar::new(),
-            wake: Arc::new(|| {}),
-        });
-        streams
-            .subscriptions
-            .lock()
-            .unwrap()
-            .insert(id.clone(), subscription.clone());
-        assert_eq!(streams.subscription_count(), 1);
-
-        let registry = Arc::downgrade(&streams.subscriptions);
-        watch_with_ttl(subscription.clone(), id, registry, Duration::from_millis(1));
-
-        assert!(subscription.state.lock().unwrap().closed);
-        assert_eq!(
-            streams.subscription_count(),
-            0,
-            "expired subscription must be removed from DagStreams.subscriptions"
+            Duration::from_millis(200),
         );
+        streams
+            .subscribe(dir.path().to_path_buf(), DETACHED_CONNECTION)
+            .unwrap();
+        assert_eq!(streams.subscription_count(), 1);
+        assert_eq!(streams.watcher_count(), 1);
+
+        // Every release wakes the consumer side, so each check follows an event.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while streams.subscription_count() > 0 || streams.watcher_count() > 0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                rx.recv_timeout(left).is_ok(),
+                "expired subscription must be removed from the registry and its watcher stopped"
+            );
+        }
     }
 }
