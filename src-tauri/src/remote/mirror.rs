@@ -1369,6 +1369,23 @@ mod tests {
     }
 
     #[test]
+    fn shared_grid_filters_wrapped_gap_seams() {
+        let hub = crate::terminal::output_hub::TerminalOutputHub::new(1024 * 1024);
+        let _rx = hub.register_session("seam");
+        hub.record_initial_size("seam", 8, 24);
+        hub.publish("seam", b"before\r\n".to_vec()).unwrap();
+        hub.publish_gap("seam").unwrap();
+        hub.publish("seam", b"after".to_vec()).unwrap();
+        let mut subscriber = GridSubscriber::new(8, 24);
+        let frame = hub.grid_frame("seam", &mut subscriber).unwrap();
+        let RemoteGridFrame::Grid { lines, .. } = frame else { panic!("initial grid") };
+        let text: String = lines.iter().flat_map(|line| line.runs.iter()).map(|run| run.text.as_str()).collect();
+        assert!(text.contains("after"));
+        assert!(!text.contains("output"));
+        assert!(!text.contains("unavaila"));
+    }
+
+    #[test]
     fn idle_compression_runs_only_after_activity_and_keeps_frames_intact() {
         let mut mirror = RemoteTerminalMirror::new(80, 24).expect("mirror");
         let mut input = String::new();
