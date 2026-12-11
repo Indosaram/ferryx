@@ -1,5 +1,7 @@
 //! Blocking portable stdio adapter. Call via spawn_blocking from async application code.
-use super::helper::{read_frame, write_frame, Request, Runtime};
+#[cfg(test)]
+use super::helper::Request;
+use super::helper::{read_frame, write_frame, Runtime};
 use serde_json::{json, Value};
 #[cfg(any(target_os = "linux", test))]
 use std::ffi::OsString;
@@ -10,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const HELPER_VERSION: &str = "2026.1209.1";
+pub const HELPER_VERSION: &str = "2026.1210.1";
 
 /// Capability tokens this helper can advertise, in handshake order. The last one
 /// is bound at runtime, so the handshake omits it when the listener is unavailable.
@@ -62,7 +64,7 @@ pub fn run_with_io(
 
 #[cfg(windows)]
 mod process_windows;
-mod mux;
+pub(crate) mod mux;
 pub use mux::{
     read_mux_frame, write_mux_frame, Kind as MuxKind, MuxFrame, MUX_HELLO_MAGIC,
     MUX_IDLE_TIMEOUT, MUX_PROTOCOL, MUX_SEGMENT,
@@ -76,29 +78,14 @@ struct Endpoint {
     pid: Option<u32>,
 }
 
-fn reply(runtime: &Runtime, value: Value, connection: u64) -> Value {
-    match serde_json::from_value::<Request>(value)
-        .map_err(|e| e.to_string())
-        .and_then(|r| runtime.handle_on_connection(r, connection))
-    {
-        Ok(data) => json!({"ok":true,"data":data}),
-        Err(error) => json!({"ok":false,"error":error}),
-    }
-}
-fn serve(mut stream: impl Read + Write, runtime: Arc<Runtime>) -> Result<(), String> {
-    // Non-zero, unique per accepted connection: DAG subscriptions are owned by
-    // the connection that opened them and released on its EOF. PTY sessions are
-    // deliberately NOT connection-scoped.
-    static NEXT_CONNECTION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let connection = NEXT_CONNECTION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let result = (|| -> Result<(), String> {
-        while let Some(request) = read_frame(&mut stream)? {
-            write_frame(&mut stream, &reply(&runtime, request, connection))?;
-        }
-        Ok(()) // Bridge EOF releases only this connection; Runtime owns every PTY.
-    })();
-    runtime.release_connection(connection);
-    result
+/// Serves one accepted connection on the runtime's event loop and returns once the loop has
+/// let it go, for tests that drive a single connection.
+#[cfg(test)]
+fn serve(stream: HelperIpc, runtime: Arc<Runtime>) -> Result<(), String> {
+    let (closed, done) = std::sync::mpsc::channel();
+    runtime.adopt(stream, Some(closed));
+    let _ = done.recv();
+    Ok(())
 }
 fn validate_private(path: &Path) -> Result<std::fs::Metadata, String> {
     let metadata = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
@@ -185,10 +172,7 @@ fn endpoint(root: &Path) -> Result<Endpoint, String> {
     Ok(value)
 }
 
-#[cfg(unix)]
-type Listener = std::os::unix::net::UnixListener;
-#[cfg(not(unix))]
-type Listener = std::net::TcpListener;
+type Listener = super::helper::reactor::IpcListener;
 
 struct BoundRuntime {
     listener: Listener,
@@ -406,52 +390,18 @@ pub fn daemon(root: PathBuf, host: String) -> Result<(), String> {
     println!("{}", json!({"event":"ready","protocol":1}));
     std::io::stdout().flush().map_err(|e| e.to_string())?;
     super::hygiene::start();
-    serve_listener(
-        || Some(bound.listener.accept().map(|(stream, _)| stream)),
-        &bound.runtime,
-        &journal,
-    );
-    Ok(())
-}
-
-/// Accepts until `accept` reports no more connections (production never does). A failed `accept`
-/// (EMFILE when a reconnect storm outruns the descriptor limit, ECONNABORTED, EINTR) only loses
-/// that one connection: returning the error would end the process and every PTY it owns, which
-/// is how one client daemon upgrade used to reset every SSH session on the host.
-fn serve_listener<S, A>(mut accept: A, runtime: &Arc<Runtime>, journal: &LifecycleJournal)
-where
-    S: Read + Write + Send + 'static,
-    A: FnMut() -> Option<std::io::Result<S>>,
-{
-    let mut consecutive_failures: u32 = 0;
-    while let Some(accepted) = accept() {
-        match accepted {
-            Ok(stream) => {
-                consecutive_failures = 0;
-                let runtime = runtime.clone();
-                std::thread::spawn(move || {
-                    if let Err(error) = serve(stream, runtime) {
-                        eprintln!("SSH_HELPER_CONNECTION: {error}");
-                    }
-                });
-            }
-            Err(error) => {
-                consecutive_failures = consecutive_failures.saturating_add(1);
-                if consecutive_failures == 1 || consecutive_failures.is_power_of_two() {
-                    journal.record(&format!(
-                        "accept failed (x{consecutive_failures}), still serving: {error}"
-                    ));
-                }
-                // Descriptor exhaustion clears only when a connection closes; spinning on it
-                // would burn a core without freeing anything.
-                std::thread::sleep(accept_retry_delay(consecutive_failures));
-            }
-        }
+    let BoundRuntime {
+        listener,
+        runtime,
+        _lock: lock,
+    } = bound;
+    runtime.listen(listener, Box::new(move |event: &str| journal.record(event)));
+    // The event loop serves everything from here; this thread only keeps the runtime and its
+    // lock alive for the life of the process.
+    let _held = (runtime, lock);
+    loop {
+        std::thread::park();
     }
-}
-
-fn accept_retry_delay(consecutive_failures: u32) -> Duration {
-    Duration::from_millis(10u64 << consecutive_failures.min(6))
 }
 
 /// Append-only record of why this runtime's helper started and stopped, kept next to
@@ -863,7 +813,7 @@ fn try_systemd_unit(exe: &Path, root: &Path, host: &str) -> Result<(), UnitLaunc
 /// `ssh::bridge::KEEPALIVE_INTERVAL`, well inside this bound.
 pub const BRIDGE_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 
-const BRIDGE_OPS: [&str; 16] = [
+pub(crate) const BRIDGE_OPS: [&str; 16] = [
     "handshake",
     "project.register",
     "project.list",
@@ -882,10 +832,7 @@ const BRIDGE_OPS: [&str; 16] = [
     "dag.unsubscribe",
 ];
 
-#[cfg(unix)]
-type HelperIpc = std::os::unix::net::UnixStream;
-#[cfg(not(unix))]
-type HelperIpc = std::net::TcpStream;
+type HelperIpc = super::helper::reactor::IpcStream;
 
 fn connect_helper_ipc(address: &str) -> Result<HelperIpc, String> {
     #[cfg(unix)]
@@ -1127,20 +1074,18 @@ pub fn run(args: impl IntoIterator<Item = String>) -> Result<(), String> {
 #[cfg(test)]
 pub(crate) fn serve_test_daemon(root: &Path, host: &str) -> Arc<Runtime> {
     let bound = bind_runtime(root, host.to_string()).unwrap();
-    let runtime = bound.runtime.clone();
-    std::thread::spawn(move || {
-        while let Ok((stream, _)) = bound.listener.accept() {
-            let runtime = bound.runtime.clone();
-            std::thread::spawn(move || {
-                let _ = serve(stream, runtime);
-            });
-        }
-    });
-    runtime
+    bound
+        .runtime
+        .listen(bound.listener, Box::new(|event: &str| eprintln!("SSH_HELPER_TEST: {event}")));
+    // The runtime lock must outlive the test, like the daemon's process-long hold.
+    std::mem::forget(bound._lock);
+    bound.runtime
 }
 
 #[cfg(test)]
-pub(crate) use mux::bridge_mux_with_idle_timeout;
+use super::helper::reactor::accept_retry_delay;
+#[cfg(all(test, unix))]
+use super::helper::reactor::AcceptBackoff;
 
 #[cfg(test)]
 #[path = "helper_service_tests.rs"]

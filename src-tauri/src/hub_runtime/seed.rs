@@ -1,11 +1,11 @@
 //! Seeds the owner's supervisor memory once, after setup opted in: the owner's own words from
 //! recent agent sessions (Claude, Codex, omo) and the owner-authored global agent instruction
 //! files. Everything goes through memory_import::import_sessions, which drops hub-driven
-//! sessions, wrappers and secrets and makes a rerun ingest nothing new. Only counts are logged.
+//! sessions, wrappers and secrets, appends the kept turns to the owner-message log (no engine
+//! call; the owner-memory digest learns them in batches) and makes a rerun queue nothing new.
+//! Only counts are logged.
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
-use ferryx_hub::meta::mhc_supervisor::OwnerMemory;
 use ferryx_hub::supervisor::memory_import::{self, ImportBounds, ImportReport, ImportSession, ImportTurn};
 use ferryx_hub::supervisor::SupervisorError;
 
@@ -157,12 +157,11 @@ fn recent_sessions(roots: Vec<(CanonicalProvider, PathBuf)>, hub_workspace: &Pat
 /// blocking pool.
 pub(crate) async fn seed_owner_memory(
     pool: &ferryx_hub::goals::SqlitePool,
-    memory: Arc<dyn OwnerMemory>,
     principal: &str,
     home: PathBuf,
 ) -> Result<ImportReport, SupervisorError> {
     let roots = crate::ipc::agent_history::provider_history_roots(&home);
-    seed_with_roots(pool, memory, principal, home, roots, None).await
+    seed_with_roots(pool, principal, home, roots, None).await
 }
 
 /// The hub workspace where legacy Slack turns run, resolved by the same ungated rule the bot
@@ -201,7 +200,6 @@ fn read_join<T>(joined: Result<T, tokio::task::JoinError>) -> Result<T, Supervis
 /// file, so it runs with the other file reads on the blocking pool.
 pub(crate) async fn seed_with_roots(
     pool: &ferryx_hub::goals::SqlitePool,
-    memory: Arc<dyn OwnerMemory>,
     principal: &str,
     home: PathBuf,
     roots: Vec<(CanonicalProvider, PathBuf)>,
@@ -223,8 +221,8 @@ pub(crate) async fn seed_with_roots(
     })
     .await;
     let (files, sessions) = read_join(joined)?;
-    let from_files = memory_import::import_sessions(pool, memory.as_ref(), principal, files, file_bounds).await?;
-    let from_sessions = memory_import::import_sessions(pool, memory.as_ref(), principal, sessions, bounds).await?;
+    let from_files = memory_import::import_sessions(pool, principal, files, file_bounds).await?;
+    let from_sessions = memory_import::import_sessions(pool, principal, sessions, bounds).await?;
     memory_import::set_reader_version(pool, READER_VERSION).await?;
     let report = ImportReport {
         sessions: from_files.sessions + from_sessions.sessions,
@@ -250,27 +248,11 @@ pub(crate) async fn seed_with_roots(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use async_trait::async_trait;
-    use ferryx_hub::meta::mhc_fault::SupervisorFault;
-    use ferryx_hub::meta::mhc_supervisor::{IngestOutcome, MemoryRequestError};
     use serde_json::Value;
 
-    #[derive(Default)]
-    struct Learner {
-        seen: std::sync::Mutex<std::collections::HashSet<String>>,
-        texts: std::sync::Mutex<Vec<(String, String)>>,
-    }
-
-    #[async_trait]
-    impl OwnerMemory for Learner {
-        async fn memory_request(&self, name: &str, _data: Value) -> Result<Value, MemoryRequestError> {
-            panic!("seeding sends no memory request ({name})")
-        }
-        async fn ingest_owner_text(&self, source: &str, text: &str) -> Result<IngestOutcome, SupervisorFault> {
-            self.texts.lock().unwrap().push((source.to_owned(), text.to_owned()));
-            let fresh = self.seen.lock().unwrap().insert(source.to_owned());
-            Ok(if fresh { IngestOutcome::Learned { reply: String::new() } } else { IngestOutcome::Duplicate })
-        }
+    /// The owner-message log the seed appended to, oldest first: `(source id, body)`.
+    async fn queued(pool: &ferryx_hub::goals::SqlitePool) -> Vec<(String, String)> {
+        ferryx_hub::supervisor::memory::queued_owner_text(pool).await.unwrap()
     }
 
     #[test]
@@ -334,10 +316,8 @@ mod tests {
 
         let pool = ferryx_hub::storage::memory().await.unwrap();
         ferryx_hub::supervisor::provision_identity(&pool, "local:tester").await.unwrap();
-        let learner = Arc::new(Learner::default());
         let report = seed_with_roots(
             &pool,
-            learner.clone(),
             "local:tester",
             home.path().to_path_buf(),
             vec![(CanonicalProvider::Claude, claude_root), (CanonicalProvider::Codex, codex_root)],
@@ -346,7 +326,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!((report.sessions, report.turns_ingested, report.failed), (2, 2, 0), "{report:?}");
-        let mut texts = learner.texts.lock().unwrap().clone();
+        let mut texts = queued(&pool).await;
         texts.sort();
         assert_eq!(
             texts,
@@ -418,10 +398,8 @@ mod tests {
 
         let pool = ferryx_hub::storage::memory().await.unwrap();
         ferryx_hub::supervisor::provision_identity(&pool, "local:tester").await.unwrap();
-        let learner = Arc::new(Learner::default());
         let report = seed_with_roots(
             &pool,
-            learner.clone(),
             "local:tester",
             home.to_path_buf(),
             vec![(CanonicalProvider::Claude, claude_root.path().to_path_buf())],
@@ -430,8 +408,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!((report.sessions, report.turns_ingested, report.failed), (1, 1, 0), "{report:?}");
-        let texts = learner.texts.lock().unwrap().clone();
-        texts.into_iter().map(|(source, _)| source).collect()
+        queued(&pool).await.into_iter().map(|(source, _)| source).collect()
     }
 
     #[tokio::test]
@@ -443,8 +420,7 @@ mod tests {
         std::fs::write(&file, "Prefer small focused commits.\n\nAnswer in Korean when I write Korean.\n").unwrap();
         let pool = ferryx_hub::storage::memory().await.unwrap();
         ferryx_hub::supervisor::provision_identity(&pool, "local:tester").await.unwrap();
-        let memory: Arc<dyn OwnerMemory> = Arc::new(Learner::default());
-        let first = seed_with_roots(&pool, memory.clone(), "local:tester", home.path().to_path_buf(), Vec::new(), Some(None))
+        let first = seed_with_roots(&pool, "local:tester", home.path().to_path_buf(), Vec::new(), Some(None))
             .await
             .unwrap();
         assert_eq!(first.turns_ingested, 2);
@@ -454,7 +430,7 @@ mod tests {
             "Run clippy before every commit.\n\nPrefer small focused commits.\n\nAnswer in Korean when I write Korean.\n",
         )
         .unwrap();
-        let second = seed_with_roots(&pool, memory, "local:tester", home.path().to_path_buf(), Vec::new(), Some(None))
+        let second = seed_with_roots(&pool, "local:tester", home.path().to_path_buf(), Vec::new(), Some(None))
             .await
             .unwrap();
         assert_eq!((second.turns_ingested, second.failed), (1, 0), "{second:?}");
@@ -476,12 +452,11 @@ mod tests {
 
         let pool = ferryx_hub::storage::memory().await.unwrap();
         ferryx_hub::supervisor::provision_identity(&pool, "local:tester").await.unwrap();
-        let memory: Arc<dyn OwnerMemory> = Arc::new(Learner::default());
-        let first = seed_with_roots(&pool, memory.clone(), "local:tester", home.path().to_path_buf(), Vec::new(), Some(None))
+        let first = seed_with_roots(&pool, "local:tester", home.path().to_path_buf(), Vec::new(), Some(None))
             .await
             .unwrap();
         assert_eq!((first.sessions, first.turns_ingested, first.failed), (1, 2, 0));
-        let again = seed_with_roots(&pool, memory, "local:tester", home.path().to_path_buf(), Vec::new(), Some(None))
+        let again = seed_with_roots(&pool, "local:tester", home.path().to_path_buf(), Vec::new(), Some(None))
             .await
             .unwrap();
         assert_eq!(again.turns_ingested, 0);
@@ -535,10 +510,8 @@ mod tests {
 
         let pool = ferryx_hub::storage::memory().await.unwrap();
         ferryx_hub::supervisor::provision_identity(&pool, "local:tester").await.unwrap();
-        let learner = Arc::new(Learner::default());
         let report = seed_with_roots(
             &pool,
-            learner.clone(),
             "local:tester",
             home.path().to_path_buf(),
             vec![(CanonicalProvider::Claude, claude_root)],
@@ -547,7 +520,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!((report.sessions, report.turns_ingested, report.failed), (2, 2, 0), "{report:?}");
-        let mut sources: Vec<_> = learner.texts.lock().unwrap().iter().map(|(source, _)| source.clone()).collect();
+        let mut sources: Vec<_> = queued(&pool).await.into_iter().map(|(source, _)| source).collect();
         sources.sort();
         assert_eq!(sources, vec![format!("import:claude:{owner}:0"), format!("import:claude:{owner}:5")]);
         // Both sessions are recorded; the tool-result-only one with no turn.
@@ -563,14 +536,13 @@ mod tests {
         let pool = ferryx_hub::storage::memory().await.unwrap();
         ferryx_hub::supervisor::provision_identity(&pool, "local:tester").await.unwrap();
         assert!(!seeded_with_current_reader(&pool).await.unwrap(), "never seeded");
-        memory_import::import_sessions(&pool, &Learner::default(), "local:tester", Vec::new(), ImportBounds::default())
+        memory_import::import_sessions(&pool, "local:tester", Vec::new(), ImportBounds::default())
             .await
             .unwrap();
         assert!(!seeded_with_current_reader(&pool).await.unwrap(), "seeded before the reader version existed");
         memory_import::set_reader_version(&pool, "1").await.unwrap();
         assert!(!seeded_with_current_reader(&pool).await.unwrap(), "seeded with an older reader");
-        let memory: Arc<dyn OwnerMemory> = Arc::new(Learner::default());
-        seed_with_roots(&pool, memory, "local:tester", home.path().to_path_buf(), Vec::new(), Some(None))
+        seed_with_roots(&pool, "local:tester", home.path().to_path_buf(), Vec::new(), Some(None))
             .await
             .unwrap();
         assert!(seeded_with_current_reader(&pool).await.unwrap());

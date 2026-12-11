@@ -8,28 +8,51 @@
 //! Wire framing deliberately mirrors the daemon's handover wire (`daemon/handover_wire.rs`): the
 //! same 60-byte header layout and the same `SCM_RIGHTS` attachment for descriptors. It is copied
 //! rather than imported because the daemon is a Tauri library crate that this binary must not link.
+//!
+//! The keeper itself is Unix-only. On every other target this crate builds only [`rawlog`], whose
+//! heap backing the daemon's output hub uses on all platforms.
 
+#[cfg(unix)]
 pub mod budget;
+#[cfg(unix)]
 pub mod checkpoint;
+#[cfg(unix)]
 pub mod endpoint;
+#[cfg(unix)]
 pub mod epoch;
+#[cfg(unix)]
 pub mod error;
+#[cfg(unix)]
 pub mod install;
+#[cfg(unix)]
 pub mod keeper;
+#[cfg(unix)]
 pub mod protocol;
+pub mod rawlog;
+#[cfg(unix)]
 pub mod replay;
+#[cfg(unix)]
 pub mod session;
 
 #[cfg(unix)]
 pub mod server;
 
+#[cfg(unix)]
 pub use budget::{MemoryBudget, BUDGET_AGGREGATE_BYTES, REPLAY_AGGREGATE_BYTES};
+#[cfg(unix)]
 pub use checkpoint::{Checkpoint, CheckpointStore, CheckpointUpload};
+#[cfg(unix)]
 pub use epoch::EpochFence;
+#[cfg(unix)]
 pub use error::{KeeperError, KeeperErrorCode};
+#[cfg(unix)]
 pub use keeper::Keeper;
+#[cfg(unix)]
 pub use protocol::{Frame, Kind, PeerCredentials};
+pub use rawlog::{RawLog, RawLogError, RawLogGap, RawLogReader};
+#[cfg(unix)]
 pub use replay::{ReplayGap, ReplayLog};
+#[cfg(unix)]
 pub use session::SessionState;
 
 /// Wire protocol major version. The protocol is additive-only within a major version: the daemon

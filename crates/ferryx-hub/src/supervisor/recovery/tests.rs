@@ -1,6 +1,7 @@
-//! Deterministic recovery tests: a fake clock the test moves, a fake `SessionControl` that
-//! scripts terminal output, an in-memory action log. Nothing sleeps or waits on time.
-use std::collections::HashSet;
+//! Deterministic recovery tests: a fake clock the test moves, a fake `SessionControl` whose
+//! sends script the session's typed agent events (never screen text), an in-memory action log.
+//! Nothing sleeps or waits on time.
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Mutex;
 
@@ -10,7 +11,7 @@ use super::*;
 use crate::error::HubError;
 use crate::supervisor::health::SessionHealthClassifier;
 use crate::supervisor::panel_contract::{
-    default_rules, ActionEntry, ActionKind, FleetSession, RuleKind, StandingRule,
+    default_rules, ActionEntry, ActionKind, FleetSession, HealthKind, RuleKind, StandingRule,
 };
 
 const T0: i64 = 1_800_000_000_000;
@@ -110,27 +111,62 @@ impl RecoveryEscalations for Cards {
     }
 }
 
-/// Scripted terminal: while `up` is false a send adds another error line, else it adds a
-/// working line (the old error stays in the scrollback).
+/// One session's typed agent-event stream: its newest sequence and the fault its newest report
+/// carries (the agent's own error/quota report, as the daemon puts it in `health`).
+#[derive(Default, Clone)]
+struct Stream {
+    seq: u64,
+    fault: Option<HealthKind>,
+}
+
+/// The typed fault a scripted report stands for. The fixtures name faults the way an agent's
+/// own error report would (`429 ... try again in 3 minutes`, `502 Bad Gateway`); the session's
+/// screen is never read by recovery.
+fn typed_fault_of(report: &str, now: i64) -> Option<HealthKind> {
+    let lower = report.to_ascii_lowercase();
+    if ["429", "usage limit", "rate limit", "quota"].iter().any(|m| lower.contains(m)) {
+        return Some(HealthKind::Quota {
+            reset_at_ms: crate::supervisor::health::reset_at_from_text(report, now),
+        });
+    }
+    if ["502", "503", "bad gateway", "overloaded"].iter().any(|m| lower.contains(m)) {
+        let status = ["502", "503"].iter().find(|code| lower.contains(*code)).map(|code| code.parse().unwrap());
+        return Some(HealthKind::UpstreamError { status });
+    }
+    None
+}
+
+/// Scripted agents: while `up` is false a send produces another typed fault report, else a
+/// typed working event. A typed fault stays the session's report until a later event.
 #[derive(Default)]
 struct World {
-    tails: Mutex<HashMap<SessionRef, String>>,
-    /// Sessions whose terminal cannot be read right now.
+    streams: Mutex<HashMap<SessionRef, Stream>>,
+    clock: Mutex<Option<Arc<FakeClock>>>,
+    /// Sessions whose typed stream is unavailable right now (observe-only this pass).
     unreadable: Mutex<HashSet<SessionRef>>,
     /// While set, `send` fails (nothing typed).
     fail_send: AtomicBool,
     up: AtomicBool,
-    /// While set, a send produces no output at all.
+    /// While set, a send produces no typed event at all.
     mute: AtomicBool,
-    /// While set, a send only produces a spinner/status line (neither an error nor work).
+    /// While set, a send only redraws the screen (a spinner): no typed event reaches the hub.
     spinner: AtomicBool,
+    /// While set, listings are incremental (not snapshots), so a skipped sequence is a gap.
+    incremental: AtomicBool,
     ops: Mutex<Vec<String>>,
     error: Mutex<String>,
 }
 impl World {
-    fn push(&self, session: &SessionRef, line: &str) {
-        let mut tails = self.tails.lock().unwrap();
-        tails.entry(session.clone()).or_default().push_str(&format!("{line}\n"));
+    fn now(&self) -> i64 {
+        self.clock.lock().unwrap().as_ref().map_or(T0, |clock| clock.now_ms())
+    }
+    /// One typed event of `session`: a fault report when `report` names one, else activity.
+    fn push(&self, session: &SessionRef, report: &str) {
+        let fault = typed_fault_of(report, self.now());
+        let mut streams = self.streams.lock().unwrap();
+        let stream = streams.entry(session.clone()).or_default();
+        stream.seq += 1;
+        stream.fault = fault;
     }
     fn ops(&self) -> Vec<String> {
         self.ops.lock().unwrap().clone()
@@ -138,6 +174,22 @@ impl World {
     fn sends_to(&self, r: &SessionRef) -> usize {
         let want = format!("send {r} continue");
         self.ops().iter().filter(|op| **op == want).count()
+    }
+    /// The fleet entry as the daemon lists it: typed provenance and the newest typed report.
+    fn overlay(&self, mut session: FleetSession) -> FleetSession {
+        let streams = self.streams.lock().unwrap();
+        let stream = streams.get(&session.session_ref).cloned().unwrap_or_default();
+        if self.unreadable.lock().unwrap().contains(&session.session_ref) || stream.seq == 0 {
+            session.event_sequence = None;
+            session.event_is_snapshot = false;
+        } else {
+            session.event_sequence = Some(stream.seq);
+            session.event_is_snapshot = !self.incremental.load(Ordering::SeqCst);
+        }
+        if session.health.is_none() || stream.fault.is_some() {
+            session.health = stream.fault;
+        }
+        session
     }
 }
 #[async_trait]
@@ -155,39 +207,31 @@ impl SessionControl for World {
             ops.push(format!("send {session} {text}"));
             ops.len()
         };
-        let line = if self.up.load(Ordering::SeqCst) {
+        if self.mute.load(Ordering::SeqCst) || self.spinner.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let report = if self.up.load(Ordering::SeqCst) {
             format!("continuing the work ({n})")
         } else {
             format!("{} ({n})", self.error.lock().unwrap())
         };
-        if self.mute.load(Ordering::SeqCst) {
-            return Ok(());
-        }
-        if self.spinner.load(Ordering::SeqCst) {
-            self.push(session, &format!("* Thinking... ({n})"));
-            return Ok(());
-        }
-        let mut tails = self.tails.lock().unwrap();
-        let tail = tails.entry(session.clone()).or_default();
-        tail.push_str(&format!("{line}\n"));
+        self.push(session, &report);
         Ok(())
     }
     async fn answer(&self, _: &SessionRef, _: &str, _: Option<&str>, _: usize) -> Result<Option<String>> {
         Ok(None)
     }
-    async fn read_tail(&self, session: &SessionRef, _lines: usize) -> Result<String> {
-        if self.unreadable.lock().unwrap().contains(session) {
-            return Err(HubError::message("terminal unreadable"));
-        }
-        Ok(self.tails.lock().unwrap().get(session).cloned().unwrap_or_default())
+    async fn read_tail(&self, _session: &SessionRef, _lines: usize) -> Result<String> {
+        panic!("recovery must never read a screen tail");
     }
 }
 
-struct Fleet(Mutex<Vec<FleetSession>>);
+struct Fleet(Mutex<Vec<FleetSession>>, Arc<World>);
 #[async_trait]
 impl FleetSource for Fleet {
     async fn list(&self) -> Result<Vec<FleetSession>> {
-        Ok(self.0.lock().unwrap().clone())
+        let sessions = self.0.lock().unwrap().clone();
+        Ok(sessions.into_iter().map(|s| self.1.overlay(s)).collect())
     }
 }
 
@@ -278,19 +322,18 @@ fn rig(sessions: Vec<FleetSession>, initial_tail: &str) -> Rig {
 /// restarted daemon.
 fn rig_with(sessions: Vec<FleetSession>, initial_tail: &str, log: Arc<Log>, clock: Arc<FakeClock>) -> Rig {
     let world = Arc::new(World::default());
+    *world.clock.lock().unwrap() = Some(clock.clone());
     *world.error.lock().unwrap() = initial_tail.lines().last().unwrap_or("").to_owned();
+    // Every session starts with one typed report already on record: the old one, which
+    // recovery must never act on.
     for s in &sessions {
-        world
-            .tails
-            .lock()
-            .unwrap()
-            .insert(s.session_ref.clone(), format!("{initial_tail}\n"));
+        world.push(&s.session_ref, initial_tail.lines().last().unwrap_or(""));
     }
     let pause = Arc::new(Pause(AtomicBool::new(false)));
     let cards = Arc::new(Cards::default());
     let rules = Arc::new(Rules::default());
     let refs: Vec<SessionRef> = sessions.iter().map(|s| s.session_ref.clone()).collect();
-    let fleet = Arc::new(Fleet(Mutex::new(sessions)));
+    let fleet = Arc::new(Fleet(Mutex::new(sessions), world.clone()));
     let sched = Arc::new(RecoveryScheduler::new(RecoveryDeps {
         fleet: fleet.clone(),
         control: world.clone(),
@@ -315,8 +358,8 @@ impl Rig {
             created_at_ms: 0,
         });
     }
-    /// A fresh fault line appears in every session after the baseline pass (the initial tail
-    /// is only old scrollback, which recovery must never act on).
+    /// A fresh typed fault report arrives from every session after the baseline pass (the
+    /// initial report is old, which recovery must never act on).
     fn outbreak(&self, line: &str) {
         for r in &self.refs {
             self.world.push(r, line);
@@ -338,7 +381,7 @@ const BAD_GATEWAY: &str = "API Error: 502 Bad Gateway";
 
 fn four_claude_sessions() -> Vec<FleetSession> {
     (1..=4)
-        .map(|n| session("mac-2", &format!("s{n}"), "claude", "working", "screen", T0))
+        .map(|n| session("mac-2", &format!("s{n}"), "claude", "working", "provider", T0))
         .collect()
 }
 
@@ -544,7 +587,7 @@ async fn a_resume_that_can_never_be_judged_escalates_once_past_the_budget() {
 #[tokio::test]
 async fn a_429_waits_for_the_reset_and_never_rereads_old_output() {
     let rig = rig(
-        vec![session("mac-2", "s1", "claude", "working", "screen", T0)],
+        vec![session("mac-2", "s1", "claude", "working", "provider", T0)],
         "Usage limit reached. Try again in 3 minutes",
     );
     rig.world.up.store(true, Ordering::SeqCst);
@@ -598,7 +641,9 @@ async fn a_repeated_stall_cancels_and_resumes_once_then_escalates_once() {
     let stalled = session("mac-2", "s1", "claude", "working", "provider", T0 - 10 * MIN);
     let rig = rig(vec![stalled], "thinking...");
     rig.sched.tick().await;
-    rig.step(1_000).await;
+    rig.step(MIN).await;
+    assert!(rig.world.ops().is_empty(), "the typed clock starts at first sight");
+    rig.step(4 * MIN).await;
     assert_eq!(
         rig.world.ops(),
         vec!["stop mac-2:s1".to_owned(), "send mac-2:s1 continue".to_owned()]
@@ -643,7 +688,7 @@ async fn an_unknown_agent_is_refused_with_a_typed_error_and_nothing_is_sent() {
         Err(Refusal::UnknownAgent { agent: "omo".to_owned() })
     );
     let rig = rig(
-        vec![session("mac-2", "s1", "omo", "working", "screen", T0)],
+        vec![session("mac-2", "s1", "omo", "working", "provider", T0)],
         BAD_GATEWAY,
     );
     rig.sched.tick().await;
@@ -674,7 +719,15 @@ async fn a_goal_quota_fault_is_retried_at_the_parsed_reset_with_one_row() {
 
 #[tokio::test]
 async fn an_error_already_in_the_scrollback_at_startup_drives_no_recovery() {
-    let rig = rig(four_claude_sessions(), BAD_GATEWAY);
+    // Idle sessions, so a quiet typed stream is no stall: only the old fault could act.
+    let idle = four_claude_sessions()
+        .into_iter()
+        .map(|mut s| {
+            s.state = "idle".into();
+            s
+        })
+        .collect();
+    let rig = rig(idle, BAD_GATEWAY);
     for _ in 0..60 {
         rig.step(30_000).await;
     }
@@ -686,7 +739,7 @@ async fn an_error_already_in_the_scrollback_at_startup_drives_no_recovery() {
 #[tokio::test]
 async fn a_session_that_lost_its_baseline_does_not_replay_its_old_fault() {
     let rig = rig(
-        vec![session("mac-2", "s1", "claude", "working", "screen", T0)],
+        vec![session("mac-2", "s1", "claude", "idle", "provider", T0)],
         BAD_GATEWAY,
     );
     rig.sched.tick().await;
@@ -705,7 +758,7 @@ async fn a_session_that_lost_its_baseline_does_not_replay_its_old_fault() {
 #[tokio::test]
 async fn thirty_seconds_of_silence_after_a_resume_does_not_close_the_outage() {
     let rig = rig(
-        vec![session("mac-2", "s1", "claude", "working", "screen", T0)],
+        vec![session("mac-2", "s1", "claude", "working", "provider", T0)],
         BAD_GATEWAY,
     );
     rig.sched.tick().await;
@@ -735,17 +788,23 @@ async fn thirty_seconds_of_silence_after_a_resume_does_not_close_the_outage() {
     assert!(!rows[0].live);
 }
 
-fn provider_working(screen_changed_at: i64) -> FleetSession {
-    session("mac-2", "s1", "claude", "working", "provider", screen_changed_at)
+fn provider_working(state_since: i64) -> FleetSession {
+    session("mac-2", "s1", "claude", "working", "provider", state_since)
+}
+
+/// The baseline pass, then the typed stream stays quiet for the stall threshold (5 min): the
+/// pass at the threshold is the stall's first restart.
+async fn quiet_until_stalled(rig: &Rig) {
+    rig.sched.tick().await;
+    rig.step(5 * MIN).await;
 }
 
 #[tokio::test]
 async fn a_stall_after_the_restart_screen_change_stays_in_one_incident_and_escalates_once() {
     let rig = rig(vec![provider_working(T0 - 10 * MIN)], "thinking...");
-    rig.sched.tick().await;
+    quiet_until_stalled(&rig).await;
     assert_eq!(rig.world.ops().len(), 2, "one Stop and one Send");
-    // The Stop and Send moved the screen to the restart time; it then freezes again.
-    *rig.fleet.0.lock().unwrap() = vec![provider_working(rig.clock.0.load(Ordering::SeqCst))];
+    // The Stop and Send produced a typed event at the restart time; it then freezes again.
     for _ in 0..40 {
         rig.step(30_000).await;
     }
@@ -758,12 +817,13 @@ async fn a_stall_after_the_restart_screen_change_stays_in_one_incident_and_escal
 #[tokio::test]
 async fn a_stall_after_confirmed_recovery_gets_a_fresh_restart() {
     let rig = rig(vec![provider_working(T0 - 10 * MIN)], "thinking...");
-    rig.sched.tick().await;
+    quiet_until_stalled(&rig).await;
     assert_eq!(rig.world.ops().len(), 2);
-    // The turn settles: the provider leaves Working, which confirms the recovery.
+    // The turn settles: the provider leaves Working (a typed event), which confirms it.
     let mut idle = provider_working(T0);
     idle.state = "idle".to_owned();
     *rig.fleet.0.lock().unwrap() = vec![idle];
+    rig.world.push(&rig.refs[0], "turn settled");
     rig.step(MIN).await;
     let rows = rig.rows();
     assert_eq!(rows.len(), 1);
@@ -772,7 +832,10 @@ async fn a_stall_after_confirmed_recovery_gets_a_fresh_restart() {
     // Much later a distinct stall: a fresh incident with a fresh restart, no card.
     rig.step(60 * MIN).await;
     *rig.fleet.0.lock().unwrap() = vec![provider_working(T0)];
+    rig.world.push(&rig.refs[0], "a new turn");
     rig.step(MIN).await;
+    assert_eq!(rig.world.ops().len(), 2, "a fresh turn is not a stall");
+    rig.step(5 * MIN).await;
     assert_eq!(rig.world.ops().len(), 4, "{:?}", rig.world.ops());
     assert!(rig.opened().is_empty());
     let rows = rig.rows();
@@ -860,10 +923,11 @@ async fn a_confirmed_member_that_faults_again_keeps_the_incident_open_and_later_
 #[tokio::test]
 async fn a_freeze_after_post_restart_output_is_a_stall_in_the_same_incident() {
     let rig = rig(vec![provider_working(T0 - 10 * MIN)], "thinking...");
-    rig.sched.tick().await;
+    quiet_until_stalled(&rig).await;
     assert_eq!(rig.world.ops().len(), 2, "one Stop and one Send");
-    // Output moved the screen 40 s after the restart, then it froze for good.
-    *rig.fleet.0.lock().unwrap() = vec![provider_working(T0 + 40_000)];
+    // A typed event 40 s after the restart, then the stream froze for good.
+    rig.step(40_000).await;
+    rig.world.push(&rig.refs[0], "running a tool");
     for _ in 0..40 {
         rig.step(30_000).await;
     }
@@ -1067,7 +1131,7 @@ async fn members_that_recover_on_their_own_are_not_reported_as_ended() {
     // Before the first backoff elapses the errors scroll away: every session shows healthy
     // output only and stays in the fleet.
     for r in rig.refs.clone() {
-        rig.world.tails.lock().unwrap().insert(r, "carrying on with the task\n".to_owned());
+        rig.world.push(&r, "carrying on with the task");
     }
     rig.step(30_000).await;
     rig.step(30_000).await;
@@ -1127,7 +1191,7 @@ async fn an_ordinary_prompt_after_the_probe_send_is_progress_and_sweeps_the_rest
 #[tokio::test]
 async fn a_restarted_stall_that_asks_a_prompt_closes_instead_of_escalating() {
     let rig = rig(vec![provider_working(T0 - 10 * MIN)], "thinking...");
-    rig.sched.tick().await;
+    quiet_until_stalled(&rig).await;
     assert_eq!(rig.world.ops().len(), 2);
     let mut asking = provider_working(T0 - 10 * MIN);
     asking.pending_prompt = Some(crate::supervisor::panel_contract::PendingPrompt {
@@ -1153,7 +1217,7 @@ async fn a_restarted_stall_that_asks_a_prompt_closes_instead_of_escalating() {
 async fn recovery_card_answers_do_what_they_say() {
     // Stall: "keep going" gives a fresh restart, "leave it" closes and stays away.
     let rig = rig(vec![provider_working(T0 - 10 * MIN)], "thinking...");
-    rig.sched.tick().await;
+    quiet_until_stalled(&rig).await;
     for _ in 0..20 {
         rig.step(30_000).await;
     }
@@ -1198,6 +1262,10 @@ async fn the_stop_answer_interrupts_each_session_once_and_leaves_them_alone() {
     let ops = rig.world.ops();
     assert_eq!(ops[before..].iter().filter(|op| op.starts_with("stop ")).count(), 4, "{ops:?}");
     assert_eq!(rig.sched.answer_card(&card.prompt.prompt_id, 1).await, Err(CardError::NotOpen));
+    // The interrupted agents report idle (a typed state change), so no stall follows either.
+    for s in rig.fleet.0.lock().unwrap().iter_mut() {
+        s.state = "idle".into();
+    }
     for _ in 0..10 {
         rig.step(30_000).await;
     }
@@ -1223,7 +1291,7 @@ async fn refuse_visibly(rig: &Rig) {
 
 #[tokio::test]
 async fn a_refused_row_and_card_are_cleared_when_the_session_moves_on() {
-    let rig = rig(vec![session("mac-2", "s1", "omo", "working", "screen", T0)], BAD_GATEWAY);
+    let rig = rig(vec![session("mac-2", "s1", "omo", "working", "provider", T0)], BAD_GATEWAY);
     rig.sched.tick().await;
     rig.outbreak(BAD_GATEWAY);
     rig.sched.tick().await;
@@ -1248,7 +1316,7 @@ async fn a_refused_row_and_card_are_cleared_when_the_session_moves_on() {
 
 #[tokio::test]
 async fn a_refused_row_and_card_are_cleared_when_the_session_ends() {
-    let rig = rig(vec![session("mac-2", "s1", "omo", "working", "screen", T0)], BAD_GATEWAY);
+    let rig = rig(vec![session("mac-2", "s1", "omo", "working", "provider", T0)], BAD_GATEWAY);
     rig.sched.tick().await;
     rig.outbreak(BAD_GATEWAY);
     rig.sched.tick().await;
@@ -1266,7 +1334,7 @@ async fn a_refused_row_and_card_are_cleared_when_the_session_ends() {
 async fn a_transient_refusal_opens_no_card_and_writes_no_row() {
     // GAP-S10: an unknown-agent fault that clears inside the confirmation window is no
     // action of the supervisor's, so the action log and the owner never see it.
-    let rig = rig(vec![session("mac-2", "s1", "omo", "working", "screen", T0)], BAD_GATEWAY);
+    let rig = rig(vec![session("mac-2", "s1", "omo", "working", "provider", T0)], BAD_GATEWAY);
     rig.sched.tick().await;
     rig.outbreak(BAD_GATEWAY);
     rig.sched.tick().await;
@@ -1293,7 +1361,7 @@ async fn a_transient_refusal_opens_no_card_and_writes_no_row() {
 
 #[tokio::test]
 async fn a_card_withdrawn_before_its_row_writes_no_row() {
-    let rig = rig(vec![session("mac-2", "s1", "omo", "working", "screen", T0)], BAD_GATEWAY);
+    let rig = rig(vec![session("mac-2", "s1", "omo", "working", "provider", T0)], BAD_GATEWAY);
     rig.sched.tick().await;
     rig.outbreak(BAD_GATEWAY);
     rig.sched.tick().await;
@@ -1310,7 +1378,7 @@ async fn a_card_withdrawn_before_its_row_writes_no_row() {
 
 #[tokio::test]
 async fn an_incident_with_a_retry_keeps_one_row_edited_in_place() {
-    let rig = rig(vec![session("mac-2", "s1", "claude", "working", "screen", T0)], BAD_GATEWAY);
+    let rig = rig(vec![session("mac-2", "s1", "claude", "working", "provider", T0)], BAD_GATEWAY);
     rig.sched.tick().await;
     rig.outbreak(BAD_GATEWAY);
     rig.sched.tick().await;
@@ -1355,7 +1423,7 @@ async fn a_transient_observation_loss_does_not_resend_the_resume() {
 async fn a_failed_send_after_stop_never_repeats_ctrl_c() {
     let rig = rig(vec![provider_working(T0 - 10 * MIN)], "thinking...");
     rig.world.fail_send.store(true, Ordering::SeqCst);
-    rig.sched.tick().await;
+    quiet_until_stalled(&rig).await;
     assert_eq!(rig.world.ops(), vec!["stop mac-2:s1".to_owned()]);
     for _ in 0..3 {
         rig.step(30_000).await;
@@ -1388,4 +1456,57 @@ async fn budgets_and_resume_text_come_from_the_rules() {
     assert!(opened[0].prompt.question.contains("2 minutes"), "{:?}", opened[0].prompt.question);
     assert!(rig.world.ops().iter().any(|op| op.ends_with(" go on")), "{:?}", rig.world.ops());
     assert!(rig.world.ops().iter().all(|op| !op.ends_with(" continue")));
+}
+
+#[tokio::test]
+async fn screen_text_alone_never_stops_types_or_opens_an_incident() {
+    // A screen-sourced session (no typed provenance) whose pane shows a 502 and a 429: the
+    // fault is visible only as screen text, so recovery is observe-only for it.
+    let mut blind = session("mac-2", "s1", "claude", "working", "screen", T0);
+    blind.last_assistant_line = Some("API Error: 429 rate limit".to_owned());
+    blind.reason = Some(BAD_GATEWAY.to_owned());
+    let rig = rig(vec![blind], BAD_GATEWAY);
+    rig.sched.tick().await;
+    rig.outbreak(BAD_GATEWAY);
+    rig.outbreak("API Error: 429 Too Many Requests. Try again in 1 minutes");
+    for _ in 0..80 {
+        rig.step(30_000).await;
+    }
+    assert!(rig.world.ops().is_empty(), "nothing stopped or typed: {:?}", rig.world.ops());
+    assert!(rig.rows().is_empty(), "{:?}", rig.rows());
+    assert!(rig.opened().is_empty());
+}
+
+#[tokio::test]
+async fn an_observe_only_session_never_gets_a_stall_restart() {
+    // Provider-reported working for an hour, but no typed event sequence: no stall verdict.
+    let rig = rig(vec![provider_working(T0 - 60 * MIN)], "thinking...");
+    rig.world.unreadable.lock().unwrap().insert(rig.refs[0].clone());
+    for _ in 0..40 {
+        rig.step(30_000).await;
+    }
+    assert!(rig.world.ops().is_empty(), "{:?}", rig.world.ops());
+    assert!(rig.rows().is_empty());
+}
+
+#[tokio::test]
+async fn a_sequence_gap_is_unknown_until_a_snapshot_and_nothing_is_done_meanwhile() {
+    let rig = rig(vec![provider_working(T0)], BAD_GATEWAY);
+    rig.sched.tick().await;
+    // Incremental listings resume: two events are missed and the third is a fault.
+    rig.world.incremental.store(true, Ordering::SeqCst);
+    rig.world.push(&rig.refs[0], "missed one");
+    rig.world.push(&rig.refs[0], "missed two");
+    rig.outbreak(BAD_GATEWAY);
+    for _ in 0..20 {
+        rig.step(30_000).await;
+    }
+    assert!(rig.world.ops().is_empty(), "a gap is unknown, never acted on: {:?}", rig.world.ops());
+    assert!(rig.rows().is_empty(), "{:?}", rig.rows());
+    // A snapshot resyncs the stream: the fault after the baseline is news again.
+    rig.world.incremental.store(false, Ordering::SeqCst);
+    for _ in 0..4 {
+        rig.step(30_000).await;
+    }
+    assert_eq!(rig.world.ops().len(), 1, "resumed after the snapshot: {:?}", rig.world.ops());
 }

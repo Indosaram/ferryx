@@ -1,0 +1,83 @@
+{
+  "schemaVersion": 1,
+  "scenario": "busy",
+  "platform": "win32-x64",
+  "gitSha": "229fbc47a391428ced004a1f55359edd3f57aca6",
+  "harnessGitSha": "e9f9fdb802aaf6159a20336b1766f18d75ec2661",
+  "params": {
+    "sessions": 50,
+    "minutes": 10,
+    "bytesPerTick": 12288,
+    "keeper": "off",
+    "sampleMs": 1000,
+    "binSourceDir": "C:\\Users\\sook\\ferryx-wt\\cpu-mem-t2-base-20261210",
+    "bins": {
+      "daemon": {
+        "path": "C:\\Users\\sook\\ferryx-wt\\.target\\debug\\ferryx.exe",
+        "sha256": "30a3f1f9da55e7b65579c53a8db8bbc80b4560f8ac0272a4af3bec1a06784eaa"
+      }
+    },
+    "liveSessions": 50,
+    "settleS": 10,
+    "workloadAtEnd": {
+      "liveSessions": 50
+    }
+  },
+  "processes": {
+    "daemon": {
+      "cpuPctAvg": 46.6045,
+      "cpuSecPerMiBOut": 0.702316,
+      "threadsMax": 104,
+      "footprintMiBP50": 295.2,
+      "footprintMiBMax": 332.81,
+      "wakeupsPerSec": 9057.682,
+      "childForks": 281,
+      "childSpawnsLongLived": 0,
+      "pid": 2840
+    }
+  },
+  "tunnelSidecarWrites": 0,
+  "outBytes": 416064531,
+  "coverage": {
+    "daemon": {
+      "samples": 601,
+      "cpuObservations": 599,
+      "footprintObservations": 599,
+      "wakeupObservations": 579,
+      "forkWatchScans": 80513,
+      "forkWatchMaxGapMs": 175,
+      "samplerTimeouts": 2
+    }
+  },
+  "verdict": "pass",
+  "exitCode": 0,
+  "errors": [],
+  "notes": [
+    "teardown pass 0: killed leftover EpicGamesLauncher.exe(7932), EpicWebHelper.exe(11384), EOSOverlayRenderer-Win64-Shipping.exe(19836), EpicWebHelper.exe(18160), EOSOverlayRenderer-Win64-Shipping.exe(18312), EOSOverlayRenderer-Win64-Shipping.exe(15964), EOSOverlayRenderer-Win64-Shipping.exe(19280)",
+    "teardown: swept 109 descendant process(es) of the spawned roots"
+  ],
+  "startedAt": "2026-12-10T14:25:33.088Z",
+  "endedAt": "2026-12-10T14:35:48.122Z",
+  "output": {
+    "requestedBytes": 368640000,
+    "observedBytes": 416064531,
+    "gaps": 0,
+    "readerErrors": 0,
+    "cursorReports": 50
+  },
+  "childWatch": {
+    "daemon": {
+      "forks": 281,
+      "longLived": [],
+      "byName": {
+        "powershell.exe": 281
+      },
+      "baselineChildren": 100,
+      "scans": 80513,
+      "maxGapMs": 175,
+      "method": "toolhelp32-snapshot-1ms"
+    }
+  },
+  "comparison": null,
+  "gates": null
+}

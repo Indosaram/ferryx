@@ -84,15 +84,57 @@ struct State {
     last_activity: std::time::Instant,
 }
 
+/// Called after any change a parked `dag.next` may be waiting for, so the helper's event loop
+/// re-checks its parked requests. In-process callers without an event loop pass a no-op.
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
 struct Subscription {
     runs_dir: PathBuf,
     owner: u64,
     state: Mutex<State>,
     signal: Condvar,
+    wake: Wake,
+}
+
+impl Subscription {
+    /// Wakes both kinds of consumer: a thread blocked in `next` and a request parked on the
+    /// event loop.
+    fn changed(&self) {
+        self.signal.notify_all();
+        (self.wake)();
+    }
 }
 
 pub struct DagStreams {
     subscriptions: Arc<Mutex<HashMap<String, Arc<Subscription>>>>,
+    wake: Wake,
+}
+
+/// A consumer waiting for the next frame of one subscription without holding a thread. It
+/// counts as a waiter for the idle TTL for as long as it lives.
+pub struct DagWait {
+    id: String,
+    subscription: Arc<Subscription>,
+}
+
+impl DagWait {
+    /// True once `next` would return without waiting.
+    pub fn ready(&self) -> bool {
+        self.subscription
+            .state
+            .lock()
+            .map(|s| !s.pending.is_empty() || s.resync || s.closed)
+            .unwrap_or(true)
+    }
+}
+
+impl Drop for DagWait {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.subscription.state.lock() {
+            state.waiters -= 1;
+            state.last_activity = std::time::Instant::now();
+        }
+    }
 }
 
 struct Probe {
@@ -187,8 +229,13 @@ fn is_checkpoint(path: &Path) -> bool {
 
 impl DagStreams {
     pub fn new() -> Self {
+        Self::with_wake(Arc::new(|| {}))
+    }
+
+    pub fn with_wake(wake: Wake) -> Self {
         Self {
             subscriptions: Arc::new(Mutex::new(HashMap::new())),
+            wake,
         }
     }
 
@@ -220,6 +267,7 @@ impl DagStreams {
                 last_activity: std::time::Instant::now(),
             }),
             signal: Condvar::new(),
+            wake: self.wake.clone(),
         });
 
         {
@@ -244,41 +292,68 @@ impl DagStreams {
     /// Blocks until the helper's watcher reports a change, the wait elapses, or
     /// the subscription is released.
     pub fn next(&self, id: &str, wait_ms: u64) -> Result<Value, String> {
+        let wait = self.begin_wait(id)?;
+        {
+            let state = wait.subscription.state.lock().map_err(|e| e.to_string())?;
+            drop(
+                wait.subscription
+                    .signal
+                    .wait_timeout_while(state, Self::wait_bound(wait_ms), |s| {
+                        s.pending.is_empty() && !s.resync && !s.closed
+                    })
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+        self.finish_wait(wait)
+    }
+
+    /// The longest a `dag.next` may wait, whoever does the waiting.
+    pub fn wait_bound(wait_ms: u64) -> Duration {
+        Duration::from_millis(wait_ms.min(MAX_WAIT_MS))
+    }
+
+    /// Registers a consumer of `id`; pair with [`Self::finish_wait`] once [`DagWait::ready`]
+    /// holds or the wait elapsed.
+    pub fn begin_wait(&self, id: &str) -> Result<DagWait, String> {
         let subscription = self.get(id)?;
-        let wait = Duration::from_millis(wait_ms.min(MAX_WAIT_MS));
         {
             let mut state = subscription.state.lock().map_err(|e| e.to_string())?;
             state.waiters += 1;
             state.last_activity = std::time::Instant::now();
-            subscription.signal.notify_all();
-            let (mut state, _) = subscription
-                .signal
-                .wait_timeout_while(state, wait, |s| {
-                    s.pending.is_empty() && !s.resync && !s.closed
-                })
-                .map_err(|e| e.to_string())?;
-            state.waiters -= 1;
-            state.last_activity = std::time::Instant::now();
-            if state.closed {
-                let sequence = state.sequence;
-                drop(state);
-                // Terminal frame: the id is retired, so the next call is
-                // NOT_FOUND rather than an endless closed-frame loop.
-                if let Ok(mut subscriptions) = self.subscriptions.lock() {
-                    subscriptions.remove(id);
-                }
-                return Ok(json!({
-                    "subscriptionId": id,
-                    "sequence": sequence,
-                    "runs": [],
-                    "dropped": [],
-                    "resync": false,
-                    "more": false,
-                    "closed": true,
-                }));
-            }
         }
-        deliver(&subscription, id)
+        subscription.changed();
+        Ok(DagWait {
+            id: id.to_string(),
+            subscription,
+        })
+    }
+
+    /// Answers a wait: the terminal frame of a closed subscription, else the next frame.
+    pub fn finish_wait(&self, wait: DagWait) -> Result<Value, String> {
+        let id = wait.id.clone();
+        let subscription = wait.subscription.clone();
+        drop(wait);
+        let state = subscription.state.lock().map_err(|e| e.to_string())?;
+        if state.closed {
+            let sequence = state.sequence;
+            drop(state);
+            // Terminal frame: the id is retired, so the next call is
+            // NOT_FOUND rather than an endless closed-frame loop.
+            if let Ok(mut subscriptions) = self.subscriptions.lock() {
+                subscriptions.remove(&id);
+            }
+            return Ok(json!({
+                "subscriptionId": id,
+                "sequence": sequence,
+                "runs": [],
+                "dropped": [],
+                "resync": false,
+                "more": false,
+                "closed": true,
+            }));
+        }
+        drop(state);
+        deliver(&subscription, &id)
     }
 
     pub fn unsubscribe(&self, id: &str) -> Result<Value, String> {
@@ -331,7 +406,8 @@ impl DagStreams {
             return false;
         };
         state.pending.insert(name.to_string());
-        subscription.signal.notify_all();
+        drop(state);
+        subscription.changed();
         true
     }
 
@@ -365,7 +441,7 @@ fn close(subscription: &Arc<Subscription>) {
     if let Ok(mut state) = subscription.state.lock() {
         state.closed = true;
     }
-    subscription.signal.notify_all();
+    subscription.changed();
 }
 
 fn deliver(subscription: &Arc<Subscription>, id: &str) -> Result<Value, String> {
@@ -660,7 +736,7 @@ fn watch_with_ttl(
                 // Abandoned subscription: release the watcher and remove the expired
                 // entry from the registry rather than leaking it until another call.
                 state.closed = true;
-                subscription.signal.notify_all();
+                subscription.changed();
                 drop(state);
                 if let Some(subscriptions) = registry.upgrade() {
                     if let Ok(mut map) = subscriptions.lock() {
@@ -688,7 +764,7 @@ fn watch_with_ttl(
                 changed = true;
             }
             if changed {
-                subscription.signal.notify_all();
+                subscription.changed();
             }
         }
 
@@ -757,6 +833,7 @@ mod budget_and_ttl_tests {
                 last_activity: std::time::Instant::now() - Duration::from_secs(5),
             }),
             signal: Condvar::new(),
+            wake: Arc::new(|| {}),
         });
         streams
             .subscriptions

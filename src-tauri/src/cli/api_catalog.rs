@@ -33,6 +33,8 @@ pub const CLI_GROUPS: &[&str] = &[
     "theme",
     "mail",
     "capabilities",
+    "calendar",
+    "secretary",
     "api",
 ];
 
@@ -659,6 +661,46 @@ pub const CATALOG: &[Command] = &[
             ("3", "the daemon or host was not found"),
             ("4", "the host refused or the target is unsupported"),
         ],
+    },
+    Command {
+        name: "calendar",
+        summary: "Connect, list or disconnect the owner's calendars (Google, Outlook, CalDAV, ICS, macOS)",
+        output: "text",
+        subcommands: &[
+            sub!(
+                "connect",
+                &[arg!("provider", "google|outlook|icloud|fastmail|nextcloud|caldav|ics|macos")],
+                &[value!("--url"), value!("--user"), value!("--label"), value!("--calendar")]
+            ),
+            sub!("list", &[], &[]),
+            sub!("disconnect", &[arg!("id", "connection-id")], &[]),
+        ],
+        exit_codes: &[("0", "ok"), ("1", "calendar error"), ("2", "usage error")],
+    },
+    Command {
+        name: "secretary",
+        summary: "Owner reminders, watches, scheduled jobs and calendar proposals; brief settings",
+        output: "text",
+        subcommands: &[
+            sub!(
+                "settings",
+                &[],
+                &[
+                    value!("--enabled"),
+                    value!("--brief"),
+                    value!("--brief-time"),
+                    value!("--away"),
+                    value!("--away-hours"),
+                    value!("--target"),
+                    value!("--phrase")
+                ]
+            ),
+            sub!("jobs", &[], &[switch!("--all")]),
+            sub!("cancel", &[arg!("id", "job-id")], &[]),
+            sub!("approve", &[arg!("id", "proposal-id")], &[]),
+            sub!("decline", &[arg!("id", "proposal-id")], &[]),
+        ],
+        exit_codes: &[("0", "ok"), ("1", "secretary error"), ("2", "usage error")],
     },
     Command {
         name: "api",
