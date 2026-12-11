@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const HELPER_VERSION: &str = "2026.1211.2";
+pub const HELPER_VERSION: &str = "2026.1212.1";
 
 /// Capability tokens this helper can advertise, in handshake order. The last one
 /// is bound at runtime, so the handshake omits it when the listener is unavailable.
