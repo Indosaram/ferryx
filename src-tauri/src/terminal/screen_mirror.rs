@@ -402,8 +402,13 @@ impl ScreenMirror {
     /// empty mirror. At registration it did worse than that - every fresh session carried a
     /// deadline before its first byte - so only output, a resize and a seed read restart the delay.
     pub fn set_scrollback_limit_bytes(&mut self, limit_bytes: usize) {
+        let before = self.terminal.scrollback_rows().ok();
         if let Err(error) = self.terminal.set_scrollback_limit_bytes(Some(limit_bytes)) {
             tracing::warn!(%error, limit_bytes, "screen mirror scrollback byte limit rejected");
+        }
+        if before != self.terminal.scrollback_rows().ok() {
+            self.epoch = super::program_status_ingest::next_revision();
+            self.grid_cache = None;
         }
     }
 

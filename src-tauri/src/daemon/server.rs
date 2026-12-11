@@ -10828,10 +10828,9 @@ impl DaemonServer {
                         daemon_error("Grid subscription requires local owner socket".into())
                     } else {
                         let hub = self.terminal_service.output_hub();
-                        let Some(attachment) = hub.subscribe_with_sequence(&session_id, None) else {
+                        let Some(mut output) = hub.subscribe_grid_updates(&session_id) else {
                             return;
                         };
-                        let mut output = attachment.receiver;
                         let mut subscriber = crate::remote::mirror::GridSubscriber::new(cols, rows);
                         let Ok(mut ok) = serde_json::to_vec(&DaemonResponse::SubscribeGridOk) else { return; };
                         ok.push(b'\n');

@@ -1986,6 +1986,16 @@ impl TerminalOutputHub {
         Some(rows.into_screen())
     }
 
+    pub fn subscribe_grid_updates(&self, session_id: &str) -> Option<broadcast::Receiver<OutputChunk>> {
+        let session = self.sessions.read().get(session_id).cloned()?;
+        let mut hub = session.write();
+        let receiver = hub.sender.subscribe();
+        hub.subscribed = true;
+        drop(hub);
+        self.note_session_focus(session_id);
+        Some(receiver)
+    }
+
     pub fn grid_frame(
         &self,
         session_id: &str,
@@ -2000,6 +2010,7 @@ impl TerminalOutputHub {
             if back <= screen.grid_history_rows().map_err(|e| e.to_string())? {
                 (Some(screen.grid_frame(back).map_err(|e| e.to_string())?), None)
             } else {
+                drop(screen);
                 let (cols, rows) = hub.initial_size.unwrap_or((80, 24));
                 let ledger: Vec<_> = hub.resize_ledger.iter().cloned().collect();
                 let (bytes, ranges, _, _, _) = hub.buffer.snapshot_after_ranges(None, &ledger);
