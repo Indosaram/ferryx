@@ -7,6 +7,10 @@ export type TerminalActivity = {
   state: TerminalActivityState;
   title: string;
   isAgent: boolean;
+  lastAction?: string;
+  summaryText?: string;
+  summaryUpdatedAtMs?: number;
+  draftHeld?: boolean;
   agentType?: string;
   source?: "screen" | "title";
   /** How the agent identity was established: screen detection vs title parsing. */

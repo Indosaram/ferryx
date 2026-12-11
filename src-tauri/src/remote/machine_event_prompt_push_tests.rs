@@ -318,6 +318,10 @@ fn escalation() -> ferryx_hub::supervisor::panel_contract::Escalation {
     Escalation {
         session_ref: SessionRef::new("mac", "s1"),
         prompt: PendingPrompt {
+            origin: ferryx_hub::supervisor::panel_contract::PromptOrigin::Screen,
+            replace_key: None,
+            blocking: false,
+            secret_meta: None,
             prompt_id: "p1".into(),
             kind: "approval".into(),
             question: "Run the migration?".into(),

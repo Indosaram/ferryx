@@ -303,6 +303,18 @@ fn fleet_session(
         lease_expires_at_ms: millis("leaseExpiresAtMs"),
         outcome: text("outcome").map(str::to_owned),
         workspace_id: text("workspaceId").map(str::to_owned),
+        settled_at_ms: None,
+        snooze_until_ms: None,
+        triage_revision: None,
+        last_action: None,
+        summary_text: None,
+        summary_updated_at_ms: None,
+        summary_stale: None,
+        account_id: None,
+        account_label: None,
+        host_resource_ref: None,
+        delivery_state: None,
+        draft_held: None,
     })
 }
 
@@ -359,6 +371,10 @@ pub fn pending_prompt(pending: &Value, screen_revision: Option<&str>) -> Option<
         _ => "question",
     };
     Some(PendingPrompt {
+        origin: crate::supervisor::panel_contract::PromptOrigin::Screen,
+        replace_key: None,
+        blocking: false,
+        secret_meta: None,
         prompt_id,
         kind: kind.to_owned(),
         question: text("question").or(text("title")).unwrap_or_default().to_owned(),
@@ -706,6 +722,10 @@ mod tests {
         let escalation = Escalation {
             session_ref: SessionRef::new("mac", "s1"),
             prompt: PendingPrompt {
+                origin: crate::supervisor::panel_contract::PromptOrigin::Screen,
+                replace_key: None,
+                blocking: false,
+                secret_meta: None,
                 prompt_id: "p1".into(),
                 kind: "approval".into(),
                 question: "Run the migration?".into(),
@@ -908,6 +928,10 @@ mod tests {
         let escalation = Escalation {
             session_ref: SessionRef::new("mac", "s1"),
             prompt: PendingPrompt {
+                origin: crate::supervisor::panel_contract::PromptOrigin::Screen,
+                replace_key: None,
+                blocking: false,
+                secret_meta: None,
                 prompt_id: "p".into(),
                 kind: "question".into(),
                 question: "?".into(),

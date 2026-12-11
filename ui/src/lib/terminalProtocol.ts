@@ -603,3 +603,67 @@ export function validateResizeLeaseMessage(
     throw new Error("Resize lease token rejected as unauthorized");
   }
 }
+
+/** The optional sequenced-input identity on a `remoteWrite` control frame (`inputAckV1`). */
+export type RemoteWriteInputIdentity = {
+  readonly clientInstanceId: string;
+  readonly ptyIncarnation: string;
+  readonly inputEpoch: InputMessage["inputEpoch"];
+  readonly inputSeq: InputMessage["inputSeq"];
+  readonly payloadSha256: string;
+};
+
+/** Mirrors `ServerControlMessage::InputAck` in `src-tauri/src/remote/protocol.rs`. */
+export type InputAckMessage = {
+  readonly type: "inputAck";
+  readonly clientInstanceId: string;
+  readonly ptyIncarnation: string;
+  readonly inputEpoch: InputMessage["inputEpoch"];
+  readonly acceptedSeq: number;
+  readonly committedSeq: number;
+};
+
+/** Mirrors `ServerControlMessage::InputReset`: unacknowledged input is discarded and the client
+ * continues at `nextEpoch`, sequence 1. */
+export type InputResetMessage = {
+  readonly type: "inputReset";
+  readonly ptyIncarnation: string;
+  readonly nextEpoch: InputMessage["inputEpoch"];
+  readonly reason: string;
+};
+
+function isWireU64(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+/** Parses an untrusted control frame as `inputAck` / `inputReset`; anything else is `null`. */
+export function parseInputControlMessage(value: unknown): InputAckMessage | InputResetMessage | null {
+  if (typeof value !== "object" || value === null) return null;
+  const frame = value as Record<string, unknown>;
+  if (
+    frame.type === "inputAck"
+    && typeof frame.clientInstanceId === "string"
+    && typeof frame.ptyIncarnation === "string"
+    && isWireU64(frame.inputEpoch)
+    && isWireU64(frame.acceptedSeq)
+    && isWireU64(frame.committedSeq)
+  ) {
+    return {
+      type: "inputAck",
+      clientInstanceId: frame.clientInstanceId,
+      ptyIncarnation: frame.ptyIncarnation,
+      inputEpoch: frame.inputEpoch,
+      acceptedSeq: frame.acceptedSeq,
+      committedSeq: frame.committedSeq,
+    };
+  }
+  if (
+    frame.type === "inputReset"
+    && typeof frame.ptyIncarnation === "string"
+    && isWireU64(frame.nextEpoch)
+    && typeof frame.reason === "string"
+  ) {
+    return { type: "inputReset", ptyIncarnation: frame.ptyIncarnation, nextEpoch: frame.nextEpoch, reason: frame.reason };
+  }
+  return null;
+}

@@ -200,6 +200,28 @@ pub(crate) struct SpawnOptions {
     pub shell: Option<String>,
 }
 
+pub(crate) type WorktreeCustodyCallback = Arc<dyn Fn(&str, &Path) + Send + Sync>;
+
+/// Internal extension kept separate because wire callers construct SpawnOptions exhaustively.
+#[derive(Clone, Default)]
+pub(crate) struct PaneSpawnOptions {
+    pub account_id: Option<String>,
+    pub resolved_account_home: Option<crate::terminal::spawn_env::AccountHomeEnv>,
+    pub guard_snapshot_path: Option<PathBuf>,
+    pub git_shim_dir: Option<PathBuf>,
+    pub real_git_path: Option<PathBuf>,
+    pub git_hooks_dir: Option<PathBuf>,
+    pub attribution_bin: Option<PathBuf>,
+    pub on_worktree_spawn: Option<WorktreeCustodyCallback>,
+    pub on_worktree_exit: Option<WorktreeCustodyCallback>,
+}
+
+impl SpawnOptions {
+    pub(crate) fn with_pane_env(self, pane: PaneSpawnOptions) -> (Self, PaneSpawnOptions) {
+        (self, pane)
+    }
+}
+
 pub(super) struct RemoteSpawnTarget {
     pub project: crate::ssh::projects::RemoteProject,
     pub host: crate::ssh::SshHost,
@@ -3307,6 +3329,7 @@ impl DaemonSessionService {
         request: &str,
         options: SpawnOptions,
         fingerprint: SpawnRequestFingerprint,
+        pane_options: PaneSpawnOptions,
         #[cfg(test)] helper_home: Option<String>,
     ) -> Result<String, SpawnError> {
         let RemoteSpawnTarget { project, host } = target;
@@ -3445,6 +3468,28 @@ impl DaemonSessionService {
                 crate::ssh::bridge::SpawnParams {
                     cols: Some(cols),
                     rows: Some(rows),
+                    env: Some({
+                        let mut env = std::collections::HashMap::new();
+                        for (key, path) in [
+                            ("FERRYX_GUARD_SNAPSHOT", pane_options.guard_snapshot_path),
+                            ("FERRYX_GIT_SHIM_DIR", pane_options.git_shim_dir),
+                            ("FERRYX_REAL_GIT", pane_options.real_git_path),
+                            ("FERRYX_GIT_HOOKS_DIR", pane_options.git_hooks_dir),
+                            ("FERRYX_ATTRIBUTION_BIN", pane_options.attribution_bin),
+                        ] {
+                            if let Some(path) = path {
+                                env.insert(key.into(), path.to_string_lossy().into_owned());
+                            }
+                        }
+                        if let Some(home) = pane_options.resolved_account_home {
+                            let (key, path) = match home {
+                                crate::terminal::spawn_env::AccountHomeEnv::Claude(path) => ("CLAUDE_CONFIG_DIR", path),
+                                crate::terminal::spawn_env::AccountHomeEnv::Codex(path) => ("CODEX_HOME", path),
+                            };
+                            env.insert(key.into(), path.to_string_lossy().into_owned());
+                        }
+                        env
+                    }),
                     // An agent resume names its own program and must win; otherwise the host's
                     // configured shell replaces the helper's environment-derived default, so the
                     // pane opens the shell the user picked in the client instead of the remote
@@ -3611,6 +3656,24 @@ impl DaemonSessionService {
         startup: Option<TerminalStartup>,
         #[cfg(test)] helper_home: Option<String>,
     ) -> Result<String, SpawnError> {
+        self.handle_spawn_with_pane_env(
+            client_request_id, workspace_id, options.with_pane_env(PaneSpawnOptions::default()), startup,
+            #[cfg(test)] helper_home,
+        ).await
+    }
+
+    pub(crate) async fn handle_spawn_with_pane_env(
+        &self,
+        client_request_id: &str,
+        workspace_id: &str,
+        options: (SpawnOptions, PaneSpawnOptions),
+        startup: Option<TerminalStartup>,
+        #[cfg(test)] helper_home: Option<String>,
+    ) -> Result<String, SpawnError> {
+        let (options, pane_options) = options;
+        if pane_options.account_id.is_some() && pane_options.resolved_account_home.is_none() {
+            return Err(SpawnError::Other("ACCOUNT_HOME_UNRESOLVED".into()));
+        }
         let SpawnOptions { worktree, cwd, cols, rows, shell } = options;
         let machine = MACHINE_SPAWN.try_with(Arc::clone).ok();
         if let Some(machine) = &machine {
@@ -3876,6 +3939,7 @@ impl DaemonSessionService {
                     client_request_id,
                     SpawnOptions { worktree, cwd, cols, rows, shell: None },
                     spawn_fingerprint,
+                    pane_options,
                     #[cfg(test)]
                     helper_home,
                 )
@@ -4403,7 +4467,7 @@ impl DaemonSessionService {
                     }
                 }
                 let (session_id, mut lifecycle_rx) = terminal_service
-                    .spawn_in_worktree_resolved(
+                    .spawn_in_worktree_resolved_with_pane_env(
                         raw_id,
                         cmd,
                         cols,
@@ -4411,8 +4475,22 @@ impl DaemonSessionService {
                         default_cwd.clone(),
                         workspace_id_for_capability,
                         vault_env,
+                        crate::terminal::spawn_env::PaneEnvInputs {
+                            resolved_account_home: pane_options.resolved_account_home,
+                            guard_snapshot_path: pane_options.guard_snapshot_path,
+                            git_shim_dir: pane_options.git_shim_dir,
+                            real_git_path: pane_options.real_git_path,
+                            git_hooks_dir: pane_options.git_hooks_dir,
+                            attribution_bin: pane_options.attribution_bin,
+                            ..Default::default()
+                        },
                     )
                     .map_err(|e| SpawnError::Other(e.to_string()))?;
+                let custody_path = spawn_worktree.as_ref().map(|_| default_cwd.clone());
+                if let (Some(callback), Some(path)) = (&pane_options.on_worktree_spawn, &custody_path) {
+                    callback(&session_id, path);
+                }
+                let on_worktree_exit = pane_options.on_worktree_exit;
                 #[cfg(test)]
                 if machine.is_some() {
                     let probe = workspace_service.transaction_probe.read().clone();
@@ -4593,6 +4671,15 @@ impl DaemonSessionService {
                 };
                 tokio::spawn(async move {
                     let _ = lifecycle_rx.changed().await;
+                    if let (Some(callback), Some(path)) = (on_worktree_exit, custody_path) {
+                        let id = cleanup_session_id.clone();
+                        if let Err(error) = crate::ipc::run_blocking(move || {
+                            callback(&id, &path);
+                            Ok(())
+                        }).await {
+                            tracing::warn!(%error, "Worktree exit custody callback failed");
+                        }
+                    }
                     match metadata_task {
                         Ok(Some(task)) => {
                             if let Err(error) = task.await {

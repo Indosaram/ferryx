@@ -18,6 +18,7 @@ use crate::remote::reference_chat::types::ReferencePromptAnswer;
 pub mod delivery;
 pub mod events;
 pub mod fence;
+pub mod outcome;
 pub mod parent_watch;
 pub mod pending_input;
 pub mod policy;
@@ -210,6 +211,168 @@ impl AgentControlOp {
                 Some(request_id.clone()).filter(|id| !id.is_empty())
             }
             _ => None,
+        }
+    }
+}
+
+// Team-machine operation payloads. They are frozen here as standalone tagged structs; the
+// `AgentControlOp` variants that carry them land together with their dispatchers.
+
+/// An agent's question to the person, recorded in the inbox until answered or cancelled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskPayload {
+    pub request_id: String,
+    pub session_id: String,
+    pub question: String,
+    /// Choices the person may pick from; empty for a free-text answer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+}
+
+/// The person's answer to one inbox ask. Records the answer; typing it is a separate send.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxAnswerPayload {
+    pub request_id: String,
+    pub ask_id: String,
+    pub answer: String,
+    /// The picked option, when the ask offered options.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub option_index: Option<u32>,
+}
+
+/// Withdraws one inbox ask without answering it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxCancelPayload {
+    pub request_id: String,
+    pub ask_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Where a session sits in the person's triage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TriageState {
+    Open,
+    Snoozed,
+    Done,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TriagePayload {
+    pub request_id: String,
+    pub session_id: String,
+    pub state: TriageState,
+    /// Required by `Snoozed`, ignored otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snooze_until_ms: Option<u64>,
+}
+
+/// When a scheduled send types its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SendMode {
+    /// Now, interrupting a running turn.
+    Interrupt,
+    /// Once the running turn ends.
+    AfterTurn,
+    /// When the host next wakes the session.
+    NextWake,
+    /// At this wall-clock time, in Unix milliseconds.
+    AtMs(u64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduledSendPayload {
+    pub request_id: String,
+    pub session_id: String,
+    pub text: String,
+    pub mode: SendMode,
+}
+
+/// Drops a draft held because its send ended with an unknown outcome. Types nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClearUnknownDraftPayload {
+    pub request_id: String,
+    pub session_id: String,
+    /// The request id of the send whose outcome is unknown.
+    pub draft_request_id: String,
+}
+
+/// Reads the host's resource pressure. Changes nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostResourcesPayload {
+    pub request_id: String,
+}
+
+/// The team-machine operations, one per payload above, with their frozen mutation class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TeamMachineOp {
+    Ask,
+    InboxAnswer,
+    InboxCancel,
+    Triage,
+    ScheduledSend,
+    ClearUnknownDraft,
+    HostResources,
+}
+
+impl TeamMachineOp {
+    pub const ALL: [Self; 7] = [
+        Self::Ask,
+        Self::InboxAnswer,
+        Self::InboxCancel,
+        Self::Triage,
+        Self::ScheduledSend,
+        Self::ClearUnknownDraft,
+        Self::HostResources,
+    ];
+
+    /// The `op` tag the operation will carry inside `DaemonRequest::AgentControl`.
+    pub fn op_name(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::InboxAnswer => "inboxAnswer",
+            Self::InboxCancel => "inboxCancel",
+            Self::Triage => "triage",
+            Self::ScheduledSend => "scheduledSend",
+            Self::ClearUnknownDraft => "clearUnknownDraft",
+            Self::HostResources => "hostResources",
+        }
+    }
+
+    /// Whether the operation types into a pane, exactly as [`AgentControlOp::is_input_mutation`]:
+    /// such an operation is never retried with a new request id. Only a scheduled send types.
+    pub fn is_input_mutation(self) -> bool {
+        match self {
+            Self::ScheduledSend => true,
+            Self::Ask
+            | Self::InboxAnswer
+            | Self::InboxCancel
+            | Self::Triage
+            | Self::ClearUnknownDraft
+            | Self::HostResources => false,
+        }
+    }
+
+    /// Whether the operation changes stored state without typing into a pane.
+    pub fn is_state_mutation(self) -> bool {
+        match self {
+            Self::Ask
+            | Self::InboxAnswer
+            | Self::InboxCancel
+            | Self::Triage
+            | Self::ClearUnknownDraft => true,
+            Self::ScheduledSend | Self::HostResources => false,
         }
     }
 }
@@ -1073,5 +1236,68 @@ mod tests {
             derive_status(None, None, false),
             DerivedStatus { tier: AgentTier::Screen, state: AgentControlState::Unknown, source: AgentStateSource::None }
         );
+    }
+
+    #[test]
+    fn the_request_round_trips_team_machine_payloads() {
+        let send = ScheduledSendPayload {
+            request_id: "r-1".into(),
+            session_id: "s-1".into(),
+            text: "go on".into(),
+            mode: SendMode::AtMs(1_700_000_000_000),
+        };
+        let json = serde_json::to_value(&send).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"requestId":"r-1","sessionId":"s-1","text":"go on","mode":{"atMs":1_700_000_000_000_u64}})
+        );
+        assert_eq!(serde_json::from_value::<ScheduledSendPayload>(json).unwrap(), send);
+        for (mode, wire) in [
+            (SendMode::Interrupt, "interrupt"),
+            (SendMode::AfterTurn, "afterTurn"),
+            (SendMode::NextWake, "nextWake"),
+        ] {
+            assert_eq!(serde_json::to_value(mode).unwrap(), serde_json::json!(wire));
+        }
+
+        // Unset optional fields stay off the wire.
+        let ask = AskPayload {
+            request_id: "r-2".into(),
+            session_id: "s-1".into(),
+            question: "Ship it?".into(),
+            options: Vec::new(),
+            expires_at_ms: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&ask).unwrap(),
+            serde_json::json!({"requestId":"r-2","sessionId":"s-1","question":"Ship it?"})
+        );
+        let triage: TriagePayload = serde_json::from_value(
+            serde_json::json!({"requestId":"r-3","sessionId":"s-1","state":"snoozed","snoozeUntilMs":5}),
+        )
+        .unwrap();
+        assert_eq!(triage.state, TriageState::Snoozed);
+
+        // A payload without its request id is refused, never defaulted.
+        assert!(serde_json::from_value::<InboxAnswerPayload>(
+            serde_json::json!({"askId":"a-1","answer":"yes"})
+        )
+        .is_err());
+        assert!(serde_json::from_value::<HostResourcesPayload>(serde_json::json!({})).is_err());
+    }
+
+    #[test]
+    fn the_mutation_class_of_team_machine_ops_is_frozen() {
+        assert!(!TeamMachineOp::Ask.is_input_mutation());
+        assert!(!TeamMachineOp::HostResources.is_input_mutation());
+        assert!(TeamMachineOp::ScheduledSend.is_input_mutation());
+        for op in [TeamMachineOp::InboxAnswer, TeamMachineOp::Triage, TeamMachineOp::InboxCancel] {
+            assert!(!op.is_input_mutation(), "{op:?}");
+            assert!(op.is_state_mutation(), "{op:?}");
+        }
+        assert!(!TeamMachineOp::HostResources.is_state_mutation());
+        for op in TeamMachineOp::ALL {
+            assert!(!(op.is_input_mutation() && op.is_state_mutation()), "{op:?}");
+        }
     }
 }

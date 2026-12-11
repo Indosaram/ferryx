@@ -228,6 +228,33 @@ fn quota_ms(rules: &[StandingRule]) -> i64 {
         * 1000
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuotaResumePlan {
+    pub next_account: bool,
+}
+
+impl QuotaResumePlan {
+    pub fn from_rules(rules: &[StandingRule]) -> Self {
+        Self {
+            next_account: rule_param(rules, RuleKind::QuotaResume, "nextAccount")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+        }
+    }
+
+    pub fn authorize_next_account(
+        self,
+        provider: &str,
+        candidate_account: &str,
+        daemon_chain: &[String],
+    ) -> Result<(), crate::spend_guard::Refusal> {
+        if !self.next_account {
+            return Err(crate::spend_guard::Refusal::AccountSwitch);
+        }
+        crate::spend_guard::authorize_account_switch(provider, candidate_account, daemon_chain, false)
+    }
+}
+
 fn positive(rules: &[StandingRule], kind: RuleKind, key: &str) -> Option<u64> {
     rule_param(rules, kind, key)
         .and_then(|v| v.as_u64())
@@ -304,6 +331,16 @@ fn sessions(n: usize) -> String {
 }
 
 impl RecoveryScheduler {
+    pub async fn authorize_next_account(
+        &self,
+        provider: &str,
+        candidate_account: &str,
+        daemon_chain: &[String],
+    ) -> Result<(), crate::spend_guard::Refusal> {
+        QuotaResumePlan::from_rules(&self.rules().await)
+            .authorize_next_account(provider, candidate_account, daemon_chain)
+    }
+
     pub fn new(deps: RecoveryDeps) -> Self {
         Self {
             deps,
@@ -337,5 +374,32 @@ impl RecoveryScheduler {
     /// `false` while the owner has paused the supervisor: no autonomous action may follow.
     pub(super) async fn go(&self) -> bool {
         !self.deps.pause.paused().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_account_requires_boolean_opt_in_and_owner_chain() {
+        let mut rules = default_rules();
+        let chain = vec!["secondary".to_owned()];
+        assert!(!QuotaResumePlan::from_rules(&[]).next_account);
+        assert_eq!(QuotaResumePlan::from_rules(&rules)
+            .authorize_next_account("unit-test-provider", "secondary", &chain),
+            Err(crate::spend_guard::Refusal::AccountSwitch));
+        for value in [serde_json::json!(true), serde_json::json!(false), serde_json::json!("true")] {
+            rules.iter_mut().find(|r| r.kind == RuleKind::QuotaResume).unwrap()
+                .params["nextAccount"] = value.clone();
+            let plan = QuotaResumePlan::from_rules(&rules);
+            assert_eq!(plan.next_account, value.as_bool().unwrap_or(false));
+            assert_eq!(plan.authorize_next_account("unit-test-provider", "secondary", &chain).is_ok(),
+                value == serde_json::json!(true));
+            assert_eq!(plan.authorize_next_account("unit-test-provider", "other", &chain),
+                Err(crate::spend_guard::Refusal::AccountSwitch));
+            assert_eq!(plan.authorize_next_account("unit-test-provider", "secondary", &[]),
+                Err(crate::spend_guard::Refusal::AccountSwitch));
+        }
     }
 }

@@ -3464,6 +3464,8 @@ mod capabilities_cache_tests {
                 directory_entries: 1000,
                 terminal_sessions: 64,
             },
+            schema_fingerprint: None,
+            schema_major: None,
             published_origins: Vec::new(),
         }
     }

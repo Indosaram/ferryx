@@ -78,6 +78,15 @@ pub(crate) fn panel_resync_frame(
 /// Transitions queued for the per-socket worker that reads the owner's fleet entry.
 const PANEL_WORK_QUEUE: usize = 64;
 
+pub use crate::remote::machine_protocol::{MutationFailedEvent, MUTATION_FAILED_EVENT};
+
+/// The `mutation.failed` frame for a mutation the host acknowledged and then could not apply.
+pub fn mutation_failed_frame(event: &MutationFailedEvent) -> String {
+    let mut frame = serde_json::to_value(event).unwrap_or(Value::Null);
+    frame["type"] = json!(MUTATION_FAILED_EVENT);
+    frame.to_string()
+}
+
 /// How long the worker waits for one owner fleet read; under the two seconds a frame is due in.
 pub(crate) const PANEL_SESSION_READ: std::time::Duration = std::time::Duration::from_millis(1500);
 
@@ -619,6 +628,23 @@ mod panel_frame_tests {
     use ferryx_hub::supervisor::panel_contract::{FleetSession, PendingPrompt, SessionRef};
 
     #[test]
+    fn mutation_failed_frame_names_its_type_and_omits_an_absent_rollback() {
+        let frame: Value = serde_json::from_str(&mutation_failed_frame(&MutationFailedEvent {
+            request_id: "r-1".into(),
+            kind: "worktreeCommit".into(),
+            code: "GIT_HEAD_MOVED".into(),
+            message: "the branch moved".into(),
+            rollback_revision: None,
+        }))
+        .unwrap();
+        assert_eq!(
+            frame,
+            json!({"type": "mutation.failed", "requestId": "r-1", "kind": "worktreeCommit",
+                "code": "GIT_HEAD_MOVED", "message": "the branch moved"})
+        );
+    }
+
+    #[test]
     fn resumed_machine_cursor_emits_one_restart_boundary_without_lowering_sequence() {
         let events = MachineEvents::new(4);
         events.resume_sequence(41);
@@ -688,6 +714,10 @@ mod panel_frame_tests {
             state_since_ms: None,
             screen_changed_at_ms: None,
             pending_prompt: Some(PendingPrompt {
+                origin: ferryx_hub::supervisor::panel_contract::PromptOrigin::Screen,
+                replace_key: None,
+                blocking: false,
+                secret_meta: None,
                 prompt_id: "p1".into(),
                 kind: "approval".into(),
                 question: "Run the migration?".into(),
@@ -708,6 +738,18 @@ mod panel_frame_tests {
             lease_expires_at_ms: None,
             outcome: None,
             workspace_id: None,
+            settled_at_ms: None,
+            snooze_until_ms: None,
+            triage_revision: None,
+            last_action: None,
+            summary_text: None,
+            summary_updated_at_ms: None,
+            summary_stale: None,
+            account_id: None,
+            account_label: None,
+            host_resource_ref: None,
+            delivery_state: None,
+            draft_held: None,
         }
     }
 

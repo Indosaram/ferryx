@@ -5,9 +5,19 @@ import {
   resolveActivityIndicator,
   summarizeActivities,
   type ActivitySummary,
+  type TerminalActivity,
 } from "./activity";
 
 describe("activity summaries", () => {
+  it("accepts optional action, summary and held draft metadata without changing attention", () => {
+    const legacy: TerminalActivity = { state: "done", title: "Finished", isAgent: true };
+    const extended: TerminalActivity = {
+      ...legacy, lastAction: "answered", summaryText: "Ready", summaryUpdatedAtMs: 30, draftHeld: true,
+    };
+    expect(summarizeActivities([extended])).toEqual(summarizeActivities([legacy]));
+    expect(JSON.parse(JSON.stringify(extended))).toEqual(extended);
+  });
+
   it("deduplicates display semantics into working/waiting/done counts", () => {
     const summary = summarizeActivities([
       { state: "working", title: "omo working", isAgent: true },

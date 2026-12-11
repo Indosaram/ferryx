@@ -291,7 +291,7 @@ fn reference_chat_mutation(method: &Method, path: &str) -> bool {
         )
 }
 
-/// Send, answer and stop type into a pane. A dropped reply is outcome-unknown, never "unsent".
+/// Pane input and E2E writes have unknown outcomes when their replies are dropped.
 /// Wait and events are reads: a dropped reply stays a gateway timeout.
 fn agent_control_mutation(method: &Method, path: &str) -> bool {
     let route = path.split('?').next().unwrap_or_default();
@@ -301,7 +301,10 @@ fn agent_control_mutation(method: &Method, path: &str) -> bool {
                 .strip_prefix("/api/v1/")
                 .map(|route| route.split('/').collect::<Vec<_>>())
                 .as_deref(),
-            Some(["agent-control", "sessions", _, "send" | "answer" | "stop"])
+            Some(["agent-control", "sessions", _, "send" | "answer" | "stop" | "scheduled-send"])
+                | Some(["agent-control", "inbox", _, "answer"])
+                | Some(["worktrees", "commit" | "push" | "land"])
+                | Some(["github", "pr", "create" | "merge"])
                 | Some(["sessions", _, "stop"])
                 | Some(["supervisor", "decisions", _, "answer"])
         )
@@ -3585,6 +3588,34 @@ async fn browser_identify_http_handler(
     .await
 }
 
+/// Routes exclusive to authenticated Noise IK transports. API paths omit `/api/v1/`;
+/// `id` represents a dynamic segment, while `__ferryx` paths are outside the API prefix.
+pub const E2E_ONLY_ROUTES: &[(&str, &[&str])] = &[
+    ("POST", &["agent-control", "inbox"]),
+    ("POST", &["agent-control", "inbox", "id", "answer"]),
+    ("POST", &["agent-control", "inbox", "id", "cancel"]),
+    ("POST", &["agent-control", "inbox", "secret"]),
+    ("POST", &["agent-control", "sessions", "id", "triage"]),
+    ("POST", &["agent-control", "sessions", "id", "scheduled-send"]),
+    ("GET", &["agent-history", "search"]),
+    ("POST", &["device-logs"]),
+    ("GET", &["tunnel", "tcp"]),
+    ("GET", &["tunnel", "tcp", "preview"]),
+    ("POST", &["worktrees", "commit"]),
+    ("POST", &["worktrees", "push"]),
+    ("POST", &["github", "pr", "create"]),
+    ("POST", &["github", "pr", "merge"]),
+    ("POST", &["worktrees", "land"]),
+    ("POST", &["agent-accounts", "toggle"]),
+    ("POST", &["web-login", "ticket"]),
+    ("GET", &["__ferryx", "web"]),
+    ("POST", &["__ferryx", "web", "exchange"]),
+    ("GET", &["web-login", "session"]),
+    ("POST", &["web-login", "rotate"]),
+    ("POST", &["web-login", "logout"]),
+];
+
+/// Plaintext proxy allowlist; routes in [`E2E_ONLY_ROUTES`] must stay excluded.
 pub(super) fn allowed_http_route(method: &Method, path: &str) -> bool {
     let parts: Vec<_> = path.split('/').collect();
     // Only the session ref of a direct stop or a decision tap may carry %XX escapes: a paired
@@ -3612,6 +3643,9 @@ pub(super) fn allowed_http_route(method: &Method, path: &str) -> bool {
                 })
             }
     }) {
+        return false;
+    }
+    if matches!((method.as_str(), parts.as_slice()), ("GET", ["agent-history", "search"])) {
         return false;
     }
     matches!(
@@ -6338,6 +6372,42 @@ mod tests {
                 Err(StatusCode::BAD_REQUEST)
             );
         }
+    }
+
+    #[test]
+    fn test_agent_history_search_denied_on_plaintext_relay() {
+        assert!(!allowed_http_route(&Method::GET, "agent-history/search"));
+        assert!(allowed_http_route(&Method::GET, "agent-history/sess-123"));
+    }
+
+    #[test]
+    fn test_e2e_only_routes_denied_on_plaintext_relay() {
+        assert_eq!(E2E_ONLY_ROUTES.len(), 22);
+        test_agent_history_search_denied_on_plaintext_relay();
+        for &(method, parts) in E2E_ONLY_ROUTES {
+            let method = Method::from_bytes(method.as_bytes()).unwrap();
+            let path = parts.join("/");
+            assert!(!allowed_http_route(&method, &path), "{method} {path}");
+        }
+    }
+
+    #[test]
+    fn test_e2e_mutations_have_unknown_outcomes_on_dropped_replies() {
+        for path in [
+            "/api/v1/agent-control/inbox/inbox-123/answer",
+            "/api/v1/agent-control/sessions/sess-123/scheduled-send",
+            "/api/v1/worktrees/commit",
+            "/api/v1/worktrees/push",
+            "/api/v1/worktrees/land",
+            "/api/v1/github/pr/create",
+            "/api/v1/github/pr/merge",
+        ] {
+            assert!(outcome_unknown_mutation(&Method::POST, path), "{path}");
+            assert!(outcome_unknown_mutation(&Method::POST, &format!("{path}?requestId=r-1")));
+            assert!(!outcome_unknown_mutation(&Method::GET, path), "{path}");
+        }
+        assert!(!outcome_unknown_mutation(&Method::POST, "/api/v1/worktrees/status"));
+        assert!(!outcome_unknown_mutation(&Method::POST, "/api/v1/github/pr/list"));
     }
 
     #[test]

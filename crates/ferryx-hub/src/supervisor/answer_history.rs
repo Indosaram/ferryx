@@ -783,6 +783,10 @@ mod tests {
 
     fn prompt(question: &str, command: Option<&str>, options: &[&str]) -> PendingPrompt {
         PendingPrompt {
+            origin: crate::supervisor::panel_contract::PromptOrigin::Screen,
+            replace_key: None,
+            blocking: false,
+            secret_meta: None,
             prompt_id: "p1".into(),
             kind: "question".into(),
             question: question.into(),

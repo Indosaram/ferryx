@@ -255,6 +255,18 @@ fn session(host: &str, id: &str, agent: &str, state: &str, source: &str, changed
         lease_expires_at_ms: None,
         outcome: None,
         workspace_id: None,
+        settled_at_ms: None,
+        snooze_until_ms: None,
+        triage_revision: None,
+        last_action: None,
+        summary_text: None,
+        summary_updated_at_ms: None,
+        summary_stale: None,
+        account_id: None,
+        account_label: None,
+        host_resource_ref: None,
+        delivery_state: None,
+        draft_held: None,
     }
 }
 
@@ -1095,6 +1107,10 @@ async fn an_ordinary_prompt_after_the_probe_send_is_progress_and_sweeps_the_rest
         let mut fleet = rig.fleet.0.lock().unwrap();
         let s = fleet.iter_mut().find(|s| s.session_ref == s1).unwrap();
         s.pending_prompt = Some(crate::supervisor::panel_contract::PendingPrompt {
+            origin: crate::supervisor::panel_contract::PromptOrigin::Screen,
+            replace_key: None,
+            blocking: false,
+            secret_meta: None,
             prompt_id: "p-ask".to_owned(),
             kind: "permission".to_owned(),
             question: "Do you want to proceed?".to_owned(),
@@ -1131,6 +1147,10 @@ async fn a_restarted_stall_that_asks_a_prompt_closes_instead_of_escalating() {
     assert_eq!(rig.world.ops().len(), 2);
     let mut asking = provider_working(T0 - 10 * MIN);
     asking.pending_prompt = Some(crate::supervisor::panel_contract::PendingPrompt {
+        origin: crate::supervisor::panel_contract::PromptOrigin::Screen,
+        replace_key: None,
+        blocking: false,
+        secret_meta: None,
         prompt_id: "p-ask".to_owned(),
         kind: "permission".to_owned(),
         question: "Run the tests?".to_owned(),

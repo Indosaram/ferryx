@@ -4170,7 +4170,7 @@ pub(super) async fn ssh_control(
         return false;
     }
     match control {
-        ClientControlMessage::RemoteWrite { generation, data } => {
+        ClientControlMessage::RemoteWrite { generation, data, .. } => {
             if let Ok(generation) = generation.parse::<u64>() {
                 return backend
                     .write_generation(id, generation, data.as_bytes())

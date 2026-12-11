@@ -357,6 +357,10 @@ impl RecoveryScheduler {
         self.deps.escalations.open(Escalation {
             session_ref: inc.primary.clone(),
             prompt: PendingPrompt {
+                origin: crate::supervisor::panel_contract::PromptOrigin::Screen,
+                replace_key: None,
+                blocking: false,
+                secret_meta: None,
                 prompt_id: format!("{CARD_PREFIX}{}", inc.key),
                 kind: "recovery".to_owned(),
                 question,

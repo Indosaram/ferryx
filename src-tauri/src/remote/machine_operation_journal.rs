@@ -5,6 +5,25 @@ use crate::agent_control::pending_input::{PendingInput, PendingInputEntry};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReplayClass {
+    PureStateMutation,
+    QueuedInputIntent,
+    DispatchedInput,
+    ExternalSideEffect,
+}
+
+/// Only this closed allowlist can survive restart as replayable work. Unknown kinds are unsafe.
+pub fn classify_replay_kind(kind: &str) -> ReplayClass {
+    match kind {
+        "settleSession" | "snoozeSession" | "markSessionSeen" => ReplayClass::PureStateMutation,
+        "queueSend" => ReplayClass::QueuedInputIntent,
+        "sendInput" | "answerInput" => ReplayClass::DispatchedInput,
+        _ => ReplayClass::ExternalSideEffect,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Record {
@@ -274,7 +293,10 @@ impl MachineOperationJournal {
                         }
                         lift_schema(&mut s);
                         for r in s.records.values_mut() {
-                            if matches!(r.operation, Operation::Pending { .. }) {
+                            if matches!(r.operation, Operation::Pending { .. })
+                                && matches!(classify_replay_kind(&r.kind),
+                                    ReplayClass::DispatchedInput | ReplayClass::ExternalSideEffect)
+                            {
                                 r.operation = Operation::OutcomeUnknown {
                                     request_id: r.request_id.clone(),
                                 };
@@ -452,6 +474,148 @@ impl MachineOperationJournal {
             .records
             .get(&key(device_id, request_id))
             .cloned())
+    }
+    /// Blocking startup reconciliation. Holds the journal lock before the companion lock.
+    /// Workers must reauthorize queued input; this method never dispatches terminal input.
+    pub fn reconcile_with_companion(
+        &self,
+        companion: &super::companion_state::CompanionStateStore,
+        now_ms: u64,
+    ) -> Result<super::companion_state::CompanionReconcileReport, String> {
+        use super::companion_state::{CompanionReconcileReport, CompanionStateError, ReplaySafeEntry, RETENTION_MS};
+        let mut state = self.state.lock();
+        let _file_lock = self.refresh_locked(&mut state)?;
+        let mut candidate = state.as_ref().map_err(Clone::clone)?.clone();
+        let horizon = now_ms.saturating_sub(RETENTION_MS);
+        let mut journal_error = None;
+        let result = companion.update(now_ms, |sidecar| {
+            let epoch = sidecar.reconcile_epoch.checked_add(1)
+                .ok_or(CompanionStateError::CapacityExceeded)?;
+            let mut report = CompanionReconcileReport {
+                reconcile_epoch: epoch,
+                journal_revision: candidate.session_revision,
+                ..Default::default()
+            };
+            // A legacy writer is authoritative for completion and session revisions. Never replay
+            // an orphaned companion entry, or one whose baseline receipt is no longer pending.
+            sidecar.replay_queue.retain(|slot, entry| {
+                candidate.records.get(slot).is_some_and(|record| {
+                    matches!(record.operation, Operation::Pending { .. })
+                        && classify_replay_kind(&record.kind) == ReplayClass::PureStateMutation
+                        && record.digest == entry.digest
+                })
+            });
+            for (slot, send) in &mut sidecar.pending_sends {
+                if !candidate.records.contains_key(slot) && send.completed_at_ms.is_none() {
+                    send.awaiting_dispatch = false;
+                    send.outcome_unknown = true;
+                    report.outcome_unknown.push(slot.clone());
+                }
+            }
+            let mut changed = false;
+            for (slot, record) in &mut candidate.records {
+                if matches!(record.operation, Operation::Completed { .. })
+                    && record.completed_at.is_some_and(|at| at.saturating_mul(1000) < horizon)
+                {
+                    record.operation = Operation::ResultExpired { request_id: record.request_id.clone() };
+                    sidecar.expired_before_ms = sidecar.expired_before_ms.max(horizon);
+                    changed = true;
+                }
+                if matches!(record.operation, Operation::ResultExpired { .. })
+                    && record.completed_at.is_some_and(|at| at.saturating_mul(1000) < horizon)
+                {
+                    sidecar.expired_before_ms = sidecar.expired_before_ms.max(horizon);
+                }
+                let pending = matches!(record.operation, Operation::Pending { .. });
+                let queued = sidecar.pending_sends.get_mut(slot);
+                if let Some(send) = queued {
+                    // The journal wins over a stale companion after a downgrade. A digest-bound
+                    // baseline slot cannot authorize an intent for a different device/request.
+                    let matching = send.device_id == record.device_id
+                        && send.request_id == record.request_id && send.digest == record.digest;
+                    if matches!(record.operation, Operation::Completed { .. } | Operation::ResultExpired { .. }) {
+                        send.awaiting_dispatch = false;
+                        if matching {
+                            send.completed_at_ms = record.completed_at.map(|at| at.saturating_mul(1000));
+                            send.outcome_unknown = false;
+                            send.revision = candidate.session_revision;
+                        } else {
+                            send.outcome_unknown = true;
+                        }
+                    }
+                }
+                if !pending {
+                    if matches!(record.operation, Operation::OutcomeUnknown { .. }) {
+                        if record.status != 409 {
+                            record.status = 409;
+                            changed = true;
+                        }
+                        if let Some(send) = sidecar.pending_sends.get_mut(slot) {
+                            send.awaiting_dispatch = false;
+                            send.outcome_unknown = true;
+                        }
+                        report.outcome_unknown.push(slot.clone());
+                    }
+                    continue;
+                }
+                let unknown = match classify_replay_kind(&record.kind) {
+                    ReplayClass::PureStateMutation => {
+                        sidecar.replay_queue.insert(slot.clone(), ReplaySafeEntry {
+                            device_id: record.device_id.clone(),
+                            request_id: record.request_id.clone(),
+                            kind: record.kind.clone(),
+                            digest: record.digest.clone(),
+                            resource: record.resource.clone(),
+                            issued_at_ms: record.created_at.saturating_mul(1000),
+                            journal_revision: candidate.session_revision,
+                        });
+                        report.requeued.push(slot.clone());
+                        false
+                    }
+                    ReplayClass::QueuedInputIntent => {
+                        match sidecar.pending_sends.get_mut(slot) {
+                            Some(send) if send.device_id == record.device_id
+                                && send.request_id == record.request_id
+                                && send.digest == record.digest
+                                && send.awaiting_dispatch
+                                && send.dispatch_started_at_ms.is_none()
+                                && send.completed_at_ms.is_none()
+                                && !send.outcome_unknown => {
+                                    send.revision = candidate.session_revision;
+                                    report.awaiting_dispatch.push(slot.clone());
+                                    false
+                                }
+                            Some(_) | None => true,
+                        }
+                    }
+                    ReplayClass::DispatchedInput | ReplayClass::ExternalSideEffect => true,
+                };
+                if unknown {
+                    record.status = 409;
+                    record.operation = Operation::OutcomeUnknown { request_id: record.request_id.clone() };
+                    if let Some(send) = sidecar.pending_sends.get_mut(slot) {
+                        send.awaiting_dispatch = false;
+                        send.outcome_unknown = true;
+                    }
+                    report.outcome_unknown.push(slot.clone());
+                    changed = true;
+                }
+            }
+            // Commit terminal unknowns first: a crash between the two atomic writes must never
+            // leave a dispatchable intent whose journal still appears safely pending.
+            if changed {
+                if let Err(error) = self.persist(&mut state, candidate) {
+                    journal_error = Some(error);
+                    return Err(CompanionStateError::Io(std::io::Error::other("journal persist failed")));
+                }
+            }
+            sidecar.reconcile_epoch = epoch;
+            Ok(report)
+        });
+        match journal_error {
+            Some(error) => Err(error),
+            None => result.map_err(|error| error.to_string()),
+        }
     }
     pub(crate) fn sessions(&self) -> Result<Vec<MachineSession>, String> {
         #[cfg(test)]
@@ -1024,6 +1188,237 @@ impl MachineOperationJournal {
 #[cfg(test)]
 #[path = "journal_contention_tests.rs"]
 mod contention_tests;
+
+#[cfg(test)]
+mod companion_tests {
+    use super::*;
+    use super::super::companion_state::{CompanionStateStore, PendingSendRecord, RETENTION_MS};
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Step55Record {
+        device_id: String,
+        request_id: String,
+        kind: String,
+        digest: String,
+        resource: String,
+        created_at: u64,
+        completed_at: Option<u64>,
+        status: u16,
+        operation: Operation,
+        #[serde(default)]
+        outcome_summary: Option<String>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Step55Store {
+        version: u32,
+        records: BTreeMap<String, Step55Record>,
+        #[serde(default)]
+        sessions: BTreeMap<String, MachineSession>,
+        #[serde(default)]
+        session_revision: u64,
+        #[serde(default)]
+        schema: u32,
+        #[serde(default)]
+        pending_inputs: BTreeMap<String, PendingInput>,
+        #[serde(default, skip_serializing_if = "ObservationHistory::is_empty")]
+        observation_history: ObservationHistory,
+        #[serde(default)]
+        agent_stamps: BTreeMap<String, crate::agent_control::events::SessionStamps>,
+    }
+
+    const REQUEST: &str = "00000000-0000-4000-8000-000000000001";
+    const PRE_56: &str = r#"{
+        "version":1,"records":{
+            "[\"device\",\"00000000-0000-4000-8000-000000000001\"]":{
+                "deviceId":"device","requestId":"00000000-0000-4000-8000-000000000001",
+                "kind":"settleSession","digest":"digest","resource":"session",
+                "createdAt":1,"completedAt":null,"status":202,
+                "operation":{"state":"pending","requestId":"00000000-0000-4000-8000-000000000001"}
+            }
+        },"sessions":{},"session_revision":7,"schema":55,"pending_inputs":{},"agent_stamps":{}
+    }"#;
+
+    fn fixture(kind: &str) -> (tempfile::TempDir, MachineOperationJournal, CompanionStateStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("machine-operations.v1.json");
+        std::fs::write(&path, PRE_56.replace("settleSession", kind)).unwrap();
+        let journal = MachineOperationJournal::open(path);
+        let companion = CompanionStateStore::open(dir.path().join("team-machine-state.v1.json")).unwrap();
+        (dir, journal, companion)
+    }
+
+    fn queued(companion: &CompanionStateStore, started: Option<u64>) {
+        companion.update(1000, |state| {
+            state.pending_sends.insert(key("device", REQUEST), PendingSendRecord {
+                device_id: "device".into(), request_id: REQUEST.into(), digest: "digest".into(),
+                awaiting_dispatch: true, dispatch_started_at_ms: started, ..Default::default()
+            });
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn populated_upgrade_downgrade_legacy_write_reupgrade_preserves_companion() {
+        // Given a literal strict step-55 journal and every populated companion map.
+        let (dir, journal, companion) = fixture("settleSession");
+        companion.update(1000, |state| {
+            *state = super::super::companion_state::tests::populated();
+            Ok(())
+        }).unwrap();
+        journal.reconcile_with_companion(&companion, 1000).unwrap();
+        journal.complete("device", REQUEST, 204, OperationOutcome::NoContent).unwrap();
+        let path = dir.path().join("machine-operations.v1.json");
+        let bytes = std::fs::read(&path).unwrap();
+        let mut legacy: Step55Store = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(legacy.schema, 55);
+        legacy.session_revision = 8;
+        legacy.records.get_mut(&key("device", REQUEST)).unwrap().outcome_summary = Some("legacy".into());
+        let before = companion.snapshot().unwrap();
+        // When an older daemon persists its baseline view and the new daemon reconciles again.
+        std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let reopened = MachineOperationJournal::open(path.clone());
+        let report = reopened.reconcile_with_companion(&companion, 1000).unwrap();
+        // Then all new-only records survive, except the replay work the legacy receipt completed.
+        let mut expected = before;
+        expected.reconcile_epoch += 1;
+        expected.replay_queue.clear();
+        assert_eq!(companion.snapshot().unwrap(), expected);
+        assert_eq!(report.journal_revision, 8);
+        assert!(report.requeued.is_empty());
+        assert_eq!(reopened.reconcile("device", REQUEST).unwrap().unwrap().outcome_summary.as_deref(), Some("legacy"));
+        let _: Step55Store = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn pure_state_mutation_requeues_with_current_journal_revision() {
+        // Given a pending state-only mutation in a pre-56 journal.
+        let (_dir, journal, companion) = fixture("settleSession");
+        // When startup reconciles it.
+        let report = journal.reconcile_with_companion(&companion, 1000).unwrap();
+        // Then it alone is requeued, bound to the current baseline revision and digest.
+        let slot = key("device", REQUEST);
+        assert_eq!(report.requeued, vec![slot.clone()]);
+        let state = companion.snapshot().unwrap();
+        assert_eq!(state.replay_queue[&slot].journal_revision, 7);
+        assert_eq!(state.replay_queue[&slot].digest, "digest");
+        assert!(matches!(journal.reconcile("device", REQUEST).unwrap().unwrap().operation, Operation::Pending { .. }));
+    }
+
+    #[test]
+    fn queued_intent_is_exposed_for_reauthorization_only() {
+        // Given an intent which has never started dispatch.
+        let (_dir, journal, companion) = fixture("queueSend");
+        queued(&companion, None);
+        // When startup reconciles it.
+        let report = journal.reconcile_with_companion(&companion, 1000).unwrap();
+        // Then it is available for pickup separately from replay-safe mutations.
+        assert_eq!(report.awaiting_dispatch, vec![key("device", REQUEST)]);
+        assert!(report.requeued.is_empty());
+        assert!(companion.snapshot().unwrap().replay_queue.is_empty());
+        assert!(matches!(journal.reconcile("device", REQUEST).unwrap().unwrap().operation, Operation::Pending { .. }));
+    }
+
+    #[test]
+    fn legacy_completion_settles_queued_companion_receipt() {
+        let (dir, journal, companion) = fixture("queueSend");
+        queued(&companion, Some(999));
+        let path = dir.path().join("machine-operations.v1.json");
+        let mut legacy: Step55Store = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let receipt = legacy.records.get_mut(&key("device", REQUEST)).unwrap();
+        receipt.completed_at = Some(2);
+        receipt.operation = Operation::Completed {
+            request_id: REQUEST.into(), outcome: Box::new(OperationOutcome::NoContent),
+        };
+        legacy.session_revision = 9;
+        std::fs::write(path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let report = journal.reconcile_with_companion(&companion, 2000).unwrap();
+        let snapshot = companion.snapshot().unwrap();
+        let send = &snapshot.pending_sends[&key("device", REQUEST)];
+        assert_eq!(send.completed_at_ms, Some(2000));
+        assert_eq!(send.revision, 9);
+        assert!(!send.awaiting_dispatch);
+        assert!(!send.outcome_unknown);
+        assert!(report.awaiting_dispatch.is_empty());
+    }
+
+    #[test]
+    fn dispatched_intent_never_requeued() {
+        // Given a queue row whose durable dispatch marker was committed before a crash.
+        let (dir, journal, companion) = fixture("queueSend");
+        queued(&companion, Some(999));
+        // When startup reconciles it, including on a second restart.
+        let report = journal.reconcile_with_companion(&companion, 1000).unwrap();
+        let reopened = MachineOperationJournal::open(dir.path().join("machine-operations.v1.json"));
+        let again = reopened.reconcile_with_companion(&companion, 1001).unwrap();
+        // Then it remains terminal unknown in both files and can never be picked up.
+        assert!(report.requeued.is_empty());
+        assert!(report.awaiting_dispatch.is_empty());
+        assert_eq!(again.outcome_unknown, vec![key("device", REQUEST)]);
+        assert!(again.awaiting_dispatch.is_empty());
+        let state = companion.snapshot().unwrap();
+        let send = &state.pending_sends[&key("device", REQUEST)];
+        assert!(send.outcome_unknown);
+        assert!(!send.awaiting_dispatch);
+        assert!(state.replay_queue.is_empty());
+        assert!(matches!(reopened.reconcile("device", REQUEST).unwrap().unwrap().operation, Operation::OutcomeUnknown { .. }));
+    }
+
+    #[test]
+    fn unsafe_and_unrecognized_kinds_reload_as_unknown() {
+        for kind in ["sendInput", "answerInput", "createSession", "gitCommit", "futureKind"] {
+            // Given a pending dispatched input or external effect, including an unknown kind.
+            let (_dir, journal, companion) = fixture(kind);
+            // When startup reads and reconciles it.
+            let record = journal.reconcile("device", REQUEST).unwrap().unwrap();
+            let report = journal.reconcile_with_companion(&companion, 1000).unwrap();
+            // Then none is eligible for automatic replay or queued pickup.
+            assert!(matches!(record.operation, Operation::OutcomeUnknown { .. }), "{kind}");
+            assert_eq!(report.outcome_unknown, vec![key("device", REQUEST)]);
+            assert!(report.requeued.is_empty());
+            assert!(report.awaiting_dispatch.is_empty());
+        }
+    }
+
+    #[test]
+    fn completed_operations_expire_but_unknown_operations_survive() {
+        // Given one completed receipt and one unresolved external side effect.
+        let (_dir, journal, companion) = fixture("createSession");
+        let completed = "00000000-0000-4000-8000-000000000002";
+        journal.begin("device", completed, "settleSession", "digest", "session").unwrap();
+        journal.complete("device", completed, 204, OperationOutcome::NoContent).unwrap();
+        let completed_ms = journal.reconcile("device", completed).unwrap().unwrap().completed_at.unwrap() * 1000;
+        // When retention runs more than seven days after completion.
+        journal.reconcile_with_companion(&companion, completed_ms + RETENTION_MS + 1).unwrap();
+        // Then only the completed receipt expires and stale request IDs are fenced out.
+        assert!(matches!(journal.reconcile("device", completed).unwrap().unwrap().operation, Operation::ResultExpired { .. }));
+        assert!(matches!(journal.reconcile("device", REQUEST).unwrap().unwrap().operation, Operation::OutcomeUnknown { .. }));
+        assert_eq!(companion.check_request_id_freshness(completed, completed_ms), Err("REQUEST_ID_EXPIRED".into()));
+    }
+
+    #[test]
+    fn missing_or_mismatched_intent_never_authorizes_dispatch() {
+        for mismatch in [false, true] {
+            // Given no companion intent, or an intent with a different payload digest.
+            let (_dir, journal, companion) = fixture("queueSend");
+            if mismatch {
+                queued(&companion, None);
+                companion.update(1000, |state| {
+                    state.pending_sends.get_mut(&key("device", REQUEST)).unwrap().digest = "other".into();
+                    Ok(())
+                }).unwrap();
+            }
+            // When reconciliation attempts recovery.
+            let report = journal.reconcile_with_companion(&companion, 1000).unwrap();
+            // Then the receipt is terminal unknown, never a fabricated dispatchable intent.
+            assert_eq!(report.outcome_unknown, vec![key("device", REQUEST)]);
+            assert!(report.awaiting_dispatch.is_empty());
+            assert!(report.requeued.is_empty());
+        }
+    }
+}
 
 #[cfg(test)]
 mod agent_stamp_tests {

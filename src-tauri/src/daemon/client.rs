@@ -993,6 +993,119 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
     }
 }
 
+/// The team-machine daemon requests whose `DaemonRequest` arms land together with their
+/// handlers. Their wire type, gating capability and retry class are frozen here, so when those
+/// arms join `request_is_retry_safe` and `request_type_name` they follow a fixed contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TeamMachineRequestKind {
+    AgentGuardRulesGet,
+    AgentGuardRulesSet,
+    CommitOwnerResolve,
+    HistorySearchCrossProvider,
+    WorkloadWindowAcquire,
+    WorkloadWindowRelease,
+    AccountProfilesList,
+    AccountProfilesUpsert,
+    AccountProfilesDelete,
+    AccountProfilesSetChain,
+    TerminalInputAckSnapshot,
+}
+
+impl TeamMachineRequestKind {
+    pub const ALL: [Self; 11] = [
+        Self::AgentGuardRulesGet,
+        Self::AgentGuardRulesSet,
+        Self::CommitOwnerResolve,
+        Self::HistorySearchCrossProvider,
+        Self::WorkloadWindowAcquire,
+        Self::WorkloadWindowRelease,
+        Self::AccountProfilesList,
+        Self::AccountProfilesUpsert,
+        Self::AccountProfilesDelete,
+        Self::AccountProfilesSetChain,
+        Self::TerminalInputAckSnapshot,
+    ];
+
+    /// The `type` tag the request carries on the daemon wire.
+    pub fn wire_type(self) -> &'static str {
+        match self {
+            Self::AgentGuardRulesGet => "agentGuardRulesGet",
+            Self::AgentGuardRulesSet => "agentGuardRulesSet",
+            Self::CommitOwnerResolve => "commitOwnerResolve",
+            Self::HistorySearchCrossProvider => "historySearchCrossProvider",
+            Self::WorkloadWindowAcquire => "workloadWindowAcquire",
+            Self::WorkloadWindowRelease => "workloadWindowRelease",
+            Self::AccountProfilesList => "accountProfilesList",
+            Self::AccountProfilesUpsert => "accountProfilesUpsert",
+            Self::AccountProfilesDelete => "accountProfilesDelete",
+            Self::AccountProfilesSetChain => "accountProfilesSetChain",
+            Self::TerminalInputAckSnapshot => "terminalInputAckSnapshot",
+        }
+    }
+
+    /// The capability a daemon advertises before a client may send the request.
+    pub fn capability(self) -> &'static str {
+        use crate::daemon::protocol as p;
+        match self {
+            Self::AgentGuardRulesGet | Self::AgentGuardRulesSet => p::AGENT_GUARD_V1,
+            Self::CommitOwnerResolve => p::COMMIT_ATTRIBUTION_V1,
+            Self::HistorySearchCrossProvider => p::HISTORY_SEARCH_V1,
+            Self::WorkloadWindowAcquire | Self::WorkloadWindowRelease => p::RESOURCE_PRESSURE_V1,
+            Self::AccountProfilesList
+            | Self::AccountProfilesUpsert
+            | Self::AccountProfilesDelete
+            | Self::AccountProfilesSetChain => p::ACCOUNT_PROFILES_V1,
+            Self::TerminalInputAckSnapshot => p::INPUT_ACK_V1,
+        }
+    }
+
+    /// Reads answer the same either side of a dropped connection, so they may be resent.
+    /// Every write may already be applied when the connection drops and is never resent.
+    pub fn is_retry_safe(self) -> bool {
+        match self {
+            Self::AgentGuardRulesGet
+            | Self::CommitOwnerResolve
+            | Self::HistorySearchCrossProvider
+            | Self::AccountProfilesList
+            | Self::TerminalInputAckSnapshot => true,
+            Self::AgentGuardRulesSet
+            | Self::WorkloadWindowAcquire
+            | Self::WorkloadWindowRelease
+            | Self::AccountProfilesUpsert
+            | Self::AccountProfilesDelete
+            | Self::AccountProfilesSetChain => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod team_machine_request_kind_tests {
+    use super::TeamMachineRequestKind;
+
+    #[test]
+    fn writes_are_never_retry_safe_and_every_kind_is_gated() {
+        let writes = [
+            TeamMachineRequestKind::AgentGuardRulesSet,
+            TeamMachineRequestKind::WorkloadWindowAcquire,
+            TeamMachineRequestKind::WorkloadWindowRelease,
+            TeamMachineRequestKind::AccountProfilesUpsert,
+            TeamMachineRequestKind::AccountProfilesDelete,
+            TeamMachineRequestKind::AccountProfilesSetChain,
+        ];
+        for kind in TeamMachineRequestKind::ALL {
+            assert_eq!(kind.is_retry_safe(), !writes.contains(&kind), "{kind:?}");
+            assert!(
+                crate::daemon::protocol::TEAM_MACHINE_CAPABILITIES.contains(&kind.capability()),
+                "{kind:?}"
+            );
+        }
+        let mut types: Vec<_> = TeamMachineRequestKind::ALL.iter().map(|kind| kind.wire_type()).collect();
+        types.sort_unstable();
+        types.dedup();
+        assert_eq!(types.len(), TeamMachineRequestKind::ALL.len(), "wire types are distinct");
+    }
+}
+
 fn ambiguous_delivery_error(req: &DaemonRequest, cause: &IpcError) -> IpcError {
     IpcError::new(
         IpcErrorCode::IoError,

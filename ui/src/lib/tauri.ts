@@ -1,7 +1,7 @@
 import { isDesktopShell } from "./clientRuntime";
 import type { SidebarModel } from "../components/sidebar/sidebarModel";
 import type { DagRunSnapshot } from "./dagTypes";
-import type { DeliveryReceipt, RunTarget } from "./scopedContracts";
+import type { CommitOwner, DeepLinkPanel, DeliveryReceipt, RunTarget } from "./scopedContracts";
 import type { PanelEvent, PanelSnapshot, PrLane } from "./supervisorPanel/contract";
 import { emptyPanelSnapshot } from "./supervisorPanel/emptySnapshot";
 export const DEFAULT_TERMINAL_FONT_STACK = 'MesloLGS NF, "Noto Sans KR", monospace';
@@ -566,6 +566,40 @@ export type GitDiffScope =
 export type GitPushResult = { remote: string; branch: string; setUpstream: boolean };
 
 /**
+ * Optional fence of a git write: the caller's request id, the head and branch it expects, and the
+ * session the write is attributed to. Only the fields a caller sets are sent.
+ */
+export type WorktreeWriteFence = {
+  requestId?: string;
+  expectedHead?: string;
+  expectedBranch?: string;
+  attributeSessionId?: string;
+};
+export type WorktreeCommitRequest = ChangesTarget & WorktreeWriteFence & { message: string };
+export type WorktreePushRequest = ChangesTarget & WorktreeWriteFence;
+
+function worktreeWriteFence(request: WorktreeWriteFence): WorktreeWriteFence {
+  return {
+    ...(request.requestId === undefined ? {} : { requestId: request.requestId }),
+    ...(request.expectedHead === undefined ? {} : { expectedHead: request.expectedHead }),
+    ...(request.expectedBranch === undefined ? {} : { expectedBranch: request.expectedBranch }),
+    ...(request.attributeSessionId === undefined ? {} : { attributeSessionId: request.attributeSessionId }),
+  };
+}
+
+export type RemoteOpenInBrowserRequest = { panel?: DeepLinkPanel; sessionRef?: string };
+export type AttributionWhy = { commitSha: string; owner?: CommitOwner; reasons: string[] };
+export type MenuTableEntry = { id: string; label: string; accelerator?: string; enabled: boolean };
+export type TrayStatus = { attentionCount: number; waitingCount: number; runningCount: number };
+export type GlobalHotkeyResult = { accelerator: string | null; registered: boolean; error?: string };
+export type AgentHistoryIndexStatus = {
+  state: "idle" | "building" | "ready" | "failed";
+  indexedSessions: number;
+  builtAtMs?: number;
+  error?: string;
+};
+
+/**
  * Which checkout a Changes command targets: a managed worktree by identity, or (with no
  * identity) the main checkout or an unmanaged worktree by its path inside the project root.
  */
@@ -598,13 +632,54 @@ export async function unstageWorktreePaths(request: ChangesTarget & { paths: str
 }
 
 /** Commits the staged changes; resolves to the new sha. Rejects with `GIT_NOTHING_TO_COMMIT`. */
-export async function commitWorktree(request: ChangesTarget & { message: string }) {
-  return invokeCommand<string>("cmd_worktree_commit", { request: { ...changesTarget(request), message: request.message } });
+export async function commitWorktree(request: WorktreeCommitRequest) {
+  return invokeCommand<string>("cmd_worktree_commit", {
+    request: { ...changesTarget(request), message: request.message, ...worktreeWriteFence(request) },
+  });
 }
 
 /** Pushes without force; rejects with `GIT_PUSH_REJECTED` or `GIT_NO_REMOTE`. */
-export async function pushWorktree(request: ChangesTarget) {
-  return invokeCommand<GitPushResult>("cmd_worktree_push", { request: changesTarget(request) });
+export async function pushWorktree(request: WorktreePushRequest) {
+  return invokeCommand<GitPushResult>("cmd_worktree_push", {
+    request: { ...changesTarget(request), ...worktreeWriteFence(request) },
+  });
+}
+
+/** Opens this machine's remote web client in the system browser, optionally at a deep link. */
+export async function openRemoteInBrowser(request: RemoteOpenInBrowserRequest = {}) {
+  await invokeCommand<void>("cmd_remote_open_in_browser", { request });
+}
+
+/** Why a commit is attributed to the session it is attributed to. */
+export async function getAttributionWhy(request: { workspaceId: string; commitSha: string }) {
+  return invokeCommand<AttributionWhy>("cmd_attribution_why", { request });
+}
+
+/** Replaces the native menu's dynamic entries. */
+export async function setMenuTable(entries: readonly MenuTableEntry[]) {
+  await invokeCommand<void>("cmd_menu_set_table", { entries });
+}
+
+/** Brings the main window forward, optionally focused on one session. */
+export async function revealWindow(request: { sessionRef?: string } = {}) {
+  await invokeCommand<void>("cmd_window_reveal", { request });
+}
+
+export async function getTrayStatus() {
+  return invokeCommand<TrayStatus>("cmd_tray_status");
+}
+
+/** Registers the global hotkey; `null` unregisters it. */
+export async function setGlobalHotkey(accelerator: string | null) {
+  return invokeCommand<GlobalHotkeyResult>("cmd_global_hotkey_set", { accelerator });
+}
+
+export async function getAgentHistoryIndexStatus() {
+  return invokeCommand<AgentHistoryIndexStatus>("cmd_agent_history_index_status");
+}
+
+export async function rebuildAgentHistoryIndex() {
+  return invokeCommand<AgentHistoryIndexStatus>("cmd_agent_history_index_rebuild");
 }
 
 export async function previewWorktreeDelete(request: WorktreeStatusRequest) {

@@ -22,6 +22,14 @@ export interface SessionHealth {
 
 export type PromptKind = 'question' | 'permission' | 'approval';
 
+export type PromptOrigin = 'screen' | 'hook' | 'osc' | 'workerBlocked' | 'inboxAsk' | 'inboxSecret';
+
+export interface SecretPromptMeta {
+  name: string;
+  ephemeralPubkeyB64: string;
+  machineAttachPubkeyB64: string;
+}
+
 export interface PendingPrompt {
   promptId: string;
   kind: PromptKind;
@@ -29,6 +37,10 @@ export interface PendingPrompt {
   command: string | null;
   options: string[];
   screenRevision: string | null;
+  origin?: PromptOrigin;
+  replaceKey?: string;
+  blocking?: boolean;
+  secretMeta?: SecretPromptMeta;
 }
 
 export type FleetSessionState = 'working' | 'blocked' | 'idle' | 'unknown';
@@ -79,6 +91,18 @@ export interface FleetSession {
   leaseExpiresAtMs?: number | null;
   outcome?: 'done' | 'error' | null;
   workspaceId?: string | null;
+  settledAtMs?: number;
+  snoozeUntilMs?: number;
+  triageRevision?: number;
+  lastAction?: string;
+  summaryText?: string;
+  summaryUpdatedAtMs?: number;
+  summaryStale?: boolean;
+  accountId?: string;
+  accountLabel?: string;
+  hostResourceRef?: string;
+  deliveryState?: string;
+  draftHeld?: boolean;
 }
 
 export type ActionKind =
@@ -96,10 +120,18 @@ export interface EvidenceRef {
   id: string;
 }
 
-export interface UndoHandle {
-  kind: string;
-  payload: unknown;
-}
+export type UndoHandle =
+  | {
+      kind: 'sessionTriage';
+      payload: {
+        sessionId: string;
+        expectedEpisode: string;
+        expectedRevision: number;
+        previousSettledAtMs: number | null;
+        previousSnoozeUntilMs: number | null;
+      };
+    }
+  | { kind: string; payload: unknown };
 
 export interface ActionEntry {
   id: number;
@@ -147,7 +179,7 @@ export interface StandingRule {
   kind: RuleKind;
   /**
    * upstreamRetry {backoffSecs:number[], thenEverySecs} | stallRestart {thresholdSecs, maxRestarts}
-   * | quotaResume {fallbackSecs} | askBeforeIrreversible {enabled}
+   * | quotaResume {fallbackSecs, nextAccount?: boolean (default false)} | askBeforeIrreversible {enabled}
    */
   params: Record<string, unknown>;
   createdFromMessageId: string | null;

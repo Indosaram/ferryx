@@ -651,13 +651,7 @@ impl Runtime {
                 {
                     command.env("TERM", "xterm-256color");
                 }
-                if let Some(env_obj) = p.get("env").and_then(Value::as_object) {
-                    for (k, v) in env_obj {
-                        if let Some(s) = v.as_str() {
-                            command.env(k, s);
-                        }
-                    }
-                }
+                apply_pane_spawn_env(&mut command, p);
                 apply_terminal_capability_env(&mut command);
 
                 scrub_reserved_env_vars(&mut command);
@@ -1040,6 +1034,110 @@ impl Runtime {
                 }
             }
             _ => Err("UNSUPPORTED: operation not allowlisted".into()),
+        }
+    }
+}
+
+#[path = "../../terminal/spawn_env.rs"]
+mod pane_spawn_env;
+
+/// The keys a pane is allowed to place on a remote spawn at all. `apply_pane_spawn_env` copies
+/// the identity subset verbatim and passes the rest through `PaneEnvInputs`, so this list is the
+/// single written record of the boundary and is asserted by the tests below.
+#[cfg(test)]
+fn is_allowed_pane_env(key: &str) -> bool {
+    matches!(key,
+        "FERRYX_WORKTREE_PATH" | "FERRYX_WORKSPACE_ID" | "FERRYX_PTY_INCARNATION"
+        | "FERRYX_GUARD_SNAPSHOT" | "FERRYX_REAL_GIT" | "FERRYX_GIT_SHIM_DIR"
+        | "FERRYX_GIT_HOOKS_DIR" | "FERRYX_ATTRIBUTION_BIN"
+        | "FERRYX_GIT_CONFIG_START" | "FERRYX_GIT_CONFIG_LEN"
+        | "CLAUDE_CONFIG_DIR" | "CODEX_HOME"
+    )
+}
+
+fn apply_pane_spawn_env(command: &mut CommandBuilder, params: &Value) {
+    let incoming = params.get("env").and_then(Value::as_object);
+    let value = |key: &str| incoming.and_then(|env| env.get(key)).and_then(Value::as_str);
+    let path = |key: &str| value(key).map(PathBuf::from);
+    let home = match (path("CLAUDE_CONFIG_DIR"), path("CODEX_HOME")) {
+        (Some(home), None) => Some(pane_spawn_env::AccountHomeEnv::Claude(home)),
+        (None, Some(home)) => Some(pane_spawn_env::AccountHomeEnv::Codex(home)),
+        _ => None,
+    };
+    let inputs = pane_spawn_env::PaneEnvInputs {
+        agent_integration_enabled: agent_integration_requested(params),
+        resolved_account_home: home,
+        guard_snapshot_path: path("FERRYX_GUARD_SNAPSHOT"),
+        git_shim_dir: path("FERRYX_GIT_SHIM_DIR"),
+        real_git_path: path("FERRYX_REAL_GIT"),
+        git_hooks_dir: path("FERRYX_GIT_HOOKS_DIR"),
+        attribution_bin: path("FERRYX_ATTRIBUTION_BIN"),
+    };
+    if let Some(incoming) = incoming {
+        for (key, value) in incoming {
+            if matches!(key.as_str(),
+                "FERRYX_WORKTREE_PATH" | "FERRYX_WORKSPACE_ID" | "FERRYX_PTY_INCARNATION") {
+                if let Some(value) = value.as_str() {
+                    command.env(key, value);
+                }
+            }
+        }
+    }
+    let inherited: Vec<_> = command.iter_full_env_as_str()
+        .map(|(key, value)| (key.to_owned(), value.to_owned())).collect();
+    let composed = pane_spawn_env::compose_pane_env(&inherited, &inputs, cfg!(windows));
+    if composed.shim_rejected_self_referential {
+        eprintln!("Rejected Git shim pointing to itself");
+    }
+    for (key, _) in &inherited {
+        if !composed.env.iter().any(|(name, _)| name == key) {
+            command.env_remove(key);
+        }
+    }
+    for (key, value) in composed.env {
+        command.env(key, value);
+    }
+}
+
+#[cfg(test)]
+mod pane_env_tests {
+    use super::*;
+
+    #[test]
+    fn arbitrary_spawn_environment_is_stripped() {
+        let mut command = CommandBuilder::new("shell");
+        command.env_remove("UNTRUSTED_PANE_CANARY");
+        command.env("PATH", "/chosen/path");
+        let params = json!({"env": {
+            "UNTRUSTED_PANE_CANARY": "injected",
+            "PATH": "/evil",
+            "GIT_CONFIG_COUNT": "99",
+            "FERRYX_GIT_HOOK_ACTIVE": "stale",
+            "FERRYX_GIT_SHIM_DEPTH": "9",
+            "FERRYX_SESSION_ID": "spoofed",
+            "FERRYX_WORKSPACE_ID": "workspace",
+            "FERRYX_GUARD_SNAPSHOT": "/remote/guard",
+            "FERRYX_GIT_HOOKS_DIR": "/remote/hooks",
+            "FERRYX_ATTRIBUTION_BIN": "/remote/helper"
+        }});
+        apply_pane_spawn_env(&mut command, &params);
+        assert!(command.get_env("UNTRUSTED_PANE_CANARY").is_none());
+        assert_eq!(command.get_env("PATH").unwrap(), "/chosen/path");
+        assert_ne!(command.get_env("GIT_CONFIG_COUNT"), Some(std::ffi::OsStr::new("99")));
+        assert!(command.get_env("FERRYX_GIT_HOOK_ACTIVE").is_none());
+        assert!(command.get_env("FERRYX_GIT_SHIM_DEPTH").is_none());
+        assert_ne!(command.get_env("FERRYX_SESSION_ID"), Some(std::ffi::OsStr::new("spoofed")));
+        assert_eq!(command.get_env("FERRYX_WORKSPACE_ID").unwrap(), "workspace");
+        assert_eq!(command.get_env("FERRYX_GUARD_SNAPSHOT").unwrap(), "/remote/guard");
+    }
+
+    #[test]
+    fn allowlist_rejects_near_matches_and_reserved_identity() {
+        for key in ["FERRYX_REAL_GIT", "FERRYX_GIT_SHIM_DIR", "FERRYX_GIT_HOOKS_DIR", "FERRYX_ATTRIBUTION_BIN", "FERRYX_GIT_CONFIG_START", "FERRYX_GIT_CONFIG_LEN"] {
+            assert!(is_allowed_pane_env(key));
+        }
+        for key in ["LD_PRELOAD", "BASH_ENV", "FERRYX_SECRET", "ferryx_real_git", "FERRYX_SESSION_ID", "FERRYX_AGENT_STATE_TOKEN"] {
+            assert!(!is_allowed_pane_env(key));
         }
     }
 }

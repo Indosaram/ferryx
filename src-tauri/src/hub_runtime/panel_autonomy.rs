@@ -826,6 +826,10 @@ pub(crate) mod tests {
             state_since_ms: None,
             screen_changed_at_ms: None,
             pending_prompt: Some(PendingPrompt {
+                origin: ferryx_hub::supervisor::panel_contract::PromptOrigin::Screen,
+                replace_key: None,
+                blocking: false,
+                secret_meta: None,
                 prompt_id: id.into(),
                 kind: "question".into(),
                 question: "Which package manager should I use?".into(),
@@ -846,6 +850,18 @@ pub(crate) mod tests {
             lease_expires_at_ms: None,
             outcome: None,
             workspace_id: None,
+            settled_at_ms: None,
+            snooze_until_ms: None,
+            triage_revision: None,
+            last_action: None,
+            summary_text: None,
+            summary_updated_at_ms: None,
+            summary_stale: None,
+            account_id: None,
+            account_label: None,
+            host_resource_ref: None,
+            delivery_state: None,
+            draft_held: None,
         }
     }
 
@@ -1353,6 +1369,18 @@ pub(crate) mod tests {
             lease_expires_at_ms: None,
             outcome: None,
             workspace_id: None,
+            settled_at_ms: None,
+            snooze_until_ms: None,
+            triage_revision: None,
+            last_action: None,
+            summary_text: None,
+            summary_updated_at_ms: None,
+            summary_stale: None,
+            account_id: None,
+            account_label: None,
+            host_resource_ref: None,
+            delivery_state: None,
+            draft_held: None,
         }
     }
 
@@ -1469,6 +1497,18 @@ pub(crate) mod tests {
             lease_expires_at_ms: None,
             outcome: None,
             workspace_id: None,
+            settled_at_ms: None,
+            snooze_until_ms: None,
+            triage_revision: None,
+            last_action: None,
+            summary_text: None,
+            summary_updated_at_ms: None,
+            summary_stale: None,
+            account_id: None,
+            account_label: None,
+            host_resource_ref: None,
+            delivery_state: None,
+            draft_held: None,
         };
         let mut seen = std::collections::HashMap::new();
         let s1 = make("s1", "working", false);

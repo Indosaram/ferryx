@@ -474,9 +474,25 @@ pub struct RemoteDeleteWorktreeRequest {
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ClientControlMessage {
     AcknowledgeAgentOutcome,
+    /// `generation` fences the write to one remote connection, as before. The sequenced-input
+    /// identity is optional: a client that negotiated `inputAckV1` sends all of it, and an older
+    /// client sends none and keeps the exact frame it always sent.
+    #[serde(rename_all = "camelCase")]
     RemoteWrite {
         generation: String,
         data: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_instance_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pty_incarnation: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_epoch: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_seq: Option<u64>,
+        /// Lowercase hex SHA-256 of `data`, so a replayed sequence number with other bytes is
+        /// refused instead of applied.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        payload_sha256: Option<String>,
     },
     RemoteResize {
         generation: String,
@@ -506,6 +522,24 @@ pub enum ServerControlMessage {
     Pong,
     Error {
         message: String,
+    },
+    /// The host's input fence for one client after a sequenced write: every sequence up to
+    /// `accepted_seq` was taken, and up to `committed_seq` reached the PTY writer.
+    #[serde(rename_all = "camelCase")]
+    InputAck {
+        client_instance_id: String,
+        pty_incarnation: String,
+        input_epoch: u64,
+        accepted_seq: u64,
+        committed_seq: u64,
+    },
+    /// The input fence restarted (a new PTY incarnation, a handover, a dropped epoch): the client
+    /// discards unacknowledged input and continues at `next_epoch`, sequence 1.
+    #[serde(rename_all = "camelCase")]
+    InputReset {
+        pty_incarnation: String,
+        next_epoch: u64,
+        reason: String,
     },
 }
 
@@ -1011,6 +1045,60 @@ mod tests {
             r#"{"type":"acknowledgeAgentOutcome","generation":"9"}"#,
         ).unwrap();
         assert!(matches!(machine, MachineTerminalControl::AcknowledgeAgentOutcome { generation } if generation.0 == 9));
+    }
+
+    #[test]
+    fn remote_write_input_identity_is_optional_and_input_frames_are_camel_case() {
+        use serde_json::json;
+        let legacy = json!({"type": "remoteWrite", "generation": "7", "data": "ls\r"});
+        let decoded: ClientControlMessage = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(
+            decoded,
+            ClientControlMessage::RemoteWrite {
+                generation: "7".into(),
+                data: "ls\r".into(),
+                client_instance_id: None,
+                pty_incarnation: None,
+                input_epoch: None,
+                input_seq: None,
+                payload_sha256: None,
+            }
+        );
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), legacy, "an older client's frame is unchanged");
+
+        let sequenced = json!({
+            "type": "remoteWrite", "generation": "7", "data": "a",
+            "clientInstanceId": "c-1", "ptyIncarnation": "inc-1", "inputEpoch": 2, "inputSeq": 9,
+            "payloadSha256": "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb"
+        });
+        let decoded: ClientControlMessage = serde_json::from_value(sequenced.clone()).unwrap();
+        assert!(matches!(
+            &decoded,
+            ClientControlMessage::RemoteWrite { input_epoch: Some(2), input_seq: Some(9), .. }
+        ));
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), sequenced);
+
+        let ack = ServerControlMessage::InputAck {
+            client_instance_id: "c-1".into(),
+            pty_incarnation: "inc-1".into(),
+            input_epoch: 2,
+            accepted_seq: 9,
+            committed_seq: 8,
+        };
+        assert_eq!(
+            serde_json::to_value(&ack).unwrap(),
+            json!({"type": "inputAck", "clientInstanceId": "c-1", "ptyIncarnation": "inc-1",
+                "inputEpoch": 2, "acceptedSeq": 9, "committedSeq": 8})
+        );
+        let reset: ServerControlMessage = serde_json::from_value(json!({
+            "type": "inputReset", "ptyIncarnation": "inc-2", "nextEpoch": 3, "reason": "handover"
+        }))
+        .unwrap();
+        assert!(matches!(reset, ServerControlMessage::InputReset { next_epoch: 3, .. }));
+        assert!(serde_json::from_value::<ServerControlMessage>(json!({
+            "type": "inputAck", "clientInstanceId": "c-1", "inputEpoch": 2
+        }))
+        .is_err());
     }
 
     #[test]

@@ -108,6 +108,10 @@ mod tests {
     #[test]
     fn decided_answer_is_typed_only_for_routine_questions() {
         let prompt = |question: &str, command: Option<&str>| PendingPrompt {
+            origin: crate::supervisor::panel_contract::PromptOrigin::Screen,
+            replace_key: None,
+            blocking: false,
+            secret_meta: None,
             prompt_id: "p1".into(),
             kind: "question".into(),
             question: question.into(),
@@ -163,6 +167,10 @@ mod tests {
     #[test]
     fn a_typed_approval_event_is_answered_but_screen_text_only_is_held() {
         let prompt = PendingPrompt {
+            origin: crate::supervisor::panel_contract::PromptOrigin::Screen,
+            replace_key: None,
+            blocking: false,
+            secret_meta: None,
             prompt_id: "p-approval".into(),
             kind: "approval".into(),
             question: "Run the tests?".into(),
@@ -190,6 +198,10 @@ mod tests {
     #[test]
     fn learned_approval_is_answered_only_with_a_command_and_never_for_d1a() {
         let approval = |command: Option<&str>| PendingPrompt {
+            origin: crate::supervisor::panel_contract::PromptOrigin::Screen,
+            replace_key: None,
+            blocking: false,
+            secret_meta: None,
             prompt_id: "p1".into(),
             kind: "approval".into(),
             question: "Do you want to proceed?".into(),

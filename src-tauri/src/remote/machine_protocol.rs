@@ -441,12 +441,24 @@ pub struct Capabilities {
     #[serde(deserialize_with = "text_list")]
     pub capabilities: Vec<String>,
     pub limits: Limits,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_major: Option<u32>,
     /// Where this host believes it can be reached without the relay, most recently observed
     /// first. A routing hint only: the attach handshake still proves identity, and a client
     /// that cannot reach any of these falls back to the relay. Omitted by hosts that publish
     /// nothing, so an older or loopback-only host keeps the exact wire shape it had before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub published_origins: Vec<crate::paired_host::inventory::PublishedOrigin>,
+}
+impl Capabilities {
+    pub fn schema_gate(&self) -> SchemaGate {
+        SchemaGate {
+            schema_fingerprint: self.schema_fingerprint.clone(),
+            schema_major: self.schema_major,
+        }
+    }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -852,4 +864,273 @@ pub struct LayoutPutRequest {
 pub struct LayoutPutOutcome {
     pub layout: SharedLayout,
     pub conflict: bool,
+}
+
+/// Major version of the team-machine wire schema. Peers on different majors cannot talk.
+pub const SCHEMA_MAJOR: u32 = 1;
+
+/// The canonical tokens the schema fingerprint is computed from: every team-machine capability
+/// and every wire field the team-machine contract added, with `?` marking an optional field.
+/// Never build timestamps, paths or compiler output, so equal sources give equal fingerprints.
+const WIRE_SCHEMA_FIELD_TOKENS: [&str; 27] = [
+    "agentStateReport.files?",
+    "agentStateReport.lastAction?",
+    "agentStateReport.degradedPolicyReason?",
+    "remoteWrite.clientInstanceId?",
+    "remoteWrite.ptyIncarnation?",
+    "remoteWrite.inputEpoch?",
+    "remoteWrite.inputSeq?",
+    "remoteWrite.payloadSha256?",
+    "inputAck.clientInstanceId",
+    "inputAck.ptyIncarnation",
+    "inputAck.inputEpoch",
+    "inputAck.acceptedSeq",
+    "inputAck.committedSeq",
+    "inputReset.ptyIncarnation",
+    "inputReset.nextEpoch",
+    "inputReset.reason",
+    "mutationFailed.requestId",
+    "mutationFailed.kind",
+    "mutationFailed.code",
+    "mutationFailed.message",
+    "mutationFailed.rollbackRevision?",
+    "gitWriteReceipt.requestId",
+    "gitWriteReceipt.op",
+    "gitWriteReceipt.status",
+    "canonicalDeliveryState.sent|queued|failed|unknown",
+    "deepLink.panel=decision|session",
+    "deepLink.session",
+];
+
+/// The sorted, de-duplicated canonical tokens of this build's wire schema.
+pub fn wire_schema_tokens() -> Vec<String> {
+    let mut tokens: Vec<String> = crate::daemon::protocol::TEAM_MACHINE_CAPABILITIES
+        .iter()
+        .map(|capability| format!("capability:{capability}"))
+        .chain(WIRE_SCHEMA_FIELD_TOKENS.iter().map(|field| format!("field:{field}")))
+        .collect();
+    tokens.sort_unstable();
+    tokens.dedup();
+    tokens
+}
+
+/// `sha256:<hex>` over `tokens` sorted and de-duplicated, each length-prefixed so token
+/// boundaries cannot collide. The order the caller lists them in does not matter.
+pub fn schema_fingerprint_of<S: AsRef<str>>(tokens: &[S]) -> String {
+    let mut sorted: Vec<&str> = tokens.iter().map(|token| token.as_ref()).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut hasher = Sha256::new();
+    for token in sorted {
+        hasher.update((token.len() as u64).to_le_bytes());
+        hasher.update(token.as_bytes());
+    }
+    format!("sha256:{:x}", hasher.finalize())
+}
+
+/// This build's schema fingerprint.
+pub fn schema_fingerprint() -> String {
+    schema_fingerprint_of(&wire_schema_tokens())
+}
+
+/// The schema identity a peer advertises beside its capabilities. Both fields are optional: a
+/// peer that predates the schema gate omits them and is classified, never rejected outright.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchemaGate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_major: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_fingerprint: Option<String>,
+}
+
+impl SchemaGate {
+    /// What this build advertises.
+    pub fn current() -> Self {
+        Self {
+            schema_major: Some(SCHEMA_MAJOR),
+            schema_fingerprint: Some(schema_fingerprint()),
+        }
+    }
+}
+
+/// How two peers' schemas relate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SchemaCompatibility {
+    /// Same major and same fingerprint.
+    Exact,
+    /// Same major (or a peer that does not say) with a different or missing fingerprint: the
+    /// difference is additive optional fields and capabilities, which both sides negotiate.
+    CompatibleSkew,
+    /// Different majors.
+    Incompatible,
+}
+
+/// Classifies `peer` against `local`. Only a major mismatch is incompatible; a fingerprint
+/// difference alone never rejects a peer.
+pub fn classify_schema_compatibility(local: &SchemaGate, peer: &SchemaGate) -> SchemaCompatibility {
+    match (local.schema_major, peer.schema_major) {
+        (Some(mine), Some(theirs)) if mine != theirs => SchemaCompatibility::Incompatible,
+        (Some(_), Some(_))
+            if local.schema_fingerprint.is_some()
+                && local.schema_fingerprint == peer.schema_fingerprint =>
+        {
+            SchemaCompatibility::Exact
+        }
+        _ => SchemaCompatibility::CompatibleSkew,
+    }
+}
+
+/// Machine event type of a mutation the host could not apply after acknowledging it.
+pub const MUTATION_FAILED_EVENT: &str = "mutation.failed";
+
+/// A mutation the host accepted and then failed to apply. `rollback_revision` names the
+/// revision the host restored, when it restored one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MutationFailedEvent {
+    #[serde(deserialize_with = "required")]
+    pub request_id: String,
+    #[serde(deserialize_with = "required")]
+    pub kind: String,
+    #[serde(deserialize_with = "required")]
+    pub code: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_revision: Option<u64>,
+}
+
+/// The git write a receipt records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GitWriteOp {
+    Commit,
+    Push,
+    Land,
+}
+
+/// How a git write ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GitWriteStatus {
+    Applied,
+    /// Refused before writing: the head or branch was not the expected one, or the remote
+    /// rejected the push.
+    Rejected,
+    /// The write may have happened; the receipt is held until the head is re-read.
+    Unknown,
+}
+
+/// The durable record of one git write, fenced by the head the caller expected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitWriteReceipt {
+    #[serde(deserialize_with = "required")]
+    pub request_id: String,
+    pub op: GitWriteOp,
+    #[serde(deserialize_with = "required")]
+    pub repo_id: String,
+    pub branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resulting_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_ref: Option<String>,
+    pub status: GitWriteStatus,
+    pub recorded_at_ms: u64,
+}
+
+/// The panel a canonical deep link opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DeepLinkPanel {
+    /// A decision or inbox ask waiting on the person.
+    Decision,
+    /// A session that finished or failed.
+    Session,
+}
+
+impl DeepLinkPanel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Decision => "decision",
+            Self::Session => "session",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "decision" => Some(Self::Decision),
+            "session" => Some(Self::Session),
+            _ => None,
+        }
+    }
+}
+
+/// Percent-encodes every byte outside RFC 3986 unreserved characters, upper-case hex.
+fn encode_query_component(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+fn decode_query_component(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = value.get(index + 1..index + 3)?;
+            if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return None;
+            }
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else if bytes[index].is_ascii() {
+            decoded.push(bytes[index]);
+            index += 1;
+        } else {
+            return None;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+/// The canonical deep link of one session ref: `/?panel=<panel>&session=<encoded ref>`.
+pub fn deep_link(panel: DeepLinkPanel, session_ref: &str) -> String {
+    format!("/?panel={}&session={}", panel.as_str(), encode_query_component(session_ref))
+}
+
+/// The deep link a decision or inbox ask opens.
+pub fn decision_deep_link(session_ref: &str) -> String {
+    deep_link(DeepLinkPanel::Decision, session_ref)
+}
+
+/// The deep link a finished or failed session alert opens.
+pub fn session_deep_link(session_ref: &str) -> String {
+    deep_link(DeepLinkPanel::Session, session_ref)
+}
+
+/// Parses a canonical deep link back into its panel and session ref. Anything else is `None`.
+pub fn parse_deep_link(link: &str) -> Option<(DeepLinkPanel, String)> {
+    let query = link.strip_prefix("/?")?;
+    let mut panel = None;
+    let mut session = None;
+    for pair in query.split('&') {
+        match pair.split_once('=')? {
+            ("panel", value) if panel.is_none() => panel = Some(DeepLinkPanel::parse(value)?),
+            ("session", value) if session.is_none() => session = Some(decode_query_component(value)?),
+            _ => return None,
+        }
+    }
+    let session = session.filter(|session| !session.is_empty())?;
+    Some((panel?, session))
 }

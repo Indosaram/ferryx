@@ -954,12 +954,30 @@ impl PtyManager {
     pub(crate) fn spawn_in_worktree_resolved(
         &self,
         session_id: String,
+        cmd: CommandBuilder,
+        cols: u16,
+        rows: u16,
+        canonical_worktree: PathBuf,
+        workspace_id: Option<String>,
+        vault_env: Option<VaultSessionEnv>,
+    ) -> Result<(String, mpsc::Receiver<Vec<u8>>), PtyError> {
+        self.spawn_in_worktree_resolved_with_pane_env(
+            session_id, cmd, cols, rows, canonical_worktree, workspace_id, vault_env,
+            super::spawn_env::PaneEnvInputs::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_in_worktree_resolved_with_pane_env(
+        &self,
+        session_id: String,
         mut cmd: CommandBuilder,
         cols: u16,
         rows: u16,
         canonical_worktree: PathBuf,
         workspace_id: Option<String>,
         vault_env: Option<VaultSessionEnv>,
+        pane_env: super::spawn_env::PaneEnvInputs,
     ) -> Result<(String, mpsc::Receiver<Vec<u8>>), PtyError> {
         apply_session_env(
             &mut cmd,
@@ -970,13 +988,15 @@ impl PtyManager {
         let vault_metadata = vault_env.as_ref().map(|env| (env.principal.clone(), env.token.clone()));
         apply_vault_env(&mut cmd, vault_env.as_ref());
         cmd.env("FERRYX_PTY_INCARNATION", Uuid::new_v4().to_string());
-        let rx = self.spawn_with_id_and_worktree(
+        let rx = self.spawn_with_path_policy(
             session_id.clone(),
             cmd,
             cols,
             rows,
             Some(canonical_worktree),
             vault_metadata,
+            SpawnPathPolicy::LegacyDiscovery,
+            pane_env,
         )?;
         Ok((session_id, rx))
     }
@@ -1011,6 +1031,7 @@ impl PtyManager {
             Some(context.root),
             None,
             SpawnPathPolicy::Inherited,
+            super::spawn_env::PaneEnvInputs::default(),
         )?;
         Ok((session_id, rx))
     }
@@ -1032,6 +1053,7 @@ impl PtyManager {
             worktree_path,
             vault_metadata,
             SpawnPathPolicy::LegacyDiscovery,
+            super::spawn_env::PaneEnvInputs::default(),
         )
     }
 
@@ -1045,6 +1067,7 @@ impl PtyManager {
         worktree_path: Option<std::path::PathBuf>,
         vault_metadata: Option<(String, String)>,
         path_policy: SpawnPathPolicy,
+        pane_env: super::spawn_env::PaneEnvInputs,
     ) -> Result<mpsc::Receiver<Vec<u8>>, PtyError> {
         if self.has_session(&session_id) {
             return Err(PtyError::Other(format!(
@@ -1081,6 +1104,7 @@ impl PtyManager {
             path_policy,
             std::sync::Arc::clone(&dispatched),
             request_id,
+            pane_env,
         );
         let Some(hub) = hub else {
             return result;
@@ -1132,6 +1156,7 @@ impl PtyManager {
         // The logical spawn id, already durable in the reservation when a ledger exists. Passed in
         // rather than minted here so the keeper sees the same id the log holds.
         request_id: String,
+        mut pane_env: super::spawn_env::PaneEnvInputs,
     ) -> Result<mpsc::Receiver<Vec<u8>>, PtyError> {
         #[cfg(not(unix))]
         let _ = &request_id;
@@ -1198,6 +1223,23 @@ impl PtyManager {
             }
             #[cfg(test)]
             SpawnPathPolicy::Inherited => {}
+        }
+
+        pane_env.agent_integration_enabled = self.agent_integration.enabled();
+        let inherited: Vec<_> = cmd.iter_full_env_as_str()
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect();
+        let composed = super::spawn_env::compose_pane_env(&inherited, &pane_env, cfg!(windows));
+        for (key, _) in &inherited {
+            if !composed.env.iter().any(|(name, _)| name == key) {
+                cmd.env_remove(key);
+            }
+        }
+        for (key, value) in composed.env {
+            cmd.env(key, value);
+        }
+        if composed.shim_rejected_self_referential {
+            tracing::warn!(%session_id, "Rejected Git shim pointing to itself");
         }
 
         // TERM=xterm-256color only claims 256 indexed colors. Truecolor-capable agent TUIs read

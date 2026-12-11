@@ -241,6 +241,9 @@ async fn path_bearing_report_child() {
                     .into(),
             ),
         }),
+        files: None,
+        last_action: None,
+        degraded_policy_reason: None,
     };
     let admitted = service
         .validate_machine_agent_report(target, report)
@@ -308,6 +311,9 @@ async fn path_bearing_report_on_a_non_mhc_owner_is_refused() {
             id: PATH_PROBE_ID.into(),
             transcript_path: Some("/home/u/.omo/agent/sessions/p/decoy.jsonl".into()),
         }),
+        files: None,
+        last_action: None,
+        degraded_policy_reason: None,
     };
     assert_eq!(
         service

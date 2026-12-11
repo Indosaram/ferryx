@@ -446,6 +446,18 @@ mod prompt_changed_event_tests {
             lease_expires_at_ms: None,
             outcome: None,
             workspace_id: None,
+            settled_at_ms: None,
+            snooze_until_ms: None,
+            triage_revision: None,
+            last_action: None,
+            summary_text: None,
+            summary_updated_at_ms: None,
+            summary_stale: None,
+            account_id: None,
+            account_label: None,
+            host_resource_ref: None,
+            delivery_state: None,
+            draft_held: None,
         });
         let event = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
@@ -2112,6 +2124,9 @@ fn translate_herdr_report(line: &str) -> Option<AgentStateReport> {
         agent: Some(agent),
         provider_session,
         detail: None,
+        files: None,
+        last_action: None,
+        degraded_policy_reason: None,
     })
 }
 
@@ -5747,6 +5762,9 @@ impl DaemonServer {
                     agent: agent.clone(),
                     provider_session: admitted.clone(),
                     detail: detail.clone(),
+                    files: None,
+                    last_action: None,
+                    degraded_policy_reason: None,
                 };
                 match sessions.validate_machine_agent_report(session.target, hint).await {
                     Ok(_) => IngressOutcome::Admitted,
@@ -16142,6 +16160,9 @@ mod tests {
                 agent: reported_agent.clone(),
                 provider_session: Some(provider.clone()),
                 detail: None,
+                files: None,
+                last_action: None,
+                degraded_policy_reason: None,
             })
             .expect("valid state");
             assert_eq!(admitted.3, Some(provider), "{agent}");
@@ -16195,6 +16216,9 @@ mod tests {
             agent: report.2,
             provider_session: report.3,
             detail: report.4,
+            files: None,
+            last_action: None,
+            degraded_policy_reason: None,
         }).expect("valid native report");
         assert_eq!(admitted.3, Some(provider));
         let switched = discovered_machine_report("pane-1", "omo", "different-id", Some(&retained));

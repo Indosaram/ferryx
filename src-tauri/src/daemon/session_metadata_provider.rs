@@ -319,6 +319,9 @@ mod tests {
                 transcript_path: Some("/tmp/elsewhere/abc.jsonl".into()),
             }),
             detail: None,
+            files: None,
+            last_action: None,
+            degraded_policy_reason: None,
         };
         let stripped = super::strip_path_for_legacy_peer(report);
         let provider = stripped.provider_session.expect("the provider survives");
@@ -341,6 +344,9 @@ mod tests {
             agent: None,
             provider_session: None,
             detail: None,
+            files: None,
+            last_action: None,
+            degraded_policy_reason: None,
         };
         assert!(super::strip_path_for_legacy_peer(report)
             .provider_session

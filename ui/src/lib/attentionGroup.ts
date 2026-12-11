@@ -3,9 +3,23 @@
 // through `groupOf`, which also protects fresh local terminal evidence from an older Seen snapshot.
 // This is the only state-to-group mapping in ui/src.
 import type { TerminalActivity } from "./activity";
-import type { Attention, AttentionGroup, FleetSession } from "./supervisorPanel/contract";
+import type { Attention, AttentionAxes, AttentionGroup, FleetSession } from "./supervisorPanel/contract";
 
 export type { Attention, AttentionGroup } from "./supervisorPanel/contract";
+
+export function effectiveAttentionGroup(
+  axes: AttentionAxes,
+  settledForEpisode: boolean,
+  snoozedActive: boolean,
+): AttentionGroup {
+  if (axes.demand !== "none") return "needsYou";
+  if (axes.ownership === "supervisor") return axes.activity === "working" ? "working" : "seen";
+  if (axes.activity === "working") return "working";
+  if (axes.completion === "reported" && axes.read === "unread") {
+    return settledForEpisode || snoozedActive ? "seen" : "unread";
+  }
+  return "seen";
+}
 
 /** The daemon's judgment per backend session id; a session without one is absent. */
 export type SessionAttention = Pick<Attention, "group"> & {

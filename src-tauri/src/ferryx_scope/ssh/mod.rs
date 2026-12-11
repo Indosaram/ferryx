@@ -1,3 +1,4 @@
+pub mod agent_guard_core;
 pub mod agent_hook_core;
 pub mod config;
 pub mod helper;
