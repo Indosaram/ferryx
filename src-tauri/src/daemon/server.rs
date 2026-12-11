@@ -8195,6 +8195,7 @@ impl DaemonServer {
                             | Ok(DaemonRequest::PairedExecAttach { .. })
                             | Ok(DaemonRequest::PairedTcpForwardAttach { .. })
                             | Ok(DaemonRequest::SubscribeMail)
+                            | Ok(DaemonRequest::SubscribeGrid { .. })
                             // The handover exchange itself never holds a guard: the commit waits
                             // for every guarded request to finish, so CommitHandover holding one
                             // would wait on itself.
@@ -9855,6 +9856,7 @@ impl DaemonServer {
                     capabilities.push(crate::hub_runtime::SUPERVISOR_READ_CAPABILITY.into());
                     if is_local {
                         capabilities.push(super::mail_service::MAIL_CAPABILITY.into());
+                        capabilities.push("gridFramesV1".into());
                     }
                     capabilities.push(crate::daemon::protocol::LANE_LIFECYCLE_CAPABILITY.into());
                     capabilities.push(crate::hub_runtime::SUPERVISOR_CONVERSE_CAPABILITY.into());
@@ -10785,6 +10787,49 @@ impl DaemonServer {
                             code: Some(error.code.to_string()),
                             details: error.details,
                         },
+                    }
+                }
+                Ok(DaemonRequest::SubscribeGrid { session_id, cols, rows }) => {
+                    if !is_local {
+                        daemon_error("Grid subscription requires local owner socket".into())
+                    } else {
+                        let hub = self.terminal_service.output_hub();
+                        let Some(attachment) = hub.subscribe_with_sequence(&session_id, None) else {
+                            return;
+                        };
+                        let mut output = attachment.receiver;
+                        let mut subscriber = crate::remote::mirror::GridSubscriber::new(cols, rows);
+                        let Ok(mut ok) = serde_json::to_vec(&DaemonResponse::SubscribeGridOk) else { return; };
+                        ok.push(b'\n');
+                        if write_half.write_all(&ok).await.is_err() { return; }
+                        let mut control = String::new();
+                        loop {
+                            let frame = match hub.grid_frame(&session_id, &mut subscriber) {
+                                Ok(frame) => frame,
+                                Err(_) => return,
+                            };
+                            let Ok(mut json) = serde_json::to_vec(&frame) else { return; };
+                            json.push(b'\n');
+                            if write_half.write_all(&json).await.is_err() || write_half.flush().await.is_err() { return; }
+                            control.clear();
+                            tokio::select! {
+                                read = reader.read_line(&mut control) => {
+                                    if !matches!(read, Ok(n) if n > 0) { return; }
+                                    let Ok(value) = serde_json::from_str::<serde_json::Value>(&control) else { return; };
+                                    if let (Some(cols), Some(rows)) = (value["cols"].as_u64(), value["rows"].as_u64()) {
+                                        let (Ok(cols), Ok(rows)) = (u16::try_from(cols), u16::try_from(rows)) else { return; };
+                                        subscriber.resize(cols, rows);
+                                    }
+                                }
+                                chunk = output.recv() => {
+                                    match chunk {
+                                        Ok(_) => {},
+                                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => subscriber.invalidate(),
+                                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 Ok(DaemonRequest::SubscribeMail) => {

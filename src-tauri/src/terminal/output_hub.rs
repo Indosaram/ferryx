@@ -1936,6 +1936,47 @@ impl TerminalOutputHub {
         Some(rows.into_screen())
     }
 
+    pub fn grid_frame(
+        &self,
+        session_id: &str,
+        subscriber: &mut crate::remote::mirror::GridSubscriber,
+    ) -> Result<crate::remote::protocol::RemoteGridFrame, String> {
+        let session_hub = self.sessions.read().get(session_id).cloned()
+            .ok_or_else(|| "Session not found".to_string())?;
+        let (frame, history) = {
+            let hub = session_hub.read();
+            let mut screen = hub.screen.as_ref().ok_or_else(|| "Screen mirror unavailable".to_string())?.lock();
+            let back = subscriber.scrollback();
+            if back <= screen.grid_history_rows().map_err(|e| e.to_string())? {
+                (Some(screen.grid_frame(back).map_err(|e| e.to_string())?), None)
+            } else {
+                let (cols, rows) = hub.initial_size.unwrap_or((80, 24));
+                let ledger: Vec<_> = hub.resize_ledger.iter().cloned().collect();
+                let (bytes, ranges, _, _, _) = hub.buffer.snapshot_after_ranges(None, &ledger);
+                (None, Some((cols, rows, bytes, ranges)))
+            }
+        };
+        if let Some(frame) = frame {
+            return Ok(subscriber.frame(frame));
+        }
+        let (cols, rows, history, ranges) = history.ok_or_else(|| "Grid history unavailable".to_string())?;
+        let mut transient = super::screen_mirror::ScreenMirror::new(cols, rows)
+            .ok_or_else(|| "Grid history parser unavailable".to_string())?;
+        transient.set_grid_history_unlimited().map_err(|e| e.to_string())?;
+        if ranges.is_empty() {
+            transient.feed_replay(&history);
+        } else {
+            for range in ranges {
+                if let (Some(cols), Some(rows)) = (range.cols, range.rows) {
+                    transient.resize(cols, rows);
+                }
+                transient.feed_replay(&history[range.start..range.end]);
+            }
+        }
+        let frame = transient.grid_frame(subscriber.scrollback()).map_err(|e| e.to_string())?;
+        Ok(subscriber.frame(frame))
+    }
+
     /// The session's retained ring and a receiver for the output after it. A receiver that lags
     /// or sees a `ReplayGap` boundary chunk has missed output and resubscribes for the ring.
     pub fn subscribe(

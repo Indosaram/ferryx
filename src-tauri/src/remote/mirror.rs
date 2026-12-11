@@ -13,6 +13,104 @@ use std::time::{Duration, Instant};
 const REMOTE_CELL_WIDTH_PX: u32 = 8;
 const REMOTE_CELL_HEIGHT_PX: u32 = 16;
 
+pub struct GridSubscriber {
+    cols: u16,
+    rows: u16,
+    back: usize,
+    epoch: Option<u64>,
+    baseline: Vec<Vec<RemoteGridRun>>,
+    source_rows: Vec<std::sync::Arc<Vec<CellSnapshot>>>,
+}
+
+pub struct SharedGridMirror {
+    hub: std::sync::Arc<crate::terminal::output_hub::TerminalOutputHub>,
+    session_id: String,
+    subscriber: GridSubscriber,
+}
+
+impl SharedGridMirror {
+    pub fn new(hub: std::sync::Arc<crate::terminal::output_hub::TerminalOutputHub>, session_id: String, cols: u16, rows: u16) -> Self {
+        Self { hub, session_id, subscriber: GridSubscriber::new(cols, rows) }
+    }
+
+    pub fn frame(&mut self) -> Result<RemoteGridFrame, String> {
+        self.hub.grid_frame(&self.session_id, &mut self.subscriber)
+    }
+
+    pub fn full_frame(&mut self) -> Result<RemoteGridFrame, String> {
+        self.subscriber.invalidate();
+        self.frame()
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16) -> Result<RemoteGridFrame, String> {
+        self.subscriber.resize(cols, rows);
+        self.frame()
+    }
+
+    pub fn scroll(&mut self, rows: i16) -> Result<RemoteGridFrame, String> {
+        self.subscriber.scroll(rows);
+        self.frame()
+    }
+}
+
+impl GridSubscriber {
+    pub fn new(cols: u16, rows: u16) -> Self {
+        Self { cols: cols.clamp(1, 512), rows: rows.clamp(1, 256), back: 0,
+            epoch: None, baseline: Vec::new(), source_rows: Vec::new() }
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        self.cols = cols.clamp(1, 512);
+        self.rows = rows.clamp(1, 256);
+        self.invalidate();
+    }
+
+    pub fn scroll(&mut self, rows: i16) {
+        if rows < 0 {
+            self.back = self.back.saturating_add(usize::from(rows.unsigned_abs()));
+        } else {
+            self.back = self.back.saturating_sub(usize::from(rows.unsigned_abs()));
+        }
+        self.invalidate();
+    }
+
+    pub fn invalidate(&mut self) { self.epoch = None; }
+
+    pub fn scrollback(&self) -> usize { self.back }
+
+    pub fn frame(&mut self, frame: crate::terminal::screen_mirror::MirrorFrame) -> RemoteGridFrame {
+        let cols = self.cols.min(frame.cols);
+        let rows = self.rows.min(frame.rows);
+        let current: Vec<_> = frame.lines.iter().take(usize::from(rows)).enumerate().map(|(index, cells)| {
+            if self.epoch == Some(frame.epoch)
+                && self.source_rows.get(index).is_some_and(|old| std::sync::Arc::ptr_eq(old, cells))
+            {
+                if let Some(runs) = self.baseline.get(index) { return runs.clone(); }
+            }
+            let mut runs = build_runs(&cells[..usize::from(cols).min(cells.len())]);
+            let text: String = runs.iter().map(|run| run.text.as_str()).collect();
+            if text.trim() == crate::terminal::screen_mirror::GAP_SEAM_TEXT { runs.clear(); }
+            runs
+        }).collect();
+        let full = self.epoch != Some(frame.epoch) || self.baseline.len() != current.len();
+        let lines = current.iter().enumerate().filter_map(|(index, runs)| {
+            (full || self.baseline.get(index) != Some(runs)).then(|| RemoteGridLine {
+                index: u16::try_from(index).expect("viewport rows are bounded by u16"),
+                runs: runs.clone(),
+            })
+        }).collect();
+        let mut cursor = map_cursor(frame.cursor);
+        cursor.visible &= cursor.x < cols && cursor.y < rows;
+        cursor.x = cursor.x.min(cols - 1);
+        cursor.y = cursor.y.min(rows - 1);
+        self.baseline = current;
+        self.source_rows = frame.lines;
+        self.epoch = Some(frame.epoch);
+        if full { RemoteGridFrame::Grid { cols, rows, cursor, lines } }
+        else { RemoteGridFrame::GridDiff { cols, rows, cursor, lines } }
+    }
+}
+
 pub struct RemoteTerminalMirror {
     engine: NativeTerminal,
     last_cols: Option<u16>,
@@ -1204,6 +1302,54 @@ pub mod headless {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_grid_matches_old_frames_for_terminal_streams() {
+        let fixtures: &[(&str, &[u8])] = &[
+            ("shell", b"$ echo hello\r\nhello\r\n$ "),
+            ("vim", b"\x1b[?1049h\x1b[2J\x1b[Hfile.rs\r\n~\r\n~\x1b[1;3H"),
+            ("htop", b"\x1b[?1049h\x1b[H\x1b[32mCPU 15%\x1b[0m\r\nMEM 128M"),
+            ("wide-emoji", "한국 東京 🦀 e\u{301}\r\n".as_bytes()),
+            ("osc", b"\x1b]2;title\x07\x1b]7501;{\"state\":\"working\"}\x07ok"),
+        ];
+        for (name, bytes) in fixtures {
+            let hub = crate::terminal::output_hub::TerminalOutputHub::new(1024 * 1024);
+            let _rx = hub.register_session(name);
+            hub.record_initial_size(name, 80, 24);
+            let mut old = RemoteTerminalMirror::new(80, 24).unwrap();
+            let mut subscriber = GridSubscriber::new(80, 24);
+            assert_eq!(hub.grid_frame(name, &mut subscriber).unwrap(), old.full_frame().unwrap());
+            for part in bytes.chunks(7) {
+                hub.publish(name, part.to_vec()).unwrap();
+                assert_eq!(hub.grid_frame(name, &mut subscriber).unwrap(), old.feed(part).unwrap(), "{name}");
+            }
+            hub.record_resize(name, 60, 12).unwrap();
+            subscriber.resize(60, 12);
+            assert_eq!(hub.grid_frame(name, &mut subscriber).unwrap(), old.resize(60, 12).unwrap(), "resize {name}");
+        }
+    }
+
+    #[test]
+    fn shared_grid_scrollback_beyond_mirror_depth_and_subscribers_are_independent() {
+        let hub = crate::terminal::output_hub::TerminalOutputHub::new(4 * 1024 * 1024);
+        let _rx = hub.register_session("deep");
+        hub.record_initial_size("deep", 80, 24);
+        let input: String = (0..6000).map(|row| format!("row {row:05}\r\n")).collect();
+        hub.publish("deep", input.into_bytes()).unwrap();
+        let mut live = GridSubscriber::new(80, 24);
+        let before = hub.grid_frame("deep", &mut live).unwrap();
+        let mut scrolled = GridSubscriber::new(80, 24);
+        scrolled.scroll(-5000);
+        let deep = hub.grid_frame("deep", &mut scrolled).unwrap();
+        let RemoteGridFrame::Grid { lines, .. } = deep else { panic!("full scroll frame") };
+        assert_eq!(lines[0].runs[0].text, "row 00977");
+        live.invalidate();
+        assert_eq!(before, hub.grid_frame("deep", &mut live).unwrap());
+        let mut small = GridSubscriber::new(10, 2);
+        assert!(matches!(hub.grid_frame("deep", &mut small).unwrap(), RemoteGridFrame::Grid { cols:10, rows:2, .. }));
+        hub.publish_gap("deep").unwrap();
+        assert!(matches!(hub.grid_frame("deep", &mut live).unwrap(), RemoteGridFrame::Grid { .. }));
+    }
 
     #[test]
     fn idle_compression_runs_only_after_activity_and_keeps_frames_intact() {

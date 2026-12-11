@@ -40,6 +40,9 @@ pub const GAP_SEAM_TEXT: &str = "[Ferryx: output stream gap - some terminal outp
 
 pub struct ScreenMirror {
     terminal: NativeTerminal,
+    generation: u64,
+    epoch: u64,
+    grid_cache: Option<MirrorFrame>,
     title: MirrorTitle,
     /// Idle scrollback compression; output and resizes restart its delay.
     compression: CompressionScheduler,
@@ -54,6 +57,17 @@ pub struct ScreenMirror {
     /// The revision of the newest program status update, 0 before any. Every record applied
     /// so far carries this revision or an older one.
     program_status_revision: u64,
+}
+
+/// Owned rows shared by grid readers. Unchanged rows retain their allocation between generations.
+#[derive(Clone)]
+pub struct MirrorFrame {
+    pub generation: u64,
+    pub epoch: u64,
+    pub cols: u16,
+    pub rows: u16,
+    pub cursor: crate::native_terminal::CursorSnapshot,
+    pub lines: Vec<Arc<Vec<crate::native_terminal::CellSnapshot>>>,
 }
 
 /// Observe complete title commands independently of libghostty's title property: it can
@@ -239,6 +253,9 @@ impl ScreenMirror {
         }
         Some(Self {
             terminal,
+            generation: 0,
+            epoch: super::program_status_ingest::next_revision(),
+            grid_cache: None,
             title: MirrorTitle::default(),
             compression: CompressionScheduler::default(),
             activity: Arc::new(Notify::new()),
@@ -278,6 +295,7 @@ impl ScreenMirror {
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
+        self.generation = self.generation.wrapping_add(1);
         if let Err(error) = self.terminal.feed(bytes) {
             tracing::warn!(%error, "screen mirror feed failed");
         }
@@ -292,6 +310,7 @@ impl ScreenMirror {
     /// Feeds bytes that already reached the program before (seed, retained history, a gap seam):
     /// no program status report is ingested and no query reply is kept.
     pub fn feed_replay(&mut self, bytes: &[u8]) {
+        self.epoch = super::program_status_ingest::next_revision();
         self.terminal.set_program_status_muted(true);
         self.terminal.set_program_status_reply_capture(false);
         self.feed(bytes);
@@ -367,6 +386,8 @@ impl ScreenMirror {
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
+        self.epoch = super::program_status_ingest::next_revision();
+        self.generation = self.generation.wrapping_add(1);
         if let Err(error) = self.terminal.resize(cols, rows, CELL_WIDTH_PX, CELL_HEIGHT_PX) {
             tracing::warn!(%error, cols, rows, "screen mirror resize failed");
         }
@@ -423,6 +444,58 @@ impl ScreenMirror {
 
     pub fn is_alternate_screen(&self) -> bool {
         self.terminal.is_alternate_screen().unwrap_or(true)
+    }
+
+    pub fn grid_history_rows(&self) -> Result<usize, NativeTerminalError> {
+        self.terminal.scrollback_rows()
+    }
+
+    pub(crate) fn set_grid_history_unlimited(&mut self) -> Result<(), NativeTerminalError> {
+        self.terminal.set_scrollback_limit_lines(None)
+    }
+
+    /// Captures a viewport while holding only the mirror lock. Restores the live viewport before
+    /// returning; subscribers never change the ingest parser's viewport or geometry.
+    pub fn grid_frame(&mut self, back: usize) -> Result<MirrorFrame, NativeTerminalError> {
+        if back == 0 {
+            if let Some(frame) = self.grid_cache.as_ref().filter(|f| {
+                f.generation == self.generation && f.epoch == self.epoch
+            }) {
+                return Ok(frame.clone());
+            }
+        }
+        let top = self.terminal.scrollback_rows()?;
+        if back > 0 {
+            self.terminal.scroll_viewport(crate::native_terminal::ScrollViewport::Row(
+                top.saturating_sub(back),
+            ))?;
+        }
+        let snapshot = self.terminal.render_snapshot();
+        if back > 0 {
+            self.terminal.scroll_viewport(crate::native_terminal::ScrollViewport::Bottom)?;
+        }
+        let snapshot = snapshot?;
+        let previous = self.grid_cache.as_ref().filter(|f| {
+            f.cols == snapshot.cols && f.rows == snapshot.rows && back == 0
+        });
+        let lines = snapshot.grid.into_iter().enumerate().map(|(index, cells)| {
+            match previous.and_then(|f| f.lines.get(index)).filter(|row| ***row == cells) {
+                Some(row) => Arc::clone(row),
+                None => Arc::new(cells),
+            }
+        }).collect();
+        let frame = MirrorFrame {
+            generation: self.generation,
+            epoch: self.epoch,
+            cols: snapshot.cols,
+            rows: snapshot.rows,
+            cursor: snapshot.cursor,
+            lines,
+        };
+        if back == 0 {
+            self.grid_cache = Some(frame.clone());
+        }
+        Ok(frame)
     }
 
     /// Copies the visible screen's rows plus a few scrollback rows above them (see

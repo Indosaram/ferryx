@@ -1865,6 +1865,8 @@ pub enum DaemonRequest {
     /// required) as `DaemonStreamMessage::Mail` frames until the client disconnects. Local owner
     /// socket only. Gated by `mailV1`.
     SubscribeMail,
+    #[serde(rename_all = "camelCase")]
+    SubscribeGrid { session_id: String, cols: u16, rows: u16 },
     /// One-time import of a decrypted Maho Mail store before this machine's mail store exists.
     /// Local owner socket only. Gated by `mailV1`.
     #[serde(rename_all = "camelCase")]
@@ -2673,6 +2675,7 @@ pub enum DaemonResponse {
     #[serde(rename_all = "camelCase")]
     MailOk { value: serde_json::Value },
     SubscribeMailOk,
+    SubscribeGridOk,
     /// Read-only broker readiness of this daemon generation.
     #[serde(rename_all = "camelCase")]
     VaultStatusV1Ok {

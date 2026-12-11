@@ -1,8 +1,8 @@
 //! Local grid stream for the DOM compatibility renderer.
 //!
 //! When the native renderer is unavailable (no GPU adapter), the pane renders the same JSON grid
-//! frames the remote client consumes (`ui/src/remote/terminalGridProtocol.ts`), produced here by a
-//! headless [`RemoteTerminalMirror`] fed from the daemon attachment. The session itself is not
+//! frames the remote client consumes (`ui/src/remote/terminalGridProtocol.ts`), produced by the
+//! daemon's shared screen mirror. The session itself is not
 //! touched: detaching a stream only stops this subscriber.
 
 use parking_lot::Mutex;
@@ -12,8 +12,9 @@ use tauri::ipc::Channel;
 use tauri::State;
 use tokio::sync::mpsc;
 
-use crate::daemon::{DaemonClient, DaemonStreamMessage};
-use crate::ipc::{IpcError, IpcErrorCode};
+use crate::daemon::DaemonClient;
+use crate::ipc::IpcError;
+#[cfg(test)]
 use crate::remote::mirror::RemoteTerminalMirror;
 use crate::remote::protocol::RemoteGridFrame;
 
@@ -45,24 +46,12 @@ pub struct TerminalGridStreams {
     streams: Arc<Mutex<HashMap<String, GridStream>>>,
 }
 
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 fn grid_text(frame: &RemoteGridFrame) -> Option<String> {
     serde_json::to_string(frame).ok()
 }
 
 fn clamp_geometry(cols: u16, rows: u16) -> (u16, u16) {
     (cols.clamp(1, GRID_MAX_COLS), rows.clamp(1, GRID_MAX_ROWS))
-}
-
-fn mirror_error(error: crate::native_terminal::NativeTerminalError) -> IpcError {
-    IpcError::internal(error.to_string())
 }
 
 /// Subscribes `channel` to grid frames for `session_id` and returns the stream id used to resize
@@ -74,31 +63,10 @@ pub async fn cmd_terminal_grid_attach(
     session_id: String,
     channel: Channel<String>,
 ) -> Result<String, IpcError> {
-    let attachment = daemon_client.attach(&session_id, None).await?;
-    let upstream = AbortOnDrop(attachment.stream_task);
-    let (cols, rows) = clamp_geometry(
-        attachment.pty_cols.unwrap_or(80),
-        attachment.pty_rows.unwrap_or(24),
-    );
-    let mut mirror = RemoteTerminalMirror::new(cols, rows).map_err(mirror_error)?;
-    if !attachment.history_segments.is_empty() {
-        mirror.feed_segments(&attachment.history_segments).map_err(mirror_error)?;
-    } else if !attachment.history.is_empty() {
-        mirror.feed(&attachment.history).map_err(mirror_error)?;
-    }
-    if mirror.dimensions().ok() != Some((cols, rows)) {
-        mirror.resize(cols, rows).map_err(mirror_error)?;
-    }
-    let initial = mirror.full_frame().map_err(mirror_error)?;
-    if let Some(text) = grid_text(&initial) {
-        channel
-            .send(text)
-            .map_err(|e| IpcError::new(IpcErrorCode::ChannelError, e.to_string()))?;
-    }
+    let (mut messages, upstream) = daemon_client.subscribe_grid(&session_id, GRID_MAX_COLS, GRID_MAX_ROWS).await?;
 
     let stream_id = uuid::Uuid::new_v4().to_string();
     let (command_tx, mut command_rx) = mpsc::unbounded_channel();
-    let mut messages = attachment.messages;
     // The task prunes its own entry on the way out: without this, every exited session's stream
     // (and its command sender) stays in the map until an explicit detach that may never come.
     let registry = Arc::clone(&streams.streams);
@@ -106,78 +74,19 @@ pub async fn cmd_terminal_grid_attach(
     let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let task_exited = Arc::clone(&exited);
     let task = tokio::spawn(async move {
-        let _upstream = upstream;
-        // Idle scrollback compression of the mirror: output restarts the idle delay and a
-        // third select arm runs one bounded step when the scheduler's deadline passes. The
-        // task owns the mirror, so steps are serialized with every other mirror access.
-        mirror.mark_activity(std::time::Instant::now());
         loop {
-            let compression_deadline = mirror
-                .compression_wakeup(std::time::Instant::now())
-                .map(|wait| tokio::time::Instant::now() + wait);
-            let frame = tokio::select! {
+            tokio::select! {
                 command = command_rx.recv() => match command {
                     Some(GridCommand::Resize(cols, rows)) => {
-                        mirror.mark_activity(std::time::Instant::now());
-                        mirror.resize(cols, rows)
+                        if upstream.send((cols, rows)).await.is_err() { break; }
                     }
                     None => break,
                 },
-                message = messages.recv() => match message {
-                    Some(DaemonStreamMessage::Output { data, .. }) => {
-                        mirror.mark_activity(std::time::Instant::now());
-                        mirror.feed(&data)
-                    }
-                    Some(DaemonStreamMessage::Lagged { history, segments, .. }) => {
-                        // A replay replaces the screen: rebuild the mirror from it at the current size.
-                        let Ok((cols, rows)) = mirror.dimensions() else { break };
-                        let Ok(mut replacement) = RemoteTerminalMirror::new(cols, rows) else { break };
-                        let segments: Vec<_> = segments
-                            .into_iter()
-                            .map(|s| crate::terminal::output_hub::HistorySegment {
-                                cols: s.cols,
-                                rows: s.rows,
-                                bytes: s.bytes.to_vec(),
-                            })
-                            .collect();
-                        let fed = if segments.is_empty() {
-                            replacement.feed(&history).map(|_| ())
-                        } else {
-                            replacement.feed_segments(&segments)
-                        };
-                        if fed.is_err() {
-                            break;
-                        }
-                        if replacement.dimensions().ok() != Some((cols, rows))
-                            && replacement.resize(cols, rows).is_err()
-                        {
-                            break;
-                        }
-                        mirror = replacement;
-                        mirror.mark_activity(std::time::Instant::now());
-                        mirror.full_frame()
-                    }
-                    Some(DaemonStreamMessage::Exit { .. }) | None => break,
-                    Some(_) => continue,
-                },
-                _ = async {
-                    match compression_deadline {
-                        Some(deadline) => tokio::time::sleep_until(deadline).await,
-                        None => std::future::pending::<()>().await,
-                    }
-                } => {
-                    let enabled = crate::terminal::cached_terminal_preferences().scrollback_compression;
-                    if let Err(error) = mirror.run_due_compression(std::time::Instant::now(), enabled) {
-                        tracing::warn!(%error, "grid mirror scrollback compression step failed");
-                    }
-                    // Compression changes no visible cell, so no frame is sent.
-                    continue;
+                frame = messages.recv() => {
+                    let Some(frame) = frame else { break; };
+                    let Some(text) = grid_text(&frame) else { break; };
+                    if channel.send(text).is_err() { break; }
                 }
-            };
-            let Ok(frame) = frame else { break };
-            let Some(text) = grid_text(&frame) else { break };
-            if channel.send(text).is_err() {
-                break;
             }
         }
         task_exited.store(true, std::sync::atomic::Ordering::Release);
