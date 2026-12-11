@@ -40,6 +40,9 @@ pub const GAP_SEAM_TEXT: &str = "[Ferryx: output stream gap - some terminal outp
 
 pub struct ScreenMirror {
     terminal: NativeTerminal,
+    generation: u64,
+    epoch: u64,
+    grid_cache: Option<MirrorFrame>,
     title: MirrorTitle,
     /// Idle scrollback compression; output and resizes restart its delay.
     compression: CompressionScheduler,
@@ -56,11 +59,29 @@ pub struct ScreenMirror {
     program_status_revision: u64,
 }
 
+/// Owned rows shared by grid readers. Unchanged rows retain their allocation between generations.
+#[derive(Clone)]
+pub struct MirrorFrame {
+    pub generation: u64,
+    pub epoch: u64,
+    pub cols: u16,
+    pub rows: u16,
+    pub cursor: crate::native_terminal::CursorSnapshot,
+    pub lines: Vec<Arc<Vec<crate::native_terminal::CellSnapshot>>>,
+}
+
+/// Longest title kept, in bytes: libghostty's own cap for OSC 0/2, so the title a reader sees
+/// matches the one a pane's parser holds, and an unterminated title cannot grow without bound.
+const MAX_TITLE_BYTES: usize = 1024;
+
 /// Observe complete title commands independently of libghostty's title property: it can
 /// publish an ST-terminated title on ESC, before the final backslash, and ignore empty titles.
 #[derive(Default)]
 struct MirrorTitle {
     value: String,
+    /// Bumped by every completed title command, even one that repeats the current value: the
+    /// title-changed signal readers compare against the revision they last saw.
+    revision: u64,
     pending: Vec<u8>,
     state: TitleScan,
 }
@@ -96,12 +117,15 @@ impl MirrorTitle {
                 }
                 (TitleScan::Title, 0x07) | (TitleScan::TitleEscape, b'\\') => {
                     self.value = String::from_utf8_lossy(&self.pending).into_owned();
+                    self.revision = self.revision.wrapping_add(1);
                     self.pending.clear();
                     TitleScan::Ground
                 }
                 (TitleScan::Title, 0x1b) => TitleScan::TitleEscape,
                 (TitleScan::Title, _) => {
-                    self.pending.push(byte);
+                    if self.pending.len() < MAX_TITLE_BYTES {
+                        self.pending.push(byte);
+                    }
                     TitleScan::Title
                 }
                 (TitleScan::TitleEscape | TitleScan::StringEscape, b']') => TitleScan::OscCommand,
@@ -239,6 +263,9 @@ impl ScreenMirror {
         }
         Some(Self {
             terminal,
+            generation: 0,
+            epoch: super::program_status_ingest::next_revision(),
+            grid_cache: None,
             title: MirrorTitle::default(),
             compression: CompressionScheduler::default(),
             activity: Arc::new(Notify::new()),
@@ -278,6 +305,7 @@ impl ScreenMirror {
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
+        self.generation = self.generation.wrapping_add(1);
         if let Err(error) = self.terminal.feed(bytes) {
             tracing::warn!(%error, "screen mirror feed failed");
         }
@@ -292,6 +320,7 @@ impl ScreenMirror {
     /// Feeds bytes that already reached the program before (seed, retained history, a gap seam):
     /// no program status report is ingested and no query reply is kept.
     pub fn feed_replay(&mut self, bytes: &[u8]) {
+        self.epoch = super::program_status_ingest::next_revision();
         self.terminal.set_program_status_muted(true);
         self.terminal.set_program_status_reply_capture(false);
         self.feed(bytes);
@@ -367,6 +396,8 @@ impl ScreenMirror {
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
+        self.epoch = super::program_status_ingest::next_revision();
+        self.generation = self.generation.wrapping_add(1);
         if let Err(error) = self.terminal.resize(cols, rows, CELL_WIDTH_PX, CELL_HEIGHT_PX) {
             tracing::warn!(%error, cols, rows, "screen mirror resize failed");
         }
@@ -381,8 +412,13 @@ impl ScreenMirror {
     /// empty mirror. At registration it did worse than that - every fresh session carried a
     /// deadline before its first byte - so only output, a resize and a seed read restart the delay.
     pub fn set_scrollback_limit_bytes(&mut self, limit_bytes: usize) {
+        let before = self.terminal.scrollback_rows().ok();
         if let Err(error) = self.terminal.set_scrollback_limit_bytes(Some(limit_bytes)) {
             tracing::warn!(%error, limit_bytes, "screen mirror scrollback byte limit rejected");
+        }
+        if before != self.terminal.scrollback_rows().ok() {
+            self.epoch = super::program_status_ingest::next_revision();
+            self.grid_cache = None;
         }
     }
 
@@ -421,8 +457,60 @@ impl ScreenMirror {
         self.compression.run_due_step(now, enabled, &mut self.terminal)
     }
 
+    /// The title-changed signal: the revision of the last completed title command (0 before
+    /// any) and the title it set. A reader that woke on output compares the revision with the
+    /// one it last saw; the mirror is fed before a chunk is broadcast, so the revision read after
+    /// receiving a chunk already covers that chunk.
+    pub fn title(&self) -> (u64, String) {
+        (self.title.revision, self.title.value.clone())
+    }
+
     pub fn is_alternate_screen(&self) -> bool {
         self.terminal.is_alternate_screen().unwrap_or(true)
+    }
+
+    pub fn grid_history_rows(&self) -> Result<usize, NativeTerminalError> {
+        self.terminal.scrollback_rows()
+    }
+
+    pub(crate) fn set_grid_history_unlimited(&mut self) -> Result<(), NativeTerminalError> {
+        self.terminal.set_scrollback_limit_lines(None)
+    }
+
+    /// Captures a viewport while holding only the mirror lock. Restores the live viewport before
+    /// returning; subscribers never change the ingest parser's viewport or geometry.
+    pub fn grid_frame(&mut self, back: usize) -> Result<MirrorFrame, NativeTerminalError> {
+        if back == 0 {
+            if let Some(frame) = self.grid_cache.as_ref().filter(|f| {
+                f.generation == self.generation && f.epoch == self.epoch
+            }) {
+                return Ok(frame.clone());
+            }
+        }
+        let top = self.terminal.scrollback_rows()?;
+        if back > 0 {
+            self.terminal.scroll_viewport(crate::native_terminal::ScrollViewport::Row(
+                top.saturating_sub(back),
+            ))?;
+        }
+        let previous = self.grid_cache.as_ref().filter(|frame| back == 0 && frame.epoch == self.epoch);
+        let snapshot = self.terminal.shared_grid_snapshot(previous.map(|frame| frame.lines.as_slice()));
+        if back > 0 {
+            self.terminal.scroll_viewport(crate::native_terminal::ScrollViewport::Bottom)?;
+        }
+        let snapshot = snapshot?;
+        let frame = MirrorFrame {
+            generation: self.generation,
+            epoch: self.epoch,
+            cols: snapshot.cols,
+            rows: snapshot.rows,
+            cursor: snapshot.cursor,
+            lines: snapshot.grid,
+        };
+        if back == 0 {
+            self.grid_cache = Some(frame.clone());
+        }
+        Ok(frame)
     }
 
     /// Copies the visible screen's rows plus a few scrollback rows above them (see
@@ -479,12 +567,101 @@ mod tests {
     use crate::native_terminal::compression::COMPRESSION_IDLE_DELAY;
 
     #[test]
+    fn grid_export_copies_only_changed_rows() {
+        let mut mirror = ScreenMirror::new(80, 24).unwrap();
+        mirror.feed(b"first\r\nsecond");
+        let initial = mirror.grid_frame(0).unwrap();
+        mirror.feed(b"\x1b[1;1HX");
+        let changed = mirror.grid_frame(0).unwrap();
+        assert!(!Arc::ptr_eq(&initial.lines[0], &changed.lines[0]));
+        // Row 0 took the write and row 1 lost the cursor; every other row keeps its allocation.
+        let shared = initial.lines.iter().zip(&changed.lines).filter(|(a, b)| Arc::ptr_eq(a, b)).count();
+        println!("L24_ROW_REUSE shared={shared} of {}", changed.lines.len());
+        assert!(initial.lines.iter().zip(&changed.lines).skip(2).all(|(a, b)| Arc::ptr_eq(a, b)));
+        assert_eq!(initial.epoch, changed.epoch);
+        assert_ne!(initial.generation, changed.generation);
+        mirror.resize(60, 12);
+        assert_ne!(changed.epoch, mirror.grid_frame(0).unwrap().epoch);
+    }
+
+    #[test]
+    fn grid_export_invalidates_baselines_after_seed_and_replay() {
+        let mut mirror = ScreenMirror::new(80, 24).unwrap();
+        mirror.feed(b"seed contents");
+        let before = mirror.grid_frame(0).unwrap();
+        let mut subscriber = crate::remote::mirror::GridSubscriber::new(80, 24);
+        subscriber.frame(before.clone());
+        let seed = mirror.seed().unwrap();
+        let mut restored = ScreenMirror::from_seed(&seed).unwrap();
+        let after = restored.grid_frame(0).unwrap();
+        assert_ne!(before.epoch, after.epoch);
+        assert!(matches!(subscriber.frame(after), crate::remote::protocol::RemoteGridFrame::Grid { .. }));
+        mirror.feed_replay(b"\r\nreplay");
+        assert_ne!(before.epoch, mirror.grid_frame(0).unwrap().epoch);
+    }
+
+    #[test]
     fn osc_window_and_icon_titles_reach_the_visible_screen() {
         let mut mirror = ScreenMirror::new(80, 24).unwrap();
         for sequence in ["\x1b]0;⠋ Claude Code\x07", "\x1b]2;Ready\x1b\\"] {
             mirror.feed(sequence.as_bytes());
             let expected = if sequence.contains("Ready") { "Ready" } else { "⠋ Claude Code" };
             assert_eq!(mirror.visible_rows().unwrap().into_screen().title, expected);
+        }
+    }
+
+    #[test]
+    fn title_signal_counts_completed_title_commands_only() {
+        let mut mirror = ScreenMirror::new(80, 24).unwrap();
+        assert_eq!(mirror.title(), (0, String::new()));
+        mirror.feed(b"\x1b]2;one\x07");
+        assert_eq!(mirror.title(), (1, "one".to_string()));
+        // A repeat is a new title command, as libghostty's title callback reports it.
+        mirror.feed(b"\x1b]0;one\x1b\\");
+        assert_eq!(mirror.title(), (2, "one".to_string()));
+        // Cancelled and unrelated control strings change nothing.
+        mirror.feed(b"\x1b]2;gone\x18\x1b]7;file:///tmp\x07plain text");
+        assert_eq!(mirror.title(), (2, "one".to_string()));
+        // Split across chunks, the signal fires once the command completes.
+        mirror.feed(b"\x1b]2;two");
+        assert_eq!(mirror.title().0, 2);
+        mirror.feed(b"\x07");
+        assert_eq!(mirror.title(), (3, "two".to_string()));
+        // Capped at libghostty's 1024 bytes.
+        let mut long = b"\x1b]2;".to_vec();
+        long.extend(std::iter::repeat_n(b'x', 5000));
+        long.push(0x07);
+        mirror.feed(&long);
+        assert_eq!(mirror.title(), (4, "x".repeat(MAX_TITLE_BYTES)));
+    }
+
+    /// The metadata owner reads titles from this signal instead of its own engine: chunk by chunk,
+    /// the title it would report equals what the old private engine's title callback reported.
+    #[test]
+    fn title_signal_reports_what_the_old_metadata_engine_reported() {
+        let chunks: [&[u8]; 9] = [
+            b"$ ",
+            b"\x1b]2;hello\x07",
+            b"plain output\r\n",
+            "\x1b]0;\u{280b} Claude Code\x07".as_bytes(),
+            b"\x1b]2;same\x07\x1b]2;same\x07",
+            b"\x1b]2;\x07",
+            b"\x1b]2;cancelled\x18",
+            b"\x1b]2;st-terminated\x1b\\",
+            b"\x1b]2;last\x07more output",
+        ];
+        let mut old = NativeTerminal::new(80, 24).unwrap();
+        old.set_scrollback_limit_lines(Some(0)).unwrap();
+        let mut mirror = ScreenMirror::new(80, 24).unwrap();
+        let mut seen = 0;
+        for chunk in chunks {
+            old.feed(chunk).unwrap();
+            let reported = old.take_title_changed().then(|| old.title().unwrap());
+            mirror.feed(chunk);
+            let (revision, title) = mirror.title();
+            let signalled = (revision != seen).then_some(title);
+            seen = revision;
+            assert_eq!(signalled, reported, "chunk {:?}", String::from_utf8_lossy(chunk));
         }
     }
 

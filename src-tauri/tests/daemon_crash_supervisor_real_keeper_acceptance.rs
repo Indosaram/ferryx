@@ -1080,7 +1080,10 @@ async fn a_dead_keeper_socket_refuses_supervised_restart() {
     );
 
     let supervisor = case.spawn_supervisor();
-    let text = case.await_log(BANNER_LINE).await;
+    // `reason=` is carried by the stop line, which the supervisor writes after the banner: reading
+    // the log at the banner races that write.
+    let text = case.await_log(STOP_LINE).await;
+    assert_log(&text, BANNER_LINE, "a refused gate must show the banner");
     assert_log(
         &text,
         "reason=no_live_keeper",

@@ -2094,6 +2094,23 @@ impl HandoverManager {
             self.reopen_commit_gate();
             return Err(format!("Commit gate was left in state {observed:?}"));
         }
+        // PTYs this daemon reads directly go back to the keeper before the decision, so the
+        // successor can acquire them; a reader that does not stop in time is fenced by the keeper.
+        // Every failure below hands them back to the readers with `resume_direct_readers`.
+        #[cfg(unix)]
+        let keeper = _terminal_service.keeper();
+        #[cfg(unix)]
+        if let Some(keeper) = &keeper {
+            if !keeper.release_direct_readers() {
+                tracing::warn!("a direct PTY reader did not stop before the handover commit");
+            }
+        }
+        let resume_direct_readers = || {
+            #[cfg(unix)]
+            if let Some(keeper) = &keeper {
+                keeper.resume_direct_readers();
+            }
+        };
         // SSH and paired sessions are never moved (GAP-10): they stay with this daemon, which
         // keeps serving them on its legacy socket. Their direct route is written before the
         // decision, with the gate closed, so the successor adopts it at startup and restores no
@@ -2120,6 +2137,7 @@ impl HandoverManager {
                 });
             if let Err(error) = route {
                 drop(status_guard);
+                resume_direct_readers();
                 self.reopen_commit_gate();
                 return Err(error);
             }
@@ -2131,6 +2149,7 @@ impl HandoverManager {
         };
         if let Err(error) = decision {
             drop(status_guard);
+            resume_direct_readers();
             self.reopen_commit_gate();
             return Err(format!("Handover decision write failed: {error}"));
         }

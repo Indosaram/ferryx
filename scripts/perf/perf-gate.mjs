@@ -192,6 +192,13 @@ const HELPER_PROJECT_ID = 'perf-gate';
 // arguments (pure)
 // ---------------------------------------------------------------------------------------------
 
+function freeLoopbackPort() {
+  const probe = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response() });
+  const { port } = probe;
+  probe.stop(true);
+  return port;
+}
+
 /** The binary next to `--daemon-bin`, else in the cargo debug dir. Never a PATH lookup. */
 export function defaultBin(name, { daemonBin = null, env = process.env } = {}) {
   if (daemonBin) return path.join(path.dirname(path.resolve(daemonBin)), `${name}${EXE}`);
@@ -205,6 +212,7 @@ export function parseGateArgs(argv, env = process.env, platform = process.platfo
     sessions: 20,
     minutes: 10,
     bytesPerTick: null,
+    gridViewers: 0,
     keeper: 'off',
     ptys: null,
     dagSubs: 0,
@@ -249,6 +257,7 @@ export function parseGateArgs(argv, env = process.env, platform = process.platfo
       case '--sessions': options.sessions = number(take(++i, flag), flag, { integer: true, min: 1 }); break;
       case '--minutes': options.minutes = number(take(++i, flag), flag); break;
       case '--bytes-per-tick': options.bytesPerTick = number(take(++i, flag), flag, { integer: true }); break;
+      case '--grid-viewers': options.gridViewers = number(take(++i, flag), flag, { integer: true }); break;
       case '--keeper': options.keeper = take(++i, flag); break;
       case '--ptys': options.ptys = number(take(++i, flag), flag, { integer: true, min: 1 }); break;
       case '--dag-subs': options.dagSubs = number(take(++i, flag), flag, { integer: true }); break;
@@ -962,6 +971,7 @@ async function main(argv = process.argv.slice(2)) {
         sessions: options.sessions,
         minutes: options.minutes,
         bytesPerTick: options.bytesPerTick,
+        gridViewers: options.gridViewers,
         keeper: options.keeper,
         ptys: options.scenario === 'helper' ? options.ptys : undefined,
         dagSubs: options.scenario === 'helper' ? options.dagSubs : undefined,
@@ -979,9 +989,13 @@ async function main(argv = process.argv.slice(2)) {
   const outDir = path.resolve(options.out);
   if (isInside(outDir, root)) throw new GuardError(`--out ${outDir} is inside the temp root ${root}`);
   mkdirSync(outDir, { recursive: true });
+  // Grid viewers need the gateway on a free port: the fixed default can be held by a real
+  // Ferryx on the host. Only a local-split-qa daemon honours the override.
+  const gridPort = options.gridViewers > 0 ? freeLoopbackPort() : null;
   const childEnv = isolatedChildEnv(layout, runId, process.env, {
     FERRYX_KEEPER_OWNERSHIP: options.keeper === 'on' ? 'enabled' : 'disabled',
     FERRYX_QA_ISOLATED: '1',
+    ...(gridPort ? { FERRYX_QA_GATEWAY_PORT: String(gridPort) } : {}),
   }, 'perfgate');
   // --gui-cycle-tabs drives the GUI through the private QA channel (local-split-qa builds only).
   // lib.rs qa_primary_window_profile only accepts an existing `<profile>/<runId>/barriers` dir.
@@ -1012,6 +1026,7 @@ async function main(argv = process.argv.slice(2)) {
       sessions: options.sessions,
       minutes: options.minutes,
       bytesPerTick: options.bytesPerTick,
+      gridViewers: options.gridViewers,
       keeper: options.keeper,
       ptys: options.scenario === 'helper' ? options.ptys : undefined,
       dagSubs: options.scenario === 'helper' ? options.dagSubs : undefined,
@@ -1361,6 +1376,54 @@ async function main(argv = process.argv.slice(2)) {
         }
       }
       roles.set('daemon', { pid: daemonEntry.child.pid, name: path.basename(daemonBin, EXE), entry: daemonEntry });
+      if (options.gridViewers > 0) {
+        if (sessionIds.length !== 1 || options.scenario !== 'busy') {
+          throw new GuardError('--grid-viewers requires busy --sessions 1');
+        }
+        const configured = await data.call({ type: 'remoteConfigure', config: { mode: 'localNetwork', port: 0, allowControl: true } });
+        if (configured.type !== 'remoteConfigureOk') {
+          throw new GuardError(`grid gateway configuration failed: ${JSON.stringify(configured)}`);
+        }
+        const status = await data.call({ type: 'remoteGetStatus' });
+        if (!status.status?.isRunning || !status.status.boundAddress?.startsWith('127.0.0.1:')) {
+          throw new GuardError('grid gateway did not bind loopback');
+        }
+        const base = `http://${status.status.boundAddress}`;
+        const selected = await data.call({ type: 'remoteSetActiveSelection', selection: { workspaceId: WORKSPACE_ID, sessionId: sessionIds[0] } });
+        if (selected.type !== 'remoteSetActiveSelectionOk') throw new GuardError('grid session selection failed');
+        const code = await data.call({ type: 'remoteCreatePairingCode', permission: 'view' });
+        const pairedResponse = await fetch(`${base}/api/v1/pair/exchange`, {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ code: code.code, deviceName: 'L24 perf phone', installationId: runId }),
+        });
+        if (!pairedResponse.ok) throw new GuardError(`grid pairing failed: ${pairedResponse.status}`);
+        const paired = await pairedResponse.json();
+        const frames = Array(options.gridViewers).fill(0);
+        result.params.gridFrames = frames;
+        for (let viewer = 0; viewer < options.gridViewers; viewer += 1) {
+          const target = `/api/v1/terminal/${encodeURIComponent(sessionIds[0])}`;
+          const ticketResponse = await fetch(`${base}/api/v1/socket-ticket`, {
+            method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${paired.token}` },
+            body: JSON.stringify({ target }),
+          });
+          if (!ticketResponse.ok) throw new GuardError(`grid ticket failed: ${ticketResponse.status}`);
+          const ticket = await ticketResponse.json();
+          const socket = new WebSocket(`${base.replace(/^http/, 'ws')}${target}?render=grid&ticket=${encodeURIComponent(ticket.ticket)}`);
+          connections.push(socket);
+          await new Promise((resolve, reject) => {
+            const timer = setTimeout(() => reject(new GuardError('grid viewer did not receive initial frame')), 10_000);
+            socket.addEventListener('error', () => { clearTimeout(timer); reject(new GuardError('grid socket failed')); }, { once: true });
+            socket.addEventListener('message', (event) => {
+              const frame = JSON.parse(event.data);
+              if (frame.type === 'grid' || frame.type === 'gridDiff') {
+                frames[viewer] += 1;
+                clearTimeout(timer);
+                resolve();
+              }
+            });
+          });
+        }
+      }
       if (options.bytesPerTick > 0) {
         // An attach turns its connection into that one session's output stream (server.rs
         // pump_session_stream), so each session gets its own subscriber, as each GUI pane does.
@@ -1377,14 +1440,15 @@ async function main(argv = process.argv.slice(2)) {
           const subscriber = await connectJsonLines(daemonEndpoint(layout, 'data', platform), 15_000, 30_000, (frame) => {
             if (frame.sessionId !== undefined && frame.sessionId !== sessionId) return;
             if (frame.type === 'output') {
-              const bytes = Buffer.from(frame.data ?? '', 'base64');
-              observed.bytes += bytes.length;
+              const bytes = frame.payload ?? Buffer.from(frame.data ?? '', 'base64');
+              observed.bytes += frame.byteLength ?? bytes.length;
               answerQueries(bytes);
             } else if (frame.type === 'replayGap' || frame.type === 'gap') observed.gaps += 1;
           });
           connections.push(subscriber);
           await handshakeWith(subscriber, daemonEntry.child.pid);
-          const attached = await subscriber.call({ type: 'attach', sessionId, afterSequence: 0 });
+          // As the GUI does: ask for binary frames; a daemon without binaryStreamV1 answers JSON.
+          const attached = await subscriber.call({ type: 'attach', sessionId, afterSequence: 0, binaryOutput: true });
           if (attached?.type !== 'attachOk') {
             throw new UnverifiedError('OUTPUT_SUBSCRIBE_FAILED', `attach ${sessionId}: ${JSON.stringify(attached).slice(0, 300)}`);
           }
@@ -1551,6 +1615,9 @@ async function main(argv = process.argv.slice(2)) {
       }
     }
     result.params.workloadAtEnd = atEnd;
+    if (options.gridViewers > 0 && !result.params.gridFrames.every((count) => count >= ticks)) {
+      throw new UnverifiedError('GRID_OUTPUT_NOT_OBSERVED', `viewer frames ${JSON.stringify(result.params.gridFrames)}, workload ticks ${ticks}`);
+    }
     const shortfall = workloadShortfall(expected, atEnd);
     if (shortfall.length > 0) {
       throw new UnverifiedError('WORKLOAD_SHRANK', `at the end of the window: ${shortfall.join(', ')}`);

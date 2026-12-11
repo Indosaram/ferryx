@@ -56,7 +56,7 @@ async fn provider_resume_child() {
         let (mut bytes, mut output) = service.terminal_service.attach(&id).unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
             while !String::from_utf8_lossy(&bytes).contains("A09_ARGV:--session:existing-provider-id:END") {
-                bytes.extend(output.recv().await.unwrap());
+                bytes.extend_from_slice(&output.recv().await.unwrap().bytes);
             }
         }).await.unwrap();
         let mut duplicate = request.clone(); duplicate.request_id = uuid::Uuid::new_v4().to_string();
@@ -898,6 +898,216 @@ async fn closing_a_machine_session_ends_its_reader() {
     drop(service);
     drop(owner);
     // The temp root is removed off the runtime, as every other fixture teardown in this file does.
+    tokio::task::spawn_blocking(move || root.close().unwrap())
+        .await
+        .unwrap();
+}
+
+/// Todo 26: a session's titles and agent readings come from its one daemon screen mirror. After a
+/// session is registered, its metadata owner and agent observer started, and a full attach, a grid
+/// frame and a screen read served, exactly one libghostty terminal exists for it. Current-thread
+/// runtime: every engine this scenario could build is built on the test thread, where the
+/// test-only counter counts.
+#[tokio::test]
+async fn a_session_has_exactly_one_daemon_engine_after_attach() {
+    let (root, owner, _template) = fixture().await;
+    let service = owner.session_service.clone();
+    let terminals = Arc::clone(&service.terminal_service);
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let bus = Arc::new(crate::agent_control::events::AgentEventBus::new(32));
+    let observers = crate::daemon::agent_observer::AgentObserverHub::with_timing(
+        Arc::clone(&terminals),
+        Arc::clone(&bus),
+        crate::daemon::agent_observer::ObserverTiming {
+            debounce: Duration::from_millis(20),
+            quiet: Duration::from_millis(60),
+            heartbeat: Duration::from_secs(25),
+        },
+    );
+    let mut readings = bus.subscribe();
+
+    let before = crate::native_terminal::instances_created_on_this_thread();
+    let hub = terminals.output_hub();
+    hub.register_session(&session_id);
+    hub.record_initial_size(&session_id, 120, 40);
+    hub.publish(&session_id, "\x1b]2;⠋ Claude Code\x07working\r\n".as_bytes().to_vec());
+    let metadata_task = super::session_metadata_events::MetadataOwner {
+        workspaces: service.workspace_service.clone(),
+        terminals: Arc::clone(&terminals),
+        metadata: Arc::clone(&service.session_metadata),
+    }
+    .subscribe(RemoteTerminalTarget {
+        machine_id: "private-machine".into(),
+        daemon_epoch: Epoch(123),
+        session_id: session_id.clone(),
+    })
+    .unwrap();
+    assert!(observers.watch(&session_id));
+    // The observer classified the mirror's screen, so its task has run.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match readings.recv().await {
+                Ok(reading) if reading.session_id == session_id => return,
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => panic!("bus closed"),
+            }
+        }
+    })
+    .await
+    .expect("the observer published a reading");
+    // The owner has no metadata row for this bare session, so its first refresh ends it.
+    tokio::time::timeout(Duration::from_secs(10), metadata_task)
+        .await
+        .expect("the metadata owner ran")
+        .unwrap();
+    let (attachment, _) = hub.subscribe_with_screen_mirror(&session_id, None).unwrap();
+    drop(attachment);
+    let mut subscriber = crate::remote::mirror::GridSubscriber::new(120, 40);
+    hub.grid_frame(&session_id, &mut subscriber).unwrap();
+    let screen = hub.visible_screen_text(&session_id).unwrap();
+    assert_eq!(screen.title, "⠋ Claude Code");
+    let created = crate::native_terminal::instances_created_on_this_thread() - before;
+    eprintln!("L26_ENGINES_PER_SESSION={created} (mirror + metadata owner + observer + attach + grid + screen read)");
+    assert_eq!(created, 1, "one daemon-side libghostty engine per session");
+
+    observers.unwatch(&session_id);
+    drop(service);
+    drop(owner);
+    tokio::task::spawn_blocking(move || root.close().unwrap())
+        .await
+        .unwrap();
+}
+
+/// Todo 26 QA: a title a program sets reaches the session's metadata event within 100 ms of the
+/// title bytes being published, on a real machine session whose metadata owner reads the title
+/// from the daemon mirror.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_osc_title_reaches_the_metadata_event_within_100ms() {
+    let (root, owner, template) = fixture().await;
+    let service = owner.session_service.clone();
+    let mut request = template.clone();
+    request.request_id = uuid::Uuid::new_v4().to_string();
+    let machine_target = target();
+    let session_id = machine_target.session_id.clone();
+    let mut events = service.workspace_service.machine_events.subscribe();
+    service
+        .spawn_machine(
+            request,
+            "device".into(),
+            "digest".into(),
+            machine_target,
+            Instant::now() + Duration::from_secs(30),
+            Arc::new(|| Ok(())),
+        )
+        .await
+        .unwrap();
+    let (_history, mut output) = service
+        .terminal_service
+        .output_hub()
+        .subscribe(&session_id)
+        .unwrap();
+    let mut wait_output = async |needle: &'static [u8]| {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut seen = Vec::new();
+            loop {
+                match output.recv().await {
+                    Ok(chunk) => {
+                        seen.extend_from_slice(&chunk.bytes);
+                        if seen.windows(needle.len()).any(|window| window == needle) {
+                            return Instant::now();
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => panic!("session closed"),
+                }
+            }
+        })
+        .await
+        .expect("the session printed the marker")
+    };
+    // The shell is ready once it ran a command; the typed echo does not contain the result.
+    service
+        .terminal_service
+        .write_input(&session_id, b"echo L26READY$((20+6))\n")
+        .unwrap();
+    wait_output(b"L26READY26").await;
+    // Five titles 300 ms apart; the trailing sleep keeps the shell's next prompt, and any title it
+    // sets, out of the measurement. Each title is timed from the output chunk that carried it to
+    // the sessionMetadataChanged event that reports it.
+    const TITLES: usize = 5;
+    let written = Instant::now();
+    service
+        .terminal_service
+        .write_input(
+            &session_id,
+            b"for i in 1 2 3 4 5; do printf '\\033]2;hello%s\\007' $i; sleep 0.3; done; sleep 2\n",
+        )
+        .unwrap();
+    let mut published: Vec<Option<Instant>> = vec![None; TITLES];
+    let mut reported: Vec<Option<Instant>> = vec![None; TITLES];
+    let mut seen = Vec::new();
+    let mut payload_keys = None;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while reported.iter().any(Option::is_none) {
+            tokio::select! {
+                chunk = output.recv() => match chunk {
+                    Ok(chunk) => {
+                        let now = Instant::now();
+                        seen.extend_from_slice(&chunk.bytes);
+                        for (index, at) in published.iter_mut().enumerate() {
+                            let needle = format!("\x1b]2;hello{}\x07", index + 1).into_bytes();
+                            if at.is_none() && seen.windows(needle.len()).any(|window| window == needle.as_slice()) {
+                                *at = Some(now);
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => panic!("session closed"),
+                },
+                event = events.recv() => match event {
+                    Ok(event)
+                        if event["type"] == "sessionMetadataChanged"
+                            && event["sessionId"] == session_id.as_str() =>
+                    {
+                        let now = Instant::now();
+                        let title = event["payload"]["title"].as_str().unwrap_or_default().to_string();
+                        if let Some(index) = title.strip_prefix("hello").and_then(|n| n.parse::<usize>().ok()) {
+                            reported[index - 1].get_or_insert(now);
+                            payload_keys = event["payload"]
+                                .as_object()
+                                .map(|object| object.keys().cloned().collect::<Vec<_>>());
+                        }
+                    }
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => panic!("events closed"),
+                },
+            }
+        }
+    })
+    .await
+    .expect("every title reached a sessionMetadataChanged event");
+    let mut latencies: Vec<Duration> = published
+        .iter()
+        .zip(&reported)
+        .map(|(published, reported)| {
+            reported.unwrap().saturating_duration_since(published.expect("the title bytes were published"))
+        })
+        .collect();
+    eprintln!(
+        "L26_TITLE_EVENT published_to_event_ms={:?} first_input_to_event_ms={:.3} payload_keys={payload_keys:?}",
+        latencies.iter().map(|latency| format!("{:.3}", latency.as_secs_f64() * 1000.0)).collect::<Vec<_>>(),
+        reported[0].unwrap().duration_since(written).as_secs_f64() * 1000.0,
+    );
+    // The median, so one slow journal write under a loaded test host does not decide it.
+    latencies.sort();
+    let median = latencies[TITLES / 2];
+    assert!(median < Duration::from_millis(100), "median title event latency {median:?}");
+
+    service.terminal_service.close_session(&session_id).await.unwrap();
+    service.wait_machine_lifecycle(&session_id).await.unwrap();
+    drop(service);
+    drop(owner);
     tokio::task::spawn_blocking(move || root.close().unwrap())
         .await
         .unwrap();

@@ -13,6 +13,9 @@ use tokio::task::JoinHandle;
 #[path = "windows_input.rs"]
 pub(crate) mod windows_input;
 
+#[path = "pty_reader.rs"]
+mod pty_reader;
+
 #[cfg(windows)]
 pub(crate) mod windows_suspend {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -579,11 +582,12 @@ impl OutputPublishAck {
     }
 }
 
-/// A PTY reader's completion: resolves when the reader thread returns.
+/// A PTY reader's completion: resolves when the reader loop returns.
 ///
-/// The reader runs on a dedicated OS thread rather than on the runtime's blocking pool, so this is
-/// the signal a close awaits instead of a pool task handle. `Err` means the thread ended without
-/// publishing - a panic inside the loop - and is reported, not read as a completed read.
+/// The reader runs on the PTY reactor (unix) or a dedicated OS thread, never on the runtime's
+/// blocking pool, so this is the signal a close awaits instead of a pool task handle. `Err` means
+/// the loop ended without publishing - a panic inside it - and is reported, not read as a completed
+/// read.
 pub(crate) type ReaderCompletion = tokio::sync::oneshot::Receiver<()>;
 
 pub struct PtySession {
@@ -740,28 +744,6 @@ impl Drop for PtyInputWriter {
     }
 }
 
-/// Drain the one wake byte `request_reader_stop`/`pause_reader` write, without blocking.
-///
-/// The byte's only job is to end the reader's `poll`; the loop then re-reads its flags. It must be
-/// removed here rather than left in the socket: the reader survives a pause, and a socket that stays
-/// readable would make every subsequent `poll` return instantly, spinning the reader at full speed
-/// until the next read drained the PTY.
-#[cfg(unix)]
-fn drain_reader_wake(wake: Option<&mut std::os::unix::net::UnixStream>) {
-    let Some(wake) = wake else { return };
-    let mut drained = [0u8; 64];
-    loop {
-        match std::io::Read::read(wake, &mut drained) {
-            Ok(0) => return,
-            Ok(_) => continue,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            // Empty is the normal case (a spurious readiness), and the read end is non-blocking, so
-            // `WouldBlock` means exactly that.
-            Err(_) => return,
-        }
-    }
-}
-
 fn record_output_millis(target: &AtomicU64) {
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -909,7 +891,8 @@ fn signal_for_frame(frame: &[u8], lflag: libc::tcflag_t, cc: &[libc::cc_t]) -> O
 impl PtySession {
     /// Build a session and start its reader.
     ///
-    /// Fallible because the reader is a dedicated OS thread: under descriptor or thread pressure
+    /// Fallible because the reader may need an OS thread (Windows, or the unix fallback when the
+    /// reactor cannot take the session, see `pty_reader`): under descriptor or thread pressure
     /// `pthread_create` fails with EAGAIN, and a session whose reader never started is one whose
     /// output nobody can deliver. Reporting it here is what lets the spawn path fail cleanly instead
     /// of panicking on a host that is already out of resources.
@@ -968,145 +951,42 @@ impl PtySession {
                 (None, None)
             }
         };
-        let metrics_session_id = config.id.clone();
         let reader_finished = Arc::new(AtomicBool::new(false));
-        let reader_finished_task = Arc::clone(&reader_finished);
         let reader_finished_notify = Arc::new(tokio::sync::Notify::new());
-        let reader_finished_notify_task = Arc::clone(&reader_finished_notify);
         let reader_stop_requested = Arc::new(AtomicBool::new(false));
-        let reader_stop_requested_task = Arc::clone(&reader_stop_requested);
-        let reader_last_output_at = Arc::new(AtomicU64::new(0));
-        let last_output_at = Arc::clone(&reader_last_output_at);
-        let task_last_output_at = Arc::clone(&last_output_at);
+        let last_output_at = Arc::new(AtomicU64::new(0));
         let pause_requested = Arc::new(AtomicBool::new(false));
         let reader_paused = Arc::new(AtomicBool::new(false));
-        let pause_requested_task = Arc::clone(&pause_requested);
-        let reader_paused_task = Arc::clone(&reader_paused);
         let pause_released = Arc::new(AtomicBool::new(false));
-        let pause_released_task = Arc::clone(&pause_released);
         let reader_park = Arc::new((Mutex::new(()), parking_lot::Condvar::new()));
-        let reader_park_task = Arc::clone(&reader_park);
         let reader_phase = Arc::new(AtomicU64::new(PtyReaderPhase::Starting.as_raw()));
-        let reader_phase_task = Arc::clone(&reader_phase);
         let output_in_flight = Arc::new(AtomicU64::new(0));
-        let output_in_flight_task = Arc::clone(&output_in_flight);
-        // The reader owns its own OS thread, never a thread of the runtime's blocking pool: it parks
-        // in `read()` for the whole life of the session, and a pool thread held that way is one the
-        // close path's own blocking work - the master release above all - would queue behind.
+        // Never a thread of the runtime's blocking pool: a reader lives as long as its session, and
+        // a pool thread held that way is one the close path's own blocking work - the master
+        // release above all - would queue behind (see `pty_reader` for where it does run).
         let (reader_done_tx, reader_done_rx) = tokio::sync::oneshot::channel::<()>();
-        let reader_loop = move || {
-            let mut reader = reader;
-            // Taken by value so the poll arm can drain it; the wake end exists only on unix.
+        let reader_loop = pty_reader::ReaderLoop {
+            reader,
+            tx: reader_tx,
+            session_id: config.id.clone(),
+            label: "PTY reader",
+            stop_requested: Arc::clone(&reader_stop_requested),
+            pause_requested: Arc::clone(&pause_requested),
+            paused: Arc::clone(&reader_paused),
+            pause_released: Arc::clone(&pause_released),
+            park: Arc::clone(&reader_park),
+            phase: Arc::clone(&reader_phase),
+            in_flight: Arc::clone(&output_in_flight),
+            last_output_at: Arc::clone(&last_output_at),
+            finished: Arc::clone(&reader_finished),
+            finished_notify: Arc::clone(&reader_finished_notify),
+            done_tx: reader_done_tx,
             #[cfg(unix)]
-            let mut reader_wake_read = reader_wake_read;
-            let mut buf = [0u8; 16 * 1024];
-            loop {
-                // A requested stop ends the loop once the pipe has nothing left to deliver. It is a
-                // variable rather than an immediate `break` because one read carries at most one
-                // buffer: the read below keeps draining while bytes remain, and the loop ends on the
-                // read that reports the cancellation with nothing buffered. Breaking here instead
-                // would drop a tail larger than one buffer that the pipe is still holding.
-                let stopping = reader_stop_requested_task.load(Ordering::Acquire);
-                if pause_released_task.load(Ordering::Acquire) { break; }
-                if !stopping && pause_requested_task.load(Ordering::Acquire) {
-                    let mut park = reader_park_task.0.lock();
-                    reader_paused_task.store(true, Ordering::Release);
-                    // Published under the park mutex and announced, so an export waiting on
-                    // `await_reader_parked` observes the park instead of missing a wake that landed
-                    // before it started waiting.
-                    reader_park_task.1.notify_all();
-                    while pause_requested_task.load(Ordering::Acquire)
-                        && !pause_released_task.load(Ordering::Acquire)
-                    {
-                        reader_park_task.1.wait(&mut park);
-                    }
-                    reader_paused_task.store(false, Ordering::Release);
-                    // Released by teardown (`release_paused_reader`), not by a resume: the
-                    // descriptor may already belong to a successor daemon, so never read again. The
-                    // release is its own signal, so it is not mistaken for the reader's own end,
-                    // which is the flag this reader sets when it really returns.
-                    if pause_released_task.load(Ordering::Acquire) {
-                        break;
-                    }
-                }
-
-                reader_phase_task.store(PtyReaderPhase::BeforeRead.as_raw(), Ordering::Release);
-                match reader.read(&mut buf) {
-                    Ok(0) => {
-                        tracing::info!(session_id = %metrics_session_id, "PTY reader ended: EOF");
-                        break;
-                    }
-                    Ok(n) => {
-                        reader_phase_task.store(PtyReaderPhase::AfterRead.as_raw(), Ordering::Release);
-                        record_output_millis(&task_last_output_at);
-                        crate::terminal::metrics::record_pty_read(&metrics_session_id, n);
-                        // Counted before the phase is published: an export that accepts a
-                        // before-send reader must already see this chunk as unpublished.
-                        output_in_flight_task.fetch_add(1, Ordering::AcqRel);
-                        reader_phase_task.store(PtyReaderPhase::BeforeSend.as_raw(), Ordering::Release);
-                        if reader_tx.blocking_send(buf[..n].to_vec()).is_err() {
-                            output_in_flight_task.fetch_sub(1, Ordering::AcqRel);
-                            tracing::info!(session_id = %metrics_session_id, "PTY reader ended: output receiver dropped");
-                            break;
-                        }
-                        reader_phase_task.store(PtyReaderPhase::AfterSend.as_raw(), Ordering::Release);
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
-                        // Re-read the flag instead of the snapshot taken before this read: a stop
-                        // requested DURING the read is precisely what made it return, so the snapshot
-                        // is stale here and trusting it would issue one more read. The drain is
-                        // unaffected - a read that still has buffered bytes returns Ok, not this - and
-                        // a genuine EINTR with no stop still retries. A pause requested during the
-                        // read parks at the top of the next iteration rather than issuing another
-                        // read, which is what keeps it from consuming the successor's output.
-                        if reader_stop_requested_task.load(Ordering::Acquire) {
-                            break;
-                        }
-                        continue;
-                    }
-                    #[cfg(unix)]
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        use std::os::fd::AsRawFd;
-                        // Nothing is buffered, so a requested stop has drained everything there was:
-                        // end here rather than wait for output a held-open slave may never send.
-                        if reader_stop_requested_task.load(Ordering::Acquire) {
-                            break;
-                        }
-                        // The wake end is polled beside the PTY so `request_reader_stop` (and now
-                        // `pause_reader`) can end this wait; the reader drains the byte below, since
-                        // after a pause it goes on living and a byte left in the socket would make
-                        // every later poll return instantly.
-                        // A negative fd (no socketpair) is ignored by poll.
-                        let wake_fd = reader_wake_read.as_ref().map_or(-1, |wake| wake.as_raw_fd());
-                        let mut poll = [libc::pollfd {
-                            fd: reader_poll.as_raw_fd(), events: libc::POLLIN, revents: 0,
-                        }, libc::pollfd {
-                            fd: wake_fd, events: libc::POLLIN, revents: 0,
-                        }];
-                        if unsafe { libc::poll(poll.as_mut_ptr(), 2, -1) } < 0
-                            && std::io::Error::last_os_error().kind()
-                                != std::io::ErrorKind::Interrupted
-                        {
-                            tracing::info!(session_id = %metrics_session_id, error = %std::io::Error::last_os_error(), "PTY reader ended: poll failed");
-                            break;
-                        }
-                        drain_reader_wake(reader_wake_read.as_mut());
-                    }
-                    Err(error) => {
-                        tracing::info!(session_id = %metrics_session_id, %error, "PTY reader ended: read failed");
-                        break;
-                    }
-                }
-            }
-            reader_finished_task.store(true, Ordering::Release);
-            reader_finished_notify_task.notify_waiters();
-            reader_phase_task.store(PtyReaderPhase::Finished.as_raw(), Ordering::Release);
-            let _ = reader_done_tx.send(());
+            poll_fd: reader_poll,
+            #[cfg(unix)]
+            wake: reader_wake_read,
         };
-        if let Err(error) = std::thread::Builder::new()
-            .name("ferryx-pty-reader".into())
-            .spawn(reader_loop)
-        {
+        if let Err(error) = reader_loop.start("ferryx-pty-reader") {
             // The child is already running and no reader will ever drain it, so kill and reap it
             // here: returning the error while merely dropping the handle would leave an
             // untracked pane process behind for the life of the daemon. `child_guard` does exactly
@@ -1471,9 +1351,25 @@ impl PtySession {
     }
 
     pub fn resume_reader(&self) -> bool {
-        let _park = self.reader_park.0.lock();
-        let resumed = self.pause_requested.swap(false, Ordering::AcqRel);
-        self.reader_park.1.notify_all();
+        let resumed = {
+            let _park = self.reader_park.0.lock();
+            let resumed = self.pause_requested.swap(false, Ordering::AcqRel);
+            self.reader_park.1.notify_all();
+            resumed
+        };
+        // A reactor-driven reader parks on its wake socket, not on the condvar, so the resume is
+        // also announced there - after the flag, so the woken reader reads the cleared flag.
+        #[cfg(unix)]
+        if resumed {
+            if let Some(wake) = self.relinquish_wake.as_ref().or(self.reader_wake.as_ref()) {
+                match std::io::Write::write_all(&mut &*wake, &[1]) {
+                    Ok(()) => {}
+                    // A full buffer means a wake is already pending.
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(error) => tracing::warn!(%error, "failed to wake PTY reader for resume"),
+                }
+            }
+        }
         resumed
     }
 
@@ -2589,134 +2485,47 @@ impl PtySession {
             .try_clone_to_owned()
             .expect("duplicate PTY poll descriptor");
 
-        let metrics_session_id = snapshot.session_id.clone();
         let (wake_read, wake_write) = std::os::unix::net::UnixStream::pair()
             .map_err(|error| PtyError::IoError(error.to_string()))?;
         // Non-blocking read end: the reader drains its own wake byte, so a paused-then-resumed or
         // relinquished adopted reader never spins on a socket that stays readable forever.
         let _ = wake_read.set_nonblocking(true);
         let reader_finished = Arc::new(AtomicBool::new(false));
-        let reader_finished_task = Arc::clone(&reader_finished);
         let reader_finished_notify = Arc::new(tokio::sync::Notify::new());
-        let reader_finished_notify_task = Arc::clone(&reader_finished_notify);
         let reader_stop_requested = Arc::new(AtomicBool::new(false));
-        let reader_stop_requested_task = Arc::clone(&reader_stop_requested);
-        let reader_last_output_at = Arc::new(AtomicU64::new(0));
-        let last_output_at = Arc::clone(&reader_last_output_at);
-        let task_last_output_at = Arc::clone(&last_output_at);
+        let last_output_at = Arc::new(AtomicU64::new(0));
         let pause_requested = Arc::new(AtomicBool::new(false));
         let reader_paused = Arc::new(AtomicBool::new(false));
-        let pause_requested_task = Arc::clone(&pause_requested);
-        let reader_paused_task = Arc::clone(&reader_paused);
         let pause_released = Arc::new(AtomicBool::new(false));
-        let pause_released_task = Arc::clone(&pause_released);
         let reader_park = Arc::new((Mutex::new(()), parking_lot::Condvar::new()));
-        let reader_park_task = Arc::clone(&reader_park);
         let reader_phase = Arc::new(AtomicU64::new(PtyReaderPhase::Starting.as_raw()));
-        let reader_phase_task = Arc::clone(&reader_phase);
         let output_in_flight = Arc::new(AtomicU64::new(0));
-        let output_in_flight_task = Arc::clone(&output_in_flight);
 
-        // Dedicated thread, for the same reason the spawned reader has one: an adopted reader also
-        // parks in `read()` for the whole life of the session.
+        // Same driver as a spawned session's reader (`pty_reader`).
         let (reader_done_tx, reader_done_rx) = tokio::sync::oneshot::channel::<()>();
-        let reader_loop = move || {
-            let mut reader = reader;
-            let mut wake_read = wake_read;
-            let mut buf = [0u8; 16 * 1024];
-            loop {
-                // A requested stop ends the loop once the pipe has nothing left to deliver. It is a
-                // variable rather than an immediate `break` because one read carries at most one
-                // buffer: the read below keeps draining while bytes remain, and the loop ends on the
-                // read that reports the cancellation with nothing buffered. Breaking here instead
-                // would drop a tail larger than one buffer that the pipe is still holding.
-                let stopping = reader_stop_requested_task.load(Ordering::Acquire);
-                if pause_released_task.load(Ordering::Acquire) { break; }
-                if !stopping && pause_requested_task.load(Ordering::Acquire) {
-                    let mut park = reader_park_task.0.lock();
-                    reader_paused_task.store(true, Ordering::Release);
-                    // Published under the park mutex and announced, so an export waiting on
-                    // `await_reader_parked` observes the park instead of missing a wake that landed
-                    // before it started waiting.
-                    reader_park_task.1.notify_all();
-                    while pause_requested_task.load(Ordering::Acquire)
-                        && !pause_released_task.load(Ordering::Acquire)
-                    {
-                        reader_park_task.1.wait(&mut park);
-                    }
-                    reader_paused_task.store(false, Ordering::Release);
-                    // Released by teardown (`release_paused_reader`), not by a resume: the
-                    // descriptor may already belong to a successor daemon, so never read again. The
-                    // release is its own signal, so it is not mistaken for the reader's own end,
-                    // which is the flag this reader sets when it really returns.
-                    if pause_released_task.load(Ordering::Acquire) {
-                        break;
-                    }
-                }
-
-                reader_phase_task.store(PtyReaderPhase::BeforeRead.as_raw(), Ordering::Release);
-                match reader.read(&mut buf) {
-                    Ok(0) => {
-                        tracing::info!(session_id = %metrics_session_id, "adopted PTY reader ended: EOF");
-                        break;
-                    }
-                    Ok(n) => {
-                        reader_phase_task.store(PtyReaderPhase::AfterRead.as_raw(), Ordering::Release);
-                        record_output_millis(&task_last_output_at);
-                        crate::terminal::metrics::record_pty_read(&metrics_session_id, n);
-                        // Counted before the phase is published: an export that accepts a
-                        // before-send reader must already see this chunk as unpublished.
-                        output_in_flight_task.fetch_add(1, Ordering::AcqRel);
-                        reader_phase_task.store(PtyReaderPhase::BeforeSend.as_raw(), Ordering::Release);
-                        if reader_tx.blocking_send(buf[..n].to_vec()).is_err() {
-                            output_in_flight_task.fetch_sub(1, Ordering::AcqRel);
-                            tracing::info!(session_id = %metrics_session_id, "adopted PTY reader ended: output receiver dropped");
-                            break;
-                        }
-                        reader_phase_task.store(PtyReaderPhase::AfterSend.as_raw(), Ordering::Release);
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
-                        // Re-read the flag rather than the snapshot taken before this read: a stop
-                        // requested during the read is what made it return. A pause requested
-                        // during the read parks at the top of the next iteration instead of issuing
-                        // another read on the master the successor may already own.
-                        if reader_stop_requested_task.load(Ordering::Acquire) {
-                            break;
-                        }
-                        continue;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        let mut poll = [libc::pollfd {
-                            fd: reader_poll.as_raw_fd(), events: libc::POLLIN, revents: 0,
-                        }, libc::pollfd {
-                            fd: wake_read.as_raw_fd(), events: libc::POLLIN, revents: 0,
-                        }];
-                        if unsafe { libc::poll(poll.as_mut_ptr(), 2, -1) } < 0
-                            && std::io::Error::last_os_error().kind()
-                                != std::io::ErrorKind::Interrupted
-                        {
-                            tracing::info!(session_id = %metrics_session_id, error = %std::io::Error::last_os_error(), "adopted PTY reader ended: poll failed");
-                            break;
-                        }
-                        drain_reader_wake(Some(&mut wake_read));
-                    }
-                    Err(error) => {
-                        tracing::info!(session_id = %metrics_session_id, %error, "adopted PTY reader ended: read failed");
-                        break;
-                    }
-                }
-            }
-            reader_finished_task.store(true, Ordering::Release);
-            reader_finished_notify_task.notify_waiters();
-            reader_phase_task.store(PtyReaderPhase::Finished.as_raw(), Ordering::Release);
-            let _ = reader_done_tx.send(());
-        };
-        std::thread::Builder::new()
-            .name("ferryx-pty-reader-adopted".into())
-            .spawn(reader_loop)
-            .map_err(|error| {
-                PtyError::IoError(format!("Failed to start the adopted PTY reader: {error}"))
-            })?;
+        pty_reader::ReaderLoop {
+            reader,
+            tx: reader_tx,
+            session_id: snapshot.session_id.clone(),
+            label: "adopted PTY reader",
+            stop_requested: Arc::clone(&reader_stop_requested),
+            pause_requested: Arc::clone(&pause_requested),
+            paused: Arc::clone(&reader_paused),
+            pause_released: Arc::clone(&pause_released),
+            park: Arc::clone(&reader_park),
+            phase: Arc::clone(&reader_phase),
+            in_flight: Arc::clone(&output_in_flight),
+            last_output_at: Arc::clone(&last_output_at),
+            finished: Arc::clone(&reader_finished),
+            finished_notify: Arc::clone(&reader_finished_notify),
+            done_tx: reader_done_tx,
+            poll_fd: reader_poll,
+            wake: Some(wake_read),
+        }
+        .start("ferryx-pty-reader-adopted")
+        .map_err(|error| {
+            PtyError::IoError(format!("Failed to start the adopted PTY reader: {error}"))
+        })?;
         let reader_task = reader_done_rx;
 
         let child_handle = snapshot.pid.map(|pid| {

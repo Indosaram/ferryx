@@ -7,7 +7,9 @@
 
 use std::collections::HashMap;
 
-use super::preferences::{DEFAULT_SCROLLBACK_BUDGET_BYTES, MIN_SESSION_HISTORY_BYTES};
+use super::preferences::{
+    DEFAULT_SCROLLBACK_BUDGET_BYTES, MAX_SESSION_HISTORY_BYTES, MIN_SESSION_HISTORY_BYTES,
+};
 use super::scrollback_budget::{max_concurrent_sessions, Eviction, ScrollbackBudget, Trim};
 use super::PtyError;
 
@@ -51,7 +53,9 @@ fn budget_with_sessions(
     min_session_bytes: usize,
     count: usize,
 ) -> (ScrollbackBudget, Vec<String>) {
-    let mut budget = ScrollbackBudget::new_with_floor(budget_bytes, min_session_bytes);
+    // Uncapped, so the eviction-order and aggregate-pressure cases see the plain `budget / live`
+    // shares; the per-session cap has its own case below.
+    let mut budget = ScrollbackBudget::new_with_bounds(budget_bytes, min_session_bytes, usize::MAX);
     let ids: Vec<String> = (0..count).map(|index| format!("s{index}")).collect();
     for id in &ids {
         budget.admit(id).expect("every session is within the admission limit");
@@ -290,6 +294,25 @@ fn a_sole_focused_session_is_trimmed_to_its_own_ceiling() {
     assert_eq!(evictions[0].ceiling_bytes, DEFAULT_SCROLLBACK_BUDGET_BYTES);
     assert_eq!(evictions[0].released_bytes, DEFAULT_SCROLLBACK_BUDGET_BYTES);
     assert_eq!(budget.retained_bytes(&only), DEFAULT_SCROLLBACK_BUDGET_BYTES);
+}
+
+/// (e) The per-session cap holds however few sessions share the budget: a lone session would own
+/// the whole 1.5 GiB by share, and is trimmed to 64 MiB instead.
+#[test]
+fn a_lone_session_is_held_to_the_per_session_cap() {
+    let mut budget = ScrollbackBudget::new(DEFAULT_SCROLLBACK_BUDGET_BYTES);
+    budget.admit("only").expect("admit");
+    budget.note_focus("only");
+    assert_eq!(budget.ceiling_bytes(), MAX_SESSION_HISTORY_BYTES);
+
+    let mut history = SyntheticHistory::default();
+    history.hold("only", 300 * 1024 * 1024);
+    history.account(&mut budget);
+
+    let evictions = history.apply_all(&mut budget);
+    assert_eq!(evictions.len(), 1);
+    assert_eq!(evictions[0].ceiling_bytes, MAX_SESSION_HISTORY_BYTES);
+    assert_eq!(budget.retained_bytes("only"), MAX_SESSION_HISTORY_BYTES);
 }
 
 /// Counters only ever grow, and start at zero: a double-counted or reset counter would make every

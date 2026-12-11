@@ -1025,7 +1025,7 @@ pub(crate) fn marker_output_payload(
 struct OutputObservation {
     session_id: String,
     sequence: u64,
-    bytes: Arc<[u8]>,
+    bytes: bytes::Bytes,
 }
 
 struct QaLivenessState {
@@ -1073,7 +1073,7 @@ pub(crate) fn start(service: TerminalService) {
 
 /// Real output published to the session hub. Non-blocking by construction: the
 /// PTY pump must never wait on the private QA channel.
-pub(crate) fn observe_published_output(session_id: &str, sequence: u64, bytes: Arc<[u8]>) {
+pub(crate) fn observe_published_output(session_id: &str, sequence: u64, bytes: bytes::Bytes) {
     let Some(state) = STATE.get() else {
         return;
     };

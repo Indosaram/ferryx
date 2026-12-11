@@ -252,7 +252,7 @@ async fn machine_worktree_http_contract() {
             let bytes = tokio::time::timeout(Duration::from_secs(5), async {
                 let mut bytes = Vec::new();
                 loop {
-                    bytes.extend(output.recv().await.unwrap());
+                    bytes.extend_from_slice(&output.recv().await.unwrap().bytes);
                     let text = String::from_utf8_lossy(&bytes);
                     if text.contains("A08_OWNER pid=") && text.contains(&format!("cwd={}\r", path.display())) { break bytes; }
                 }

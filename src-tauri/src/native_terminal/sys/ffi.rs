@@ -144,6 +144,7 @@ extern "C" {
         state: *mut GhosttyRenderState,
     ) -> c_int;
     pub fn ghostty_render_state_free(state: GhosttyRenderState);
+    pub fn ghostty_render_state_clean(state: GhosttyRenderState) -> c_int;
     pub fn ghostty_render_state_update(
         state: GhosttyRenderState,
         terminal: GhosttyTerminal,

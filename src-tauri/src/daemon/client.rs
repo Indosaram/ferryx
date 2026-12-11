@@ -977,6 +977,7 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::SupervisorReadV1 { .. } => "supervisorReadV1",
         DaemonRequest::Mail { .. } => "mail",
         DaemonRequest::SubscribeMail => "subscribeMail",
+        DaemonRequest::SubscribeGrid { .. } => "subscribeGrid",
         DaemonRequest::MailImportLegacy { .. } => "mailImportLegacy",
         DaemonRequest::LaneLifecycle { .. } => "laneLifecycle",
         DaemonRequest::SupervisorConverseV1 { .. } => "supervisorConverseV1",
@@ -1363,6 +1364,46 @@ impl ActiveConnection {
         Ok(resp)
     }
 }
+
+/// Forwards one attach stream, decoded in the framing its `AttachOk` acknowledged, until the
+/// daemon closes it, the receiver is dropped, or the session exits.
+fn spawn_attach_stream_reader(
+    mut reader: BufReader<OwnedReadHalf>,
+    write_half: OwnedWriteHalf,
+    session_id: String,
+    binary: bool,
+) -> (mpsc::Receiver<DaemonStreamMessage<'static>>, tokio::task::JoinHandle<()>) {
+    use crate::daemon::protocol::{read_daemon_stream_message, DaemonStreamRead};
+    let (tx, rx) = mpsc::channel(256);
+    let task = tokio::spawn(async move {
+        let _keepalive = write_half;
+        let mut line = String::new();
+        loop {
+            let read = tokio::select! {
+                biased;
+                _ = tx.closed() => break,
+                read = read_daemon_stream_message(&mut reader, binary, &session_id, &mut line) => read,
+            };
+            match read {
+                Ok(DaemonStreamRead::Message(msg)) => {
+                    let is_exit = matches!(msg, DaemonStreamMessage::Exit { .. });
+                    if tx.send(msg).await.is_err() || is_exit {
+                        break;
+                    }
+                }
+                Ok(DaemonStreamRead::Unrecognized) => {}
+                Ok(DaemonStreamRead::End) | Err(_) => break,
+            }
+        }
+    });
+    (rx, task)
+}
+
+/// A daemon grid stream: its frames and the sender for resizes on the same connection.
+pub type GridSubscription = (
+    mpsc::Receiver<crate::remote::protocol::RemoteGridFrame>,
+    mpsc::Sender<(u16, u16)>,
+);
 
 pub struct DaemonAttachment {
     pub session_id: String,
@@ -2309,6 +2350,7 @@ impl DaemonClient {
                 session_id: session_id.into(),
                 after_sequence,
                 control_only,
+                binary_output: true,
             },
             None,
             deadline,
@@ -2329,7 +2371,7 @@ impl DaemonClient {
     fn attachment_from_response(
         session_id: &str,
         attach_resp: DaemonResponse,
-        mut reader: BufReader<OwnedReadHalf>,
+        reader: BufReader<OwnedReadHalf>,
         write_half: OwnedWriteHalf,
     ) -> Result<DaemonAttachment, IpcError> {
         match attach_resp {
@@ -2344,6 +2386,7 @@ impl DaemonClient {
                 pty_rows,
                 history_segments,
                 remote_generation,
+                binary_output,
             } => {
                 if resp_session_id != session_id {
                     return Err(IpcError::new(
@@ -2360,39 +2403,8 @@ impl DaemonClient {
                     })
                     .collect();
 
-                let (tx, rx) = mpsc::channel(256);
-                let task = tokio::spawn(async move {
-                    let _keepalive = write_half;
-                    let mut stream_line = String::new();
-                    loop {
-                        let n = tokio::select! {
-                            biased;
-                            _ = tx.closed() => break,
-                            result = reader.read_line(&mut stream_line) => match result {
-                                Ok(n) => n,
-                                Err(_) => break,
-                            },
-                        };
-                        if n == 0 {
-                            break;
-                        }
-                        if let Ok(msg) =
-                            serde_json::from_str::<DaemonStreamMessage<'static>>(stream_line.trim())
-                        {
-                            let is_exit = matches!(msg, DaemonStreamMessage::Exit { .. });
-                            if tx.send(msg).await.is_err() {
-                                break;
-                            }
-                            if is_exit {
-                                break;
-                            }
-                        }
-                        stream_line.clear();
-                        if stream_line.capacity() > 128 * 1024 {
-                            stream_line.shrink_to(64 * 1024);
-                        }
-                    }
-                });
+                let (rx, task) =
+                    spawn_attach_stream_reader(reader, write_half, resp_session_id.clone(), binary_output);
 
                 Ok(DaemonAttachment {
                     session_id: resp_session_id,
@@ -4639,6 +4651,57 @@ impl DaemonClient {
             .await
     }
 
+    /// Opens a `SubscribeGrid` frame stream and the sender for its resizes. `None`: this daemon
+    /// predates `gridFramesV1`, and nothing but the capability query was sent to it.
+    pub async fn subscribe_grid(
+        &self, session_id: &str, cols: u16, rows: u16,
+    ) -> Result<Option<GridSubscription>, IpcError> {
+        let ActiveConnection { mut reader, mut writer } = self.connect_and_handshake().await?;
+        let mut line = String::new();
+        for request in [DaemonRequest::GetCapabilities, DaemonRequest::SubscribeGrid {
+            session_id: session_id.to_string(), cols, rows,
+        }] {
+            let mut json = serde_json::to_vec(&request).map_err(|e| IpcError::internal(e.to_string()))?;
+            json.push(b'\n');
+            writer.write_all(&json).await.map_err(|e| IpcError::internal(e.to_string()))?;
+            writer.flush().await.map_err(|e| IpcError::internal(e.to_string()))?;
+            line.clear();
+            reader.read_line(&mut line).await.map_err(|e| IpcError::internal(e.to_string()))?;
+            let response: DaemonResponse = serde_json::from_str(line.trim()).map_err(|e| IpcError::internal(e.to_string()))?;
+            match response {
+                DaemonResponse::CapabilitiesOk { capabilities } => {
+                    if !capabilities.iter().any(|c| c == super::protocol::GRID_FRAMES_CAPABILITY) {
+                        return Ok(None);
+                    }
+                }
+                DaemonResponse::SubscribeGridOk => {},
+                other => return Err(IpcError::internal(format!("Grid subscription rejected: {other:?}"))),
+            }
+        }
+        let (tx, rx) = mpsc::channel(8);
+        let (control_tx, mut controls) = mpsc::channel::<(u16, u16)>(8);
+        tokio::spawn(async move {
+            loop {
+                line.clear();
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    control = controls.recv() => {
+                        let Some((cols, rows)) = control else { break; };
+                        let Ok(mut json) = serde_json::to_vec(&super::protocol::GridResize { cols, rows }) else { break; };
+                        json.push(b'\n');
+                        if writer.write_all(&json).await.is_err() || writer.flush().await.is_err() { break; }
+                    }
+                    read = reader.read_line(&mut line) => {
+                        if !matches!(read, Ok(n) if n > 0) { break; }
+                        let Ok(frame) = serde_json::from_str::<crate::remote::protocol::RemoteGridFrame>(line.trim()) else { break; };
+                        if tx.send(frame).await.is_err() { break; }
+                    }
+                }
+            }
+        });
+        Ok(Some((rx, control_tx)))
+    }
+
     /// Subscribes with an optional paired binding. With a binding the daemon streams
     /// from the authenticated remote host rather than scanning `project_path` locally.
     /// Opens the daemon's mail event stream. The receiver ends when the daemon closes it or
@@ -4853,10 +4916,13 @@ impl DaemonClient {
         } = self.connect_and_handshake().await?;
         let mut line = String::new();
 
+        // Binary frames are asked for unconditionally: the daemon switches only when its
+        // `AttachOk` acknowledges them, so an older daemon or a legacy-peer route stays on JSON.
         let attach_req = DaemonRequest::Attach {
             session_id: session_id.to_string(),
             after_sequence,
             control_only,
+            binary_output: true,
         };
         let mut attach_json = serde_json::to_string(&attach_req).map_err(|e| {
             IpcError::new(
@@ -4905,6 +4971,7 @@ impl DaemonClient {
                 pty_rows,
                 history_segments,
                 remote_generation,
+                binary_output,
             } => {
                 let segments = history_segments
                     .into_iter()
@@ -4915,39 +4982,8 @@ impl DaemonClient {
                     })
                     .collect();
 
-                let (tx, rx) = mpsc::channel(256);
-                let task = tokio::spawn(async move {
-                    let _keepalive = write_half;
-                    let mut stream_line = String::new();
-                    loop {
-                        let n = tokio::select! {
-                            biased;
-                            _ = tx.closed() => break,
-                            result = reader.read_line(&mut stream_line) => match result {
-                                Ok(n) => n,
-                                Err(_) => break,
-                            },
-                        };
-                        if n == 0 {
-                            break;
-                        }
-                        if let Ok(msg) =
-                            serde_json::from_str::<DaemonStreamMessage<'static>>(stream_line.trim())
-                        {
-                            let is_exit = matches!(msg, DaemonStreamMessage::Exit { .. });
-                            if tx.send(msg).await.is_err() {
-                                break;
-                            }
-                            if is_exit {
-                                break;
-                            }
-                        }
-                        stream_line.clear();
-                        if stream_line.capacity() > 128 * 1024 {
-                            stream_line.shrink_to(64 * 1024);
-                        }
-                    }
-                });
+                let (rx, task) =
+                    spawn_attach_stream_reader(reader, write_half, resp_session_id.clone(), binary_output);
 
                 Ok(DaemonAttachment {
                     session_id: resp_session_id,
@@ -8846,6 +8882,100 @@ mod tests {
         );
 
         server_task.await.unwrap();
+    }
+
+    /// Todo 18: the client always asks for binary frames and decodes whatever the `AttachOk`
+    /// acknowledged. A daemon that ignores the field (N-1, or a legacy-peer route) answers without
+    /// the acknowledgement and its JSON stream still decodes; an acknowledging daemon's binary
+    /// frames decode even when they arrive in the same read as the answer line.
+    #[tokio::test]
+    async fn attach_decodes_json_without_the_acknowledgement_and_binary_with_it() {
+        use crate::daemon::protocol::encode_daemon_stream_message;
+        let dir = tempdir().unwrap();
+        let socket_path = dir.path().join("binary_attach.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let output = |data: &'static [u8]| DaemonStreamMessage::Output {
+            session_id: "s1".into(),
+            sequence: 2,
+            data: data.into(),
+            metrics_read_unix_micros: None,
+        };
+        let exit = DaemonStreamMessage::Exit { session_id: "s1".into(), exit_code: Some(3), incarnation: None };
+
+        let server_exit = exit.clone();
+        let server_task = tokio::spawn(async move {
+            for acknowledge in [false, true] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                assert!(matches!(
+                    serde_json::from_str::<DaemonRequest>(line.trim()).unwrap(),
+                    DaemonRequest::Handshake { .. }
+                ));
+                write_half
+                    .write_all(
+                        format!(
+                            "{{\"type\":\"handshakeOk\",\"version\":{DAEMON_PROTOCOL_VERSION},\"pid\":1,\"epoch\":1}}\n"
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                line.clear();
+                reader.read_line(&mut line).await.unwrap();
+                assert!(matches!(
+                    serde_json::from_str::<DaemonRequest>(line.trim()).unwrap(),
+                    DaemonRequest::Attach { binary_output: true, .. }
+                ));
+                let mut wire = serde_json::to_vec(&DaemonResponse::AttachOk {
+                    epoch: 1,
+                    session_id: "s1".into(),
+                    start_sequence: None,
+                    end_sequence: None,
+                    gap: None,
+                    history: Bytes::new(),
+                    pty_cols: None,
+                    pty_rows: None,
+                    history_segments: Vec::new(),
+                    remote_generation: None,
+                    binary_output: acknowledge,
+                })
+                .unwrap();
+                wire.push(b'\n');
+                let data: &'static [u8] = if acknowledge { b"binary\n\x00\xff" } else { b"json" };
+                for message in [output(data), server_exit.clone()] {
+                    encode_daemon_stream_message(&message, acknowledge, &mut wire).unwrap();
+                }
+                write_half.write_all(&wire).await.unwrap();
+                // Hold the connection open until the client has read everything.
+                let _ = reader.read_line(&mut line).await;
+            }
+        });
+
+        let client = DaemonClient::new_with_socket(socket_path);
+        for expected in [b"json".as_slice(), b"binary\n\x00\xff".as_slice()] {
+            let mut attachment = client.attach("s1", None).await.expect("attach succeeds");
+            let first = tokio::time::timeout(Duration::from_secs(5), attachment.messages.recv())
+                .await
+                .expect("output within bound")
+                .expect("output frame");
+            assert!(
+                matches!(&first, DaemonStreamMessage::Output { data, sequence: 2, .. } if data.as_ref() == expected),
+                "{first:?}"
+            );
+            let second = tokio::time::timeout(Duration::from_secs(5), attachment.messages.recv())
+                .await
+                .expect("exit within bound")
+                .expect("exit frame");
+            assert_eq!(second, exit);
+            attachment.stream_task.abort();
+        }
+        tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("mock daemon finished")
+            .unwrap();
     }
 
     /// Idle DAG transport teardown: after the consumer drops the receiver and

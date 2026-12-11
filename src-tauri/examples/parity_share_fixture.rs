@@ -86,7 +86,7 @@ impl PtyGuard {
         let output_task = tokio::spawn(async move {
             loop {
                 match receiver.recv().await {
-                    Ok(chunk) => receipt_for_task.lock().unwrap().output.extend_from_slice(&chunk),
+                    Ok(chunk) => receipt_for_task.lock().unwrap().output.extend_from_slice(&chunk.bytes),
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         receipt_for_task.lock().unwrap().observer_lagged = true;
                         break;

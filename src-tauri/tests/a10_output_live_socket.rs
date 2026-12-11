@@ -117,9 +117,9 @@ async fn continuous_pty_overflow_cancels_pending_upgraded_socket_and_reconnects(
                 let marker = tokio::time::timeout(DRAIN_BUDGET, async {
                     loop {
                         match raw.recv().await {
-                            Ok(bytes) => {
-                                raw_bytes += bytes.len();
-                                marker_tail.extend_from_slice(&bytes);
+                            Ok(chunk) => {
+                                raw_bytes += chunk.bytes.len();
+                                marker_tail.extend_from_slice(&chunk.bytes);
                                 let mut offset = 0;
                                 let mut drained = false;
                                 while let Some(pos) = marker_tail[offset..].iter().position(|&b| b == b'A') {

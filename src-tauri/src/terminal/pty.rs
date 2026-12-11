@@ -722,6 +722,11 @@ pub struct PtyManager {
     /// Principal/capability recorded for keeper-owned panes, which have no local `PtySession`.
     #[cfg(unix)]
     keeper_vault_sessions: Arc<Mutex<HashMap<String, (String, String)>>>,
+    /// Output of keeper-owned panes this manager spawned, until the caller's output registration
+    /// takes it ([`Self::take_keeper_output`]). A keeper pane's output carries log offsets and
+    /// in-band seams, which the `Vec<u8>` receiver every spawn returns cannot.
+    #[cfg(unix)]
+    keeper_outputs: Arc<Mutex<HashMap<String, tokio::sync::mpsc::Receiver<crate::daemon::keeper_session::KeeperOutput>>>>,
     /// Single manager-level lifecycle watcher state (spawned lazily on 0->1, exits when empty).
     lifecycle_watcher_running: Arc<std::sync::atomic::AtomicBool>,
     lifecycle_wake: Arc<tokio::sync::Notify>,
@@ -764,6 +769,8 @@ impl PtyManager {
             transfer_owners: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(unix)]
             keeper_vault_sessions: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(unix)]
+            keeper_outputs: Arc::new(Mutex::new(HashMap::new())),
             lifecycle_watcher_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             lifecycle_wake: Arc::new(tokio::sync::Notify::new()),
             #[cfg(test)]
@@ -1223,8 +1230,7 @@ impl PtyManager {
 
         // Reaching here means `cmd` already carries every variable a direct PTY would receive
         // (incarnation, agent endpoint, TERM, locale, PATH), so a keeper spawn runs byte-identical
-        // argv/env/cwd. The receiver it returns has the same shape, which keeps `register_output`
-        // unchanged.
+        // argv/env/cwd. Its output is held for `register_output` (`take_keeper_output`).
         #[cfg(unix)]
         if let Some(keeper) = self.keeper() {
             if keeper.ownership().routes_new_sessions_to_keeper() {
@@ -1263,7 +1269,10 @@ impl PtyManager {
                     epoch = record.epoch,
                     "spawned a keeper-owned session"
                 );
-                return Ok(rx);
+                // The output waits here for the caller's registration (`take_keeper_output`); the
+                // byte receiver returned in its place never carries anything.
+                self.keeper_outputs.lock().insert(session_id, rx);
+                return Ok(tokio::sync::mpsc::channel(1).1);
             }
         }
 
@@ -2253,6 +2262,16 @@ impl PtyManager {
             // give the reader back rather than leaving it parked for a handover that did not happen.
             Err(error) => retain(error),
         }
+    }
+
+    /// The output of a keeper-owned pane this manager spawned, for the task that pumps it into the
+    /// hub. `None` for every other session, whose output is the receiver the spawn returned.
+    #[cfg(unix)]
+    pub(crate) fn take_keeper_output(
+        &self,
+        session_id: &str,
+    ) -> Option<tokio::sync::mpsc::Receiver<crate::daemon::keeper_session::KeeperOutput>> {
+        self.keeper_outputs.lock().remove(session_id)
     }
 
     /// The publish ack of `session_id`'s output channel, for the task that pumps it into the hub.
