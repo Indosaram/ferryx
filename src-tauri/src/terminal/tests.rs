@@ -906,12 +906,12 @@ fn writing_to_an_unknown_session_still_fails_synchronously() {
 }
 
 #[test]
-fn mark_replay_gap_records_the_hole_an_attach_must_see() {
+fn a_published_gap_records_the_hole_an_attach_must_see() {
     let service = TerminalService::default();
     let _output = service.output_hub().register_session("gapgy");
     service.output_hub().publish("gapgy", b"before\r\n".to_vec());
 
-    assert!(service.mark_replay_gap("gapgy"));
+    assert!(service.output_hub().publish_gap("gapgy").is_some());
 
     // A pane that believed it had everything up to sequence 1 is told the history has a hole and
     // where output resumes, rather than being served a seamless-looking splice.
@@ -944,62 +944,52 @@ fn mark_replay_gap_records_the_hole_an_attach_must_see() {
 }
 
 #[test]
-fn mark_replay_gap_reports_nothing_for_a_session_the_hub_never_saw() {
+fn a_gap_is_published_for_no_session_the_hub_never_saw() {
     let service = TerminalService::default();
     assert!(
-        !service.mark_replay_gap("never-registered"),
+        service.output_hub().publish_gap("never-registered").is_none(),
         "an unknown session has no sequence axis to place a gap on"
     );
 }
 
-/// A checkpoint's offset must cover the bytes its state applied. The pair is read under one hub
-/// lock, so no publish can land between them: publishing again moves both, and the state always
-/// contains at least everything the offset claims.
+/// A checkpoint names the absolute keeper log offset its state covers. The pair is read under one
+/// hub lock, so no publish can land between them: publishing again moves both. A position exists only
+/// once logged bytes were applied, and a gap clears it until the next logged chunk.
 #[cfg(unix)]
 #[test]
-fn checkpoint_snapshot_pairs_the_state_with_the_offset_it_covers() {
+fn checkpoint_snapshot_pairs_the_state_with_the_log_offset_it_covers() {
     let service = TerminalService::default();
-    let _output = service.output_hub().register_session("checkpointed");
+    let hub = service.output_hub();
+    let _output = hub.register_session("checkpointed");
 
-    // Nothing published yet: the state covers offset 0, and it is a real state, not `None`.
+    // Nothing logged yet: no log position describes the state, so there is nothing to commit.
+    assert!(service.checkpoint_snapshot("checkpointed").is_none());
+    // Unlogged output (a direct PTY) does not invent one either.
+    hub.publish("checkpointed", b"direct\r\n".to_vec());
+    assert!(service.checkpoint_snapshot("checkpointed").is_none());
+
+    // A chunk read at log offset 40_000 puts the state at the log byte just past it.
+    hub.publish_logged_with_replies("checkpointed", 40_000, b"hello\r\n".to_vec(), None);
     let (bytes, offset) = service
         .checkpoint_snapshot("checkpointed")
-        .expect("a registered session has a checkpoint");
-    assert_eq!(offset, 0, "an empty session covers no bytes");
+        .expect("a checkpoint after logged output");
+    assert_eq!(offset, 40_007, "the offset is the absolute log position, not a hub byte count");
     let snapshot: crate::terminal::output_hub::SessionHubSnapshot =
         serde_json::from_slice(&bytes).expect("the checkpoint deserializes");
-    assert!(snapshot.chunks.is_empty());
+    assert!(snapshot
+        .chunks
+        .iter()
+        .any(|chunk| &chunk.bytes[..] == b"hello\r\n"));
 
-    service
-        .output_hub()
-        .publish("checkpointed", b"hello\r\n".to_vec());
-    let (bytes, offset) = service
+    // A gap leaves the state without a log position until output resumes; the next chunk's offset
+    // (past the dropped bytes) is what the state then covers.
+    assert!(hub.publish_gap("checkpointed").is_some());
+    assert!(service.checkpoint_snapshot("checkpointed").is_none());
+    hub.publish_logged_with_replies("checkpointed", 50_000, b"after".to_vec(), None);
+    let (_bytes, after_gap) = service
         .checkpoint_snapshot("checkpointed")
-        .expect("a checkpoint after output");
-    assert_eq!(offset, 7, "the offset counts published bytes");
-    let snapshot: crate::terminal::output_hub::SessionHubSnapshot =
-        serde_json::from_slice(&bytes).expect("the checkpoint deserializes");
-    let retained: usize = snapshot.chunks.iter().map(|chunk| chunk.bytes.len()).sum();
-    assert_eq!(
-        retained as u64, offset,
-        "the state's bytes are exactly the range the offset claims"
-    );
-
-    // A gap publishes no output bytes, so the offset must not move: committing a checkpoint at a
-    // moved offset would truncate replay past bytes the state never applied. The seam text is in
-    // the state, which is why the assertion is "at least" and not "exactly".
-    assert!(service.mark_replay_gap("checkpointed"));
-    let (bytes, after_gap) = service
-        .checkpoint_snapshot("checkpointed")
-        .expect("a checkpoint after a gap");
-    assert_eq!(after_gap, offset, "a gap publishes no output bytes");
-    let snapshot: crate::terminal::output_hub::SessionHubSnapshot =
-        serde_json::from_slice(&bytes).expect("the checkpoint deserializes");
-    let retained: usize = snapshot.chunks.iter().map(|chunk| chunk.bytes.len()).sum();
-    assert!(
-        retained as u64 >= after_gap,
-        "the state covers at least the bytes the offset claims"
-    );
+        .expect("a checkpoint after the gap");
+    assert_eq!(after_gap, 50_005);
 
     assert!(
         service.checkpoint_snapshot("never-registered").is_none(),

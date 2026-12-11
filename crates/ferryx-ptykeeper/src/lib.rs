@@ -15,6 +15,8 @@
 #[cfg(unix)]
 pub mod budget;
 #[cfg(unix)]
+pub mod bytelog;
+#[cfg(unix)]
 pub mod checkpoint;
 #[cfg(unix)]
 pub mod endpoint;
@@ -22,6 +24,8 @@ pub mod endpoint;
 pub mod epoch;
 #[cfg(unix)]
 pub mod error;
+#[cfg(unix)]
+pub mod handoff;
 #[cfg(unix)]
 pub mod install;
 #[cfg(unix)]
@@ -75,3 +79,14 @@ pub const REPLAY_SESSION_BYTES: usize = 8 * 1024 * 1024;
 /// gated on the daemon side actually reading through the fenced forms, so it is advertised only
 /// because `.omo/evidence/keeper-concurrency/REPLY-daemon-fenced-reads.md` records that audit.
 pub const CAPABILITY_EPOCH_FENCED_CHECKPOINT: &str = "epoch-fenced-checkpoint-v1";
+
+/// Advertised by a keeper that serves `ACQUIRE_PTY` / `RELEASE_PTY`: a daemon may take over reading
+/// a session's PTY into the keeper-owned shared output log ([`handoff`]). A daemon that does not see
+/// it keeps paging output with `REPLAY`.
+pub const CAPABILITY_FD_HANDOFF: &str = "fd-handoff-v1";
+
+/// Advertised by a keeper that accepts `CHECKPOINT_INSTALL` with one descriptor instead of base64
+/// `data`: a shared-memory object whose first `totalBytes` bytes are the checkpoint. The keeper copies
+/// it once instead of parsing and decoding it out of JSON. A daemon that does not see it uploads
+/// base64 chunks as before.
+pub const CAPABILITY_CHECKPOINT_FD: &str = "checkpoint-fd-v1";

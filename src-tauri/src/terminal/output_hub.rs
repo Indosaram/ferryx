@@ -942,6 +942,11 @@ pub struct SessionHub {
     /// late first attach still sees the output (see `end_session`).
     pub(crate) ended: bool,
     pub(crate) published_bytes: u64,
+    /// For a session fed from a keeper's shared output log: the absolute log offset just past the
+    /// last byte this hub applied, so a checkpoint names the log position its state covers. Set by
+    /// [`TerminalOutputHub::publish_logged_with_replies`]; `None` for other sessions, after an import, and
+    /// after a gap until the next logged chunk.
+    pub(crate) log_offset: Option<u64>,
     /// Headless parser fed with every published chunk. `None` only when the parser could not be
     /// created, in which case full attaches fall back to retained replay.
     pub(crate) screen: Option<parking_lot::Mutex<super::screen_mirror::ScreenMirror>>,
@@ -1758,6 +1763,7 @@ impl TerminalOutputHub {
             subscribed: false,
             ended: false,
             published_bytes: 0,
+            log_offset: None,
             screen: super::screen_mirror::ScreenMirror::new(80, 24).map(parking_lot::Mutex::new),
         };
         let hub = Arc::new(RwLock::new(hub));
@@ -1793,6 +1799,8 @@ impl TerminalOutputHub {
         }
         hub.replay_gap = Some(gap.clone());
         hub.history_incomplete = true;
+        // The seam is not a log byte: no log position describes the state until output resumes.
+        hub.log_offset = None;
         let boundary = OutputChunk {
             sequence,
             bytes: Arc::from([]),
@@ -1827,6 +1835,30 @@ impl TerminalOutputHub {
         chunk_bytes: Vec<u8>,
         metrics_read_unix_micros: Option<u64>,
     ) -> Option<(OutputChunk, Vec<Vec<u8>>)> {
+        self.publish_chunk(session_id, chunk_bytes, metrics_read_unix_micros, None)
+    }
+
+    /// [`Self::publish_with_replies`] for a chunk read from a keeper's shared output log at
+    /// absolute offset `log_offset`. The hub records the log position just past it under the same
+    /// lock as the publish, so a checkpoint names the log offset its state covers
+    /// ([`Self::export_session_state_with_log_offset`]).
+    pub fn publish_logged_with_replies(
+        &self,
+        session_id: &str,
+        log_offset: u64,
+        chunk_bytes: Vec<u8>,
+        metrics_read_unix_micros: Option<u64>,
+    ) -> Option<(OutputChunk, Vec<Vec<u8>>)> {
+        self.publish_chunk(session_id, chunk_bytes, metrics_read_unix_micros, Some(log_offset))
+    }
+
+    fn publish_chunk(
+        &self,
+        session_id: &str,
+        chunk_bytes: Vec<u8>,
+        metrics_read_unix_micros: Option<u64>,
+        log_offset: Option<u64>,
+    ) -> Option<(OutputChunk, Vec<Vec<u8>>)> {
         let session_hub = {
             let sessions = self.sessions.read();
             sessions.get(session_id).cloned()
@@ -1849,6 +1881,9 @@ impl TerminalOutputHub {
             .published_bytes
             .checked_add(chunk.bytes.len() as u64)
             .expect("published byte counter overflow");
+        if let Some(offset) = log_offset {
+            hub.log_offset = Some(offset + chunk.bytes.len() as u64);
+        }
 
         hub.machine_senders.retain(|sender| sender.publish(&chunk));
         // Broadcast to sequence subscribers (cheap Arc refcount bump on the payload).
@@ -2219,23 +2254,23 @@ impl TerminalOutputHub {
     }
 
     pub fn export_session_state(&self, session_id: &str) -> Option<SessionHubSnapshot> {
-        let (snapshot, _published_bytes) = self.export_session_state_with_offset(session_id)?;
+        let (snapshot, _log_offset) = self.export_session_state_with_log_offset(session_id)?;
         Some(snapshot)
     }
 
-    /// [`Self::export_session_state`] plus the cumulative published-byte counter, both read under
-    /// the same `SessionHub` lock so the state and the offset are one atomic observation.
+    /// [`Self::export_session_state`] plus the keeper log offset the state covers (see
+    /// [`SessionHub::log_offset`]), both read under the same `SessionHub` lock so the state and the
+    /// offset are one atomic observation.
     ///
-    /// The counter is the number of output bytes this hub has published for the session, not a
-    /// chunk or sequence count. It is never larger than what the snapshot contains: a gap seam adds
-    /// text to the state without moving the counter ([`Self::publish_gap`]), so the state covers at
-    /// least `[0, published_bytes)`. A caller that commits a checkpoint against a larger number
-    /// truncates replay past bytes the state never applied; reading the counter in a second call has
-    /// the same hole, because the hub applies chunks on another thread.
-    pub fn export_session_state_with_offset(
+    /// The offset is the absolute position in the keeper's output log just past the last byte the
+    /// state applied, so a checkpoint committed at it names exactly the log suffix that continues
+    /// the state. Reading it in a second call has the hole this pairing closes: the hub applies
+    /// chunks on another thread, and a larger offset would let the keeper drop bytes the state never
+    /// saw. `None` while no logged chunk has been applied since registration, an import or a gap.
+    pub fn export_session_state_with_log_offset(
         &self,
         session_id: &str,
-    ) -> Option<(SessionHubSnapshot, u64)> {
+    ) -> Option<(SessionHubSnapshot, Option<u64>)> {
         let session_hub = {
             let sessions = self.sessions.read();
             sessions.get(session_id).cloned()
@@ -2243,7 +2278,7 @@ impl TerminalOutputHub {
         let hub = session_hub.read();
         let mut snapshot = hub.export_state();
         snapshot.transport_owner = self.transport_owner(session_id);
-        Some((snapshot, hub.published_bytes))
+        Some((snapshot, hub.log_offset))
     }
 
     pub fn import_session_state(
@@ -2307,6 +2342,7 @@ impl TerminalOutputHub {
             subscribed: false,
             ended: false,
             published_bytes: 0,
+            log_offset: None,
             screen: screen.map(parking_lot::Mutex::new),
         };
 
