@@ -3,7 +3,7 @@
   "scenario": "helper",
   "platform": "win32-x64",
   "gitSha": "229fbc47a391428ced004a1f55359edd3f57aca6",
-  "harnessGitSha": "b7fbbf7b0acd247a8d3abc1ca73187f9b8de3638",
+  "harnessGitSha": "bf3996b610a0e69ea16229f17cfeebcfdfb8c960",
   "params": {
     "sessions": 20,
     "minutes": 10,
@@ -16,7 +16,7 @@
     "bins": {
       "helper": {
         "path": "C:\\Users\\sook\\ferryx-wt\\.target\\debug\\ferryx-remote-helper.exe",
-        "sha256": "4dd5050484c25b2dd5527913ab0f186cb7b08bb4d901cf7b81814b7af3125c75"
+        "sha256": "cbe9461fc7360719a8e8256d64c2aed4e2a23fb3a1081f0a8947a5aca2776a82"
       }
     },
     "helperPtys": 40,
@@ -28,15 +28,15 @@
   },
   "processes": {
     "helper": {
-      "cpuPctAvg": 1.0538,
+      "cpuPctAvg": 0.7956,
       "cpuSecPerMiBOut": null,
       "threadsMax": 57,
-      "footprintMiBP50": 5.77,
-      "footprintMiBMax": 5.89,
-      "wakeupsPerSec": 319.136,
+      "footprintMiBP50": 6.17,
+      "footprintMiBMax": 6.3,
+      "wakeupsPerSec": 148.718,
       "childForks": 0,
       "childSpawnsLongLived": 0,
-      "pid": 12320
+      "pid": 9496
     }
   },
   "tunnelSidecarWrites": null,
@@ -46,9 +46,9 @@
       "samples": 601,
       "cpuObservations": 600,
       "footprintObservations": 600,
-      "wakeupObservations": 587,
-      "forkWatchScans": 38233,
-      "forkWatchMaxGapMs": 47,
+      "wakeupObservations": 585,
+      "forkWatchScans": 107391,
+      "forkWatchMaxGapMs": 14,
       "samplerTimeouts": 1
     }
   },
@@ -58,13 +58,14 @@
   "notes": [
     "teardown: swept 80 descendant process(es) of the spawned roots"
   ],
-  "startedAt": "2026-12-10T13:03:20.056Z",
-  "endedAt": "2026-12-10T13:13:33.136Z",
+  "startedAt": "2026-12-10T23:47:29.816Z",
+  "endedAt": "2026-12-10T23:57:43.011Z",
   "output": {
     "requestedBytes": 0,
     "observedBytes": 0,
     "gaps": 0,
-    "readerErrors": 0
+    "readerErrors": 0,
+    "cursorReports": 40
   },
   "childWatch": {
     "helper": {
@@ -72,9 +73,9 @@
       "longLived": [],
       "byName": {},
       "baselineChildren": 80,
-      "scans": 38233,
-      "maxGapMs": 47,
-      "method": "toolhelp32-snapshot"
+      "scans": 107391,
+      "maxGapMs": 14,
+      "method": "toolhelp32-snapshot-1ms"
     }
   },
   "comparison": null,
