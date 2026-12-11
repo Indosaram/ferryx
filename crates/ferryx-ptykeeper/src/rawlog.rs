@@ -1614,9 +1614,10 @@ mod tests {
         drop(std::hint::black_box(vec![0xABu8; HEADER_LEN + MIN_CAPACITY]));
         let mut log = RawLog::heap(MIN_CAPACITY);
         let with_meta = RecordMeta { read_timestamp: Some(1), ..plain() };
-        let mut slot = log.begin_record(&with_meta, 1024).unwrap();
-        assert!(slot.payload_mut().iter().all(|b| *b == 0));
-        drop(slot);
+        {
+            let mut slot = log.begin_record(&with_meta, 1024).unwrap();
+            assert!(slot.payload_mut().iter().all(|b| *b == 0));
+        }
         // A dropped slot publishes nothing; a smaller-metadata slot at the same offset still
         // starts over zeroed bytes, including the dropped slot's never-written header area.
         let mut slot = log.begin_record(&plain(), MIN_CAPACITY / 2).unwrap();
