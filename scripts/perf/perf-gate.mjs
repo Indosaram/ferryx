@@ -683,7 +683,7 @@ function serveDist(dir) {
  * serializer never writes, so a re-save without it (and with every backend id) proves the GUI
  * restored this workspace.
  */
-export function guiSessionState({ workspaceId, repoRoot, backendIds, daemonEpoch, seed, now, split = false }) {
+export function guiSessionState({ workspaceId, repoRoot, backendIds, daemonEpoch, seed, now, split = false, incarnations = new Map() }) {
   const panes = backendIds.map((backendSessionId, index) => ({ localSessionId: `perf-pane-${index}`, backendSessionId }));
   const tabs = panes.map((pane, index) => ({ id: `perf-tab-${index}`, label: 'shell', sessionId: pane.localSessionId }));
   const terminalSessions = Object.fromEntries(panes.map((pane) => [pane.localSessionId, {
@@ -694,7 +694,9 @@ export function guiSessionState({ workspaceId, repoRoot, backendIds, daemonEpoch
     worktreePath: repoRoot,
     createdAt: now,
     daemonEpoch: String(daemonEpoch),
-    incarnation: null,
+    // Without the live incarnation the GUI restores the pane as "reconnecting" and never admits
+    // its native attach (sessionPersistence.ts), so no pane would ever render.
+    incarnation: incarnations.get(pane.backendSessionId) ?? null,
     processState: 'running',
   }]));
   return {
@@ -1072,6 +1074,7 @@ async function main(argv = process.argv.slice(2)) {
 
   const roles = new Map();
   let sessionIds = [];
+  const sessionIncarnations = new Map();
   let data = null;
   let helper = null;
   let guiSessionFile = null;
@@ -1191,6 +1194,7 @@ async function main(argv = process.argv.slice(2)) {
       for (let index = 0; index < options.sessions; index += 1) {
         sessionIds.push(await spawnSession(data, {
           clientRequestId: `${runId}-spawn-${index}`, workspaceId: WORKSPACE_ID, cwd: layout.project, label: `${index + 1}/${options.sessions}`,
+          incarnations: sessionIncarnations,
         }));
       }
       if (options.guiPrefillLines > 0) {
@@ -1239,6 +1243,7 @@ async function main(argv = process.argv.slice(2)) {
         guiSessionFile = sessionFile;
         writeFileSync(sessionFile, JSON.stringify(guiSessionState({
           workspaceId: WORKSPACE_ID, repoRoot: layout.project, backendIds: sessionIds, daemonEpoch: connected.handshake.epoch, seed, now: Date.now(),
+          incarnations: sessionIncarnations,
           split: options.guiCycleTabs,
         })));
         if (options.guiServeDist) {

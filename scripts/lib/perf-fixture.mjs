@@ -863,12 +863,16 @@ export async function registerWorkspace(data, workspaceId, repoRoot) {
   return reply;
 }
 
-/** One local PTY session through the daemon data socket; resolves to its backend session id. */
-export async function spawnSession(data, { clientRequestId, workspaceId, cwd, cols = 120, rows = 40, label = '' }) {
+/**
+ * One local PTY session through the daemon data socket; resolves to its backend session id and,
+ * given an `incarnations` map, records the session's incarnation there.
+ */
+export async function spawnSession(data, { clientRequestId, workspaceId, cwd, cols = 120, rows = 40, label = '', incarnations = null }) {
   const reply = await data.call({ type: 'spawn', clientRequestId, workspaceId, cwd, cols, rows });
   if (reply?.type !== 'spawnOk') {
     throw new UnverifiedError('DAEMON_WORKLOAD_FAILED', `spawn ${label}: ${JSON.stringify(reply)}`);
   }
+  incarnations?.set(reply.sessionId, reply.session?.incarnation ?? null);
   return reply.sessionId;
 }
 

@@ -152,13 +152,13 @@ describe('windows teardown sweep', () => {
 });
 
 describe('gui seeding', () => {
-  const seeded = guiSessionState({ workspaceId: 'ws', repoRoot: '/r', backendIds: ['b1', 'b2'], daemonEpoch: 7, seed: 'SEED1', now: 1 });
+  const seeded = guiSessionState({ workspaceId: 'ws', repoRoot: '/r', backendIds: ['b1', 'b2'], daemonEpoch: 7, seed: 'SEED1', now: 1, incarnations: new Map([['b1', 'i1']]) });
 
   test('one shell tab per backend session, bound to the daemon epoch', () => {
     const workspace = seeded.workspaces.ws;
     expect(seeded.activeWorkspaceId).toBe('ws');
     expect(workspace.layout.tabs).toHaveLength(2);
-    expect(Object.values(workspace.terminalSessions).map((session) => [session.backendSessionId, session.daemonEpoch])).toEqual([['b1', '7'], ['b2', '7']]);
+    expect(Object.values(workspace.terminalSessions).map((session) => [session.backendSessionId, session.daemonEpoch, session.incarnation])).toEqual([['b1', '7', 'i1'], ['b2', '7', null]]);
     expect(workspace.perfGateSeed).toBe('SEED1');
   });
 
