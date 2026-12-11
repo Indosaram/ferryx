@@ -33,13 +33,23 @@ struct StatBuffers {
 
 impl StatBuffers {
     /// Reads the stat line with one open and normally one read: no size probe first (the
-    /// kernel reports 0 for proc files anyway), and the read stops at the line's newline.
+    /// kernel reports 0 for proc files anyway), and the read stops at the line's newline. The
+    /// leader thread's own stat carries the same pid, comm, parent, group, terminal and start
+    /// time as the process's, without the kernel summing every thread's times for it; the
+    /// process file is the fallback when the leader's entry cannot be opened.
     fn row(&mut self, pid: u32) -> Option<Process> {
         use std::fmt::Write as _;
         use std::io::Read as _;
         self.path.clear();
-        write!(self.path, "/proc/{pid}/stat").ok()?;
-        let mut file = std::fs::File::open(&self.path).ok()?;
+        write!(self.path, "/proc/{pid}/task/{pid}/stat").ok()?;
+        let mut file = match std::fs::File::open(&self.path) {
+            Ok(file) => file,
+            Err(_) => {
+                self.path.clear();
+                write!(self.path, "/proc/{pid}/stat").ok()?;
+                std::fs::File::open(&self.path).ok()?
+            }
+        };
         self.line.clear();
         let mut chunk = [0u8; 1024];
         loop {
