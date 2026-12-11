@@ -194,6 +194,23 @@ becomes new work. The other three checks clear the 0.8 bar. mhc v2026.12.10.4 (p
 advertises `supervisor_work_correct` with its `supervisor_correct_work` tool; `follow_up_corrects`
 has not been measured on it yet.
 
+
+### 2026-12-11 (live `supervisor_eval` rerun, engine mhc v2026.12.10.4)
+
+Same eval binary, models and isolated `HOME` as the run above; only the engine changed, to mhc
+v2026.12.10.4 (sha256 `d88b70ac...` matches `pin.json`), which adds `supervisor_correct_work`
+and advertises `supervisor_work_correct`.
+
+| check | passed | Wilson 95% lower bound |
+| --- | --- | --- |
+| `follow_up_corrects` | 16 / 16 | 0.806 |
+| `silence` | 16 / 16 | 0.806 |
+| `one_line_ack` | 16 / 16 | 0.806 |
+| `no_unbacked_promise` | 16 / 16 | 0.806 |
+
+Reading: the eval exits 0. With a tool that sends `correct`, every follow-up reached the running
+goal as revision 2 instead of a second goal.
+
 ## What is not measured yet
 
 - Lane quiet-reminder counts per day (per-run counter, no timestamp; see above).
