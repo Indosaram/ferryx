@@ -315,6 +315,10 @@ pub struct AskPayload {
     pub options: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<u64>,
+    /// `blocking`, `replaceKey` and `secretRequest`, flattened beside the fields above; each is
+    /// defaulted and left off the wire when unset.
+    #[serde(flatten)]
+    pub hold: AskHold,
 }
 
 /// How `ferryx ask` wants its ask held, sent beside the [`AskPayload`] fields of one `ask` op.
@@ -343,15 +347,31 @@ pub struct AskSecretRequest {
 }
 
 /// The person's answer to one inbox ask. Records the answer; typing it is a separate send.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A secret request is answered only with `sealed_payload` and an empty `answer`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InboxAnswerPayload {
     pub request_id: String,
     pub ask_id: String,
+    #[serde(default)]
     pub answer: String,
     /// The picked option, when the ask offered options.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub option_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_payload: Option<inbox::SealedSecretEnvelope>,
+}
+
+impl std::fmt::Debug for InboxAnswerPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InboxAnswerPayload")
+            .field("request_id", &self.request_id)
+            .field("ask_id", &self.ask_id)
+            .field("answer", &self.answer)
+            .field("option_index", &self.option_index)
+            .field("sealed_payload", &self.sealed_payload.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 /// Withdraws one inbox ask without answering it.
@@ -916,9 +936,8 @@ pub async fn request_daemon(op: AgentControlOp, host_id: Option<String>) -> (Val
     }
 }
 
-/// [`request_daemon`] for an `agentControl` request already rendered to JSON, so a caller can
-/// send fields beside a typed op (`ferryx ask` adds [`AskHold`]). `required` gates it exactly as
-/// the typed path does.
+/// [`request_daemon`] for an `agentControl` request already rendered to JSON. `required` gates it
+/// exactly as the typed path does.
 pub async fn request_daemon_value(request: Value, required: &str) -> (Value, i32) {
     use crate::daemon::protocol::{DaemonRequest, DaemonResponse, DAEMON_PROTOCOL_VERSION};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -1404,6 +1423,7 @@ mod tests {
             question: "Ship it?".into(),
             options: Vec::new(),
             expires_at_ms: None,
+            hold: AskHold::default(),
         };
         assert_eq!(
             serde_json::to_value(&ask).unwrap(),

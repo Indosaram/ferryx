@@ -695,11 +695,12 @@ fn is_push_race(porcelain_line: &str) -> bool {
     porcelain_line.contains("(fetch first)") || porcelain_line.contains("(non-fast-forward)")
 }
 
-/// `-c` overrides carrying the repository's committer identity and signing choice into the
-/// temporary clone, which has no repository config of its own.
+/// `-c` overrides carrying the repository's committer identity and signing setup (whether to
+/// sign, which key, and which signing backend) into the temporary clone, which has no repository
+/// config of its own.
 fn committer_overrides(runner: &Runner<'_>, worktree: &Path) -> Result<Vec<String>, Failure> {
     let mut overrides = Vec::new();
-    for key in ["user.name", "user.email", "commit.gpgsign"] {
+    for key in ["user.name", "user.email", "commit.gpgsign", "user.signingkey", "gpg.format"] {
         let read = runner.git(worktree, &["config", "--get", key])?;
         let value = read.stdout_text().trim().to_string();
         if read.success && !value.is_empty() && !value.chars().any(char::is_control) {

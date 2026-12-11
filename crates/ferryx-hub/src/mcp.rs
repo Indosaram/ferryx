@@ -507,16 +507,33 @@ async fn call_tool(
             // An admitted goal's lane is driven only by the hub's supervisor dispatcher; a
             // legacy drive would launch a second worker.
             refuse_supervisor_owned(context, &key, "the hub dispatcher drives it").await?;
+            let active_lanes = state::local_active_lanes(&context.pool)
+                .await
+                .map_err(|error| error.to_string())?;
+            // Sampling reads /proc and statvfs, so it stays off the async workers. A sample that
+            // cannot be taken admits, the same rule as an unreadable metric inside the guard.
+            let load = match tokio::task::spawn_blocking(move || {
+                crate::lanes::guard::HostLoad::sample(active_lanes)
+            })
+            .await
+            {
+                Ok(load) => load,
+                Err(error) => {
+                    tracing::warn!(%error, "host load sampling failed; admitting with unknown metrics");
+                    crate::lanes::guard::HostLoad {
+                        load: 0.0,
+                        mem_free_pct: 100,
+                        disk_free_gb: u64::MAX,
+                        active_lanes,
+                    }
+                }
+            };
             let runner = LaneRunner {
                 pool: context.pool.clone(),
                 control: Arc::clone(&context.control),
                 launcher: Arc::clone(&context.launcher),
                 judge: crate::judge::Judge::from_config(crate::judge::typesafe_from_env()),
-                load: crate::lanes::guard::HostLoad::sample(
-                    state::local_active_lanes(&context.pool)
-                        .await
-                        .map_err(|error| error.to_string())?,
-                ),
+                load,
                 thresholds: crate::lanes::guard::GuardThresholds::default(),
             };
             let report = runner

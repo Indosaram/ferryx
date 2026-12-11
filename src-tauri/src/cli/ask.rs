@@ -169,18 +169,15 @@ impl AskDaemon for DaemonAsk {
             .map_err(|_| AskFailure::new("IDENTITY_UNAVAILABLE", "this machine's attach key is malformed"))
     }
 
-    async fn ask(&self, payload: AskPayload, hold: AskHold) -> Result<Value, AskFailure> {
+    async fn ask(&self, mut payload: AskPayload, hold: AskHold) -> Result<Value, AskFailure> {
+        payload.hold = hold;
         let request = crate::daemon::protocol::DaemonRequest::AgentControl {
             request: AgentControlOp::Ask(payload),
             host_id: None,
             supervisor_fence: None,
             supervisor_account: None,
         };
-        let mut request = serde_json::to_value(&request).map_err(|error| AskFailure::new("INTERNAL", error.to_string()))?;
-        let hold = serde_json::to_value(&hold).map_err(|error| AskFailure::new("INTERNAL", error.to_string()))?;
-        if let (Some(op), Value::Object(fields)) = (request.get_mut("request").and_then(Value::as_object_mut), hold) {
-            op.extend(fields);
-        }
+        let request = serde_json::to_value(&request).map_err(|error| AskFailure::new("INTERNAL", error.to_string()))?;
         let (reply, code) =
             crate::agent_control::request_daemon_value(request, TeamMachineOp::Ask.capability()).await;
         if code == EXIT_OK {
@@ -231,6 +228,7 @@ fn base_payload(session_id: &str, question: String, options: Vec<String>, timeou
         question,
         options,
         expires_at_ms: Some(now_ms().saturating_add(timeout.as_millis() as u64)),
+        hold: AskHold::default(),
     }
 }
 

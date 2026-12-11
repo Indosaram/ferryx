@@ -7454,6 +7454,8 @@ export const RemoteHostConnection: React.FC<{
             prLane: phonePanel.prLane,
             onStartSession: () => phoneNav.selectTab("worktrees"),
             computerLabel: panelComputerLabel,
+            // The pinned panel host's account machineId (the attach-key pin key), never a sessionRef host id.
+            machineId: panelHostId,
             onRefresh: () =>
               Promise.allSettled([
                 phonePanel.refresh(),

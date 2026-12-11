@@ -1,12 +1,16 @@
 //! Agent reports are hints; only the PTY owner can admit provider metadata.
 use crate::daemon::{
-    protocol::{AgentProviderSession, AgentStateReport, DaemonRequest, DaemonResponse, TerminalStartup},
+    protocol::{
+        AgentProviderSession, AgentStateReport, AgentStateReportLine, DaemonRequest, DaemonResponse,
+        TerminalStartup,
+    },
     session_service::{DaemonSessionService, ProviderSessionClaimKey},
 };
 use crate::remote::companion_state::{CompanionState, CompanionStateStore, FileEditStamp};
 use crate::remote::machine_protocol::{RemoteTerminalTarget, Session};
 use crate::worktree::turn_snapshots::{TurnBoundaryKind, TurnSnapshotRecorder};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 
 /// Most file edits the companion state keeps per session; the oldest stamps fall off first.
@@ -16,16 +20,13 @@ pub(crate) const MAX_SESSION_FILE_EDITS: usize = 500;
 /// and why its guard policy is degraded. All of it is bounded by
 /// [`AgentStateReport::clamp_optional_fields`] before anything is kept.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct AgentReportObservation {
     pub files: Vec<String>,
     pub last_action: Option<String>,
     pub degraded_policy_reason: Option<String>,
 }
 
-// The agent-state ingress (`daemon/server.rs` `admit_agent_state_report`) is the consumer; it still
-// drops these fields, so outside tests nothing calls this yet.
-#[cfg_attr(not(test), allow(dead_code))]
+// The agent-state ingress (`daemon/server.rs` `parse_agent_state_line`) is the consumer.
 impl AgentReportObservation {
     /// The bounded observation one report carries, or `None` when it carries none. Reports from
     /// older reporters have none of these fields.
@@ -51,7 +52,6 @@ impl AgentReportObservation {
 /// Appends one report's edited files to the session's edit history, stamped `now_ms` and
 /// attributed to `attribution_token`, keeping at most [`MAX_SESSION_FILE_EDITS`] per session.
 /// Returns how many stamps were added.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn record_session_file_edits(
     state: &mut CompanionState,
     session_id: &str,
@@ -73,14 +73,13 @@ pub(crate) fn record_session_file_edits(
     files.len()
 }
 
-/// Persists [`record_session_file_edits`] through the companion store on the blocking pool, so
-/// the caller's runtime thread never touches the file. A caller that must not wait spawns this.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Persists [`record_session_file_edits`] into the companion store at `store_path`, attributed to
+/// the session's own attribution token (issued on first use), on the blocking pool so the
+/// caller's runtime thread never touches the file. A caller that must not wait spawns this.
 pub(crate) async fn persist_session_file_edits(
-    store: Arc<CompanionStateStore>,
+    store_path: PathBuf,
     session_id: String,
     observation: &AgentReportObservation,
-    attribution_token: String,
     now_ms: u64,
 ) -> Result<usize, String> {
     if observation.files.is_empty() {
@@ -88,14 +87,51 @@ pub(crate) async fn persist_session_file_edits(
     }
     let files = observation.files.clone();
     crate::ipc::run_blocking(move || {
-        store
-            .update(now_ms, |state| {
-                Ok(record_session_file_edits(state, &session_id, &files, &attribution_token, now_ms))
+        CompanionStateStore::open(store_path)
+            .and_then(|store| {
+                store.update(now_ms, |state| {
+                    let token = crate::attribution::attribution_token_for(state, &session_id, now_ms);
+                    Ok(record_session_file_edits(state, &session_id, &files, &token, now_ms))
+                })
             })
             .map_err(crate::ipc::IpcError::internal)
     })
     .await
     .map_err(|error| error.to_string())
+}
+
+impl DaemonSessionService {
+    /// Keeps what one admitted agent-state line says beyond its activity: the guard decision goes
+    /// to the log without its summary (the summary is the agent's own command text and may carry
+    /// secrets), and the edited files are stamped into the companion store at `store_path` so
+    /// `ferryx why` can attribute commits to the session. Returns how many file stamps were
+    /// added; `None` for `store_path` (no data dir) records no files.
+    pub(crate) async fn record_agent_report_line(
+        line: AgentStateReportLine,
+        store_path: Option<PathBuf>,
+    ) -> Result<usize, String> {
+        let AgentStateReportLine { report, guard_event } = line;
+        let observation = AgentReportObservation::from_report(&report);
+        let session_id = report.session_id;
+        if let Some(event) = guard_event.filter(|event| event.session_id == session_id) {
+            tracing::info!(
+                session_id = %session_id,
+                event_id = %event.event_id,
+                action = ?event.action,
+                rule_id = ?event.rule_id,
+                decided_at_ms = event.decided_at_ms,
+                degraded_policy_reason = ?event.degraded_policy_reason,
+                "Agent guard decision"
+            );
+        }
+        let (Some(observation), Some(store_path)) = (observation, store_path) else {
+            return Ok(0);
+        };
+        if let Some(reason) = observation.degraded_policy_reason.as_deref() {
+            tracing::debug!(session_id = %session_id, reason, "Agent guard runs a degraded policy");
+        }
+        persist_session_file_edits(store_path, session_id, &observation, crate::agent_accounts::now_ms()).await
+    }
 }
 
 /// Removes `transcript_path` before a `MachineSessionMetadata` request is forwarded.
@@ -592,22 +628,42 @@ mod tests {
         use super::{persist_session_file_edits, AgentReportObservation};
         use crate::remote::companion_state::CompanionStateStore;
         let dir = tempfile::tempdir().unwrap();
-        let store = std::sync::Arc::new(
-            CompanionStateStore::open(dir.path().join("team-machine-state.v1.json")).unwrap(),
-        );
+        let path = dir.path().join("team-machine-state.v1.json");
         let observation = AgentReportObservation::from_report(&report_with(
             Some(vec!["src/auth.rs".into()]),
             Some("Edited auth.rs".into()),
             None,
         ))
         .unwrap();
-        let added =
-            persist_session_file_edits(store.clone(), "s".into(), &observation, "token".into(), 7).await.unwrap();
+        let added = persist_session_file_edits(path.clone(), "s".into(), &observation, 7).await.unwrap();
         assert_eq!(added, 1);
-        let stored = store.snapshot().unwrap();
-        assert_eq!(stored.session_file_edits["s"][0].path, "src/auth.rs");
-        assert_eq!(stored.session_file_edits["s"][0].edited_at_ms, 7);
+        let stored = CompanionStateStore::open(path.clone()).unwrap().snapshot().unwrap();
+        let stamp = &stored.session_file_edits["s"][0];
+        assert_eq!((stamp.path.as_str(), stamp.edited_at_ms), ("src/auth.rs", 7));
+        // The stamp names the session's own attribution token, so `ferryx why` can resolve it.
+        assert!(crate::attribution::is_attribution_token(&stamp.attribution_token));
+        assert_eq!(stored.attribution_tokens[&stamp.attribution_token].session_id, "s");
         let empty = AgentReportObservation { last_action: Some("Ran cargo test".into()), ..Default::default() };
-        assert_eq!(persist_session_file_edits(store, "s".into(), &empty, "token".into(), 8).await.unwrap(), 0);
+        assert_eq!(persist_session_file_edits(path, "s".into(), &empty, 8).await.unwrap(), 0);
+    }
+
+    /// What the agent-state ingress hands over once a report's session resolves: the files are
+    /// stamped (de-duplicated) into the companion store, and nothing is written without a store.
+    #[tokio::test]
+    async fn an_ingested_report_line_stamps_its_files_into_the_companion_store() {
+        use crate::remote::companion_state::CompanionStateStore;
+        let line: crate::daemon::protocol::AgentStateReportLine = serde_json::from_str(
+            r#"{"type":"agentState","sessionId":"s","state":"working","files":["a.rs","a.rs","b.rs"],"lastAction":"Edited a.rs","guardEvent":{"eventId":"e","sessionId":"s","action":"deny","summary":"x","decidedAtMs":1}}"#,
+        )
+        .unwrap();
+        assert!(line.guard_event.is_some());
+        assert_eq!(line.report.last_action.as_deref(), Some("Edited a.rs"));
+        assert_eq!(super::DaemonSessionService::record_agent_report_line(line.clone(), None).await, Ok(0));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("team-machine-state.v1.json");
+        assert_eq!(super::DaemonSessionService::record_agent_report_line(line, Some(path.clone())).await, Ok(2));
+        let stored = CompanionStateStore::open(path).unwrap().snapshot().unwrap();
+        let paths: Vec<&str> = stored.session_file_edits["s"].iter().map(|stamp| stamp.path.as_str()).collect();
+        assert_eq!(paths, ["a.rs", "b.rs"]);
     }
 }

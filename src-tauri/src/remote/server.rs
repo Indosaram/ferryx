@@ -232,6 +232,8 @@ struct AuthQuery {
     /// Scoped to this one upgrade attempt: it is never stored, so a plain reconnect
     /// does not inherit the authority and hits `CONTROL_CONFLICT` again.
     takeover: Option<String>,
+    /// `"1"` asks a legacy terminal socket on a local PTY for sequenced input (`inputAckV1`).
+    input_ack: Option<String>,
 }
 
 fn validated_grid_geometry(cols: u16, rows: u16) -> Option<(u16, u16)> {
@@ -2429,6 +2431,7 @@ async fn ws_terminal_handler(
     let requested_geometry = render_grid
         .then(|| requested_grid_geometry(&query))
         .flatten();
+    let input_ack = query.input_ack.as_deref() == Some("1");
 
     let is_session_valid = match state.session_backend.describe_session(&session_id).await {
         Ok(details) if details.running => true,
@@ -2514,9 +2517,12 @@ async fn ws_terminal_handler(
                     device,
                     state: Arc::clone(&state),
                 },
-                render_grid,
-                requested_geometry,
-                Arc::clone(&resized),
+                TerminalSocketOptions {
+                    render_grid,
+                    requested_geometry,
+                    input_ack,
+                    resized: Arc::clone(&resized),
+                },
             ),
         )
         .await;
@@ -3872,16 +3878,30 @@ async fn handle_machine_terminal_socket(
     }
 }
 
+/// How one legacy terminal socket was asked to run.
+struct TerminalSocketOptions {
+    render_grid: bool,
+    requested_geometry: Option<(u16, u16)>,
+    /// Sequenced input (`inputAckV1`): whether the client asked for it (`inputAck=1`) until the
+    /// socket's handshake, and from then on whether the socket advertised it.
+    input_ack: bool,
+    resized: Arc<std::sync::atomic::AtomicBool>,
+}
+
 async fn handle_terminal_socket(
     mut socket: WebSocket,
     session_id: String,
     attachment: SessionAttachment,
     context: GatewaySocketContext,
-    render_grid: bool,
-    requested_geometry: Option<(u16, u16)>,
-    resized: Arc<std::sync::atomic::AtomicBool>,
+    options: TerminalSocketOptions,
 ) {
     let GatewaySocketContext { device, state } = context;
+    let TerminalSocketOptions {
+        render_grid,
+        requested_geometry,
+        input_ack,
+        resized,
+    } = options;
     let recovery_state = Arc::new(parking_lot::RwLock::new(None));
     let mut recovery = match state.session_backend.recovery(&session_id).await {
         Ok(recovery) => recovery,
@@ -3909,6 +3929,23 @@ async fn handle_terminal_socket(
             return;
         }
     }
+    // A local PTY has no recovery generation; a client that asked for sequenced input gets a
+    // `remoteStatus` binding it to the PTY's incarnation instead.
+    let pty_incarnation = if input_ack && !is_ssh {
+        live_pty_incarnation(&state, &session_id)
+    } else {
+        None
+    };
+    let input_ack = pty_incarnation.is_some();
+    if let Some(pty_incarnation) = pty_incarnation {
+        if socket
+            .send(local_input_status_message(&pty_incarnation))
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
     if render_grid {
         handle_terminal_grid_socket(
             socket,
@@ -3917,7 +3954,12 @@ async fn handle_terminal_socket(
             GatewaySocketContext { device, state },
             recovery,
             recovery_state,
-            resized,
+            TerminalSocketOptions {
+                render_grid,
+                requested_geometry,
+                input_ack,
+                resized,
+            },
         )
         .await;
         return;
@@ -3938,6 +3980,8 @@ async fn handle_terminal_socket(
         last_emitted_sequence = snapshot.history_end_sequence;
     }
 
+    // Answers to sequenced `remoteWrite` frames, sent by the writer below.
+    let (input_answer_tx, mut input_answer_rx) = mpsc::channel::<Message>(GRID_OUTBOUND_CAPACITY);
     let session_backend = Arc::clone(&state.session_backend);
     let send_session_id = session_id.clone();
     let send_recovery_state = Arc::clone(&recovery_state);
@@ -3948,6 +3992,10 @@ async fn handle_terminal_socket(
                     let Some(status) = status else { break; };
                     *send_recovery_state.write() = Some(status.clone());
                     if sender.send(recovery_message(status)).await.is_err() { break; }
+                    continue;
+                }
+                Some(answer) = input_answer_rx.recv() => {
+                    if sender.send(answer).await.is_err() { break; }
                     continue;
                 }
                 output = output_rx.recv() => output,
@@ -4064,6 +4112,20 @@ async fn handle_terminal_socket(
                                 continue;
                             }
                         }
+                        if input_ack
+                            && can_control
+                            && matches!(ctrl, ClientControlMessage::RemoteWrite { .. })
+                        {
+                            if let Some(answer) =
+                                local_remote_write(&read_state, &session_id_clone, &ctrl).await
+                            {
+                                if input_answer_tx.send(answer).await.is_err() {
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+                        let ctrl = local_remote_resize(ctrl, input_ack);
                         match ctrl {
                             ClientControlMessage::AcknowledgeAgentOutcome => {
                                 if !can_control {
@@ -4206,6 +4268,208 @@ fn grid_text_message(frame: RemoteGridFrame) -> Message {
     Message::Text(text.into())
 }
 
+/// The `remoteStatus` generation of a local PTY socket with sequenced input on. A local PTY has no
+/// reconnect generation: the client echoes this value on `remoteWrite` / `remoteResize`, and the
+/// PTY incarnation fences its input instead.
+const LOCAL_INPUT_GENERATION: &str = "0";
+
+/// How long one sequenced PTY write may take before its outcome counts as unknown.
+const SEQUENCED_INPUT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The incarnation of the local PTY behind `session_id`: the session backend's answer, else the
+/// gateway's terminal service, which owns the PTYs the daemon's session router serves locally.
+fn live_pty_incarnation(state: &RemoteGatewayState, session_id: &str) -> Option<String> {
+    state.session_backend.pty_incarnation(session_id).or_else(|| {
+        RemoteSessionBackend::pty_incarnation(state.terminal_service.as_ref(), session_id)
+    })
+}
+
+fn server_control_message(control: &crate::remote::protocol::ServerControlMessage) -> Message {
+    Message::Text(
+        serde_json::to_string(control)
+            .expect("server control message serializes")
+            .into(),
+    )
+}
+
+fn input_error_message(code: &str) -> Message {
+    server_control_message(&crate::remote::protocol::ServerControlMessage::Error {
+        message: code.to_owned(),
+    })
+}
+
+/// The `remoteStatus` a local PTY socket sends a client that asked for sequenced input: connected
+/// at [`LOCAL_INPUT_GENERATION`], advertising `inputAckV1` on `pty_incarnation`.
+fn local_input_status_message(pty_incarnation: &str) -> Message {
+    let mut status = serde_json::to_value(
+        crate::remote::protocol::ServerControlMessage::RemoteStatus {
+            state: crate::terminal::remote::RemoteConnectionState::Connected,
+            generation: LOCAL_INPUT_GENERATION.to_owned(),
+        },
+    )
+    .expect("remote status serializes");
+    if let Some(fields) = status.as_object_mut() {
+        fields.insert(
+            "capabilities".into(),
+            serde_json::json!([crate::daemon::protocol::INPUT_ACK_V1]),
+        );
+        fields.insert("ptyIncarnation".into(), pty_incarnation.into());
+    }
+    Message::Text(status.to_string().into())
+}
+
+/// On a socket with sequenced input on, a `remoteResize` at [`LOCAL_INPUT_GENERATION`] is the
+/// client's plain resize of the local PTY.
+fn local_remote_resize(control: ClientControlMessage, input_ack: bool) -> ClientControlMessage {
+    match control {
+        ClientControlMessage::RemoteResize {
+            generation,
+            cols,
+            rows,
+        } if input_ack && generation == LOCAL_INPUT_GENERATION => {
+            ClientControlMessage::Resize { cols, rows }
+        }
+        other => other,
+    }
+}
+
+/// A sequenced write handed to the PTY. Dropped before it is settled (the socket closed mid-write),
+/// it makes the epoch ambiguous, because whether the bytes reached the PTY is unknown.
+struct PendingSequencedWrite<'a> {
+    key: &'a super::input_ack::InputStreamKey,
+    seq: u64,
+    settled: bool,
+}
+
+impl PendingSequencedWrite<'_> {
+    /// Records the write's outcome, `Some(bytes)` written or `None` when it failed or timed out,
+    /// and returns the frame answering it.
+    fn settle(
+        mut self,
+        written: Option<usize>,
+    ) -> Option<crate::remote::protocol::ServerControlMessage> {
+        use super::input_ack::{to_server_control_ack, to_server_control_reset, WriteCompletion};
+        self.settled = true;
+        let mut authority = input_ack_authority().lock();
+        let answer = match written {
+            Some(bytes) => authority
+                .mark_write_committed(self.key, self.seq, bytes)
+                .map(|completion| match completion {
+                    WriteCompletion::Committed(ack) => to_server_control_ack(self.key, ack),
+                    WriteCompletion::Ambiguous(reset) => to_server_control_reset(&reset),
+                }),
+            None => authority
+                .mark_write_ambiguous(self.key, self.seq)
+                .map(|reset| to_server_control_reset(&reset)),
+        };
+        answer
+            .inspect_err(|error| tracing::warn!(%error, "sequenced input outcome was not recorded"))
+            .ok()
+    }
+}
+
+impl Drop for PendingSequencedWrite<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            let _ = input_ack_authority()
+                .lock()
+                .mark_write_ambiguous(self.key, self.seq);
+        }
+    }
+}
+
+/// Writes one `remoteWrite` that arrived on a local PTY socket with sequenced input on and returns
+/// the frame answering it.
+///
+/// A frame without `input_seq` is written exactly as an older client's and answered with nothing.
+/// A sequenced frame is admitted by [`input_ack_authority`] against the live PTY incarnation,
+/// written, and committed (or, on a short write, an error or a timeout, made ambiguous); the answer
+/// is its `inputAck` / `inputReset`, or an `error` naming why the frame was refused.
+async fn local_remote_write(
+    state: &RemoteGatewayState,
+    session_id: &str,
+    control: &ClientControlMessage,
+) -> Option<Message> {
+    use super::input_ack::{InputDecision, RemoteWriteRoute};
+    let (data, sequenced) = match super::input_ack::route_remote_write(control, session_id)? {
+        Err(reason) => return Some(input_error_message(reason.as_str())),
+        Ok(RemoteWriteRoute::Legacy { generation, data }) => {
+            if generation != LOCAL_INPUT_GENERATION {
+                return None;
+            }
+            (data, None)
+        }
+        Ok(RemoteWriteRoute::Sequenced {
+            generation,
+            data,
+            key,
+            seq,
+            payload_sha256,
+        }) => {
+            if generation != LOCAL_INPUT_GENERATION {
+                return Some(input_error_message("STALE_GENERATION"));
+            }
+            let Some(live_incarnation) = live_pty_incarnation(state, session_id) else {
+                return Some(input_error_message("SESSION_NOT_FOUND"));
+            };
+            let decision = {
+                let mut authority = input_ack_authority().lock();
+                let decision = authority.admit(
+                    &key,
+                    seq,
+                    data.as_bytes(),
+                    payload_sha256,
+                    &live_incarnation,
+                );
+                if matches!(decision, InputDecision::Admit { .. }) {
+                    if let Err(error) = authority.mark_write_started(&key, seq) {
+                        tracing::warn!(%error, "sequenced input write could not start");
+                        return None;
+                    }
+                }
+                decision
+            };
+            match decision {
+                InputDecision::Admit { .. } => (data, Some((key, seq))),
+                InputDecision::Reject(reason) => return Some(input_error_message(reason.as_str())),
+                other => return other.to_server_control(&key).map(|c| server_control_message(&c)),
+            }
+        }
+    };
+    agent_control_service::note_raw_write(&state.agent_events, session_id);
+    agent_control_service::note_human_keystrokes_bytes(session_id, data.as_bytes());
+    let answer = match &sequenced {
+        None => {
+            let _ = state
+                .session_backend
+                .write_input(session_id, data.as_bytes())
+                .await;
+            None
+        }
+        Some((key, seq)) => {
+            let pending = PendingSequencedWrite {
+                key,
+                seq: *seq,
+                settled: false,
+            };
+            let written = tokio::time::timeout(
+                SEQUENCED_INPUT_WRITE_TIMEOUT,
+                state.session_backend.write_input(session_id, data.as_bytes()),
+            )
+            .await;
+            let written = matches!(written, Ok(Ok(()))).then_some(data.len());
+            pending
+                .settle(written)
+                .map(|control| server_control_message(&control))
+        }
+    };
+    // A chat submit right behind these keys waits for the pane to read them.
+    reference_chat_runtime()
+        .input
+        .note_raw_input(session_id, reference_input::SystemReferenceClock.now_ms());
+    answer
+}
+
 pub(crate) fn terminal_outcome_message(
     session_id: &str,
     outcome: crate::remote::backend::RemotePairedRecoveryOutcome,
@@ -4275,9 +4539,14 @@ async fn handle_terminal_grid_socket(
     context: GatewaySocketContext,
     mut recovery: Option<RecoveryStream>,
     recovery_state: Arc<parking_lot::RwLock<Option<RemoteRecoveryStatus>>>,
-    resized: Arc<std::sync::atomic::AtomicBool>,
+    options: TerminalSocketOptions,
 ) {
     let GatewaySocketContext { device, state } = context;
+    let TerminalSocketOptions {
+        input_ack,
+        resized,
+        ..
+    } = options;
     let is_ssh = recovery_state.read().is_some();
     if let Ok(Some(outcome)) = state
         .session_backend
@@ -4744,6 +5013,20 @@ async fn handle_terminal_grid_socket(
                                 continue;
                             }
                         }
+                        if input_ack
+                            && can_control
+                            && matches!(ctrl, ClientControlMessage::RemoteWrite { .. })
+                        {
+                            if let Some(answer) =
+                                local_remote_write(&read_state, &session_id_clone, &ctrl).await
+                            {
+                                if !send_bounded_grid_message(&recv_tx, answer).await {
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+                        let ctrl = local_remote_resize(ctrl, input_ack);
                         match ctrl {
                             ClientControlMessage::AcknowledgeAgentOutcome => {
                                 if !can_control {
@@ -5423,8 +5706,13 @@ pub(super) fn authenticate_machine_request(
     if let Ok(device) = DESKTOP_REFERENCE_TRUST.try_with(DeviceInfo::clone) {
         return Ok(device);
     }
-    let token = extract_token(headers)
-        .ok_or_else(|| Box::new(machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED")))?;
+    let Some(token) = extract_token(headers) else {
+        // Without a bearer, only the browser session the gateway middleware verified for this
+        // very request authenticates it.
+        return COOKIE_AUTHENTICATED_DEVICE
+            .try_with(|cookie| cookie.0.clone())
+            .map_err(|_| Box::new(machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED")));
+    };
     state
         .auth_manager
         .validate_token(&token)
@@ -11905,6 +12193,13 @@ pub(crate) fn input_ack_authority(
 static WEB_LOGIN_SERVICE: std::sync::OnceLock<Arc<super::web_login::WebLoginService>> =
     std::sync::OnceLock::new();
 
+/// The web login service whose tickets and cookies this process's gateway honours, once the
+/// gateway has loaded it. A ticket is redeemable only if it was minted here.
+#[cfg(any(test, feature = "desktop"))]
+pub(crate) fn shared_web_login_service() -> Option<Arc<super::web_login::WebLoginService>> {
+    WEB_LOGIN_SERVICE.get().map(Arc::clone)
+}
+
 /// Loads the web login service once from the signing key in the Ferryx data directory, the same
 /// file the desktop's `Open in browser` reads, so a session cookie signed by either process
 /// verifies at the other. The key file is read on a blocking worker.
@@ -13085,6 +13380,18 @@ fn is_reconnect_route(path: &str) -> bool {
     matches!(path, "/api/v1/capabilities" | "/api/v1/socket-ticket")
 }
 
+/// A request the gateway middleware authenticated by the loopback browser session cookie, with
+/// the live device the cookie names. Only [`token_lifetime_middleware`] creates it, after the
+/// strict loopback, `Origin`, CSRF and signature checks; a client cannot supply it.
+#[derive(Clone)]
+pub(crate) struct CookieAuthenticatedDevice(pub(crate) DeviceInfo);
+
+tokio::task_local! {
+    /// Set only by [`token_lifetime_middleware`] around the handler of a cookie-authenticated
+    /// request, so [`authenticate_machine_request`] resolves it to the cookie's device.
+    static COOKIE_AUTHENTICATED_DEVICE: CookieAuthenticatedDevice;
+}
+
 /// Enforces the bearer token's absolute lifetime on every route and rotates it on reconnect.
 ///
 /// An expired token is refused here with the typed `TOKEN_EXPIRED` envelope, before any handler
@@ -13094,22 +13401,28 @@ fn is_reconnect_route(path: &str) -> bool {
 ///
 /// A request without a bearer that carries this listener's browser session cookie is held to the
 /// cookie rules here: a strict loopback peer and `Host`, and for a write or a WebSocket upgrade a
-/// loopback `Origin` plus the session's `X-Ferryx-Csrf` value. A Bearer header always wins.
+/// loopback `Origin` plus the session's `X-Ferryx-Csrf` value. The cookie must name a live device
+/// (a revoked one is refused), which the handler then sees as a [`CookieAuthenticatedDevice`]
+/// request extension and through [`authenticate_machine_request`]. A Bearer header always wins.
 async fn token_lifetime_middleware(
     State(state): State<Arc<RemoteGatewayState>>,
-    request: axum::extract::Request,
+    mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
     let token = extract_token(request.headers());
-    if token.is_none() {
-        if let Err(rejection) = web_session_cookie_check(&state, &request) {
-            let code = match rejection {
-                super::web_login::WebAuthRejection::Unauthorized => "UNAUTHORIZED",
-                super::web_login::WebAuthRejection::Forbidden => "PERMISSION_DENIED",
-            };
-            return machine_error(rejection.status(), code);
-        }
-    }
+    let cookie_device = match token {
+        Some(_) => None,
+        None => match web_session_cookie_device(&state, &request) {
+            Ok(device) => device,
+            Err(rejection) => {
+                let code = match rejection {
+                    super::web_login::WebAuthRejection::Unauthorized => "UNAUTHORIZED",
+                    super::web_login::WebAuthRejection::Forbidden => "PERMISSION_DENIED",
+                };
+                return machine_error(rejection.status(), code);
+            }
+        },
+    };
     if token
         .as_deref()
         .is_some_and(|token| state.auth_manager.token_is_expired(token))
@@ -13117,7 +13430,15 @@ async fn token_lifetime_middleware(
         return machine_error(StatusCode::UNAUTHORIZED, "TOKEN_EXPIRED");
     }
     let rotates = is_reconnect_route(request.uri().path());
-    let mut response = next.run(request).await;
+    let mut response = match cookie_device {
+        Some(device) => {
+            request.extensions_mut().insert(device.clone());
+            COOKIE_AUTHENTICATED_DEVICE
+                .scope(device, next.run(request))
+                .await
+        }
+        None => next.run(request).await,
+    };
     let Some(token) = token.filter(|token| {
         rotates && response.status().is_success() && state.auth_manager.token_near_expiry(token)
     }) else {
@@ -13135,13 +13456,14 @@ async fn token_lifetime_middleware(
     response
 }
 
-/// Checks the loopback browser session cookie of a bearer-less request, when it carries one.
-fn web_session_cookie_check(
+/// Checks the loopback browser session cookie of a bearer-less request, when it carries one, and
+/// returns the live device it names.
+fn web_session_cookie_device(
     state: &RemoteGatewayState,
     request: &axum::extract::Request,
-) -> Result<(), super::web_login::WebAuthRejection> {
+) -> Result<Option<CookieAuthenticatedDevice>, super::web_login::WebAuthRejection> {
     let Some(service) = WEB_LOGIN_SERVICE.get() else {
-        return Ok(());
+        return Ok(None);
     };
     let bound_port = state.config.read().port;
     let cookie_prefix = format!("{}=", super::web_login::session_cookie_name(bound_port));
@@ -13152,7 +13474,7 @@ fn web_session_cookie_check(
         .filter_map(|value| value.to_str().ok())
         .any(|value| value.split(';').any(|pair| pair.trim_start().starts_with(&cookie_prefix)));
     if !carries_cookie {
-        return Ok(());
+        return Ok(None);
     }
     let peer = request
         .extensions()
@@ -13164,9 +13486,21 @@ fn web_session_cookie_check(
         .get(header::UPGRADE)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
-    service
-        .authenticate_request(peer, request.method(), is_ws_upgrade, request.headers(), bound_port)
-        .map(|_| ())
+    let auth = service.authenticate_request(
+        peer,
+        request.method(),
+        is_ws_upgrade,
+        request.headers(),
+        bound_port,
+    )?;
+    match auth {
+        super::web_login::WebRequestAuth::Cookie(claims) => state
+            .auth_manager
+            .live_device(&claims.device_id)
+            .map(|device| Some(CookieAuthenticatedDevice(device)))
+            .ok_or(super::web_login::WebAuthRejection::Unauthorized),
+        super::web_login::WebRequestAuth::Bearer(_) => Ok(None),
+    }
 }
 
 pub static ALLOW_INSECURE_DIRECT: std::sync::atomic::AtomicBool =
@@ -18396,5 +18730,111 @@ mod tests {
 
         fake_relay_server.abort();
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// A browser session cookie authenticates ordinary handlers as its live device: no bearer is
+    /// needed for a read, a write still needs the CSRF header, and revoking the device ends it.
+    #[tokio::test]
+    async fn web_login_cookie_authenticates_handlers_as_its_live_device() {
+        use crate::remote::web_login::{
+            session_cookie_name, web_login_hmac_path, SystemWebLoginClock, WebLoginService,
+            WEB_EXCHANGE_PATH,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        WEB_LOGIN_SERVICE.get_or_init(|| {
+            Arc::new(
+                WebLoginService::load_or_create(
+                    web_login_hmac_path(dir.path()),
+                    Arc::new(SystemWebLoginClock),
+                )
+                .expect("web login key"),
+            )
+        });
+        let service = shared_web_login_service().expect("the gateway's web login service");
+        let state = Arc::new(RemoteGatewayState::new_with_paths(
+            Arc::new(TerminalService::default()),
+            WorkspaceRegistry::new(),
+            Some(dir.path().join("remote-config.json")),
+            Some(dir.path().join("remote-auth.json")),
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        state.config.write().port = addr.port();
+        let router = create_remote_router(Arc::clone(&state));
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let pin = state.auth_manager.create_pairing_code(DevicePermission::Control);
+        let (_token, device) = state
+            .auth_manager
+            .exchange_pairing_code(&pin, "Browser")
+            .unwrap();
+        let minted = service.mint_ticket(&device.id, addr.port()).unwrap();
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        let exchanged = client
+            .post(format!("{base}{WEB_EXCHANGE_PATH}"))
+            .header(reqwest::header::ORIGIN, &base)
+            .json(&serde_json::json!({ "ticket": minted.ticket }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(exchanged.status(), reqwest::StatusCode::OK);
+        let session_prefix = format!("{}=", session_cookie_name(addr.port()));
+        let set_cookie = exchanged
+            .headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .find(|value| value.starts_with(&session_prefix))
+            .expect("port-named session cookie")
+            .to_owned();
+        assert!(set_cookie.contains("HttpOnly"), "session cookie must be HttpOnly");
+        assert!(set_cookie.contains("SameSite=Strict"), "session cookie must be SameSite=Strict");
+        let cookie = set_cookie.split(';').next().unwrap().to_owned();
+        let session: serde_json::Value = exchanged.json().await.unwrap();
+        assert!(session["csrfToken"].as_str().is_some_and(|csrf| !csrf.is_empty()));
+
+        let capabilities = |cookie: &str| {
+            client
+                .get(format!("{base}/api/v1/capabilities"))
+                .header(reqwest::header::COOKIE, cookie)
+                .send()
+        };
+        assert_eq!(
+            capabilities(&cookie).await.unwrap().status(),
+            reqwest::StatusCode::OK,
+            "a cookie-authenticated read needs no bearer"
+        );
+
+        let without_csrf = client
+            .post(format!("{base}/api/v1/socket-ticket"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .header(reqwest::header::ORIGIN, &base)
+            .json(&serde_json::json!({ "target": "/api/v1/events" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(without_csrf.status(), reqwest::StatusCode::FORBIDDEN);
+
+        state.auth_manager.revoke_device(&device.id).unwrap();
+        assert_eq!(
+            capabilities(&cookie).await.unwrap().status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "a revoked device's cookie is refused"
+        );
+
+        server.abort();
     }
 }

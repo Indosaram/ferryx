@@ -13,7 +13,8 @@ use crate::daemon::agent_state::{
 };
 use crate::daemon::protocol::{store_semantics, AgentProviderSessionKey, StoreSemantics};
 use crate::daemon::protocol::{
-    AgentProviderSession, AgentStateReport, DaemonRemoteEvent, DaemonRemoteStatus, DaemonRequest,
+    AgentProviderSession, AgentStateReport, AgentStateReportLine, DaemonRemoteEvent,
+    DaemonRemoteStatus, DaemonRequest,
     DaemonResponse, DaemonStreamMessage, HistorySegmentWire,
     DAEMON_PROTOCOL_VERSION,
 };
@@ -2431,6 +2432,31 @@ fn machine_identity_probe_delay(attempts: u32) -> Option<Duration> {
     }
     let doubled = MACHINE_IDENTITY_PROBE_FLOOR.saturating_mul(1u32 << attempts.min(16));
     Some(doubled.min(MACHINE_IDENTITY_PROBE_CEILING))
+}
+
+/// The report a machine owner validates for one ingress report: the resolved identity, plus the
+/// files, last action and degraded-policy reason of the agent's own report (`observed`), clamped
+/// to their wire bounds. A synthesized report has no `observed` and carries none of them.
+fn machine_report_hint(
+    session_id: &str,
+    state: &str,
+    agent: Option<String>,
+    provider_session: Option<AgentProviderSession>,
+    detail: Option<String>,
+    observed: Option<&AgentStateReport>,
+) -> AgentStateReport {
+    let mut hint = AgentStateReport {
+        session_id: session_id.to_string(),
+        state: state.to_string(),
+        agent,
+        provider_session,
+        detail,
+        files: observed.and_then(|report| report.files.clone()),
+        last_action: observed.and_then(|report| report.last_action.clone()),
+        degraded_policy_reason: observed.and_then(|report| report.degraded_policy_reason.clone()),
+    };
+    hint.clamp_optional_fields();
+    hint
 }
 
 /// The report the observer feeds through admission for a discovered provider session. The state
@@ -5827,12 +5853,18 @@ impl DaemonServer {
         }));
     }
 
-    /// Parses one newline-delimited extension report, rejecting states the UI cannot render.
-    fn parse_agent_state_report(
+    /// Parses one newline-delimited extension report, rejecting states the UI cannot render. The
+    /// whole line travels along so its files, last action and guard decision are not dropped.
+    fn parse_agent_state_line(
         line: &str,
-    ) -> Option<AgentStateIngressReport> {
-        let report = serde_json::from_str::<AgentStateReport>(line.trim()).ok()?;
-        Self::admit_agent_state_report(report)
+    ) -> Option<(AgentStateIngressReport, AgentStateReportLine)> {
+        let line = serde_json::from_str::<AgentStateReportLine>(line.trim()).ok()?;
+        Some((Self::admit_agent_state_report(line.report.clone())?, line))
+    }
+
+    #[cfg(test)]
+    fn parse_agent_state_report(line: &str) -> Option<AgentStateIngressReport> {
+        Self::parse_agent_state_line(line).map(|(report, _)| report)
     }
 
     /// Parses one herdr `pane.report_agent` line from a known herdr-reporting agent.
@@ -6062,6 +6094,7 @@ impl DaemonServer {
                 crate::scoped_contracts::Epoch(self.session_service.epoch),
                 report,
                 previous.origin,
+                None,
             )
             .await
         else {
@@ -6099,12 +6132,16 @@ impl DaemonServer {
     ///
     /// A report is admitted as a machine session only when this daemon owns the session. A local
     /// pane keeps the metadata it reported, and a refused identity never replaces a published one.
+    /// `line` is the agent's whole report (absent for a herdr report, which carries nothing
+    /// more); once the session resolves, its edited files are stamped into the companion state
+    /// off this connection's task and its guard decision is logged.
     async fn ingest_agent_state_report(
         self: &Arc<Self>,
         states: &Arc<AgentStateHub>,
         sessions: &Arc<DaemonSessionService>,
         epoch: crate::scoped_contracts::Epoch,
         report: AgentStateIngressReport,
+        line: Option<AgentStateReportLine>,
     ) {
         let (session_id, hook_state) = (report.0.clone(), report.1.clone());
         if let Some((_, state)) = self
@@ -6113,23 +6150,36 @@ impl DaemonServer {
                 epoch,
                 report,
                 crate::daemon::protocol::AgentStateOrigin::Agent,
+                line.as_ref().map(|line| &line.report),
             )
             .await
         {
             states.publish_canonical(state);
             sessions.record_turn_boundary(&session_id, &hook_state).await;
+            if let Some(line) = line {
+                let store_path = crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key))
+                    .map(|data_dir| crate::attribution::companion_state_path(&data_dir));
+                drop(tokio::spawn(async move {
+                    if let Err(error) = DaemonSessionService::record_agent_report_line(line, store_path).await {
+                        tracing::warn!(%error, "Could not record the agent's file edits");
+                    }
+                }));
+            }
         }
     }
 
     /// Runs one report through ingress identity, machine-owner validation and
     /// `admit_agent_report`, and returns the outcome with the state the hub may publish. `None`
     /// means nothing may be published (the session exited, expired, or its owner is unreachable).
+    /// `observed` is the agent's own report, whose files, last action and degraded-policy reason
+    /// go to the machine owner with the identity.
     async fn resolve_agent_state_report(
         self: &Arc<Self>,
         sessions: &Arc<DaemonSessionService>,
         epoch: crate::scoped_contracts::Epoch,
         report: AgentStateIngressReport,
         origin: crate::daemon::protocol::AgentStateOrigin,
+        observed: Option<&AgentStateReport>,
     ) -> Option<(IngressOutcome, AgentState)> {
         let (session_id, state, agent, reported, detail) = report;
         // Ownership is decided before the ingress runs: the ingress must know whether this pane is
@@ -6173,16 +6223,14 @@ impl DaemonServer {
             .await;
         let outcome = match machine {
             Some(session) => {
-                let hint = AgentStateReport {
-                    session_id: session_id.clone(),
-                    state: state.clone(),
-                    agent: agent.clone(),
-                    provider_session: admitted.clone(),
-                    detail: detail.clone(),
-                    files: None,
-                    last_action: None,
-                    degraded_policy_reason: None,
-                };
+                let hint = machine_report_hint(
+                    &session_id,
+                    &state,
+                    agent.clone(),
+                    admitted.clone(),
+                    detail.clone(),
+                    observed,
+                );
                 match sessions.validate_machine_agent_report(session.target, hint).await {
                     Ok(_) => IngressOutcome::Admitted,
                     // Not machine-owned: this pane's local consumer owns its metadata.
@@ -6256,6 +6304,7 @@ impl DaemonServer {
                 crate::scoped_contracts::Epoch(self.epoch),
                 report,
                 crate::daemon::protocol::AgentStateOrigin::ProcessDiscovered,
+                None,
             )
             .await;
         match resolved {
@@ -6487,11 +6536,11 @@ impl DaemonServer {
                     tracing::debug!(%error, "herdr client left before its reply");
                 }
                 if let Some(report) = Self::parse_herdr_report(&line) {
-                    self.ingest_agent_state_report(&states, &sessions, epoch, report)
+                    self.ingest_agent_state_report(&states, &sessions, epoch, report, None)
                         .await;
                 }
-            } else if let Some(report) = Self::parse_agent_state_report(&line) {
-                self.ingest_agent_state_report(&states, &sessions, epoch, report)
+            } else if let Some((report, line)) = Self::parse_agent_state_line(&line) {
+                self.ingest_agent_state_report(&states, &sessions, epoch, report, Some(line))
                     .await;
             }
             line.clear();
@@ -6588,9 +6637,9 @@ impl DaemonServer {
                                 tracing::debug!(%error, "supervisor report client left before its reply");
                             }
                             crate::hub_runtime::announce_worker_report(&server.remote_state, &outcome);
-                        } else if let Some(report) = Self::parse_agent_state_report(&line) {
+                        } else if let Some((report, line)) = Self::parse_agent_state_line(&line) {
                             server
-                                .ingest_agent_state_report(&states, &sessions, epoch, report)
+                                .ingest_agent_state_report(&states, &sessions, epoch, report, Some(line))
                                 .await;
                         }
                         line.clear();
@@ -16501,6 +16550,44 @@ mod tests {
                 "must reject {rejected:?}"
             );
         }
+    }
+
+    /// The hook's `files`, `lastAction` and `guardEvent` survive ingress parsing, and the last
+    /// action and files reach the machine owner with the identity instead of being dropped.
+    #[test]
+    fn an_agent_state_line_keeps_its_files_last_action_and_guard_event() {
+        let (report, line) = DaemonServer::parse_agent_state_line(
+            r#"{"type":"agentState","sessionId":"s1","state":"working","agent":"claude","files":["src/auth.rs"],"lastAction":"Edited auth.rs","guardEvent":{"eventId":"e-1","sessionId":"s1","action":"ask","summary":"rm -rf target","decidedAtMs":7}}"#,
+        )
+        .expect("a full hook report parses");
+        assert_eq!((report.0.as_str(), report.1.as_str()), ("s1", "working"));
+        assert_eq!(line.report.files, Some(vec!["src/auth.rs".to_string()]));
+        assert_eq!(line.report.last_action.as_deref(), Some("Edited auth.rs"));
+        let event = line.guard_event.as_ref().expect("the guard event decodes");
+        assert_eq!(
+            (event.action, event.decided_at_ms),
+            (crate::daemon::protocol::AgentGuardAction::Ask, 7)
+        );
+
+        let hint = machine_report_hint("s1", "working", Some("claude".into()), None, None, Some(&line.report));
+        assert_eq!(hint.last_action.as_deref(), Some("Edited auth.rs"));
+        assert_eq!(hint.files, line.report.files);
+        let mut long = line.report.clone();
+        long.last_action = Some("x".repeat(900));
+        let clamped = machine_report_hint("s1", "working", None, None, None, Some(&long));
+        assert_eq!(
+            clamped.last_action.map(|text| text.chars().count()),
+            Some(crate::daemon::protocol::AGENT_STATE_REPORT_MAX_TEXT_CHARS)
+        );
+        let synthesized = machine_report_hint("s1", "idle", None, None, None, None);
+        assert_eq!((synthesized.files, synthesized.last_action), (None, None));
+
+        // A guard event this build cannot read never costs the report its activity.
+        let (_, unreadable) = DaemonServer::parse_agent_state_line(
+            r#"{"type":"agentState","sessionId":"s1","state":"idle","guardEvent":{"action":"maybe"}}"#,
+        )
+        .expect("the activity survives");
+        assert_eq!(unreadable.guard_event, None);
     }
 
     #[test]

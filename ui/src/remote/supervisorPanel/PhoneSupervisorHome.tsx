@@ -28,6 +28,7 @@ import {
 } from "../../components/supervisorPanel/controls";
 import { DecisionCard } from "../../components/supervisorPanel/DecisionCard";
 import { LiveDecision } from "../../components/supervisorPanel/LiveDecision";
+import { SecretRequestCard } from "../../components/supervisorPanel/SecretRequestCard";
 import { PrSection } from "../../components/supervisorPanel/PrSection";
 import { DeliveryPill, HeldDraftIndicator, HeldRowList, SnoozedPill } from "../../components/supervisorPanel/Rows";
 import { SetupCard } from "../../components/supervisorPanel/SetupCard";
@@ -38,7 +39,7 @@ import { cn } from "../../lib/cn";
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import { buildAllSessionsList, type SessionFilter, type UnifiedSessionItem } from "../../lib/supervisorPanel/allSessions";
 import type { PrLane } from "../../lib/supervisorPanel/contract";
-import { bandOfGlyph, buildPanelView, needsYouCount, SESSION_TRIAGE_LABELS } from "../../lib/supervisorPanel/model";
+import { bandOfGlyph, buildPanelView, inboxAnswerRequest, needsYouCount, SESSION_TRIAGE_LABELS } from "../../lib/supervisorPanel/model";
 import { buildPrLaneView } from "../../lib/supervisorPanel/prLane";
 import { clockTime } from "../../lib/supervisorPanel/timeFormat";
 import { useSessionTriage, useSnoozeWake, type SessionTriagePort } from "../../lib/supervisorPanel/usePanelAttention";
@@ -49,6 +50,7 @@ import type { VoiceCallPort } from "../../lib/voiceCall";
 import { useFocusedDecision } from "../decisionDeepLink";
 import { PullToRefreshIndicator } from "../home/PullToRefreshIndicator";
 import { useOverlayHistory } from "../home/usePhoneNavigation";
+import type { SealedSecretEnvelope } from "../secretSeal";
 import { pullContentProps, usePullToRefresh } from "../home/usePullToRefresh";
 import { sessionTriageChips, type SessionTriageChips } from "./panelModel";
 import type { PanelState } from "./usePhonePanel";
@@ -76,6 +78,11 @@ export type PhoneSupervisorHomeProps = {
   } | null;
   /** Synced session triage (Done / Snooze / Undo), inbox answers and held-draft clears. */
   readonly triage?: SessionTriagePort | null;
+  /**
+   * The panel host's account machine id. A secret request is sealed to the attach key this device
+   * pinned for it; without it (or without `triage`) no secret request card is drawn.
+   */
+  readonly machineId?: string | null;
   /** A session snooze ended: ask the host for a resync. Defaults to `onRefresh`. */
   readonly onSnoozeWake?: () => void;
 };
@@ -157,6 +164,17 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
   const decisionCount = view?.decisions.length ?? 0;
   const clampedDecisionIdx = decisionCount > 0 ? Math.min(decisionIdx, decisionCount - 1) : 0;
   const activeDecision = view && decisionCount > 0 ? view.decisions[clampedDecisionIdx] : null;
+  const activeSecretMeta =
+    activeDecision?.origin === "inboxSecret"
+      ? rawSnapshot?.decisions.find((escalation) => escalation.prompt.promptId === activeDecision.promptId)?.prompt.secretMeta ?? null
+      : null;
+  const [deniedSecrets, setDeniedSecrets] = useState<ReadonlySet<string>>(() => new Set());
+  /** Sends only the sealed envelope; the plaintext never leaves `SecretRequestCard`. */
+  const shareSecret = async (port: SessionTriagePort, askId: string, envelope: SealedSecretEnvelope) => {
+    const request = inboxAnswerRequest(askId, "", port.newRequestId?.() ?? globalThis.crypto.randomUUID());
+    const result = await port.send({ ...request, body: { ...request.body, sealedPayload: envelope } });
+    if (!result.ok) throw new Error(result.code);
+  };
 
   const waitingSessions = allSessions.filter((s) => s.bucket === "waiting");
   const runningSessions = allSessions.filter((s) => s.bucket === "running");
@@ -411,6 +429,35 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                         if (option) void triage.answerInbox(activeDecision.promptId, option.label, index);
                       }}
                       onOpenTerminal={() => actions.openSession(activeDecision.sessionRef)}
+                    />
+                  ) : activeDecision.origin === "inboxSecret" && props.triage && props.machineId && activeSecretMeta ? (
+                    <LiveDecision
+                      decision={activeDecision}
+                      actions={actions}
+                      touch
+                      renderSecretRequest={() => {
+                        const port = props.triage;
+                        const machineId = props.machineId;
+                        if (!port || !machineId) return null;
+                        if (deniedSecrets.has(activeDecision.promptId)) {
+                          return (
+                            <p role="status" data-testid="secret-request-denied" className="px-1 text-[15px] text-chat-foreground-secondary">
+                              Denied. Nothing was shared.
+                            </p>
+                          );
+                        }
+                        return (
+                          <SecretRequestCard
+                            touch
+                            itemId={activeDecision.promptId}
+                            machineId={machineId}
+                            hostLabel={activeDecision.hostLabel ?? props.computerLabel ?? "your computer"}
+                            secretMeta={activeSecretMeta}
+                            onShare={(envelope) => shareSecret(port, activeDecision.promptId, envelope)}
+                            onDeny={() => setDeniedSecrets((prev) => new Set(prev).add(activeDecision.promptId))}
+                          />
+                        );
+                      }}
                     />
                   ) : (
                     <LiveDecision decision={activeDecision} actions={actions} touch />

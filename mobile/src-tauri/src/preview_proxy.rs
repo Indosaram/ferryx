@@ -811,7 +811,7 @@ async fn forward(
 static REGISTRY: LazyLock<Arc<PreviewRegistry>> = LazyLock::new(Arc::default);
 
 /// `preview_start` arguments, as `ui/src/remote/MobileDevPreviewSheet.tsx` sends them.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreviewStartRequest {
     pub machine_id: String,
@@ -825,6 +825,23 @@ pub struct PreviewStartRequest {
     pub preview_socket_ticket: String,
     #[serde(default)]
     pub direct_ws_url: Option<String>,
+}
+
+impl std::fmt::Debug for PreviewStartRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PreviewStartRequest")
+            .field("machine_id", &self.machine_id)
+            .field("target_host", &self.target_host)
+            .field("target_port", &self.target_port)
+            .field("relay_origin", &self.relay_origin)
+            .field("session_id", &self.session_id)
+            .field("enrollment_epoch", &self.enrollment_epoch)
+            .field("pinned_machine_attach_public_key", &self.pinned_machine_attach_public_key)
+            .field("preview_socket_ticket", &"[REDACTED]")
+            .field("direct_ws_url", &self.direct_ws_url)
+            .finish()
+    }
 }
 
 #[tauri::command]

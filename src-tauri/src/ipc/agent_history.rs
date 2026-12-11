@@ -1,9 +1,14 @@
-use crate::agent_history::history::{History, HistoryError, Message, Page};
+use crate::agent_history::history::{History, HistoryError};
+#[cfg(any(feature = "desktop", test))]
+use crate::agent_history::history::{Message, Page};
+#[cfg(feature = "desktop")]
+use crate::agent_history::history::index::IndexStatus;
 use crate::agent_history::history::index::{
-    HistoryIndex, HistoryRootSet, IndexConfig, IndexedSearchPage, IndexedSearchQuery,
-    IndexStatus, SearchError,
+    HistoryIndex, HistoryRootSet, IndexConfig, IndexedSearchPage, IndexedSearchQuery, SearchError,
 };
-use crate::ipc::{run_blocking, IpcError, IpcErrorCode};
+#[cfg(feature = "desktop")]
+use crate::ipc::run_blocking;
+use crate::ipc::{IpcError, IpcErrorCode};
 use crate::scoped_contracts::CanonicalProvider;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

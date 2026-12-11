@@ -3115,6 +3115,21 @@ impl AgentStateReport {
     }
 }
 
+/// One line on the agent-state socket: an [`AgentStateReport`] plus the hook's guard decision.
+///
+/// `guardEvent` travels on the line rather than on the report because the report is also the
+/// `MachineSessionMetadata` payload, whose fields are pinned by the wire schema fingerprint.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentStateReportLine {
+    #[serde(flatten)]
+    pub report: AgentStateReport,
+    /// The guard decision on the action this report describes, in [`AgentGuardEvent`] shape. A
+    /// shape this build cannot read is dropped rather than failing the whole report.
+    #[serde(default, deserialize_with = "deserialize_lenient_option")]
+    pub guard_event: Option<AgentGuardEvent>,
+}
+
 // Team-machine request/response payloads. They are frozen here as standalone structs; the
 // `DaemonRequest` / `DaemonResponse` arms that carry them land together with their handlers.
 

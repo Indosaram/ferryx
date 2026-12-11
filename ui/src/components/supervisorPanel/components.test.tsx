@@ -13,6 +13,7 @@ import {
   type SessionTriagePort,
 } from '../../lib/supervisorPanel/usePanelAttention';
 
+import { PhoneSupervisorHome } from '../../remote/supervisorPanel/PhoneSupervisorHome';
 import { ActionLog } from './ActionLog';
 import { Composer } from './Composer';
 import { localTimeLabel, PanelSurface } from './PanelSurface';
@@ -462,6 +463,35 @@ describe('inbox ask and guard cards', () => {
   it('hands an inbox secret to the secret request slot', () => {
     render(<DecisionCard {...cardProps()} origin="inboxSecret" renderSecretRequest={() => <div data-testid="secret-slot" />} />);
     expect(screen.getByTestId('secret-slot')).toBeInTheDocument();
+    expect(screen.queryByTestId('decision-card')).toBeNull();
+  });
+
+  it('mounts the secret request card for an inbox secret on the phone when triage is wired', () => {
+    const secret = {
+      ...panelSnapshotFixture.decisions[0],
+      prompt: {
+        promptId: 'secret-1',
+        kind: 'question' as const,
+        question: 'Share GITHUB_TOKEN?',
+        command: null,
+        options: ['Share'],
+        screenRevision: null,
+        origin: 'inboxSecret' as const,
+        blocking: true,
+        secretMeta: { name: 'GITHUB_TOKEN', ephemeralPubkeyB64: 'eph', machineAttachPubkeyB64: 'attach' },
+      },
+    };
+    render(
+      <PhoneSupervisorHome
+        state={{ kind: 'ready', snapshot: { ...panelSnapshotFixture, decisions: [secret] } }}
+        now={secret.createdAtMs}
+        actions={{ openSession: vi.fn() } as never}
+        onRefresh={vi.fn()}
+        triage={{ send: vi.fn(async () => ({ ok: true }) as const) }}
+        machineId="mach-1"
+      />,
+    );
+    expect(screen.getByTestId('secret-request-name')).toHaveTextContent('GITHUB_TOKEN');
     expect(screen.queryByTestId('decision-card')).toBeNull();
   });
 

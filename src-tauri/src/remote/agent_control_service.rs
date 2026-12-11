@@ -1151,7 +1151,10 @@ async fn dispatch_with_runtime(
             )
             .await
         }
-        AgentControlOp::Ask(payload) => team_ask(state, payload).await,
+        AgentControlOp::Ask(mut payload) => {
+            let hold = std::mem::take(&mut payload.hold);
+            team_ask(state, payload, hold).await
+        }
         AgentControlOp::InboxAnswer(payload) => team_inbox_answer(state, payload).await,
         AgentControlOp::InboxCancel(payload) => team_inbox_cancel(state, payload).await,
         AgentControlOp::Triage(payload) => team_triage(state, payload).await,
@@ -1808,82 +1811,247 @@ async fn team_blocking<T: Send + 'static>(
     crate::ipc::run_blocking(move || Ok(work())).await.map_err(team_store_error)?
 }
 
-/// An agent asks the person a question. Allowed while the agent-control switch is off (A7): it
-/// types nothing into any pane, and is how an agent reaches the person at all.
+/// How long a blocking ask is held when the caller names no expiry: `ferryx ask`'s default.
+const ASK_HOLD_DEFAULT: std::time::Duration = std::time::Duration::from_secs(600);
+/// The longest a blocking ask is held: `ferryx ask`'s own `--timeout` ceiling.
+const ASK_HOLD_MAX: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Armed while a blocking ask holds its caller. The caller going away drops the held future and
+/// with it this guard, which marks the caller detached: an unanswered secret request expires and
+/// is never mailed, and a question falls back to the pane's idle mailbox.
+struct AskCallerGuard {
+    team: Option<Arc<TeamMachine>>,
+    item_id: String,
+}
+
+impl AskCallerGuard {
+    /// The answer reached the held caller; nothing is left to detach.
+    fn disarm(mut self) {
+        self.team = None;
+    }
+}
+
+impl Drop for AskCallerGuard {
+    fn drop(&mut self) {
+        let Some(team) = self.team.take() else {
+            return;
+        };
+        let item_id = std::mem::take(&mut self.item_id);
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(async move { detach_ask_caller(&team, &item_id).await });
+            }
+            Err(_) => tracing::warn!(%item_id, "a held ask lost its caller outside a runtime; it stays open"),
+        }
+    }
+}
+
+/// Records that the caller held on `item_id` is gone. A question that is (or becomes) answered is
+/// then mail for its pane; a secret request is expired by the inbox and never reaches the queue.
+async fn detach_ask_caller(team: &TeamMachine, item_id: &str) {
+    use crate::agent_control::inbox::InboxKind;
+    let inbox = team.inbox.clone();
+    let id = item_id.to_owned();
+    let now = reference_input::SystemReferenceClock.now_ms();
+    let detached = team_blocking(move || {
+        inbox.mark_caller_detached(&id, now).map_err(inbox_scope_error)?;
+        Ok(matches!(inbox.get(&id).map_err(inbox_scope_error)?.kind, InboxKind::Question))
+    })
+    .await;
+    match detached {
+        Ok(true) => {
+            if let Err(error) = team.worker.mail(item_id).await {
+                tracing::warn!(%item_id, %error, "a detached ask's answer was not mailed");
+            }
+        }
+        Ok(false) => {}
+        Err(error) => tracing::warn!(%item_id, error = %error.message, "a detached ask caller was not recorded"),
+    }
+    team.refresh_asks().await;
+}
+
+/// An agent asks the person a question, or for one named secret. Allowed while the agent-control
+/// switch is off (A7): it types nothing into any pane, and is how an agent reaches the person at
+/// all.
+///
+/// A non-blocking question replies with its open item at once. A blocking ask (every secret
+/// request) holds the caller until the ask settles and replies with the answer: the text for a
+/// question, the `sealedPayload` ciphertext for a secret, which is never mailed nor logged.
 async fn team_ask(
     state: &Arc<RemoteGatewayState>,
     payload: crate::agent_control::AskPayload,
+    hold: crate::agent_control::AskHold,
 ) -> Result<serde_json::Value, ScopeError> {
-    use crate::agent_control::inbox::{InboxKind, OpenAskRequest};
+    use crate::agent_control::inbox::{DeliveryChannel, InboxKind, OpenAskRequest};
     let now = reference_input::SystemReferenceClock.now_ms();
     if payload.expires_at_ms.is_some_and(|expires| expires <= now) {
         return Err(reference_chat_scope(ScopeErrorCode::InvalidRequest, "the ask already expired"));
+    }
+    if hold.secret_request.is_some() && !hold.blocking {
+        return Err(reference_chat_scope(
+            ScopeErrorCode::InvalidRequest,
+            "a secret request always waits for its answer; --no-wait is refused",
+        ));
     }
     live(state, &payload.session_id).await?;
     let team = team_machine(state).await?;
     let inbox = team.inbox.clone();
     let session_id = payload.session_id.clone();
+    let timeout = payload
+        .expires_at_ms
+        .map_or(ASK_HOLD_DEFAULT, |expires| std::time::Duration::from_millis(expires.saturating_sub(now)))
+        .min(ASK_HOLD_MAX);
+    let kind = match hold.secret_request {
+        Some(secret) => InboxKind::SecretRequest {
+            secret_name: secret.secret_name,
+            ephemeral_pubkey_b64: secret.ephemeral_pubkey_b64,
+            machine_attach_pubkey_b64: secret.machine_attach_pubkey_b64,
+        },
+        None => InboxKind::Question,
+    };
+    let secret = matches!(kind, InboxKind::SecretRequest { .. });
     let request = OpenAskRequest {
         request_id: payload.request_id,
         session_id: payload.session_id,
-        kind: InboxKind::Question,
+        kind,
         question: payload.question,
         options: payload.options,
-        blocking: false,
-        replace_key: None,
+        blocking: hold.blocking,
+        replace_key: hold.replace_key,
     };
     let item = team_blocking(move || inbox.open_ask(request, now).map_err(inbox_scope_error)).await?;
     team.refresh_asks().await;
     publish_supervisor_changed(state, serde_json::json!({ "sessionId": session_id }));
-    Ok(serde_json::json!({
-        "inbox": {
-            "itemId": item.item_id,
-            "sessionId": item.session_id,
-            "status": "open",
-            "repeatCount": item.repeat_count,
+    if !hold.blocking {
+        return Ok(serde_json::json!({
+            "inbox": {
+                "itemId": item.item_id,
+                "sessionId": item.session_id,
+                "status": "open",
+                "repeatCount": item.repeat_count,
+            }
+        }));
+    }
+
+    // Every exit before the delivery channel is ours (an error, a timeout, the caller dropping this
+    // future) leaves the guard armed, so the caller is marked detached.
+    let guard = AskCallerGuard { team: Some(Arc::clone(&team)), item_id: item.item_id.clone() };
+    let (_hold_open, cancel) = tokio::sync::oneshot::channel();
+    let record = team.inbox.await_answer(&item.item_id, cancel, timeout).await.map_err(inbox_scope_error)?;
+    let channel = if secret { DeliveryChannel::SecretCliOnly } else { DeliveryChannel::BlockingCliStdout };
+    let inbox = team.inbox.clone();
+    let item_id = item.item_id.clone();
+    team_blocking(move || inbox.claim_delivery_channel(&item_id, channel).map_err(inbox_scope_error)).await?;
+    guard.disarm();
+    team.refresh_asks().await;
+    publish_supervisor_changed(state, serde_json::json!({ "sessionId": session_id }));
+
+    let mut settled = serde_json::json!({
+        "itemId": item.item_id,
+        "sessionId": item.session_id,
+        "status": "answered",
+        "repeatCount": item.repeat_count,
+    });
+    if secret {
+        let sealed = record.sealed_payload.ok_or_else(|| {
+            reference_chat_scope(ScopeErrorCode::InvalidRequest, "the secret answer carries no sealed envelope")
+        })?;
+        settled["sealedPayload"] = serde_json::to_value(&sealed).map_err(team_store_error)?;
+    } else {
+        let answer = record.answer.ok_or_else(|| {
+            reference_chat_scope(ScopeErrorCode::InvalidRequest, "the answer carries no text")
+        })?;
+        if let Some(index) = item.options.iter().position(|option| *option == answer) {
+            settled["selectedOption"] = serde_json::json!(index);
         }
-    }))
+        settled["answer"] = serde_json::json!(answer);
+    }
+    Ok(serde_json::json!({ "inbox": settled }))
 }
 
-/// The person answers one ask. A caller still blocked on it is woken by the inbox; otherwise
-/// (a non-blocking ask, or a caller that went away) the answer is mailed to the pane once.
+/// The person answers one ask: in plain text for a question, or with a sealed envelope only for
+/// a secret request ([`record_inbox_answer`]). Supplying both is refused.
 async fn team_inbox_answer(
     state: &Arc<RemoteGatewayState>,
     payload: crate::agent_control::InboxAnswerPayload,
 ) -> Result<serde_json::Value, ScopeError> {
-    use crate::agent_control::inbox::{AnswerPayload, Claim};
+    use crate::agent_control::inbox::{AnswerPayload, InboxKind};
+    if payload.sealed_payload.is_some() && (!payload.answer.is_empty() || payload.option_index.is_some()) {
+        return Err(reference_chat_scope(
+            ScopeErrorCode::InvalidRequest,
+            "a sealed answer carries no plaintext answer or option",
+        ));
+    }
     let team = team_machine(state).await?;
     let inbox = team.inbox.clone();
     let ask_id = payload.ask_id.clone();
     let item = team_blocking(move || inbox.get(&ask_id).map_err(inbox_scope_error)).await?;
+    if let Some(sealed) = payload.sealed_payload {
+        return record_inbox_answer(
+            state,
+            &team,
+            item,
+            payload.request_id,
+            AnswerPayload { answer: None, sealed_payload: Some(sealed) },
+        )
+        .await;
+    }
+    if !matches!(item.kind, InboxKind::Question) {
+        return Err(reference_chat_scope(
+            ScopeErrorCode::InvalidRequest,
+            "a secret request is answered only with a sealed envelope, never plaintext",
+        ));
+    }
     let answer = match payload.option_index {
         Some(index) => item.options.get(index as usize).cloned().ok_or_else(|| {
             reference_chat_scope(ScopeErrorCode::InvalidRequest, "the ask has no such option")
         })?,
         None => payload.answer,
     };
+    record_inbox_answer(
+        state,
+        &team,
+        item,
+        payload.request_id,
+        AnswerPayload { answer: Some(answer), sealed_payload: None },
+    )
+    .await
+}
+
+/// Records the person's answer to `item`; a caller still held on it is woken by the inbox. The
+/// inbox validates a secret answer (a well-formed envelope bound to this item, no plaintext). A
+/// question nobody is held on any more is mailed to its pane once; a secret answer only ever
+/// reaches the held `ferryx ask` and never enters the send queue.
+async fn record_inbox_answer(
+    state: &Arc<RemoteGatewayState>,
+    team: &Arc<TeamMachine>,
+    item: crate::agent_control::inbox::InboxItem,
+    request_id: String,
+    answer: crate::agent_control::inbox::AnswerPayload,
+) -> Result<serde_json::Value, ScopeError> {
+    use crate::agent_control::inbox::{Claim, InboxKind};
     let now = reference_input::SystemReferenceClock.now_ms();
     let inbox = team.inbox.clone();
-    let ask_id = payload.ask_id.clone();
-    let request_id = payload.request_id;
-    let claim = team_blocking(move || {
-        inbox
-            .answer_ask(&ask_id, &request_id, AnswerPayload { answer: Some(answer), sealed_payload: None }, now)
-            .map_err(inbox_scope_error)
-    })
-    .await?;
+    let ask_id = item.item_id.clone();
+    let claim = team_blocking(move || inbox.answer_ask(&ask_id, &request_id, answer, now).map_err(inbox_scope_error))
+        .await?;
     match claim {
         Claim::Won(_) | Claim::Replayed(_) => {}
         Claim::AlreadyAnswered | Claim::InFlight => {
             return Err(reference_chat_scope(ScopeErrorCode::RequestConflict, "the ask was already answered"));
         }
     }
-    let mailed = team.worker.mail(&payload.ask_id).await.map_err(queue_scope_error)?;
+    let delivery = match item.kind {
+        InboxKind::Question => {
+            team.worker.mail(&item.item_id).await.map_err(queue_scope_error)?.map(|row| row.status.canonical())
+        }
+        InboxKind::SecretRequest { .. } => None,
+    };
     team.refresh_asks().await;
     publish_supervisor_changed(state, serde_json::json!({ "sessionId": item.session_id }));
     Ok(serde_json::json!({
-        "inbox": { "itemId": payload.ask_id, "sessionId": item.session_id, "status": "answered" },
-        "delivery": mailed.map(|row| row.status.canonical()),
+        "inbox": { "itemId": item.item_id, "sessionId": item.session_id, "status": "answered" },
+        "delivery": delivery,
     }))
 }
 
@@ -4675,6 +4843,7 @@ mod tests {
             question: "Ship it?".into(),
             options: Vec::new(),
             expires_at_ms: None,
+            hold: Default::default(),
         });
         let send = AgentControlOp::ScheduledSend(ScheduledSendPayload {
             request_id: "send-1".into(),
@@ -5366,6 +5535,7 @@ mod tests {
             question: "Ship it?".into(),
             options: vec!["yes".into(), "no".into()],
             expires_at_ms: None,
+            hold: Default::default(),
         }))
         .await
         .expect("the ask opens");
@@ -5378,6 +5548,7 @@ mod tests {
             ask_id: item_id.clone(),
             answer: String::new(),
             option_index: Some(0),
+            sealed_payload: None,
         }))
         .await
         .expect("the answer is recorded");
@@ -5387,6 +5558,146 @@ mod tests {
         let row = team.worker.store().get(&format!("inbox-mail:{item_id}")).expect("read").expect("one mail row");
         assert!(row.text.ends_with(&format!("({item_id}): yes")), "{}", row.text);
         assert!(backend.writes.lock().expect("writes").is_empty(), "a pane never read idle is not typed into");
+    }
+
+    /// The inbox item id `request_id` opens (the inbox derives it from the request id).
+    fn inbox_item_id(request_id: &str) -> String {
+        use sha2::{Digest, Sha256};
+        format!("inbox-v1:{:x}", Sha256::digest(request_id.as_bytes()))
+    }
+
+    /// Waits for the inbox signal of one item: its ask was opened (or otherwise changed).
+    async fn inbox_changed(changes: &mut tokio::sync::watch::Receiver<()>) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), changes.changed())
+            .await
+            .expect("the inbox item changes in time")
+            .expect("the inbox signal stays open");
+    }
+
+    fn ask_payload(request_id: &str, session_id: &str, options: &[&str]) -> crate::agent_control::AskPayload {
+        crate::agent_control::AskPayload {
+            request_id: request_id.into(),
+            session_id: session_id.into(),
+            question: "Deploy now?".into(),
+            options: options.iter().map(|option| option.to_string()).collect(),
+            expires_at_ms: None,
+            hold: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn team_ask_blocking_question_holds_and_returns_answer_and_honors_replace_key() {
+        use crate::agent_control::{AskHold, InboxAnswerPayload};
+        let session_id = "team-ask-held";
+        let (backend, state, _dir) = team_pane(session_id);
+        let team = team_machine(&state).await.expect("the team machine");
+        let (first_id, second_id) = (inbox_item_id("ask-held-1"), inbox_item_id("ask-held-2"));
+        let mut first_changes = team.inbox.subscribe(&first_id);
+        let mut second_changes = team.inbox.subscribe(&second_id);
+        let held = |request_id: &str| {
+            let state = Arc::clone(&state);
+            let payload = ask_payload(request_id, session_id, &["yes", "no"]);
+            let hold = AskHold { blocking: true, replace_key: Some("deploy".into()), secret_request: None };
+            tokio::spawn(async move { team_ask(&state, payload, hold).await })
+        };
+
+        let first = held("ask-held-1");
+        inbox_changed(&mut first_changes).await;
+        let second = held("ask-held-2");
+        inbox_changed(&mut second_changes).await;
+        let replaced = first.await.expect("the first ask task").expect_err("a replaced ask releases its caller");
+        assert_eq!(replaced.code, ScopeErrorCode::RequestConflict, "{}", replaced.message);
+        assert!(replaced.message.contains(&second_id), "the caller learns which ask replaced it: {}", replaced.message);
+
+        let answered = handle(&state, AgentControlOp::InboxAnswer(InboxAnswerPayload {
+            request_id: "answer-held".into(),
+            ask_id: second_id.clone(),
+            answer: String::new(),
+            option_index: Some(1),
+            sealed_payload: None,
+        }))
+        .await
+        .expect("the answer is recorded");
+        assert!(answered["delivery"].is_null(), "a held caller gets the answer, not the mailbox: {answered}");
+
+        let reply = second.await.expect("the second ask task").expect("the held ask returns its answer");
+        assert_eq!(reply["inbox"]["itemId"], second_id.as_str(), "{reply}");
+        assert_eq!(reply["inbox"]["status"], "answered", "{reply}");
+        assert_eq!(reply["inbox"]["answer"], "no", "{reply}");
+        assert_eq!(reply["inbox"]["selectedOption"], 1, "{reply}");
+        assert!(team.worker.store().get(&format!("inbox-mail:{second_id}")).expect("read").is_none());
+        assert!(backend.writes.lock().expect("writes").is_empty(), "an ask types nothing into the pane");
+    }
+
+    #[tokio::test]
+    async fn team_ask_blocking_secret_request_returns_sealed_envelope_and_refuses_no_wait() {
+        use crate::agent_control::inbox::{AnswerPayload, SealedSecretEnvelope};
+        use crate::agent_control::secret_seal::{self, RecipientKey};
+        use crate::agent_control::{AskHold, AskSecretRequest, InboxAnswerPayload};
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        const MACHINE: [u8; 32] = [7; 32];
+        let session_id = "team-ask-secret";
+        let (backend, state, _dir) = team_pane(session_id);
+        let team = team_machine(&state).await.expect("the team machine");
+        let key = RecipientKey::generate();
+        let secret_hold = |blocking: bool| AskHold {
+            blocking,
+            replace_key: None,
+            secret_request: Some(AskSecretRequest {
+                secret_name: "GITHUB_TOKEN".into(),
+                ephemeral_pubkey_b64: key.public_b64(),
+                machine_attach_pubkey_b64: STANDARD.encode(MACHINE),
+            }),
+        };
+
+        let refused = team_ask(&state, ask_payload("ask-secret-no-wait", session_id, &[]), secret_hold(false))
+            .await
+            .expect_err("a secret request that would not wait is refused");
+        assert_eq!(refused.code, ScopeErrorCode::InvalidRequest, "{}", refused.message);
+
+        let item_id = inbox_item_id("ask-secret-1");
+        let mut changes = team.inbox.subscribe(&item_id);
+        let held = {
+            let state = Arc::clone(&state);
+            let hold = secret_hold(true);
+            tokio::spawn(async move { team_ask(&state, ask_payload("ask-secret-1", session_id, &[]), hold).await })
+        };
+        inbox_changed(&mut changes).await;
+
+        let plaintext = handle(&state, AgentControlOp::InboxAnswer(InboxAnswerPayload {
+            request_id: "answer-plain".into(),
+            ask_id: item_id.clone(),
+            answer: "hunter2".into(),
+            option_index: None,
+            sealed_payload: None,
+        }))
+        .await
+        .expect_err("plaintext never answers a secret request");
+        assert_eq!(plaintext.code, ScopeErrorCode::InvalidRequest, "{}", plaintext.message);
+
+        let sealed = secret_seal::seal(&MACHINE, &item_id, "GITHUB_TOKEN", &key.public_bytes(), b"s3cr3t").expect("seal");
+        let item = {
+            let inbox = team.inbox.clone();
+            let id = item_id.clone();
+            team_blocking(move || inbox.get(&id).map_err(inbox_scope_error)).await.expect("the open item")
+        };
+        let answer = AnswerPayload { answer: None, sealed_payload: Some(sealed.clone()) };
+        let answered = record_inbox_answer(&state, &team, item, "answer-sealed".into(), answer)
+            .await
+            .expect("the sealed answer is recorded");
+        assert!(answered["delivery"].is_null(), "a secret answer is never mail: {answered}");
+
+        let reply = held.await.expect("the ask task").expect("the held ask returns the sealed envelope");
+        assert_eq!(reply["inbox"]["status"], "answered", "{reply}");
+        assert!(reply["inbox"].get("answer").is_none(), "no plaintext field: {reply}");
+        assert!(!reply.to_string().contains("s3cr3t"), "the reply carries only ciphertext");
+        let envelope: SealedSecretEnvelope =
+            serde_json::from_value(reply["inbox"]["sealedPayload"].clone()).expect("a sealed envelope");
+        assert!(envelope == sealed, "the responder's envelope is returned unchanged");
+        let opened = secret_seal::open(&envelope, &MACHINE, &item_id, "GITHUB_TOKEN", &key).expect("it opens");
+        assert_eq!(opened.as_slice(), b"s3cr3t");
+        assert!(team.worker.store().get(&format!("inbox-mail:{item_id}")).expect("read").is_none());
+        assert!(backend.writes.lock().expect("writes").is_empty(), "a secret ask types nothing into the pane");
     }
 
     #[tokio::test]
