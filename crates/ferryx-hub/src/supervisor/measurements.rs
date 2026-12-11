@@ -177,7 +177,7 @@ pub async fn rollup_day(pool: &SqlitePool, day: &str) -> Result<DailyMeasurement
 
     let owners: (i64, i64) = sqlx::query_as(
         "SELECT COUNT(*), COALESCE(SUM(CASE WHEN answered_at IS NOT NULL
-                    AND (julianday(answered_at) - julianday(admitted_at)) * 86_400_000 <= 60_000
+                    AND (julianday(answered_at) - julianday(admitted_at)) * 86400000 <= 60000
                     THEN 1 ELSE 0 END), 0)
          FROM owner_answer_obligations
          WHERE substr(admitted_at, 1, 10) = ?",
