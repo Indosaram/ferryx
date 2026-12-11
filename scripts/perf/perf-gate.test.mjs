@@ -18,7 +18,7 @@ import {
 } from '../lib/perf-fixture.mjs';
 import {
   defaultBin,
-  forgetStoredProjects,
+  seedPerfGateStorage,
   shownOutputLine,
   guiPanesHeld,
   guiRestoreProven,
@@ -185,14 +185,16 @@ describe('gui seeding', () => {
 });
 
 describe('gui frontend seeding', () => {
-  test('the served index drops stored project lists before the app script runs', () => {
-    const html = forgetStoredProjects('<html><head><script type="module" src="/app.js"></script></head></html>');
+  test('the served index drops stored project lists and tips before the app script runs', () => {
+    const html = seedPerfGateStorage('<html><head><script type="module" src="/app.js"></script></head></html>');
     const removal = html.indexOf('localStorage.removeItem');
     expect(removal).toBeGreaterThan(html.indexOf('<head>'));
     expect(removal).toBeLessThan(html.indexOf('/app.js'));
     for (const key of ['ferryx.projects', 'ferryx.active-project', 'rorca.projects', 'orca.active-project']) {
       expect(html).toContain(JSON.stringify(key));
     }
+    expect(html).toContain('featureTipsEnabled:false');
+    expect(html.indexOf('featureTipsEnabled')).toBeLessThan(html.indexOf('/app.js'));
   });
 
   test('shown output lines are fixed-width, so the first and last line each match once', () => {

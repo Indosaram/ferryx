@@ -701,14 +701,20 @@ async function settleHelperPty(connection, token, target, timeoutMs = 30_000) {
 
 /**
  * WKWebView keeps the devUrl origin's localStorage per user, not per HOME, so on macOS a debug GUI
- * inherits the project list any earlier debug run stored there, and a stored list wins over the
- * seeded session_state.json (App.tsx mergeRecoveredProjectBootstrap). Dropping the stored projects
- * (and their pre-rename keys) makes the GUI restore the seeded workspace, as it does on a fresh
- * Linux/Windows profile.
+ * inherits what any earlier debug run stored there. Two of those break the scenario: a stored
+ * project list wins over the seeded session_state.json (App.tsx mergeRecoveredProjectBootstrap),
+ * and a feature tip dialog that native panes yield to hides every pane. The served index drops the
+ * stored projects (and their pre-rename keys) and turns feature tips off, as a fresh profile that
+ * never schedules a tip would behave.
  */
-export function forgetStoredProjects(html) {
+export function seedPerfGateStorage(html) {
   const keys = ['projects', 'active-project'].flatMap((key) => ['ferryx', 'rorca', 'orca'].map((prefix) => `${prefix}.${key}`));
-  const script = `<script>try{for(const k of ${JSON.stringify(keys)})localStorage.removeItem(k)}catch(e){}</script>`;
+  const settings = 'ferryx.settings.general';
+  const script = '<script>try{'
+    + `for(const k of ${JSON.stringify(keys)})localStorage.removeItem(k);`
+    + `let g={};try{g=JSON.parse(localStorage.getItem(${JSON.stringify(settings)})||'{}')||{}}catch(e){}`
+    + `localStorage.setItem(${JSON.stringify(settings)},JSON.stringify({...g,featureTipsEnabled:false}))`
+    + '}catch(e){}</script>';
   const head = html.indexOf('<head>');
   return head === -1 ? script + html : html.slice(0, head + 6) + script + html.slice(head + 6);
 }
@@ -721,7 +727,7 @@ export function forgetStoredProjects(html) {
 function serveDist(dir) {
   const root = path.resolve(dir);
   const index = path.join(root, 'index.html');
-  const seededIndex = forgetStoredProjects(seedFirstRunState(readFileSync(index, 'utf8')));
+  const seededIndex = seedPerfGateStorage(seedFirstRunState(readFileSync(index, 'utf8')));
   return Bun.serve({
     hostname: '127.0.0.1',
     port: 5173,
@@ -827,36 +833,32 @@ export function shownOutputLine(n) {
 }
 
 /**
- * Makes one pane print `lines` numbered lines and resolves once the daemon has streamed the end
- * marker, so the output went through the pane while it was the shown tab. The marker is printed
- * by printf from a format, so the echoed command line never contains it.
+ * Makes one pane print `lines` numbered lines and resolves once the daemon's replay history of
+ * that pane holds the end marker, so the output went through the pane while it was the shown tab.
+ * The marker is printed by printf from a format, so the echoed command line never contains it.
  */
 async function printWhileShown({ endpoint, pid, data, sessionId, lines, timeoutMs = 120_000 }) {
   const marker = `PERFGATE_SHOWN_DONE_${sessionId.slice(0, 8)}`;
+  const format = shownOutputLine(0).replace(/0+ /, '%07g ');
+  const command = `seq -f '${format}' 1 ${lines}; printf 'PERFGATE_SHOWN_%s_%s\\n' DONE ${sessionId.slice(0, 8)}\r`;
+  const reply = await data.call({ type: 'write', sessionId, data: Buffer.from(command).toString('base64') });
+  if (reply?.type !== 'writeOk') throw new UnverifiedError('OUTPUT_WRITE_FAILED', `write ${sessionId}: ${JSON.stringify(reply).slice(0, 200)}`);
+  const deadline = Date.now() + timeoutMs;
   let tail = '';
-  let seen;
-  const done = new Promise((resolve) => { seen = resolve; });
-  const subscriber = await connectJsonLines(endpoint, 15_000, 30_000, (frame) => {
-    if (frame.type !== 'output' || (frame.sessionId !== undefined && frame.sessionId !== sessionId)) return;
-    tail = (tail + Buffer.from(frame.data ?? '', 'base64').toString('latin1')).slice(-256);
-    if (tail.includes(marker)) seen();
-  });
-  let timer = null;
-  try {
-    await handshakeWith(subscriber, pid);
-    const attached = await subscriber.call({ type: 'attach', sessionId, afterSequence: 0 });
-    if (attached?.type !== 'attachOk') throw new UnverifiedError('OUTPUT_SUBSCRIBE_FAILED', `attach ${sessionId}: ${JSON.stringify(attached).slice(0, 300)}`);
-    const format = shownOutputLine(0).replace(/0+ /, '%07g ');
-    const command = `seq -f '${format}' 1 ${lines}; printf 'PERFGATE_SHOWN_%s_%s\\n' DONE ${sessionId.slice(0, 8)}\r`;
-    const reply = await data.call({ type: 'write', sessionId, data: Buffer.from(command).toString('base64') });
-    if (reply?.type !== 'writeOk') throw new UnverifiedError('OUTPUT_WRITE_FAILED', `write ${sessionId}: ${JSON.stringify(reply).slice(0, 200)}`);
-    await Promise.race([done, new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new UnverifiedError('SHOWN_OUTPUT_UNSEEN', `${sessionId} did not print ${lines} lines within ${timeoutMs} ms`)), timeoutMs);
-    })]);
-  } finally {
-    clearTimeout(timer);
-    subscriber.close();
+  while (Date.now() < deadline) {
+    const reader = await connectJsonLines(endpoint, 15_000, 30_000);
+    try {
+      await handshakeWith(reader, pid);
+      const attached = await reader.call({ type: 'attach', sessionId, afterSequence: 0 });
+      if (attached?.type !== 'attachOk') throw new UnverifiedError('OUTPUT_SUBSCRIBE_FAILED', `attach ${sessionId}: ${JSON.stringify(attached).slice(0, 300)}`);
+      tail = Buffer.from(attached.history ?? '', 'base64').toString('latin1').slice(-4096);
+    } finally {
+      reader.close();
+    }
+    if (tail.includes(marker)) return;
+    await sleep(500);
   }
+  throw new UnverifiedError('SHOWN_OUTPUT_UNSEEN', `${sessionId} did not print ${lines} lines within ${timeoutMs} ms; history ends ${JSON.stringify(tail.slice(-300))}`);
 }
 
 /** True once the GUI has re-saved the seeded workspace: marker gone, every backend id present. */
