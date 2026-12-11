@@ -7,7 +7,7 @@ use crate::ssh::tunnel::{TunnelHostIdentity, TunnelSpec, TunnelView};
 use crate::terminal::output_hub::ReplayGap;
 use crate::terminal::TerminalSignal;
 use crate::worktree::WorktreeIdentity;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::path::PathBuf;
@@ -2754,7 +2754,7 @@ pub enum DaemonStreamMessage<'a> {
         session_id: Cow<'a, str>,
         sequence: u64,
         #[serde(with = "base64_serde")]
-        data: Cow<'a, [u8]>,
+        data: Bytes,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         metrics_read_unix_micros: Option<u64>,
     },
@@ -3030,9 +3030,11 @@ pub const BINARY_STREAM_HEADER_BYTES: usize = 20;
 pub const BINARY_STREAM_KIND_OUTPUT: u8 = 1;
 pub const BINARY_STREAM_KIND_JSON: u8 = 2;
 const BINARY_STREAM_FLAG_READ_MICROS: u8 = 1 << 0;
-/// Payload bytes reserved up front for one frame; a longer payload grows as it arrives, so a
-/// corrupt length cannot allocate gigabytes before a single byte is read.
-const BINARY_STREAM_PREALLOC_LIMIT: usize = 1024 * 1024;
+/// Spare room the binary reader keeps for the next socket read. Frames are split off this shared
+/// buffer without a copy, so one allocation serves every frame that fits in it, and a corrupt
+/// length grows the buffer only as fast as bytes actually arrive.
+const BINARY_STREAM_READ_CHUNK: usize = 64 * 1024;
+const BINARY_STREAM_MIN_SPARE: usize = 4 * 1024;
 
 fn push_binary_stream_header(buf: &mut Vec<u8>, kind: u8, flags: u8, sequence: u64, len: u32) {
     buf.push(kind);
@@ -3118,14 +3120,14 @@ fn parse_binary_stream_header(header: &[u8; BINARY_STREAM_HEADER_BYTES]) -> Bina
 fn binary_stream_message(
     header: &BinaryStreamHeader,
     read_micros: Option<u64>,
-    payload: Vec<u8>,
+    payload: Bytes,
     session_id: &str,
 ) -> DaemonStreamRead {
     match header.kind {
         BINARY_STREAM_KIND_OUTPUT => DaemonStreamRead::Message(DaemonStreamMessage::Output {
             session_id: Cow::Owned(session_id.to_owned()),
             sequence: header.sequence,
-            data: Cow::Owned(payload),
+            data: payload,
             metrics_read_unix_micros: read_micros,
         }),
         BINARY_STREAM_KIND_JSON => serde_json::from_slice(&payload)
@@ -3134,71 +3136,74 @@ fn binary_stream_message(
     }
 }
 
-/// Decodes the binary frame at the start of `frame` for the stream of `session_id` (an output
-/// frame names no session: an attach stream carries exactly one). Returns the read and the bytes
-/// it consumed, or `None` while the frame is incomplete.
-pub fn decode_binary_stream_frame(frame: &[u8], session_id: &str) -> Option<(DaemonStreamRead, usize)> {
-    let header: &[u8; BINARY_STREAM_HEADER_BYTES] = frame.get(..BINARY_STREAM_HEADER_BYTES)?.try_into().ok()?;
+/// Decodes the binary frame at the start of `frames` for the stream of `session_id` (an output
+/// frame names no session: an attach stream carries exactly one) and removes it from `frames`.
+/// The output payload is split off `frames` without a copy. Returns `None` while the frame is
+/// incomplete, leaving `frames` untouched.
+pub fn decode_binary_stream_frame(frames: &mut BytesMut, session_id: &str) -> Option<DaemonStreamRead> {
+    let header: &[u8; BINARY_STREAM_HEADER_BYTES] =
+        frames.get(..BINARY_STREAM_HEADER_BYTES)?.try_into().ok()?;
     let header = parse_binary_stream_header(header);
-    let mut offset = BINARY_STREAM_HEADER_BYTES;
-    let read_micros = if header.has_read_micros {
-        let micros = u64::from_le_bytes(frame.get(offset..offset + 8)?.try_into().ok()?);
-        offset += 8;
-        Some(micros)
-    } else {
-        None
-    };
-    let payload = frame.get(offset..offset + header.len)?.to_vec();
-    Some((binary_stream_message(&header, read_micros, payload, session_id), offset + header.len))
+    let prefix = BINARY_STREAM_HEADER_BYTES + if header.has_read_micros { 8 } else { 0 };
+    if frames.len() < prefix + header.len {
+        return None;
+    }
+    let read_micros = header.has_read_micros.then(|| {
+        u64::from_le_bytes(
+            frames[BINARY_STREAM_HEADER_BYTES..prefix]
+                .try_into()
+                .expect("eight timestamp bytes"),
+        )
+    });
+    bytes::Buf::advance(frames, prefix);
+    let payload = frames.split_to(header.len).freeze();
+    Some(binary_stream_message(&header, read_micros, payload, session_id))
 }
 
-/// Reads the next message of an attach stream in the framing its `AttachOk` negotiated. `line` is
-/// the reusable JSON line buffer. Not cancel-safe in binary mode: drop the stream after a
-/// cancelled read.
-pub async fn read_daemon_stream_message<R>(
-    reader: &mut R,
+/// Reads an attach stream in the framing its `AttachOk` negotiated. Binary frames are decoded out
+/// of one shared read buffer, so an output payload reaches its consumer as a [`Bytes`] view of the
+/// socket read with no per-frame allocation. Cancel-safe: a cancelled read loses nothing, the next
+/// one resumes from the bytes already buffered.
+pub struct DaemonStreamDecoder {
     binary: bool,
-    session_id: &str,
-    line: &mut String,
-) -> std::io::Result<DaemonStreamRead>
-where
-    R: tokio::io::AsyncBufRead + Unpin,
-{
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
-    if !binary {
-        line.clear();
-        if line.capacity() > 128 * 1024 {
-            line.shrink_to(64 * 1024);
-        }
-        if reader.read_line(line).await? == 0 {
-            return Ok(DaemonStreamRead::End);
-        }
-        return Ok(decode_daemon_stream_frame(line.as_str())
-            .map_or(DaemonStreamRead::Unrecognized, DaemonStreamRead::Message));
+    session_id: String,
+    line: String,
+    frames: BytesMut,
+}
+
+impl DaemonStreamDecoder {
+    pub fn new(binary: bool, session_id: impl Into<String>) -> Self {
+        Self { binary, session_id: session_id.into(), line: String::new(), frames: BytesMut::new() }
     }
-    let mut header = [0u8; BINARY_STREAM_HEADER_BYTES];
-    match reader.read_exact(&mut header).await {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(DaemonStreamRead::End),
-        Err(error) => return Err(error),
-    }
-    let header = parse_binary_stream_header(&header);
-    let read_micros = if header.has_read_micros {
-        let mut micros = [0u8; 8];
-        match reader.read_exact(&mut micros).await {
-            Ok(_) => Some(u64::from_le_bytes(micros)),
-            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(DaemonStreamRead::End),
-            Err(error) => return Err(error),
+
+    pub async fn read<R>(&mut self, reader: &mut R) -> std::io::Result<DaemonStreamRead>
+    where
+        R: tokio::io::AsyncBufRead + Unpin,
+    {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+        if !self.binary {
+            self.line.clear();
+            if self.line.capacity() > 128 * 1024 {
+                self.line.shrink_to(64 * 1024);
+            }
+            if reader.read_line(&mut self.line).await? == 0 {
+                return Ok(DaemonStreamRead::End);
+            }
+            return Ok(decode_daemon_stream_frame(self.line.as_str())
+                .map_or(DaemonStreamRead::Unrecognized, DaemonStreamRead::Message));
         }
-    } else {
-        None
-    };
-    let mut payload = Vec::with_capacity(header.len.min(BINARY_STREAM_PREALLOC_LIMIT));
-    (&mut *reader).take(header.len as u64).read_to_end(&mut payload).await?;
-    if payload.len() != header.len {
-        return Ok(DaemonStreamRead::End);
+        loop {
+            if let Some(read) = decode_binary_stream_frame(&mut self.frames, &self.session_id) {
+                return Ok(read);
+            }
+            if self.frames.capacity() - self.frames.len() < BINARY_STREAM_MIN_SPARE {
+                self.frames.reserve(BINARY_STREAM_READ_CHUNK);
+            }
+            if reader.read_buf(&mut self.frames).await? == 0 {
+                return Ok(DaemonStreamRead::End);
+            }
+        }
     }
-    Ok(binary_stream_message(&header, read_micros, payload, session_id))
 }
 
 /// Which runtime owns a live session.
@@ -4083,15 +4088,14 @@ mod tests {
         ));
     }
 
-    fn decode_all(mut wire: &[u8], session_id: &str) -> Vec<DaemonStreamMessage<'static>> {
+    fn decode_all(wire: &[u8], session_id: &str) -> Vec<DaemonStreamMessage<'static>> {
+        let mut frames = BytesMut::from(wire);
         let mut messages = Vec::new();
-        while !wire.is_empty() {
-            let (read, used) = decode_binary_stream_frame(wire, session_id).expect("complete frame");
-            match read {
+        while !frames.is_empty() {
+            match decode_binary_stream_frame(&mut frames, session_id).expect("complete frame") {
                 DaemonStreamRead::Message(message) => messages.push(message),
                 other => panic!("unexpected read: {other:?}"),
             }
-            wire = &wire[used..];
         }
         messages
     }
@@ -4103,13 +4107,13 @@ mod tests {
             DaemonStreamMessage::Output {
                 session_id: Cow::Borrowed("s1"),
                 sequence: 7,
-                data: Cow::Borrowed(&payload),
+                data: Bytes::from(payload.clone()),
                 metrics_read_unix_micros: None,
             },
             DaemonStreamMessage::Output {
                 session_id: Cow::Borrowed("s1"),
                 sequence: 8,
-                data: Cow::Borrowed(b"\n\x1b[0m{\"type\":\"exit\"}\n"),
+                data: Bytes::from_static(b"\n\x1b[0m{\"type\":\"exit\"}\n"),
                 metrics_read_unix_micros: Some(1_700_000_000_123_456),
             },
             DaemonStreamMessage::Gap {
@@ -4142,9 +4146,39 @@ mod tests {
         assert_eq!(wire[0], BINARY_STREAM_KIND_OUTPUT);
         assert_eq!(&wire[BINARY_STREAM_HEADER_BYTES..first_len], payload.as_slice());
         assert_eq!(decode_all(&wire, "s1"), messages);
-        // Every prefix shorter than the whole first frame is incomplete, never a wrong message.
+        // Every prefix shorter than the whole first frame is incomplete, never a wrong message,
+        // and leaves the buffered bytes for the read that completes it.
         for cut in [0, 1, BINARY_STREAM_HEADER_BYTES - 1, BINARY_STREAM_HEADER_BYTES, first_len - 1] {
-            assert!(decode_binary_stream_frame(&wire[..cut], "s1").is_none(), "cut at {cut}");
+            let mut frames = BytesMut::from(&wire[..cut]);
+            assert!(decode_binary_stream_frame(&mut frames, "s1").is_none(), "cut at {cut}");
+            assert_eq!(frames.len(), cut);
+        }
+    }
+
+    #[test]
+    fn binary_output_payloads_share_the_read_buffer() {
+        let mut wire = Vec::new();
+        for (sequence, data) in [(1, b"first".as_slice()), (2, b"second".as_slice())] {
+            let message = DaemonStreamMessage::Output {
+                session_id: Cow::Borrowed("s"),
+                sequence,
+                data: Bytes::copy_from_slice(data),
+                metrics_read_unix_micros: None,
+            };
+            encode_daemon_stream_message(&message, true, &mut wire).unwrap();
+        }
+        let mut frames = BytesMut::from(wire.as_slice());
+        let base = frames.as_ptr() as usize;
+        let end = base + frames.len();
+        for expected in [b"first".as_slice(), b"second".as_slice()] {
+            let Some(DaemonStreamRead::Message(DaemonStreamMessage::Output { data, .. })) =
+                decode_binary_stream_frame(&mut frames, "s")
+            else {
+                panic!("output frame");
+            };
+            assert_eq!(data.as_ref(), expected);
+            let at = data.as_ptr() as usize;
+            assert!((base..end).contains(&at), "payload copied out of the read buffer");
         }
     }
 
@@ -4159,10 +4193,11 @@ mod tests {
             incarnation: None,
         };
         encode_daemon_stream_message(&exit, true, &mut wire).unwrap();
-        let (read, used) = decode_binary_stream_frame(&wire, "s").unwrap();
+        let mut frames = BytesMut::from(wire.as_slice());
+        let read = decode_binary_stream_frame(&mut frames, "s").unwrap();
         assert!(matches!(read, DaemonStreamRead::Unrecognized));
-        assert_eq!(used, BINARY_STREAM_HEADER_BYTES + 3);
-        assert_eq!(decode_all(&wire[used..], "s"), vec![exit]);
+        assert_eq!(wire.len() - frames.len(), BINARY_STREAM_HEADER_BYTES + 3);
+        assert_eq!(decode_all(&frames, "s"), vec![exit]);
     }
 
     #[tokio::test]
@@ -4171,7 +4206,7 @@ mod tests {
             DaemonStreamMessage::Output {
                 session_id: Cow::Borrowed("s"),
                 sequence: 1,
-                data: Cow::Borrowed(b"hello"),
+                data: Bytes::from_static(b"hello"),
                 metrics_read_unix_micros: Some(5),
             },
             DaemonStreamMessage::Exit {
@@ -4186,28 +4221,20 @@ mod tests {
                 encode_daemon_stream_message(message, binary, &mut wire).unwrap();
             }
             let mut reader = tokio::io::BufReader::new(wire.as_slice());
-            let mut line = String::new();
+            let mut decoder = DaemonStreamDecoder::new(binary, "s");
             for expected in &messages {
-                match read_daemon_stream_message(&mut reader, binary, "s", &mut line).await.unwrap() {
+                match decoder.read(&mut reader).await.unwrap() {
                     DaemonStreamRead::Message(message) => assert_eq!(&message, expected, "binary={binary}"),
                     other => panic!("binary={binary}: {other:?}"),
                 }
             }
-            assert!(matches!(
-                read_daemon_stream_message(&mut reader, binary, "s", &mut line).await.unwrap(),
-                DaemonStreamRead::End
-            ));
+            assert!(matches!(decoder.read(&mut reader).await.unwrap(), DaemonStreamRead::End));
             if binary {
                 let truncated = &wire[..wire.len() - 1];
                 let mut reader = tokio::io::BufReader::new(truncated);
-                assert!(matches!(
-                    read_daemon_stream_message(&mut reader, true, "s", &mut line).await.unwrap(),
-                    DaemonStreamRead::Message(_)
-                ));
-                assert!(matches!(
-                    read_daemon_stream_message(&mut reader, true, "s", &mut line).await.unwrap(),
-                    DaemonStreamRead::End
-                ));
+                let mut decoder = DaemonStreamDecoder::new(true, "s");
+                assert!(matches!(decoder.read(&mut reader).await.unwrap(), DaemonStreamRead::Message(_)));
+                assert!(matches!(decoder.read(&mut reader).await.unwrap(), DaemonStreamRead::End));
             }
         }
     }
@@ -4217,7 +4244,7 @@ mod tests {
         let output = DaemonStreamMessage::Output {
             session_id: Cow::Borrowed("s1"),
             sequence: 42,
-            data: Cow::Borrowed(b"hello world"),
+            data: Bytes::from_static(b"hello world"),
             metrics_read_unix_micros: None,
         };
         let json = serde_json::to_string(&output).expect("serialize output");

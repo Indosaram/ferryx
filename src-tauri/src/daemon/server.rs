@@ -12177,7 +12177,7 @@ impl DaemonServer {
             let msg = DaemonStreamMessage::Output {
                 session_id: Cow::Borrowed(session_id),
                 sequence: chunk.sequence,
-                data: Cow::Borrowed(&chunk.bytes),
+                data: Bytes::copy_from_slice(&chunk.bytes),
                 metrics_read_unix_micros: chunk.metrics_read_unix_micros,
             };
             encode_stream_message(&msg, false, frame_buf).ok()?;
@@ -14327,7 +14327,7 @@ mod tests {
     /// a gap, then the exit status - and the output bytes cross unencoded.
     #[tokio::test]
     async fn binary_stream_pump_carries_output_gap_and_exit() {
-        use crate::daemon::protocol::{read_daemon_stream_message, DaemonStreamRead};
+        use crate::daemon::protocol::{DaemonStreamDecoder, DaemonStreamRead};
         let hub = Arc::new(TerminalOutputHub::default());
         let rx = hub.register_session("binary-pump");
         let status = hub.exit_status("binary-pump").expect("exit slot");
@@ -14352,11 +14352,11 @@ mod tests {
         hub.remove_session("binary-pump");
 
         let mut reader = BufReader::new(client);
-        let mut line = String::new();
+        let mut decoder = DaemonStreamDecoder::new(true, "binary-pump");
         let messages = tokio::time::timeout(Duration::from_secs(5), async {
             let mut messages = Vec::new();
             loop {
-                match read_daemon_stream_message(&mut reader, true, "binary-pump", &mut line).await.unwrap() {
+                match decoder.read(&mut reader).await.unwrap() {
                     DaemonStreamRead::Message(message) => {
                         let exit = matches!(message, DaemonStreamMessage::Exit { .. });
                         messages.push(message);
@@ -17253,7 +17253,7 @@ mod tests {
     /// without any binary acknowledgement. Both see the same output and the same exit code.
     #[tokio::test]
     async fn binary_and_json_attaches_share_one_session_without_crossing_framing() {
-        use crate::daemon::protocol::{read_daemon_stream_message, DaemonStreamRead};
+        use crate::daemon::protocol::{DaemonStreamDecoder, DaemonStreamRead};
         let server = Arc::new(DaemonServer::new());
         let repo = init_test_git_repo();
         server
@@ -17317,9 +17317,10 @@ mod tests {
         for (binary, mut reader, write_half, server_task) in clients {
             let (output, exit_code) = tokio::time::timeout(Duration::from_secs(30), async {
                 let mut output = Vec::new();
-                let mut line = String::new();
+                let mut decoder = DaemonStreamDecoder::new(binary, session_id.clone());
                 loop {
-                    match read_daemon_stream_message(&mut reader, binary, &session_id, &mut line)
+                    match decoder
+                        .read(&mut reader)
                         .await
                         .expect("read stream frame")
                     {

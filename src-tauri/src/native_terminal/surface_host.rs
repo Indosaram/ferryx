@@ -3431,13 +3431,13 @@ fn vt_consumed_debug_entry<S: serde::Serialize>(
     })
 }
 
-type OutputChunk = (u64, std::borrow::Cow<'static, [u8]>);
+type OutputChunk = (u64, bytes::Bytes);
 
 /// Takes the output already queued behind `first` so one feed and one published frame cover it.
 /// Stops at the first non-output message and returns it so the pump handles it next, in order.
 fn drain_output_batch(
     first_sequence: u64,
-    first_data: std::borrow::Cow<'static, [u8]>,
+    first_data: bytes::Bytes,
     messages: &mut tokio::sync::mpsc::Receiver<DaemonStreamMessage<'static>>,
 ) -> (Vec<OutputChunk>, Option<DaemonStreamMessage<'static>>) {
     let mut batch = vec![(first_sequence, first_data)];

@@ -1373,16 +1373,16 @@ fn spawn_attach_stream_reader(
     session_id: String,
     binary: bool,
 ) -> (mpsc::Receiver<DaemonStreamMessage<'static>>, tokio::task::JoinHandle<()>) {
-    use crate::daemon::protocol::{read_daemon_stream_message, DaemonStreamRead};
+    use crate::daemon::protocol::{DaemonStreamDecoder, DaemonStreamRead};
     let (tx, rx) = mpsc::channel(256);
     let task = tokio::spawn(async move {
         let _keepalive = write_half;
-        let mut line = String::new();
+        let mut decoder = DaemonStreamDecoder::new(binary, session_id);
         loop {
             let read = tokio::select! {
                 biased;
                 _ = tx.closed() => break,
-                read = read_daemon_stream_message(&mut reader, binary, &session_id, &mut line) => read,
+                read = decoder.read(&mut reader) => read,
             };
             match read {
                 Ok(DaemonStreamRead::Message(msg)) => {

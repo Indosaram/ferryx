@@ -354,8 +354,8 @@ const BINARY_FLAG_READ_MICROS = 1;
 
 /**
  * Splits the complete binary frames off the front of `buffer`. Output frames become
- * `{ type: 'output', sequence, byteLength, payload }` (`payload` is a view into `buffer`), JSON frames
- * their parsed object.
+ * `{ type: 'output', sequence, byteLength, payload }` (`payload` is a view into `buffer`, valid until
+ * the caller drops it), JSON frames their parsed object.
  * Returns the frames and the unconsumed tail.
  */
 export function takeBinaryFrames(buffer) {
@@ -445,6 +445,7 @@ export function connectJsonLines(endpoint, timeoutMs = 15_000, callTimeoutMs = 3
         if (onPush) onPush(value);
         return;
       }
+      // An acknowledged binary attach switches the rest of the connection to binary frames.
       if (value?.type === 'attachOk' && value.binaryOutput === true) binary = true;
       const waiter = pending.shift();
       if (waiter) {

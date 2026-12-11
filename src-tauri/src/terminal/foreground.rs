@@ -784,6 +784,71 @@ pub(crate) struct ProcessSnapshot {
     /// its shell's descendants.
     #[cfg(any(unix, windows))]
     processes: Vec<Process>,
+    /// The rows by the fields a Unix classification selects on, built once per listing.
+    #[cfg(unix)]
+    index: ListingIndex,
+}
+
+/// One listing's row indices by foreground group, parent and controlling terminal. A pane only
+/// looks at the rows in its group, under its shell or on its terminal, so with the index each
+/// pane visits those rows instead of walking the whole process table once per pane.
+#[cfg(unix)]
+struct ListingIndex {
+    by_group: HashMap<u32, Vec<usize>>,
+    by_parent: HashMap<u32, Vec<usize>>,
+    by_tty: HashMap<u64, Vec<usize>>,
+    /// pid to parent for the agent ancestry walk, built on first use.
+    parents: std::sync::OnceLock<HashMap<u32, u32>>,
+}
+
+#[cfg(unix)]
+impl ListingIndex {
+    fn new(processes: &[Process]) -> Self {
+        let mut index = Self {
+            by_group: HashMap::new(),
+            by_parent: HashMap::new(),
+            by_tty: HashMap::new(),
+            parents: std::sync::OnceLock::new(),
+        };
+        for (row, process) in processes.iter().enumerate() {
+            if let Some(group) = process.pgid {
+                index.by_group.entry(group).or_default().push(row);
+            }
+            if let Some(parent) = process.parent {
+                index.by_parent.entry(parent).or_default().push(row);
+            }
+            if let Some(tty) = process.tty {
+                index.by_tty.entry(tty).or_default().push(row);
+            }
+        }
+        index
+    }
+
+    /// The rows in `group`, under `shell` or on `tty`, each once and in listing order.
+    fn pane_rows(&self, shell: u32, group: u32, tty: Option<u64>) -> Vec<usize> {
+        let mut rows: Vec<usize> = [
+            self.by_group.get(&group),
+            self.by_parent.get(&shell),
+            tty.and_then(|tty| self.by_tty.get(&tty)),
+        ]
+        .into_iter()
+        .flatten()
+        .flatten()
+        .copied()
+        .collect();
+        rows.sort_unstable();
+        rows.dedup();
+        rows
+    }
+
+    fn parents(&self, processes: &[Process]) -> &HashMap<u32, u32> {
+        self.parents.get_or_init(|| {
+            processes
+                .iter()
+                .filter_map(|process| Some((process.pid?, process.parent?)))
+                .collect()
+        })
+    }
 }
 
 /// Capture the process listing one tick's observations share.
@@ -793,8 +858,11 @@ pub(crate) struct ProcessSnapshot {
 pub(crate) fn capture_process_snapshot() -> std::io::Result<ProcessSnapshot> {
     #[cfg(any(unix, windows))]
     {
+        let processes = listing::sample()?;
         Ok(ProcessSnapshot {
-            processes: listing::sample()?,
+            #[cfg(unix)]
+            index: ListingIndex::new(&processes),
+            processes,
         })
     }
     #[cfg(not(any(unix, windows)))]
@@ -843,7 +911,7 @@ mod platform {
             .slave_tty_name()
             .as_deref()
             .and_then(listing::pane_tty);
-        let observed = classify(&snapshot.processes, shell, group, tty);
+        let observed = classify_indexed(&snapshot.processes, &snapshot.index, shell, group, tty);
         // Ownership can change while this session is classified. A mixed snapshot is
         // unknown, not an Other edge that would erase the observed agent.
         if session.foreground_process_group()? != Some(group) {
@@ -852,10 +920,22 @@ mod platform {
         Ok(observed)
     }
 
-    /// Classifies the pane whose shell is `shell`, whose foreground group is `group` and whose
-    /// terminal is the device `tty`.
+    #[cfg(test)]
     fn classify(
         processes: &[Process],
+        shell: u32,
+        group: u32,
+        tty: Option<u64>,
+    ) -> Option<Observation> {
+        classify_indexed(processes, &ListingIndex::new(processes), shell, group, tty)
+    }
+
+    /// Classifies the pane whose shell is `shell`, whose foreground group is `group` and whose
+    /// terminal is the device `tty`. Only the rows in the group, under the shell or on the
+    /// terminal can change the answer, so only those are visited.
+    fn classify_indexed(
+        processes: &[Process],
+        index: &ListingIndex,
         shell: u32,
         group: u32,
         tty: Option<u64>,
@@ -872,7 +952,7 @@ mod platform {
         let mut accompanied = tty.is_none();
         // Every agent process the pane holds: (pid, parent, in the foreground group, name).
         let mut agents = Vec::new();
-        for process in processes {
+        for process in index.pane_rows(shell, group, tty).into_iter().map(|row| &processes[row]) {
             let (pid, parent, pgid) = (process.pid, process.parent, process.pgid);
             group_listed |= pgid == Some(group);
             let on_pane = tty.is_some() && process.tty == tty;
@@ -888,11 +968,15 @@ mod platform {
                 shell_foreground = true;
             }
         }
-        let parents: HashMap<u32, u32> = processes
-            .iter()
-            .filter_map(|process| Some((process.pid?, process.parent?)))
-            .collect();
-        if let Some((pid, name)) = pick_agent(&agents, |pid| parents.get(&pid).copied()) {
+        // The parent map serves only the agent ancestry walk; a listing without an agent row
+        // (the common case) never pays for hashing the whole table.
+        let picked = if agents.is_empty() {
+            None
+        } else {
+            let parents = index.parents(processes);
+            pick_agent(&agents, |pid| parents.get(&pid).copied())
+        };
+        if let Some((pid, name)) = picked {
             return pid.map(|pid| Observation {
                 foreground: Foreground::Agent { pid, agent: name },
                 shell_alone: false,
