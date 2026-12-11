@@ -888,11 +888,18 @@ mod platform {
                 shell_foreground = true;
             }
         }
-        let parents: HashMap<u32, u32> = processes
-            .iter()
-            .filter_map(|process| Some((process.pid?, process.parent?)))
-            .collect();
-        if let Some((pid, name)) = pick_agent(&agents, |pid| parents.get(&pid).copied()) {
+        // The parent map serves only the agent ancestry walk; a pane without an agent row (the
+        // common case) never pays for hashing the whole listing.
+        let picked = if agents.is_empty() {
+            None
+        } else {
+            let parents: HashMap<u32, u32> = processes
+                .iter()
+                .filter_map(|process| Some((process.pid?, process.parent?)))
+                .collect();
+            pick_agent(&agents, |pid| parents.get(&pid).copied())
+        };
+        if let Some((pid, name)) = picked {
             return pid.map(|pid| Observation {
                 foreground: Foreground::Agent { pid, agent: name },
                 shell_alone: false,
