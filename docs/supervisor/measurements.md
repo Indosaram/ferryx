@@ -190,7 +190,9 @@ macOS arm64), against the pinned mhc v2026.12.10.3 (sha256 matches `pin.json`) w
 Reading: the eval exits 1. `follow_up_corrects` cannot pass on this engine: the hub parses the
 work action `correct`, but mhc v2026.12.10.3 has no tool that sends it and does not advertise
 `supervisor_work_correct`, so the contract never tells the model to correct and every follow-up
-becomes new work. The other three checks clear the 0.8 bar.
+becomes new work. The other three checks clear the 0.8 bar. mhc v2026.12.10.4 (pinned since)
+advertises `supervisor_work_correct` with its `supervisor_correct_work` tool; `follow_up_corrects`
+has not been measured on it yet.
 
 ## What is not measured yet
 

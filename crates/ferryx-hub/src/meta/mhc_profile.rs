@@ -141,11 +141,10 @@ for an answer.
 - Otherwise write to the owner only what needs him, in one or two factual sentences.
 ";
 /// Engine capability saying it has a tool that sends the work action `correct` (`goalId`,
-/// `text`). The pinned engine (`src-tauri/resources/mhc/pin.json`) has no tool that sends
-/// `correct`, so it does not advertise this. Until
-/// an engine does, the hub keeps
-/// the earlier behaviour: a follow-up in a thread with running work is admitted as new work,
-/// and the contract does not tell the model to send `correct`.
+/// `text`). The pinned engine (`src-tauri/resources/mhc/pin.json`, mhc v2026.12.10.4) advertises
+/// it: its `supervisor_correct_work` tool sends `correct`. For an older engine that does not,
+/// the hub keeps the earlier behaviour: a follow-up in a thread with running work is admitted as
+/// new work, and the contract does not tell the model to send `correct`.
 pub const WORK_CORRECT_CAPABILITY: &str = "supervisor_work_correct";
 /// What the pinned engine (`src-tauri/resources/mhc/pin.json`) advertises in
 /// `get_protocol_info` with its in-process tool runtime: mhc
@@ -179,6 +178,7 @@ pub const PINNED_ENGINE_CAPABILITIES: &[&str] = &[
     "supervisor_submit_scope",
     "supervisor_recommend_option",
     "supervisor_secretary_tools",
+    "supervisor_work_correct",
 ];
 /// The rule [`profile_instructions`] adds before "### Nothing to say" for an engine with
 /// [`WORK_CORRECT_CAPABILITY`].
@@ -1531,17 +1531,22 @@ mod tests {
         let path = profile.instructions_path();
         assert_eq!(path, profile.cwd().join("AGENTS.md"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), PROFILE_INSTRUCTIONS);
-        // An engine that can send `correct` gets the follow-up rule; the pinned one does not.
-        let mut correcting = pinned();
-        correcting.push(WORK_CORRECT_CAPABILITY.to_owned());
-        profile.write_instructions(&correcting).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), engine_contract(&correcting));
+        // The pinned engine can send `correct` and gets the follow-up rule; an older one does not.
         profile.write_instructions(&pinned()).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), engine_contract(&pinned()));
+        profile.write_instructions(&older()).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), engine_contract(&older()));
+        assert_ne!(engine_contract(&pinned()), engine_contract(&older()));
     }
 
     fn pinned() -> Vec<String> {
         PINNED_ENGINE_CAPABILITIES.iter().map(|capability| (*capability).to_owned()).collect()
+    }
+
+    /// The pinned engine's capabilities without [`WORK_CORRECT_CAPABILITY`]: an engine older
+    /// than mhc v2026.12.10.4, which has no tool that sends `correct`.
+    fn older() -> Vec<String> {
+        pinned().into_iter().filter(|name| name != WORK_CORRECT_CAPABILITY).collect()
     }
 
     /// The contract teaches the inline check separator admission splits a requirement on.
@@ -1550,9 +1555,8 @@ mod tests {
         assert!(PROFILE_INSTRUCTIONS.contains(crate::lanes::checks::INLINE_CHECK));
     }
 
-    /// Both tools the engine actually registers are named in the contract; a pinned engine that
-    /// advertises `supervisor_work_tools` registers exactly these two names
-    /// (`maho-cli/src/cli/supervisor_work_tools.rs` `SUPERVISOR_WORK_TOOL_NAMES`).
+    /// The two work tools every engine advertising `supervisor_work_tools` registers are named
+    /// in the contract (`maho-cli/src/cli/supervisor_work_tools.rs` `SUPERVISOR_WORK_TOOL_NAMES`).
     #[test]
     fn the_contract_names_the_tools_the_pinned_engine_registers() {
         for tool in ["supervisor_submit_work", "supervisor_work_status"] {
@@ -1565,16 +1569,15 @@ mod tests {
 
     /// The reply rules (plan todo 15): each rule header appears exactly once. The follow-up rule
     /// (the `correct` action and the refusal that calls for it) is there only for an engine
-    /// advertising [`WORK_CORRECT_CAPABILITY`]; the pinned engine has no tool that sends
-    /// `correct`, so its contract never names one.
+    /// advertising [`WORK_CORRECT_CAPABILITY`], as the pinned engine does; an older engine has
+    /// no tool that sends `correct`, so its contract never names one.
     #[test]
     fn the_contract_states_each_reply_rule_once() {
-        let base = profile_instructions(&pinned());
-        assert!(!engine_corrects(&pinned()));
+        let base = profile_instructions(&older());
+        assert!(!engine_corrects(&older()));
         assert_eq!(base, PROFILE_INSTRUCTIONS);
-        let mut advertised = pinned();
-        advertised.push(WORK_CORRECT_CAPABILITY.to_owned());
-        let correcting = profile_instructions(&advertised);
+        assert!(engine_corrects(&pinned()));
+        let correcting = profile_instructions(&pinned());
         for header in [
             "## Replies and follow-ups",
             "### After a submit",
@@ -1594,7 +1597,7 @@ mod tests {
         }
         for term in [crate::supervisor::admission::SUPERVISOR_GOAL_LIVE, "`correct`", "`goalId`"] {
             assert!(correcting.contains(term), "the correcting contract must say {term:?}");
-            assert!(!base.contains(term), "the pinned engine's contract must not say {term:?}");
+            assert!(!base.contains(term), "an older engine's contract must not say {term:?}");
         }
         assert!(!base.contains(follow_up));
         assert!(crate::chat::reply::is_explicit_silence("NO_REPLY"));

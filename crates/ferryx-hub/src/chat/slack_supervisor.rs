@@ -2242,13 +2242,23 @@ mod tests {
             .collect()
     }
 
+    /// An engine older than the pinned one: the pinned set without
+    /// [`crate::meta::mhc_profile::WORK_CORRECT_CAPABILITY`], so it has no tool that sends
+    /// `correct`.
+    fn older_capabilities() -> Vec<String> {
+        pinned_capabilities()
+            .into_iter()
+            .filter(|name| name != crate::meta::mhc_profile::WORK_CORRECT_CAPABILITY)
+            .collect()
+    }
+
     /// The retained conversation as a stand-in: it records every turn and owner-ingest call,
     /// and when `submit` is set it calls the typed `submit` work tool the way the engine does.
     struct FakeConversation {
         tools: SlackWorkTools,
         submit: bool,
-        /// What the engine advertised at its handshake: the pinned engine's set unless a test
-        /// says otherwise.
+        /// What the engine advertised at its handshake: an older, non-correcting engine's set
+        /// unless the test builds a [`Self::correcting`] one.
         capabilities: Vec<String>,
         reply: String,
         fail: AtomicBool,
@@ -2265,7 +2275,7 @@ mod tests {
             Arc::new(Self {
                 tools: SlackWorkTools::new(pool.clone()),
                 submit,
-                capabilities: pinned_capabilities(),
+                capabilities: older_capabilities(),
                 reply: reply.into(),
                 fail: AtomicBool::new(false),
                 error: Mutex::new(None),
@@ -2276,11 +2286,11 @@ mod tests {
             })
         }
 
-        /// A submitting conversation whose engine advertises
+        /// A submitting conversation on the pinned engine, which advertises
         /// [`crate::meta::mhc_profile::WORK_CORRECT_CAPABILITY`].
         fn correcting(pool: &SqlitePool, reply: &str) -> Arc<Self> {
-            let mut capabilities = pinned_capabilities();
-            capabilities.push(crate::meta::mhc_profile::WORK_CORRECT_CAPABILITY.to_owned());
+            let capabilities = pinned_capabilities();
+            assert!(crate::meta::mhc_profile::engine_corrects(&capabilities));
             Arc::new(Self {
                 capabilities,
                 ..Arc::into_inner(Self::new(pool, true, reply)).unwrap()
@@ -2291,7 +2301,7 @@ mod tests {
             Arc::new(Self {
                 tools: SlackWorkTools::new(pool.clone()),
                 submit: false,
-                capabilities: pinned_capabilities(),
+                capabilities: older_capabilities(),
                 reply: String::new(),
                 fail: AtomicBool::new(false),
                 error: Mutex::new(Some(error.to_owned())),
@@ -2307,7 +2317,7 @@ mod tests {
             Arc::new(Self {
                 tools: SlackWorkTools::new(pool.clone()),
                 submit: false,
-                capabilities: pinned_capabilities(),
+                capabilities: older_capabilities(),
                 reply: String::new(),
                 fail: AtomicBool::new(false),
                 error: Mutex::new(None),
@@ -3075,7 +3085,7 @@ mod tests {
         assert_eq!(first.channel_binding_id, second.channel_binding_id);
         assert_eq!(first.scope, second.scope, "one conversation per thread");
         assert_eq!(fake.turns(), 2, "both owner messages reached the supervisor");
-        // The pinned engine has no way to send a follow-up to the running goal, so the
+        // An older engine has no way to send a follow-up to the running goal, so the
         // follow-up is admitted as its own work, as before plan todo 15.
         assert!(!crate::meta::mhc_profile::engine_corrects(&fake.capabilities));
         assert_eq!(goals(&pool).await, 2, "each owner message admitted its goal");
@@ -3088,7 +3098,8 @@ mod tests {
             .all(|reply| reply["channel"] == "CLED" && reply["thread_ts"] == "7901.000001"));
     }
 
-    /// Plan todo 15: an engine that can send `correct` gets the follow-up's submit refused
+    /// Plan todo 15: the pinned engine can send `correct`, so it gets the follow-up's submit
+    /// refused
     /// `SUPERVISOR_GOAL_LIVE` while the thread's goal runs, so it corrects that goal instead;
     /// no second goal is admitted and the reply shows the refusal.
     #[tokio::test]
