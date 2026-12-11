@@ -1449,6 +1449,7 @@ class DirectDaemonArm {
      * is constructed, so an output frame can never be queued as a reply and every streamed byte
      * reaches the measurement stream instead.
      */
+    this.heldFrames = [];
     this.tap = await LineChannel.connect(this.paths.daemonSocketPath, `${this.name} tap`, {
       sink: (frame) => this.onTapFrame(frame),
     });
@@ -1460,6 +1461,14 @@ class DirectDaemonArm {
     if (attached.type !== 'attachOk') {
       throw fail(`${this.name}: attach did not answer attachOk: ${JSON.stringify(attached).slice(0, 400)}`);
     }
+    // Whatever the child printed before this attach - on a fast shell start that includes the
+    // readiness line - comes back in the reply's `history`, not as streamed frames. Dropping it
+    // lost the marker and failed readiness on about one run in three. It goes into the stream first,
+    // then the live frames that arrived while the reply was in flight, in arrival order.
+    if (attached.history) this.output.push(unb64(attached.history));
+    const held = this.heldFrames ?? [];
+    this.heldFrames = null;
+    for (const frame of held) this.onTapFrame(frame);
     const ownership = readOwnership(this.paths);
     this.ownership = {
       ...ownership,
@@ -1478,6 +1487,11 @@ class DirectDaemonArm {
 
   /** Routes one streamed daemon frame into the measurement stream, or fails the stream. */
   onTapFrame(frame) {
+    // Until the attach reply's history is in the stream, live frames wait behind it.
+    if (this.heldFrames) {
+      this.heldFrames.push(frame);
+      return;
+    }
     if (frame.type === 'output' && frame.sessionId === this.sessionId) {
       this.output.push(unb64(frame.data));
       return;
@@ -2551,7 +2565,7 @@ Usage:
     --daemon-binary <path/to/ferryx> \\
     --keeper-binary <path/to/ferryx-ptykeeper> \\
     [--samples 200] [--warmup 20] [--payload-bytes 64] [--repeats 4] \\
-    [--cols 120] [--rows 40] [--timeout-ms 5000] \\
+    [--cols 120] [--rows 40] [--timeout-ms 30000] \\
     [--arms direct-daemon,keeper-uds] [--json] [--keep] [--quiet]
 
 Every sample measures: the instant before one fixed-size payload is written, to the instant those
@@ -2573,7 +2587,9 @@ function parseArgs(argv) {
     repeats: 4,
     cols: 120,
     rows: 40,
-    timeoutMs: 5_000,
+    // The first spawn of a fresh daemon resolves the login PATH before the shell starts, which took
+    // longer than 5 s on a loaded Linux host and failed readiness on both arms with no sample.
+    timeoutMs: 30_000,
     arms: ['direct-daemon', 'keeper-daemon'],
     json: false,
     keep: false,

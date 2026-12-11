@@ -5825,17 +5825,27 @@ const DAEMON_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 /// same pool. It does not leave room for every job to hang at once: when more than 64 jobs are
 /// stalled together (for example keeper-bound calls waiting out their ~30 s permit plus ~30 s verb
 /// deadlines), further blocking work queues for up to those deadlines until a slot frees.
+///
+/// The cap is deliberately generous; the daemon's idle thread count is bounded by the keep-alive
+/// in [`daemon_runtime`], not by this ceiling, so a handful of stuck keeper calls never starves
+/// other blocking work (`daemon_runtime_runs_new_blocking_work_beside_stuck_jobs`).
 const DAEMON_MAX_BLOCKING_THREADS: usize = 64;
+
+/// How long an idle blocking-pool thread lingers before it exits. A pane restore bursts the pool
+/// (11 threads for 50 panes on a 16-core Linux host, cpu-mem plan todo 22); 2 s lets that burst
+/// drain before the daemon settles, so an idle daemon with 50 panes holds only its workers, the PTY
+/// reactor and two service threads, while a busy pool keeps reusing its threads.
+const DAEMON_BLOCKING_KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The daemon's runtime: [`crate::runtime_worker_threads`] async workers instead of one per core,
 /// [`DAEMON_WORKER_STACK_BYTES`] thread stacks, and a blocking pool of
-/// [`DAEMON_MAX_BLOCKING_THREADS`] whose idle threads exit after 10 s.
+/// [`DAEMON_MAX_BLOCKING_THREADS`] whose idle threads exit after [`DAEMON_BLOCKING_KEEP_ALIVE`].
 fn daemon_runtime() -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(crate::runtime_worker_threads())
         .thread_stack_size(DAEMON_WORKER_STACK_BYTES)
         .max_blocking_threads(DAEMON_MAX_BLOCKING_THREADS)
-        .thread_keep_alive(std::time::Duration::from_secs(10))
+        .thread_keep_alive(DAEMON_BLOCKING_KEEP_ALIVE)
         .enable_all()
         .build()
 }
@@ -6755,6 +6765,49 @@ mod tests {
     #[test]
     fn native_backend_names_the_contract_values() {
         assert!(["systemd-user", "launchd", "schtasks", "none"].contains(&native_service_backend()));
+    }
+
+    #[test]
+    fn daemon_runtime_runs_new_blocking_work_beside_stuck_jobs() {
+        // Given: more stuck blocking jobs than any keeper-bound burst the daemon sees (each one
+        // parked like a keeper call waiting out its deadline).
+        const STUCK: usize = 8;
+        let runtime = daemon_runtime().expect("daemon runtime");
+        let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        struct ReleaseOnDrop(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let (released, wake) = &*self.0;
+                *released.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+                wake.notify_all();
+            }
+        }
+        let _release_on_unwind = ReleaseOnDrop(Arc::clone(&release));
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let _entered = runtime.enter();
+        for _ in 0..STUCK {
+            let release = Arc::clone(&release);
+            let started_tx = started_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                let (released, wake) = &*release;
+                let mut released = released.lock().unwrap();
+                started_tx.send(()).expect("test is waiting for starts");
+                while !*released {
+                    released = wake.wait(released).unwrap();
+                }
+            });
+        }
+        for started in 0..STUCK {
+            started_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap_or_else(|_| panic!("only {started} stuck jobs started"));
+        }
+        // Then: an unrelated blocking job still runs while all of them stay stuck.
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || done_tx.send(()).expect("test is waiting"));
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("new blocking work must not wait behind stuck jobs");
     }
 
     #[test]
