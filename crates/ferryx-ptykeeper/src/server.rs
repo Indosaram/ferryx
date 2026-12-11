@@ -2781,8 +2781,9 @@ mod tests {
             )
             .with_fds(vec![crate::handoff::shared_copy(&bytes).expect("shared copy")])
         };
-        // A declaration past what the object holds is refused, and the previous point is kept.
-        let refused = only(&state, &install(bytes.len() as u64 + 1, "cp-too-long"));
+        // A declaration past what the object holds is refused, and the previous point is kept. (The
+        // object is page-rounded on macOS, so the overrun is well past any page.)
+        let refused = only(&state, &install(bytes.len() as u64 + 1024 * 1024, "cp-too-long"));
         assert_eq!(refused.kind, Kind::Error, "{refused:?}");
         assert_eq!(keeper.checkpoint_info(&session_id).expect("info").checkpoint_id, "cp-1");
 
