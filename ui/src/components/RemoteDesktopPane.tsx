@@ -8,14 +8,17 @@ import {
   type ClipboardEvent,
   type CompositionEvent,
   type DragEvent,
+  type FocusEvent as ReactFocusEvent,
   type KeyboardEvent,
   type PointerEvent,
 } from "react";
+import { isTauri } from "@tauri-apps/api/core";
 import {
   AlertCircle,
   Check,
   Clipboard,
   ChevronDown,
+  ChevronUp,
   Download,
   FolderUp,
   GripVertical,
@@ -42,7 +45,10 @@ import {
   onRdDisplayRefreshChanged,
   rdDisplayModesEqual,
   rdModeForViewport,
+  RD_MAX_CLIPBOARD_TEXT_BYTES,
+  RD_MAX_UNICODE_TEXT_UNITS,
   RD_QUALITY_PRESETS,
+  RD_UNICODE_CHUNK_UNITS,
   RdAudioPlayer,
   rdCopyClipboardImage,
   rdDisplayRefresh,
@@ -67,6 +73,7 @@ import {
   rdSurfaceUpdateBounds,
   rdUploadFile,
   registerRemoteDesktopShortcutCapture,
+  splitUnicodeTextChunks,
   wheelDeltaPixels,
   type RdConnectionState,
   type RdAudioDeviceInfo,
@@ -92,12 +99,14 @@ import {
 } from "../state/remoteDesktopStore";
 import { cn } from "../lib/cn";
 import {
+  computeToolbarMenuPlacement,
   isToolbarDragHandle,
   RD_TOOLBAR_DRAG_THRESHOLD_PX,
   readRdToolbarPosition,
   toolbarOffsetFromPosition,
   toolbarPositionFromOffset,
   writeRdToolbarPosition,
+  type RdToolbarMenuPlacement,
   type RdToolbarPosition,
 } from "../lib/remoteDesktopToolbarPosition";
 import { RemoteDesktopStatsOverlay } from "./RemoteDesktopStatsOverlay";
@@ -368,6 +377,15 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
   const suppressControlsClickRef = useRef(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const imeProxyRef = useRef<HTMLTextAreaElement | null>(null);
+  const imeComposingRef = useRef(false);
+  const lastComposedTextRef = useRef<{ text: string } | null>(null);
+  const windowFullscreenOwnedRef = useRef(false);
+  const isFullscreenRef = useRef(false);
+  const nativeFullscreenRef = useRef(false);
+  const fullscreenSeqRef = useRef(0);
+  const hoverExpandBlockedRef = useRef(false);
+  const pointerInsideControlsRef = useRef(false);
   const sessionIdRef = useRef<string | null>(null);
   const audioRef = useRef<RdAudioPlayer | null>(null);
   const frameSizeRef = useRef<{ width: number; height: number } | null>(null);
@@ -412,6 +430,7 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
     rdSessionId ? (lastMetaBySessionId.get(rdSessionId) ?? null) : null,
   );
   const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
+  const [menuPlacement, setMenuPlacement] = useState<RdToolbarMenuPlacement>({ vertical: "down", horizontal: "right" });
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [launcherVisible, setLauncherVisible] = useState(true);
   const [launcherPinned, setLauncherPinned] = useState(false);
@@ -497,11 +516,17 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
    */
   const inputOwner =
     visible && !occluded && status === "connected" && visibilityState.interactive && domFocusInsidePane;
+  const isConnected = status === "connected";
+  // A presented native surface already shows the desktop, so the pane must not cover it with a
+  // "Connected" placeholder that only exists because no JPEG frame was ever decoded.
+  const showOverlay = !isConnected || (!hasFrame && !nativePresented);
   /**
    * macOS keeps the native view beneath the transparent WKWebView, so a modal paints over it and
    * the surface may stay up. Elsewhere the child window sits above the WebView and must hide.
    */
-  const surfaceVisible = visible && !occluded && (isMac || (status === "connected" && visibilityState.visible && !openMenu));
+  const surfaceVisible = visible && !occluded && (isMac || (isConnected && visibilityState.visible && !openMenu && !(presentBackend === "wgpu" && detailsOpen)));
+  /** Keep session controls in flex flow above the viewport when a non-macOS child surface paints on top. */
+  const dockControlsInFlow = !isMac && presentBackend === "wgpu" && isConnected && !showOverlay;
 
   useEffect(() => {
     connectOptionsRef.current = { playoutMode, scaleMode, audioMuted, audioVolume };
@@ -515,7 +540,9 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
     visibleRef.current = visible;
     surfaceVisibleRef.current = surfaceVisible;
     presentBackendRef.current = presentBackend;
-  }, [rdSessionId, visible, surfaceVisible, presentBackend]);
+    isFullscreenRef.current = isFullscreen;
+    nativeFullscreenRef.current = nativeFullscreen;
+  }, [rdSessionId, visible, surfaceVisible, presentBackend, isFullscreen, nativeFullscreen]);
 
   useEffect(() => {
     const audio = new RdAudioPlayer();
@@ -907,7 +934,7 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
   // or (off macOS) a modal must hide the native surface immediately, before any resize arrives.
   useEffect(() => {
     reportSurfaceGeometry();
-  }, [surfaceVisible, presentBackend, reportSurfaceGeometry]);
+  }, [surfaceVisible, presentBackend, dockControlsInFlow, reportSurfaceGeometry]);
 
   // The native surface tracks layout through ResizeObserver and monitor-DPR changes through
   // `resize` (ResizeObserver does not fire when only the pixel density changes).
@@ -944,9 +971,123 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
     };
   }, [openMenu]);
 
+  const isInputTargetFocused = useCallback(() => {
+    const active = document.activeElement;
+    return active !== null && (active === canvasRef.current || active === imeProxyRef.current);
+  }, []);
+
+  const focusRemoteInput = useCallback(() => {
+    (imeProxyRef.current ?? canvasRef.current)?.focus({ preventScroll: true });
+  }, []);
+
+  const enterDomOrCssFullscreen = useCallback((seq: number) => {
+    const root = rootRef.current;
+    if (root && typeof root.requestFullscreen === "function") {
+      void root.requestFullscreen().then(
+        () => {
+          if (fullscreenSeqRef.current !== seq) {
+            if (document.fullscreenElement === root && typeof document.exitFullscreen === "function") {
+              void document.exitFullscreen().catch(() => undefined);
+            }
+            return;
+          }
+          nativeFullscreenRef.current = true;
+          isFullscreenRef.current = true;
+          setNativeFullscreen(true);
+          setIsFullscreen(true);
+        },
+        () => {
+          if (fullscreenSeqRef.current !== seq) return;
+          nativeFullscreenRef.current = false;
+          isFullscreenRef.current = true;
+          setNativeFullscreen(false);
+          setIsFullscreen(true);
+        },
+      );
+      return;
+    }
+    nativeFullscreenRef.current = false;
+    isFullscreenRef.current = true;
+    setNativeFullscreen(false);
+    setIsFullscreen(true);
+  }, []);
+
+  const enterFullscreen = useCallback(() => {
+    setOpenMenu(null);
+    if (isFullscreenRef.current) return;
+    const seq = fullscreenSeqRef.current + 1;
+    fullscreenSeqRef.current = seq;
+    if (typeof isTauri === "function" && isTauri()) {
+      // Expand inside the window immediately; fall back to DOM/CSS fullscreen if the window API rejects.
+      nativeFullscreenRef.current = false;
+      isFullscreenRef.current = true;
+      setNativeFullscreen(false);
+      setIsFullscreen(true);
+      void import("@tauri-apps/api/window")
+        .then(async ({ getCurrentWindow }) => {
+          if (fullscreenSeqRef.current !== seq) return;
+          const win = getCurrentWindow();
+          const already = await win.isFullscreen();
+          if (fullscreenSeqRef.current !== seq) return;
+          if (!already) {
+            await win.setFullscreen(true);
+            if (fullscreenSeqRef.current !== seq) {
+              // If a newer enterFullscreen call already wants fullscreen, hand ownership over
+              // instead of tearing down OS fullscreen underneath it.
+              if (isFullscreenRef.current) {
+                windowFullscreenOwnedRef.current = true;
+              } else {
+                await win.setFullscreen(false).catch(() => undefined);
+              }
+              return;
+            }
+            windowFullscreenOwnedRef.current = true;
+          }
+        })
+        .catch(() => {
+          if (fullscreenSeqRef.current !== seq) return;
+          enterDomOrCssFullscreen(seq);
+        });
+      return;
+    }
+    enterDomOrCssFullscreen(seq);
+  }, [enterDomOrCssFullscreen]);
+
+  const exitFullscreen = useCallback(() => {
+    setOpenMenu(null);
+    fullscreenSeqRef.current += 1;
+    isFullscreenRef.current = false;
+    if (windowFullscreenOwnedRef.current) {
+      windowFullscreenOwnedRef.current = false;
+      nativeFullscreenRef.current = false;
+      setNativeFullscreen(false);
+      setIsFullscreen(false);
+      if (typeof isTauri === "function" && isTauri()) {
+        void import("@tauri-apps/api/window")
+          .then(({ getCurrentWindow }) => getCurrentWindow().setFullscreen(false))
+          .catch(() => undefined);
+      }
+      return;
+    }
+    if (nativeFullscreenRef.current && typeof document.exitFullscreen === "function") {
+      void document.exitFullscreen().catch(() => {
+        nativeFullscreenRef.current = false;
+        setNativeFullscreen(false);
+        setIsFullscreen(false);
+      });
+      return;
+    }
+    nativeFullscreenRef.current = false;
+    setNativeFullscreen(false);
+    setIsFullscreen(false);
+  }, []);
+
   useEffect(() => {
     const onFsChange = () => {
       const active = document.fullscreenElement === rootRef.current;
+      if (!active && !nativeFullscreenRef.current) return;
+      nativeFullscreenRef.current = active;
+      isFullscreenRef.current = active;
       setNativeFullscreen(active);
       setIsFullscreen(active);
     };
@@ -954,26 +1095,97 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
     return () => document.removeEventListener("fullscreenchange", onFsChange);
   }, []);
 
+  useEffect(() => {
+    if (!isFullscreen || nativeFullscreen) return;
+    if (typeof isTauri !== "function" || !isTauri()) return;
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    void import("@tauri-apps/api/window")
+      .then(async ({ getCurrentWindow }) => {
+        if (cancelled) return;
+        const win = getCurrentWindow();
+        if (typeof win.onResized !== "function") return;
+        const dispose = await win.onResized(() => {
+          if (cancelled || !windowFullscreenOwnedRef.current) return;
+          void win.isFullscreen().then((active) => {
+            if (cancelled || active || !windowFullscreenOwnedRef.current) return;
+            windowFullscreenOwnedRef.current = false;
+            isFullscreenRef.current = false;
+            setIsFullscreen(false);
+          }).catch(() => undefined);
+        });
+        if (cancelled) dispose();
+        else unlisten = dispose;
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [isFullscreen, nativeFullscreen]);
+
+  useEffect(() => {
+    if (presentBackend !== "wgpu" || !rdSessionId) return;
+    reportSurfaceGeometry();
+    if (typeof requestAnimationFrame !== "function") return;
+    const frameId = requestAnimationFrame(() => reportSurfaceGeometry());
+    return () => cancelAnimationFrame(frameId);
+  }, [isFullscreen, presentBackend, rdSessionId, reportSurfaceGeometry]);
+
+  useEffect(() => {
+    if (!visible && isFullscreen) exitFullscreen();
+  }, [visible, isFullscreen, exitFullscreen]);
+
+  useEffect(() => () => {
+    fullscreenSeqRef.current += 1;
+    isFullscreenRef.current = false;
+    if (windowFullscreenOwnedRef.current) {
+      windowFullscreenOwnedRef.current = false;
+      if (typeof isTauri === "function" && isTauri()) {
+        void import("@tauri-apps/api/window")
+          .then(({ getCurrentWindow }) => getCurrentWindow().setFullscreen(false))
+          .catch(() => undefined);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (visible && remoteDesktopStore.consumeFullscreenRequest(hostId)) {
+      enterFullscreen();
+    }
+  }, [visible, hostId, enterFullscreen]);
+
+  useEffect(() => remoteDesktopStore.subscribeFullscreenRequests((requestedHostId) => {
+    if (requestedHostId === hostId && visibleRef.current && remoteDesktopStore.consumeFullscreenRequest(hostId)) {
+      enterFullscreen();
+    }
+  }), [hostId, enterFullscreen]);
+
   const inputEnabled = status === "connected" && rdSessionId !== null && paneInteractive;
   const capturingKeys = inputEnabled && captureShortcuts && !openMenu;
 
-  // Forward native menu shortcuts (e.g. macOS AppKit Cmd+W) to the remote host while capturing.
+  // Forward native menu shortcuts (e.g. macOS AppKit Cmd+W/Cmd+T/Cmd+N) to the remote host while capturing.
   useEffect(() => {
     if (!capturingKeys) return;
     return registerRemoteDesktopShortcutCapture((action) => {
-      const canvas = canvasRef.current;
       const sid = sessionIdRef.current;
-      if (!sid || !canvas || document.activeElement !== canvas) return false;
+      if (!sid || !isInputTargetFocused()) return false;
       void rdSpecialKey(sid, action).catch((error: unknown) => {
         showNotice("error", rdErrorMessage(toIpcError(error)));
       });
       return true;
     });
-  }, [capturingKeys, showNotice]);
+  }, [capturingKeys, isInputTargetFocused, showNotice]);
 
   const send = useCallback((event: RdInputEvent) => {
     remoteDesktopStore.sendInput(hostId, event);
   }, [hostId]);
+
+  const sendUnicodeChunks = useCallback((text: string) => {
+    for (const chunk of splitUnicodeTextChunks(text, RD_UNICODE_CHUNK_UNITS)) {
+      send({ kind: "unicodeText", text: chunk });
+    }
+  }, [send]);
 
   const releasePressedKeys = useCallback(() => {
     for (const code of pressedKeysRef.current) send({ kind: "key", code, down: false });
@@ -1073,6 +1285,9 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
   useEffect(() => {
     if (inputEnabled) return;
     pendingFrameRef.current = null;
+    imeComposingRef.current = false;
+    lastComposedTextRef.current = null;
+    if (imeProxyRef.current) imeProxyRef.current.value = "";
     exitPointerLock();
     releasePointerCapture();
     releasePressedKeys();
@@ -1161,13 +1376,19 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
   // whenever the pane or the controls (pill vs. full bar) change size.
   const [controlsOffset, setControlsOffset] = useState<{ left: number; top: number } | null>(null);
   useLayoutEffect(() => {
-    if (!toolbarPosition) {
+    if (!toolbarPosition || dockControlsInFlow) {
       setControlsOffset(null);
       return;
     }
     const place = () => {
       if (controlsDragRef.current?.position) return;
+      const bar = controlsRef.current;
+      // Temporarily anchor at left=0 so a flex-wrap w-fit bar expanding from the right edge
+      // measures its natural unwrapped width instead of a edge-squished width.
+      const previousLeft = bar?.style.left;
+      if (bar) bar.style.left = "0px";
       const size = measureControls();
+      if (bar && previousLeft !== undefined) bar.style.left = previousLeft;
       if (size) setControlsOffset(toolbarOffsetFromPosition(toolbarPosition, size.pane, size.bar));
     };
     place();
@@ -1176,10 +1397,11 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
     if (rootRef.current) observer.observe(rootRef.current);
     if (controlsRef.current) observer.observe(controlsRef.current);
     return () => observer.disconnect();
-  }, [toolbarPosition, launcherVisible, measureControls]);
+  }, [toolbarPosition, launcherVisible, dockControlsInFlow, measureControls]);
 
   const handleControlsPointerDown = (event: PointerEvent<HTMLDivElement>) => {
     suppressControlsClickRef.current = false;
+    if (dockControlsInFlow) return;
     if (event.button !== 0 || !isToolbarDragHandle(event.target)) return;
     const root = rootRef.current;
     const bar = controlsRef.current;
@@ -1218,20 +1440,24 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
     controlsDragRef.current = null;
     if (!drag.position) return;
     if (event.currentTarget.hasPointerCapture?.(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
-    // The press that ended a drag must not also act as a click on the pill.
-    suppressControlsClickRef.current = true;
+    // The press that ended a drag must not also act as a click on the pill; pointercancel synthesizes no click.
+    suppressControlsClickRef.current = event.type !== "pointercancel";
     setToolbarPosition(drag.position);
     writeRdToolbarPosition(drag.position);
   };
 
   const resetControlsPosition = (event: { target: EventTarget | null }) => {
-    if (!isToolbarDragHandle(event.target)) return;
+    if (dockControlsInFlow || !isToolbarDragHandle(event.target)) return;
     setToolbarPosition(null);
     writeRdToolbarPosition(null);
   };
 
   const handlePointerDown = (event: PointerEvent<HTMLCanvasElement>) => {
-    event.currentTarget.focus({ preventScroll: true });
+    if (pointerLocked || !inputEnabled) {
+      event.currentTarget.focus({ preventScroll: true });
+    } else {
+      focusRemoteInput();
+    }
     audioRef.current?.resume();
     if (openMenu) setOpenMenu(null);
     if (!inputEnabled) return;
@@ -1353,7 +1579,7 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
     sendPointerPosition(event.clientX, event.clientY);
   };
 
-  const handleKey = (event: KeyboardEvent<HTMLCanvasElement>, down: boolean) => {
+  const handleKey = (event: KeyboardEvent<HTMLElement>, down: boolean) => {
     if (isStatsShortcut(event)) {
       event.preventDefault();
       event.stopPropagation();
@@ -1363,19 +1589,24 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
       }
       return;
     }
-    if (!inputEnabled || event.nativeEvent.isComposing || event.key === "Process") return;
+    if (!inputEnabled || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 || event.key === "Process") return;
+    if (down) lastComposedTextRef.current = null;
     if (
-      down
-      && !event.ctrlKey
+      !event.ctrlKey
       && !event.metaKey
       && !event.altKey
       && event.key.length > 0
       && hasNonAsciiPrintable(event.key)
     ) {
-      event.preventDefault();
-      event.stopPropagation();
-      send({ kind: "unicodeText", text: event.key });
-      return;
+      if (down) {
+        event.preventDefault();
+        event.stopPropagation();
+        sendUnicodeChunks(event.key);
+        return;
+      }
+      if (!event.nativeEvent.code || !pressedKeysRef.current.has(event.nativeEvent.code)) {
+        return;
+      }
     }
     if (!event.nativeEvent.code) return;
     event.preventDefault();
@@ -1411,20 +1642,81 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
     }
   };
 
-  const handleCompositionEnd = (event: CompositionEvent<HTMLCanvasElement>) => {
-    if (!inputEnabled || !event.data) return;
-    send({ kind: "unicodeText", text: event.data });
+  const handleCompositionStart = () => {
+    imeComposingRef.current = true;
+    lastComposedTextRef.current = null;
+  };
+
+  const handleCompositionEnd = (event: CompositionEvent<HTMLElement>) => {
+    imeComposingRef.current = false;
+    const rawValue = event.currentTarget instanceof HTMLTextAreaElement ? event.currentTarget.value : "";
+    const text = event.data || rawValue;
+    if (event.currentTarget instanceof HTMLTextAreaElement) event.currentTarget.value = "";
+    if (!inputEnabled || !text) return;
+    // Keep the last committed payload until the trailing change/input event (even in a later
+    // task on WKWebView), next keydown, compositionstart, paste, or blur consumes/clears it.
+    lastComposedTextRef.current = { text };
+    sendUnicodeChunks(text);
+  };
+
+  const handleImeProxyPaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    lastComposedTextRef.current = null;
+    const items = event.clipboardData?.items;
+    if (items && Array.from(items).some((item) => item.type.startsWith("image/"))) {
+      return;
+    }
+    const text = event.clipboardData?.getData("text/plain") ?? "";
+    if (!text) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (!inputEnabled) return;
+    if (text.length > RD_MAX_UNICODE_TEXT_UNITS) {
+      showNotice("error", `Text input exceeds the ${RD_MAX_UNICODE_TEXT_UNITS} UTF-16 code unit limit.`);
+      return;
+    }
+    sendUnicodeChunks(text);
+  };
+
+  const handleImeProxyChange = (event: ChangeEvent<HTMLTextAreaElement>) => {
+    if (imeComposingRef.current || ("isComposing" in event.nativeEvent && Boolean(event.nativeEvent.isComposing))) {
+      return;
+    }
+    const text = event.currentTarget.value;
+    event.currentTarget.value = "";
+    if (!inputEnabled || !text) return;
+    if (lastComposedTextRef.current?.text === text) {
+      lastComposedTextRef.current = null;
+      return;
+    }
+    lastComposedTextRef.current = null;
+    sendUnicodeChunks(text);
+  };
+
+  const handleInputBlur = (event: ReactFocusEvent<HTMLElement>) => {
+    if (event.relatedTarget === canvasRef.current || event.relatedTarget === imeProxyRef.current) {
+      return;
+    }
+    imeComposingRef.current = false;
+    lastComposedTextRef.current = null;
+    if (imeProxyRef.current) imeProxyRef.current.value = "";
+    releasePressedKeys();
   };
 
   const handleSendUnicodeText = (text: string) => {
     const sid = sessionIdRef.current;
     if (!sid || !text) return;
+    if (text.length > RD_MAX_UNICODE_TEXT_UNITS) {
+      showNotice("error", `Text input exceeds the ${RD_MAX_UNICODE_TEXT_UNITS} UTF-16 code unit limit.`);
+      return;
+    }
+    const chunks = splitUnicodeTextChunks(text, RD_UNICODE_CHUNK_UNITS);
+    if (chunks.length === 0) return;
     setOpenMenu(null);
-    void rdInput(sid, [{ kind: "unicodeText", text }]).then(
+    void rdInput(sid, chunks.map((chunk) => ({ kind: "unicodeText", text: chunk }))).then(
       () => {
         setImeDraft("");
         showNotice("info", "Sent text input");
-        canvasRef.current?.focus({ preventScroll: true });
+        focusRemoteInput();
       },
       (error: unknown) => showNotice("error", rdErrorMessage(toIpcError(error))),
     );
@@ -1437,7 +1729,7 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
     void rdSpecialKey(sid, action).then(
       () => {
         showNotice("info", `Sent ${actionLabel}`);
-        canvasRef.current?.focus({ preventScroll: true });
+        focusRemoteInput();
       },
       (error: unknown) => showNotice("error", rdErrorMessage(toIpcError(error))),
     );
@@ -1452,7 +1744,7 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
         lastMetaBySessionId.set(sid, updated);
         setMeta(updated);
         showNotice("info", `Switched to display ${displayIndex + 1}`);
-        canvasRef.current?.focus({ preventScroll: true });
+        focusRemoteInput();
       },
       (error: unknown) => showNotice("error", rdErrorMessage(toIpcError(error))),
     );
@@ -1466,7 +1758,7 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
     void rdSetDisplayMode(sid, displayIndex, mode).then(
       () => {
         showNotice("info", mode ? `Changing host resolution to ${mode.width}×${mode.height}` : "Restoring host resolution");
-        canvasRef.current?.focus({ preventScroll: true });
+        focusRemoteInput();
       },
       (error: unknown) => showNotice("error", rdErrorMessage(toIpcError(error))),
     );
@@ -1531,6 +1823,10 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
   const handleSendClipboardText = (text: string) => {
     const sid = sessionIdRef.current;
     if (!sid || !text) return;
+    if (new TextEncoder().encode(text).byteLength > RD_MAX_CLIPBOARD_TEXT_BYTES) {
+      showNotice("error", "Clipboard text exceeds the 4 KiB remote desktop limit.");
+      return;
+    }
     void rdSendClipboard(sid, text).then(
       () => {
         setClipboardDraft("");
@@ -1722,38 +2018,39 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
   };
 
   const handleToggleFullscreen = () => {
+    if (isFullscreen) exitFullscreen();
+    else enterFullscreen();
+  };
+
+  const handleMinimizeControls = () => {
+    if (showOverlay) return;
     setOpenMenu(null);
-    if (isFullscreen) {
-      if (nativeFullscreen && typeof document.exitFullscreen === "function") {
-        void document.exitFullscreen().catch(() => {
-          setNativeFullscreen(false);
-          setIsFullscreen(false);
-        });
-      } else {
-        setIsFullscreen(false);
-      }
-      return;
-    }
-    const root = rootRef.current;
-    if (root && typeof root.requestFullscreen === "function") {
-      void root.requestFullscreen().then(
-        () => {
-          setNativeFullscreen(true);
-          setIsFullscreen(true);
-        },
-        () => {
-          setNativeFullscreen(false);
-          setIsFullscreen(true);
-        },
-      );
-    } else {
-      setNativeFullscreen(false);
-      setIsFullscreen(true);
+    setDetailsOpen(false);
+    setLauncherPinned(false);
+    hoverExpandBlockedRef.current = pointerInsideControlsRef.current;
+    setLauncherVisible(false);
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && controlsRef.current?.contains(active)) {
+      active.blur();
     }
   };
 
+  const toggleMenu = (menu: Exclude<OpenMenu, null>, trigger: HTMLElement | null) => {
+    if (openMenu === menu) {
+      setOpenMenu(null);
+      return;
+    }
+    const root = rootRef.current;
+    if (root && trigger) {
+      setMenuPlacement(computeToolbarMenuPlacement(trigger.getBoundingClientRect(), root.getBoundingClientRect()));
+    } else {
+      setMenuPlacement({ vertical: "down", horizontal: "right" });
+    }
+    setOpenMenu(menu);
+  };
+
   const handleDisconnect = () => {
-    setOpenMenu(null);
+    exitFullscreen();
     releasePointerCapture();
     releasePressedKeys();
     const sid = sessionIdRef.current;
@@ -1783,14 +2080,10 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
           ? STATUS_LABEL[wireState]
           : "Connecting…";
   const canRetry = status === "error" || status === "idle" || wireState === "ended";
-  // A presented native surface already shows the desktop, so the pane must not cover it with a
-  // "Connected" placeholder that only exists because no JPEG frame was ever decoded.
-  const showOverlay = status !== "connected" || (!hasFrame && !nativePresented);
   // A frozen frame is arbitrary image content, so the overlay needs its own opaque scrim for
   // readable status text. The panel uses semantic colors in both themes.
   const scrim = hasFrame || nativePresented;
   const statusColor = status === "error" ? "text-destructive" : "text-foreground";
-  const isConnected = status === "connected";
   const displays = meta?.displays ?? [];
   const activeDisplayModes = meta?.displayModes.find((entry) => entry.displayIndex === (meta?.activeDisplay ?? 0)) ?? null;
   const clipboardAllowed = clipboardEnabled && (meta?.clipboardAllowed ?? true);
@@ -1844,6 +2137,8 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
   const detailSelectClass =
     "h-7 w-full appearance-none rounded-md border border-input bg-background px-2.5 pr-7 text-[11.5px] font-medium text-foreground transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50";
 
+  const menuPositionClass = `${menuPlacement.vertical === "up" ? "bottom-full mb-1.5" : "top-full mt-1.5"} ${menuPlacement.horizontal === "left" ? "left-0" : "right-0"}`;
+
   return (
     <div
       ref={rootRef}
@@ -1882,12 +2177,27 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
       <div
         ref={controlsRef}
         data-testid="remote-desktop-session-controls"
+        data-rd-controls-docked={dockControlsInFlow ? "true" : "false"}
         className={
-          toolbarPosition
-            ? cn("pointer-events-none absolute z-30", launcherVisible ? "w-[calc(100%-1.5rem)] max-w-4xl" : "w-max")
-            : "pointer-events-none absolute inset-x-3 top-3 z-30 mx-auto max-w-4xl"
+          dockControlsInFlow
+            ? cn(
+              "relative z-30 flex shrink-0 border-b border-border/60 bg-background px-3 py-1.5",
+              toolbarPosition
+                ? toolbarPosition.x < 0.34
+                  ? "justify-start"
+                  : toolbarPosition.x > 0.66
+                    ? "justify-end"
+                    : "justify-center"
+                : "justify-center",
+            )
+            : toolbarPosition
+              ? cn(
+                "pointer-events-none absolute z-30",
+                launcherVisible ? "w-fit max-w-[min(56rem,calc(100%-1.5rem))]" : "w-max",
+              )
+              : "pointer-events-none absolute inset-x-3 top-3 z-30 mx-auto w-fit max-w-[min(56rem,calc(100%-1.5rem))]"
         }
-        style={toolbarPosition ? { left: controlsOffset?.left ?? 0, top: controlsOffset?.top ?? 0 } : undefined}
+        style={!dockControlsInFlow && toolbarPosition ? { left: controlsOffset?.left ?? 0, top: controlsOffset?.top ?? 0 } : undefined}
         onPointerDown={handleControlsPointerDown}
         onPointerMove={handleControlsPointerMove}
         onPointerUp={finishControlsDrag}
@@ -1899,8 +2209,17 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
           event.stopPropagation();
         }}
         onDoubleClick={resetControlsPosition}
-        onMouseEnter={() => { setLauncherPinned(true); setLauncherVisible(true); }}
-        onMouseLeave={() => setLauncherPinned(false)}
+        onMouseEnter={() => {
+          pointerInsideControlsRef.current = true;
+          if (hoverExpandBlockedRef.current) return;
+          setLauncherPinned(true);
+          setLauncherVisible(true);
+        }}
+        onMouseLeave={() => {
+          pointerInsideControlsRef.current = false;
+          hoverExpandBlockedRef.current = false;
+          setLauncherPinned(false);
+        }}
         onFocusCapture={() => setLauncherPinned(true)}
         onBlurCapture={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setLauncherPinned(false); }}
       >
@@ -1908,10 +2227,16 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
           <button
             type="button"
             aria-label="Session controls"
-            title="Drag to move, double-click to reset"
-            data-rd-drag-handle
-            onClick={() => setLauncherVisible(true)}
-            className="pointer-events-auto mx-auto flex h-8 items-center gap-2 rounded-full border border-border bg-popover/90 px-3 text-[12px] font-medium text-popover-foreground shadow-elevation-3 backdrop-blur-sm transition-colors hover:bg-popover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            title={dockControlsInFlow ? undefined : "Drag to move, double-click to reset"}
+            data-rd-drag-handle={dockControlsInFlow ? undefined : ""}
+            onClick={() => {
+              hoverExpandBlockedRef.current = false;
+              setLauncherVisible(true);
+            }}
+            className={cn(
+              "pointer-events-auto flex h-8 items-center gap-2 rounded-full border border-border bg-popover/90 px-3 text-[12px] font-medium text-popover-foreground shadow-elevation-3 backdrop-blur-sm transition-colors hover:bg-popover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+              !dockControlsInFlow && "mx-auto",
+            )}
           >
             <span className={`size-2 shrink-0 rounded-full ${statusDotClass(status, wireState)}`} aria-hidden />
             <span className="max-w-[180px] truncate">{meta?.hostName || label}</span>
@@ -1921,18 +2246,26 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
 
         <div
           hidden={!launcherVisible}
-          className="pointer-events-auto overflow-visible rounded-xl border border-border bg-popover/95 text-popover-foreground shadow-elevation-4 backdrop-blur-sm"
+          className={cn(
+            "pointer-events-auto overflow-visible rounded-xl border border-border bg-popover/95 text-popover-foreground shadow-elevation-4 backdrop-blur-sm",
+            dockControlsInFlow && "w-fit max-w-full",
+          )}
         >
           <div
             ref={toolbarRef}
             data-testid="remote-desktop-stream-toolbar"
             role="group"
             aria-label="Session controls"
-            className="relative z-30 flex min-h-11 shrink-0 cursor-grab flex-wrap items-center justify-between gap-2 px-3 py-1.5 text-[12px] active:cursor-grabbing"
-            title="Drag to move, double-click to reset"
+            className={cn(
+              "relative z-30 flex min-h-11 shrink-0 flex-wrap items-center justify-between gap-2 px-3 py-1.5 text-[12px]",
+              !dockControlsInFlow && "cursor-grab active:cursor-grabbing",
+            )}
+            title={dockControlsInFlow ? undefined : "Drag to move, double-click to reset"}
           >
             <div className="flex min-w-0 items-center gap-2">
-              <GripVertical aria-hidden="true" className="-ml-1 size-3.5 shrink-0 text-muted-foreground" />
+              {!dockControlsInFlow ? (
+                <GripVertical aria-hidden="true" className="-ml-1 size-3.5 shrink-0 text-muted-foreground" />
+              ) : null}
               <span
                 className={`size-2 shrink-0 rounded-full ${statusDotClass(status, wireState)}`}
                 aria-hidden
@@ -2006,7 +2339,7 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                       : "Display info"
                   }
                   className={toolbarBtn(openMenu === "display")}
-                  onClick={() => setOpenMenu((cur) => (cur === "display" ? null : "display"))}
+                  onClick={(event) => toggleMenu("display", event.currentTarget)}
                 >
                   <Monitor className="size-3.5" aria-hidden />
                   <span className="hidden md:inline">
@@ -2016,7 +2349,12 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                 {openMenu === "display" ? (
                   <div
                     data-testid="rd-display-menu"
-                    className="absolute right-0 top-full z-40 mt-1.5 w-60 rounded-lg border border-border bg-popover p-1.5 text-popover-foreground shadow-elevation-4 animate-enter motion-reduce:animate-none"
+                    data-menu-vertical={menuPlacement.vertical}
+                    data-menu-horizontal={menuPlacement.horizontal}
+                    className={cn(
+                      "absolute z-40 w-60 rounded-lg border border-border bg-popover p-1.5 text-popover-foreground shadow-elevation-4 animate-enter motion-reduce:animate-none",
+                      menuPositionClass,
+                    )}
                   >
                     <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-[0.06em] text-muted-foreground/80">
                       Remote displays
@@ -2107,7 +2445,7 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                   disabled={!isConnected}
                   title="Special keys & shortcut capture"
                   className={toolbarBtn(openMenu === "keys")}
-                  onClick={() => setOpenMenu((cur) => (cur === "keys" ? null : "keys"))}
+                  onClick={(event) => toggleMenu("keys", event.currentTarget)}
                 >
                   <Keyboard className="size-3.5" aria-hidden />
                   <span className="hidden md:inline">Keys</span>
@@ -2115,7 +2453,12 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                 {openMenu === "keys" ? (
                   <div
                     data-testid="rd-keys-menu"
-                    className="absolute right-0 top-full z-40 mt-1.5 w-56 rounded-lg border border-border bg-popover p-1.5 text-popover-foreground shadow-elevation-4 animate-enter motion-reduce:animate-none"
+                    data-menu-vertical={menuPlacement.vertical}
+                    data-menu-horizontal={menuPlacement.horizontal}
+                    className={cn(
+                      "absolute z-40 w-56 rounded-lg border border-border bg-popover p-1.5 text-popover-foreground shadow-elevation-4 animate-enter motion-reduce:animate-none",
+                      menuPositionClass,
+                    )}
                   >
                     <button
                       type="button"
@@ -2190,7 +2533,7 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                   disabled={!isConnected}
                   title="Scale & stream quality"
                   className={toolbarBtn(openMenu === "quality")}
-                  onClick={() => setOpenMenu((cur) => (cur === "quality" ? null : "quality"))}
+                  onClick={(event) => toggleMenu("quality", event.currentTarget)}
                 >
                   <SlidersHorizontal className="size-3.5" aria-hidden />
                   <span className="hidden lg:inline">{fitMode === "fit" ? "Fit" : fitMode === "stretch" ? "Stretch" : "1:1"}</span>
@@ -2198,7 +2541,12 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                 {openMenu === "quality" ? (
                   <div
                     data-testid="rd-quality-menu"
-                    className="absolute right-0 top-full z-40 mt-1.5 w-64 rounded-lg border border-border bg-popover p-1.5 text-popover-foreground shadow-elevation-4 animate-enter motion-reduce:animate-none"
+                    data-menu-vertical={menuPlacement.vertical}
+                    data-menu-horizontal={menuPlacement.horizontal}
+                    className={cn(
+                      "absolute z-40 w-64 rounded-lg border border-border bg-popover p-1.5 text-popover-foreground shadow-elevation-4 animate-enter motion-reduce:animate-none",
+                      menuPositionClass,
+                    )}
                   >
                     <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-[0.06em] text-muted-foreground/80">
                       View scale
@@ -2318,9 +2666,9 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                   disabled={!isConnected}
                   title={clipboardAllowed ? "Clipboard sync" : "Clipboard disabled by host"}
                   className={toolbarBtn(openMenu === "clipboard")}
-                  onClick={() => {
+                  onClick={(event) => {
                     setHasUnreadClipboard(false);
-                    setOpenMenu((cur) => (cur === "clipboard" ? null : "clipboard"));
+                    toggleMenu("clipboard", event.currentTarget);
                   }}
                 >
                   <span className="relative inline-flex">
@@ -2336,7 +2684,12 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                 {openMenu === "clipboard" ? (
                   <div
                     data-testid="rd-clipboard-menu"
-                    className="absolute right-0 top-full z-40 mt-1.5 w-72 rounded-lg border border-border bg-popover p-3 text-popover-foreground shadow-elevation-4 animate-enter motion-reduce:animate-none"
+                    data-menu-vertical={menuPlacement.vertical}
+                    data-menu-horizontal={menuPlacement.horizontal}
+                    className={cn(
+                      "absolute z-40 w-72 rounded-lg border border-border bg-popover p-3 text-popover-foreground shadow-elevation-4 animate-enter motion-reduce:animate-none",
+                      menuPositionClass,
+                    )}
                   >
                     <div className="mb-2.5 flex items-center justify-between">
                       <span className="text-[12px] font-semibold text-foreground">Clipboard</span>
@@ -2474,7 +2827,7 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                   disabled={!isConnected}
                   title="Upload or download files"
                   className={toolbarBtn(openMenu === "files")}
-                  onClick={() => setOpenMenu((cur) => (cur === "files" ? null : "files"))}
+                  onClick={(event) => toggleMenu("files", event.currentTarget)}
                 >
                   <FolderUp className="size-3.5" aria-hidden />
                   <span className="hidden lg:inline">Files</span>
@@ -2482,7 +2835,12 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                 {openMenu === "files" ? (
                   <div
                     data-testid="rd-files-menu"
-                    className="absolute right-0 top-full z-40 mt-1.5 w-80 rounded-lg border border-border bg-popover p-3 text-popover-foreground shadow-elevation-4 animate-enter motion-reduce:animate-none"
+                    data-menu-vertical={menuPlacement.vertical}
+                    data-menu-horizontal={menuPlacement.horizontal}
+                    className={cn(
+                      "absolute z-40 w-80 rounded-lg border border-border bg-popover p-3 text-popover-foreground shadow-elevation-4 animate-enter motion-reduce:animate-none",
+                      menuPositionClass,
+                    )}
                   >
                     <div className="mb-2.5 flex items-center justify-between gap-2">
                       <span className="text-[12px] font-semibold text-foreground">File transfer</span>
@@ -2618,6 +2976,18 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                 onClick={handleToggleFullscreen}
               >
                 {isFullscreen ? <Minimize2 className="size-3.5" aria-hidden /> : <Maximize2 className="size-3.5" aria-hidden />}
+              </button>
+
+              <button
+                type="button"
+                data-testid="rd-controls-minimize"
+                aria-label="Minimize session controls"
+                title="Minimize controls"
+                disabled={showOverlay}
+                className={toolbarBtn(false)}
+                onClick={handleMinimizeControls}
+              >
+                <ChevronUp className="size-3.5" aria-hidden />
               </button>
 
               <span className="mx-1 h-4 w-px bg-border" aria-hidden />
@@ -2783,6 +3153,25 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
             : "relative flex min-h-0 min-w-0 flex-1 items-center justify-center overflow-hidden"
         }
       >
+        <textarea
+          ref={imeProxyRef}
+          data-testid="remote-desktop-ime-proxy"
+          data-rd-capture-keys={capturingKeys ? "true" : "false"}
+          aria-label={`Keyboard input for ${label}`}
+          tabIndex={-1}
+          autoComplete="off"
+          autoCorrect="off"
+          autoCapitalize="off"
+          spellCheck={false}
+          className="pointer-events-none absolute left-0 top-0 h-px w-px resize-none overflow-hidden border-0 p-0 opacity-0"
+          onKeyDown={(event) => handleKey(event, true)}
+          onKeyUp={(event) => handleKey(event, false)}
+          onCompositionStart={handleCompositionStart}
+          onCompositionEnd={handleCompositionEnd}
+          onChange={handleImeProxyChange}
+          onPaste={handleImeProxyPaste}
+          onBlur={handleInputBlur}
+        />
         <canvas
           ref={canvasRef}
           tabIndex={0}
@@ -2811,8 +3200,10 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
           onContextMenu={(event) => event.preventDefault()}
           onKeyDown={(event) => handleKey(event, true)}
           onKeyUp={(event) => handleKey(event, false)}
+          onCompositionStart={handleCompositionStart}
           onCompositionEnd={handleCompositionEnd}
-          onBlur={releasePressedKeys}
+          onFocus={() => { if (inputEnabled && !pointerLocked) focusRemoteInput(); }}
+          onBlur={handleInputBlur}
         />
         {fileDragActive ? (
           <div
