@@ -1819,6 +1819,7 @@ impl GridSocketTestHarness {
         ));
         let (session_id, mut pty_rx) = pty.spawn(command, cols, rows).expect("spawn test session");
         hub.register_session(&session_id);
+        hub.record_initial_size(&session_id, cols, rows);
         let publish_session_id = session_id.clone();
         let publish_hub = Arc::clone(&hub);
         tokio::spawn(async move {
