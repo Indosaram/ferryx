@@ -475,27 +475,19 @@ impl ScreenMirror {
                 top.saturating_sub(back),
             ))?;
         }
-        let snapshot = self.terminal.render_snapshot();
+        let previous = self.grid_cache.as_ref().filter(|frame| back == 0 && frame.epoch == self.epoch);
+        let snapshot = self.terminal.shared_grid_snapshot(previous.map(|frame| frame.lines.as_slice()));
         if back > 0 {
             self.terminal.scroll_viewport(crate::native_terminal::ScrollViewport::Bottom)?;
         }
         let snapshot = snapshot?;
-        let previous = self.grid_cache.as_ref().filter(|f| {
-            f.cols == snapshot.cols && f.rows == snapshot.rows && back == 0
-        });
-        let lines = snapshot.grid.into_iter().enumerate().map(|(index, cells)| {
-            match previous.and_then(|f| f.lines.get(index)).filter(|row| ***row == cells) {
-                Some(row) => Arc::clone(row),
-                None => Arc::new(cells),
-            }
-        }).collect();
         let frame = MirrorFrame {
             generation: self.generation,
             epoch: self.epoch,
             cols: snapshot.cols,
             rows: snapshot.rows,
             cursor: snapshot.cursor,
-            lines,
+            lines: snapshot.grid,
         };
         if back == 0 {
             self.grid_cache = Some(frame.clone());
@@ -555,6 +547,21 @@ impl Drop for ScreenMirror {
 mod tests {
     use super::*;
     use crate::native_terminal::compression::COMPRESSION_IDLE_DELAY;
+
+    #[test]
+    fn grid_export_copies_only_changed_rows() {
+        let mut mirror = ScreenMirror::new(80, 24).unwrap();
+        mirror.feed(b"first\r\nsecond");
+        let initial = mirror.grid_frame(0).unwrap();
+        mirror.feed(b"\x1b[1;1HX");
+        let changed = mirror.grid_frame(0).unwrap();
+        assert!(!Arc::ptr_eq(&initial.lines[0], &changed.lines[0]));
+        assert!(initial.lines.iter().zip(&changed.lines).skip(1).all(|(a, b)| Arc::ptr_eq(a, b)));
+        assert_eq!(initial.epoch, changed.epoch);
+        assert_ne!(initial.generation, changed.generation);
+        mirror.resize(60, 12);
+        assert_ne!(changed.epoch, mirror.grid_frame(0).unwrap().epoch);
+    }
 
     #[test]
     fn osc_window_and_icon_titles_reach_the_visible_screen() {
