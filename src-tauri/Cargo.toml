@@ -136,6 +136,7 @@ qa-scripted-presence = ["vault-scripted-presence"]
 
 [dependencies]
 ferryx-hub = { path = "../crates/ferryx-hub" }
+ferryx-calendar = { path = "../crates/ferryx-calendar" }
 keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74" }
 keyferryx = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74" }
 postcard = { version = "1", features = ["alloc"] }
@@ -147,6 +148,7 @@ ferryx-rd-render = { path = "../crates/ferryx-rd/ferryx-rd-render", optional = t
 ferryx-rd-app = { path = "../crates/ferryx-rd/ferryx-rd-app", optional = true, features = ["ffmpeg"] }
 ferryx-browser-import = { path = "../crates/ferryx-browser-import" }
 ferryx-mail = { path = "../crates/ferryx-mail" }
+ferryx-ptykeeper = { path = "../crates/ferryx-ptykeeper" }
 ferryx-browser-engine-protocol = { path = "../crates/browser-engine-protocol" }
 async-trait = "0.1"
 tauri = { version = "2", features = ["macos-private-api", "test", "unstable", "image-png", "devtools"], optional = true }
@@ -162,6 +164,8 @@ age = { version = "0.11", default-features = false, features = ["armor", "cli-co
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 bytes = "1.12"
 libc = "0.2"
+# The remote helper's event loop (ferryx_scope/ssh/reactor.rs), compiled into this crate too.
+polling = "3.11"
 # kimi keys its session folders by md5(cwd); the history reader re-derives it to recover the cwd.
 md-5 = "0.10"
 anyhow = "1.0"

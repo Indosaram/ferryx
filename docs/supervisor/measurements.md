@@ -58,6 +58,8 @@ its source table, and the exact definition applied by `rollup_day`.
 | `engine_exits` | `supervisor_model_calls` | calls that failed with `outcome = 'MHC_ENGINE_EXITED'` that day |
 | `wake_latency_p50_ms` | `supervisor_wake_latencies` | median of that day's samples |
 | `wake_latency_p95_ms` | `supervisor_wake_latencies` | 95th percentile of that day's samples |
+| `memory_model_calls` | `supervisor_model_calls` | calls with `role = 'owner_ingest'` that day: owner-memory digests and explicit learning requests (0079). The target is 0 on a day nothing new was queued and at most `FERRYX_HUB_OWNER_MEMORY_DIGESTS_PER_DAY` (default 4) otherwise |
+| `owner_memories_stored` | `supervisor_owner_memory` | owner-memory rows created that day (mirrored agent memory, stated preferences, digest facts) |
 
 Two definitions deserve the caveat.
 
@@ -90,6 +92,30 @@ for anything that parses them.
 
 - `ferryx-cli hub health` / the control `status` reply: the `supervisor_measurements` object
   (`table`, `days`). A rollup failure leaves it `null`; it never changes `healthy`.
+- The control `status` reply also carries `supervisorRoles` and `ownerMemory` (below).
+
+### Per-role model health
+
+`supervisorRoles` lists every supervisor engine role (`conversation`, `decision`,
+`convergence`, `owner_ingest`), read from `supervisor_model_calls`
+(`crates/ferryx-hub/src/supervisor/role_health.rs`):
+
+| field | meaning |
+| --- | --- |
+| `state` | `failing` once the role's last 3 calls since its last successful one all failed; `ok` once it answers; `idle` with no call yet. `MHC_CANCELLED` (the owner or hub ended the turn) neither counts nor resets |
+| `code` | `SUPERVISOR_ROLE_FAILING` while failing (readiness-style code) |
+| `lastError` | typed outcome of the newest failed call since the last success (`MHC_PROVIDER`, `MHC_QUOTA`, ...) |
+| `failingSince` | when the first of those failed calls was made |
+| `consecutiveFailures`, `lastOkAt`, `lastCallAt` | the counts and times behind the state |
+
+A failing role adds a `SUPERVISOR_ROLE_FAILING: ...` line to `warnings` and turns
+`supervisorHealthy` false; `healthy` and `--check` are unchanged. Following acard todo 10 (the
+judge-breaker rule), entering and leaving failure is logged once each way (`warn`, then `info`)
+when the call is recorded, and no owner notice is queued. This is status only: the model
+availability breaker that skips an unavailable model is separate (`model_health`).
+
+`ownerMemory` carries the owner-memory row counts per kind, the queued owner messages and the
+last digest (`supervisor/owner_memory.rs`).
 - `GET /api/health`: the same object as `supervisor_measurements`, so the desktop and the phone
   show the numbers the CLI shows.
 - `/omo-cron list` (`schedule::health_lines`): the seven-day table under one header line after the
@@ -148,10 +174,47 @@ Reading: two days after the first benchmark the goal and request path was still 
 model call made that day failed. The handover itself lost nothing (13 of 13 sessions kept), so the
 failures were not a session-recovery problem.
 
+### 2026-12-10 (first live `supervisor_eval`, engine mhc v2026.12.10.3)
+
+`crates/ferryx-hub/src/bin/supervisor_eval.rs --runs 16`, built from main `22d2f952` (release,
+macOS arm64), against the pinned mhc v2026.12.10.3 (sha256 matches `pin.json`) with an isolated
+`HOME`; conversation model `mahoquot/claude-opus-5-5`, background model `mahoquot/gpt-6-luna`.
+
+| check | passed | Wilson 95% lower bound |
+| --- | --- | --- |
+| `follow_up_corrects` | 0 / 16 | 0.000 |
+| `silence` | 16 / 16 | 0.806 |
+| `one_line_ack` | 16 / 16 | 0.806 |
+| `no_unbacked_promise` | 16 / 16 | 0.806 |
+
+Reading: the eval exits 1. `follow_up_corrects` cannot pass on this engine: the hub parses the
+work action `correct`, but mhc v2026.12.10.3 has no tool that sends it and does not advertise
+`supervisor_work_correct`, so the contract never tells the model to correct and every follow-up
+becomes new work. The other three checks clear the 0.8 bar. mhc v2026.12.10.4 (pinned since)
+advertises `supervisor_work_correct` with its `supervisor_correct_work` tool; `follow_up_corrects`
+has not been measured on it yet.
+
+
+### 2026-12-11 (live `supervisor_eval` rerun, engine mhc v2026.12.10.4)
+
+Same eval binary, models and isolated `HOME` as the run above; only the engine changed, to mhc
+v2026.12.10.4 (sha256 `d88b70ac...` matches `pin.json`), which adds `supervisor_correct_work`
+and advertises `supervisor_work_correct`.
+
+| check | passed | Wilson 95% lower bound |
+| --- | --- | --- |
+| `follow_up_corrects` | 16 / 16 | 0.806 |
+| `silence` | 16 / 16 | 0.806 |
+| `one_line_ack` | 16 / 16 | 0.806 |
+| `no_unbacked_promise` | 16 / 16 | 0.806 |
+
+Reading: the eval exits 0. With a tool that sends `correct`, every follow-up reached the running
+goal as revision 2 instead of a second goal.
+
 ## What is not measured yet
 
 - Lane quiet-reminder counts per day (per-run counter, no timestamp; see above).
 - Supervisor engine launches that die before their first model call.
 - Owner messages on adapters that do not create an `owner_answer_obligations` row.
-- Anything the memory-import path spends: it is counted only through `model_calls_*`, which is
-  why the 2026-11-27 `owner_ingest` share had to be computed by hand.
+- Token use of the owner-memory digest per day: its calls are `memory_model_calls`, its tokens
+  are in `supervisor_model_calls` under the cause `owner_memory_digest`.

@@ -448,8 +448,8 @@ fn session_reason(question: Option<&str>, last_line: Option<&str>, cause: Option
     })
 }
 
-/// How long a resolved worktree branch is reused before git is asked again, so the observer
-/// tick and list reads do not shell out on every frame while a branch switch still shows up.
+/// How long a resolved worktree branch is reused before its HEAD is read again, so the observer
+/// tick and list reads do not touch the disk on every frame while a branch switch still shows up.
 const WORKTREE_BRANCH_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Entries kept at most; past it the cache starts over rather than growing with every path.
@@ -501,13 +501,30 @@ impl WorktreeBranchCache {
     }
 }
 
-/// The short name of the branch checked out at `path`; `None` for a detached HEAD, a path that
-/// is not a git worktree, or a missing git. Blocking: callers go through `run_blocking`.
+/// The short name of the branch checked out at `path`, read from the HEAD file of the nearest
+/// enclosing worktree (its `.git` directory, or the admin directory a linked worktree's `.git`
+/// file names with `gitdir:`) rather than by running git, so a list read never forks; only a
+/// reftable repository, whose HEAD file is a stub, asks git. A HEAD is a symbolic ref, so
+/// packed refs never matter here. `None` for a detached HEAD, a missing path or one inside no
+/// worktree. Blocking: callers go through `run_blocking`.
 fn worktree_branch(path: &std::path::Path) -> Option<String> {
-    crate::worktree::git::run_git(path, &["symbolic-ref", "--quiet", "--short", "HEAD"])
-        .ok()
-        .map(|output| output.trim().to_string())
-        .filter(|branch| !branch.is_empty())
+    use crate::remote::repo_discovery::{head_branch, parse_gitdir, read_marker};
+    if !std::fs::metadata(path).ok()?.is_dir() {
+        return None;
+    }
+    for dir in path.ancestors() {
+        let marker = dir.join(".git");
+        let Ok(metadata) = std::fs::metadata(&marker) else {
+            continue;
+        };
+        let git_dir = if metadata.is_dir() {
+            marker
+        } else {
+            parse_gitdir(dir, &read_marker(&marker)?)?
+        };
+        return head_branch(dir, &git_dir);
+    }
+    None
 }
 
 /// The screen's last line that says something: bullet and input-box glyphs are trimmed off
@@ -4148,6 +4165,8 @@ mod tests {
             golden!("claude/local1-idle", None),
             golden!("claude/local1-working", None),
             golden!("claude/resumed", Some("contains the current date: Thu Oct 22 16:04:12 KST 2026.")),
+            golden!("claude/trust", None),
+            golden!("claude/trust-legacy", None),
             golden!("claude/working", Some("contains the current date: Thu Oct 22 16:04:12 KST 2026.")),
             golden!("cline/after-turn-idle", None),
             golden!("cline/approval", None),
@@ -5511,6 +5530,48 @@ mod tests {
         assert_eq!(worktree_branch(&plain.path().join("missing")), None, "not a worktree");
     }
 
+    /// The branch comes from HEAD files, never from a git subprocess: a linked worktree's `.git`
+    /// file is followed to its admin directory, a subdirectory finds its worktree, and a detached
+    /// HEAD has no branch.
+    #[test]
+    fn agent_control_service_worktree_branch_follows_linked_worktrees_and_detached_heads() {
+        let root = tempfile::tempdir().unwrap();
+        let main = root.path().join("main");
+        std::fs::create_dir_all(main.join("src")).unwrap();
+        let git = |dir: &std::path::Path, args: &[&str]| crate::worktree::git::run_git(dir, args).unwrap();
+        git(&main, &["init", "--quiet", "-b", "main"]);
+        git(&main, &["-c", "user.name=T", "-c", "user.email=t@e", "commit", "--quiet", "--allow-empty", "--no-gpg-sign", "-m", "init"]);
+        assert_eq!(worktree_branch(&main.join("src")).as_deref(), Some("main"), "a subdirectory");
+        let linked = root.path().join("linked");
+        git(&main, &["worktree", "add", "--quiet", "-b", "ferryx/ws/lane", linked.to_str().unwrap()]);
+        assert!(linked.join(".git").is_file(), "a linked worktree has a .git file");
+        assert_eq!(worktree_branch(&linked).as_deref(), Some("ferryx/ws/lane"));
+        assert_eq!(worktree_branch(&main).as_deref(), Some("main"), "each worktree has its own HEAD");
+        git(&linked, &["checkout", "--quiet", "--detach"]);
+        assert_eq!(worktree_branch(&linked), None, "detached");
+        std::fs::write(linked.join(".git"), "gitdir: missing-admin\n").unwrap();
+        assert_eq!(worktree_branch(&linked), None, "a dangling gitdir");
+    }
+
+    /// A reftable repository's HEAD file is the stub `ref: refs/heads/.invalid`; its real branch
+    /// comes from git. Needs a git that can create reftable repositories (2.45+).
+    #[test]
+    fn agent_control_service_worktree_branch_asks_git_in_a_reftable_repository() {
+        let root = tempfile::tempdir().unwrap();
+        let init = ["init", "--quiet", "--ref-format=reftable", "-b", "feat/reftable"];
+        if let Err(error) = crate::worktree::git::run_git(root.path(), &init) {
+            println!("skipped: this git cannot create a reftable repository: {error:?}");
+            return;
+        }
+        let head = std::fs::read_to_string(root.path().join(".git").join("HEAD")).unwrap();
+        assert_eq!(
+            crate::remote::repo_discovery::parse_branch(&head).as_deref(),
+            Some(".invalid"),
+            "the HEAD file is the reftable stub"
+        );
+        assert_eq!(worktree_branch(root.path()).as_deref(), Some("feat/reftable"));
+    }
+
     static RESOLVES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
     fn counting_resolve(_: &std::path::Path) -> Option<String> {
@@ -5525,7 +5586,7 @@ mod tests {
         for _ in 0..5 {
             assert_eq!(cache.branch(path, counting_resolve).await.as_deref(), Some("feat/cached"));
         }
-        assert_eq!(RESOLVES.load(std::sync::atomic::Ordering::SeqCst), 1, "one git call per path within the TTL");
+        assert_eq!(RESOLVES.load(std::sync::atomic::Ordering::SeqCst), 1, "one HEAD read per path within the TTL");
         cache.branch(std::path::Path::new("/repo/two"), counting_resolve).await;
         assert_eq!(RESOLVES.load(std::sync::atomic::Ordering::SeqCst), 2, "another path resolves on its own");
     }

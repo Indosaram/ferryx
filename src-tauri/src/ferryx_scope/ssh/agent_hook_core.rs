@@ -236,6 +236,23 @@ pub fn provider_session(agent: &str, payload: &Value) -> Option<Value> {
     Some(Value::Object(session))
 }
 
+/// Longest model id a report carries, in characters.
+const MAX_MODEL_CHARS: usize = 128;
+
+/// The model a session-start payload says the agent runs: claude's and codex's SessionStart
+/// carry `model` (measured: `claude-haiku-5-5`, `gpt-5.6-luna`). A supervisor lane with a pinned
+/// model reads it back before it sends its brief. Every other event and agent reports none.
+pub fn started_model(agent: &str, event: &str, payload: &Value) -> Option<String> {
+    if !matches!((agent, event), ("claude" | "codex", "SessionStart")) {
+        return None;
+    }
+    let model = text(payload, "model", "model")?;
+    if model.chars().any(char::is_control) {
+        return None;
+    }
+    Some(model.chars().take(MAX_MODEL_CHARS).collect())
+}
+
 /// What a blocked pane is waiting on: the tool and the agent's own description of the request.
 ///
 /// Grok announces its approval screen with a `Notification` that names no tool, so the
@@ -317,6 +334,9 @@ pub fn prepare(
         if let Some(detail) = blocked_detail(&payload) {
             report.insert("detail".into(), Value::from(detail));
         }
+    }
+    if let Some(model) = started_model(agent, event, &payload) {
+        report.insert("model".into(), Value::from(model));
     }
     if let Endpoint::Tcp { token, .. } = &endpoint {
         report.insert("token".into(), Value::from(token.as_str()));

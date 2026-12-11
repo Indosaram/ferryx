@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 use ferryx_rd_proto::{InputEvent as WireInputEvent, InputEventType};
 
 use crate::inject_linux::{
-    ascii_to_evdev, decode_utf16_unit, macos_keycode_to_evdev, map_normalized_to_output,
-    OutputGeometry,
+    decode_utf16_unit, flushes_pending_text, inject_x11_unicode_for_display,
+    macos_keycode_to_evdev, map_normalized_to_output, text_input_route, OutputGeometry,
+    TextInputRoute, UnicodeBatch, UnicodeWorker,
 };
 use crate::modifier_keys::{is_modifier_key, KeyAction, ModifierKeys};
 use crate::session::{linux_capture_pipeline, native_pipeline, LinuxRawFrame};
@@ -443,6 +444,8 @@ pub struct X11InputInjector {
     modifiers: ModifierKeys,
     held_keys: std::collections::HashSet<u16>,
     pending_surrogate: Option<u16>,
+    unicode_batch: UnicodeBatch,
+    unicode_worker: UnicodeWorker,
     /// Sub-notch wheel pixels carried to the next event, per axis.
     wheel_remainder: (f32, f32),
 }
@@ -468,6 +471,8 @@ fn x11_wheel_notches(remainder: &mut (f32, f32), dx: f32, dy: f32) -> (i32, i32)
 
 impl Drop for X11InputInjector {
     fn drop(&mut self) {
+        let _ = self.unicode_batch.take_pending();
+        self.pending_surrogate = None;
         if !self.display.is_null() {
             unsafe {
                 (self.x11.close_display)(self.display);
@@ -485,6 +490,8 @@ impl X11InputInjector {
         if display.is_null() {
             return Err(io::Error::other("XOpenDisplay returned null"));
         }
+        let worker_display: std::ffi::OsString =
+            std::os::unix::ffi::OsStringExt::from_vec(display_name.as_bytes().to_vec());
         Ok(Self {
             x11,
             xtest,
@@ -493,12 +500,29 @@ impl X11InputInjector {
             modifiers: ModifierKeys::default(),
             held_keys: std::collections::HashSet::new(),
             pending_surrogate: None,
+            unicode_batch: UnicodeBatch::default(),
+            unicode_worker: UnicodeWorker::spawn(move |text| {
+                inject_x11_unicode_for_display(Some(worker_display.as_os_str()), text)
+            }),
             wheel_remainder: (0.0, 0.0),
         })
     }
 
     pub fn update_geometry(&mut self, geometry: OutputGeometry) {
         self.geometry = geometry;
+    }
+
+    /// Flush coalesced non-ASCII text once the idle batch window has elapsed.
+    pub fn flush_idle_text(&mut self, now: Instant) {
+        if let Some(text) = self.unicode_batch.take_if_idle(now) {
+            self.unicode_worker.submit(text);
+        }
+    }
+
+    fn flush_pending_text(&mut self) {
+        if let Some(text) = self.unicode_batch.take_pending() {
+            self.unicode_worker.submit(text);
+        }
     }
 
     fn fake_key_evdev(&self, evdev_code: u16, down: bool) {
@@ -535,6 +559,18 @@ impl X11InputInjector {
             || !event.scroll_dy.is_finite()
         {
             return Ok(());
+        }
+        if flushes_pending_text(event.event_type) {
+            self.flush_pending_text();
+        }
+        if matches!(
+            event.event_type,
+            InputEventType::KeyDown
+                | InputEventType::KeyUp
+                | InputEventType::FlagsChanged
+                | InputEventType::Reset
+        ) {
+            self.unicode_worker.wait_idle();
         }
         match event.event_type {
             InputEventType::MouseMove
@@ -621,14 +657,25 @@ impl X11InputInjector {
             }
             InputEventType::UnicodeChar => {
                 if let Some(ch) = decode_utf16_unit(&mut self.pending_surrogate, event.key_code)? {
-                    if let Some((key, shift)) = ascii_to_evdev(ch) {
-                        if shift {
-                            self.fake_key_evdev(42, true);
-                        }
-                        self.fake_key_evdev(key.code(), true);
-                        self.fake_key_evdev(key.code(), false);
-                        if shift {
-                            self.fake_key_evdev(42, false);
+                    if ch != '\0' {
+                        match text_input_route(ch) {
+                            TextInputRoute::Evdev(key, shift) => {
+                                self.flush_pending_text();
+                                self.unicode_worker.wait_idle();
+                                if shift {
+                                    self.fake_key_evdev(42, true);
+                                }
+                                self.fake_key_evdev(key.code(), true);
+                                self.fake_key_evdev(key.code(), false);
+                                if shift {
+                                    self.fake_key_evdev(42, false);
+                                }
+                            }
+                            TextInputRoute::Unicode => {
+                                if let Some(text) = self.unicode_batch.push(ch, Instant::now()) {
+                                    self.unicode_worker.submit(text);
+                                }
+                            }
                         }
                     }
                 }
@@ -645,6 +692,7 @@ impl X11InputInjector {
                 }
                 let actions = self.modifiers.release_all();
                 self.apply_modifiers(&actions);
+                self.pending_surrogate = None;
                 self.wheel_remainder = (0.0, 0.0);
             }
             InputEventType::RelativeMove

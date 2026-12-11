@@ -272,6 +272,22 @@ impl RdClipboardBridge {
         }
     }
 
+    /// Suppresses the next auto-sync send when the local pasteboard still holds `text`
+    /// right after an explicit manual send.
+    pub fn record_local_send(&mut self, text: &str) {
+        let snapshot = match self.clipboard.snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(err) => {
+                tracing::debug!(%err, "remote desktop clipboard read unavailable");
+                return;
+            }
+        };
+        if snapshot.text.as_deref() == Some(text) {
+            self.synchronizer
+                .record_remote_write(text, snapshot.change_count);
+        }
+    }
+
     pub fn poll_local_text(&mut self, allow_clipboard: bool) -> Option<String> {
         if !allow_clipboard {
             return None;
@@ -461,10 +477,15 @@ mod platform {
         })
     }
 
+    fn has_non_blank_env(name: &str) -> bool {
+        env::var_os(name)
+            .is_some_and(|value| value.to_str().map_or(!value.is_empty(), |s| !s.trim().is_empty()))
+    }
+
     fn backend() -> Result<Backend, ClipboardError> {
-        if env::var_os("WAYLAND_DISPLAY").is_some() && installed("wl-copy") && installed("wl-paste") {
+        if has_non_blank_env("WAYLAND_DISPLAY") && installed("wl-copy") && installed("wl-paste") {
             Ok(Backend::Wayland)
-        } else if env::var_os("DISPLAY").is_some() && installed("xclip") {
+        } else if has_non_blank_env("DISPLAY") && installed("xclip") {
             Ok(Backend::X11)
         } else {
             Err(unavailable("install wl-clipboard for Wayland or xclip for X11 clipboard support"))
@@ -829,5 +850,20 @@ mod tests {
         clipboard.set_text("world").unwrap();
         assert_eq!(bridge.poll_local_text(false), None);
         assert_eq!(bridge.poll_local_text(true), Some("world".to_owned()));
+    }
+
+    #[test]
+    fn clipboard_record_local_send_suppresses_matching_snapshot_only() {
+        let clipboard = MockClipboard::default();
+        let mut bridge = RdClipboardBridge::with_clipboard(clipboard.clone());
+        clipboard.set_text("manual").unwrap();
+        bridge.record_local_send("manual");
+        assert_eq!(bridge.poll_local_text(true), None);
+        assert_eq!(bridge.poll_local_text(true), None);
+
+        clipboard.set_text("fresh").unwrap();
+        bridge.record_local_send("different");
+        assert_eq!(bridge.poll_local_text(true), Some("fresh".to_owned()));
+        assert_eq!(bridge.poll_local_text(true), None);
     }
 }

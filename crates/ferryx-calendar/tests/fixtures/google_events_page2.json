@@ -1,0 +1,8 @@
+{
+  "kind": "calendar#events",
+  "items": [
+    {"kind": "calendar#event", "id": "focus1", "status": "confirmed", "summary": "Focus time",
+     "transparency": "transparent",
+     "start": {"dateTime": "2026-12-10T14:00:00+09:00"}, "end": {"dateTime": "2026-12-10T16:00:00+09:00"}}
+  ]
+}

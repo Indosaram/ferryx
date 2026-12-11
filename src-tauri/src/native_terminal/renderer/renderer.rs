@@ -1,13 +1,15 @@
 //! Ferryx Native Terminal WGPU Renderer Implementation.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use parking_lot::Mutex;
 use wgpu::util::DeviceExt;
 
-use super::atlas::GlyphAtlas;
+use super::atlas::{GlyphAtlasKey, SharedGlyphAtlas};
 use super::gpu_context::GpuContext;
 use super::images::{image_background_occluders, ImageTextures};
-use super::instances::prepare_visible_glyphs;
+use super::instances::{prepare_visible_glyphs, resident_visible_glyph_hashes};
 use super::pass::{
     encode_terminal_passes_with_surface_options, FrameVertexBuffers, TerminalPassOptions,
     TerminalPassResources, TerminalPassTarget,
@@ -45,11 +47,14 @@ pub struct OffscreenViewportOptions<'a> {
 pub struct NativeTerminalRenderer {
     config: RendererConfig,
     pipelines: Arc<RenderPipelines>,
-    atlas: GlyphAtlas,
+    // Shared with every renderer on this device that rasterizes the same font configuration.
+    atlas: Arc<Mutex<SharedGlyphAtlas>>,
+    atlas_key: GlyphAtlasKey,
+    /// Identifies this renderer's live glyphs in the shared atlas.
+    atlas_holder: u64,
     target: Option<RenderTarget>,
     uniform_buffer: wgpu::Buffer,
     uniform_bind_group: wgpu::BindGroup,
-    atlas_bind_group: wgpu::BindGroup,
     row_cache: RowCacheManager,
     image_textures: ImageTextures,
     vertex_buffers: FrameVertexBuffers,
@@ -79,8 +84,10 @@ impl NativeTerminalRenderer {
     }
 
     fn with_gpu(config: RendererConfig, gpu: GpuContext) -> Result<Self, NativeTerminalError> {
+        static NEXT_ATLAS_HOLDER: AtomicU64 = AtomicU64::new(1);
         let pipelines = gpu.render_pipelines();
-        let atlas = GlyphAtlas::new(&gpu.device);
+        let atlas_key = GlyphAtlasKey::for_config(&config);
+        let atlas = gpu.shared_glyph_atlas(atlas_key.clone());
 
         let uniform_buffer = gpu
             .device
@@ -102,34 +109,16 @@ impl NativeTerminalRenderer {
             }],
         });
 
-        let atlas_bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Atlas Bind Group"),
-            layout: &pipelines.atlas_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&atlas.mask_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&atlas.color_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&atlas.sampler),
-                },
-            ],
-        });
-
         Ok(Self {
             config,
             gpu,
             pipelines,
             atlas,
+            atlas_key,
+            atlas_holder: NEXT_ATLAS_HOLDER.fetch_add(1, Ordering::Relaxed),
             target: None,
             uniform_buffer,
             uniform_bind_group,
-            atlas_bind_group,
             row_cache: RowCacheManager::new(),
             image_textures: ImageTextures::default(),
             vertex_buffers: FrameVertexBuffers::default(),
@@ -142,9 +131,20 @@ impl NativeTerminalRenderer {
         })
     }
 
+    /// Returns a lock handle on the shared atlas and whether another renderer also holds it.
+    ///
+    /// A frame keeps the lock from glyph insertion until its submit, so no other renderer can
+    /// clear or overwrite atlas slots between this frame's uploads and its draw.
+    fn atlas_handle(&self) -> (Arc<Mutex<SharedGlyphAtlas>>, bool) {
+        let shared = Arc::strong_count(&self.atlas) > 1;
+        (Arc::clone(&self.atlas), shared)
+    }
+
     /// No caller may encode or submit until this returns a complete set of rows.
     fn prepare_frame_instances(
         &mut self,
+        atlas: &mut SharedGlyphAtlas,
+        atlas_is_shared: bool,
         snapshot: &RenderSnapshot,
         selection: Option<&SelectionSnapshot>,
     ) -> Result<(u16, u16), NativeTerminalError> {
@@ -156,11 +156,20 @@ impl NativeTerminalRenderer {
             snapshot,
             selection,
             &self.config,
-            &mut self.atlas,
+            &mut atlas.atlas,
             &self.gpu.queue,
             None,
         ) {
-            Ok(instances) => return Ok(instances),
+            Ok((rebuilt, reused)) => {
+                // Unchanged rows show unchanged glyphs, so only a changed frame updates the
+                // record a shared atlas is sized by.
+                if atlas_is_shared && rebuilt > 0 {
+                    atlas.record_live_glyphs(self.atlas_holder, |atlas, live| {
+                        live.extend(resident_visible_glyph_hashes(snapshot, atlas));
+                    });
+                }
+                return Ok((rebuilt, reused));
+            }
             Err(NativeTerminalError::LimitExceeded) => {}
             Err(error) => return Err(error),
         }
@@ -168,37 +177,12 @@ impl NativeTerminalRenderer {
         // Only pressure pays for a row-major first-occurrence raster sequence.
         // Fit and the one permitted rebuild use the SAME dimensions and empties.
         let prepared = prepare_visible_glyphs(snapshot, &self.config);
-        let dimension =
-            prepared.fitting_dimension(self.atlas.dimension, self.atlas.max_dimension)?;
-        let grew = dimension != self.atlas.dimension;
-        self.atlas.reset_for_rebuild(&self.gpu.device, dimension);
-        if grew {
-            self.atlas_bind_group = self
-                .gpu
-                .device
-                .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("Atlas Bind Group"),
-                    layout: &self.pipelines.atlas_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&self.atlas.mask_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&self.atlas.color_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::Sampler(&self.atlas.sampler),
-                        },
-                    ],
-                });
-        }
+        let dimension = atlas.rebuild_dimension(self.atlas_holder, &prepared, &self.config)?;
+        atlas.reset_for_rebuild(&self.gpu.device, &self.pipelines.atlas_layout, dimension);
         #[cfg(test)]
         {
             self.preparation_attempts = 2;
-            self.atlas.fail_after_insertions = self.fail_rebuild_after;
+            atlas.atlas.fail_after_insertions = self.fail_rebuild_after;
         }
         // The row cache invalidates ALL partial rows on every error. In particular,
         // a second Full remains LimitExceeded: no encode, partial success or third try.
@@ -206,7 +190,7 @@ impl NativeTerminalRenderer {
             snapshot,
             selection,
             &self.config,
-            &mut self.atlas,
+            &mut atlas.atlas,
             &self.gpu.queue,
             Some(&prepared),
         )
@@ -217,7 +201,7 @@ impl NativeTerminalRenderer {
         &self.config
     }
 
-    /// Safely updates renderer configuration and invalidates atlas/cache on dimension/scale change.
+    /// Safely updates renderer configuration; a new font configuration moves to its own atlas.
     pub fn update_config(&mut self, config: RendererConfig) -> Result<(), NativeTerminalError> {
         config.validate()?;
         if self.config != config {
@@ -225,8 +209,14 @@ impl NativeTerminalRenderer {
                 || self.config.cell_height_px != config.cell_height_px
                 || self.config.device_scale_factor != config.device_scale_factor;
             self.config = config;
+            let atlas_key = GlyphAtlasKey::for_config(&self.config);
+            if atlas_key != self.atlas_key {
+                self.release_atlas();
+                // Atlas generations are process-unique, so the row cache rebuilds every row.
+                self.atlas = self.gpu.shared_glyph_atlas(atlas_key.clone());
+                self.atlas_key = atlas_key;
+            }
             if geometry_changed {
-                self.atlas.clear();
                 self.target = None;
             }
         }
@@ -267,7 +257,10 @@ impl NativeTerminalRenderer {
         selection: Option<&SelectionSnapshot>,
     ) -> Result<OffscreenFrame, NativeTerminalError> {
         let (width_px, height_px) = self.validate_and_dims(snapshot)?;
-        let (rebuilt, reused) = self.prepare_frame_instances(snapshot, selection)?;
+        let (atlas_handle, atlas_is_shared) = self.atlas_handle();
+        let mut atlas = atlas_handle.lock();
+        let (rebuilt, reused) =
+            self.prepare_frame_instances(&mut atlas, atlas_is_shared, snapshot, selection)?;
         let images = self.image_textures.prepare(
             &self.gpu.device,
             &self.gpu.queue,
@@ -316,7 +309,7 @@ impl NativeTerminalRenderer {
                 pipelines: &self.pipelines,
                 uniform_buf: &self.uniform_buffer,
                 uniform_bg: &self.uniform_bind_group,
-                atlas_bg: &self.atlas_bind_group,
+                atlas_bg: &atlas.bind_group,
             },
             &mut encoder,
             TerminalPassTarget {
@@ -338,6 +331,7 @@ impl NativeTerminalRenderer {
         );
         target.copy_to_staging(&mut encoder);
         self.gpu.queue.submit(Some(encoder.finish()));
+        drop(atlas);
 
         self.gpu.check_error()?;
         let mut frame = target.readback_frame(&self.gpu.device, snapshot.rows)?;
@@ -359,7 +353,10 @@ impl NativeTerminalRenderer {
         format: wgpu::TextureFormat,
     ) -> Result<(u16, u16), NativeTerminalError> {
         let (_, _) = self.validate_and_dims(snapshot)?;
-        let (rebuilt, reused) = self.prepare_frame_instances(snapshot, selection)?;
+        let (atlas_handle, atlas_is_shared) = self.atlas_handle();
+        let mut atlas = atlas_handle.lock();
+        let (rebuilt, reused) =
+            self.prepare_frame_instances(&mut atlas, atlas_is_shared, snapshot, selection)?;
         let images = self.image_textures.prepare(
             &self.gpu.device,
             &self.gpu.queue,
@@ -396,7 +393,7 @@ impl NativeTerminalRenderer {
                 pipelines: &self.pipelines,
                 uniform_buf: &self.uniform_buffer,
                 uniform_bg: &self.uniform_bind_group,
-                atlas_bg: &self.atlas_bind_group,
+                atlas_bg: &atlas.bind_group,
             },
             &mut encoder,
             TerminalPassTarget {
@@ -471,7 +468,10 @@ impl NativeTerminalRenderer {
             ));
         }
 
-        let (rebuilt, reused) = self.prepare_frame_instances(snapshot, selection)?;
+        let (atlas_handle, atlas_is_shared) = self.atlas_handle();
+        let mut atlas = atlas_handle.lock();
+        let (rebuilt, reused) =
+            self.prepare_frame_instances(&mut atlas, atlas_is_shared, snapshot, selection)?;
         let vx = viewport.x as f32;
         let vy = viewport.y as f32;
         let images = self.image_textures.prepare(
@@ -553,7 +553,7 @@ impl NativeTerminalRenderer {
                 pipelines: &self.pipelines,
                 uniform_buf: &self.uniform_buffer,
                 uniform_bg: &self.uniform_bind_group,
-                atlas_bg: &self.atlas_bind_group,
+                atlas_bg: &atlas.bind_group,
             },
             &mut encoder,
             TerminalPassTarget {
@@ -670,8 +670,25 @@ impl NativeTerminalRenderer {
         Ok(frame)
     }
 
+    #[cfg(test)]
+    fn atlas(&self) -> parking_lot::MappedMutexGuard<'_, super::atlas::GlyphAtlas> {
+        parking_lot::MutexGuard::map(self.atlas.lock(), |shared| &mut shared.atlas)
+    }
+
     pub fn glyph_atlas_stats(&self) -> GlyphAtlasStats {
-        self.atlas.stats(&self.config)
+        self.atlas.lock().atlas.stats(&self.config)
+    }
+
+    /// Leaves the shared atlas; it may shrink to what the remaining holders show.
+    fn release_atlas(&self) {
+        let remaining_holders = Arc::strong_count(&self.atlas) - 1;
+        self.atlas.lock().release_holder(
+            self.atlas_holder,
+            remaining_holders,
+            &self.gpu.device,
+            &self.pipelines.atlas_layout,
+            &self.config,
+        );
     }
 
     fn validate_and_dims(&self, snap: &RenderSnapshot) -> Result<(u32, u32), NativeTerminalError> {
@@ -691,10 +708,17 @@ impl NativeTerminalRenderer {
     }
 }
 
+impl Drop for NativeTerminalRenderer {
+    fn drop(&mut self) {
+        self.release_atlas();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::native_terminal::cursor::{CursorSnapshot, CursorVisualStyle};
+    use crate::native_terminal::renderer::atlas::rasterization_count;
     use crate::native_terminal::renderer::rasterizer::rasterize_glyph_with_scale;
     use crate::native_terminal::snapshot::{CellSnapshot, CellWide};
 
@@ -709,13 +733,251 @@ mod tests {
         assert!(std::sync::Arc::ptr_eq(&first.pipelines, &second.pipelines));
     }
 
+    // Shared-surface tests use cell sizes no other test uses, so their atlas keys stay private.
+    fn shared_surface_renderer(config: RendererConfig) -> NativeTerminalRenderer {
+        NativeTerminalRenderer::with_shared_surface_gpu(config).expect("real GPU")
+    }
+
+    fn independent_frame(config: RendererConfig, snapshot: &RenderSnapshot) -> OffscreenFrame {
+        NativeTerminalRenderer::new(config)
+            .expect("real GPU")
+            .render_snapshot(snapshot, None)
+            .unwrap()
+    }
+
+    #[test]
+    fn surface_renderers_share_one_atlas_per_font_configuration_until_the_last_drops() {
+        let config = RendererConfig {
+            cell_width_px: 13,
+            cell_height_px: 29,
+            device_scale_factor: 1.0,
+            ..dense_config()
+        };
+        let first = shared_surface_renderer(config);
+        let second = shared_surface_renderer(config);
+        assert!(Arc::ptr_eq(&first.atlas, &second.atlas));
+        let larger_font = shared_surface_renderer(RendererConfig {
+            cell_width_px: 15,
+            cell_height_px: 31,
+            ..config
+        });
+        assert!(!Arc::ptr_eq(&first.atlas, &larger_font.atlas));
+        let other_scale = shared_surface_renderer(RendererConfig {
+            device_scale_factor: 2.0,
+            ..config
+        });
+        assert!(!Arc::ptr_eq(&first.atlas, &other_scale.atlas));
+
+        let atlas = Arc::downgrade(&first.atlas);
+        drop(first);
+        assert!(atlas.upgrade().is_some(), "a remaining holder keeps the atlas");
+        drop(second);
+        assert!(atlas.upgrade().is_none(), "the last holder evicts the atlas");
+        let rejoined = shared_surface_renderer(config);
+        assert_eq!(rejoined.glyph_atlas_stats().entry_count, 0);
+    }
+
+    #[test]
+    fn shared_atlas_frames_match_independent_renderers_across_font_sizes_and_dpi_moves() {
+        let large = RendererConfig {
+            cell_width_px: 17,
+            cell_height_px: 33,
+            ..dense_config()
+        };
+        let small = RendererConfig {
+            cell_width_px: 9,
+            cell_height_px: 17,
+            device_scale_factor: 1.0,
+            ..dense_config()
+        };
+        let left_text = dense_snapshot(40, 6, 0, 100);
+        let right_text = dense_snapshot(40, 6, 50, 100);
+        let mut left = shared_surface_renderer(large);
+        let mut right = shared_surface_renderer(large);
+        let mut other = shared_surface_renderer(small);
+        assert!(Arc::ptr_eq(&left.atlas, &right.atlas));
+        assert!(!Arc::ptr_eq(&left.atlas, &other.atlas));
+
+        let left_expected = independent_frame(large, &left_text);
+        let right_expected = independent_frame(large, &right_text);
+        let small_expected = independent_frame(small, &right_text);
+        assert!(left_expected.pixels.iter().any(|&b| b != 0 && b != 255));
+        for round in 0..2 {
+            let frame = left.render_snapshot(&left_text, None).unwrap();
+            assert_eq!(frame.pixels, left_expected.pixels, "left round {round}");
+            save_frame(&format!("shared-left-{round}"), &frame);
+            let frame = right.render_snapshot(&right_text, None).unwrap();
+            assert_eq!(frame.pixels, right_expected.pixels, "right round {round}");
+            save_frame(&format!("shared-right-{round}"), &frame);
+            let frame = other.render_snapshot(&right_text, None).unwrap();
+            assert_eq!(frame.pixels, small_expected.pixels, "small font round {round}");
+            save_frame(&format!("shared-small-font-{round}"), &frame);
+        }
+
+        // A pane moved to the other display adopts that display's configuration and atlas.
+        other.update_config(large).unwrap();
+        assert!(Arc::ptr_eq(&other.atlas, &left.atlas));
+        let moved = other.render_snapshot(&left_text, None).unwrap();
+        assert_eq!(moved.pixels, left_expected.pixels);
+        save_frame("shared-dpi-moved", &moved);
+        let frame = right.render_snapshot(&right_text, None).unwrap();
+        assert_eq!(frame.pixels, right_expected.pixels);
+    }
+
+    #[test]
+    fn panes_overflowing_a_shared_atlas_grow_it_instead_of_evicting_each_other() {
+        // 32x31 wide slots: 1023 fit the base 1024 atlas, so two 900-glyph panes overflow it.
+        let config = RendererConfig {
+            cell_width_px: 16,
+            cell_height_px: 31,
+            ..dense_config()
+        };
+        let first_text = dense_snapshot(80, 23, 0, 900);
+        let second_text = dense_snapshot(80, 23, 900, 900);
+        let mut first = shared_surface_renderer(config);
+        let mut second = shared_surface_renderer(config);
+        first.render_snapshot(&first_text, None).unwrap();
+        assert_eq!(first.atlas().dimension, 1024);
+
+        let second_frame = second.render_snapshot(&second_text, None).unwrap();
+        assert_eq!(second.atlas().dimension, 2048);
+        let first_frame = first.render_snapshot(&first_text, None).unwrap();
+        let second_again = second.render_snapshot(&second_text, None).unwrap();
+        assert_eq!(
+            (second_again.rebuilt_row_count, second_again.reused_row_count),
+            (0, 23),
+            "the other pane's frame must not evict this pane's glyphs"
+        );
+        assert_eq!(second.atlas().growth_count, 1);
+        assert_eq!(second.glyph_atlas_stats().entry_count, 1800);
+        assert_eq!(first_frame.pixels, independent_frame(config, &first_text).pixels);
+        assert_eq!(second_frame.pixels, second_again.pixels);
+        assert_eq!(second_again.pixels, independent_frame(config, &second_text).pixels);
+        let before = rasterization_count();
+        first.render_snapshot(&first_text, None).unwrap();
+        second.render_snapshot(&second_text, None).unwrap();
+        assert_eq!(rasterization_count(), before, "settled shared frames rasterize nothing");
+    }
+
+    #[test]
+    fn identical_frames_rasterize_only_the_first_time() {
+        let snapshot = dense_snapshot(40, 2, 200, 40);
+        let mut lone = NativeTerminalRenderer::new(dense_config()).unwrap();
+        // 32x29 wide slots; the two panes' 80 glyphs fit the base atlas together.
+        let shared_config = RendererConfig {
+            cell_width_px: 16,
+            cell_height_px: 29,
+            ..dense_config()
+        };
+        let other_text = dense_snapshot(40, 2, 240, 40);
+        let mut left = shared_surface_renderer(shared_config);
+        let mut right = shared_surface_renderer(shared_config);
+        let mut lone_counts = Vec::new();
+        let mut shared_counts = Vec::new();
+        for _ in 0..3 {
+            let before = rasterization_count();
+            lone.render_snapshot(&snapshot, None).unwrap();
+            lone_counts.push(rasterization_count() - before);
+            let before = rasterization_count();
+            left.render_snapshot(&snapshot, None).unwrap();
+            right.render_snapshot(&other_text, None).unwrap();
+            shared_counts.push(rasterization_count() - before);
+        }
+        println!("RASTERIZATIONS lone={lone_counts:?} shared={shared_counts:?}");
+        assert_eq!(lone_counts, [40, 0, 0]);
+        assert_eq!(shared_counts, [80, 0, 0]);
+    }
+
+    #[test]
+    fn same_font_renderers_share_one_atlas_allocation_for_1_4_and_12_panes() {
+        let config = RendererConfig {
+            cell_width_px: 18,
+            cell_height_px: 35,
+            ..dense_config()
+        };
+        let snapshot = dense_snapshot(40, 3, 300, 60);
+        let mut renderers: Vec<NativeTerminalRenderer> = Vec::new();
+        let mut totals = Vec::new();
+        for panes in [1, 4, 12] {
+            while renderers.len() < panes {
+                renderers.push(shared_surface_renderer(config));
+            }
+            for renderer in &mut renderers {
+                renderer.render_snapshot(&snapshot, None).unwrap();
+            }
+            let mut atlases = Vec::new();
+            let mut bytes = 0;
+            for renderer in &renderers {
+                if !atlases.contains(&Arc::as_ptr(&renderer.atlas)) {
+                    atlases.push(Arc::as_ptr(&renderer.atlas));
+                    bytes += renderer.glyph_atlas_stats().allocated_bytes;
+                }
+            }
+            totals.push((panes, atlases.len(), bytes));
+        }
+        let per_renderer = NativeTerminalRenderer::new(config)
+            .unwrap()
+            .glyph_atlas_stats()
+            .allocated_bytes;
+        println!("ATLAS_ACCOUNTING (panes, atlases, bytes)={totals:?} unshared_per_pane={per_renderer}");
+        assert!(totals.iter().all(|&(_, atlases, bytes)| atlases == 1 && bytes == totals[0].2));
+        assert_eq!(totals[0].2, 1024 * 1024 * 5 + 60 * std::mem::size_of::<(
+            super::super::atlas::GlyphKey,
+            super::super::atlas::AtlasEntry,
+        )>());
+    }
+
+    #[test]
+    fn shared_atlas_under_churn_stays_within_one_growth_step_of_a_lone_pane() {
+        // 32x30 wide slots: 1054 fit 1024 and 4216 fit 2048.
+        let config = RendererConfig {
+            cell_width_px: 16,
+            cell_height_px: 30,
+            ..dense_config()
+        };
+        let quiet_text = dense_snapshot(80, 23, 0, 900);
+        let mut quiet = shared_surface_renderer(config);
+        let mut busy = shared_surface_renderer(config);
+        let mut lone = NativeTerminalRenderer::new(config).unwrap();
+        // Every frame streams 900 glyphs the atlas has not seen in the last frames.
+        let stream = |frame: u32| dense_snapshot(80, 23, 900 + (frame % 11) * 900, 900);
+        for frame in 0..12 {
+            let streamed = stream(frame);
+            quiet.render_snapshot(&quiet_text, None).unwrap();
+            busy.render_snapshot(&streamed, None).unwrap();
+            lone.render_snapshot(&streamed, None).unwrap();
+            let (shared, alone) = (busy.atlas().dimension, lone.atlas().dimension);
+            let texture_bytes = |dimension: u32| dimension as usize * dimension as usize * 5;
+            println!(
+                "CHURN frame={frame} shared={shared} ({} B) lone={alone} ({} B)",
+                texture_bytes(shared),
+                texture_bytes(alone)
+            );
+            assert!(
+                texture_bytes(shared) <= texture_bytes(alone * 2),
+                "frame {frame}: shared {shared} exceeds one growth step over lone {alone}"
+            );
+        }
+        let quiet_frame = quiet.render_snapshot(&quiet_text, None).unwrap();
+        assert_eq!(quiet_frame.pixels, independent_frame(config, &quiet_text).pixels);
+        let streamed = stream(11);
+        let busy_frame = busy.render_snapshot(&streamed, None).unwrap();
+        assert_eq!(busy_frame.pixels, independent_frame(config, &streamed).pixels);
+
+        // When the quiet pane closes, the busy pane's glyphs fit the base atlas again.
+        drop(quiet);
+        assert_eq!(busy.atlas().dimension, 1024);
+        let busy_frame = busy.render_snapshot(&streamed, None).unwrap();
+        assert_eq!(busy_frame.pixels, independent_frame(config, &streamed).pixels);
+    }
+
     #[test]
     fn theme_only_update_config_preserves_glyph_atlas_and_recolors_rows() {
         let initial = dense_config();
         let mut renderer = NativeTerminalRenderer::new(initial).unwrap();
         let snapshot = dense_snapshot(8, 2, 0, 4);
         let before = renderer.render_snapshot(&snapshot, None).unwrap();
-        let gen_before = renderer.atlas.generation;
+        let gen_before = renderer.atlas().generation;
         let entries_before = renderer.glyph_atlas_stats().entry_count;
         assert!(entries_before > 0);
 
@@ -728,11 +990,11 @@ mod tests {
             ..initial
         };
         renderer.update_config(rethemed).unwrap();
-        assert_eq!(renderer.atlas.generation, gen_before);
+        assert_eq!(renderer.atlas().generation, gen_before);
         assert_eq!(renderer.glyph_atlas_stats().entry_count, entries_before);
 
         let after = renderer.render_snapshot(&snapshot, None).unwrap();
-        assert_eq!(renderer.atlas.generation, gen_before);
+        assert_eq!(renderer.atlas().generation, gen_before);
         assert_eq!(renderer.glyph_atlas_stats().entry_count, entries_before);
         assert_eq!(after.rebuilt_row_count, snapshot.rows);
         assert_eq!(after.reused_row_count, 0);
@@ -885,8 +1147,8 @@ mod tests {
         save_frame("dense4000-f0", &first);
         save_frame("dense4000-f1", &second);
         // Then: one allocation jumps directly to 4096, and every full tile is correct.
-        assert_eq!(renderer.atlas.dimension, 4096);
-        assert_eq!(renderer.atlas.growth_count, 1);
+        assert_eq!(renderer.atlas().dimension, 4096);
+        assert_eq!(renderer.atlas().growth_count, 1);
         assert_eq!(renderer.glyph_atlas_stats().entry_count, 4000);
         assert_eq!((second.rebuilt_row_count, second.reused_row_count), (0, 50));
         assert_eq!(first.pixels, second.pixels);
@@ -897,7 +1159,7 @@ mod tests {
                 .render_snapshot(&dense_snapshot(160, 8, start as u32, count), None)
                 .unwrap();
             assert_eq!(
-                reference.atlas.dimension, 1024,
+                reference.atlas().dimension, 1024,
                 "independent batch fits base"
             );
             save_frame(&format!("dense4000-reference-{start}"), &batch);
@@ -918,11 +1180,11 @@ mod tests {
                 assert_eq!(actual, expected, "full tile {}", start + i);
             }
         }
+        let stats = renderer.glyph_atlas_stats();
+        let atlas = renderer.atlas();
         println!(
             "4000 exact full tiles; dimension={} growths={} stats={:?}",
-            renderer.atlas.dimension,
-            renderer.atlas.growth_count,
-            renderer.glyph_atlas_stats()
+            atlas.dimension, atlas.growth_count, stats
         );
     }
 
@@ -937,22 +1199,22 @@ mod tests {
             };
             let snapshot = dense_snapshot(2, 1, 0, 1);
             let mut renderer = NativeTerminalRenderer::new(config).unwrap();
-            renderer.atlas.max_dimension = 1024;
+            renderer.atlas().max_dimension = 1024;
             // When/Then: a real render rejects before texture upload/target creation.
             assert!(matches!(
                 renderer.render_snapshot(&snapshot, None),
                 Err(NativeTerminalError::LimitExceeded)
             ));
-            assert_eq!(renderer.atlas.stats(&config).entry_count, 0);
+            assert_eq!(renderer.atlas().stats(&config).entry_count, 0);
             assert!(renderer.target.is_none());
             renderer.gpu.check_error().unwrap();
             // The final non-power-of-two candidate is also considered, not skipped.
-            renderer.atlas.max_dimension = 1500;
+            renderer.atlas().max_dimension = 1500;
             let actual = renderer.render_snapshot(&snapshot, None).unwrap();
             let mut fresh = NativeTerminalRenderer::new(config).unwrap();
             let expected = fresh.render_snapshot(&snapshot, None).unwrap();
             assert!(expected.pixels.as_chunks::<4>().0.iter().any(|p| p[0] != 0));
-            assert_eq!(renderer.atlas.dimension, 1500);
+            assert_eq!(renderer.atlas().dimension, 1500);
             assert_eq!(actual.pixels, expected.pixels);
             save_frame(
                 &format!("oversized-{cell_width_px}-{cell_height_px}"),
@@ -966,10 +1228,10 @@ mod tests {
         // Given: full historical shelves and 1000 visible keys, only 992 with ink.
         let config = dense_config();
         let mut renderer = NativeTerminalRenderer::new(config).unwrap();
-        renderer.atlas.max_dimension = 1024;
+        renderer.atlas().max_dimension = 1024;
         for i in 0..992 {
             assert!(renderer
-                .atlas
+                .atlas()
                 .get_or_insert(&hangul(i), false, false, true, &config, &renderer.gpu.queue)
                 .unwrap()
                 .is_some());
@@ -993,8 +1255,8 @@ mod tests {
         let mut fresh = NativeTerminalRenderer::new(config).unwrap();
         let reference = fresh.render_snapshot(&snapshot, None).unwrap();
         // Then: no false cap failure or growth; every covered and empty pixel matches.
-        assert_eq!(renderer.atlas.dimension, 1024);
-        assert_eq!(renderer.atlas.growth_count, 0);
+        assert_eq!(renderer.atlas().dimension, 1024);
+        assert_eq!(renderer.atlas().growth_count, 0);
         assert_eq!(renderer.preparation_attempts, 2);
         assert_eq!(renderer.glyph_atlas_stats().entry_count, 992);
         assert_eq!(ink_origins(&reference, 80, 1000).len(), 992);
@@ -1016,7 +1278,7 @@ mod tests {
             if second_pass_fault {
                 renderer.fail_rebuild_after = Some(40);
             } else {
-                renderer.atlas.max_dimension = 1024;
+                renderer.atlas().max_dimension = 1024;
             }
             // When/Then: identical failed inputs remain typed errors, never cache hits.
             for _ in 0..3 {
@@ -1034,7 +1296,7 @@ mod tests {
                 );
             }
             renderer.fail_rebuild_after = None;
-            renderer.atlas.fail_after_insertions = None;
+            renderer.atlas().fail_after_insertions = None;
             let recovered = renderer.render_snapshot(&small, None).unwrap();
             assert_eq!(recovered.pixels, reference.pixels);
             save_frame(&format!("failure-recovery-{second_pass_fault}"), &recovered);
@@ -1099,7 +1361,7 @@ mod tests {
             let actual = target.readback_frame(&renderer.gpu.device, 25).unwrap();
             renderer.gpu.check_error().unwrap();
             // Then: all terminal pixels equal the independently rendered offscreen frame.
-            assert_eq!(renderer.atlas.growth_count, 1);
+            assert_eq!(renderer.atlas().growth_count, 1);
             assert_eq!(
                 tile(&actual, x as usize, y as usize, 1280, 800),
                 expected.pixels
@@ -1247,13 +1509,13 @@ mod tests {
     }
 
     fn assert_payload(renderer: &NativeTerminalRenderer, label: &str) {
-        let atlas = &renderer.atlas;
         let config = renderer.config();
         let stats = renderer.glyph_atlas_stats();
-        let texture_bytes = (atlas.mask_texture.width() as usize
+        let atlas = renderer.atlas();
+        // R8 mask plus RGBA8 color.
+        let texture_bytes = atlas.mask_texture.width() as usize
             * atlas.mask_texture.height() as usize
-            + atlas.color_texture.width() as usize * atlas.color_texture.height() as usize)
-            * 4;
+            + atlas.color_texture.width() as usize * atlas.color_texture.height() as usize * 4;
         let pair_bytes = std::mem::size_of::<(
             super::super::atlas::GlyphKey,
             super::super::atlas::AtlasEntry,
@@ -1267,7 +1529,7 @@ mod tests {
         );
         assert_eq!(
             stats.max_capacity_bytes,
-            limit * limit * 8 + slots * pair_bytes
+            limit * limit * 5 + slots * pair_bytes
         );
         assert!(stats.allocated_bytes <= stats.max_capacity_bytes);
         println!("payload {label}: device_limit={limit} cells={}x{} pair_bytes={pair_bytes} texture_bytes={texture_bytes} {stats:?}", config.cell_width_px, config.cell_height_px);
@@ -1282,7 +1544,7 @@ mod tests {
             .render_snapshot(&dense_snapshot(80, 25, 0, 1000), None)
             .unwrap();
         assert_payload(&renderer, "grown");
-        renderer.atlas.clear();
+        renderer.atlas().clear();
         assert_eq!(renderer.glyph_atlas_stats().entry_count, 0);
         assert_payload(&renderer, "cleared");
         let small = dense_snapshot(2, 1, 11171, 1);
@@ -1319,7 +1581,7 @@ mod tests {
         for i in 0..992 {
             assert!(
                 warmed
-                    .atlas
+                    .atlas()
                     .get_or_insert(&hangul(i), false, false, true, &config, &warmed.gpu.queue)
                     .unwrap()
                     .is_some(),
