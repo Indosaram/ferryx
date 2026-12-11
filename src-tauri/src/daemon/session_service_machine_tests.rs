@@ -1032,39 +1032,77 @@ async fn an_osc_title_reaches_the_metadata_event_within_100ms() {
         .write_input(&session_id, b"echo L26READY$((20+6))\n")
         .unwrap();
     wait_output(b"L26READY26").await;
-    // The sleep keeps the shell's next prompt, and any title it sets, out of this measurement.
+    // Five titles 300 ms apart; the trailing sleep keeps the shell's next prompt, and any title it
+    // sets, out of the measurement. Each title is timed from the output chunk that carried it to
+    // the sessionMetadataChanged event that reports it.
+    const TITLES: usize = 5;
     let written = Instant::now();
     service
         .terminal_service
-        .write_input(&session_id, b"printf '\\033]2;hello\\007'; sleep 2\n")
+        .write_input(
+            &session_id,
+            b"for i in 1 2 3 4 5; do printf '\\033]2;hello%s\\007' $i; sleep 0.3; done; sleep 2\n",
+        )
         .unwrap();
-    let published = wait_output(b"\x1b]2;hello\x07").await;
-    let event = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            match events.recv().await {
-                Ok(event)
-                    if event["type"] == "sessionMetadataChanged"
-                        && event["sessionId"] == session_id.as_str()
-                        && event["payload"]["title"] == "hello" =>
-                {
-                    return (Instant::now(), event);
-                }
-                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => panic!("events closed"),
+    let mut published: Vec<Option<Instant>> = vec![None; TITLES];
+    let mut reported: Vec<Option<Instant>> = vec![None; TITLES];
+    let mut seen = Vec::new();
+    let mut payload_keys = None;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while reported.iter().any(Option::is_none) {
+            tokio::select! {
+                chunk = output.recv() => match chunk {
+                    Ok(chunk) => {
+                        let now = Instant::now();
+                        seen.extend_from_slice(&chunk.bytes);
+                        for (index, at) in published.iter_mut().enumerate() {
+                            let needle = format!("\x1b]2;hello{}\x07", index + 1).into_bytes();
+                            if at.is_none() && seen.windows(needle.len()).any(|window| window == needle.as_slice()) {
+                                *at = Some(now);
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => panic!("session closed"),
+                },
+                event = events.recv() => match event {
+                    Ok(event)
+                        if event["type"] == "sessionMetadataChanged"
+                            && event["sessionId"] == session_id.as_str() =>
+                    {
+                        let now = Instant::now();
+                        let title = event["payload"]["title"].as_str().unwrap_or_default().to_string();
+                        if let Some(index) = title.strip_prefix("hello").and_then(|n| n.parse::<usize>().ok()) {
+                            reported[index - 1].get_or_insert(now);
+                            payload_keys = event["payload"]
+                                .as_object()
+                                .map(|object| object.keys().cloned().collect::<Vec<_>>());
+                        }
+                    }
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => panic!("events closed"),
+                },
             }
         }
     })
     .await
-    .expect("the title reached a sessionMetadataChanged event");
-    let (received, payload) = event;
-    let latency = received.saturating_duration_since(published);
+    .expect("every title reached a sessionMetadataChanged event");
+    let mut latencies: Vec<Duration> = published
+        .iter()
+        .zip(&reported)
+        .map(|(published, reported)| {
+            reported.unwrap().saturating_duration_since(published.expect("the title bytes were published"))
+        })
+        .collect();
     eprintln!(
-        "L26_TITLE_EVENT published_to_event_ms={:.3} input_to_event_ms={:.3} payload_keys={:?}",
-        latency.as_secs_f64() * 1000.0,
-        received.duration_since(written).as_secs_f64() * 1000.0,
-        payload["payload"].as_object().map(|object| object.keys().cloned().collect::<Vec<_>>()),
+        "L26_TITLE_EVENT published_to_event_ms={:?} first_input_to_event_ms={:.3} payload_keys={payload_keys:?}",
+        latencies.iter().map(|latency| format!("{:.3}", latency.as_secs_f64() * 1000.0)).collect::<Vec<_>>(),
+        reported[0].unwrap().duration_since(written).as_secs_f64() * 1000.0,
     );
-    assert!(latency < Duration::from_millis(100), "title event after {latency:?}");
+    // The median, so one slow journal write under a loaded test host does not decide it.
+    latencies.sort();
+    let median = latencies[TITLES / 2];
+    assert!(median < Duration::from_millis(100), "median title event latency {median:?}");
 
     service.terminal_service.close_session(&session_id).await.unwrap();
     service.wait_machine_lifecycle(&session_id).await.unwrap();

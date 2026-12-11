@@ -56,16 +56,10 @@ impl MetadataOwner {
                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
-                loop {
-                    match receiver.try_recv() {
-                        Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
-                        // Closed is reported by the next recv(), after this batch's refresh.
-                        Err(
-                            tokio::sync::broadcast::error::TryRecvError::Empty
-                            | tokio::sync::broadcast::error::TryRecvError::Closed,
-                        ) => break,
-                    }
-                }
+                // Closed is reported by the next recv(), after this batch's refresh.
+                while let Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) =
+                    receiver.try_recv()
+                {}
                 let Some((revision, current)) =
                     self.terminals.output_hub().screen_title(&target.session_id)
                 else {
