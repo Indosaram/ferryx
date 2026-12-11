@@ -458,8 +458,8 @@ mod tests {
         assert!(echoed, "a resumed reactor reader never delivered the output queued while parked");
     }
 
-    /// Unix sessions read on the shared reactor: many live sessions add no reader thread each, and
-    /// every one of them still delivers its output.
+    /// Unix sessions read on an event loop (the runtime they were spawned in, or the shared
+    /// reactor): many live sessions add no reader thread each, and every one still delivers output.
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn unix_sessions_share_the_reactor_instead_of_a_thread_each() {
@@ -493,6 +493,8 @@ mod tests {
         let reactors = names.iter().filter(|name| name.as_str() == "ferryx-pty-reac").count();
         assert_eq!(delivered, sessions.len(), "every reactor-driven session delivers its output");
         assert_eq!(reader_threads, 0, "no per-session reader thread on unix: {names:?}");
-        assert_eq!(reactors, 1, "exactly one shared PTY reactor thread: {names:?}");
+        // Spawned inside a multi-thread runtime the readers run on its workers, so the shared reactor
+        // thread is started only if some earlier session needed it.
+        assert!(reactors <= 1, "at most one shared PTY reactor thread: {names:?}");
     }
 }
