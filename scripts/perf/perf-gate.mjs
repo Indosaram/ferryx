@@ -199,6 +199,7 @@ export function parseGateArgs(argv, env = process.env, platform = process.platfo
     sessions: 20,
     minutes: 10,
     bytesPerTick: null,
+    gridViewers: 0,
     keeper: 'off',
     ptys: null,
     dagSubs: 0,
@@ -238,6 +239,7 @@ export function parseGateArgs(argv, env = process.env, platform = process.platfo
       case '--sessions': options.sessions = number(take(++i, flag), flag, { integer: true, min: 1 }); break;
       case '--minutes': options.minutes = number(take(++i, flag), flag); break;
       case '--bytes-per-tick': options.bytesPerTick = number(take(++i, flag), flag, { integer: true }); break;
+      case '--grid-viewers': options.gridViewers = number(take(++i, flag), flag, { integer: true }); break;
       case '--keeper': options.keeper = take(++i, flag); break;
       case '--ptys': options.ptys = number(take(++i, flag), flag, { integer: true, min: 1 }); break;
       case '--dag-subs': options.dagSubs = number(take(++i, flag), flag, { integer: true }); break;
@@ -842,6 +844,7 @@ async function main(argv = process.argv.slice(2)) {
         sessions: options.sessions,
         minutes: options.minutes,
         bytesPerTick: options.bytesPerTick,
+        gridViewers: options.gridViewers,
         keeper: options.keeper,
         ptys: options.scenario === 'helper' ? options.ptys : undefined,
         dagSubs: options.scenario === 'helper' ? options.dagSubs : undefined,
@@ -1214,6 +1217,52 @@ async function main(argv = process.argv.slice(2)) {
         }
       }
       roles.set('daemon', { pid: daemonEntry.child.pid, name: path.basename(daemonBin, EXE), entry: daemonEntry });
+      if (options.gridViewers > 0) {
+        if (sessionIds.length !== 1 || options.scenario !== 'busy') {
+          throw new GuardError('--grid-viewers requires busy --sessions 1');
+        }
+        const configured = await data.call({ type: 'remoteConfigure', config: { mode: 'localNetwork', port: 0, allowControl: true } });
+        if (configured.type !== 'remoteConfigureOk') throw new GuardError('grid gateway configuration failed');
+        const status = await data.call({ type: 'remoteGetStatus' });
+        if (!status.status?.isRunning || !status.status.boundAddress?.startsWith('127.0.0.1:')) {
+          throw new GuardError('grid gateway did not bind loopback');
+        }
+        const base = `http://${status.status.boundAddress}`;
+        const selected = await data.call({ type: 'remoteSetActiveSelection', selection: { workspaceId: WORKSPACE_ID, sessionId: sessionIds[0] } });
+        if (selected.type !== 'remoteSetActiveSelectionOk') throw new GuardError('grid session selection failed');
+        const code = await data.call({ type: 'remoteCreatePairingCode', permission: 'view' });
+        const pairedResponse = await fetch(`${base}/api/v1/pair/exchange`, {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ code: code.code, deviceName: 'L24 perf phone', installationId: runId }),
+        });
+        if (!pairedResponse.ok) throw new GuardError(`grid pairing failed: ${pairedResponse.status}`);
+        const paired = await pairedResponse.json();
+        const frames = Array(options.gridViewers).fill(0);
+        result.params.gridFrames = frames;
+        for (let viewer = 0; viewer < options.gridViewers; viewer += 1) {
+          const target = `/api/v1/terminal/${encodeURIComponent(sessionIds[0])}`;
+          const ticketResponse = await fetch(`${base}/api/v1/socket-ticket`, {
+            method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${paired.token}` },
+            body: JSON.stringify({ target }),
+          });
+          if (!ticketResponse.ok) throw new GuardError(`grid ticket failed: ${ticketResponse.status}`);
+          const ticket = await ticketResponse.json();
+          const socket = new WebSocket(`${base.replace(/^http/, 'ws')}${target}?render=grid&ticket=${encodeURIComponent(ticket.ticket)}`);
+          connections.push(socket);
+          await new Promise((resolve, reject) => {
+            const timer = setTimeout(() => reject(new GuardError('grid viewer did not receive initial frame')), 10_000);
+            socket.addEventListener('error', () => { clearTimeout(timer); reject(new GuardError('grid socket failed')); }, { once: true });
+            socket.addEventListener('message', (event) => {
+              const frame = JSON.parse(event.data);
+              if (frame.type === 'grid' || frame.type === 'gridDiff') {
+                frames[viewer] += 1;
+                clearTimeout(timer);
+                resolve();
+              }
+            });
+          });
+        }
+      }
       if (options.bytesPerTick > 0) {
         // An attach turns its connection into that one session's output stream (server.rs
         // pump_session_stream), so each session gets its own subscriber, as each GUI pane does.
