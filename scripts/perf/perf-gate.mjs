@@ -769,12 +769,13 @@ export function guiSessionState({ workspaceId, repoRoot, backendIds, daemonEpoch
 
 /**
  * Shows tab `index` through the QA `activate-tab` control and waits for the product's receipt
- * that the tab's pane attached a native surface. `search` queries are answered in the receipt.
+ * that the tab's pane attached a native surface. `search` queries are answered in the receipt;
+ * `memory` adds every native terminal's memory as it stood before the tab was shown.
  */
-export async function activateGuiTab({ dir, runId, operationId, index, sessionIds, guiEntry, search, timeoutMs = 30_000 }) {
+export async function activateGuiTab({ dir, runId, operationId, index, sessionIds, guiEntry, search, memory = false, timeoutMs = 30_000 }) {
   const receipts = path.join(dir, 'activate-tab.receipt.jsonl');
   writeFileSync(path.join(dir, 'activate-tab.request.json'), JSON.stringify({
-    runId, operationId, tabId: `perf-tab-${index}`, backendSessionId: sessionIds[index], ...(search ? { search } : {}),
+    runId, operationId, tabId: `perf-tab-${index}`, backendSessionId: sessionIds[index], ...(search ? { search } : {}), ...(memory ? { memory } : {}),
   }));
   const deadline = Date.now() + timeoutMs;
   let receipt = null;
@@ -1487,10 +1488,12 @@ async function main(argv = process.argv.slice(2)) {
       const queries = [shownOutputLine(1), shownOutputLine(options.guiShownOutputLines)];
       const receipt = await activateGuiTab({
         dir: qaBarrierDir, runId, operationId: `${runId}-show-check`, index: 2, sessionIds,
-        guiEntry: roles.get('gui').entry, search: queries,
+        guiEntry: roles.get('gui').entry, search: queries, memory: true,
       });
       const found = queries.map((query) => receipt.search?.find((entry) => entry.query === query)?.totalMatches ?? 0);
       result.params.guiShowCheck = { tab: 'perf-tab-2', search: receipt.search ?? null, elapsedMs: receipt.elapsedMs };
+      // Each native terminal's memory after the window, before tab 2 is shown again.
+      result.params.guiTerminalMemory = receipt.memory ?? null;
       if (found.some((count) => count !== 1)) {
         throw new UnverifiedError('GUI_SHOW_CHECK_FAILED', `shown-again pane search: ${JSON.stringify(receipt.search)}`);
       }

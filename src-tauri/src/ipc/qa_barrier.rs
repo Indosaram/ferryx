@@ -2088,9 +2088,22 @@ fn spawn_activate_tab_watcher<R: tauri::Runtime>(channel: Arc<QaBarrierChannel>,
             serviced = Some(operation.clone());
             let tab_id = request["tabId"].as_str().unwrap_or_default().to_string();
             let backend = request["backendSessionId"].as_str().unwrap_or_default().to_string();
+            let state = app.state::<crate::native_terminal::surface_host::NativeTerminalSurfaceHostState>();
+            // Optional `memory: true`: every native session's terminal memory as it stands before
+            // this tab is shown, so a runner can see what each hidden pane still holds.
+            let memory: Option<Vec<Value>> = request["memory"].as_bool().unwrap_or(false).then(|| {
+                use crate::native_terminal::TerminalEngine as _;
+                state.registered_session_ids().into_iter().map(|session| {
+                    let usage = state.with_session_history(&session, |term| term.memory_usage());
+                    match usage {
+                        Ok(usage) => serde_json::json!({ "session": session, "usage":
+                            crate::ipc::native_terminal::NativeTerminalMemoryReceipt::from(usage) }),
+                        Err(error) => serde_json::json!({ "session": session, "error": error.to_string() }),
+                    }
+                }).collect()
+            });
             let emitted = app.emit(ACTIVATE_TAB_EVENT, serde_json::json!({ "tabId": tab_id, "operationId": operation })).is_ok();
             let started = std::time::Instant::now();
-            let state = app.state::<crate::native_terminal::surface_host::NativeTerminalSurfaceHostState>();
             let attached = loop {
                 if state.has_session_host(&backend) { break true; }
                 if !emitted || started.elapsed() >= ACTIVATE_TAB_ATTACH_DEADLINE { break false; }
@@ -2108,6 +2121,7 @@ fn spawn_activate_tab_watcher<R: tauri::Runtime>(channel: Arc<QaBarrierChannel>,
                 })
                 .collect();
             let line = serde_json::json!({
+                "memory": memory,
                 "search": search,
                 "runId": channel.run_id(), "operationId": operation, "tabId": tab_id,
                 "backendSessionId": backend, "emitted": emitted, "attached": attached,
