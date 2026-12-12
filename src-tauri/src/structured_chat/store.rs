@@ -549,7 +549,11 @@ impl StructuredChatStore {
             )));
         }
         let provider_id = body.provider.as_str();
-        let cwd = validate_cwd_with_roots(&body.cwd, extra_roots)?;
+        let raw_cwd = body.cwd.clone();
+        let roots = extra_roots.to_vec();
+        let cwd = crate::ipc::run_blocking(move || Ok(validate_cwd_with_roots(&raw_cwd, &roots)))
+            .await
+            .map_err(|error| StructuredChatError::Provider(error.to_string()))??;
         let settings = SessionSettings {
             model: body.model.clone(),
             effort: body.effort.clone(),

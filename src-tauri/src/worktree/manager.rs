@@ -21,6 +21,39 @@ thread_local! {
     pub(crate) static PRUNE_PROBE: std::cell::RefCell<Option<PruneProbe>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Strips a Windows verbatim/device prefix (`\\?\UNC\`, `\\?\`, `\\.\`) and resolves a Git-emitted
+/// relative path (which uses `/` separators such as `../..` even on Windows) lexically before handing
+/// the result back to `std::fs::canonicalize` (Win32 disables `..` normalization under `\\?\`).
+pub(crate) fn join_git_relative_path(base: &Path, relative: &str) -> PathBuf {
+    let stripped = crate::daemon::session_service::normalize_process_cwd(base);
+    let mut out = match stripped
+        .to_str()
+        .and_then(|raw| raw.strip_prefix(r"\\.\"))
+    {
+        Some(rest) => PathBuf::from(rest),
+        None => stripped,
+    };
+    let fold_backslash = cfg!(windows)
+        || base
+            .to_str()
+            .is_some_and(|s| s.starts_with(r"\\?\") || s.starts_with(r"\\.\"));
+    let split_iter: Box<dyn Iterator<Item = &str>> = if fold_backslash {
+        Box::new(relative.split(['/', '\\']))
+    } else {
+        Box::new(relative.split('/'))
+    };
+    for seg in split_iter {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                let _ = out.pop();
+            }
+            part => out.push(part),
+        }
+    }
+    out
+}
+
 /// Resolves the canonical main repository root when `dir` sits inside a linked Git worktree
 /// whose `.git` regular file points at `<main_repo>/.git/worktrees/<entry>`.
 pub(crate) fn linked_worktree_main_repo_root(dir: &Path) -> Option<PathBuf> {
@@ -35,7 +68,7 @@ pub(crate) fn linked_worktree_main_repo_root(dir: &Path) -> Option<PathBuf> {
                 let gitdir_path = if Path::new(gitdir_raw).is_absolute() {
                     PathBuf::from(gitdir_raw)
                 } else {
-                    current.join(gitdir_raw)
+                    join_git_relative_path(current, gitdir_raw)
                 };
                 let canonical_gitdir = fs::canonicalize(&gitdir_path).ok()?;
                 let worktrees_dir = canonical_gitdir.parent()?;
@@ -50,7 +83,7 @@ pub(crate) fn linked_worktree_main_repo_root(dir: &Path) -> Option<PathBuf> {
                     } else if Path::new(trimmed).is_absolute() {
                         PathBuf::from(trimmed)
                     } else {
-                        canonical_gitdir.join(trimmed)
+                        join_git_relative_path(&canonical_gitdir, trimmed)
                     }
                 } else {
                     worktrees_dir.parent()?.to_path_buf()
@@ -878,7 +911,9 @@ impl WorktreeManager {
                 path: target.to_path_buf(),
             });
         }
-        if canonical == self.repo_root {
+        let canonical_repo_root =
+            fs::canonicalize(&self.repo_root).unwrap_or_else(|_| self.repo_root.clone());
+        if canonical == canonical_repo_root {
             return Ok(canonical);
         }
         if !self.is_git_backed() {
@@ -1506,5 +1541,32 @@ mod git_backing_and_delete_tests {
         assert!(matches!(result, Err(WorktreeError::DirtyWorktree { .. })));
         assert_eq!(status_calls, 1, "the refusal must cost one status probe");
         assert!(path.exists(), "a refused delete leaves the checkout in place");
+    }
+
+    #[test]
+    fn join_git_relative_path_and_symlinked_repo_root_resolve_cleanly() {
+        assert_eq!(
+            join_git_relative_path(Path::new("/repo/.git/worktrees/lane-a"), "../.."),
+            PathBuf::from("/repo/.git")
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            join_git_relative_path(Path::new(r"\\?\C:\repo\.git\worktrees\lane-a"), "../.."),
+            PathBuf::from(r"C:\repo\.git")
+        );
+
+        #[cfg(unix)]
+        {
+            let temp = TempDir::new().expect("temp dir");
+            let real_dir = temp.path().join("real-workspace");
+            let link_dir = temp.path().join("symlink-workspace");
+            fs::create_dir_all(&real_dir).expect("create real workspace");
+            std::os::unix::fs::symlink(&real_dir, &link_dir).expect("create symlink");
+            let manager = WorktreeManager::new(&link_dir);
+            let resolved = manager
+                .resolve_registered_worktree_path(&link_dir)
+                .expect("symlinked repo_root must resolve");
+            assert_eq!(resolved, fs::canonicalize(&real_dir).unwrap());
+        }
     }
 }

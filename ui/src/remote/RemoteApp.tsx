@@ -166,7 +166,10 @@ import {
   type AcquireConnectionOutcome,
 } from "./useAccountWorktrees";
 import {
+  isAbsoluteRemotePath,
+  isPathWithinWorktree,
   mergeSessionInventory,
+  normalizeRemotePath,
   parseInventoryEvent,
   parseMachineAgentStateFrame,
   parseSessionsPayload,
@@ -175,6 +178,8 @@ import {
   type RemoteSessionInventory,
   type RemoteSessionInventoryEntry,
 } from "./remoteSessionInventory";
+
+const EXTERNAL_WORKTREE_SPAWN_V1 = "externalWorktreeSpawnV1";
 
 const RemoteTerminal = lazy(() =>
   import("./RemoteTerminal").then((m) => ({ default: m.RemoteTerminal }))
@@ -282,6 +287,7 @@ type SelectionFailureCode =
   | "EPOCH_CHANGED"
   | "EPOCH_UNKNOWN"
   | "SSH_NO_TERMINAL"
+  | "EXTERNAL_WORKTREE_UNSUPPORTED"
   | "INVENTORY_INCOMPLETE"
   | "CREATE_FAILED"
   | "SELECT_FAILED";
@@ -301,6 +307,7 @@ const SELECTION_FAILURE_COPY: Record<SelectionFailureCode, string> = {
   EPOCH_CHANGED: "That terminal was restarted on your computer. Open it again to continue.",
   EPOCH_UNKNOWN: "Couldn't attach to that terminal yet. Try again in a moment.",
   SSH_NO_TERMINAL: "No terminal is running in this SSH project. Open one on your computer first.",
+  EXTERNAL_WORKTREE_UNSUPPORTED: "Update Ferryx on your computer to open external Git worktrees.",
   INVENTORY_INCOMPLETE: "Your computer is still listing its terminals. Try again in a moment.",
   CREATE_FAILED: "Couldn't start a new terminal on your computer. Try again.",
   SELECT_FAILED: "Your computer didn't accept that choice. Try again.",
@@ -1762,26 +1769,9 @@ interface MinimalMachineSession {
   agentType?: string | null;
 }
 
-function normalizeRemoteWorktreePath(p: string | null | undefined): string | null {
-  if (typeof p !== "string") return null;
-  let normalized = p.trim().replace(/\\/g, "/").replace(/\/+/g, "/");
-  if (!normalized) return null;
-  if (normalized.length > 1 && normalized.endsWith("/")) normalized = normalized.slice(0, -1);
-  if (/^[a-zA-Z]:\//.test(normalized)) normalized = normalized[0].toLowerCase() + normalized.slice(1);
-  return normalized;
-}
-
-function isAbsoluteRemoteWorktreePath(p: string | null | undefined): boolean {
-  const normalized = normalizeRemoteWorktreePath(p);
-  return normalized !== null && (normalized.startsWith("/") || /^[a-zA-Z]:\//.test(normalized));
-}
-
-function isRemotePathWithinWorktree(cwd: string | null | undefined, worktreePath: string | null | undefined): boolean {
-  const c = normalizeRemoteWorktreePath(cwd);
-  const w = normalizeRemoteWorktreePath(worktreePath);
-  if (!c || !w) return false;
-  return c === w || c.startsWith(`${w}/`);
-}
+const normalizeRemoteWorktreePath = normalizeRemotePath;
+const isAbsoluteRemoteWorktreePath = isAbsoluteRemotePath;
+const isRemotePathWithinWorktree = isPathWithinWorktree;
 
 /** Tab strip for one machine worktree, built from the merged inventory so every session
  * the machine still reports is listed and each state stays attached to its own epoch. */
@@ -2074,6 +2064,8 @@ export const RemoteHostConnection: React.FC<{
     chatGatewayAnswer !== null && token && chatGatewayAnswer.scope === chatGatewayScope(token, transportBaseUrl)
       ? chatGatewayAnswer.identity
       : null;
+  const chatGatewayRef = useRef<ChatGatewayIdentity | null>(chatGateway);
+  chatGatewayRef.current = chatGateway;
   // The transferred tunnel is owned here: close it when it is replaced or on unmount.
   // AccountConnection.close is idempotent, so explicit closes elsewhere are safe.
   useEffect(() => {
@@ -2414,11 +2406,15 @@ export const RemoteHostConnection: React.FC<{
       // A transient probe failure says nothing about the target's validity.
       if (storedMachineStatus.status === "error" || storedMachineStatus.status === "offline") return;
       if (storedMachineStatus.status !== "ready") return;
+      const storedWorktreePath = normalizeRemoteWorktreePath(storedTarget.worktreePath);
       const matchingOption = accountDiscovery.accountOptions.find(
         (opt) =>
           opt.machineId === storedTarget.machineId &&
           opt.workspaceId === storedTarget.workspaceId &&
-          (opt.worktreeSlug ?? null) === (storedTarget.worktreeSlug ?? null),
+          (opt.worktreeSlug ?? null) === (storedTarget.worktreeSlug ?? null) &&
+          (storedWorktreePath
+            ? normalizeRemoteWorktreePath(opt.worktreePath) === storedWorktreePath
+            : !opt.worktreePath),
       );
       if (!matchingOption) return;
       restoreAttemptInFlightRef.current = true;
@@ -3336,9 +3332,12 @@ export const RemoteHostConnection: React.FC<{
     try {
       let ok = false;
       let status = 0;
+      const directWorktreePath = !option.worktreeSlug && option.worktreePath ? option.worktreePath : null;
       const selectPayload = {
         workspaceId: option.workspaceId,
         ...(option.worktreeSlug ? { worktreeSlug: option.worktreeSlug } : {}),
+        ...(option.worktreeLabel ? { worktreeLabel: option.worktreeLabel } : {}),
+        ...(directWorktreePath ? { worktreePath: directWorktreePath } : {}),
         ...(option.tabId ? { tabId: option.tabId } : {}),
         ...(!option.tabId && option.sessionId ? { sessionId: option.sessionId } : {}),
         ...(createTerminal ? { createTerminal: true } : {}),
@@ -3376,9 +3375,15 @@ export const RemoteHostConnection: React.FC<{
           throw new SelectionFailure("SESSION_GONE");
         }
 
-        const optionWorktreePath = !option.worktreeSlug && option.worktreePath ? option.worktreePath : null;
+        const rawOptionWorktreePath = !option.worktreeSlug && option.worktreePath ? option.worktreePath : null;
         const optionRepoRoot =
           accountDiscoveryRef.current.machineStatuses[machineId]?.projectRepoRoots?.[option.workspaceId] ?? null;
+        const optionWorktreePath =
+          rawOptionWorktreePath &&
+          (!optionRepoRoot ||
+            normalizeRemoteWorktreePath(rawOptionWorktreePath) !== normalizeRemoteWorktreePath(optionRepoRoot))
+            ? rawOptionWorktreePath
+            : null;
         const optionScope = optionWorktreePath
           ? { worktreePath: optionWorktreePath, repoRoot: optionRepoRoot }
           : optionRepoRoot
@@ -3488,6 +3493,13 @@ export const RemoteHostConnection: React.FC<{
           if (!isComplete) {
             throw new SelectionFailure("INVENTORY_INCOMPLETE");
           }
+          if (
+            optionWorktreePath &&
+            chatGatewayRef.current !== null &&
+            !chatGatewayRef.current.capabilities.includes(EXTERNAL_WORKTREE_SPAWN_V1)
+          ) {
+            throw new SelectionFailure("EXTERNAL_WORKTREE_UNSUPPORTED");
+          }
           const createPayload = {
             requestId: crypto.randomUUID(),
             workspaceId: option.workspaceId,
@@ -3516,6 +3528,18 @@ export const RemoteHostConnection: React.FC<{
             noteSessionsPayload(machineId, { completeness: "partial", sessions: [targetSession] });
           } else {
             status = createRes.status;
+            if (optionWorktreePath && createRes.status === 400) {
+              let errCode: string | null = null;
+              try {
+                const errBody = JSON.parse(new TextDecoder().decode(createRes.body));
+                errCode = continuationMachineErrorCode(errBody);
+              } catch {
+                // Non-JSON error body
+              }
+              if (errCode === "INVALID_REQUEST") {
+                throw new SelectionFailure("EXTERNAL_WORKTREE_UNSUPPORTED", createRes.status);
+              }
+            }
             throw new SelectionFailure(createRes.status >= 500 ? "SERVER" : "CREATE_FAILED", createRes.status);
           }
         }
@@ -3525,7 +3549,11 @@ export const RemoteHostConnection: React.FC<{
           const sid = targetSession.target?.sessionId ?? targetSession.sessionId;
           if (sid && publication?.isCurrent()) {
             const target = { machineId: activeTunnelConnection.machine.machineId, workspaceId: option.workspaceId, worktreeSlug: option.worktreeSlug ?? null, sessionId: sid };
-            setAccountLastSelectedTarget(relayUrl, { ...target, worktreeLabel: option.worktreeLabel });
+            setAccountLastSelectedTarget(relayUrl, {
+              ...target,
+              worktreeLabel: option.worktreeLabel,
+              ...(optionWorktreePath ? { worktreePath: optionWorktreePath } : {}),
+            });
             void Promise.resolve().then(async () => {
               try {
                 await publication.publish(target);
@@ -3621,6 +3649,13 @@ export const RemoteHostConnection: React.FC<{
           return true;
         }
       } else {
+        if (
+          directWorktreePath &&
+          chatGatewayRef.current !== null &&
+          !chatGatewayRef.current.capabilities.includes(EXTERNAL_WORKTREE_SPAWN_V1)
+        ) {
+          throw new SelectionFailure("EXTERNAL_WORKTREE_UNSUPPORTED");
+        }
         const response = await remoteFetch(
           transportBaseUrl,
           "/api/v1/workspace/select",
@@ -5577,6 +5612,8 @@ export const RemoteHostConnection: React.FC<{
         bearer,
         "stop",
         chatMutationBody(target, payload),
+        undefined,
+        chatTransportRef.current,
       );
     } finally {
       chatStopInFlightRef.current.delete(stopKey);
@@ -5605,6 +5642,8 @@ export const RemoteHostConnection: React.FC<{
         bearer,
         "answer",
         chatMutationBody(target, payload),
+        undefined,
+        chatTransportRef.current,
       );
       // A later prompt in the same pane also owns its own input and errors. Settle the old
       // request truthfully without touching the current occurrence or interrupting its poll.
@@ -5651,6 +5690,7 @@ export const RemoteHostConnection: React.FC<{
           "files",
           chatMutationBody({ target }, payload),
           signal,
+          chatTransportRef.current,
         );
         if (!outcome.ok) {
           throw new ReferenceFileError(outcome.code as never, outcome.message, outcome.retryable);
@@ -6025,49 +6065,72 @@ export const RemoteHostConnection: React.FC<{
           }
         : null,
     );
+    return () => {
+      bindStructuredChatRemote(null);
+    };
   }, [activeTunnelConnection, token, transportBaseUrl]);
 
+  const structuredChatOpenAbortRef = useRef<AbortController | null>(null);
+  const structuredChatContextKey = `${activeMachineId ?? ""}\u0000${model.context.workspaceId ?? ""}\u0000${model.context.worktreeSlug ?? ""}\u0000${normalizeRemoteWorktreePath(model.context.worktreePath) ?? ""}`;
+  const structuredChatContextKeyRef = useRef(structuredChatContextKey);
+  structuredChatContextKeyRef.current = structuredChatContextKey;
+
   useEffect(() => {
+    structuredChatOpenAbortRef.current?.abort();
+    structuredChatOpenAbortRef.current = null;
+    setChatStructuredOpening(false);
     setChatStructuredMode(false);
     setChatStructuredSessionId(null);
     setChatStructuredProvider(null);
     setChatStructuredError(null);
-  }, [model.context.workspaceId, model.context.worktreeSlug, model.context.worktreePath]);
+    return () => {
+      structuredChatOpenAbortRef.current?.abort();
+    };
+  }, [structuredChatContextKey]);
 
   const resolvedWorktreeCwd = useMemo<string | null>(() => {
     if (model.context.worktreePath && isAbsoluteRemoteWorktreePath(model.context.worktreePath)) {
       return model.context.worktreePath;
+    }
+    const wsId = model.context.workspaceId;
+    const repoRoot = wsId && activeMachineId
+      ? accountDiscovery.machineStatuses[activeMachineId]?.projectRepoRoots?.[wsId] ?? null
+      : null;
+    if (wsId) {
+      if (!model.context.worktreeSlug && repoRoot && isAbsoluteRemoteWorktreePath(repoRoot)) {
+        return repoRoot;
+      }
+      for (const sec of sidebarSections) {
+        if (activeMachineId && sec.machineId !== activeMachineId) continue;
+        // Skip synthetic discoverySidebarModel fallback paths (`/${folder}`) when no real repoRoot is known.
+        if (sec.model?.source === "inventory" && sec.state === "disconnected" && !repoRoot) continue;
+        for (const proj of sec.model?.projects ?? []) {
+          if (model.context.worktreeSlug !== null) {
+            const matched = proj.worktrees.find(
+              (node) =>
+                node.workspaceId === wsId &&
+                node.worktreeSlug === model.context.worktreeSlug &&
+                isAbsoluteRemoteWorktreePath(node.path),
+            );
+            if (matched) return matched.path;
+          } else {
+            const matchedRoot = proj.worktrees.find(
+              (node) =>
+                node.workspaceId === wsId &&
+                node.worktreeSlug === null &&
+                isAbsoluteRemoteWorktreePath(node.path) &&
+                (!repoRoot || normalizeRemoteWorktreePath(node.path) === normalizeRemoteWorktreePath(repoRoot)),
+            );
+            if (matchedRoot) return matchedRoot.path;
+          }
+        }
+      }
     }
     const activeEntry = effectiveSessionId
       ? activeMachineInventory?.entries.find((e) => e.sessionId === effectiveSessionId)
       : null;
     if (activeEntry?.cwd && isAbsoluteRemoteWorktreePath(activeEntry.cwd)) {
       return activeEntry.cwd;
-    }
-    const wsId = model.context.workspaceId;
-    if (!wsId) return null;
-    for (const sec of sidebarSections) {
-      if (activeMachineId && sec.machineId !== activeMachineId) continue;
-      for (const proj of sec.model?.projects ?? []) {
-        for (const node of proj.worktrees) {
-          if (node.workspaceId !== wsId) continue;
-          if ((node.worktreeSlug ?? null) !== (model.context.worktreeSlug ?? null)) continue;
-          if (
-            node.worktreeSlug === null &&
-            model.context.worktreePath &&
-            normalizeRemoteWorktreePath(node.path) !== normalizeRemoteWorktreePath(model.context.worktreePath)
-          ) {
-            continue;
-          }
-          if (isAbsoluteRemoteWorktreePath(node.path)) return node.path;
-        }
-      }
-    }
-    const repoRoot = activeMachineId
-      ? accountDiscovery.machineStatuses[activeMachineId]?.projectRepoRoots?.[wsId] ?? null
-      : null;
-    if (repoRoot && !model.context.worktreeSlug && isAbsoluteRemoteWorktreePath(repoRoot)) {
-      return repoRoot;
     }
     return null;
   }, [
@@ -6096,13 +6159,22 @@ export const RemoteHostConnection: React.FC<{
       setChatStructuredError("Worktree path is not available yet.");
       return;
     }
+    const openContextKey = structuredChatContextKeyRef.current;
+    structuredChatOpenAbortRef.current?.abort();
+    const controller = new AbortController();
+    structuredChatOpenAbortRef.current = controller;
+    const isStillCurrent = () =>
+      !controller.signal.aborted &&
+      structuredChatOpenAbortRef.current === controller &&
+      structuredChatContextKeyRef.current === openContextKey;
+
     setChatStructuredOpening(true);
     setChatStructuredError(null);
     try {
       const transport = remoteStructuredChatTransport();
-      const signal = new AbortController().signal;
       const targetNorm = normalizeRemoteWorktreePath(resolvedWorktreeCwd);
-      const listed = await transport({ op: "listSessions", body: {} }, signal);
+      const listed = await transport({ op: "listSessions", body: {} }, controller.signal);
+      if (!isStillCurrent()) return;
       if (listed.ok) {
         const active = listed.data.find(
           (row) =>
@@ -6122,8 +6194,9 @@ export const RemoteHostConnection: React.FC<{
           op: "createSession",
           body: { provider, cwd: resolvedWorktreeCwd },
         },
-        signal,
+        controller.signal,
       );
+      if (!isStillCurrent()) return;
       if (created.ok) {
         setChatStructuredProvider(provider);
         setChatStructuredSessionId(created.data.sessionId);
@@ -6133,10 +6206,14 @@ export const RemoteHostConnection: React.FC<{
         setChatStructuredMode(false);
       }
     } catch (reason: unknown) {
+      if (!isStillCurrent()) return;
       setChatStructuredError(reason instanceof Error ? reason.message : String(reason));
       setChatStructuredMode(false);
     } finally {
-      setChatStructuredOpening(false);
+      if (structuredChatOpenAbortRef.current === controller) {
+        structuredChatOpenAbortRef.current = null;
+        setChatStructuredOpening(false);
+      }
     }
   }, [
     chatStructuredOpening,
@@ -6408,10 +6485,17 @@ export const RemoteHostConnection: React.FC<{
     continuationFlightRef.current = true;
     setContinuationBusy(true);
     const worktreeSlug = modelRef.current.context.worktreeSlug;
+    const worktreePath =
+      !worktreeSlug &&
+      modelRef.current.context.worktreePath &&
+      chatGateway?.capabilities.includes(EXTERNAL_WORKTREE_SPAWN_V1)
+        ? modelRef.current.context.worktreePath
+        : null;
     const payload = {
       requestId,
       workspaceId,
       worktree: worktreeSlug ? { wsId: workspaceId, slug: worktreeSlug } : null,
+      ...(worktreePath ? { worktreePath } : {}),
       cols: 80,
       rows: 24,
       inheritFromSessionId: null,
@@ -7227,13 +7311,25 @@ export const RemoteHostConnection: React.FC<{
         for (const project of sec.model.projects) {
           for (const node of project.worktrees) {
             if (!node.stale && isEligible(node.workspaceId)) {
+              const rootNode = project.worktrees.find(
+                (w) => w.workspaceId === node.workspaceId && w.worktreeSlug === null,
+              );
+              const knownRepoRoot =
+                accountDiscovery.machineStatuses[sec.machineId]?.projectRepoRoots?.[node.workspaceId] ??
+                rootNode?.path ??
+                null;
+              const isNonRootExternal =
+                node.worktreeSlug === null &&
+                Boolean(node.path) &&
+                knownRepoRoot !== null &&
+                normalizeRemoteWorktreePath(node.path) !== normalizeRemoteWorktreePath(knownRepoRoot);
               return {
                 machineId: sec.machineId,
                 machineDisplayName: sec.label,
                 workspaceId: node.workspaceId,
                 worktreeSlug: node.worktreeSlug,
                 worktreeLabel: node.worktreeSlug ?? node.label,
-                worktreePath: node.path ?? null,
+                worktreePath: isNonRootExternal ? (node.path ?? null) : null,
               };
             }
           }

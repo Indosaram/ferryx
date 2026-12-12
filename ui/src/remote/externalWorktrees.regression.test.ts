@@ -1,9 +1,20 @@
 import { describe, expect, it, vi } from "vitest";
 import { bindStructuredChatRemote, remoteStructuredChat, remoteStructuredChatTransport } from "../lib/structuredChatRemote";
 import type { SidebarModel, SidebarProjectNode } from "../components/sidebar/sidebarModel";
+import { resolveAccountContinuity } from "./accountContinuityRestore";
+import { discoverySidebarModel } from "./accountSidebarFallback";
 import { sidebarRowOption, type RemoteWorkspaceModel } from "./RemoteSessionList";
 import { loadRemoteSidebar } from "./remoteSidebarSource";
-import { entryMatchesWorktreeScope, parseSessionsPayload, preferredSessionForWorktree } from "./remoteSessionInventory";
+import { mergeDiscoveredSidebarModel } from "./useRemoteSidebarModel";
+import {
+  entryMatchesWorktreeScope,
+  isAbsoluteRemotePath,
+  isPathWithinWorktree,
+  normalizeRemotePath,
+  parseSessionsPayload,
+  preferredSessionForWorktree,
+  selectInventorySession,
+} from "./remoteSessionInventory";
 
 describe("external worktrees & remote chat regression contracts", () => {
   it("sidebarRowOption distinguishes root main checkout from unmanaged sibling/external worktrees", () => {
@@ -68,7 +79,7 @@ describe("external worktrees & remote chat regression contracts", () => {
     expect(extOpt.worktreeLabel).toBe("fix/ext-lane-a");
   });
 
-  it("loadRemoteSidebar additively enriches stale published desktop sidebar models with live external git worktrees", async () => {
+  it("enriches stale published desktop sidebar models with discovered external & detached git worktrees without extra sidebar fetches", async () => {
     const published: SidebarModel = {
       schemaVersion: 1,
       revision: 3,
@@ -106,34 +117,29 @@ describe("external worktrees & remote chat regression contracts", () => {
       ],
     };
 
-    const fetchLike = vi.fn(async (path: string) => {
-      if (path === "/api/v1/workspace/sidebar") {
-        return { status: 200, body: JSON.stringify({ model: published }) };
-      }
-      if (path === "/api/v1/workspace/worktrees?workspaceId=ws-1") {
-        return {
-          status: 200,
-          body: JSON.stringify({
-            worktrees: [
-              { path: "/repo/ferryx", head: "1111111", branch: "refs/heads/main", bare: false, detached: false, identity: null },
-              { path: "/repo/ferryx-wt/lane-1", head: "2222222", branch: "refs/heads/lane-1", bare: false, detached: false, identity: null },
-              { path: "/repo/ferryx-wt/lane-2", head: "3333333", branch: null, bare: false, detached: true, identity: null },
-            ],
-          }),
-        };
-      }
-      return { status: 200, body: "{}" };
-    });
-
+    const fetchLike = vi.fn(async () => ({ status: 200, body: JSON.stringify({ model: published }) }));
     const res = await loadRemoteSidebar(fetchLike);
+    expect(fetchLike).toHaveBeenCalledTimes(1);
     expect(res.kind).toBe("ok");
-    if (res.kind === "ok") {
-      expect(res.model.projects[0].worktrees.map((w) => w.path)).toEqual([
-        "/repo/ferryx",
-        "/repo/ferryx-wt/lane-1",
-        "/repo/ferryx-wt/lane-2",
-      ]);
-    }
+    if (res.kind !== "ok") return;
+
+    const discovered = discoverySidebarModel({
+      machine: { machineId: "m1", displayName: "Mac", platform: "darwin", online: true },
+      status: "ready",
+      projectLabels: { "ws-1": "ferryx" },
+      projectRepoRoots: { "ws-1": "/repo/ferryx" },
+      options: [
+        { workspaceId: "ws-1", worktreeSlug: null, worktreeLabel: "main", machineId: "m1", machineDisplayName: "Mac", machinePlatform: "darwin", machineOnline: true },
+        { workspaceId: "ws-1", worktreeSlug: null, worktreeLabel: "lane-1", worktreePath: "/repo/ferryx-wt/lane-1", machineId: "m1", machineDisplayName: "Mac", machinePlatform: "darwin", machineOnline: true },
+        { workspaceId: "ws-1", worktreeSlug: null, worktreeLabel: "detached@3333333", detached: true, worktreePath: "/repo/ferryx-wt/lane-2", machineId: "m1", machineDisplayName: "Mac", machinePlatform: "darwin", machineOnline: true },
+      ],
+    });
+    const merged = mergeDiscoveredSidebarModel(res.model, discovered);
+    expect(merged.projects[0].worktrees.map((w) => [w.path, w.label])).toEqual([
+      ["/repo/ferryx", "main"],
+      ["/repo/ferryx-wt/lane-1", "lane-1"],
+      ["/repo/ferryx-wt/lane-2", "detached HEAD"],
+    ]);
   });
 
   it("preferredSessionForWorktree scopes null-slug sessions by external worktreePath vs repoRoot", () => {
@@ -176,5 +182,119 @@ describe("external worktrees & remote chat regression contracts", () => {
     expect(afterBind.ok).toBe(true);
     expect(fetchImpl).toHaveBeenCalledTimes(1);
     bindStructuredChatRemote(null);
+  });
+
+  it("normalizes Windows verbatim (\\\\?\\), UNC, drive root, and directory casing without duplicating sidebar rows", async () => {
+    expect(normalizeRemotePath("\\\\?\\C:\\Users\\Sook\\Ferryx\\")).toBe("c:/users/sook/ferryx");
+    expect(normalizeRemotePath("C:/users/sook/ferryx")).toBe("c:/users/sook/ferryx");
+    expect(normalizeRemotePath("\\\\?\\UNC\\Server\\Share\\Repo\\")).toBe("//server/share/repo");
+    expect(normalizeRemotePath("\\\\server\\share\\repo")).toBe("//server/share/repo");
+    expect(normalizeRemotePath("C:\\")).toBe("c:/");
+    expect(isAbsoluteRemotePath("C:\\")).toBe(true);
+    expect(isPathWithinWorktree("\\\\?\\C:\\Users\\Sook\\Ferryx\\src", "C:\\users\\sook\\ferryx")).toBe(true);
+
+    const publishedWin: SidebarModel = {
+      schemaVersion: 1,
+      revision: 1,
+      generatedAt: "2026-12-12T00:00:00.000Z",
+      source: "desktop",
+      collapsedGroupIds: [],
+      advancedFeatures: true,
+      emptyState: null,
+      projects: [
+        {
+          groupId: "ws-win",
+          label: "ferryx",
+          hostLabel: null,
+          primaryWorkspaceId: "ws-win",
+          status: null,
+          members: [{ workspaceId: "ws-win", kind: "local", machineId: null }],
+          filterLabels: ["ferryx"],
+          worktreesEmptyHint: null,
+          worktrees: [
+            {
+              key: "ws-win:C:/Users/sook/ferryx",
+              workspaceId: "ws-win",
+              path: "C:\\Users\\sook\\ferryx",
+              worktreeSlug: null,
+              lifecycleKey: "p:ws-win:C:/Users/sook/ferryx",
+              lifecycle: null,
+              pinnedTabs: [],
+              label: "main",
+              hostLabel: null,
+              stale: false,
+              listingFailure: null,
+            },
+          ],
+        },
+      ],
+    };
+
+    const fetchLike = vi.fn(async () => ({ status: 200, body: JSON.stringify({ model: publishedWin }) }));
+    const res = await loadRemoteSidebar(fetchLike);
+    expect(fetchLike).toHaveBeenCalledTimes(1);
+    expect(res.kind).toBe("ok");
+    if (res.kind === "ok") {
+      const discoveredWin = discoverySidebarModel({
+        machine: { machineId: "m-win", displayName: "WinBox", platform: "win32", online: true },
+        status: "ready",
+        projectLabels: { "ws-win": "ferryx" },
+        projectRepoRoots: { "ws-win": "\\\\?\\C:\\Users\\Sook\\Ferryx" },
+        options: [
+          { workspaceId: "ws-win", worktreeSlug: null, worktreeLabel: "main", machineId: "m-win", machineDisplayName: "WinBox", machinePlatform: "win32", machineOnline: true },
+          { workspaceId: "ws-win", worktreeSlug: null, worktreeLabel: "ext-win", worktreePath: "\\\\?\\C:\\Users\\Sook\\Ferryx-wt\\ext-win", machineId: "m-win", machineDisplayName: "WinBox", machinePlatform: "win32", machineOnline: true },
+        ],
+      });
+      const mergedWin = mergeDiscoveredSidebarModel(res.model, discoveredWin);
+      expect(mergedWin.projects[0].worktrees).toHaveLength(2);
+    }
+  });
+
+  it("rejects relative repo-root desktop cwd in selectInventorySession for external worktrees and restores external worktree continuity", () => {
+    const parsed = parseSessionsPayload("m1", {
+      completeness: "complete",
+      sessions: [
+        { sessionId: "s-gui-root", workspaceId: "ws-1", worktree: null, cwd: ".", running: true },
+        { sessionId: "s-ext-live", workspaceId: "ws-1", worktree: null, cwd: "/repo/ferryx-wt/lane-1", running: true },
+      ],
+    });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+
+    expect(
+      selectInventorySession(parsed.inventory, {
+        workspaceId: "ws-1",
+        worktreeSlug: null,
+        worktreePath: "/repo/ferryx-wt/lane-1",
+        sessionId: "s-gui-root",
+      }),
+    ).toBeNull();
+
+    const restored = resolveAccountContinuity(
+      { machineId: "m1", workspaceId: "ws-1", worktreeSlug: null, sessionId: "s-ext-live", revision: 1, updatedAt: 1 },
+      {
+        initialized: true,
+        loading: false,
+        error: null,
+        machines: [{ machineId: "m1", displayName: "Mac", platform: "darwin", online: true }],
+        machineStatuses: {
+          m1: {
+            machine: { machineId: "m1", displayName: "Mac", platform: "darwin", online: true },
+            status: "ready",
+            options: [],
+          },
+        },
+        accountOptions: [
+          { workspaceId: "ws-1", worktreeSlug: null, worktreeLabel: "main", machineId: "m1", machineDisplayName: "Mac", machinePlatform: "darwin", machineOnline: true },
+          { workspaceId: "ws-1", worktreeSlug: null, worktreeLabel: "lane-1", worktreePath: "/repo/ferryx-wt/lane-1", machineId: "m1", machineDisplayName: "Mac", machinePlatform: "darwin", machineOnline: true },
+        ],
+        sessionInventories: { m1: parsed.inventory },
+      },
+    );
+    expect(restored.kind).toBe("session-alive");
+    if (restored.kind === "session-alive") {
+      expect(restored.option.worktreePath).toBe("/repo/ferryx-wt/lane-1");
+      expect(restored.option.worktreeLabel).toBe("lane-1");
+    }
   });
 });

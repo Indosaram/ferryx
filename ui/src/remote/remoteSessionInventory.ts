@@ -155,27 +155,55 @@ export function worktreeKey(workspaceId: string, worktreeSlug: string | null, wo
 
 export function normalizeRemotePath(p: string | null | undefined): string | null {
   if (typeof p !== "string") return null;
-  let normalized = p.trim().replace(/\\/g, "/").replace(/\/+/g, "/");
+  const trimmed = p.trim();
+  if (!trimmed) return null;
+
+  const isWindowsVerbatim = /^\\\\[.?]\\/.test(trimmed);
+  const withoutVerbatim = isWindowsVerbatim
+    ? trimmed.replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\[.?]\\/, "")
+    : trimmed;
+  const isUnc = /^\\\\[^\\/]/.test(withoutVerbatim) || /^\/\/[^/]/.test(withoutVerbatim);
+  const isWindowsDrive = /^[a-zA-Z]:(?:[\\/]|$)/.test(withoutVerbatim);
+  const isWindows = isWindowsVerbatim || isWindowsDrive || /^\\\\/.test(withoutVerbatim);
+
+  let normalized = withoutVerbatim.replace(/\\/g, "/");
+  if (isUnc) {
+    normalized = `//${normalized.replace(/^\/+/, "").replace(/\/+/g, "/")}`;
+  } else {
+    normalized = normalized.replace(/\/+/g, "/");
+  }
   if (!normalized) return null;
-  if (normalized.length > 1 && normalized.endsWith("/")) {
+
+  if (/^[a-zA-Z]:$/.test(normalized)) {
+    normalized = `${normalized}/`;
+  } else if (
+    normalized.length > 1 &&
+    !/^[a-zA-Z]:\/$/.test(normalized) &&
+    !(isUnc && /^\/\/[^/]+\/[^/]+\/$/.test(normalized)) &&
+    normalized.endsWith("/")
+  ) {
     normalized = normalized.slice(0, -1);
   }
-  if (/^[a-zA-Z]:\//.test(normalized)) {
-    normalized = normalized[0].toLowerCase() + normalized.slice(1);
+  if (isWindows) {
+    normalized = normalized.toLowerCase();
   }
   return normalized;
 }
 
 export function isAbsoluteRemotePath(p: string | null | undefined): boolean {
   const normalized = normalizeRemotePath(p);
-  return normalized !== null && (normalized.startsWith("/") || /^[a-zA-Z]:\//.test(normalized));
+  return (
+    normalized !== null &&
+    (normalized.startsWith("/") || /^[a-z]:\//.test(normalized))
+  );
 }
 
 export function isPathWithinWorktree(cwd: string | null | undefined, worktreePath: string | null | undefined): boolean {
   const c = normalizeRemotePath(cwd);
   const w = normalizeRemotePath(worktreePath);
   if (!c || !w) return false;
-  return c === w || c.startsWith(`${w}/`);
+  if (c === w) return true;
+  return w.endsWith("/") ? c.startsWith(w) : c.startsWith(`${w}/`);
 }
 
 export function entryMatchesWorktreeScope(
@@ -671,7 +699,13 @@ export function selectInventorySession(
     if (entry.sessionId !== lookup.sessionId) continue;
     if (entry.workspaceId !== lookup.workspaceId) continue;
     if ((entry.worktreeSlug ?? null) !== expectedSlug) continue;
-    if (expectedPath && isAbsoluteRemotePath(entry.cwd) && !isPathWithinWorktree(entry.cwd, expectedPath)) continue;
+    if (
+      expectedPath &&
+      entry.cwd &&
+      (!isAbsoluteRemotePath(entry.cwd) || !isPathWithinWorktree(entry.cwd, expectedPath))
+    ) {
+      continue;
+    }
     if (requireRunning && !entry.running) continue;
     if (lookup.daemonEpoch && entry.daemonEpoch && lookup.daemonEpoch !== entry.daemonEpoch) continue;
     return {

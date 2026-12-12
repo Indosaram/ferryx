@@ -2205,6 +2205,7 @@ export type RemoteSelectionRequestedPayload = {
   createTerminal?: boolean;
   worktreeSlug?: string | null;
   worktreeLabel?: string | null;
+  worktreePath?: string | null;
   sessionId?: string | null;
   tabId?: string | null;
   activeTabId?: string | null;
