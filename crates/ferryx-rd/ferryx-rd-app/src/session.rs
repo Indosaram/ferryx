@@ -490,11 +490,15 @@ impl ClientSession {
 
     fn negotiated(&self, capability: Capabilities) -> Result<bool, SessionError> {
         let state = self.state.lock().map_err(|_| SessionError::Poisoned)?;
-        Ok(self.config.capabilities.contains(capability)
+        Ok(self.negotiated_locked(&state, capability))
+    }
+
+    fn negotiated_locked(&self, state: &SessionStateInner, capability: Capabilities) -> bool {
+        self.config.capabilities.contains(capability)
             && state
                 .server
                 .as_ref()
-                .is_some_and(|s| s.capabilities.contains(capability)))
+                .is_some_and(|s| s.capabilities.contains(capability))
     }
 
     pub fn request_secure_attention(&self) -> Result<u32, SessionError> {
@@ -1063,11 +1067,20 @@ impl ClientSession {
     }
 
     pub fn send_inputs(&self, events: &[InputEvent]) -> Result<(), SessionError> {
-        for event in events {
-            self.check_input_permission(event)?;
-        }
+        // One state lock per batch for the permission and capability gates;
+        // it is released before the journal lock and any socket I/O.
+        let (negotiated, input_echo) = {
+            let state = self.state.lock().map_err(|_| SessionError::Poisoned)?;
+            let permissions = self.permissions_locked(&state);
+            for event in events {
+                Self::check_input_permission(permissions, event)?;
+            }
+            (
+                self.negotiated_locked(&state, Capabilities::UDP_INPUT),
+                self.negotiated_locked(&state, Capabilities::INPUT_ECHO),
+            )
+        };
         let mut journal = self.input_send.lock().map_err(|_| SessionError::Poisoned)?;
-        let negotiated = self.negotiated(Capabilities::UDP_INPUT)?;
         let mut offset = 0;
         while offset < events.len() {
             if negotiated && ferryx_rd_proto::is_batched_motion(&events[offset]) {
@@ -1089,7 +1102,7 @@ impl ClientSession {
             } else {
                 let mut payload = events[offset].encode()?;
                 if negotiated {
-                    if self.negotiated(Capabilities::INPUT_ECHO)? {
+                    if input_echo {
                         let batch = journal.append(&[]);
                         self.record_input_send(batch.sequence)?;
                     }
@@ -1110,9 +1123,11 @@ impl ClientSession {
         Ok(())
     }
 
-    fn check_input_permission(&self, event: &InputEvent) -> Result<(), SessionError> {
-        let state = self.state.lock().map_err(|_| SessionError::Poisoned)?;
-        if let Some(p) = self.permissions_locked(&state) {
+    fn check_input_permission(
+        permissions: Option<ferryx_rd_proto::GuestPermissions>,
+        event: &InputEvent,
+    ) -> Result<(), SessionError> {
+        if let Some(p) = permissions {
             use ferryx_rd_proto::InputEventType::*;
             let allowed = match event.event_type {
                 Reset => true,
@@ -2339,7 +2354,7 @@ impl ClientSession {
                 } else {
                     state
                         .frames
-                        .push_chunk(FrameChunk::decode(&payload)?, received_at)?
+                        .push_chunk(FrameChunk::decode_owned(payload)?, received_at)?
                 };
                 if let Some(started_at) = state.frames.take_completed_started_at() {
                     // Completion time comes from the same receive clock that

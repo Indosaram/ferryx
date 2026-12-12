@@ -98,6 +98,12 @@ pub trait AgentServerBackend: Send + Sync + 'static {
         false
     }
 
+    /// Signalled with `notify_waiters` after each new frame's metadata is
+    /// stored. Backends without one are polled by frame-change waiters.
+    fn frame_changed_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
+        None
+    }
+
     /// Gracefully stop the backend-owned remote session through its existing
     /// lifecycle. Called at most once per server, only after the disconnecting
     /// response write was attempted and the HTTP listener closed, and only when
@@ -589,7 +595,11 @@ async fn handle_connection(
             let start = tokio::time::Instant::now();
             let poll_interval = Duration::from_millis(25);
             let timeout_dur = Duration::from_millis(timeout_ms);
+            let frame_changed = backend.frame_changed_notify();
             let resp = loop {
+                // Registered before reading metadata, so a frame stored
+                // between the check and the wait still wakes this waiter.
+                let notified = frame_changed.as_ref().map(|notify| notify.notified());
                 if let Some(meta) = backend.get_latest_frame_metadata() {
                     // Check if frame has changed
                     if last_frame_id.is_none() || meta.frame_id != last_frame_id.unwrap() {
@@ -611,7 +621,13 @@ async fn handle_connection(
                     });
                 }
 
-                tokio::time::sleep(poll_interval).await;
+                match notified {
+                    Some(notified) => {
+                        let remaining = timeout_dur.saturating_sub(start.elapsed());
+                        let _ = tokio::time::timeout(remaining, notified).await;
+                    }
+                    None => tokio::time::sleep(poll_interval).await,
+                }
             };
             let json = serde_json::to_vec(&resp)?;
             send_response(&mut stream, 200, "OK", "application/json", &json).await

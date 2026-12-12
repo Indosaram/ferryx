@@ -188,6 +188,7 @@ pub struct RdNativeSurface {
     geometry: GeometryLatch<Option<LogicalBounds>>,
     visible: bool,
     revealed: bool,
+    stretch: bool,
 }
 
 impl Drop for RdNativeSurface {
@@ -233,15 +234,20 @@ impl RdNativeSurface {
                     "Surface has no non-sRGB 8-bit BGRA/RGBA format".into(),
                 )
             })?;
-        let present_mode = if capabilities.present_modes.contains(&wgpu::PresentMode::Mailbox) {
-            wgpu::PresentMode::Mailbox
-        } else if capabilities.present_modes.contains(&wgpu::PresentMode::Fifo) {
-            wgpu::PresentMode::Fifo
-        } else {
-            return Err(RdSurfaceUnavailable::CompositionUnsupported(
-                "Surface supports neither Mailbox nor Fifo presentation".into(),
-            ));
-        };
+        // Fifo blocks the decode thread in get_current_texture until vsync, and Metal never
+        // offers Mailbox, so a non-blocking Immediate swapchain comes before Fifo.
+        let present_mode = [
+            wgpu::PresentMode::Mailbox,
+            wgpu::PresentMode::Immediate,
+            wgpu::PresentMode::Fifo,
+        ]
+        .into_iter()
+        .find(|mode| capabilities.present_modes.contains(mode))
+        .ok_or_else(|| {
+            RdSurfaceUnavailable::CompositionUnsupported(
+                "Surface supports none of Mailbox, Immediate or Fifo presentation".into(),
+            )
+        })?;
         let alpha_mode = capabilities
             .alpha_modes
             .iter()
@@ -259,7 +265,13 @@ impl RdNativeSurface {
             width: 1,
             height: 1,
             present_mode,
-            desired_maximum_frame_latency: 2,
+            // Vulkan sizes the swapchain from this hint (latency + 1 images); Mailbox needs
+            // three images to stay non-blocking, Immediate and Fifo want the shallowest queue.
+            desired_maximum_frame_latency: if present_mode == wgpu::PresentMode::Mailbox {
+                2
+            } else {
+                1
+            },
             alpha_mode,
             view_formats: vec![],
             color_space: wgpu::SurfaceColorSpace::Auto,
@@ -275,7 +287,13 @@ impl RdNativeSurface {
             geometry: GeometryLatch::default(),
             visible: false,
             revealed: false,
+            stretch: false,
         })
+    }
+
+    /// Stretch fills the whole surface; otherwise the frame is aspect-fit and letterboxed.
+    pub fn set_stretch(&mut self, stretch: bool) {
+        self.stretch = stretch;
     }
 
     pub fn update_bounds(&mut self, bounds: Option<LogicalBounds>, visible: bool) {
@@ -397,12 +415,21 @@ impl RdNativeSurface {
                 },
             );
         }
-        let rect = compute_aspect_fit_rect(
-            self.config.width,
-            self.config.height,
-            frame.width,
-            frame.height,
-        );
+        let rect = if self.stretch {
+            AspectFitRect {
+                offset_x: 0.0,
+                offset_y: 0.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+            }
+        } else {
+            compute_aspect_fit_rect(
+                self.config.width,
+                self.config.height,
+                frame.width,
+                frame.height,
+            )
+        };
         let uniforms = FrameUniforms {
             rect: [rect.offset_x, rect.offset_y, rect.scale_x, rect.scale_y],
             matrix_id: match decoded.color.matrix {

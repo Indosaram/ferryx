@@ -695,15 +695,18 @@ mod ffmpeg_impl {
         {
             return Err(DecodeError::UnsupportedFrame);
         }
-        let mut y_plane = vec![0_u8; width * height];
-        let mut uv_plane = vec![0_u8; width * height.div_ceil(2)];
+        // Built row by row into reserved capacity: no zero-fill pass over a
+        // buffer that is overwritten entirely right after. The Y plane reserves
+        // room for the chroma rows too, so a consumer that packs one contiguous
+        // NV12 buffer (`y_plane.extend(uv_plane)`) does not reallocate.
+        let uv_rows = height.div_ceil(2);
+        let mut y_plane = Vec::with_capacity(width * height + width * uv_rows);
+        let mut uv_plane = Vec::with_capacity(width * uv_rows);
         for row in 0..height {
-            let source = &frame.data(0)[row * y_stride..row * y_stride + width];
-            y_plane[row * width..(row + 1) * width].copy_from_slice(source);
+            y_plane.extend_from_slice(&frame.data(0)[row * y_stride..row * y_stride + width]);
         }
-        for row in 0..height.div_ceil(2) {
-            let source = &frame.data(1)[row * uv_stride..row * uv_stride + width];
-            uv_plane[row * width..(row + 1) * width].copy_from_slice(source);
+        for row in 0..uv_rows {
+            uv_plane.extend_from_slice(&frame.data(1)[row * uv_stride..row * uv_stride + width]);
         }
         Ok(Nv12Frame {
             width: width as u32,

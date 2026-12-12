@@ -443,37 +443,11 @@ impl LinuxVideoEncoder {
         {
             let width = self.config.width as usize;
             let height = self.config.height as usize;
+            let parallel = height >= NV12_PARALLEL_MIN_ROWS;
             let y_stride = software.stride(0);
             let uv_stride = software.stride(1);
-            let dst_y = software.data_mut(0);
-
-            for y in 0..height {
-                let s_row = &bgra[y * stride..y * stride + width * 4];
-                let dy_row = &mut dst_y[y * y_stride..y * y_stride + width];
-                for (x, dst_pixel) in dy_row.iter_mut().enumerate() {
-                    let p = x * 4;
-                    let b = s_row[p] as i32;
-                    let g = s_row[p + 1] as i32;
-                    let r = s_row[p + 2] as i32;
-                    *dst_pixel = ((77 * r + 150 * g + 29 * b + 128) >> 8).clamp(0, 255) as u8;
-                }
-            }
-
-            let dst_uv = software.data_mut(1);
-            let uv_height = height / 2;
-            for uv_y in 0..uv_height {
-                let y = uv_y * 2;
-                let s_row = &bgra[y * stride..y * stride + width * 4];
-                let next_row = &bgra[(y + 1) * stride..(y + 1) * stride + width * 4];
-                let duv_row = &mut dst_uv[uv_y * uv_stride..uv_y * uv_stride + width];
-                for x in (0..width).step_by(2) {
-                    let p0 = x * 4;
-                    let p1 = (x + 1) * 4;
-                    let [u, v] = chroma_2x2(&s_row[p0..p1 + 4], &next_row[p0..p1 + 4]);
-                    duv_row[x] = u;
-                    duv_row[x + 1] = v;
-                }
-            }
+            bgra_to_luma(bgra, stride, width, height, software.data_mut(0), y_stride, parallel);
+            bgra_to_chroma(bgra, stride, width, height, software.data_mut(1), uv_stride, parallel);
         } else {
             // For the OpenH264 software fallback (YUV420P)
             let source = &mut self.open.source;
@@ -629,6 +603,95 @@ impl LinuxVideoEncoder {
         }
         Ok(output)
     }
+}
+
+/// Frames at least this tall convert BGRA->NV12 in row bands on several threads.
+const NV12_PARALLEL_MIN_ROWS: usize = 540;
+
+/// Splits `dst` into contiguous bands of whole `dst_stride` rows and runs
+/// `convert(band, first_row, row_count)` on up to four threads. Every row is
+/// computed exactly as on one thread, so the output is byte-identical.
+fn for_row_bands(
+    dst: &mut [u8],
+    dst_stride: usize,
+    rows: usize,
+    parallel: bool,
+    convert: impl Fn(&mut [u8], usize, usize) + Sync,
+) {
+    let threads = if parallel {
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+    } else {
+        1
+    };
+    let band = rows.div_ceil(threads).max(1);
+    let convert = &convert;
+    std::thread::scope(|scope| {
+        let mut rest = dst;
+        let mut first = 0;
+        while first < rows {
+            let count = band.min(rows - first);
+            let split = (count * dst_stride).min(rest.len());
+            let (chunk, tail) = std::mem::take(&mut rest).split_at_mut(split);
+            rest = tail;
+            if first + count >= rows {
+                convert(chunk, first, count);
+            } else {
+                scope.spawn(move || convert(chunk, first, count));
+            }
+            first += count;
+        }
+    });
+}
+
+fn bgra_to_luma(
+    bgra: &[u8],
+    stride: usize,
+    width: usize,
+    height: usize,
+    dst_y: &mut [u8],
+    y_stride: usize,
+    parallel: bool,
+) {
+    for_row_bands(dst_y, y_stride, height, parallel, |band, first, count| {
+        for row in 0..count {
+            let y = first + row;
+            let s_row = &bgra[y * stride..y * stride + width * 4];
+            let dy_row = &mut band[row * y_stride..row * y_stride + width];
+            for (x, dst_pixel) in dy_row.iter_mut().enumerate() {
+                let p = x * 4;
+                let b = s_row[p] as i32;
+                let g = s_row[p + 1] as i32;
+                let r = s_row[p + 2] as i32;
+                *dst_pixel = ((77 * r + 150 * g + 29 * b + 128) >> 8).clamp(0, 255) as u8;
+            }
+        }
+    });
+}
+
+fn bgra_to_chroma(
+    bgra: &[u8],
+    stride: usize,
+    width: usize,
+    height: usize,
+    dst_uv: &mut [u8],
+    uv_stride: usize,
+    parallel: bool,
+) {
+    for_row_bands(dst_uv, uv_stride, height / 2, parallel, |band, first, count| {
+        for row in 0..count {
+            let y = (first + row) * 2;
+            let s_row = &bgra[y * stride..y * stride + width * 4];
+            let next_row = &bgra[(y + 1) * stride..(y + 1) * stride + width * 4];
+            let duv_row = &mut band[row * uv_stride..row * uv_stride + width];
+            for x in (0..width).step_by(2) {
+                let p0 = x * 4;
+                let p1 = (x + 1) * 4;
+                let [u, v] = chroma_2x2(&s_row[p0..p1 + 4], &next_row[p0..p1 + 4]);
+                duv_row[x] = u;
+                duv_row[x + 1] = v;
+            }
+        }
+    });
 }
 
 fn chroma_2x2(top: &[u8], bottom: &[u8]) -> [u8; 2] {
@@ -990,6 +1053,22 @@ fn extract_parameter_sets(codec: VideoCodec, nalus: &[&[u8]]) -> Vec<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn banded_nv12_matches_single_thread() {
+        let (width, height, stride) = (64, 543, 64 * 4 + 12);
+        let bgra: Vec<u8> = (0..stride * height).map(|i| (i * 31 % 251) as u8).collect();
+        let (y_stride, uv_stride) = (width + 8, width + 8);
+        let convert = |parallel| {
+            let mut luma = vec![0_u8; y_stride * height];
+            let mut chroma = vec![0_u8; uv_stride * (height / 2)];
+            bgra_to_luma(&bgra, stride, width, height, &mut luma, y_stride, parallel);
+            bgra_to_chroma(&bgra, stride, width, height, &mut chroma, uv_stride, parallel);
+            (luma, chroma)
+        };
+        assert!(height >= NV12_PARALLEL_MIN_ROWS);
+        assert_eq!(convert(true), convert(false));
+    }
 
     /// The session forwards this text to the client (`encoder init: {error}`),
     /// so it must name the backends that were tried instead of a raw device

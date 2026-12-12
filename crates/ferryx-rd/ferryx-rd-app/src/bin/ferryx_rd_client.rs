@@ -322,6 +322,7 @@ struct ClientBackend {
     latest_frame: LatestFrameHolder,
     frame_metadata: FrameMetadataHolder,
     frame_snapshot: FrameSnapshotHolder,
+    frame_changed: Arc<tokio::sync::Notify>,
     running: Arc<AtomicBool>,
 }
 
@@ -380,6 +381,10 @@ impl AgentServerBackend for ClientBackend {
         true
     }
 
+    fn frame_changed_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
+        Some(self.frame_changed.clone())
+    }
+
     fn try_disconnect_session(&self) -> std::result::Result<(), String> {
         // Flip the CLI's own lifecycle flag: the existing main loop then runs
         // its normal cleanup (frame queue stop, Disconnect/BYE, TCP stop,
@@ -393,7 +398,8 @@ fn store_latest_frame(
     latest_frame: &LatestFrameHolder,
     frame_metadata: &FrameMetadataHolder,
     frame_snapshot: &FrameSnapshotHolder,
-    last: &ferryx_rd_decode::Nv12Frame,
+    frame_changed: &tokio::sync::Notify,
+    last: ferryx_rd_decode::Nv12Frame,
     frame_id: u64,
     enabled: bool,
 ) {
@@ -404,13 +410,11 @@ fn store_latest_frame(
     let h = last.height as usize;
     let y_len = w * h;
     let uv_len = w * h.div_ceil(2);
-    let mut buf = Vec::with_capacity(y_len + uv_len);
-    if last.y_plane.len() >= y_len {
-        buf.extend_from_slice(&last.y_plane[..y_len]);
-    } else {
-        buf.extend_from_slice(&last.y_plane);
-        buf.resize(y_len, 0);
-    }
+    // Reuse the decoder's owned Y plane as the packed buffer instead of
+    // copying it; only the UV plane is appended.
+    let mut buf = last.y_plane;
+    buf.resize(y_len, 0);
+    buf.reserve_exact(uv_len);
     if last.uv_plane.len() >= uv_len {
         buf.extend_from_slice(&last.uv_plane[..uv_len]);
     } else {
@@ -434,6 +438,8 @@ fn store_latest_frame(
     if let Ok(mut lock) = frame_metadata.lock() {
         *lock = Some((meta, now));
     }
+    // Wake frame-change waiters only after the new metadata is visible.
+    frame_changed.notify_waiters();
 }
 
 use ferryx_rd_app::frame_queue::{FrameQueue, FrameQueueConfig, PlayoutMode};
@@ -764,6 +770,9 @@ fn run_client(mut cli: Cli) -> Result<()> {
 
     let mut latency_recorder = LatencyRecorder::new();
     let mut decoder: Option<HevcDecoder> = None;
+    // Last backend label sent to the session; set_decoder_backend allocates
+    // and takes the state lock, so it runs only when the backend changes.
+    let mut reported_acceleration: Option<ferryx_rd_decode::HardwareAcceleration> = None;
     let mut current_codec: Option<ferryx_rd_decode::CodecKind> = None;
     let mut last_logged_size: Option<(u32, u32)> = None;
     let mut decoded_frames: u64 = 0;
@@ -826,6 +835,7 @@ fn run_client(mut cli: Cli) -> Result<()> {
     let latest_frame: LatestFrameHolder = Arc::new(std::sync::Mutex::new(None));
     let frame_metadata: FrameMetadataHolder = Arc::new(std::sync::Mutex::new(None));
     let frame_snapshot: FrameSnapshotHolder = Arc::new(std::sync::Mutex::new(None));
+    let frame_changed = Arc::new(tokio::sync::Notify::new());
 
     let mut agent_server_handle: Option<std::thread::JoinHandle<std::io::Result<()>>> = None;
     let mut agent_spawn_result = Ok(());
@@ -862,6 +872,7 @@ fn run_client(mut cli: Cli) -> Result<()> {
             latest_frame: latest_frame.clone(),
             frame_metadata: frame_metadata.clone(),
             frame_snapshot: frame_snapshot.clone(),
+            frame_changed: frame_changed.clone(),
             running: running.clone(),
         });
 
@@ -1173,6 +1184,7 @@ fn run_client(mut cli: Cli) -> Result<()> {
                         Ok((codec_kind, dec)) => {
                             info!(?codec_kind, "decoder initialized from keyframe");
                             session.set_decoder_backend(format!("{:?}", dec.acceleration()))?;
+                            reported_acceleration = Some(dec.acceleration());
                             current_codec = Some(codec_kind);
                             decoder = Some(dec);
                         }
@@ -1208,7 +1220,7 @@ fn run_client(mut cli: Cli) -> Result<()> {
                 let mut decoded_any = false;
                 if let Some(dec) = decoder.as_mut() {
                     match dec.decode(data, assembled_frame.timestamp_ms as i64) {
-                        Ok(nv12_frames) => {
+                        Ok(mut nv12_frames) => {
                             if !nv12_frames.is_empty() {
                                 decoded_any = true;
                                 for nv12 in &nv12_frames {
@@ -1254,11 +1266,15 @@ fn run_client(mut cli: Cli) -> Result<()> {
                                     }
                                 }
 
-                                if let Some(last) = nv12_frames.last() {
+                                if let Some(last) = nv12_frames.pop() {
                                     // The decoder reports its backend once frames flow;
                                     // the label set at init is always Software.
-                                    let _ = session
-                                        .set_decoder_backend(format!("{:?}", dec.acceleration()));
+                                    let acceleration = dec.acceleration();
+                                    if reported_acceleration != Some(acceleration) {
+                                        let _ = session
+                                            .set_decoder_backend(format!("{acceleration:?}"));
+                                        reported_acceleration = Some(acceleration);
+                                    }
                                     // Headless has no display: decode completion is its
                                     // presentation point, so capture_to_present measures
                                     // host capture through client decode.
@@ -1268,6 +1284,7 @@ fn run_client(mut cli: Cli) -> Result<()> {
                                         &latest_frame,
                                         &frame_metadata,
                                         &frame_snapshot,
+                                        &frame_changed,
                                         last,
                                         assembled_frame.header.frame_id as u64,
                                         cli.agent_server.is_some() || cli.mcp,
@@ -1527,6 +1544,7 @@ where
 #[cfg(test)]
 mod pipeline_tests {
     use super::*;
+    use tokio::sync::Notify;
 
     #[test]
     fn pin_must_be_exactly_eight_digits() {
@@ -1600,7 +1618,7 @@ mod pipeline_tests {
             uv_plane: vec![128, 128],
             ..nv12()
         };
-        store_latest_frame(&holder, &meta_holder, &snap_holder, &frame, 1, true);
+        store_latest_frame(&holder, &meta_holder, &snap_holder, &Notify::new(), frame, 1, true);
         let current = holder.lock().unwrap();
         let stored_ptr = current.as_ref().unwrap().2.as_ptr();
         let snapshot = current.clone().unwrap();
@@ -1617,7 +1635,15 @@ mod pipeline_tests {
             uv_plane: vec![20; 2],
             ..nv12()
         };
-        store_latest_frame(&holder, &meta_holder, &snap_holder, &replacement, 2, true);
+        store_latest_frame(
+            &holder,
+            &meta_holder,
+            &snap_holder,
+            &Notify::new(),
+            replacement,
+            2,
+            true,
+        );
         assert_eq!(&snapshot.2[..], &[16, 17, 18, 19, 128, 128]);
     }
 
@@ -1725,7 +1751,7 @@ mod pipeline_tests {
         let meta = Arc::new(std::sync::Mutex::new(None));
         let snap = Arc::new(std::sync::Mutex::new(None));
         // When: decoded pixels are offered for storage.
-        store_latest_frame(&latest, &meta, &snap, &nv12(), 1, false);
+        store_latest_frame(&latest, &meta, &snap, &Notify::new(), nv12(), 1, false);
         // Then: no pixels are retained.
         assert!(latest.lock().unwrap().is_none());
     }
@@ -1737,7 +1763,7 @@ mod pipeline_tests {
         let meta = Arc::new(std::sync::Mutex::new(None));
         let snap = Arc::new(std::sync::Mutex::new(None));
         // When: decoded pixels are offered for storage.
-        store_latest_frame(&latest, &meta, &snap, &nv12(), 1, true);
+        store_latest_frame(&latest, &meta, &snap, &Notify::new(), nv12(), 1, true);
         // Then: packed NV12 remains available to the backend.
         assert_eq!(
             *latest.lock().unwrap(),

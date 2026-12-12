@@ -48,6 +48,8 @@ unsafe impl Sync for GpuFrame {}
 
 pub struct AcquiredMetadata {}
 
+type OutputView = windows::Win32::Graphics::Direct3D11::ID3D11VideoProcessorOutputView;
+
 pub struct GpuCapture {
     adapter_name: String,
     adapter_luid: LUID,
@@ -59,6 +61,9 @@ pub struct GpuCapture {
     vp_enumerator: ID3D11VideoProcessorEnumerator,
     duplication: IDXGIOutputDuplication,
     pool: [Arc<ID3D11Texture2D>; 4],
+    /// Output views for `pool`, created on first use. The pool is fixed for the
+    /// life of this capture, so a view stays valid until the capture is rebuilt.
+    output_views: [Option<OutputView>; 4],
     width: u32,
     height: u32,
 }
@@ -325,6 +330,7 @@ impl GpuCapture {
             vp_enumerator,
             duplication,
             pool,
+            output_views: Default::default(),
             width: output_width,
             height: output_height,
         })
@@ -393,8 +399,7 @@ impl GpuCapture {
             .cast()
             .map_err(|e| CaptureError::Capture(format!("resource cast: {e}")))?;
 
-        let dst_texture = &self.pool[slot % 4];
-        let blt_res = self.blt(&src_texture, dst_texture);
+        let blt_res = self.blt(&src_texture, slot % 4);
 
         // SAFETY: ReleaseFrame frees acquired desktop buffer back to DXGI.
         let _ = unsafe { self.duplication.ReleaseFrame() };
@@ -403,31 +408,11 @@ impl GpuCapture {
         Ok(AcquiredMetadata {})
     }
 
-    fn blt(&self, src: &ID3D11Texture2D, dst: &ID3D11Texture2D) -> windows::core::Result<()> {
-        let mut ivd = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-            ..Default::default()
-        };
-        ivd.Anonymous.Texture2D = D3D11_TEX2D_VPIV {
-            MipSlice: 0,
-            ArraySlice: 0,
-        };
-
-        let src_resource: ID3D11Resource = src.cast()?;
-        let dst_resource: ID3D11Resource = dst.cast()?;
-
-        let mut iv = None;
-        // SAFETY: CreateVideoProcessorInputView wraps src_resource as input view.
-        unsafe {
-            self.video_device.CreateVideoProcessorInputView(
-                &src_resource,
-                &self.vp_enumerator,
-                &ivd,
-                Some(&mut iv),
-            )?;
+    fn output_view(&mut self, slot: usize) -> windows::core::Result<OutputView> {
+        if let Some(view) = &self.output_views[slot] {
+            return Ok(view.clone());
         }
-        let iv = iv.unwrap();
-
+        let dst_resource: ID3D11Resource = self.pool[slot].cast()?;
         let mut ovd = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
             ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
             ..Default::default()
@@ -445,6 +430,34 @@ impl GpuCapture {
             )?;
         }
         let ov = ov.unwrap();
+        self.output_views[slot] = Some(ov.clone());
+        Ok(ov)
+    }
+
+    fn blt(&mut self, src: &ID3D11Texture2D, slot: usize) -> windows::core::Result<()> {
+        let ov = self.output_view(slot)?;
+        let mut ivd = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        ivd.Anonymous.Texture2D = D3D11_TEX2D_VPIV {
+            MipSlice: 0,
+            ArraySlice: 0,
+        };
+
+        let src_resource: ID3D11Resource = src.cast()?;
+
+        let mut iv = None;
+        // SAFETY: CreateVideoProcessorInputView wraps src_resource as input view.
+        unsafe {
+            self.video_device.CreateVideoProcessorInputView(
+                &src_resource,
+                &self.vp_enumerator,
+                &ivd,
+                Some(&mut iv),
+            )?;
+        }
+        let iv = iv.unwrap();
 
         let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: true.into(),

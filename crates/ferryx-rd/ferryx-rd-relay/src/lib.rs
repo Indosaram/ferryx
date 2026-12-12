@@ -5,6 +5,7 @@ use std::{
 };
 
 use axum::{
+    body::Bytes,
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         ConnectInfo, Path, State,
@@ -14,13 +15,16 @@ use axum::{
     Json, Router,
 };
 use dashmap::DashMap;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{stream::SplitSink, SinkExt, StreamExt};
 use ferryx_rd_proto::{
     decode_relay_frame, relay_host_id_ok, relay_token_matches, RelayControl,
-    RELAY_FRAME_HEADER_LEN, RELAY_MAX_PAYLOAD_LEN, RELAY_MAX_SESSIONS_PER_HOST,
+    RELAY_CHANNEL_UDP, RELAY_FRAME_HEADER_LEN, RELAY_MAX_PAYLOAD_LEN, RELAY_MAX_SESSIONS_PER_HOST,
 };
 use thiserror::Error;
-use tokio::sync::{mpsc, oneshot};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+};
 use uuid::Uuid;
 
 const DEFAULT_ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -28,6 +32,13 @@ const DEFAULT_IDLE: Duration = Duration::from_secs(60);
 const DEFAULT_HEARTBEAT: Duration = Duration::from_secs(30);
 const DEFAULT_SESSION_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
 const DEFAULT_CONNECTS_PER_MINUTE: u32 = 100;
+/// Bound on queued UDP-channel frames per socket; a full queue drops the newest
+/// datagram, exactly like a congested UDP path would.
+const MEDIA_QUEUE_DEPTH: usize = 256;
+/// Messages fed to a socket before one flush, so a backlog cannot delay the flush unboundedly.
+const WRITE_BATCH: usize = 64;
+/// How long a closing socket's writer may keep draining queued messages.
+const WRITER_CLOSE_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Error)]
 pub enum RelayError {
@@ -80,14 +91,105 @@ struct AppState {
 
 struct StateInner {
     config: RelayConfig,
-    hosts: DashMap<String, mpsc::UnboundedSender<Message>>,
+    hosts: DashMap<String, Lane>,
     sessions: DashMap<String, Session>,
     rates: DashMap<IpAddr, Vec<Instant>>,
 }
 
+/// Outbound queues of one websocket. Text/control messages and TCP-channel frames
+/// share an unbounded, ordered lane and are never dropped; UDP-channel frames go
+/// through a bounded lane and are dropped when it is full, so a slow peer can
+/// neither grow relay memory without limit nor stall the reader that feeds it.
+#[derive(Clone)]
+struct Lane {
+    control: mpsc::UnboundedSender<Message>,
+    media: mpsc::Sender<Message>,
+}
+
+struct LaneReceivers {
+    control: mpsc::UnboundedReceiver<Message>,
+    media: mpsc::Receiver<Message>,
+}
+
+impl Lane {
+    fn new() -> (Self, LaneReceivers) {
+        let (control, control_rx) = mpsc::unbounded_channel();
+        let (media, media_rx) = mpsc::channel(MEDIA_QUEUE_DEPTH);
+        (
+            Self { control, media },
+            LaneReceivers {
+                control: control_rx,
+                media: media_rx,
+            },
+        )
+    }
+
+    fn send_control(&self, message: Message) -> bool {
+        self.control.send(message).is_ok()
+    }
+
+    /// Queues a relay frame; returns false only when the socket is gone.
+    fn send_frame(&self, channel: u8, message: Message) -> bool {
+        if channel != RELAY_CHANNEL_UDP {
+            return self.send_control(message);
+        }
+        match self.media.try_send(message) {
+            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => true,
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+
+    fn same_channel(&self, other: &Lane) -> bool {
+        self.control.same_channel(&other.control)
+    }
+}
+
+/// Drains a socket's lanes, control first, feeding each available message and
+/// flushing once per batch. Ends when the control lane closes or the sink fails.
+fn spawn_writer(mut sink: SplitSink<WebSocket, Message>, mut rx: LaneReceivers) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let first = tokio::select! {
+                biased;
+                message = rx.control.recv() => match message {
+                    Some(message) => message,
+                    None => break,
+                },
+                Some(message) = rx.media.recv() => message,
+            };
+            if sink.feed(first).await.is_err() {
+                break;
+            }
+            for _ in 1..WRITE_BATCH {
+                let next = match rx.control.try_recv() {
+                    Ok(message) => message,
+                    Err(_) => match rx.media.try_recv() {
+                        Ok(message) => message,
+                        Err(_) => break,
+                    },
+                };
+                if sink.feed(next).await.is_err() {
+                    return;
+                }
+            }
+            if sink.flush().await.is_err() {
+                break;
+            }
+        }
+    })
+}
+
+/// Lets a writer deliver what is already queued (e.g. a final error), then stops it.
+async fn finish_writer(mut writer: JoinHandle<()>) {
+    if !writer.is_finished() {
+        let _ = tokio::time::timeout(WRITER_CLOSE_GRACE, &mut writer).await;
+    }
+    writer.abort();
+}
+
 struct Session {
     host_id: String,
-    client_tx: mpsc::UnboundedSender<Message>,
+    client_tx: Lane,
     accept_tx: Mutex<Option<oneshot::Sender<()>>>,
     created: Instant,
 }
@@ -213,18 +315,12 @@ async fn host_socket(mut socket: WebSocket, state: AppState) {
         return;
     }
 
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (tx, rx) = Lane::new();
     state.drop_host(&host_id);
     state.inner.hosts.insert(host_id.clone(), tx.clone());
     tracing::info!(%host_id, "relay: host registered");
-    let (mut sink, mut stream) = socket.split();
-    let writer = tokio::spawn(async move {
-        while let Some(message) = rx.recv().await {
-            if sink.send(message).await.is_err() {
-                break;
-            }
-        }
-    });
+    let (sink, mut stream) = socket.split();
+    let writer = spawn_writer(sink, rx);
 
     let idle = state.inner.config.idle_timeout;
     let mut last = tokio::time::Instant::now();
@@ -240,13 +336,13 @@ async fn host_socket(mut socket: WebSocket, state: AppState) {
                     }
                     Some(Ok(Message::Binary(bytes))) => {
                         last = tokio::time::Instant::now();
-                        if !forward_from_host(&state, &host_id, bytes.as_ref(), &tx) {
+                        if !forward_from_host(&state, &host_id, bytes, &tx) {
                             break;
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
                         last = tokio::time::Instant::now();
-                        let _ = tx.send(Message::Pong(payload));
+                        let _ = tx.send_control(Message::Pong(payload));
                     }
                     Some(Ok(Message::Pong(_))) => last = tokio::time::Instant::now(),
                     _ => break,
@@ -254,7 +350,7 @@ async fn host_socket(mut socket: WebSocket, state: AppState) {
             }
             _ = ping.tick() => {
                 if let Ok(message) = text_message(&RelayControl::Ping) {
-                    let _ = tx.send(message);
+                    let _ = tx.send_control(message);
                 }
             }
             _ = tokio::time::sleep_until(last + idle) => break,
@@ -262,15 +358,10 @@ async fn host_socket(mut socket: WebSocket, state: AppState) {
     }
     state.drop_host(&host_id);
     drop(tx);
-    let _ = writer.await;
+    finish_writer(writer).await;
 }
 
-fn handle_host_text(
-    state: &AppState,
-    host_id: &str,
-    text: &str,
-    tx: &mpsc::UnboundedSender<Message>,
-) {
+fn handle_host_text(state: &AppState, host_id: &str, text: &str, tx: &Lane) {
     let Ok(control) = serde_json::from_str::<RelayControl>(text) else {
         return;
     };
@@ -295,26 +386,21 @@ fn handle_host_text(
             }
         }
         _ => {
-            let _ = tx.send(error_message("bad_frame", "unexpected host control"));
+            let _ = tx.send_control(error_message("bad_frame", "unexpected host control"));
         }
     }
 }
 
-fn forward_from_host(
-    state: &AppState,
-    host_id: &str,
-    bytes: &[u8],
-    host_tx: &mpsc::UnboundedSender<Message>,
-) -> bool {
-    let frame = match decode_relay_frame(bytes) {
+fn forward_from_host(state: &AppState, host_id: &str, bytes: Bytes, host_tx: &Lane) -> bool {
+    let frame = match decode_relay_frame(&bytes) {
         Ok(frame) => frame,
         Err(_) => {
-            let _ = host_tx.send(error_message("bad_frame", "invalid frame"));
+            let _ = host_tx.send_control(error_message("bad_frame", "invalid frame"));
             return false;
         }
     };
     if frame.payload.len() > state.inner.config.max_payload_len {
-        let _ = host_tx.send(error_message("bad_frame", "payload too large"));
+        let _ = host_tx.send_control(error_message("bad_frame", "payload too large"));
         return false;
     }
     let Ok(id) = Uuid::from_slice(&frame.session_id) else {
@@ -333,13 +419,13 @@ fn forward_from_host(
         {
             drop(session);
             state.inner.sessions.remove(&key);
-            let _ = host_tx.send(error_message("session_expired", "session expired"));
+            let _ = host_tx.send_control(error_message("session_expired", "session expired"));
             return true;
         }
         session.client_tx.clone()
     };
     tracing::debug!(host_id, %key, len = bytes.len(), "relay: host uplink bytes");
-    let _ = client_tx.send(Message::Binary(bytes.to_vec().into()));
+    let _ = client_tx.send_frame(frame.channel, Message::Binary(bytes));
     true
 }
 
@@ -391,7 +477,10 @@ async fn client_socket(mut socket: WebSocket, state: AppState, host_id: String, 
     let session_uuid = Uuid::new_v4();
     let session_id = session_uuid.to_string();
     let (accept_tx, accept_rx) = oneshot::channel();
-    let (client_tx, mut client_rx) = mpsc::unbounded_channel();
+    let (client_tx, client_rx) = Lane::new();
+    // The session entry owns the only strong senders: when the session is removed
+    // (host gone or this loop exits) the writer drains what is queued and ends.
+    let control = client_tx.control.downgrade();
     state.inner.sessions.insert(
         session_id.clone(),
         Session {
@@ -418,7 +507,7 @@ async fn client_socket(mut socket: WebSocket, state: AppState, host_id: String, 
             .await;
         return;
     };
-    if host_tx.send(incoming).is_err() {
+    if !host_tx.send_control(incoming) {
         state.inner.sessions.remove(&session_id);
         let _ = socket
             .send(error_message("not_found", "host is not registered"))
@@ -447,7 +536,8 @@ async fn client_socket(mut socket: WebSocket, state: AppState, host_id: String, 
         return;
     }
 
-    let (mut sink, mut stream) = socket.split();
+    let (sink, mut stream) = socket.split();
+    let mut writer = spawn_writer(sink, client_rx);
     let session_bytes = *session_uuid.as_bytes();
     let max_payload = state.inner.config.max_payload_len;
     let mut last = tokio::time::Instant::now();
@@ -458,32 +548,26 @@ async fn client_socket(mut socket: WebSocket, state: AppState, host_id: String, 
                     Some(Ok(Message::Binary(bytes))) => {
                         last = tokio::time::Instant::now();
                         tracing::debug!(%session_id, len = bytes.len(), "relay: client bytes");
-                        if !forward_from_client(&state, &host_id, &session_id, &session_bytes, bytes.as_ref(), max_payload, &host_tx) {
+                        if !forward_from_client(&state, &host_id, &session_id, &session_bytes, bytes, max_payload, &host_tx) {
                             tracing::warn!(%session_id, "relay: closing client ws after bad frame");
-                            let _ = sink.send(error_message("bad_frame", "invalid frame")).await;
+                            if let Some(control) = control.upgrade() {
+                                let _ = control.send(error_message("bad_frame", "invalid frame"));
+                            }
                             break;
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
-                        let _ = sink.send(Message::Pong(payload)).await;
+                        if let Some(control) = control.upgrade() {
+                            let _ = control.send(Message::Pong(payload));
+                        }
                     }
                     Some(Ok(Message::Pong(_))) | Some(Ok(Message::Text(_))) => {}
                     _ => break,
                 }
             }
-            outgoing = client_rx.recv() => {
-                match outgoing {
-                    Some(message) => {
-                        if sink.send(message).await.is_err() {
-                            tracing::warn!(%session_id, "relay: client sink send failed");
-                            break;
-                        }
-                    }
-                    None => {
-                        tracing::warn!(%session_id, "relay: client_rx closed");
-                        break;
-                    }
-                }
+            _ = &mut writer => {
+                tracing::warn!(%session_id, "relay: client writer ended");
+                break;
             }
             _ = tokio::time::sleep_until(last + state.inner.config.idle_timeout) => {
                 tracing::warn!(%session_id, "relay: client ws idle timeout");
@@ -493,6 +577,7 @@ async fn client_socket(mut socket: WebSocket, state: AppState, host_id: String, 
     }
     tracing::info!(%session_id, "relay: client ws loop exited");
     state.inner.sessions.remove(&session_id);
+    finish_writer(writer).await;
 }
 
 fn forward_from_client(
@@ -500,24 +585,20 @@ fn forward_from_client(
     host_id: &str,
     session_id: &str,
     session_bytes: &[u8; 16],
-    bytes: &[u8],
+    bytes: Bytes,
     max_payload: usize,
-    host_tx: &mpsc::UnboundedSender<Message>,
+    host_tx: &Lane,
 ) -> bool {
-    let Ok(frame) = decode_relay_frame(bytes) else {
+    let Ok(frame) = decode_relay_frame(&bytes) else {
         return false;
     };
     if frame.payload.len() > max_payload {
         return false;
     }
-    let stamped;
     let bytes = if frame.session_id == [0_u8; 16] {
-        stamped = {
-            let mut owned = bytes.to_vec();
-            owned[..16].copy_from_slice(session_bytes);
-            owned
-        };
-        stamped.as_slice()
+        let mut owned = bytes.to_vec();
+        owned[..16].copy_from_slice(session_bytes);
+        Bytes::from(owned)
     } else if frame.session_id != *session_bytes {
         return false;
     } else {
@@ -529,11 +610,11 @@ fn forward_from_client(
     let Some(live_host) = state.inner.hosts.get(host_id) else {
         return false;
     };
-    if !mpsc::UnboundedSender::same_channel(&live_host, host_tx) {
+    if !live_host.same_channel(host_tx) {
         return false;
     }
     drop(live_host);
-    host_tx.send(Message::Binary(bytes.to_vec().into())).is_ok()
+    host_tx.send_frame(frame.channel, Message::Binary(bytes))
 }
 
 #[cfg(test)]
@@ -851,5 +932,35 @@ mod tests {
         assert!(config_from_secret(Some("")).is_err());
         assert!(config_from_env().is_err() || std::env::var("RELAY_AUTH_SECRET").is_ok());
         assert!(config_from_secret(Some("present")).is_ok());
+    }
+
+    #[test]
+    fn full_media_queue_drops_udp_but_never_tcp_or_control() {
+        let (lane, mut rx) = Lane::new();
+        let media = || Message::Binary(Bytes::from_static(b"media"));
+        for _ in 0..MEDIA_QUEUE_DEPTH {
+            assert!(lane.send_frame(RELAY_CHANNEL_UDP, media()));
+        }
+        let dropped = Message::Binary(Bytes::from_static(b"dropped"));
+        assert!(lane.send_frame(RELAY_CHANNEL_UDP, dropped));
+        let tcp = Message::Binary(Bytes::from_static(b"tcp"));
+        assert!(lane.send_frame(RELAY_CHANNEL_TCP, tcp));
+        assert!(lane.send_control(Message::Text("control".into())));
+
+        match rx.control.try_recv() {
+            Ok(Message::Binary(bytes)) => assert_eq!(bytes.as_ref(), b"tcp"),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(matches!(rx.control.try_recv(), Ok(Message::Text(_))));
+        let mut delivered = 0;
+        while let Ok(message) = rx.media.try_recv() {
+            assert_eq!(message, media());
+            delivered += 1;
+        }
+        assert_eq!(delivered, MEDIA_QUEUE_DEPTH);
+
+        drop(rx);
+        assert!(!lane.send_frame(RELAY_CHANNEL_UDP, media()));
+        assert!(!lane.send_control(Message::Text("control".into())));
     }
 }

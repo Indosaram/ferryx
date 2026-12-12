@@ -25,38 +25,62 @@ impl FrameAssembler {
             || parity.parity_index >= parity.parity_count
             || parity.data.len() > ferryx_rd_proto::MAX_VIDEO_CHUNK_BYTES
             || frame
-                .parity
-                .values()
-                .any(|old| old.parity_count != parity.parity_count)
+                .parity_count
+                .is_some_and(|count| count != parity.parity_count)
         {
             return Err(MediaAssemblyError::InvalidChunkIndex);
         }
+        let stripe = parity.parity_index;
         let retained: usize = frame.parity.values().map(|p| p.data.len()).sum();
         if !frame.parity.contains_key(&parity.parity_index)
             && retained + parity.data.len() <= MAX_PARITY_BYTES
         {
+            frame.parity_count = Some(parity.parity_count);
             frame.parity.insert(parity.parity_index, parity);
         }
-        self.repair(frame_id);
+        self.repair(frame_id, Some(stripe));
         self.finish_if_complete(frame_id, now)
     }
 
-    pub(super) fn repair(&mut self, frame_id: u32) {
+    /// Repairs one stripe, or every retained stripe when `stripe` is `None`.
+    /// Stripes are disjoint, so a new chunk or parity can only change its own
+    /// stripe; checking just that one gives the same result as a full scan.
+    pub(super) fn repair(&mut self, frame_id: u32, stripe: Option<u16>) {
         let Some(frame) = self.frames.get_mut(&frame_id) else {
             return;
         };
-        for parity in frame.parity.values() {
-            if let Some((index, bytes)) =
-                ferryx_rd_proto::recover_chunk(parity, frame.header.total_chunks, |i| {
-                    frame.chunks.get(&i).map(Vec::as_slice)
-                })
-            {
-                if frame.payload_bytes + bytes.len() <= frame.header.total_size as usize {
-                    frame.payload_bytes += bytes.len();
-                    frame.chunks.insert(index, bytes);
-                    frame.recovered += 1;
+        match stripe {
+            Some(stripe) => Self::repair_stripe(frame, stripe),
+            None => {
+                let stripes: Vec<u16> = frame.parity.keys().copied().collect();
+                for stripe in stripes {
+                    Self::repair_stripe(frame, stripe);
                 }
             }
+        }
+    }
+
+    fn repair_stripe(frame: &mut FrameAssembly, stripe: u16) {
+        let total = frame.header.total_chunks;
+        let Some(parity) = frame.parity.get(&stripe) else {
+            return;
+        };
+        let step = usize::from(parity.parity_count);
+        if let Some((index, bytes)) = ferryx_rd_proto::recover_chunk(parity, total, |i| {
+            frame.chunks.get(&i).map(Vec::as_slice)
+        }) {
+            if frame.payload_bytes + bytes.len() <= frame.header.total_size as usize {
+                frame.payload_bytes += bytes.len();
+                frame.chunks.insert(index, bytes);
+                frame.recovered += 1;
+            }
+        }
+        // A complete stripe can never use its parity again.
+        if (stripe..total)
+            .step_by(step)
+            .all(|index| frame.chunks.contains_key(&index))
+        {
+            frame.parity.remove(&stripe);
         }
     }
 
@@ -279,6 +303,35 @@ mod tests {
                 .frame_id,
             0
         );
+    }
+
+    #[test]
+    fn late_retransmit_repairs_only_its_stripe_and_drops_spent_parity() {
+        let now = Instant::now();
+        let data = [vec![1, 2, 3], vec![4, 5, 6], vec![7, 8, 9], vec![10]];
+        let mut frames = FrameAssembler::default();
+        frames.push_header(header(1, 4), 9, now).unwrap();
+        let chunk = |index: usize| FrameChunk {
+            frame_id: 1,
+            chunk_index: index as u16,
+            data: data[index].clone(),
+        };
+        // Stripe 0 = {0, 2} loses both; stripe 1 = {1, 3} loses chunk 1.
+        assert!(frames.push_chunk(chunk(3), now).unwrap().is_none());
+        for parity in ferryx_rd_proto::build_parity(1, &data, 2) {
+            assert!(frames.push_parity(parity, now).unwrap().is_none());
+        }
+        assert_eq!(frames.frames[&1].chunks[&1], data[1]);
+        assert_eq!(frames.frames[&1].recovered, 1);
+        assert_eq!(frames.frames[&1].parity.keys().copied().collect::<Vec<_>>(), [0]);
+        // A mismatched stripe count is still rejected after stripe 1's
+        // parity was dropped.
+        let wrong = ferryx_rd_proto::build_parity(1, &data, 1).remove(0);
+        assert!(frames.push_parity(wrong, now).is_err());
+        // The NACK retransmit of chunk 2 leaves stripe 0 with one hole.
+        let frame = frames.push_chunk(chunk(2), now).unwrap().unwrap();
+        assert_eq!(frame.data, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(frames.chunk_loss_ratio(now), 2.0 / 4.0);
     }
 
     #[test]
