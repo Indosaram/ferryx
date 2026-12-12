@@ -12133,6 +12133,7 @@ mod tests {
             state_source: None,
             outcome: None,
             kind: None,
+            last_action: None,
         })
         .await
         .expect("send agent state report");
@@ -12227,6 +12228,7 @@ mod tests {
                 state_source: None,
                 outcome: None,
                 kind: None,
+                last_action: None,
             })
             .await
             .expect("send agent state report");
@@ -12331,6 +12333,7 @@ mod tests {
                 state_source: None,
                 outcome: None,
                 kind: None,
+                last_action: None,
             })
             .await
             .expect("send agent state report");
@@ -12388,6 +12391,7 @@ mod tests {
             state_source: None,
             outcome: None,
             kind: None,
+            last_action: None,
         })
         .await
         .expect("send process sighting");
@@ -12471,6 +12475,7 @@ mod tests {
             state_source: None,
             outcome: None,
             kind: None,
+            last_action: None,
         };
 
         // The agent stays "working" across `/new`, so an activity-only change test swallows the

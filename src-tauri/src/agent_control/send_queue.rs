@@ -1359,7 +1359,7 @@ mod tests {
             DispatchOutcome::Delivered(SentReceipt { run_id: None, .. })
         ));
         assert_eq!(
-            classify_delivery("r", "s", Ok(DeliveryReport::NotReady { request_id: "r".into(), session_id: "s".into(), code: "PANE_NOT_READY".into() })),
+            classify_delivery("r", "s", Ok(DeliveryReport::NotReady { request_id: "r".into(), session_id: "s".into(), code: "PANE_NOT_READY".into(), message: None })),
             DispatchOutcome::NotReady(QueueReason::AgentBusy)
         );
         assert_eq!(

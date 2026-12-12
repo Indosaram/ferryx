@@ -6218,7 +6218,12 @@ impl DaemonServer {
             )
             .await
         {
-            states.publish_canonical(state);
+            // The action the agent named for itself, bounded like every other report field.
+            let last_action = line
+                .as_ref()
+                .and_then(|line| crate::daemon::session_service::AgentReportObservation::from_report(&line.report))
+                .and_then(|observation| observation.last_action);
+            states.publish_canonical_with_action(state, last_action);
             sessions.record_turn_boundary(&session_id, &hook_state).await;
             if let Some(line) = line {
                 let store_path = crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key))
@@ -6822,6 +6827,75 @@ impl DaemonServer {
                 }
             }
         })
+    }
+
+    /// Releases the managed-worktree custody that panes of an earlier run of this daemon runtime
+    /// recorded and never released (the daemon died before their exit hooks ran). The ledger is
+    /// read first, so a pane spawned meanwhile (the legacy socket already accepts) is never a
+    /// candidate. A recorded pane counts as live while this daemon, its keeper or a remote
+    /// controller serves it, or a predecessor that kept sessions across a handover lists it; when
+    /// a predecessor cannot list its sessions nothing is released this start.
+    async fn reconcile_pane_custody(&self) {
+        let ledger = self.session_service.pane_custody_ledger();
+        let owner = pane_custody_owner();
+        let read_ledger = ledger.clone();
+        let candidates = match crate::ipc::run_blocking(move || {
+            crate::worktree::custody::pane_holders(&read_ledger, &owner).map_err(crate::ipc::IpcError::from)
+        })
+        .await
+        {
+            Ok(candidates) if candidates.is_empty() => return,
+            Ok(candidates) => candidates,
+            Err(error) => {
+                tracing::warn!(error = %error.message, "Worktree custody ledger unreadable; custody not reconciled");
+                return;
+            }
+        };
+        let mut live: std::collections::BTreeSet<String> =
+            self.terminal_service.list_sessions().into_iter().collect();
+        for peer in self.session_router.legacy_peers() {
+            match peer.list_sessions().await {
+                Ok(sessions) => live.extend(sessions),
+                Err(error) => {
+                    tracing::warn!(%error, "A predecessor did not list its sessions; worktree custody not reconciled");
+                    return;
+                }
+            }
+        }
+        let router = Arc::clone(&self.session_router);
+        let now_ms = crate::agent_accounts::now_ms();
+        match crate::ipc::run_blocking(move || {
+            live.extend(candidates.iter().filter(|id| router.is_local_session(id.as_str())).cloned());
+            crate::worktree::custody::reconcile_pane_holders(&ledger, &candidates, &live, now_ms)
+                .map_err(crate::ipc::IpcError::from)
+        })
+        .await
+        {
+            Ok(released) if !released.is_empty() => {
+                tracing::info!(count = released.len(), "Released worktree custody of panes that did not survive a restart");
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(error = %error.message, "Worktree custody reconcile failed"),
+        }
+    }
+
+    /// Keeps the agent-account quota readings current without the GUI: Codex profiles every
+    /// `CODEX_PROBE_CADENCE_MS`, opted-in Claude profiles every `CLAUDE_PROBE_CADENCE_MS`
+    /// (`agent_accounts::due_probe_ids`). Stops with the daemon and once a handover leaves it
+    /// Draining or Retired, so two generations never probe the same profile. No data directory
+    /// means no store, and nothing to probe.
+    fn spawn_account_probe_scheduler(self: &Arc<Self>, tick: Duration) -> Option<tokio::task::JoinHandle<()>> {
+        let store = match crate::agent_accounts::AgentAccountStore::from_env() {
+            Ok(store) => store,
+            Err(error) => {
+                tracing::debug!(code = error.code(), "Agent account probe scheduler not started");
+                return None;
+            }
+        };
+        let server = Arc::downgrade(self);
+        Some(crate::agent_accounts::spawn_account_probe_scheduler(store, tick, move || {
+            Self::owns_paired_host_inventory(&server)
+        }))
     }
 
     /// True while the server is alive and has not handed its authority to a successor.
@@ -8446,12 +8520,16 @@ impl DaemonServer {
         // client released by that signal can spawn a pane immediately, and the pane reads its
         // agent-state endpoint from disk as it spawns, so a listener started afterwards leaves
         // that pane with no endpoint for its whole lifetime.
+        // Crash recovery runs before readiness admits the first spawn: custody that panes of an
+        // earlier run still hold in the ledger is released unless their session lives on.
+        self.reconcile_pane_custody().await;
         let agent_state_ingress = self.spawn_agent_state_listener();
         self.spawn_foreground_observer();
         // A pane spawned as another pane's child reports its block or stall to that parent.
         crate::daemon::parent_notice::spawn(&self.remote_state);
         self.spawn_paired_host_probe(crate::paired_host::client::PROBE_CADENCE);
         self.spawn_account_reconcile(ACCOUNT_RECONCILE_INTERVAL);
+        self.spawn_account_probe_scheduler(crate::agent_accounts::PROBE_SCHEDULER_TICK);
         self.spawn_paired_host_route_forwarder();
         // Restart the remote desktop host the owner left enabled. Capture setup may block, so it
         // runs on a blocking worker and never delays readiness.
@@ -8913,6 +8991,11 @@ impl DaemonServer {
                         Err(error) => daemon_error(format!("Resource sampling failed: {error}")),
                     }
                 }
+                Ok(DaemonRequest::TurnSources { worktree_path, session_id }) => DaemonResponse::TurnSourcesOk {
+                    sources: self
+                        .session_service
+                        .turn_sources(Path::new(&worktree_path), session_id.as_deref()),
+                },
                 Ok(DaemonRequest::AgentPromptGet { session_id, registry_id }) => {
                     match crate::remote::server::agent_control_service::prompt_get(&self.remote_state, &session_id, registry_id).await {
                         Ok(prompt) => DaemonResponse::AgentPromptGetOk { prompt },
@@ -12708,6 +12791,10 @@ impl DaemonServer {
                 state_source: snapshot.origin.wire_source(),
                 outcome: snapshot.outcome,
                 kind: snapshot.kind,
+                last_action: agent_state_rx
+                    .as_ref()
+                    .and_then(|subscription| subscription.snapshot_last_action.as_deref())
+                    .map(Cow::Borrowed),
             };
             let Ok(frame) = crate::daemon::protocol::encode_daemon_stream_frame(&msg) else {
                 return;
@@ -12796,6 +12883,7 @@ impl DaemonServer {
                                         state_source: report.state.origin.wire_source(),
                                         outcome: report.state.outcome,
                                         kind: report.state.kind,
+                                        last_action: report.last_action.as_deref().map(Cow::Borrowed),
                                     };
                                     frame_buf.clear();
                                     if serde_json::to_writer(&mut frame_buf, &msg).is_err() {
@@ -12825,6 +12913,7 @@ impl DaemonServer {
                                                 state_source: current.origin.wire_source(),
                                                 outcome: current.outcome,
                                                 kind: current.kind,
+                                                last_action: subscription.snapshot_last_action.as_deref().map(Cow::Borrowed),
                                             };
                                             frame_buf.clear();
                                             if serde_json::to_writer(&mut frame_buf, &msg).is_err() { break; }

@@ -541,6 +541,11 @@ pub struct PanelSnapshot {
     /// cancelled in the panel's window. Absent from an older hub's snapshot.
     #[serde(default)]
     pub work: Vec<WorkItem>,
+    /// The pull-request lane with its typed status ([`crate::supervisor::pr_lane::PrLane::feed`]),
+    /// each PR with its individual checks. Absent before the first refresh and from an older
+    /// hub's snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_lane: Option<crate::supervisor::pr_lane::PrLaneFeed>,
 }
 
 /// Who a supervisor goal is for: the owner asked for it, or the hub opened it to fix a cron job

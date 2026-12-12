@@ -241,6 +241,7 @@ mod tests {
             request_id: "r".into(),
             session_id: "s".into(),
             code: PANE_NOT_READY.into(),
+            message: None,
         };
         assert!(matches!(
             CanonicalDeliveryState::from_delivery_report(&not_ready),

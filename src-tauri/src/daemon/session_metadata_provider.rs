@@ -8,9 +8,12 @@ use crate::daemon::{
 };
 use crate::remote::companion_state::{CompanionState, CompanionStateStore, FileEditStamp};
 use crate::remote::machine_protocol::{RemoteTerminalTarget, Session};
-use crate::worktree::turn_snapshots::{TurnBoundaryKind, TurnSnapshotRecorder};
+use crate::worktree::turn_snapshots::{
+    global_turn_snapshot_recorder, TurnBoundaryKind, TurnDiffAvailability, TurnDiffSourceDto,
+    TERMINAL_TURN_SOURCE_LABEL,
+};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 /// Most file edits the companion state keeps per session; the oldest stamps fall off first.
@@ -146,12 +149,6 @@ pub(crate) fn strip_path_for_legacy_peer(mut report: AgentStateReport) -> AgentS
     report
 }
 
-/// This daemon's PTY turn snapshots, fed by [`DaemonSessionService::record_turn_boundary`].
-pub(crate) fn turn_snapshot_recorder() -> &'static TurnSnapshotRecorder {
-    static RECORDER: LazyLock<TurnSnapshotRecorder> = LazyLock::new(TurnSnapshotRecorder::default);
-    &RECORDER
-}
-
 /// Whether each pane is inside an agent turn, by the hook states it last reported.
 static IN_TURN: LazyLock<parking_lot::Mutex<HashMap<String, bool>>> =
     LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
@@ -185,8 +182,44 @@ impl DaemonSessionService {
         let Some(cwd) = self.session_metadata.read().get(session_id).map(|meta| meta.cwd.clone()) else {
             return;
         };
-        if let Err(error) = turn_snapshot_recorder().on_turn_boundary(session_id, &cwd, kind).await {
+        if let Err(error) = global_turn_snapshot_recorder().on_turn_boundary(session_id, &cwd, kind).await {
             tracing::debug!(session_id, ?kind, %error, "Turn snapshot failed");
+        }
+    }
+
+    /// The terminal turn sources of the checkout at `worktree_path` (canonical). A named session
+    /// gives exactly one source, `Unavailable` unless it is this daemon's pane running in that
+    /// checkout; with no session, every pane of this daemon in the checkout that recorded a turn
+    /// gives one, or a single `Unavailable` source when none did. Reads memory only.
+    pub(crate) fn turn_sources(&self, worktree_path: &Path, session_id: Option<&str>) -> Vec<TurnDiffSourceDto> {
+        let recorder = global_turn_snapshot_recorder();
+        let metadata = self.session_metadata.read();
+        let in_checkout = |id: &str| metadata.get(id).is_some_and(|meta| meta.cwd.starts_with(worktree_path));
+        if let Some(id) = session_id {
+            let availability = if in_checkout(id) {
+                recorder.availability(id)
+            } else {
+                TurnDiffAvailability::no_boundary_signal()
+            };
+            return vec![TurnDiffSourceDto::new(TERMINAL_TURN_SOURCE_LABEL, availability)];
+        }
+        let mut ids: Vec<&String> = metadata.keys().filter(|id| in_checkout(id.as_str())).collect();
+        ids.sort();
+        let recorded: Vec<TurnDiffAvailability> = ids
+            .into_iter()
+            .map(|id| recorder.availability(id))
+            .filter(|availability| matches!(availability, TurnDiffAvailability::Available { .. }))
+            .collect();
+        match recorded.len() {
+            0 => vec![TurnDiffSourceDto::new(TERMINAL_TURN_SOURCE_LABEL, TurnDiffAvailability::no_boundary_signal())],
+            1 => recorded.into_iter().map(|availability| TurnDiffSourceDto::new(TERMINAL_TURN_SOURCE_LABEL, availability)).collect(),
+            _ => recorded
+                .into_iter()
+                .enumerate()
+                .map(|(index, availability)| {
+                    TurnDiffSourceDto::new(format!("{TERMINAL_TURN_SOURCE_LABEL} {}", index + 1), availability)
+                })
+                .collect(),
         }
     }
 

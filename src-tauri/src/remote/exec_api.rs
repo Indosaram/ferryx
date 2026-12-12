@@ -79,15 +79,13 @@ pub(super) async fn ws_exec_handler(
     headers: HeaderMap,
     Query(query): Query<ExecSocketQuery>,
 ) -> Result<Response, (StatusCode, String)> {
-    let token = match query.ticket.as_deref() {
-        Some(ticket) => super::server::consume_socket_ticket(&state, ticket, EXEC_SOCKET_TARGET),
-        None => super::server::extract_token(&headers).or_else(|| query.token.clone()),
-    }
-    .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
-    let device = state
-        .auth_manager
-        .validate_token(&token)
-        .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
+    let device = super::server::machine_socket_device(
+        &state,
+        &headers,
+        query.ticket.as_deref(),
+        query.token.as_deref(),
+        EXEC_SOCKET_TARGET,
+    )?;
     if device.access_scope != DeviceAccessScope::Machine
         || device.permission != DevicePermission::Control
     {

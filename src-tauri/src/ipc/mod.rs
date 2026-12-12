@@ -107,6 +107,7 @@ pub mod remote_desktop_surface;
 pub mod session;
 pub mod ssh;
 pub mod ssh_tunnel;
+pub mod summary;
 #[cfg(feature = "desktop")]
 pub mod supervisor;
 #[cfg(feature = "desktop")]

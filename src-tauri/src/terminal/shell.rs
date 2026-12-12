@@ -672,7 +672,7 @@ where
             provider_session,
             mode,
         }) => resolve_agent_continue_plan(agent_type, provider_session, *mode),
-        Some(TerminalStartup::AgentLaunch { command, args }) => {
+        Some(TerminalStartup::AgentLaunch { command, args, .. }) => {
             if command.trim().is_empty() {
                 return Err(AgentResumeError::EmptyLaunchCommand);
             }
@@ -1946,6 +1946,7 @@ mod tests {
         let startup = TerminalStartup::AgentLaunch {
             command: "ferryx-fake-agent".to_string(),
             args: vec!["--model".to_string(), "it's x".to_string()],
+            account_id: None,
         };
         let shell = if cfg!(windows) { "powershell.exe" } else { "/bin/sh" };
         let search = vec![dir.path().to_path_buf()];
@@ -1980,7 +1981,7 @@ mod tests {
         assert!(matches!(
             resolve_startup_command_pure(
                 None,
-                Some(&TerminalStartup::AgentLaunch { command: " ".to_string(), args: Vec::new() }),
+                Some(&TerminalStartup::AgentLaunch { command: " ".to_string(), args: Vec::new(), account_id: None }),
                 TargetPlatform::CURRENT,
                 |_| true,
                 |_| None,

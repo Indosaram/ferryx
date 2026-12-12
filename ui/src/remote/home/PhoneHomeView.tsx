@@ -1,4 +1,4 @@
-import { Bot, FolderGit2 } from "lucide-react";
+import { Bot, FolderGit2, Server } from "lucide-react";
 import type { ReactNode } from "react";
 
 import { cn } from "../../lib/cn";
@@ -12,10 +12,13 @@ export type PhoneHomeViewProps = {
   readonly destination: PhoneDestination;
   readonly onSelectTab: (destination: PhoneDestination) => void;
   readonly worktrees: ReactNode;
+  /** The Fleet destination (every paired computer); without it the tab is not offered. */
+  readonly fleet?: ReactNode;
   readonly onRefresh?: (destination: PhoneDestination) => Promise<unknown> | void;
 };
 
-export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, onRefresh }: PhoneHomeViewProps) {
+export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, fleet, onRefresh }: PhoneHomeViewProps) {
+  const showFleet = destination === "fleet" && fleet !== undefined;
   const refresh = onRefresh ? () => onRefresh(destination) : undefined;
   const badgeCount =
     panel.state.kind === "ready" && !panel.state.snapshot.setupRequired
@@ -26,12 +29,14 @@ export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, onRe
     <div
       data-testid="mobile-home"
       data-destination={destination}
-      data-home={destination === "worktrees" ? "panel-start" : "panel"}
+      data-home={destination === "worktrees" ? "panel-start" : showFleet ? "fleet" : "panel"}
       className="flex min-h-0 min-w-0 flex-1 flex-col bg-chat-screen pt-[env(safe-area-inset-top)] px-safe"
     >
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         {destination === "worktrees" ? (
           <PullToRefreshContext.Provider value={refresh}>{worktrees}</PullToRefreshContext.Provider>
+        ) : showFleet ? (
+          fleet
         ) : (
           <PhoneSupervisorHome {...panel} />
         )}
@@ -75,6 +80,21 @@ export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, onRe
           <FolderGit2 aria-hidden className="size-6" />
           <span>Worktrees</span>
         </button>
+        {fleet !== undefined ? (
+          <button
+            type="button"
+            data-testid="phone-home-nav-fleet"
+            aria-current={showFleet ? "page" : undefined}
+            onClick={() => onSelectTab("fleet")}
+            className={cn(
+              "flex min-h-11 min-w-[96px] flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+              showFleet ? "text-chat-link" : "text-chat-foreground-tertiary",
+            )}
+          >
+            <Server aria-hidden className="size-6" />
+            <span>Fleet</span>
+          </button>
+        ) : null}
       </nav>
     </div>
   );

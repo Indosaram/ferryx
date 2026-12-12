@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -69,6 +69,25 @@ impl TurnDiffAvailability {
     }
 }
 
+/// Label of the turn source a terminal (PTY) agent's lifecycle hooks feed.
+pub const TERMINAL_TURN_SOURCE_LABEL: &str = "Terminal";
+
+/// One session's turn snapshots under a display label. Mirrors `TurnDiffSource` in
+/// `ui/src/components/ChangesPanel.tsx` field for field:
+/// `{ label, availability: { state: "available", turns } | { state: "unavailable", reason } }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnDiffSourceDto {
+    pub label: String,
+    pub availability: TurnDiffAvailability,
+}
+
+impl TurnDiffSourceDto {
+    pub fn new(label: impl Into<String>, availability: TurnDiffAvailability) -> Self {
+        Self { label: label.into(), availability }
+    }
+}
+
 /// Milliseconds since the Unix epoch.
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
@@ -97,6 +116,13 @@ fn system_now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
+}
+
+/// This process's PTY turn recorder. The daemon feeds it from admitted hook states
+/// (`DaemonSessionService::record_turn_boundary`) and answers `DaemonRequest::TurnSources` from it.
+pub fn global_turn_snapshot_recorder() -> &'static TurnSnapshotRecorder {
+    static RECORDER: LazyLock<TurnSnapshotRecorder> = LazyLock::new(TurnSnapshotRecorder::default);
+    &RECORDER
 }
 
 impl TurnSnapshotRecorder {
@@ -274,6 +300,57 @@ mod tests {
         let edge = recorder.on_turn_boundary("pty-late", dir.path(), TurnBoundaryKind::End).await.unwrap();
         assert_eq!(edge, unavailable);
         assert_eq!(recorder.availability("pty-late"), unavailable);
+    }
+
+    /// `TurnDiffSource` in `ui/src/components/ChangesPanel.tsx`, field for field.
+    #[test]
+    fn turn_diff_source_matches_the_changes_panel_type_exactly() {
+        let available = TurnDiffSourceDto::new(
+            TERMINAL_TURN_SOURCE_LABEL,
+            TurnDiffAvailability::Available {
+                turns: vec![
+                    TurnSnapshot {
+                        turn_id: "pty-turn-1".into(),
+                        before_tree_oid: "a".repeat(40),
+                        after_tree_oid: Some("b".repeat(40)),
+                        captured_at_ms: 7,
+                    },
+                    TurnSnapshot {
+                        turn_id: "pty-turn-2".into(),
+                        before_tree_oid: "c".repeat(40),
+                        after_tree_oid: None,
+                        captured_at_ms: 9,
+                    },
+                ],
+            },
+        );
+        assert_eq!(
+            serde_json::to_value(&available).unwrap(),
+            serde_json::json!({
+                "label": "Terminal",
+                "availability": {
+                    "state": "available",
+                    "turns": [
+                        { "turnId": "pty-turn-1", "beforeTreeOid": "a".repeat(40), "afterTreeOid": "b".repeat(40), "capturedAtMs": 7 },
+                        { "turnId": "pty-turn-2", "beforeTreeOid": "c".repeat(40), "afterTreeOid": null, "capturedAtMs": 9 }
+                    ]
+                }
+            })
+        );
+        let unavailable = TurnDiffSourceDto::new(TERMINAL_TURN_SOURCE_LABEL, TurnDiffAvailability::no_boundary_signal());
+        assert_eq!(
+            serde_json::to_value(&unavailable).unwrap(),
+            serde_json::json!({
+                "label": "Terminal",
+                "availability": { "state": "unavailable", "reason": "NO_TURN_BOUNDARY_SIGNAL" }
+            })
+        );
+        // The UI's own fixtures (`ChangesPanel.test.tsx`) decode into the same value.
+        let fixture = r#"{ "label": "Chat", "availability": { "state": "unavailable", "reason": "NO_TURN_BOUNDARY_SIGNAL" } }"#;
+        assert_eq!(
+            serde_json::from_str::<TurnDiffSourceDto>(fixture).unwrap(),
+            TurnDiffSourceDto::new("Chat", TurnDiffAvailability::no_boundary_signal())
+        );
     }
 
     #[test]

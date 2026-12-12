@@ -27,10 +27,15 @@ pub(crate) struct AgentState {
 pub(crate) struct AgentStateUpdate {
     pub state: AgentState,
     pub is_snapshot: bool,
+    /// The newest action the session's agent reported (`AgentStateReport::last_action`), kept
+    /// beside the state rather than in it so every `AgentState` literal stays unchanged.
+    pub last_action: Option<String>,
 }
 
 pub(crate) struct AgentStateSubscription {
     pub snapshot: Option<AgentState>,
+    /// The session's last reported action at the moment `snapshot` was read.
+    pub snapshot_last_action: Option<String>,
     pub receiver: broadcast::Receiver<AgentStateUpdate>,
     hub: Arc<AgentStateHub>,
 }
@@ -49,6 +54,9 @@ pub(crate) struct AgentStateHub {
     /// Revision of the newest OSC 7501 summary seen per session. Locked only while `retained`
     /// is held, so the revision check and the state it guards change together.
     protocol_revisions: Mutex<HashMap<String, u64>>,
+    /// Newest non-empty `last_action` each session's agent reported. Locked only while
+    /// `retained` is held, so a broadcast always carries the action current at its state.
+    last_actions: Mutex<HashMap<String, String>>,
     tx: broadcast::Sender<AgentStateUpdate>,
 }
 
@@ -63,17 +71,48 @@ impl AgentStateHub {
         Self {
             retained: Mutex::new(HashMap::new()),
             protocol_revisions: Mutex::new(HashMap::new()),
+            last_actions: Mutex::new(HashMap::new()),
             tx: broadcast::channel(capacity).0,
         }
     }
 
+    /// Sends one update with the session's current last action. Callers hold `retained`.
+    fn broadcast(&self, state: AgentState, is_snapshot: bool) {
+        let last_action = self.last_actions.lock().get(&state.session_id).cloned();
+        let _ = self.tx.send(AgentStateUpdate { state, is_snapshot, last_action });
+    }
+
     pub fn publish_canonical(&self, state: AgentState) {
+        self.publish_canonical_with_action(state, None);
+    }
+
+    /// Publishes an agent's own report together with the action it named. `None` (or blank)
+    /// keeps the previously reported action: a state change without one did not undo it.
+    pub(crate) fn publish_canonical_with_action(&self, state: AgentState, last_action: Option<String>) {
         let mut retained = self.retained.lock();
+        self.note_last_action_locked(&state.session_id, last_action);
         retained.insert(state.session_id.clone(), state.clone());
-        let _ = self.tx.send(AgentStateUpdate {
-            state,
-            is_snapshot: false,
-        });
+        self.broadcast(state, false);
+    }
+
+    /// Records a reported action ahead of a publication that does not take one (a predecessor's
+    /// frame through `publish_legacy`).
+    pub(crate) fn note_last_action(&self, session_id: &str, last_action: Option<String>) {
+        let _retained = self.retained.lock();
+        self.note_last_action_locked(session_id, last_action);
+    }
+
+    fn note_last_action_locked(&self, session_id: &str, last_action: Option<String>) {
+        if let Some(action) = last_action.filter(|action| !action.trim().is_empty()) {
+            self.last_actions.lock().insert(session_id.to_string(), action);
+        }
+    }
+
+    /// The newest action the session's agent reported, if any.
+    #[cfg(test)]
+    pub(crate) fn last_action(&self, session_id: &str) -> Option<String> {
+        let _retained = self.retained.lock();
+        self.last_actions.lock().get(session_id).cloned()
     }
 
     /// Applies an identity-only correction iff the retained identity is still the one the process
@@ -99,10 +138,7 @@ impl AgentStateHub {
         state.agent = Some(correction.agent);
         state.provider_session = correction.provider;
         retained.insert(session_id.to_string(), state.clone());
-        let _ = self.tx.send(AgentStateUpdate {
-            state,
-            is_snapshot: false,
-        });
+        self.broadcast(state, false);
         true
     }
 
@@ -136,10 +172,7 @@ impl AgentStateHub {
             }
         }
         retained.insert(state.session_id.clone(), state.clone());
-        let _ = self.tx.send(AgentStateUpdate {
-            state,
-            is_snapshot: false,
-        });
+        self.broadcast(state, false);
         true
     }
 
@@ -229,10 +262,7 @@ impl AgentStateHub {
             return false;
         }
         retained.insert(session_id.to_string(), state.clone());
-        let _ = self.tx.send(AgentStateUpdate {
-            state,
-            is_snapshot: false,
-        });
+        self.broadcast(state, false);
         true
     }
 
@@ -253,10 +283,7 @@ impl AgentStateHub {
             previous_state = ?previous.as_ref().map(|s| &s.state),
             "agent activity released");
         retained.insert(session_id.to_string(), state.clone());
-        let _ = self.tx.send(AgentStateUpdate {
-            state,
-            is_snapshot: false,
-        });
+        self.broadcast(state, false);
     }
 
     pub(crate) fn release_remote(&self, session_id: &str) {
@@ -284,10 +311,7 @@ impl AgentStateHub {
             "remote agent activity released"
         );
         retained.insert(session_id.to_string(), state.clone());
-        let _ = self.tx.send(AgentStateUpdate {
-            state,
-            is_snapshot: false,
-        });
+        self.broadcast(state, false);
     }
 
     pub(crate) fn release_foreground(&self, session_id: &str) {
@@ -313,10 +337,7 @@ impl AgentStateHub {
             previous_state = ?previous.as_ref().map(|s| &s.state),
             "agent activity released");
         retained.insert(session_id.to_string(), state.clone());
-        let _ = self.tx.send(AgentStateUpdate {
-            state,
-            is_snapshot: false,
-        });
+        self.broadcast(state, false);
     }
 
     /// Publishes the positive evidence that an agent process owns this PTY (again).
@@ -403,10 +424,7 @@ impl AgentStateHub {
             "agent process observed; screen inference re-armed"
         );
         retained.insert(session_id.to_string(), state.clone());
-        let _ = self.tx.send(AgentStateUpdate {
-            state,
-            is_snapshot: false,
-        });
+        self.broadcast(state, false);
     }
 
     /// Publishes a frame read from a predecessor's attach stream.
@@ -426,10 +444,7 @@ impl AgentStateHub {
             Some(_) => false,
         };
         retained.insert(state.session_id.clone(), state.clone());
-        let _ = self.tx.send(AgentStateUpdate {
-            state,
-            is_snapshot: baseline,
-        });
+        self.broadcast(state, baseline);
         true
     }
 
@@ -439,8 +454,10 @@ impl AgentStateHub {
         let retained = self.retained.lock();
         let receiver = self.tx.subscribe();
         let snapshot = retained.get(session_id).cloned();
+        let snapshot_last_action = self.last_actions.lock().get(session_id).cloned();
         AgentStateSubscription {
             snapshot,
+            snapshot_last_action,
             receiver,
             hub: Arc::clone(self),
         }
@@ -458,6 +475,7 @@ impl AgentStateHub {
         let mut retained = self.retained.lock();
         retained.remove(session_id);
         self.protocol_revisions.lock().remove(session_id);
+        self.last_actions.lock().remove(session_id);
     }
 }
 
@@ -497,6 +515,7 @@ impl AgentStateSubscription {
         let fresh = self.hub.subscribe(session_id);
         self.receiver = fresh.receiver;
         self.snapshot = fresh.snapshot;
+        self.snapshot_last_action = fresh.snapshot_last_action;
         self.snapshot.clone()
     }
 }
@@ -1372,5 +1391,31 @@ mod tests {
             subscription.receiver.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)
         ));
+    }
+
+    #[test]
+    fn a_reported_last_action_travels_with_every_update_until_the_session_is_removed() {
+        let hub = Arc::new(AgentStateHub::default());
+        let mut subscription = hub.subscribe("pty-1");
+        assert_eq!(subscription.snapshot_last_action, None);
+
+        hub.publish_canonical_with_action(state("pty-1", "working"), Some("Edited auth.rs".into()));
+        let first = subscription.receiver.try_recv().unwrap();
+        assert_eq!(first.last_action.as_deref(), Some("Edited auth.rs"));
+
+        // A later report without an action (or a blank one) keeps the newest named action.
+        hub.publish_canonical_with_action(state("pty-1", "idle"), Some("  ".into()));
+        assert_eq!(subscription.receiver.try_recv().unwrap().last_action.as_deref(), Some("Edited auth.rs"));
+        hub.release_manual("pty-1");
+        assert_eq!(subscription.receiver.try_recv().unwrap().last_action.as_deref(), Some("Edited auth.rs"));
+
+        // A new attach reads the action with its snapshot; other sessions have none.
+        assert_eq!(hub.subscribe("pty-1").snapshot_last_action.as_deref(), Some("Edited auth.rs"));
+        assert_eq!(hub.last_action("pty-2"), None);
+
+        hub.note_last_action("pty-1", Some("Ran cargo test".into()));
+        assert_eq!(hub.last_action("pty-1").as_deref(), Some("Ran cargo test"));
+        hub.remove("pty-1");
+        assert_eq!(hub.last_action("pty-1"), None);
     }
 }

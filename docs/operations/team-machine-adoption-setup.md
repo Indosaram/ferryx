@@ -15,11 +15,11 @@ a hub small-lane model) degrade to typed "unavailable" states when they are miss
 | Layer | State at `b1eed85b5` |
 |---|---|
 | Modules, wire shapes, storage formats, defaults in this guide | Landed in Waves 1–6 and covered by the receipts in §14 |
-| Entry-point wiring: `ferryx ask` / `why` / `run` dispatch in `main.rs` and `bin/cli.rs`, daemon start-up staging of the `git` shim and hook wrappers, `lib.rs` command registration, tray install, gateway route mounting | Wave 7 integration, **pending final gate** |
+| Entry-point wiring: `ferryx ask` / `why` / `_commit-owner` / `run` dispatch in `main.rs` and `bin/cli.rs`; daemon boot staging of the hook wrappers, `git` shim, initial guard snapshot and login-shell self-check; `lib.rs` command registration (agent accounts, checkpoints and custody, PR create/merge, Land, summary dry run and opt-in, tray and hotkey); tray install; gateway route mounting (web login, phone Land/PR writes, approval receipts); pane custody start-up reconcile and spawn/exit hooks; phone screen-capture reporting, approval-receipt issuance and `inputAck=1` | Wave 7 integration, **wired in this revision**; its consolidated remote gate is **pending final gate** |
 | Consolidated cross-platform gates (fault injection, security/privacy, three-OS host and SSH helper, mobile/PWA matrix), macOS arm64 Codemagic gate, Windows host runtime checks | Wave 8 and final verification, **pending final gate** |
 
-Where a section depends on Wave 7 wiring, it says so. Treat anything marked *pending final
-gate* as not yet verified end to end.
+Where a section depends on Wave 7 wiring, it says what is wired and what is not. Treat anything
+marked *pending final gate* as not yet verified end to end.
 
 `<data>` below is the Ferryx data directory: `FERRYX_DATA_DIR` when set, else `~/.ferryx` on
 macOS and Linux, else `%LOCALAPPDATA%\Ferryx` on Windows (`worktree/naming.rs`
@@ -78,7 +78,9 @@ answer (`daemon/git_shim_install.rs` `ShimPathStatus`):
 | `NotFound` | The login shell resolves no `git` at all. |
 | `Unavailable` | The check could not run (`NotConfigured`, `Spawn`, `TimedOut`). |
 
-Showing this notice in the desktop depends on Wave 7 wiring (*pending final gate*).
+The daemon runs this self-check in the background during its boot staging of the git guard
+(`agent_extension::stage_git_guard`) and only logs the result. A desktop notice for
+`Reordered` or `NotFound` is not wired yet (*pending final gate*).
 
 ---
 
@@ -146,8 +148,11 @@ at most 1 MiB). Schema (`GuardRuleSnapshot`, field names as written):
 * `agent_guard_core::load_effective_rules` also accepts a second, per-repository snapshot
   merged on top with the same rules. **The shipped hook loads only the global snapshot**;
   per-repository overrides are not wired yet.
-* Publishing the owner's rules from the daemon into the snapshot is Wave 7 integration
-  (*pending final gate*). Without a snapshot, panes run the baseline only.
+* The daemon writes the initial baseline snapshot during its boot staging when none exists
+  (an existing snapshot, which carries the owner's rules and revision, is never replaced there)
+  and publishes the owner's rules through its agent-guard rules request, one revision past the
+  stored one, refusing a stale `expected_revision` with `REQUEST_CONFLICT`. Without a snapshot,
+  panes run the baseline only.
 
 ### 2.3 Degraded policy
 
@@ -195,8 +200,9 @@ absolute `/usr/bin/git`; the shim is defense in depth:
 Opt out for one command with `FERRYX_GIT_GUARD=off`; the shim then runs the real git and writes
 one breadcrumb (timestamp and subcommand only) to `<runtime>/git-guard-bypass.log`.
 
-Staging the shim at daemon start and filling `FERRYX_REAL_GIT` per pane is Wave 7 wiring
-(*pending final gate*).
+The daemon stages the shim at start (`daemon/git_shim_install.rs` `stage_git_shims`, in the
+background so readiness never waits on disk) and resolves the real git that panes receive as
+`FERRYX_REAL_GIT`. The whole staging is skipped while the agent integration is turned off.
 
 ---
 
@@ -220,9 +226,9 @@ ferryx ask --secret <name> [--reason <text>] [--timeout <secs>] [--raw]
 * Exit codes follow agent control: `0` ok, `2` invalid, `3` not found, `4` refused, `5` other.
 
 **CLI parity.** `ferryx` (desktop binary) and `ferryx-cli` (headless) dispatch `ask`, `why`,
-`_commit-owner` and `run --window` to the same handlers in `ferryx_lib::cli::*`. That dispatch
-is Wave 7 wiring (*pending final gate*). Hooks call the resolved executable path, never a
-binary assumed to be on `PATH`.
+`_commit-owner` and `run --window` to the same handlers in `ferryx_lib::cli::*` (wired in
+`main.rs` and `bin/cli.rs`). Hooks call the resolved executable path, never a binary assumed to
+be on `PATH`.
 
 On Windows the release desktop `ferryx.exe` is built for the GUI subsystem, so it has no
 attached console and prints nothing to the invoking shell. Run interactive CLI commands
@@ -278,7 +284,7 @@ secret or host path.
 
 | Platform | Capture state | Notes |
 |---|---|---|
-| iOS companion | `active` from `UIScreen.isCaptured` (native probe only; see below) | Suppression depends on the report reaching the gateway, which is not yet automatic |
+| iOS companion | `active` from `UIScreen.isCaptured` | Reported automatically with every panel presence report (see below) |
 | Android companion | `unknown` | Use the privacy toggle |
 | macOS, Windows, Linux desktop | `unknown` | No reliable public API; never reported as "not recording" |
 | Any | Manual "privacy silence" toggle | Cross-platform; suppresses alert banners and preview bodies |
@@ -288,9 +294,13 @@ There is deliberately no "not recording" state (`notification/capture_guard`).
 What is wired today (`F-W78-13`): the gateway's `PanelPresenceRequest` and the web client's
 `reportPanelVisible` accept optional `screenCaptured` and `privacySilence` fields, and the
 gateway forwards them into `state.set_panel_presence(..., CaptureGuard::from_report(...))`, so
-a report that carries them suppresses alerts. What is still pending: `RemoteApp.tsx` does not
-yet call the mobile `get_screen_captured` probe and pipe its result into those reports
-automatically, so an iOS capture is not reported to the gateway on its own.
+a report that carries them suppresses alerts. The phone sends those reports itself
+(`ui/src/remote/panelPresence.ts`): inside the native companion every report first asks the
+shell's `get_screen_captured` command and carries `screenCaptured`; reports go out when the
+Supervisor panel becomes the screen, on a 45 s heartbeat and on window focus while it stays
+the screen, at once when the shell dispatches `ferryx:screen-capture-changed`, and a final one
+when the panel stops being the screen. The web app and PWA, and a failed or unsupported probe
+(Android), send `screenCaptured: false`; use the privacy toggle there.
 
 ---
 
@@ -309,6 +319,21 @@ not the same capabilities. The PWA is honest about what it cannot do.
 
 No plaintext relay fallback exists for inbox, secrets, search, device diagnostics, preview or
 git/GitHub writes: those travel only inside the authenticated E2E tunnel.
+
+Where the phone reaches these:
+
+* **Dev-server preview:** a session's Actions sheet has *Preview dev server*. The companion
+  allocates its attach session (or uses the direct route it won) and mints a single-use ticket
+  for `PREVIEW_FORWARD_TARGET`; the PWA shows the `PREVIEW_REQUIRES_NATIVE_COMPANION` card with
+  the `ferryx-cli tunnel` command instead.
+* **Git writes:** the same sheet has *Create pull request*, *Squash merge* and *Land* while the
+  E2E channel is up and a managed worktree is selected (§11.5).
+* **Fleet:** the phone home has a *Fleet* tab next to Supervisor and Worktrees that reads each
+  account computer's `GET /api/v1/resources` over that computer's own tunnel (§10). A computer
+  that cannot answer is shown as offline or needing an update, never idle.
+* **Terminal input:** gateway terminal sockets from the web client and the companion ask for
+  sequenced, acknowledged input (`inputAck=1`, negotiated as `inputAckV1`). A host that does not
+  offer it ignores the parameter and the client keeps the legacy input frames.
 
 ---
 
@@ -335,8 +360,8 @@ git/GitHub writes: those travel only inside the authenticated E2E tunnel.
 > `git push origin 'refs/*'` **will** publish them. The notes contain opaque tokens and edited
 > file paths; checkpoints contain full working-tree snapshots.
 
-Staging the hook wrappers at daemon start and on SSH hosts is Wave 7 wiring (*pending final
-gate*).
+The daemon stages the hook wrappers into `<data>/git-hooks` at start, together with the `git`
+shim (§2.5). Staging them on SSH hosts is not verified in this revision (*pending final gate*).
 
 ---
 
@@ -368,8 +393,9 @@ nothing. Model-written summaries are separate and **off by default**:
    `~/.ferryx/hub/env` (owner-only `KEY=VALUE` lines; the daemon's own environment wins).
 2. Run the dry-run estimate once (`Summarizer::dry_run_summary_estimate`). It reports what a live
    pass would send and cost without calling a model and records
-   `dry_run_completed_at_ms`. Live summaries stay off until it has run. An operator-facing entry
-   point for the dry run is Wave 7 wiring (*pending final gate*).
+   `dry_run_completed_at_ms`. Live summaries stay off until it has run. The desktop exposes it
+   as `cmd_summary_dry_run_estimate`, and the switch in step 1 as `cmd_summary_set_enabled`
+   (writes `FERRYX_HUB_SESSION_SUMMARIES` to the hub env file); neither calls a model.
 
 Gates checked before any model call: at least 4 new messages and 10 min since the last
 summary, a changed transcript, one in-flight call per session, a known model price, at most
@@ -401,7 +427,11 @@ from the prompt.
 * Model pins are untouched: owner DM and reply threads stay on the owner model, background
   Judge and filters stay on `OMON_MODEL_SMALL`.
 
-Registering the account IPC commands in the desktop is Wave 7 wiring (*pending final gate*).
+The desktop registers the account commands (`cmd_agent_accounts_list`, `_upsert`, `_delete`,
+`_set_chain`, `_probe_now`, `_toggle`). On the phone, the Fleet tab switches an account on a
+computer through `POST /api/v1/agent-accounts/toggle`, but the gateway has no route that lists
+account profiles and agent-control `spawn` takes no account, so the phone shows no account
+picker and no per-account switches yet.
 
 ---
 
@@ -498,10 +528,22 @@ is reported as `OPERATION_OUTCOME_UNKNOWN` and never re-run.
 
 Phone routes (`F-W78-4`): `POST /api/v1/worktrees/land`, `POST /api/v1/github/pr/create` and
 `POST /api/v1/github/pr/merge` are mounted on the gateway, reachable only inside the E2E
-tunnel, and checked against a fail-closed `CompanionApprovalLedger`. No approval-receipt
-issuance flow and no `CompanionState` field for receipts exist yet, so every call to these routes
-is refused with `403 APPROVAL_RECEIPT_INVALID`. Phone PR creation, merge and Land therefore do
-not work until that issuance flow lands.
+tunnel, and checked against a fail-closed `CompanionApprovalLedger`.
+
+Approval receipts: `POST /api/v1/approvals/issue` with `{ op, targetDigest, worktreePath }`
+(`op` is `land`, `pr_create` or `pr_merge`; the confirmation's own `prCreate` and
+`prMergeSquash` are accepted) answers `{ receiptId, op, targetDigest, expiresAtMs }`. A receipt
+is bound to the calling device, the op and exactly that confirmation digest, expires after
+5 minutes and is consumed by the first write that presents it; `worktreePath` is recorded for
+audit only and never resolved. Receipts are kept in `approval-receipts.v1.json` beside the
+gateway's auth store. Issuing needs a `Control` device; a loopback browser session also needs
+the CSRF header (§12.1). A missing, forged, expired, replayed or mismatched receipt, or a
+ledger that cannot be read, is refused with `APPROVAL_RECEIPT_INVALID`.
+
+On the phone, `RemoteGitConfirmSheet` reads the worktree's HEAD, branch and checkout path from
+the computer's own worktree listing, shows the confirmation, and on Confirm first requests a
+receipt for exactly the digest shown, then sends the write with `approvalReceiptId`. A refused
+or lost receipt request sends no write and can simply be retried.
 
 ### 11.6 Isolated Land
 
@@ -512,8 +554,12 @@ writes the primary checkout's working tree or index. The push is
 `git push --atomic origin HEAD:refs/heads/<base>`: never `--force`, never a `+` refspec,
 never notes or checkpoint refs. A clean non-fast-forward is re-fetched and replayed at most twice.
 
-Registering the PR, Land and custody commands in the desktop is Wave 7 wiring (*pending final
-gate*).
+The desktop registers the PR, Land, checkpoint and custody commands (`cmd_github_pr_create`,
+`cmd_github_pr_merge`, `cmd_worktree_land`, `cmd_worktree_checkpoint_*`,
+`cmd_worktree_restore_retired`, `cmd_worktree_preview_purge_retired`,
+`cmd_worktree_purge_retired`). Panes take managed-worktree custody when they spawn and release
+it when they exit; at start the daemon releases custody that panes of an earlier run recorded
+and never released, and releases nothing when a predecessor that kept sessions cannot list them.
 
 ---
 
@@ -539,7 +585,7 @@ The desktop can open the local web client in a browser on the same machine witho
   key and invalidates every browser session at once, without restarting the daemon and without
   touching paired devices.
 
-Mounting these routes on the gateway is Wave 7 wiring (*pending final gate*).
+The gateway mounts these routes (`web_login::web_login_router`).
 
 ### 12.2 Preview tickets vs machine forwards
 
@@ -565,7 +611,13 @@ minted for one target is refused on the other.
   OSC 5522) are always denied in the native terminal, replay and mirror. Explicit Copy/Paste
   keeps working.
 
-Tray install and hotkey registration at start-up are Wave 7 wiring (*pending final gate*).
+The tray is installed during app setup and the global-shortcut plugin is registered there;
+`cmd_tray_status` reports the tray state and `cmd_global_hotkey_set` binds the summon hotkey.
+
+On Linux, the IS-20 desktop controls are intentionally offered through the command palette and
+keyboard shortcuts rather than as chrome drawn over the native terminal, because GTK offsets
+the native terminal's child surface under such overlays. This is a deliberate fallback, not a
+missing feature.
 
 ---
 
@@ -597,7 +649,8 @@ an estimate.
 
 Not yet run, so no figures are claimed:
 
-* Wave 7 integration (todos 37, 39, 40) and its consolidated remote gate.
+* The consolidated remote gate for the Wave 7 integration (todos 37, 39, 40). The wiring is in
+  this revision; the gate has not run.
 * Wave 8 matrices: fault injection (`tm_fault_injection`), security and privacy
   (`tm_security_privacy`), worktree/Land races (`tm_worktree_land_races`), mobile/PWA matrix
   (`tmMobileMatrix.test.tsx`).

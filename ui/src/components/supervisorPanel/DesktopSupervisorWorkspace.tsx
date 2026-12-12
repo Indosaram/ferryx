@@ -7,7 +7,8 @@ import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import { buildAllSessionsList, type SessionFilter, type UnifiedSessionItem } from "../../lib/supervisorPanel/allSessions";
 import type { PanelSnapshot, PrLane, WorkOrigin } from "../../lib/supervisorPanel/contract";
 import { buildPanelView, needsYouCount } from "../../lib/supervisorPanel/model";
-import { buildPrLaneView, type WorktreeOnBranch } from "../../lib/supervisorPanel/prLane";
+import { buildPrLaneView, prChecksByNumber, type WorktreeOnBranch } from "../../lib/supervisorPanel/prLane";
+import type { SessionTriageApi, SessionTriagePort } from "../../lib/supervisorPanel/usePanelAttention";
 import { elapsedLabel } from "../../lib/supervisorPanel/timeFormat";
 import type { TranscriptSource } from "../../lib/supervisorPanel/useTranscript";
 import type { SupervisorRunState, UnifiedSupervisorClient, UnifiedSupervisorView } from "../../lib/unifiedSupervisor";
@@ -21,9 +22,11 @@ import { Composer } from "./Composer";
 import { toComposerResult } from "./composerResult";
 import { SUPERVISOR_COPY, supervisorSummary, undoneNotice } from "./copy";
 import { FeedbackLine, OverflowMenu, StopControl, useSupervisorControls } from "./controls";
+import { useDesktopSecretRequest } from "./DesktopSecretRequest";
 import { LiveDecision } from "./LiveDecision";
 import { localTimeLabel } from "./PanelSurface";
 import { PrSection } from "./PrSection";
+import { triageControlsFor, triageMenuItems } from "./Rows";
 import { SetupCard } from "./SetupCard";
 import { StatusGlyph } from "./StatusGlyph";
 import { activeRuleCount, SupervisorRulesList } from "./SupervisorRulesList";
@@ -106,6 +109,10 @@ export interface DesktopSupervisorWorkspaceProps {
   readonly voiceConversation?: VoiceConversationProps;
   readonly connection?: SupervisorConnection;
   readonly trafficLightClearancePx?: number;
+  /** Done / Snooze / Undo on waiting sessions and the selected one; omitted, none is offered. */
+  readonly triage?: SessionTriageApi | null;
+  /** Answers an `inboxSecret` decision with a sealed secret; omitted, it draws as an option card. */
+  readonly secretPort?: SessionTriagePort | null;
 }
 
 function useElementWidth<T extends HTMLElement>() {
@@ -147,6 +154,8 @@ export function DesktopSupervisorWorkspace({
   voiceConversation,
   connection,
   trafficLightClearancePx = 0,
+  triage,
+  secretPort,
 }: DesktopSupervisorWorkspaceProps) {
   const [filter, setFilter] = useState<SessionFilter>("all");
   const [selectedRef, setSelectedRef] = useState<string | null>(null);
@@ -168,6 +177,12 @@ export function DesktopSupervisorWorkspace({
     () => (prLane ? buildPrLaneView(prLane, worktrees ?? []) : null),
     [prLane, worktrees],
   );
+  const prChecks = useMemo(() => (prLane ? prChecksByNumber(prLane) : undefined), [prLane]);
+  const secretRequestFor = useDesktopSecretRequest(snapshot, secretPort);
+  const triageItemsFor = (sessionRef: string) => {
+    const session = triage ? snapshot?.sessions.find((candidate) => candidate.sessionRef === sessionRef) : undefined;
+    return triage && session ? triageMenuItems(triageControlsFor(triage, session)) : [];
+  };
   const mentions = useMemo(
     () => (snapshot?.sessions ?? []).map((s) => ({ sessionRef: s.sessionRef, title: s.title, computer: s.hostLabel })),
     [snapshot],
@@ -491,6 +506,12 @@ export function DesktopSupervisorWorkspace({
                       >
                         {SUPERVISOR_COPY.openTerminal}
                       </button>
+                      <OverflowMenu
+                        label={`Actions for ${selected.title}`}
+                        trigger={<Ellipsis aria-hidden className="size-4" />}
+                        triggerClassName="min-h-7 min-w-7 rounded-md px-1.5"
+                        items={triageItemsFor(selected.sessionRef)}
+                      />
                       <button
                         type="button"
                         aria-label="Close session details"
@@ -507,7 +528,14 @@ export function DesktopSupervisorWorkspace({
                         <StopControl title={selected.title} onStop={() => actions.stop(selected.sessionRef)} feedback={feedback} />
                       </div>
                     ) : null}
-                    {selectedDecision ? <LiveDecision decision={selectedDecision} actions={actions} showShortcuts /> : null}
+                    {selectedDecision ? (
+                      <LiveDecision
+                        decision={selectedDecision}
+                        actions={actions}
+                        showShortcuts
+                        renderSecretRequest={secretRequestFor(selectedDecision)}
+                      />
+                    ) : null}
                     {!selectedDecision && !selectedHandling ? (
                       <p className={cn("text-muted-foreground", SECONDARY)}>Nothing is waiting on you here.</p>
                     ) : null}
@@ -528,7 +556,13 @@ export function DesktopSupervisorWorkspace({
                     // The selected session's question is shown in its details above, not twice.
                     .filter((decision) => decision.sessionRef !== selectedDecision?.sessionRef)
                     .map((decision) => (
-                      <LiveDecision key={decision.sessionRef} decision={decision} actions={actions} showShortcuts />
+                      <LiveDecision
+                        key={decision.sessionRef}
+                        decision={decision}
+                        actions={actions}
+                        showShortcuts
+                        renderSecretRequest={secretRequestFor(decision)}
+                      />
                     ))}
                   {view.sessions
                     .filter((row) => row.glyph === "needsYou" || row.glyph === "failed")
@@ -556,6 +590,12 @@ export function DesktopSupervisorWorkspace({
                         >
                           {SUPERVISOR_COPY.openTerminal}
                         </button>
+                        <OverflowMenu
+                          label={`Actions for ${row.title}`}
+                          trigger={<Ellipsis aria-hidden className="size-4" />}
+                          triggerClassName="min-h-7 min-w-7 rounded-md px-1.5"
+                          items={triageItemsFor(row.sessionRef)}
+                        />
                       </div>
                     ))}
                   {needsYouCount(view) === 0 ? (
@@ -643,7 +683,7 @@ export function DesktopSupervisorWorkspace({
                   </section>
                 ) : null}
 
-                {prView ? <PrSection view={prView} actions={actions} /> : null}
+                {prView ? <PrSection view={prView} actions={actions} checks={prChecks} status={prLane?.status} /> : null}
 
                 {foldRight ? (
                   <div data-testid="supervisor-folded-side" className="flex flex-col gap-4 border-t border-border pt-4">

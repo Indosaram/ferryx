@@ -1,5 +1,6 @@
 import { isDesktopShell } from "./clientRuntime";
 import type { SidebarModel } from "../components/sidebar/sidebarModel";
+import type { TurnDiffSource } from "../components/ChangesPanel";
 import type { DagRunSnapshot } from "./dagTypes";
 import type { DeliveryReceipt, RunTarget } from "./scopedContracts";
 import type { PanelEvent, PanelSnapshot, PrLane } from "./supervisorPanel/contract";
@@ -210,6 +211,8 @@ export type SpawnTerminalRequest = {
     kind: "agentLaunch";
     command: string;
     args: string[];
+    /** The account profile picked for this launch; absent, the agent's default account. */
+    accountId?: string | null;
   } | {
     kind: "setupCommand";
     command: string;
@@ -678,6 +681,75 @@ export async function openRemoteInBrowser() {
   return invokeCommand<RemoteOpenInBrowserResult>("cmd_remote_open_in_browser");
 }
 
+/**
+ * The turn snapshots of the sessions in a worktree (`cmd_worktree_turn_sources`): the structured
+ * chat's and each terminal agent's, for the Changes panel's Turn scope.
+ */
+export async function getWorktreeTurnSources(worktreePath: string, sessionId?: string | null): Promise<TurnDiffSource[]> {
+  return invokeCommand<TurnDiffSource[]>("cmd_worktree_turn_sources", { worktreePath, sessionId: sessionId ?? null });
+}
+
+/** Mirrors `DryRunEstimate` (`ferryx-hub` `sessions/summary.rs`): what a live pass would do and cost. */
+export type SummaryDryRunEstimate = {
+  eligible: boolean;
+  newMessages: number;
+  estimatedInputTokens: number;
+  estimatedOutputTokens: number;
+  modelId: string | null;
+  estimatedCostMicrousd: number | null;
+  dailyRemainingMicrousd: number;
+};
+
+/** Mirrors `SessionDryRunEstimate` (`src-tauri/src/ipc/summary.rs`): one session's estimate. */
+export type SummarySessionDryRunEstimate = {
+  sessionId: string;
+  estimate: SummaryDryRunEstimate;
+};
+
+/** Mirrors `SummaryDryRunResult` (`src-tauri/src/ipc/summary.rs`), what `cmd_summary_dry_run_estimate` returns. */
+export type SummaryDryRunResult = {
+  enabled: boolean;
+  dryRunCompleted: boolean;
+  /** Upper bound of one day's summary spend for the estimated sessions, never above the cap. */
+  estimatedDailyUsd: number;
+  dailyCapUsd: number;
+  sessionCount: number;
+  reason: "no_sessions" | "model_unavailable" | "unknown_pricing" | "disabled" | "ready";
+  sessions: SummarySessionDryRunEstimate[];
+};
+
+/** Mirrors `SummaryOptInState` (`src-tauri/src/ipc/summary.rs`), what `cmd_summary_set_enabled` returns. */
+export type SummaryOptInState = {
+  enabled: boolean;
+  dryRunCompleted: boolean;
+  /** Today's (UTC) summary spend so far. */
+  estimatedDailyUsd: number;
+  dailyCapUsd: number;
+  /** Sessions with a written summary. */
+  sessionCount: number;
+  reason: "hub_unavailable" | "disabled" | "dry_run_required" | "enabled";
+};
+
+/** The rolling summary's dry run: counts and cost without a model call. */
+export async function summaryDryRunEstimate(sessionId?: string | null): Promise<SummaryDryRunResult> {
+  return invokeCommand<SummaryDryRunResult>("cmd_summary_dry_run_estimate", { sessionId: sessionId ?? null });
+}
+
+/** Turns the rolling session summary on or off; it is off until the owner turns it on. */
+export async function summarySetEnabled(enabled: boolean): Promise<SummaryOptInState> {
+  return invokeCommand<SummaryOptInState>("cmd_summary_set_enabled", { enabled });
+}
+
+/**
+ * One agent-control team operation on this machine's daemon (`triage`, `inboxAnswer`,
+ * `clearUnknownDraft`), with the same camelCase body `POST /api/v1/agent-control/team/{op}`
+ * takes. A build without the command rejects, so the caller shows the failure.
+ */
+export async function agentControlTeam(op: string, body: unknown): Promise<unknown> {
+  if (!isTauri()) throw toIpcError(new Error("Agent control is reachable only in the desktop app"));
+  return invokeCommand<unknown>("cmd_agent_control_team", { op, body });
+}
+
 /** Why a commit in `repo` is attributed to the sessions it is attributed to. */
 export async function getAttributionWhy(request: { repo: string; sha: string }) {
   return invokeCommand<AttributionWhy>("cmd_attribution_why", { repo: request.repo, sha: request.sha });
@@ -957,6 +1029,7 @@ function sanitizeSpawnStartup(startup: SpawnTerminalRequest["startup"]): SpawnTe
       kind: "agentLaunch",
       command: String(startup.command ?? ""),
       args: Array.isArray(startup.args) ? startup.args.map(String) : [],
+      ...(typeof startup.accountId === "string" && startup.accountId ? { accountId: startup.accountId } : {}),
     };
   }
   if (startup.kind === "setupCommand") {

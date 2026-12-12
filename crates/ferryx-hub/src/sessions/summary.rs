@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 
@@ -58,15 +58,33 @@ pub struct SummaryConfig {
 }
 
 impl SummaryConfig {
+    /// Blocking: the opt-in switch is read fresh ([`enabled_now`]).
     pub fn from_env() -> Self {
         Self {
-            enabled: enabled_from(crate::hub_env::var(ENABLE_KEY).ok().as_deref()),
+            enabled: enabled_now(),
             model: trimmed(crate::hub_env::var(SMALL_MODEL_KEY).ok().as_deref())
                 .or_else(crate::model_policy::background_model),
             owner_model: crate::model_policy::default_model(),
             judge_remaining_microusd: None,
         }
     }
+}
+
+/// Whether the owner opted in right now: the process environment first, then the hub env file
+/// read again (not the cached [`crate::hub_env::file_env`]), so a switch written by
+/// [`set_enabled`] applies without a daemon restart. Blocking: reads the hub env file.
+pub fn enabled_now() -> bool {
+    let process = std::env::var(ENABLE_KEY).ok();
+    let raw = process.or_else(|| crate::hub_env::read_file_env().get(ENABLE_KEY).cloned());
+    enabled_from(raw.as_deref())
+}
+
+/// Writes the opt-in switch to the hub env file (`1` or `0`). A process environment value still
+/// wins over the file ([`enabled_now`]). Blocking: writes the hub env file.
+pub fn set_enabled(enabled: bool) -> Result<()> {
+    let mut entries = std::collections::BTreeMap::new();
+    entries.insert(ENABLE_KEY.to_owned(), if enabled { "1" } else { "0" }.to_owned());
+    crate::hub_env::set_file_entries(&entries).map(|_| ())
 }
 
 /// `1` or `true` (any case) enable; anything else, including unset, is OFF.
@@ -241,7 +259,7 @@ struct SummaryInput {
 }
 
 /// The dry-run report: what a live pass would do and cost, without a model call.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DryRunEstimate {
     pub eligible: bool,
@@ -478,8 +496,34 @@ pub fn apply_view(session: &mut FleetSession, view: &SessionSummaryView) {
     session.summary_stale = Some(view.summary_stale);
 }
 
+/// The opt-in summary state an operator sees, read without a model call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SummaryStatus {
+    pub dry_run_completed: bool,
+    /// Sessions with a written summary.
+    pub summarized_sessions: u64,
+    /// Today's (UTC) summary spend, settled plus still reserved.
+    pub spent_today_microusd: i64,
+    pub daily_cap_microusd: i64,
+}
+
+/// Reads [`SummaryStatus`] at `now_ms`.
+pub async fn summary_status(pool: &SqlitePool, now_ms: i64) -> Result<SummaryStatus> {
+    let summarized: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM session_summaries WHERE summary_text <> ''")
+            .fetch_one(pool)
+            .await?;
+    Ok(SummaryStatus {
+        dry_run_completed: dry_run_completed(pool).await?,
+        summarized_sessions: u64::try_from(summarized).unwrap_or(0),
+        spent_today_microusd: daily_spent(pool, &utc_day(now_ms)).await?,
+        daily_cap_microusd: spend_guard::summary_daily_cap_microusd(),
+    })
+}
+
 /// Has the owner completed a dry run? One completed dry run proves the owner saw the estimate.
-async fn dry_run_completed(pool: &SqlitePool) -> Result<bool> {
+pub async fn dry_run_completed(pool: &SqlitePool) -> Result<bool> {
     let found: Option<i64> = sqlx::query_scalar(
         "SELECT 1 FROM session_summaries WHERE dry_run_completed_at_ms IS NOT NULL LIMIT 1",
     )
@@ -997,6 +1041,28 @@ mod tests {
         assert_eq!(summary_view(&pool, "s1", Some(10)).await.unwrap(), None);
         // The in-flight claim was dropped with the failed pass.
         assert!(summarizer.in_flight.try_claim("s1").is_some());
+    }
+
+    #[tokio::test]
+    async fn the_status_counts_written_summaries_and_today_spend_only() {
+        let pool = crate::storage::memory().await.unwrap();
+        let model = Arc::new(StubModel::default());
+        let (summarizer, _) = summarizer(&model, transcript("a"));
+        let empty = summary_status(&pool, T0).await.unwrap();
+        assert!(!empty.dry_run_completed);
+        assert_eq!(empty.summarized_sessions, 0);
+        assert_eq!(empty.spent_today_microusd, 0);
+
+        summarizer.dry_run_summary_estimate(&pool, &enabled(), "s1", 0, T0).await.unwrap();
+        let dry = summary_status(&pool, T0).await.unwrap();
+        assert!(dry.dry_run_completed);
+        assert_eq!(dry.summarized_sessions, 0, "a dry run writes no summary");
+
+        summarizer.on_idle(&pool, &enabled(), "s1", 10, T0).await.unwrap();
+        let live = summary_status(&pool, T0).await.unwrap();
+        assert_eq!(live.summarized_sessions, 1);
+        assert!(live.spent_today_microusd > 0);
+        assert_eq!(live.daily_cap_microusd, spend_guard::summary_daily_cap_microusd());
     }
 
     #[test]

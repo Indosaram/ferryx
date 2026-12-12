@@ -233,16 +233,24 @@ impl Hub {
     }
 
     /// A turn stopped: run one opt-in summary pass off the ingest path. With summaries OFF (the
-    /// default) nothing is spawned; every other gate lives in [`Summarizer::on_idle`].
+    /// default) the spawned task only reads the switch and returns; every other gate lives in
+    /// [`Summarizer::on_idle`].
     fn summarize_on_idle(self: &Arc<Self>, observation: &Observation) {
-        let config = SummaryConfig::from_env();
-        if !config.enabled {
-            return;
-        }
         let hub = Arc::clone(self);
         let session_id = observation.session_id.clone();
         let message_count = observation.message_count;
         tokio::spawn(async move {
+            // The switch is read fresh from the hub env file, so it is read off the runtime.
+            let config = match tokio::task::spawn_blocking(SummaryConfig::from_env).await {
+                Ok(config) => config,
+                Err(error) => {
+                    tracing::warn!(%error, "session summary settings were not read");
+                    return;
+                }
+            };
+            if !config.enabled {
+                return;
+            }
             let now_ms = Utc::now().timestamp_millis();
             match hub.summaries.on_idle(&hub.pool, &config, &session_id, message_count, now_ms).await {
                 Ok(outcome) => tracing::debug!(?outcome, "session summary pass finished"),

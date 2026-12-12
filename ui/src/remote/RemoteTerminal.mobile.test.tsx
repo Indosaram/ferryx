@@ -653,7 +653,7 @@ describe("mobile terminal input lifecycle", () => {
 
   it("never puts cols/rows in socket URL and never sends resize or remoteResize when followHostSize is true", () => {
     render(<RemoteTerminal sessionId="a" token="token-a" followHostSize={true} />);
-    expect(Socket.latest.url).toMatch(/\/api\/v1\/terminal\/a\?token=token-a&render=grid$/);
+    expect(Socket.latest.url).toMatch(/\/api\/v1\/terminal\/a\?token=token-a&render=grid&inputAck=1$/);
     expect(Socket.latest.url).not.toContain("cols=");
     expect(Socket.latest.url).not.toContain("rows=");
 

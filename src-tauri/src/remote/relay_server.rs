@@ -3605,7 +3605,9 @@ pub const E2E_ONLY_ROUTES: &[(&str, &[&str])] = &[
     ("POST", &["worktrees", "push"]),
     ("POST", &["github", "pr", "create"]),
     ("POST", &["github", "pr", "merge"]),
+    ("POST", &["approvals", "issue"]),
     ("POST", &["worktrees", "land"]),
+    ("GET", &["agent-accounts"]),
     ("POST", &["agent-accounts", "toggle"]),
     ("POST", &["web-login", "ticket"]),
     ("GET", &["__ferryx", "web"]),
@@ -6382,7 +6384,7 @@ mod tests {
 
     #[test]
     fn test_e2e_only_routes_denied_on_plaintext_relay() {
-        assert_eq!(E2E_ONLY_ROUTES.len(), 22);
+        assert_eq!(E2E_ONLY_ROUTES.len(), 24);
         test_agent_history_search_denied_on_plaintext_relay();
         for &(method, parts) in E2E_ONLY_ROUTES {
             let method = Method::from_bytes(method.as_bytes()).unwrap();

@@ -21,6 +21,7 @@ import {
   type GitWriteOutcome,
   type GitWriteReceipt,
   type LandResult,
+  type WriteAction,
   type WriteConfirmation,
 } from "../components/GitLandingConfirmModal";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "../components/ui/sheet";
@@ -37,6 +38,68 @@ export const REMOTE_GIT_WRITE_PATH: Record<GitLandingAction, string> = {
   prCreate: "/api/v1/github/pr/create",
   prMergeSquash: "/api/v1/github/pr/merge",
 };
+
+/** Records the owner's approval of one exact confirmation digest and answers its receipt id. */
+export const APPROVAL_ISSUE_PATH = "/api/v1/approvals/issue";
+/** The approval could not be obtained; nothing was written, so the person may simply retry. */
+export const APPROVAL_ISSUE_FAILED = "APPROVAL_ISSUE_FAILED";
+
+export interface ApprovalIssueRequest {
+  /** The write the approval covers (`land`, `prCreate`, `prMergeSquash`). */
+  readonly op: WriteAction;
+  /** The confirmation digest the person saw; the receipt approves exactly this digest. */
+  readonly targetDigest: string;
+  readonly worktreePath: string;
+}
+
+/**
+ * `POST /api/v1/approvals/issue` reply (`ApprovalIssueResponse` in `remote/server.rs`). The host
+ * echoes `op` in its own wire spelling (`land`, `pr_create`, `pr_merge`); it accepts the
+ * confirmation's spelling (`prCreate`, `prMergeSquash`) on the request.
+ */
+export interface ApprovalIssueResponse {
+  readonly receiptId: string;
+  readonly op: "land" | "pr_create" | "pr_merge";
+  readonly targetDigest: string;
+  readonly expiresAtMs: number;
+}
+
+/**
+ * Asks the computer for an approval receipt over the paired channel. Every failure is a plain
+ * refusal (never an unknown outcome): no write has been sent yet.
+ */
+export async function issueRemoteApproval(baseUrl: string, token: string, request: ApprovalIssueRequest): Promise<string> {
+  if (!relayE2EFor(baseUrl)) {
+    throw structured(E2E_CHANNEL_REQUIRED, "Approvals are only requested over the paired end-to-end channel.");
+  }
+  let response: Response;
+  try {
+    response = await remoteFetchE2E(baseUrl, APPROVAL_ISSUE_PATH, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ op: request.op, targetDigest: request.targetDigest, worktreePath: request.worktreePath }),
+    });
+  } catch {
+    throw structured(APPROVAL_ISSUE_FAILED, "The approval could not be requested. Nothing was written; try again.");
+  }
+  let data: unknown = null;
+  try {
+    data = await response.json();
+  } catch {
+    data = null;
+  }
+  if (!response.ok) {
+    const refusal = errorFromBody(data, response.status);
+    throw refusal.code === OPERATION_OUTCOME_UNKNOWN
+      ? structured(APPROVAL_ISSUE_FAILED, "The approval reply was lost. Nothing was written; try again.")
+      : refusal;
+  }
+  const receiptId = (data as Partial<Record<keyof ApprovalIssueResponse, unknown>> | null)?.receiptId;
+  if (typeof receiptId !== "string" || receiptId === "") {
+    throw structured(APPROVAL_ISSUE_FAILED, "The computer answered without an approval receipt.");
+  }
+  return receiptId;
+}
 
 export interface RemoteGitWriteInput {
   readonly action: GitLandingAction;
@@ -154,6 +217,11 @@ export interface RemoteGitConfirmSheetProps {
   prNumber?: number | null;
   /** The owner approval of this exact confirmation that a phone PR write, merge or Land needs. */
   approvalReceiptId?: string | null;
+  /**
+   * The worktree's checkout path as the computer listed it. With it and no preset receipt, each
+   * PR write, merge or Land first asks the computer for an approval of its confirmation digest.
+   */
+  worktreePath?: string | null;
   /** Re-reads HEAD and branch on the computer. */
   refreshGitState: () => Promise<GitHeadState>;
   onClose: () => void;
@@ -174,6 +242,7 @@ export function RemoteGitConfirmSheet({
   commitMessage = "",
   prNumber: initialPrNumber = null,
   approvalReceiptId = null,
+  worktreePath = null,
   refreshGitState,
   onClose,
   onCompleted,
@@ -231,8 +300,17 @@ export function RemoteGitConfirmSheet({
     const branch = head.branch;
     if (blocker || !canSubmit || !branch) return;
     void submit(
-      (id) =>
-        sendRemoteGitWrite(baseUrl, token, {
+      async (id) => {
+        const receiptId =
+          approvalReceiptId ??
+          (isWriteAction(action) && worktreePath && confirmation
+            ? await issueRemoteApproval(baseUrl, token, {
+                op: action,
+                targetDigest: confirmation.confirmationDigest,
+                worktreePath,
+              })
+            : null);
+        return sendRemoteGitWrite(baseUrl, token, {
           action,
           workspaceId,
           slug,
@@ -242,8 +320,9 @@ export function RemoteGitConfirmSheet({
           title,
           body,
           confirmation,
-          approvalReceiptId,
-        }),
+          approvalReceiptId: receiptId,
+        });
+      },
       refresh,
     ).then((outcome) => {
       if (outcome) onCompleted?.(outcome);

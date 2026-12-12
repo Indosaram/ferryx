@@ -1,18 +1,23 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { X } from "lucide-react";
+import { X, Ellipsis } from "lucide-react";
 
 import { cn } from "../../lib/cn";
 import { floatingSurface } from "../../lib/surface";
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import type { PanelEvent, PanelSnapshot } from "../../lib/supervisorPanel/contract";
 import { desktopPanelActions } from "../../lib/supervisorPanel/desktopActions";
+import { desktopSessionTriagePort } from "../../lib/supervisorPanel/desktopTriagePort";
+import { useSessionTriage, type SessionTriagePort } from "../../lib/supervisorPanel/usePanelAttention";
 import { selectUnifiedInboxItems, type UnifiedAttentionKind, type UnifiedInboxItem } from "../../lib/attentionProjection";
 import { isEpisodeOptimisticallyAcked, recordOptimisticAck, refreshSessionStatusStore, useSessionStatusSnapshot } from "../../lib/sessionStatusStore";
 import { formatAttentionTime } from "../../features/ferryx/attention/attentionModel";
 import { IconButton } from "../ui/IconButton";
 import { useModalDialog } from "../useModalDialog";
 import { LiveDecision } from "../supervisorPanel/LiveDecision";
+import { OverflowMenu } from "../supervisorPanel/controls";
+import { useDesktopSecretRequest } from "../supervisorPanel/DesktopSecretRequest";
+import { triageControlsFor, triageMenuItems } from "../supervisorPanel/Rows";
 
 const KIND_LABEL: Record<UnifiedAttentionKind, string> = {
   approval: "Approval",
@@ -43,6 +48,8 @@ export type InboxPopoverProps = {
   load?: () => Promise<PanelSnapshot>;
   subscribe?: (handler: (event: PanelEvent) => void) => Promise<() => void>;
   actionsFor?: (input: { openSession: (sessionRef: string) => void; onChanged: () => void }) => PanelActions;
+  /** Session Done / Snooze / Undo and inbox answers; the default is this daemon's agent control. */
+  triagePortFor?: (input: { onChanged: () => void }) => SessionTriagePort | null;
   now?: () => number;
   items?: readonly UnifiedInboxItem[];
   onFocusItem?: (item: UnifiedInboxItem) => void;
@@ -60,6 +67,7 @@ export function InboxPopover({
   load,
   subscribe,
   actionsFor = desktopPanelActions,
+  triagePortFor = desktopSessionTriagePort,
   now = Date.now,
   items: providedItems,
   onFocusItem,
@@ -140,9 +148,19 @@ export function InboxPopover({
   }, []);
 
   const actions = useMemo(() => actionsFor({ openSession: onFocusSession, onChanged: reload }), [actionsFor, onFocusSession, reload]);
+  const triagePort = useMemo(() => triagePortFor({ onChanged: reload }), [triagePortFor, reload]);
+  const triage = useSessionTriage(triagePort, snapshot.sessions);
+  const source = refreshed?.baseline === snapshot ? refreshed.next : snapshot;
+  const { apply: applyTriage } = triage;
+  const shown = useMemo(() => applyTriage(source), [applyTriage, source]);
+  const secretRequestFor = useDesktopSecretRequest(shown, triagePort);
+  const triageItemsFor = (sessionRef: string | null | undefined) => {
+    const session = sessionRef ? shown.sessions.find((candidate) => candidate.sessionRef === sessionRef) : undefined;
+    return session ? triageMenuItems(triageControlsFor(triage, session)) : [];
+  };
 
   const occurrence = (item: UnifiedInboxItem) => JSON.stringify([item.key, item.promptId ?? item.episodeId]);
-  const items = (providedItems ?? selectUnifiedInboxItems({ snapshot: refreshed?.baseline === snapshot ? refreshed.next : snapshot, nowMs: tick }))
+  const items = (providedItems ?? selectUnifiedInboxItems({ snapshot: shown, nowMs: tick }))
     .filter((item) => !dismissed.has(occurrence(item))
       && !isEpisodeOptimisticallyAcked(item.sessionRef ?? item.key, item.promptId ? undefined : item.episodeId, item.promptId));
   const acknowledge = (item: UnifiedInboxItem) => {
@@ -247,7 +265,21 @@ export function InboxPopover({
                         >
                           <X className="size-3" />
                         </IconButton>
-                        {item.decision ? <div className="px-1 pb-1"><LiveDecision decision={item.decision} actions={actions} /></div> : null}
+                        {item.decision ? (
+                          <div className="px-1 pb-1">
+                            <LiveDecision decision={item.decision} actions={actions} renderSecretRequest={secretRequestFor(item.decision)} />
+                          </div>
+                        ) : null}
+                        {triageItemsFor(item.sessionRef).length > 0 ? (
+                          <div className="flex justify-end px-1 pb-1">
+                            <OverflowMenu
+                              label={`Triage ${item.title}`}
+                              trigger={<Ellipsis aria-hidden className="size-3.5" />}
+                              triggerClassName="min-h-6 min-w-6 rounded-md px-1"
+                              items={triageItemsFor(item.sessionRef)}
+                            />
+                          </div>
+                        ) : null}
                       </section>
                     </li>
                   ))}

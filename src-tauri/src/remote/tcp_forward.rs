@@ -77,15 +77,13 @@ pub(super) async fn ws_tcp_forward_handler(
     Query(query): Query<TcpForwardQuery>,
 ) -> Result<Response, (StatusCode, String)> {
     let expected_target = if query.preview { PREVIEW_FORWARD_TARGET } else { TCP_FORWARD_TARGET };
-    let token = match query.ticket.as_deref() {
-        Some(ticket) => super::server::consume_socket_ticket(&state, ticket, expected_target),
-        None => super::server::extract_token(&headers).or_else(|| query.token.clone()),
-    }
-    .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
-    let device = state
-        .auth_manager
-        .validate_token(&token)
-        .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
+    let device = super::server::machine_socket_device(
+        &state,
+        &headers,
+        query.ticket.as_deref(),
+        query.token.as_deref(),
+        expected_target,
+    )?;
     if device.access_scope != DeviceAccessScope::Machine
         || device.permission != DevicePermission::Control
     {

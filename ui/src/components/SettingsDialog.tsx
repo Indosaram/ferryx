@@ -22,6 +22,7 @@ import { DEFAULT_TERMINAL_SETTINGS, useTerminalSettings } from "../lib/terminalS
 import { getConfiguredAccountOrigin, getStoredAccountSessionToken } from "../remote/accountSession";
 import { AgentAccountsSection } from "./settings/AgentAccountsSection";
 import { AgentsSection } from "./settings/AgentsSection";
+import { SessionSummarySettings } from "./settings/SessionSummarySettings";
 import { AppearanceSection } from "./settings/AppearanceSection";
 import { BrowserSection } from "./settings/BrowserSection";
 import { ChatSection } from "./settings/ChatSection";
@@ -270,6 +271,7 @@ function SettingsDialogBody({ onClose, initialSection, onOpenSshProject, onOpenM
             <>
               <AgentsSection />
               <AgentAccountsSection />
+              <SessionSummarySettings />
             </>
           ) : null}
           {section === "browser" ? <BrowserSection /> : null}

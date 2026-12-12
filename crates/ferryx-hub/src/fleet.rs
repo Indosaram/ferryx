@@ -475,6 +475,29 @@ pub async fn assemble_panel(
         paused,
         setup_required: !hub_running,
         work,
+        pr_lane: None,
+    }
+}
+
+/// Copies each session's stored rolling summary (T24) onto it with
+/// [`crate::sessions::summary::apply_view`]. Opt-in: with summaries off (`enabled == false`, the
+/// default) nothing is read and every session keeps `summary_text: None`. Only a written
+/// summary row is shown; a dry-run-only row or no row leaves the session as it is. Rows are keyed
+/// by the daemon session id the summary pass ran for. A read failure is logged and leaves that
+/// session without a summary. Never calls a model.
+pub async fn apply_summaries(pool: &sqlx::SqlitePool, sessions: &mut [FleetSession], enabled: bool) {
+    if !enabled {
+        return;
+    }
+    for session in sessions.iter_mut() {
+        let backend_id = session.session_ref.backend_session_id().to_owned();
+        match crate::sessions::summary::summary_view(pool, &backend_id, None).await {
+            Ok(Some(view)) => crate::sessions::summary::apply_view(session, &view),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, session = %session.session_ref, "panel: session summary unavailable");
+            }
+        }
     }
 }
 
@@ -715,6 +738,55 @@ mod tests {
             &[host_entry("mac", vec![json!({"sessionId": "s1"})], None, false)],
             1,
         )
+    }
+
+    async fn store_summary(pool: &sqlx::SqlitePool, session_id: &str, text: &str, dry_run_at: Option<i64>) {
+        sqlx::query(
+            "INSERT INTO session_summaries(session_id, summary_text, source_message_count,
+                source_content_hash, model_id, input_tokens, output_tokens, estimated_cost_microusd,
+                updated_at_ms, dry_run_completed_at_ms)
+             VALUES (?, ?, 4, 'hash', 'openai/gpt-4o-mini', 10, 10, 5, 42, ?)",
+        )
+        .bind(session_id)
+        .bind(text)
+        .bind(dry_run_at)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn stored_summaries_reach_fleet_sessions_only_when_enabled() {
+        let pool = crate::storage::memory().await.unwrap();
+        let mut sessions = merge_sessions(
+            &HashMap::new(),
+            &[host_entry("mac", vec![json!({"sessionId": "s1"}), json!({"sessionId": "s2"})], None, false)],
+            1,
+        );
+        store_summary(&pool, "s1", "Fixing the release build", None).await;
+
+        apply_summaries(&pool, &mut sessions, false).await;
+        assert!(sessions.iter().all(|session| session.summary_text.is_none()), "off by default");
+        assert!(sessions.iter().all(|session| session.summary_updated_at_ms.is_none()));
+
+        apply_summaries(&pool, &mut sessions, true).await;
+        assert_eq!(sessions[0].summary_text.as_deref(), Some("Fixing the release build"));
+        assert_eq!(sessions[0].summary_updated_at_ms, Some(42));
+        assert_eq!(sessions[0].summary_stale, Some(false));
+        assert_eq!(sessions[1].summary_text, None, "a session without a row has no summary");
+
+        let wire = serde_json::to_value(&sessions[0]).unwrap();
+        assert_eq!(wire["summaryText"], "Fixing the release build");
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_only_row_shows_no_summary() {
+        let pool = crate::storage::memory().await.unwrap();
+        let mut sessions = one_session();
+        store_summary(&pool, "s1", "", Some(7)).await;
+        apply_summaries(&pool, &mut sessions, true).await;
+        assert_eq!(sessions[0].summary_text, None);
+        assert_eq!(sessions[0].summary_stale, None);
     }
 
     #[tokio::test]

@@ -28,6 +28,7 @@ import type { TerminalTabDisplay } from "../state/tabDisplay";
 import { SortableTab, type TabConnectionState } from "./tab-dnd/SortableTab";
 import type { TabDropEdge } from "./tab-dnd/tabDragTypes";
 import { IconButton } from "./ui/IconButton";
+import { AgentAccountLaunchDialog, accountProviderOf, type LaunchableAgent } from "./AgentAccountLaunchDialog";
 import { fileManagerActionLabel } from "./WorktreeList";
 
 type TabBarProps = {
@@ -77,7 +78,8 @@ type TabBarProps = {
   onAddMobileEmulator?: () => void;
   onOpenSettings?: () => void;
   agents?: Array<{ name: string; command: string; args: string; enabled?: boolean; available?: boolean }>;
-  onLaunchAgent?: (agent: { name: string; command: string; args: string }) => void;
+  /** `accountId` is set only by the "choose account" launch: null is the default account. */
+  onLaunchAgent?: (agent: { name: string; command: string; args: string }, accountId?: string | null) => void;
   /** Local-only: opens a new tab running `agent` with its pane in chat view. Omit to hide New Chat. */
   onNewChat?: (agent: { name: string; command: string; args: string }) => void;
   /** Local-only: splits the tab's focused pane with `agent` in chat view. Omit to hide Split Chat. */
@@ -194,6 +196,7 @@ export function TabBar({
   targetHostPlatform,
 }: TabBarProps) {
   const [renamingTabId, setRenamingTabId] = useState<string | null>(null);
+  const [accountLaunch, setAccountLaunch] = useState<LaunchableAgent | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const renameCancelledRef = useRef(false);
   const fileTabLabelById = useMemo(() => computeFileTabLabels(tabs), [tabs]);
@@ -377,6 +380,11 @@ export function TabBar({
           icon: `agent:${agent.name}`,
         });
       }
+      for (const agent of launchable) {
+        if (!accountProviderOf(agent.name)) continue;
+        const base = agent.name.charAt(0).toUpperCase() + agent.name.slice(1);
+        items.push({ kind: "item", id: `agent-account:${agent.name}`, label: `${base} with account…` });
+      }
     }
     if (onOpenSettings) {
       items.push({ kind: "separator" });
@@ -400,6 +408,7 @@ export function TabBar({
     if (onLaunchAgent) {
       for (const agent of launchable) {
         actions[`agent:${agent.name}`] = () => onLaunchAgent(agent);
+        if (accountProviderOf(agent.name)) actions[`agent-account:${agent.name}`] = () => setAccountLaunch(agent);
       }
     }
     // Fall back to opening a terminal directly if the native popup menu cannot open, so `+` never fails silently.
@@ -759,6 +768,14 @@ export function TabBar({
 
       <div className="flex-1" />
       {actions ? <div className="no-drag ml-0.5 flex shrink-0 items-center gap-0.5">{actions}</div> : null}
+      {accountLaunch && onLaunchAgent ? (
+        <AgentAccountLaunchDialog
+          agent={accountLaunch}
+          provider={accountProviderOf(accountLaunch.name) ?? "claude"}
+          onClose={() => setAccountLaunch(null)}
+          onLaunch={(agent, accountId) => onLaunchAgent(agent, accountId)}
+        />
+      ) : null}
     </div>
   );
 }

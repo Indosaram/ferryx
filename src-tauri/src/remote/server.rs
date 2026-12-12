@@ -275,7 +275,8 @@ enum RequestCredential {
 
 /// Marks a socket ticket minted from a browser session: the ticket map holds this prefix and the
 /// device id where a ticket minted from a bearer holds the bearer. No device bearer has this
-/// form, so a ticket consumer that only knows bearers refuses it as an unknown token.
+/// form; every socket consumer redeems tickets through [`socket_credential`] or
+/// [`machine_socket_device`], which resolve it to the live device it names.
 const WEB_SESSION_TICKET_PREFIX: &str = "web-session-device:";
 
 impl RequestCredential {
@@ -465,6 +466,35 @@ fn socket_credential(
             .map(RequestCredential::from_ticket_value);
     }
     RequestCredential::of(headers)
+}
+
+/// The live device authorizing a machine socket upgrade (DAG stream, exec, TCP forward, cloud
+/// socket), or the 401 such a route answers.
+///
+/// A `ticket` is redeemed exactly like [`socket_credential`] redeems one, so a ticket minted from a
+/// verified browser session (`web-session-device:<id>`) is accepted as that session's device
+/// rather than refused as an unknown bearer. Without a ticket the `Authorization` bearer, then a
+/// verified loopback browser session, then the route's legacy query `token` are tried. Whatever
+/// the credential, the device must still be live: a revoked or unknown one fails closed.
+pub(super) fn machine_socket_device(
+    state: &RemoteGatewayState,
+    headers: &HeaderMap,
+    ticket: Option<&str>,
+    legacy_token: Option<&str>,
+    target: &str,
+) -> Result<DeviceInfo, (StatusCode, String)> {
+    let credential = match ticket {
+        Some(ticket) => {
+            consume_socket_ticket(state, ticket, target).map(RequestCredential::from_ticket_value)
+        }
+        None => RequestCredential::of(headers)
+            .or_else(|| legacy_token.map(|token| RequestCredential::Bearer(token.to_owned()))),
+    }
+    .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".to_string()))?;
+    credential.device(&state.auth_manager).ok_or((
+        StatusCode::UNAUTHORIZED,
+        "Invalid or revoked token".to_string(),
+    ))
 }
 
 async fn health_check() -> Json<HealthResponse> {
@@ -3985,7 +4015,11 @@ async fn handle_terminal_socket(
             }
         }
         *recovery_state.write() = Some(status.clone());
-        if socket.send(recovery_message(status)).await.is_err() {
+        if socket
+            .send(terminal_status_message(status, input_ack))
+            .await
+            .is_err()
+        {
             return;
         }
     }
@@ -3996,7 +4030,13 @@ async fn handle_terminal_socket(
     } else {
         None
     };
-    let input_ack = pty_incarnation.is_some();
+    // An SSH session fences sequenced input on its recovery generation instead, so it keeps the
+    // client's request and advertises `inputAckV1` on every `remoteStatus`.
+    let input_ack = if is_ssh {
+        input_ack
+    } else {
+        pty_incarnation.is_some()
+    };
     if let Some(pty_incarnation) = pty_incarnation {
         if socket
             .send(local_input_status_message(&pty_incarnation))
@@ -4051,7 +4091,7 @@ async fn handle_terminal_socket(
                 status = next_recovery(&mut recovery) => {
                     let Some(status) = status else { break; };
                     *send_recovery_state.write() = Some(status.clone());
-                    if sender.send(recovery_message(status)).await.is_err() { break; }
+                    if sender.send(terminal_status_message(status, input_ack)).await.is_err() { break; }
                     continue;
                 }
                 Some(answer) = input_answer_rx.recv() => {
@@ -4139,6 +4179,24 @@ async fn handle_terminal_socket(
                                     &input_marks,
                                     &session_id_clone,
                                 );
+                            }
+                            if input_ack
+                                && can_control
+                                && matches!(ctrl, ClientControlMessage::RemoteWrite { .. })
+                            {
+                                if let Some(answer) = ssh_remote_write(
+                                    &session_backend,
+                                    &session_id_clone,
+                                    &ctrl,
+                                    &recv_recovery_state,
+                                )
+                                .await
+                                {
+                                    if input_answer_tx.send(answer).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                continue;
                             }
                             let ok = ssh_control(
                                 &session_backend,
@@ -4275,6 +4333,26 @@ fn recovery_message(status: RemoteRecoveryStatus) -> Message {
     )
 }
 
+/// The `remoteStatus` an SSH terminal socket sends for `status`: with sequenced input on, it also
+/// advertises `inputAckV1` on the incarnation [`ssh_input_incarnation`] derives from the status's
+/// generation, so a reconnect that moves the generation resets the client's input stream.
+fn terminal_status_message(status: RemoteRecoveryStatus, input_ack: bool) -> Message {
+    if !input_ack {
+        return recovery_message(status);
+    }
+    input_ack_status_message(
+        status.state,
+        status.generation.to_string(),
+        &ssh_input_incarnation(status.generation),
+    )
+}
+
+/// The input incarnation of an SSH session at `generation`. The remote PTY's own incarnation is
+/// not visible here; the recovery generation is what fences its input, so it stands in.
+fn ssh_input_incarnation(generation: u64) -> String {
+    format!("ssh:{generation}")
+}
+
 async fn next_recovery(stream: &mut Option<RecoveryStream>) -> Option<RemoteRecoveryStatus> {
     match stream {
         Some(stream) => stream.next().await,
@@ -4361,11 +4439,21 @@ fn input_error_message(code: &str) -> Message {
 /// The `remoteStatus` a local PTY socket sends a client that asked for sequenced input: connected
 /// at [`LOCAL_INPUT_GENERATION`], advertising `inputAckV1` on `pty_incarnation`.
 fn local_input_status_message(pty_incarnation: &str) -> Message {
+    input_ack_status_message(
+        crate::terminal::remote::RemoteConnectionState::Connected,
+        LOCAL_INPUT_GENERATION.to_owned(),
+        pty_incarnation,
+    )
+}
+
+/// A `remoteStatus` at `state` and `generation` advertising `inputAckV1` on `pty_incarnation`.
+fn input_ack_status_message(
+    state: crate::terminal::remote::RemoteConnectionState,
+    generation: String,
+    pty_incarnation: &str,
+) -> Message {
     let mut status = serde_json::to_value(
-        crate::remote::protocol::ServerControlMessage::RemoteStatus {
-            state: crate::terminal::remote::RemoteConnectionState::Connected,
-            generation: LOCAL_INPUT_GENERATION.to_owned(),
-        },
+        crate::remote::protocol::ServerControlMessage::RemoteStatus { state, generation },
     )
     .expect("remote status serializes");
     if let Some(fields) = status.as_object_mut() {
@@ -4438,6 +4526,114 @@ impl Drop for PendingSequencedWrite<'_> {
     }
 }
 
+/// Admits one sequenced frame against `live_incarnation` and starts its write. `Err` carries what
+/// answers a frame that must not be written now: its `inputAck` / `inputReset` / `error`, or
+/// nothing when the write could not start.
+fn admit_sequenced_write(
+    key: &super::input_ack::InputStreamKey,
+    seq: u64,
+    data: &str,
+    payload_sha256: &str,
+    live_incarnation: &str,
+) -> Result<(), Option<Message>> {
+    use super::input_ack::InputDecision;
+    let decision = {
+        let mut authority = input_ack_authority().lock();
+        let decision = authority.admit(key, seq, data.as_bytes(), payload_sha256, live_incarnation);
+        if matches!(decision, InputDecision::Admit { .. }) {
+            if let Err(error) = authority.mark_write_started(key, seq) {
+                tracing::warn!(%error, "sequenced input write could not start");
+                return Err(None);
+            }
+        }
+        decision
+    };
+    match decision {
+        InputDecision::Admit { .. } => Ok(()),
+        InputDecision::Reject(reason) => Err(Some(input_error_message(reason.as_str()))),
+        other => Err(other
+            .to_server_control(key)
+            .map(|control| server_control_message(&control))),
+    }
+}
+
+/// Runs the write of an admitted sequenced frame of `len` bytes and returns its `inputAck`, or the
+/// `inputReset` of an epoch made ambiguous by a failed, timed-out or abandoned write.
+async fn run_sequenced_write<E>(
+    key: &super::input_ack::InputStreamKey,
+    seq: u64,
+    len: usize,
+    write: impl std::future::Future<Output = Result<(), E>>,
+) -> Option<Message> {
+    let pending = PendingSequencedWrite {
+        key,
+        seq,
+        settled: false,
+    };
+    let written = tokio::time::timeout(SEQUENCED_INPUT_WRITE_TIMEOUT, write).await;
+    let written = matches!(written, Ok(Ok(()))).then_some(len);
+    pending
+        .settle(written)
+        .map(|control| server_control_message(&control))
+}
+
+/// Writes one `remoteWrite` that arrived on an SSH terminal socket with sequenced input on and
+/// returns the frame answering it.
+///
+/// A frame without `input_seq` takes the unchanged generation-fenced path ([`ssh_control`]) and is
+/// answered with nothing. A sequenced frame is admitted by [`input_ack_authority`] against the
+/// incarnation of the session's current recovery generation, written with the generation the client
+/// chose (the runtime still fences it atomically), and committed or made ambiguous exactly like a
+/// local PTY's.
+async fn ssh_remote_write(
+    backend: &Arc<dyn RemoteSessionBackend>,
+    session_id: &str,
+    control: &ClientControlMessage,
+    recovery_state: &parking_lot::RwLock<Option<RemoteRecoveryStatus>>,
+) -> Option<Message> {
+    use super::input_ack::RemoteWriteRoute;
+    let (generation, data, key, seq, payload_sha256) =
+        match super::input_ack::route_remote_write(control, session_id)? {
+            Err(reason) => return Some(input_error_message(reason.as_str())),
+            Ok(RemoteWriteRoute::Legacy { .. }) => {
+                ssh_control(backend, session_id, control, true).await;
+                return None;
+            }
+            Ok(RemoteWriteRoute::Sequenced {
+                generation,
+                data,
+                key,
+                seq,
+                payload_sha256,
+            }) => (generation, data, key, seq, payload_sha256),
+        };
+    let Ok(generation) = generation.parse::<u64>() else {
+        return Some(input_error_message("STALE_GENERATION"));
+    };
+    let Some(live_generation) = recovery_state.read().as_ref().map(|status| status.generation)
+    else {
+        return Some(input_error_message("SESSION_NOT_FOUND"));
+    };
+    let live_incarnation = ssh_input_incarnation(live_generation);
+    // A stream on an older incarnation is answered by admission with its `inputReset`; a frame on
+    // the live incarnation must also carry the live generation, or it is refused unadmitted.
+    if key.pty_incarnation == live_incarnation && generation != live_generation {
+        return Some(input_error_message("STALE_GENERATION"));
+    }
+    if let Err(answer) =
+        admit_sequenced_write(&key, seq, data, payload_sha256, &live_incarnation)
+    {
+        return answer;
+    }
+    run_sequenced_write(
+        &key,
+        seq,
+        data.len(),
+        backend.write_generation(session_id, generation, data.as_bytes()),
+    )
+    .await
+}
+
 /// Writes one `remoteWrite` that arrived on a local PTY socket with sequenced input on and returns
 /// the frame answering it.
 ///
@@ -4450,7 +4646,7 @@ async fn local_remote_write(
     session_id: &str,
     control: &ClientControlMessage,
 ) -> Option<Message> {
-    use super::input_ack::{InputDecision, RemoteWriteRoute};
+    use super::input_ack::RemoteWriteRoute;
     let (data, sequenced) = match super::input_ack::route_remote_write(control, session_id)? {
         Err(reason) => return Some(input_error_message(reason.as_str())),
         Ok(RemoteWriteRoute::Legacy { generation, data }) => {
@@ -4472,28 +4668,12 @@ async fn local_remote_write(
             let Some(live_incarnation) = live_pty_incarnation(state, session_id) else {
                 return Some(input_error_message("SESSION_NOT_FOUND"));
             };
-            let decision = {
-                let mut authority = input_ack_authority().lock();
-                let decision = authority.admit(
-                    &key,
-                    seq,
-                    data.as_bytes(),
-                    payload_sha256,
-                    &live_incarnation,
-                );
-                if matches!(decision, InputDecision::Admit { .. }) {
-                    if let Err(error) = authority.mark_write_started(&key, seq) {
-                        tracing::warn!(%error, "sequenced input write could not start");
-                        return None;
-                    }
-                }
-                decision
-            };
-            match decision {
-                InputDecision::Admit { .. } => (data, Some((key, seq))),
-                InputDecision::Reject(reason) => return Some(input_error_message(reason.as_str())),
-                other => return other.to_server_control(&key).map(|c| server_control_message(&c)),
+            if let Err(answer) =
+                admit_sequenced_write(&key, seq, data, payload_sha256, &live_incarnation)
+            {
+                return answer;
             }
+            (data, Some((key, seq)))
         }
     };
     agent_control_service::note_raw_write(&state.agent_events, session_id);
@@ -4507,20 +4687,13 @@ async fn local_remote_write(
             None
         }
         Some((key, seq)) => {
-            let pending = PendingSequencedWrite {
+            run_sequenced_write(
                 key,
-                seq: *seq,
-                settled: false,
-            };
-            let written = tokio::time::timeout(
-                SEQUENCED_INPUT_WRITE_TIMEOUT,
+                *seq,
+                data.len(),
                 state.session_backend.write_input(session_id, data.as_bytes()),
             )
-            .await;
-            let written = matches!(written, Ok(Ok(()))).then_some(data.len());
-            pending
-                .settle(written)
-                .map(|control| server_control_message(&control))
+            .await
         }
     };
     // A chat submit right behind these keys waits for the pane to read them.
@@ -4727,7 +4900,9 @@ async fn handle_terminal_grid_socket(
     let mut status_task = std::pin::pin!(async move {
         while let Some(status) = next_recovery(&mut recovery).await {
             *status_recovery_state.write() = Some(status.clone());
-            if !send_bounded_grid_message(&status_tx, recovery_message(status)).await {
+            if !send_bounded_grid_message(&status_tx, terminal_status_message(status, input_ack))
+                .await
+            {
                 break;
             }
         }
@@ -5026,6 +5201,24 @@ async fn handle_terminal_grid_socket(
                                     &input_marks,
                                     &session_id_clone,
                                 );
+                            }
+                            if input_ack
+                                && can_control
+                                && matches!(ctrl, ClientControlMessage::RemoteWrite { .. })
+                            {
+                                if let Some(answer) = ssh_remote_write(
+                                    &session_backend,
+                                    &session_id_clone,
+                                    &ctrl,
+                                    &recv_recovery_state,
+                                )
+                                .await
+                                {
+                                    if !send_bounded_grid_message(&recv_tx, answer).await {
+                                        break;
+                                    }
+                                }
+                                continue;
                             }
                             let ok = ssh_control(
                                 &session_backend,
@@ -12531,14 +12724,147 @@ async fn worktree_push_route(
     }
 }
 
-/// The owner-approval ledger a phone create, merge or Land is checked against. `CompanionState`
-/// has no owner-approval record yet and nothing on this host issues one, so no receipt id can
-/// match: every phone protected write is refused with `APPROVAL_RECEIPT_INVALID`, never approved.
-struct CompanionApprovalLedger;
+/// The owner-approval ledger a phone create, merge or Land is checked against: the persisted
+/// receipts `POST /api/v1/approvals/issue` minted. It approves only an unexpired receipt issued to
+/// this caller's device for this route's op and exactly the confirmation's digest, and consumes the
+/// receipt on presentation, so a missing, forged, expired, replayed or mismatched receipt is
+/// refused with `APPROVAL_RECEIPT_INVALID`. A ledger that cannot be read refuses too.
+struct CompanionApprovalLedger {
+    store: Arc<super::approval_receipts::ApprovalReceiptStore>,
+    device_id: String,
+    op: super::approval_receipts::ApprovalOp,
+}
 
 impl crate::ipc::github_pr_write::ApprovalLedger for CompanionApprovalLedger {
-    fn approves(&self, _approval_receipt_id: &str, _confirmation_digest: &str) -> bool {
-        false
+    /// Runs on the write's blocking worker (`run_blocking`), so the ledger's disk I/O is allowed.
+    fn approves(&self, approval_receipt_id: &str, confirmation_digest: &str) -> bool {
+        match self.store.consume(
+            approval_receipt_id,
+            &self.device_id,
+            self.op,
+            confirmation_digest,
+            unix_now_ms(),
+        ) {
+            Ok(approved) => approved,
+            Err(error) => {
+                tracing::warn!(%error, "approval ledger unavailable; refusing the write");
+                false
+            }
+        }
+    }
+}
+
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// The approval receipt ledger of this gateway: beside its auth store when it has one, else in
+/// the Ferryx data directory. Opening it touches no file.
+fn approval_receipt_store(
+    state: &RemoteGatewayState,
+) -> Result<Arc<super::approval_receipts::ApprovalReceiptStore>, Response> {
+    let dir = match &state.identity_dir {
+        Some(dir) => dir.clone(),
+        None => ferryx_data_dir()?,
+    };
+    Ok(Arc::new(super::approval_receipts::ApprovalReceiptStore::new(
+        dir.join(super::approval_receipts::APPROVAL_RECEIPTS_FILE),
+    )))
+}
+
+/// The ledger one phone write route checks its caller's receipt against.
+fn phone_approvals(
+    state: &RemoteGatewayState,
+    device: DeviceInfo,
+    op: super::approval_receipts::ApprovalOp,
+) -> Result<Arc<dyn crate::ipc::github_pr_write::ApprovalLedger>, Response> {
+    Ok(Arc::new(CompanionApprovalLedger {
+        store: approval_receipt_store(state)?,
+        device_id: device.id,
+        op,
+    }))
+}
+
+/// `POST /api/v1/approvals/issue` body: the write the owner approved on this device.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ApprovalIssueBody {
+    op: super::approval_receipts::ApprovalOp,
+    /// The approved confirmation's `confirmationDigest`.
+    target_digest: String,
+    /// An opaque label of the target the phone showed; recorded for audit, never resolved.
+    #[serde(default)]
+    worktree_path: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ApprovalIssueResponse {
+    receipt_id: String,
+    op: super::approval_receipts::ApprovalOp,
+    target_digest: String,
+    expires_at_ms: u64,
+}
+
+/// `POST /api/v1/approvals/issue`: mints a single-use, short-lived approval receipt bound to the
+/// calling device, the write and its confirmation digest. A browser session authenticates by its
+/// cookie, and the gateway middleware requires its CSRF value for this write; a view-only device
+/// cannot approve anything.
+async fn approval_issue_route(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    body: Result<Json<ApprovalIssueBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    use super::approval_receipts::ApprovalReceiptError;
+    let device = match authenticate_bearer_or_cookie(&state, &headers) {
+        Ok(device) => device,
+        Err((status, _)) => return machine_error(status, "UNAUTHORIZED"),
+    };
+    if device.permission != DevicePermission::Control {
+        return machine_error(StatusCode::FORBIDDEN, "PERMISSION_DENIED");
+    }
+    let Ok(Json(request)) = body else {
+        return machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST");
+    };
+    let store = match approval_receipt_store(&state) {
+        Ok(store) => store,
+        Err(response) => return response,
+    };
+    let issued = crate::ipc::run_blocking(move || {
+        Ok(store.issue(
+            &device.id,
+            request.op,
+            &request.target_digest,
+            request.worktree_path,
+            unix_now_ms(),
+        ))
+    })
+    .await;
+    match issued {
+        Ok(Ok(receipt)) => (
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(ApprovalIssueResponse {
+                receipt_id: receipt.receipt_id,
+                op: receipt.op,
+                target_digest: receipt.target_digest,
+                expires_at_ms: receipt.expires_at_ms,
+            }),
+        )
+            .into_response(),
+        Ok(Err(ApprovalReceiptError::Invalid(_))) => {
+            machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST")
+        }
+        Ok(Err(ApprovalReceiptError::Full)) => {
+            machine_error(StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED")
+        }
+        Ok(Err(error)) => {
+            tracing::error!(%error, "approval receipt could not be recorded");
+            machine_error(StatusCode::SERVICE_UNAVAILABLE, "MACHINE_SERVICE_UNAVAILABLE")
+        }
+        Err(error) => ipc_refusal(error),
     }
 }
 
@@ -12576,11 +12902,16 @@ async fn worktree_land_route(
     headers: HeaderMap,
     body: TeamBody,
 ) -> Response {
-    if let Err(response) = machine_control_device(&state, &headers) {
-        return response;
-    }
+    let device = match machine_control_device(&state, &headers) {
+        Ok(device) => device,
+        Err(response) => return response,
+    };
     let (workspace_id, slug, request): (_, _, RemoteConfirmedWriteBody) = match worktree_write_target(body) {
         Ok(target) => target,
+        Err(response) => return response,
+    };
+    let approvals = match phone_approvals(&state, device, super::approval_receipts::ApprovalOp::Land) {
+        Ok(approvals) => approvals,
         Err(response) => return response,
     };
     let store = match companion_store().await {
@@ -12590,7 +12921,7 @@ async fn worktree_land_route(
     match crate::ipc::github_pr_write::worktree_land_for_remote(
         state.workspace_registry.clone(),
         store,
-        Arc::new(CompanionApprovalLedger),
+        approvals,
         phone_origin(request.approval_receipt_id),
         workspace_id,
         slug,
@@ -12609,11 +12940,16 @@ async fn github_pr_create_route(
     headers: HeaderMap,
     body: TeamBody,
 ) -> Response {
-    if let Err(response) = machine_control_device(&state, &headers) {
-        return response;
-    }
+    let device = match machine_control_device(&state, &headers) {
+        Ok(device) => device,
+        Err(response) => return response,
+    };
     let (workspace_id, slug, request): (_, _, RemotePrCreateBody) = match worktree_write_target(body) {
         Ok(target) => target,
+        Err(response) => return response,
+    };
+    let approvals = match phone_approvals(&state, device, super::approval_receipts::ApprovalOp::PrCreate) {
+        Ok(approvals) => approvals,
         Err(response) => return response,
     };
     let store = match companion_store().await {
@@ -12629,7 +12965,7 @@ async fn github_pr_create_route(
     match crate::ipc::github_pr_write::github_pr_create_for_remote(
         state.workspace_registry.clone(),
         store,
-        Arc::new(CompanionApprovalLedger),
+        approvals,
         origin,
         workspace_id,
         slug,
@@ -12648,11 +12984,16 @@ async fn github_pr_merge_route(
     headers: HeaderMap,
     body: TeamBody,
 ) -> Response {
-    if let Err(response) = machine_control_device(&state, &headers) {
-        return response;
-    }
+    let device = match machine_control_device(&state, &headers) {
+        Ok(device) => device,
+        Err(response) => return response,
+    };
     let (workspace_id, slug, request): (_, _, RemoteConfirmedWriteBody) = match worktree_write_target(body) {
         Ok(target) => target,
+        Err(response) => return response,
+    };
+    let approvals = match phone_approvals(&state, device, super::approval_receipts::ApprovalOp::PrMerge) {
+        Ok(approvals) => approvals,
         Err(response) => return response,
     };
     let store = match companion_store().await {
@@ -12662,7 +13003,7 @@ async fn github_pr_merge_route(
     match crate::ipc::github_pr_write::github_pr_merge_for_remote(
         state.workspace_registry.clone(),
         store,
-        Arc::new(CompanionApprovalLedger),
+        approvals,
         phone_origin(request.approval_receipt_id),
         workspace_id,
         slug,
@@ -12680,6 +13021,27 @@ async fn github_pr_merge_route(
 struct AccountToggleBody {
     account_id: String,
     enabled: bool,
+}
+
+/// `GET /api/v1/agent-accounts`: this host's account profiles and owner chains, the same view the
+/// desktop lists (`cmd_agent_accounts_list`). Profiles name accounts by opaque id and label only;
+/// no credential or home path leaves the host. Any paired device may read it.
+async fn agent_accounts_list_route(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err((status, _)) = authenticate_bearer_or_cookie(&state, &headers) {
+        return machine_error(status, "UNAUTHORIZED");
+    }
+    let listed = crate::ipc::run_blocking(|| {
+        let file = crate::agent_accounts::AgentAccountStore::from_env()?.load()?;
+        Ok(crate::ipc::agent_accounts::accounts_view(file, crate::agent_accounts::now_ms()))
+    })
+    .await;
+    match listed {
+        Ok(view) => ([(header::CACHE_CONTROL, "no-store")], Json(view)).into_response(),
+        Err(error) => ipc_refusal(error),
+    }
 }
 
 /// `POST /api/v1/agent-accounts/toggle`: enables or disables one account profile on this host.
@@ -13331,6 +13693,11 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             "/api/v1/github/pr/merge",
             post(github_pr_merge_route).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
         )
+        .route(
+            "/api/v1/approvals/issue",
+            post(approval_issue_route).layer(axum::extract::DefaultBodyLimit::max(4 * 1024)),
+        )
+        .route("/api/v1/agent-accounts", get(agent_accounts_list_route))
         .route(
             "/api/v1/agent-accounts/toggle",
             post(agent_account_toggle_route).layer(axum::extract::DefaultBodyLimit::max(4 * 1024)),
@@ -18896,6 +19263,286 @@ mod tests {
             reqwest::StatusCode::UNAUTHORIZED,
             "a revoked device's cookie is refused"
         );
+
+        server.abort();
+    }
+
+    fn merge_confirmation() -> crate::ipc::github_pr_write::WriteConfirmation {
+        let mut confirmation = crate::ipc::github_pr_write::WriteConfirmation {
+            repo_id: "ws1/ws1/feat".into(),
+            head_branch: "ferryx/ws1/feat".into(),
+            base_branch: "main".into(),
+            expected_head_sha: "0123456789abcdef0123456789abcdef01234567".into(),
+            action: crate::ipc::github_pr_write::WriteAction::PrMergeSquash,
+            request_id: "req-1".into(),
+            pr_number: Some(12),
+            confirmation_digest: String::new(),
+        };
+        confirmation.confirmation_digest = confirmation.canonical_digest();
+        confirmation
+    }
+
+    /// Checks one phone merge against the gateway's approval ledger, as `github_pr_merge_route`
+    /// does, and answers the HTTP status a refusal would carry.
+    fn phone_merge_status(
+        state: &RemoteGatewayState,
+        device: &DeviceInfo,
+        op: super::super::approval_receipts::ApprovalOp,
+        receipt_id: &str,
+    ) -> StatusCode {
+        let approvals = phone_approvals(state, device.clone(), op).ok().expect("approval ledger");
+        match crate::ipc::github_pr_write::authorize_write(
+            &crate::ipc::github_pr_write::CallerOrigin::PhoneE2e {
+                approval_receipt_id: receipt_id.into(),
+            },
+            Some(approvals.as_ref()),
+            &merge_confirmation(),
+            crate::ipc::github_pr_write::WriteAction::PrMergeSquash,
+            "ws1/ws1/feat",
+        ) {
+            Ok(()) => StatusCode::OK,
+            Err(error) => {
+                assert_eq!(
+                    error.code,
+                    crate::ipc::IpcErrorCode::Custom(
+                        crate::ipc::github_pr_write::APPROVAL_RECEIPT_INVALID.into()
+                    )
+                );
+                ipc_refusal(error).status()
+            }
+        }
+    }
+
+    /// IS-19: a phone protected write needs a receipt from `POST /api/v1/approvals/issue` bound to
+    /// its device, op and confirmation digest; a missing, forged, replayed or mismatched receipt is
+    /// a 403 `APPROVAL_RECEIPT_INVALID`.
+    #[tokio::test]
+    async fn approval_receipts_are_issued_bound_and_single_use() {
+        use super::super::approval_receipts::ApprovalOp;
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(RemoteGatewayState::new_with_paths(
+            Arc::new(TerminalService::default()),
+            WorkspaceRegistry::new(),
+            Some(dir.path().join("remote-config.json")),
+            Some(dir.path().join("remote-auth.json")),
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = create_remote_router(Arc::clone(&state));
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let pin = state.auth_manager.create_pairing_code(DevicePermission::Control);
+        let (token, device) = state.auth_manager.exchange_pairing_code(&pin, "Phone").unwrap();
+        let pin = state.auth_manager.create_pairing_code(DevicePermission::Control);
+        let (_, other_device) = state.auth_manager.exchange_pairing_code(&pin, "Other").unwrap();
+        let digest = merge_confirmation().confirmation_digest;
+
+        // No receipt and a forged one are refused before anything is issued.
+        for receipt in ["", "forged-receipt"] {
+            assert_eq!(
+                phone_merge_status(&state, &device, ApprovalOp::PrMerge, receipt),
+                StatusCode::FORBIDDEN
+            );
+        }
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let issue = |bearer: Option<&str>, op: &str, target: &str| {
+            let request = client
+                .post(format!("http://{addr}/api/v1/approvals/issue"))
+                .json(&serde_json::json!({ "op": op, "targetDigest": target, "worktreePath": "ws1/feat" }));
+            let request = match bearer {
+                Some(bearer) => request.header("Authorization", format!("Bearer {bearer}")),
+                None => request,
+            };
+            request.send()
+        };
+        assert_eq!(
+            issue(None, "pr_merge", &digest).await.unwrap().status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            issue(Some(token.as_str()), "pr_merge", "not-a-digest").await.unwrap().status(),
+            reqwest::StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            issue(Some(token.as_str()), "commit", &digest).await.unwrap().status(),
+            reqwest::StatusCode::BAD_REQUEST
+        );
+        let receipt = |response: reqwest::Response| async move {
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            let body: serde_json::Value = response.json().await.unwrap();
+            assert!(body["expiresAtMs"].as_u64().is_some_and(|at| at > 0));
+            assert_eq!(body["op"], "pr_merge");
+            body["receiptId"].as_str().expect("receipt id").to_owned()
+        };
+
+        // A fresh receipt approves its write once; the replay fails closed.
+        let issued = receipt(issue(Some(token.as_str()), "pr_merge", &digest).await.unwrap()).await;
+        assert_eq!(phone_merge_status(&state, &device, ApprovalOp::PrMerge, &issued), StatusCode::OK);
+        assert_eq!(
+            phone_merge_status(&state, &device, ApprovalOp::PrMerge, &issued),
+            StatusCode::FORBIDDEN
+        );
+
+        // The confirmation's own action name is accepted as the op.
+        let aliased = receipt(issue(Some(token.as_str()), "prMergeSquash", &digest).await.unwrap()).await;
+        assert_eq!(phone_merge_status(&state, &device, ApprovalOp::PrMerge, &aliased), StatusCode::OK);
+
+        // Another device, another op or another digest never redeems the receipt.
+        let stolen = receipt(issue(Some(token.as_str()), "pr_merge", &digest).await.unwrap()).await;
+        assert_eq!(
+            phone_merge_status(&state, &other_device, ApprovalOp::PrMerge, &stolen),
+            StatusCode::FORBIDDEN
+        );
+        let wrong_op = receipt(issue(Some(token.as_str()), "pr_merge", &digest).await.unwrap()).await;
+        assert_eq!(
+            phone_merge_status(&state, &device, ApprovalOp::Land, &wrong_op),
+            StatusCode::FORBIDDEN
+        );
+        let other_digest = "f".repeat(64);
+        let wrong_digest = receipt(issue(Some(token.as_str()), "pr_merge", &other_digest).await.unwrap()).await;
+        assert_eq!(
+            phone_merge_status(&state, &device, ApprovalOp::PrMerge, &wrong_digest),
+            StatusCode::FORBIDDEN
+        );
+
+        server.abort();
+    }
+
+    /// IS-21: a browser session (cookie + CSRF) mints a socket ticket that every machine socket
+    /// route redeems as the session's live device, exactly once, and an approval receipt with the
+    /// same credentials; a revoked device's ticket fails closed.
+    #[tokio::test]
+    async fn web_session_socket_tickets_redeem_on_machine_sockets_as_the_live_device() {
+        use crate::remote::web_login::{
+            session_cookie_name, web_login_hmac_path, SystemWebLoginClock, WebLoginService,
+            CSRF_HEADER, WEB_EXCHANGE_PATH,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        WEB_LOGIN_SERVICE.get_or_init(|| {
+            Arc::new(
+                WebLoginService::load_or_create(
+                    web_login_hmac_path(dir.path()),
+                    Arc::new(SystemWebLoginClock),
+                )
+                .expect("web login key"),
+            )
+        });
+        let service = shared_web_login_service().expect("the gateway's web login service");
+        let state = Arc::new(RemoteGatewayState::new_with_paths(
+            Arc::new(TerminalService::default()),
+            WorkspaceRegistry::new(),
+            Some(dir.path().join("remote-config.json")),
+            Some(dir.path().join("remote-auth.json")),
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        state.config.write().port = addr.port();
+        let router = create_remote_router(Arc::clone(&state));
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let pin = state.auth_manager.create_pairing_code(DevicePermission::Control);
+        let (_token, device) = state.auth_manager.exchange_pairing_code(&pin, "Browser").unwrap();
+        let minted = service.mint_ticket(&device.id, addr.port()).unwrap();
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let exchanged = client
+            .post(format!("{base}{WEB_EXCHANGE_PATH}"))
+            .header(reqwest::header::ORIGIN, &base)
+            .json(&serde_json::json!({ "ticket": minted.ticket }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(exchanged.status(), reqwest::StatusCode::OK);
+        let session_prefix = format!("{}=", session_cookie_name(addr.port()));
+        let cookie = exchanged
+            .headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .find(|value| value.starts_with(&session_prefix))
+            .expect("port-named session cookie")
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let session: serde_json::Value = exchanged.json().await.unwrap();
+        let csrf = session["csrfToken"].as_str().expect("csrf token").to_owned();
+
+        let post = |path: &str, body: serde_json::Value, with_csrf: bool| {
+            let request = client
+                .post(format!("{base}{path}"))
+                .header(reqwest::header::COOKIE, &cookie)
+                .header(reqwest::header::ORIGIN, &base)
+                .json(&body);
+            let request = if with_csrf { request.header(CSRF_HEADER, &csrf) } else { request };
+            request.send()
+        };
+        let socket_ticket = |target: &'static str| {
+            let ticket = post("/api/v1/socket-ticket", serde_json::json!({ "target": target }), true);
+            async move {
+                let response = ticket.await.unwrap();
+                assert_eq!(response.status(), reqwest::StatusCode::OK);
+                let body: serde_json::Value = response.json().await.unwrap();
+                body["ticket"].as_str().expect("socket ticket").to_owned()
+            }
+        };
+
+        // An approval receipt needs the session's CSRF value like any other cookie write.
+        let digest = "a".repeat(64);
+        let approval = serde_json::json!({ "op": "land", "targetDigest": digest });
+        assert_eq!(
+            post("/api/v1/approvals/issue", approval.clone(), false).await.unwrap().status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            post("/api/v1/approvals/issue", approval, true).await.unwrap().status(),
+            reqwest::StatusCode::OK
+        );
+
+        for target in [
+            crate::remote::dag_api::DAG_SOCKET_TARGET,
+            crate::remote::exec_api::EXEC_SOCKET_TARGET,
+            crate::remote::tcp_forward::TCP_FORWARD_TARGET,
+            crate::remote::cloud_socket::SOCKET_FORWARD_TARGET,
+        ] {
+            let ticket = socket_ticket(target).await;
+            let redeemed = machine_socket_device(&state, &HeaderMap::new(), Some(ticket.as_str()), None, target)
+                .expect("a browser-session ticket redeems as its live device");
+            assert_eq!(redeemed.id, device.id, "{target}");
+            let replayed = machine_socket_device(&state, &HeaderMap::new(), Some(ticket.as_str()), None, target)
+                .unwrap_err();
+            assert_eq!(replayed.0, StatusCode::UNAUTHORIZED, "{target} ticket replay");
+        }
+
+        let pending = socket_ticket(crate::remote::dag_api::DAG_SOCKET_TARGET).await;
+        state.auth_manager.revoke_device(&device.id).unwrap();
+        let revoked = machine_socket_device(
+            &state,
+            &HeaderMap::new(),
+            Some(pending.as_str()),
+            None,
+            crate::remote::dag_api::DAG_SOCKET_TARGET,
+        )
+        .unwrap_err();
+        assert_eq!(revoked.0, StatusCode::UNAUTHORIZED, "a revoked device's ticket fails closed");
 
         server.abort();
     }

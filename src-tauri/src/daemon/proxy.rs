@@ -451,6 +451,7 @@ impl LegacyPeer {
                 state_source: snapshot.origin.wire_source(),
                 outcome: snapshot.outcome,
                 kind: snapshot.kind,
+                last_action: agent_states.snapshot_last_action.as_deref().map(Into::into),
             };
             let frame = crate::daemon::protocol::encode_daemon_stream_frame(&message)
                 .map_err(|error| error.to_string())?;
@@ -495,6 +496,7 @@ impl LegacyPeer {
                             state_source: report.state.origin.wire_source(),
                             outcome: report.state.outcome,
                             kind: report.state.kind,
+                            last_action: report.last_action.as_deref().map(Into::into),
                         };
                         let frame = crate::daemon::protocol::encode_daemon_stream_frame(&message)
                             .map_err(|error| error.to_string())?;
@@ -513,6 +515,7 @@ impl LegacyPeer {
                                 state_source: current.origin.wire_source(),
                                 outcome: current.outcome,
                                 kind: current.kind,
+                                last_action: agent_states.snapshot_last_action.as_deref().map(Into::into),
                             };
                             let frame = crate::daemon::protocol::encode_daemon_stream_frame(&message)
                                 .map_err(|error| error.to_string())?;
@@ -526,7 +529,10 @@ impl LegacyPeer {
                     let Some(mut line) = read.map_err(|error| error.to_string())? else { break; };
                     line.push('\n');
                     match serde_json::from_str::<DaemonStreamMessage<'_>>(line.trim()) {
-                        Ok(DaemonStreamMessage::AgentState { session_id, state, agent, provider_session, detail, is_snapshot, origin, state_source, outcome, kind }) => {
+                        Ok(DaemonStreamMessage::AgentState { session_id, state, agent, provider_session, detail, is_snapshot, origin, state_source, outcome, kind, last_action }) => {
+                            // The predecessor's frame names the newest action it holds for the
+                            // session (a snapshot included), so it is kept as the current one.
+                            agent_state_hub.note_last_action(&session_id, last_action.map(|value| value.into_owned()));
                             agent_state_hub.publish_legacy(AgentState {
                                 session_id: session_id.into_owned(), state: state.into_owned(),
                                 agent: agent.map(|value| value.into_owned()), provider_session,

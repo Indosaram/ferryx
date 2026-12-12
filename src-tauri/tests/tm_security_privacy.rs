@@ -113,7 +113,7 @@ async fn relay_status(addr: SocketAddr, method: &str, target: &str) -> u16 {
 
 #[tokio::test]
 async fn plaintext_relay_refuses_every_e2e_only_route() {
-    assert_eq!(E2E_ONLY_ROUTES.len(), 22);
+    assert_eq!(E2E_ONLY_ROUTES.len(), 24);
     for required in [("GET", &["agent-history", "search"][..]), ("GET", &["tunnel", "tcp", "preview"][..])] {
         assert!(
             E2E_ONLY_ROUTES.iter().any(|(method, parts)| *method == required.0 && *parts == required.1),

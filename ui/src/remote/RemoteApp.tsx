@@ -260,6 +260,7 @@ import {
   setAccountLastSelectedTarget,
   clearAccountLastSelectedTarget,
   logoutAccountSession,
+  allocateSession,
   createAccountConnection,
   openAccountWebSocket,
   getStoredAccountEntitlementSnapshot,
@@ -291,10 +292,7 @@ import { usePhoneNavigation } from "./home/usePhoneNavigation";
 import { edgeSwipeHostSupported, useEdgeSwipeBack } from "./home/useEdgeSwipeBack";
 import { usePhoneSupervisor } from "./home/usePhoneSupervisor";
 import { usePhonePanel, type PanelActionResult } from "./supervisorPanel/usePhonePanel";
-import { AGENT_CONTROL_API, parseMutationFailedEvent, type AgentControlRequest } from "../lib/supervisorPanel/model";
-import type { AgentControlSendResult, SessionTriagePort } from "../lib/supervisorPanel/usePanelAttention";
-import type { SupervisorHttpResponse } from "./remoteSupervisor";
-import type { UndoHandle } from "../lib/supervisorPanel/contract";
+import type { SessionTriagePort } from "../lib/supervisorPanel/usePanelAttention";
 import {
   effectivePanelState,
   NO_HUB_HOST_MESSAGE,
@@ -307,9 +305,26 @@ import {
 import { WidePanel } from "./supervisorPanel/WidePanel";
 import { supervisorLeaseCards } from "./supervisorPanel/leaseCards";
 import { WorktreesHome } from "./home/WorktreesHome";
+import { PhoneFleetView, type PhoneFleetHost } from "./home/PhoneFleetView";
+import {
+  detectPreviewRuntime,
+  MobileDevPreviewSheet,
+  type PreviewAccessScope,
+  type PreviewMachine,
+} from "./MobileDevPreviewSheet";
+import {
+  createSessionTriagePort,
+  mintPreviewSocketTicket,
+  PhoneGitActionSheet,
+  phoneAccountToggle,
+  phoneFleetInvoke,
+  usePhoneFleetAccounts,
+} from "./phoneMachineTools";
+import type { GitLandingAction } from "../components/GitLandingConfirmModal";
 import { raceNativeDirectRoute, type TunnelTransport, type TunnelWebSocket } from "./attachTunnel";
 import { getOrCreateAttachKey } from "./accountAttach";
 import {
+  allocateE2ESession,
   openRelayE2ETransport,
   registerRelayE2E,
   remoteFetchE2E,
@@ -678,45 +693,6 @@ function record(value: unknown): Record<string, unknown> | null {
 
 function optionalString(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value : null;
-}
-
-/**
- * The host's answer to one agent-control team operation. A refusal keeps the daemon's wire code
- * (`REQUEST_CONFLICT`, `UNAUTHORIZED`, ...). The team route answers a mark with the session's new
- * triage (`{ session: { sessionId, triage } }`) and no undo field, so the Undo of a Done / Snooze
- * is the daemon's own undo contract: `open` fenced on the episode and revision the mark produced.
- */
-function agentControlSendResult(request: AgentControlRequest<unknown>, res: SupervisorHttpResponse): AgentControlSendResult {
-  let data: unknown = null;
-  try {
-    data = JSON.parse(typeof res.body === "string" ? res.body : new TextDecoder().decode(res.body));
-  } catch {
-    data = null;
-  }
-  const reply = record(data);
-  if (res.status < 200 || res.status >= 300) {
-    const error = record(reply?.error);
-    return {
-      ok: false,
-      code: optionalString(error?.code) ?? `HTTP_${res.status}`,
-      message: optionalString(error?.message) ?? "",
-    };
-  }
-  if (reply && "undo" in reply) return { ok: true, undo: reply.undo as UndoHandle | null };
-  if (request.op !== "triage" || record(request.body)?.state === "open") return { ok: true };
-  const session = record(reply?.session);
-  const triage = record(session?.triage);
-  const sessionId = optionalString(session?.sessionId);
-  const expectedEpisode = optionalString(triage?.episode);
-  const expectedRevision = triage?.triageRevision;
-  if (!sessionId || !expectedEpisode || typeof expectedRevision !== "number") return { ok: true };
-  return {
-    ok: true,
-    undo: {
-      kind: "sessionTriage",
-      payload: { sessionId, expectedEpisode, expectedRevision, previousSettledAtMs: null, previousSnoozeUntilMs: null },
-    },
-  };
 }
 
 /** The events socket's push that a session's prompt card may have changed (answered elsewhere). */
@@ -4108,26 +4084,10 @@ export const RemoteHostConnection: React.FC<{
   const panelFetchRef = useRef(panelFetch);
   panelFetchRef.current = panelFetch;
   const panelCanSend = supervisorFeedEnabled && panelFetch !== null;
-  const sessionTriagePort = useMemo<SessionTriagePort | undefined>(() => {
-    if (!panelHostId || !panelCanSend) return undefined;
-    return {
-      send: async (request) => {
-        const fetchLike = panelFetchRef.current;
-        if (!fetchLike) return { ok: false, code: "UNAVAILABLE", message: "This computer is not reachable right now." };
-        const res = await fetchLike(`${AGENT_CONTROL_API}/team/${request.op}`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(request.body),
-        });
-        return agentControlSendResult(request, res);
-      },
-      subscribeMutationFailed: (handler) =>
-        supervisorBus.subscribe(panelHostId, (frame) => {
-          const event = parseMutationFailedEvent(frame);
-          if (event) handler(event);
-        }),
-    };
-  }, [panelHostId, panelCanSend, supervisorBus]);
+  const sessionTriagePort = useMemo<SessionTriagePort | undefined>(
+    () => (panelHostId && panelCanSend ? createSessionTriagePort(panelHostId, () => panelFetchRef.current, supervisorBus) : undefined),
+    [panelHostId, panelCanSend, supervisorBus],
+  );
   // The panel is the home with or without a hub: no pinned host is the setup card, not a fallback.
   const panelState = effectivePanelState(panelHostId, phonePanel.state, accountDiscovery.loading);
   const setupHost = pickSetupHost(panelHostId, phoneSupervisor.machines);
@@ -6970,6 +6930,80 @@ export const RemoteHostConnection: React.FC<{
     setPendingJumpMessageId(null);
   }, [chatMessages, chatOlderMessages, pendingJumpMessageId, viewMode]);
 
+  /* The paired computer's tools on the phone: the dev-server preview sheet (native companion only;
+     the web app shows the companion-required card) and the git confirmation sheet, which asks the
+     computer for an approval receipt before a PR write, merge or Land. */
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [previewMachine, setPreviewMachine] = useState<PreviewMachine | null>(null);
+  const previewRelayOrigin = activeTunnelConnection
+    ? activeTunnelConnection.machine.relayOrigin || relayUrl
+    : activeHost?.relayOrigin ?? null;
+  const previewMachineId = activeTunnelConnection?.machine.machineId ?? activeHost?.machineId ?? null;
+  const previewEpoch = activeTunnelConnection
+    ? String(activeTunnelConnection.machine.enrollmentEpoch)
+    : activeHost?.enrollmentEpoch ?? null;
+  const previewAttachKey = activeTunnelConnection?.machine.attachPublicKey ?? activeHost?.attachPublicKey ?? null;
+  const previewDirectUrl = !activeTunnelConnection && transport.type !== "relay" ? transport.url : null;
+  useEffect(() => {
+    setPreviewMachine(null);
+    if (!previewOpen || !token || !previewMachineId || !previewEpoch || !previewAttachKey) return;
+    const pinned = { machineId: previewMachineId, enrollmentEpoch: previewEpoch, machineAttachPublicKey: previewAttachKey };
+    // The web app only names the machine (for the CLI forward); it never opens a preview stream.
+    if (detectPreviewRuntime() !== "native") {
+      setPreviewMachine({ ...pinned, sessionId: "", relayOrigin: previewRelayOrigin, directWsUrl: previewDirectUrl });
+      return;
+    }
+    let cancelled = false;
+    const session: Promise<string> = previewDirectUrl
+      ? Promise.resolve("direct")
+      : activeTunnelConnection
+        ? allocateSession(relayUrl, accountSessionToken ?? "", previewMachineId).then((allocated) => allocated.sessionId)
+        : previewRelayOrigin
+          ? allocateE2ESession(previewRelayOrigin, token, previewMachineId)
+          : Promise.reject(new Error("This computer has no relay or direct route for a preview."));
+    session.then(
+      (sessionId) => {
+        if (!cancelled) setPreviewMachine({ ...pinned, sessionId, relayOrigin: previewRelayOrigin, directWsUrl: previewDirectUrl });
+      },
+      (error: unknown) => {
+        if (!cancelled) console.warn("Preview session allocation failed", error);
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    accountSessionToken,
+    activeTunnelConnection,
+    previewAttachKey,
+    previewDirectUrl,
+    previewEpoch,
+    previewMachineId,
+    previewOpen,
+    previewRelayOrigin,
+    relayUrl,
+    token,
+  ]);
+  const mintPreviewTicket = useCallback(() => {
+    if (!token) return Promise.reject(new Error("This device is not paired."));
+    return mintPreviewSocketTicket(transportBaseUrl, token);
+  }, [token, transportBaseUrl]);
+  const previewAccessScope: PreviewAccessScope = activeTunnelConnection ? "machine" : activeHost?.grantScope ?? "machine";
+  const [gitAction, setGitAction] = useState<GitLandingAction | null>(null);
+  const gitWorktree = model.context.workspaceId && model.context.worktreeSlug
+    ? { workspaceId: model.context.workspaceId, slug: model.context.worktreeSlug }
+    : null;
+  const canRunGitActions = e2eChannelUp && gitWorktree !== null;
+  // The Fleet destination: every account computer's resources and account switches, each over
+  // that computer's own authenticated fetch.
+  const fleetHosts = useMemo<PhoneFleetHost[]>(
+    () => accountDiscovery.machines.map((machine) => ({ hostId: machine.machineId, name: machine.displayName, displayName: machine.displayName })),
+    [accountDiscovery.machines],
+  );
+  const fleetInvoke = useMemo(() => phoneFleetInvoke(phoneSupervisor.fetchFor), [phoneSupervisor.fetchFor]);
+  const fleetAccountToggle = useMemo(() => phoneAccountToggle(phoneSupervisor.fetchFor), [phoneSupervisor.fetchFor]);
+  const fleetHostIds = useMemo(() => fleetHosts.map((host) => host.hostId), [fleetHosts]);
+  const fleetAccounts = usePhoneFleetAccounts(phoneSupervisor.fetchFor, fleetHostIds);
   if ((!token && !accountSessionToken) || magicLinkActive) {
     return (
       <AccountLoginPage
@@ -7541,6 +7575,7 @@ export const RemoteHostConnection: React.FC<{
           destination={phoneNav.destination}
           onSelectTab={phoneNav.selectTab}
           worktrees={phoneWorktrees}
+          fleet={<PhoneFleetView hosts={fleetHosts} call={fleetInvoke} accounts={fleetAccounts} toggleAccountOnHost={fleetAccountToggle} />}
           onRefresh={() =>
             // The Worktrees list reads account discovery, so a pull re-probes each computer.
             Promise.allSettled(accountDiscovery.machines.map((machine) => accountDiscovery.retryMachine(machine.machineId)))
@@ -8187,6 +8222,8 @@ export const RemoteHostConnection: React.FC<{
         onOpenMachines={isAccountMode ? undefined : () => setHostDrawerOpen(true)}
         onOpenBrowser={canOpenBrowser ? () => setViewMode("browser") : undefined}
         onOpenPhoneAlerts={token && phoneAlertsSupported ? () => setPhoneAlertsOpen(true) : undefined}
+        onOpenPreview={token ? () => setPreviewOpen(true) : undefined}
+        onGitAction={canRunGitActions ? setGitAction : undefined}
         onSignOut={isAccountMode ? handleSignOut : undefined}
         connectionLabel={
           accountPreselection
@@ -8200,6 +8237,26 @@ export const RemoteHostConnection: React.FC<{
       />
 
       <RemoteAppearanceSheet open={appearanceOpen} onOpenChange={setAppearanceOpen} />
+
+      <MobileDevPreviewSheet
+        open={previewOpen}
+        onClose={() => setPreviewOpen(false)}
+        machine={previewMachine}
+        accessScope={previewAccessScope}
+        mintPreviewTicket={mintPreviewTicket}
+      />
+
+      {gitAction && token && gitWorktree ? (
+        <PhoneGitActionSheet
+          key={`${gitAction}:${gitWorktree.workspaceId}:${gitWorktree.slug}`}
+          baseUrl={transportBaseUrl}
+          token={token}
+          workspaceId={gitWorktree.workspaceId}
+          slug={gitWorktree.slug}
+          action={gitAction}
+          onClose={() => setGitAction(null)}
+        />
+      ) : null}
 
       <RemoteSearchSheet
         open={searchOpen}

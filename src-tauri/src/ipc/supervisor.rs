@@ -459,6 +459,40 @@ pub async fn cmd_agent_deliver(
     control_result(daemon_client.send_request(deliver_request(session_id, text, request_id)).await?)
 }
 
+/// One team-machine operation on this machine's daemon (`triage`, `inboxAnswer`,
+/// `clearUnknownDraft`, ...), its camelCase body exactly what
+/// `POST /api/v1/agent-control/team/{op}` takes. The reply is the daemon's result as is.
+#[tauri::command]
+pub async fn cmd_agent_control_team(
+    daemon_client: tauri::State<'_, Arc<DaemonClient>>,
+    op: String,
+    body: serde_json::Value,
+) -> Result<serde_json::Value, IpcError> {
+    control_result(daemon_client.send_request(team_request(&op, body)?).await?)
+}
+
+/// The `AgentControl` request for one named team operation. The name must be a team operation
+/// and the body must parse as that operation, the same check the remote route makes.
+fn team_request(op_name: &str, mut body: serde_json::Value) -> Result<DaemonRequest, IpcError> {
+    let fields = body
+        .as_object_mut()
+        .ok_or_else(|| IpcError::new(IpcErrorCode::InvalidArgument, "the team operation body is not an object"))?;
+    let supervisor_fence = fields.remove("supervisorFence").and_then(|value| value.as_u64());
+    let supervisor_account =
+        fields.remove("supervisorAccount").and_then(|value| value.as_str().map(str::to_string));
+    fields.insert("op".into(), serde_json::json!(op_name));
+    let request = match serde_json::from_value::<AgentControlOp>(body) {
+        Ok(request) if request.team_machine_op().is_some_and(|team| team.op_name() == op_name) => request,
+        _ => {
+            return Err(IpcError::new(
+                IpcErrorCode::InvalidArgument,
+                format!("no team operation `{op_name}` matches this body"),
+            ))
+        }
+    };
+    Ok(DaemonRequest::AgentControl { request, host_id: None, supervisor_fence, supervisor_account })
+}
+
 fn deliver_request(session_id: String, text: String, request_id: String) -> DaemonRequest {
     DaemonRequest::AgentControl {
         request: AgentControlOp::Deliver { session_id, text, request_id, observe_ms: 0 },

@@ -9,6 +9,7 @@ import { flashPane, resetPaneFlashForTests } from "../lib/paneFlash";
 import { formatPaneDebugInfo } from "../lib/paneDebugInfo";
 import * as TerminalSplitViewModule from "./TerminalSplitView";
 import { TerminalSplitView } from "./TerminalSplitView";
+import { paneBroadcastStore } from "../state/paneBroadcast";
 
 const nativeMenu = vi.hoisted(() => ({
   lastCall: null as null | {
@@ -1261,5 +1262,23 @@ describe("TerminalSplitView hidden tab memoization", () => {
 
     expect(paneRenderCounts.counts["session-hidden-1"]).toBe(2);
     expect(paneRenderCounts.counts["session-hidden-2"]).toBe(2);
+  });
+});
+
+describe("TerminalSplitView pane broadcast selection", () => {
+  afterEach(() => paneBroadcastStore.clear());
+
+  it("selects and deselects panes for broadcast from the pane toolbar", () => {
+    render(<TerminalSplitView layout={splitLayout()} sessions={splitSessions()} />);
+    const toggles = screen.getAllByTestId("pane-broadcast-toggle");
+    expect(toggles).toHaveLength(2);
+
+    fireEvent.click(toggles[0]);
+    fireEvent.click(toggles[1]);
+    expect([...paneBroadcastStore.getSnapshot().selectedLeafIds].sort()).toEqual(["leaf-1", "leaf-2"]);
+    expect(screen.getAllByTestId("pane-broadcast-toggle").map((button) => button.getAttribute("aria-pressed"))).toEqual(["true", "true"]);
+
+    fireEvent.click(screen.getAllByTestId("pane-broadcast-toggle")[0]);
+    expect([...paneBroadcastStore.getSnapshot().selectedLeafIds]).toEqual(["leaf-2"]);
   });
 });

@@ -6,7 +6,8 @@ import { DESKTOP_CHAT_SEND_CHOICES, desktopChatSendMode, type DesktopChatSendCho
 import type { SendMode } from '../../lib/scopedContracts';
 import type { RankBand } from '../../lib/supervisorPanel/holdOrder';
 import { SESSION_TRIAGE_LABELS, type DeliveryPillView } from '../../lib/supervisorPanel/model';
-import { useHeldRows } from '../../lib/supervisorPanel/usePanelAttention';
+import type { FleetSession } from '../../lib/supervisorPanel/contract';
+import { useHeldRows, type SessionTriageApi } from '../../lib/supervisorPanel/usePanelAttention';
 import { SUPERVISOR_COPY } from './copy';
 import { OverflowMenu, StopControl, type MenuItem } from './controls';
 import { StatusGlyph } from './StatusGlyph';
@@ -97,7 +98,17 @@ export function HeldDraftIndicator({ heldDraft, touch }: { heldDraft: HeldDraftC
   );
 }
 
-function triageMenuItems(triage: SessionTriageControls): MenuItem[] {
+/** One session's Done / Snooze controls bound to the panel's triage. */
+export function triageControlsFor(triage: SessionTriageApi, session: FleetSession): SessionTriageControls {
+  return {
+    onDone: () => void triage.mark(session, 'done'),
+    onSnooze1h: () => void triage.mark(session, 'snooze1h'),
+    onSnoozeUntil0900: () => void triage.mark(session, 'snoozeUntil0900'),
+    pending: triage.pending.has(session.sessionRef),
+  };
+}
+
+export function triageMenuItems(triage: SessionTriageControls): MenuItem[] {
   return [
     { label: SESSION_TRIAGE_LABELS.done, disabled: triage.pending, onSelect: triage.onDone, testId: 'session-triage-done' },
     { label: SESSION_TRIAGE_LABELS.snooze1h, disabled: triage.pending, onSelect: triage.onSnooze1h, testId: 'session-triage-snooze-1h' },

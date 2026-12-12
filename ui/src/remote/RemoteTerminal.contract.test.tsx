@@ -276,7 +276,7 @@ describe("remote terminal grid contract", () => {
 
     expect(screen.getByText("Remote Shell")).toBeInTheDocument();
     expect(screen.getByRole("status")).toHaveTextContent("Connecting");
-    expect(socket().url).toMatch(/\/api\/v1\/terminal\/session-123\?token=token-abc&render=grid&cols=80&rows=20$/);
+    expect(socket().url).toMatch(/\/api\/v1\/terminal\/session-123\?token=token-abc&render=grid&cols=80&rows=20&inputAck=1$/);
 
     act(() => {
       socket().onopen?.();
@@ -732,7 +732,7 @@ describe("remote terminal grid contract", () => {
 
     expect(screen.getByText("Remote Shell")).toBeInTheDocument();
     expect(screen.getByRole("status")).toHaveTextContent("Connecting");
-    expect(socket().url).toMatch(/\/api\/v1\/terminal\/session-123\?token=token-abc&render=grid$/);
+    expect(socket().url).toMatch(/\/api\/v1\/terminal\/session-123\?token=token-abc&render=grid&inputAck=1$/);
     expect(socket().url).not.toContain("cols=");
     expect(socket().url).not.toContain("rows=");
 
@@ -1414,7 +1414,7 @@ describe("remote terminal grid contract", () => {
     view.rerender(<RemoteTerminal sessionId="session-b" token="token-abc" />);
     const secondSocket = socket();
     expect(firstSocket.close).toHaveBeenCalledOnce();
-    expect(secondSocket.url).toMatch(/\/api\/v1\/terminal\/session-b\?token=token-abc&render=grid&cols=80&rows=20$/);
+    expect(secondSocket.url).toMatch(/\/api\/v1\/terminal\/session-b\?token=token-abc&render=grid&cols=80&rows=20&inputAck=1$/);
 
     act(() => {
       secondSocket.onopen?.();
@@ -1819,7 +1819,7 @@ describe("remote terminal grid contract", () => {
 
     render(<RemoteTerminal sessionId="session-123" token="token-abc" />);
 
-    expect(socket().url).toMatch(/&cols=80&rows=20$/);
+    expect(socket().url).toMatch(/&cols=80&rows=20&inputAck=1$/);
     act(() => socket().onopen?.());
     expect(socket().send).not.toHaveBeenCalled();
 
@@ -3750,7 +3750,7 @@ describe("remote terminal grid contract", () => {
         const view = render(<RemoteTerminal sessionId="session-e2e" token="relay-device-token" transportUrl={base} />);
         await tunnelSocket.waitForHandlers();
         expect(openWebSocket).toHaveBeenCalledWith(
-          "/api/v1/terminal/session-e2e?render=grid&cols=80&rows=20",
+          "/api/v1/terminal/session-e2e?render=grid&cols=80&rows=20&inputAck=1",
           { Authorization: "Bearer relay-device-token" },
         );
         // Terminal preferences still load over plain fetch; only a plaintext socket ticket is forbidden.

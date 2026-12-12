@@ -174,6 +174,8 @@ const MAX_HELD_DROPPED_CHARS = 1024;
 const MAX_UNACKED_INPUT_BYTES = 256 * 1024;
 const MAX_UNACKED_INPUT_FRAMES = 1_024;
 const INPUT_ACK_CAPABILITY = "inputAckV1";
+/** `inputAck=1` asks a gateway terminal socket for sequenced input; a host without it ignores it. */
+const INPUT_ACK_QUERY_VALUE = "1";
 
 export type AttachRoute = { readonly kind: "direct" | "relay"; readonly origin: string };
 
@@ -544,6 +546,7 @@ function terminalSocketUrl(
       url.searchParams.set("cols", String(geometry.cols));
       url.searchParams.set("rows", String(geometry.rows));
     }
+    url.searchParams.set("inputAck", INPUT_ACK_QUERY_VALUE);
     return url.toString();
   };
 
@@ -563,6 +566,7 @@ function terminalSocketUrl(
     query.set("cols", String(geometry.cols));
     query.set("rows", String(geometry.rows));
   }
+  query.set("inputAck", INPUT_ACK_QUERY_VALUE);
   return remoteSocketTarget(transportUrl, `${target}?${query.toString()}`, token, signal);
 }
 
@@ -2126,6 +2130,7 @@ export function RemoteTerminal({
           query.set("cols", String(socketRequest.geometry.cols));
           query.set("rows", String(socketRequest.geometry.rows));
         }
+        query.set("inputAck", INPUT_ACK_QUERY_VALUE);
         try {
           Promise.resolve(createWebSocket(`/api/v1/terminal/${socketRequest.sessionId}?${query.toString()}`))
             .then(initSocket)

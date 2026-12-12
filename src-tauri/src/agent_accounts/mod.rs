@@ -272,6 +272,89 @@ pub fn probe_profile_blocking(
     Ok(snapshot)
 }
 
+/// How often the daemon's probe scheduler wakes to look for due profiles. Well under the
+/// shortest cadence, so a profile is probed within one tick of becoming due.
+pub const PROBE_SCHEDULER_TICK: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The profiles a scheduled pass probes at `now_ms`: enabled Codex profiles, and enabled Claude
+/// profiles only when the owner opted into Claude's hidden probe, whose newest reading and newest
+/// scheduled attempt (`attempted`, by account id) are both at least one provider cadence old. A
+/// profile never read is due at once. Counting attempts keeps a failing probe, which leaves its
+/// last good reading's timestamp in place, from being retried on every tick.
+pub fn due_probe_ids(file: &AgentAccountsFile, attempted: &HashMap<String, u64>, now_ms: u64) -> Vec<String> {
+    file.profiles
+        .iter()
+        .filter(|profile| profile.enabled)
+        .filter(|profile| match profile.provider {
+            AccountProvider::Codex => true,
+            AccountProvider::Claude => profile.claude_usage_probe_opt_in,
+        })
+        .filter(|profile| {
+            let cadence = profile.provider.probe_cadence_ms();
+            let elapsed = |since: u64| now_ms.saturating_sub(since) >= cadence;
+            profile.last_quota.as_ref().is_none_or(|quota| elapsed(quota.sampled_at_ms))
+                && attempted.get(&profile.id).is_none_or(|at| elapsed(*at))
+        })
+        .map(|profile| profile.id.clone())
+        .collect()
+}
+
+/// Probes every due profile of `store` (see [`due_probe_ids`]) once now and then every `tick`,
+/// until `keep_running` answers `false` at a wake-up or the returned handle is aborted. Profiles
+/// are probed one at a time; the store read and each probe (a provider subprocess plus a store
+/// write) run on the blocking pool, never on a runtime thread. A failure is logged and the next
+/// tick tries again.
+pub fn spawn_account_probe_scheduler(
+    store: AgentAccountStore,
+    tick: std::time::Duration,
+    keep_running: impl Fn() -> bool + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticks = tokio::time::interval(tick);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut attempted: HashMap<String, u64> = HashMap::new();
+        loop {
+            ticks.tick().await;
+            if !keep_running() {
+                break;
+            }
+            let reader = store.clone();
+            let file = match tokio::task::spawn_blocking(move || reader.load()).await {
+                Ok(Ok(file)) => file,
+                Ok(Err(error)) => {
+                    tracing::warn!(code = error.code(), "Scheduled account probe could not read the store");
+                    continue;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "Scheduled account probe store read did not finish");
+                    continue;
+                }
+            };
+            attempted.retain(|id, _| file.profiles.iter().any(|profile| &profile.id == id));
+            for account_id in due_probe_ids(&file, &attempted, now_ms()) {
+                if !keep_running() {
+                    return;
+                }
+                let started_ms = now_ms();
+                attempted.insert(account_id.clone(), started_ms);
+                let prober = store.clone();
+                let id = account_id.clone();
+                match tokio::task::spawn_blocking(move || probe_profile_blocking(&prober, &id, started_ms)).await {
+                    Ok(Ok(snapshot)) => {
+                        tracing::debug!(account_id = %account_id, status = ?snapshot.status, "Scheduled account probe finished");
+                    }
+                    Ok(Err(error)) => {
+                        tracing::warn!(account_id = %account_id, code = error.code(), "Scheduled account probe failed");
+                    }
+                    Err(error) => {
+                        tracing::warn!(account_id = %account_id, %error, "Scheduled account probe did not finish");
+                    }
+                }
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,6 +421,53 @@ mod tests {
         drop(ticket);
         assert_eq!(gate.try_begin("a", 2_000, 300_000).err(), Some(ProbeSkip::TooSoon { retry_at_ms: 301_000 }));
         assert!(gate.try_begin("a", 301_000, 300_000).is_ok());
+    }
+
+    fn profile(id: &str, provider: AccountProvider, opt_in: bool, sampled_at_ms: Option<u64>) -> AgentAccountProfile {
+        AgentAccountProfile {
+            id: id.into(),
+            provider,
+            label: id.into(),
+            enabled: true,
+            claude_usage_probe_opt_in: opt_in,
+            home_dir_name: id.into(),
+            created_at_ms: 0,
+            last_quota: sampled_at_ms.map(|sampled_at_ms| QuotaSnapshot { sampled_at_ms, ..QuotaSnapshot::unknown(0) }),
+            quota_blocked_until_ms: None,
+        }
+    }
+
+    #[test]
+    fn the_scheduler_probes_codex_every_five_minutes_and_claude_only_when_opted_in() {
+        let base = 10_000_000;
+        let file = AgentAccountsFile {
+            profiles: vec![
+                profile("codex-a", AccountProvider::Codex, false, Some(base)),
+                profile("claude-off", AccountProvider::Claude, false, None),
+                profile("claude-on", AccountProvider::Claude, true, Some(base)),
+                AgentAccountProfile { enabled: false, ..profile("codex-off", AccountProvider::Codex, false, None) },
+                profile("codex-new", AccountProvider::Codex, false, None),
+            ],
+            fallback_chains: Default::default(),
+        };
+        let none = HashMap::new();
+        // A profile never read is due at once; disabled and non-opted-in Claude profiles never are.
+        assert_eq!(due_probe_ids(&file, &none, base), vec!["codex-new".to_string()]);
+        // Just under five minutes: Codex is not due yet.
+        assert_eq!(due_probe_ids(&file, &none, base + 299_999), vec!["codex-new".to_string()]);
+        // Five minutes: Codex is due, opted-in Claude still waits for its fifteen.
+        assert_eq!(due_probe_ids(&file, &none, base + 300_000), vec!["codex-a".to_string(), "codex-new".to_string()]);
+        assert_eq!(
+            due_probe_ids(&file, &none, base + 900_000),
+            vec!["codex-a".to_string(), "claude-on".to_string(), "codex-new".to_string()]
+        );
+        // A recent scheduled attempt holds a profile back even when its reading is old.
+        let attempted = HashMap::from([("codex-a".to_string(), base + 800_000), ("codex-new".to_string(), base + 800_000)]);
+        assert_eq!(due_probe_ids(&file, &attempted, base + 900_000), vec!["claude-on".to_string()]);
+        assert_eq!(
+            due_probe_ids(&file, &attempted, base + 1_100_000),
+            vec!["codex-a".to_string(), "claude-on".to_string(), "codex-new".to_string()]
+        );
     }
 
     #[test]

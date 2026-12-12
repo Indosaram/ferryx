@@ -1086,6 +1086,91 @@ fn push_result_from_receipt(outcome: GitPushOutcome) -> Result<GitPushResult, Gi
     }
 }
 
+/// The turn sources the Changes panel shows when no daemon answered with any: one terminal
+/// source that says no turn edge was recorded, never an empty list.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+fn turn_sources_or_unavailable(
+    answer: Option<Vec<crate::worktree::turn_snapshots::TurnDiffSourceDto>>,
+) -> Vec<crate::worktree::turn_snapshots::TurnDiffSourceDto> {
+    use crate::worktree::turn_snapshots::{TurnDiffAvailability, TurnDiffSourceDto, TERMINAL_TURN_SOURCE_LABEL};
+    match answer {
+        Some(sources) if !sources.is_empty() => sources,
+        _ => vec![TurnDiffSourceDto::new(TERMINAL_TURN_SOURCE_LABEL, TurnDiffAvailability::no_boundary_signal())],
+    }
+}
+
+/// The terminal turn-diff sources the daemon recorded for the checkout at `worktree_path`
+/// (optionally one session), shaped as `TurnDiffSource[]` in `ChangesPanel.tsx`. The path is
+/// canonicalized on the blocking pool so it matches the daemon's pane working directories.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub(crate) async fn worktree_turn_sources(
+    daemon: &DaemonClient,
+    worktree_path: String,
+    session_id: Option<String>,
+) -> Result<Vec<crate::worktree::turn_snapshots::TurnDiffSourceDto>, String> {
+    if worktree_path.trim().is_empty() {
+        return Err("worktreePath is required".into());
+    }
+    let canonical = run_blocking(move || {
+        std::fs::canonicalize(&worktree_path)
+            .map_err(|error| IpcError::new(IpcErrorCode::InvalidArgument, format!("worktreePath is not readable: {error}")))
+    })
+    .await
+    .map_err(|error| error.message)?;
+    let session_id = session_id.filter(|id| !id.trim().is_empty());
+    daemon
+        .turn_sources(canonical.to_string_lossy().into_owned(), session_id)
+        .await
+        .map(turn_sources_or_unavailable)
+        .map_err(|error| error.message)
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
+pub async fn cmd_worktree_turn_sources(
+    daemon: State<'_, Arc<DaemonClient>>,
+    worktree_path: String,
+    session_id: Option<String>,
+) -> Result<Vec<crate::worktree::turn_snapshots::TurnDiffSourceDto>, String> {
+    worktree_turn_sources(&daemon, worktree_path, session_id).await
+}
+
+#[cfg(test)]
+mod turn_sources_tests {
+    use super::*;
+    use crate::worktree::turn_snapshots::{TurnDiffAvailability, TurnDiffSourceDto, TurnSnapshot};
+
+    #[test]
+    fn a_daemon_without_turn_sources_reads_as_one_unavailable_terminal_source() {
+        let unavailable = serde_json::json!([
+            { "label": "Terminal", "availability": { "state": "unavailable", "reason": "NO_TURN_BOUNDARY_SIGNAL" } }
+        ]);
+        assert_eq!(serde_json::to_value(turn_sources_or_unavailable(None)).unwrap(), unavailable);
+        assert_eq!(serde_json::to_value(turn_sources_or_unavailable(Some(Vec::new()))).unwrap(), unavailable);
+        let recorded = vec![TurnDiffSourceDto::new(
+            "Terminal",
+            TurnDiffAvailability::Available {
+                turns: vec![TurnSnapshot {
+                    turn_id: "pty-turn-1".into(),
+                    before_tree_oid: "a".repeat(40),
+                    after_tree_oid: None,
+                    captured_at_ms: 1,
+                }],
+            },
+        )];
+        assert_eq!(turn_sources_or_unavailable(Some(recorded.clone())), recorded);
+    }
+
+    #[test]
+    fn the_turn_sources_request_names_its_fields_in_camel_case() {
+        let request = DaemonRequest::TurnSources { worktree_path: "/repo/wt".into(), session_id: Some("pty-1".into()) };
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            serde_json::json!({ "type": "turnSources", "worktreePath": "/repo/wt", "sessionId": "pty-1" })
+        );
+    }
+}
+
 #[cfg(test)]
 mod git_change_error_tests {
     use super::*;

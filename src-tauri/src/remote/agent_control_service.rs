@@ -1267,7 +1267,7 @@ async fn spawn_agent(
     // A retry of a spawn that already created its pane answers with that pane, not a new one.
     // The same request id naming a different spawn is refused: it never answers with a pane
     // that runs something else.
-    let startup = crate::daemon::protocol::TerminalStartup::AgentLaunch { command: command.clone(), args: args.clone() };
+    let startup = crate::daemon::protocol::TerminalStartup::AgentLaunch { command: command.clone(), args: args.clone(), account_id: None };
     if let Some(existing) = sessions.live_spawn_for_request(&request_id) {
         if !same_spawn(&existing, spec.id, parent_session_id.as_deref(), workspace_id.as_deref(), &cwd, &startup) {
             return Err(reference_chat_scope(

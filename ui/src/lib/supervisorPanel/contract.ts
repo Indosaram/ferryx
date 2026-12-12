@@ -3,6 +3,7 @@
 // Routes, commands and events: docs/plans/SUPERVISOR_PANEL_CONTRACT.md.
 import type { LaneLifecycleModel } from '../sidebarPersistence';
 import type { SupervisorRunState } from '../unifiedSupervisor';
+import type { PrCheck, PrLaneStatus } from './prLane';
 
 /** `<hostId>:<backendSessionId>` */
 export type SessionRef = string;
@@ -233,6 +234,8 @@ export interface PullRequest {
   reviewRequested: boolean;
   updatedAt: string;
   lane: PrLaneKind;
+  /** The individual checks behind `checks`; absent from an older hub. */
+  prChecks?: readonly PrCheck[];
 }
 
 /** `GET /api/v1/supervisor/prs` and the `panel.prs` frame. */
@@ -242,6 +245,8 @@ export interface PrLane {
   /** `gh_missing` | `gh_unauthenticated` | `gh_failed` when the fetch failed; null otherwise. */
   outage: string | null;
   refreshedAtMs: number;
+  /** The typed reading of the lane (`PrLaneFeed`); absent from an older hub. */
+  status?: PrLaneStatus;
 }
 
 export interface FleetSessionsResponse {

@@ -89,6 +89,13 @@ export type PrLaneStatus =
   | { readonly kind: "unauthenticated" }
   | { readonly kind: "query_error"; readonly code: string };
 
+/** Each PR's individual checks keyed by PR number; a PR without any is left out. */
+export function prChecksByNumber(lane: { readonly prs: readonly PullRequest[] }): Record<number, readonly PrCheck[]> {
+  const byNumber: Record<number, readonly PrCheck[]> = {};
+  for (const pr of lane.prs) if (pr.prChecks && pr.prChecks.length > 0) byNumber[pr.number] = pr.prChecks;
+  return byNumber;
+}
+
 /** `refs/heads/x` and `x` name the same branch. */
 export function shortBranch(branch: string | null | undefined): string | null {
   if (!branch) return null;

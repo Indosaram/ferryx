@@ -583,23 +583,6 @@ fn spawn_main_window_reveal_deadline<R: tauri::Runtime>(app: tauri::AppHandle<R>
     });
 }
 
-/// The web-login ticket service behind `cmd_remote_open_in_browser`, keyed by the HMAC file in
-/// the Ferryx data directory. Disk I/O: called from `create_app` before the runtime starts.
-#[cfg(feature = "desktop")]
-fn load_web_login_service() -> Option<Arc<crate::remote::web_login::WebLoginService>> {
-    let data_dir = crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key))?;
-    match crate::remote::web_login::WebLoginService::load_or_create(
-        crate::remote::web_login::web_login_hmac_path(&data_dir),
-        Arc::new(crate::remote::web_login::SystemWebLoginClock),
-    ) {
-        Ok(service) => Some(Arc::new(service)),
-        Err(error) => {
-            tracing::error!(%error, "Web login key unavailable; Open in browser is disabled");
-            None
-        }
-    }
-}
-
 /// The chords one AppKit key event can stand for, in the legacy predicates' terms: the
 /// physical key (keyCode), plus the typed character for Cmd+W and the 1..9 digits, which the
 /// legacy predicates also matched by character. A typed digit wins over the keyCode digit.
@@ -1928,7 +1911,6 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
                 None
             }
         };
-    let web_login_service = load_web_login_service();
     #[cfg(feature = "native-terminal")]
     let native_terminal_surface_host = NativeTerminalSurfaceHostState::default();
     let setup_activations = Arc::clone(&notification_activations);
@@ -2313,10 +2295,6 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
     let builder = builder.manage(window_registry::WindowRegistry::default());
     #[cfg(not(target_os = "linux"))]
     let builder = builder.manage(AppMenuTable::default());
-    let builder = match web_login_service {
-        Some(service) => builder.manage(service),
-        None => builder,
-    };
     let builder = builder.manage(crate::ipc::window::PendingWindowAdoptions::default());
     let builder = match file_preview_service {
         Some(service) => builder.manage(service),
@@ -2364,6 +2342,9 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         crate::ipc::github_pr_write::cmd_github_pr_create,
         crate::ipc::github_pr_write::cmd_github_pr_merge,
         crate::ipc::github_pr_write::cmd_worktree_land,
+        crate::ipc::summary::cmd_summary_dry_run_estimate,
+        crate::ipc::summary::cmd_summary_set_enabled,
+        crate::ipc::worktree::cmd_worktree_turn_sources,
         crate::ipc::agent_history::cmd_agent_history_index_status,
         crate::ipc::agent_history::cmd_agent_history_index_rebuild,
         crate::attribution::cmd_attribution_why,
@@ -2614,6 +2595,7 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         ipc::supervisor::cmd_supervisor_prs,
         ipc::supervisor::cmd_agent_spawn,
         ipc::supervisor::cmd_agent_deliver,
+        ipc::supervisor::cmd_agent_control_team,
         ipc::supervisor::cmd_supervisor_move_here,
         ipc::supervisor::cmd_supervisor_setup_status,
         ipc::supervisor::cmd_supervisor_setup_run,

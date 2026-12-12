@@ -1292,7 +1292,6 @@ mod tests {
     mod fixture_gh {
         use super::*;
         use crate::worktree::git::run_git;
-        use std::os::unix::fs::PermissionsExt;
 
         struct Fixture {
             dir: tempfile::TempDir,
@@ -1336,17 +1335,16 @@ mod tests {
             c
         }
 
-        /// A `gh` stand-in that appends its argv (one per line, then `--end--`) to `args.log`.
+        /// A `gh` stand-in that appends its argv (one per line, then `--end--`) to `args.log`,
+        /// installed without an inheritable writable descriptor (see `write_script`) so a
+        /// concurrent fork cannot make its `exec` fail with `ETXTBSY`.
         fn fixture_gh(fx: &Fixture, body: &str) -> PathBuf {
-            let path = fx.dir.path().join("gh");
             let log = fx.dir.path().join("args.log");
-            std::fs::write(
-                &path,
-                format!("#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\necho --end-- >> '{}'\n{body}\n", log.display(), log.display()),
+            crate::ipc::github_pr::tests::fixture_gh::write_script(
+                fx.dir.path(),
+                "gh",
+                &format!("printf '%s\\n' \"$@\" >> '{}'\necho --end-- >> '{}'\n{body}", log.display(), log.display()),
             )
-            .unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            path
         }
 
         fn calls(fx: &Fixture) -> Vec<Vec<String>> {

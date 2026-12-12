@@ -65,17 +65,13 @@ pub(super) async fn ws_socket_forward_handler(
     headers: HeaderMap,
     State(state): State<Arc<RemoteGatewayState>>,
 ) -> Result<Response, (StatusCode, String)> {
-    let token = match query.ticket.as_deref() {
-        Some(ticket) => {
-            super::server::consume_socket_ticket(&state, ticket, SOCKET_FORWARD_TARGET)
-        }
-        None => super::server::extract_token(&headers),
-    }
-    .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
-    let device = state
-        .auth_manager
-        .validate_token(&token)
-        .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
+    let device = super::server::machine_socket_device(
+        &state,
+        &headers,
+        query.ticket.as_deref(),
+        None,
+        SOCKET_FORWARD_TARGET,
+    )?;
     if device.access_scope != DeviceAccessScope::Machine
         || device.permission != DevicePermission::Control
     {

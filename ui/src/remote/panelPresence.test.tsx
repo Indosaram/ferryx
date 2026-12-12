@@ -2,7 +2,15 @@ import { renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { muteSessionPush, type PushRequest } from "../lib/pushSubscription";
-import { PANEL_PRESENCE_HEARTBEAT_MS, reportPanelVisible, usePanelPresence } from "./panelPresence";
+import { PANEL_PRESENCE_HEARTBEAT_MS, readScreenCaptured, reportPanelVisible, SCREEN_CAPTURE_EVENT, SCREEN_CAPTURED_COMMAND, usePanelPresence } from "./panelPresence";
+
+function sent(request: ReturnType<typeof vi.fn>): Array<{ visible: boolean; screenCaptured?: boolean }> {
+  return request.mock.calls.map(([, init]) => JSON.parse(String((init as RequestInit).body)));
+}
+
+async function flushMicrotasks() {
+  for (let i = 0; i < 10; i += 1) await Promise.resolve();
+}
 
 function bodies(request: ReturnType<typeof vi.fn>): boolean[] {
   return request.mock.calls.map(([, init]) => JSON.parse(String((init as RequestInit).body)).visible);
@@ -68,6 +76,57 @@ describe("panel presence", () => {
     await expect(reportPanelVisible(vi.fn(async () => new Response(null, { status: 500 })), true)).resolves.toBe(false);
     await expect(reportPanelVisible(vi.fn(async () => { throw new Error("offline"); }), true)).resolves.toBe(false);
     await expect(reportPanelVisible(vi.fn(async () => new Response(null, { status: 204 })), true)).resolves.toBe(true);
+  });
+
+  it("reports screenCaptured false at once where the runtime cannot tell (web, PWA)", () => {
+    const request = vi.fn(async () => new Response(null, { status: 204 }));
+    renderHook(() => usePanelPresence(request, true));
+    expect(sent(request)).toEqual([{ visible: true, screenCaptured: false }]);
+  });
+
+  it("forwards screenCaptured true from the native shell on show, heartbeat and hide", async () => {
+    const request = vi.fn(async () => new Response(null, { status: 204 }));
+    const readCapture = vi.fn(() => Promise.resolve(true));
+    const { unmount } = renderHook(() => usePanelPresence(request, true, readCapture));
+    await flushMicrotasks();
+    expect(sent(request)).toEqual([{ visible: true, screenCaptured: true }]);
+
+    vi.advanceTimersByTime(PANEL_PRESENCE_HEARTBEAT_MS);
+    await flushMicrotasks();
+    unmount();
+    await flushMicrotasks();
+    expect(sent(request)).toEqual([
+      { visible: true, screenCaptured: true },
+      { visible: true, screenCaptured: true },
+      { visible: false, screenCaptured: true },
+    ]);
+    expect(readCapture).toHaveBeenCalledTimes(3);
+  });
+
+  it("re-reports at once when the native shell says capture started", () => {
+    const request = vi.fn(async () => new Response(null, { status: 204 }));
+    renderHook(() => usePanelPresence(request, true, () => null));
+    window.dispatchEvent(new CustomEvent(SCREEN_CAPTURE_EVENT, { detail: { captured: true } }));
+    expect(sent(request)).toEqual([
+      { visible: true, screenCaptured: false },
+      { visible: true, screenCaptured: true },
+    ]);
+  });
+});
+
+describe("readScreenCaptured", () => {
+  it("answers null outside the native shell without invoking anything", () => {
+    const invoke = vi.fn(async () => ({ supported: true, captured: true }));
+    expect(readScreenCaptured(invoke, false)).toBeNull();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("reads get_screen_captured in the native shell and falls back to false on failure", async () => {
+    const captured = vi.fn(async () => ({ supported: true, captured: true }));
+    await expect(readScreenCaptured(captured, true)).resolves.toBe(true);
+    expect(captured).toHaveBeenCalledWith(SCREEN_CAPTURED_COMMAND);
+    await expect(readScreenCaptured(vi.fn(async () => ({ supported: false, captured: false })), true)).resolves.toBe(false);
+    await expect(readScreenCaptured(vi.fn(async () => { throw new Error("no command"); }), true)).resolves.toBe(false);
   });
 });
 

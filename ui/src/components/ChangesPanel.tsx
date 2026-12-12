@@ -38,6 +38,7 @@ import {
   deliverToAgent,
   getWorktreeDiff,
   getChangesStatus,
+  getWorktreeTurnSources,
   spawnAgent,
   stageWorktreePaths,
   toIpcError,
@@ -333,6 +334,40 @@ type ScopeResult = { files: PatchFile[]; error: StructuredIpcError | null; loade
 const EMPTY_SCOPE_RESULT: ScopeResult = { files: [], error: null, loaded: false };
 
 type TurnPick = { source: number; turnId: string };
+
+const NO_TURN_SOURCES: readonly TurnDiffSource[] = [];
+
+/**
+ * The turn snapshots of the sessions in `worktreePath`, read again each time the panel becomes
+ * active. Outside the desktop shell or on a failed read there are none, which the Turn scope
+ * shows as no turn boundary signal.
+ */
+export function useWorktreeTurnSources(
+  worktreePath: string,
+  sessionId: string | null,
+  active: boolean,
+  load: (worktreePath: string, sessionId: string | null) => Promise<readonly TurnDiffSource[]> = getWorktreeTurnSources,
+): readonly TurnDiffSource[] {
+  const [sources, setSources] = useState<readonly TurnDiffSource[]>(NO_TURN_SOURCES);
+  const loadRef = useRef(load);
+  loadRef.current = load;
+  useEffect(() => {
+    if (!active) return;
+    let live = true;
+    loadRef.current(worktreePath, sessionId).then(
+      (next) => {
+        if (live) setSources(Array.isArray(next) ? next : NO_TURN_SOURCES);
+      },
+      () => {
+        if (live) setSources(NO_TURN_SOURCES);
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [active, sessionId, worktreePath]);
+  return sources;
+}
 
 /** The picked turn, else the newest turn of the first source that has any. */
 function effectiveTurn(sources: readonly TurnDiffSource[], pick: TurnPick | null): { source: number; turn: TurnSnapshot } | null {

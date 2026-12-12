@@ -118,7 +118,14 @@ import { buildNativeMenuTable, isBrowserModeBlockedByModal, isBrowserModeLayoutA
 import { pushNativeMenuTable } from "./lib/nativeShortcutTable";
 import { executePaletteOpenInSplit, planPaletteOpenInSplit } from "./lib/paletteSplit";
 import { markStartupSettled, useStartupSettled } from "./state/startupSettled";
-import { paneBroadcastStore, usePaneBroadcastSelection } from "./state/paneBroadcast";
+import {
+  broadcastInputToLeaves,
+  paneBroadcastStore,
+  usePaneBroadcastSelection,
+  type BroadcastPayload,
+  type BroadcastReceipt,
+  type ResolvedBroadcastTarget,
+} from "./state/paneBroadcast";
 import { BroadcastBanner } from "./components/BroadcastBanner";
 import { useShortcutOverrides, useShortcutPreset } from "./lib/shortcutOverrides";
 import { initUpdateToasts } from "./lib/updateToast";
@@ -4311,8 +4318,9 @@ function WorkspaceApp({
     async (
       targetWorktree: Worktree,
       agent: { name: string; command: string; args: string },
-      options: { view?: PaneView } = {},
+      options: { view?: PaneView; accountId?: string | null } = {},
     ) => {
+      const accountId = options.accountId ?? null;
       if (activeRemoteHostRef.current) {
         refuseTerminalOpen("remote-host-active", "Terminal was not opened because a remote host is active.");
         return;
@@ -4326,6 +4334,14 @@ function WorkspaceApp({
         registeredProjectIdRef.current !== activeProjectRef.current.workspaceId
       ) {
         refuseTerminalOpen("project-not-registered", "Terminal was not opened: this project is still connecting.");
+        return;
+      }
+      // Account homes live on this computer, so a picked account applies only to local projects.
+      if (
+        accountId &&
+        (activeProjectRef.current.target?.kind === "ssh" || activeProjectRef.current.target?.kind === "pairedDaemon")
+      ) {
+        refuseTerminalOpen("account-remote-project", "Terminal was not opened: an account can be picked only for agents on this computer.");
         return;
       }
       try {
@@ -4352,10 +4368,13 @@ function WorkspaceApp({
         let spawned;
         try {
           spawned = await spawnTerminalDetailed(
-            command ? { ...spawnRequest, startup: { kind: "agentLaunch", command, args } } : spawnRequest,
+            command
+              ? { ...spawnRequest, startup: { kind: "agentLaunch", command, args, ...(accountId ? { accountId } : {}) } }
+              : spawnRequest,
           );
         } catch (error) {
-          if (!command || toIpcError(error).code !== "UNSUPPORTED") throw error;
+          // Typing the command into a shell would start the default account, not the picked one.
+          if (!command || accountId || toIpcError(error).code !== "UNSUPPORTED") throw error;
           spawned = await spawnTerminalDetailed(spawnRequest);
           typeCommand = true;
         }
@@ -4389,13 +4408,13 @@ function WorkspaceApp({
   );
 
   const handleLaunchAgent = useCallback(
-    async (agent: { name: string; command: string; args: string }) => {
+    async (agent: { name: string; command: string; args: string }, accountId?: string | null) => {
       const targetWorktree = activeWorktreeRef.current ?? stateRef.current.worktrees[0];
       if (!targetWorktree) {
         refuseTerminalOpen("no-active-worktree", "Terminal was not opened: no worktree is selected.");
         return;
       }
-      await launchAgentInWorktree(targetWorktree, agent);
+      await launchAgentInWorktree(targetWorktree, agent, { accountId });
     },
     [launchAgentInWorktree, refuseTerminalOpen],
   );
@@ -6964,6 +6983,44 @@ function WorkspaceApp({
     }
     return sessions.size;
   }, [broadcastSelection, state.layout.layoutsByTabId, state.sessions]);
+  const [broadcastReceipt, setBroadcastReceipt] = useState<BroadcastReceipt | null>(null);
+  const [broadcastSending, setBroadcastSending] = useState(false);
+  const lastBroadcastPayloadRef = useRef<BroadcastPayload | null>(null);
+  // A leaf reaches its daemon session through the one terminal input queue; mirrors of one
+  // session are deduplicated by `broadcastInputToLeaves`.
+  const resolveBroadcastTarget = useCallback((leafId: string): ResolvedBroadcastTarget | null => {
+    const live = stateRef.current;
+    for (const layout of Object.values(live.layout.layoutsByTabId ?? {})) {
+      const sessionId = layout?.sessionIdsByLeafId?.[leafId];
+      const session = sessionId ? live.sessions[sessionId] : undefined;
+      if (!session?.backendSessionId) continue;
+      return {
+        leafId,
+        backendSessionId: session.backendSessionId,
+        isAgentControlled: false,
+        draftHeld: false,
+        generation: isRemoteWorkspaceId(session.workspaceId) ? session.remoteGeneration ?? null : null,
+      };
+    }
+    return null;
+  }, [stateRef]);
+  const sendBroadcast = useCallback(async (selectedLeafIds: Iterable<string>, payload: BroadcastPayload) => {
+    lastBroadcastPayloadRef.current = payload;
+    setBroadcastSending(true);
+    try {
+      setBroadcastReceipt(await broadcastInputToLeaves({ selectedLeafIds, resolveTarget: resolveBroadcastTarget, payload }));
+    } finally {
+      setBroadcastSending(false);
+    }
+  }, [resolveBroadcastTarget]);
+  const handleRetryFailedBroadcast = useCallback((leafIds: readonly string[]) => {
+    const payload = lastBroadcastPayloadRef.current;
+    if (payload) void sendBroadcast(leafIds, payload);
+  }, [sendBroadcast]);
+  const exitBroadcast = useCallback(() => {
+    setBroadcastReceipt(null);
+    paneBroadcastStore.clear();
+  }, []);
 
   const setupProgressItems = useMemo(() => {
     if (!setupProgressCtx) return [];
@@ -7418,10 +7475,12 @@ function WorkspaceApp({
           <BroadcastBanner
             selectedLeafIds={broadcastSelection}
             targetSessionCount={broadcastSessionCount}
-            // No send path in this window produces a receipt yet, so the banner offers no retry.
-            receipt={null}
-            onRetryFailed={() => undefined}
-            onExit={() => paneBroadcastStore.clear()}
+            receipt={broadcastReceipt}
+            onRetryFailed={handleRetryFailedBroadcast}
+            retrying={broadcastSending}
+            onSend={(text) => void sendBroadcast(broadcastSelection, { text: `${text}\r` })}
+            sending={broadcastSending}
+            onExit={exitBroadcast}
           />
         ) : null}
         {!activeRemoteHost ? <DesktopSupervisorSetupBanner projects={setupProjects} className="mx-3 mt-2" /> : null}

@@ -786,6 +786,7 @@ fn request_is_retry_safe(req: &DaemonRequest) -> bool {
             | DaemonRequest::DescribeLiveSessions
             | DaemonRequest::SpawnOperationStatus { .. }
             | DaemonRequest::ResourceUsage
+            | DaemonRequest::TurnSources { .. }
             | DaemonRequest::AgentPromptGet { .. }
             | DaemonRequest::DescribeSession { .. }
             | DaemonRequest::DiscoverAgentSession { .. }
@@ -894,6 +895,7 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::VaultStatusV1 => "vaultStatusV1",
         DaemonRequest::VaultOwnerV1 { .. } => "vaultOwnerV1",
         DaemonRequest::ResourceUsage => "resourceUsage",
+        DaemonRequest::TurnSources { .. } => "turnSources",
         DaemonRequest::AgentPromptGet { .. } => "agentPromptGet",
         DaemonRequest::AgentPromptAnswer { .. } => "agentPromptAnswer",
         DaemonRequest::AgentPromptResolveAmbiguous { .. } => "agentPromptResolveAmbiguous",
@@ -5837,6 +5839,24 @@ impl DaemonClient {
             DaemonResponse::ResourceUsageOk { snapshot } => Ok(snapshot),
             DaemonResponse::Error { message, .. } => {
                 Err(IpcError::new(IpcErrorCode::InternalError, message))
+            }
+            _ => Err(IpcError::internal("Unexpected daemon response")),
+        }
+    }
+
+    /// The terminal turn-diff sources the daemon recorded for the checkout at `worktree_path`
+    /// (see `DaemonRequest::TurnSources`). `None` when the daemon refused the request: only a
+    /// daemon from before turn sources does, and it recorded none.
+    pub async fn turn_sources(
+        &self,
+        worktree_path: String,
+        session_id: Option<String>,
+    ) -> Result<Option<Vec<crate::worktree::turn_snapshots::TurnDiffSourceDto>>, IpcError> {
+        match self.send_request(DaemonRequest::TurnSources { worktree_path, session_id }).await? {
+            DaemonResponse::TurnSourcesOk { sources } => Ok(Some(sources)),
+            DaemonResponse::Error { message, .. } => {
+                tracing::debug!(%message, "The daemon records no turn sources");
+                Ok(None)
             }
             _ => Err(IpcError::internal("Unexpected daemon response")),
         }

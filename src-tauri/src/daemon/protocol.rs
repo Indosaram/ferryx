@@ -467,8 +467,16 @@ pub enum TerminalStartup {
         mode: ContinueMode,
     },
     /// A fresh agent launch: the command and args the desktop agent settings resolved.
+    /// `account_id` is the account profile the person picked for this launch; the daemon
+    /// resolves its managed home (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`). Absent, the agent
+    /// starts on its default account. An older daemon ignores it.
     #[serde(rename_all = "camelCase")]
-    AgentLaunch { command: String, args: Vec<String> },
+    AgentLaunch {
+        command: String,
+        args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_id: Option<String>,
+    },
     /// A repository's worktree setup command, typed by the user into its settings. The daemon
     /// runs it under `/bin/sh -c` on macOS/Linux and under PowerShell on Windows, then leaves
     /// the pane in the user's shell.
@@ -1680,6 +1688,15 @@ pub enum DaemonRequest {
     },
     /// Host load and per-session process cost, sampled by the daemon on demand.
     ResourceUsage,
+    /// The turn-diff sources this daemon recorded for terminal agents in the checkout at
+    /// `worktree_path` (`worktree::turn_snapshots`), optionally for one session. Read-only. An
+    /// older daemon refuses the unknown request, which the client reads as no source.
+    #[serde(rename_all = "camelCase")]
+    TurnSources {
+        worktree_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+    },
     /// The owner's project decisions for a new agent session working in `cwd` (the local hook
     /// reporter asks on SessionStart). Empty when the project's switch is off, nothing applies,
     /// or the hub is not open here. Gated by `agentMemoryBlockV1`.
@@ -2421,6 +2438,10 @@ pub enum DaemonResponse {
         snapshot: crate::daemon::resource_usage::HostResourceSnapshot,
     },
     #[serde(rename_all = "camelCase")]
+    TurnSourcesOk {
+        sources: Vec<crate::worktree::turn_snapshots::TurnDiffSourceDto>,
+    },
+    #[serde(rename_all = "camelCase")]
     AgentPromptGetOk {
         prompt: Option<AgentPromptView>,
     },
@@ -2909,6 +2930,11 @@ pub enum DaemonStreamMessage<'a> {
             deserialize_with = "deserialize_lenient_option"
         )]
         kind: Option<AgentBlockedKind>,
+        /// The newest action the agent reported for itself (`AgentStateReport::last_action`,
+        /// already bounded), e.g. `Edited auth.rs`. Absent from older producers and omitted
+        /// when unknown, so a frame without one stays byte-identical for older peers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_action: Option<Cow<'a, str>>,
     },
     #[serde(rename_all = "camelCase")]
     RemoteStatus {
@@ -3530,6 +3556,7 @@ mod tests {
             state_source: None,
             outcome: None,
             kind: None,
+            last_action: None,
         };
         let line = serde_json::to_string(&frame).unwrap();
         assert!(line.contains("\"origin\":\"processDiscovered\""), "{line}");
@@ -4324,6 +4351,7 @@ mod tests {
             state_source: None,
             outcome: None,
             kind: None,
+            last_action: None,
         };
 
         // When: serialized through the production framing contract.
@@ -4359,6 +4387,7 @@ mod tests {
             state_source: None,
             outcome: None,
             kind: None,
+            last_action: None,
         };
         assert_eq!(
             encode_daemon_stream_frame(&live).expect("encode live frame"),
@@ -4401,6 +4430,7 @@ mod tests {
                 state_source: None,
                 outcome: None,
                 kind: None,
+                last_action: None,
             })
             .expect("encode self-reported frame"),
             "{\"type\":\"agentState\",\"sessionId\":\"pty-1\",\"state\":\"idle\"}\n"
@@ -4419,6 +4449,7 @@ mod tests {
             state_source: None,
             outcome: None,
             kind: None,
+            last_action: None,
         })
         .expect("encode release frame");
         assert!(
@@ -4446,6 +4477,7 @@ mod tests {
             state_source: AgentStateOrigin::Protocol.wire_source(),
             outcome: Some(AgentOutcome::Done),
             kind: Some(AgentBlockedKind::Permission),
+            last_action: None,
         }
     }
 
@@ -4477,6 +4509,7 @@ mod tests {
             state_source: None,
             outcome: None,
             kind: None,
+            last_action: None,
         };
         let encoded = encode_daemon_stream_frame(&plain).unwrap();
         assert_eq!(encoded, "{\"type\":\"agentState\",\"sessionId\":\"pty-1\",\"state\":\"idle\"}\n");
@@ -4555,6 +4588,27 @@ mod tests {
             assert!(!is_snapshot);
             assert_eq!(origin, PreProtocolOrigin::Agent);
         }
+    }
+
+    #[test]
+    fn last_action_round_trips_and_older_peers_still_decode_the_frame() {
+        let mut frame = protocol_frame("working");
+        if let DaemonStreamMessage::AgentState { last_action, .. } = &mut frame {
+            *last_action = Some(Cow::Borrowed("Edited auth.rs"));
+        }
+        let encoded = encode_daemon_stream_frame(&frame).unwrap();
+        let value: serde_json::Value = serde_json::from_str(encoded.trim()).unwrap();
+        assert_eq!(value["lastAction"], "Edited auth.rs");
+        assert_eq!(decode_daemon_stream_frame(&encoded).unwrap(), frame);
+        let PreProtocolStreamMessage::AgentState { state, .. } =
+            serde_json::from_str(encoded.trim()).expect("older peer ignores lastAction");
+        assert_eq!(state, "working");
+        // A frame from an older producer has no action.
+        let old = r#"{"type":"agentState","sessionId":"pty-1","state":"idle"}"#;
+        assert!(matches!(
+            decode_daemon_stream_frame(old).unwrap(),
+            DaemonStreamMessage::AgentState { last_action: None, .. }
+        ));
     }
 
     #[test]
@@ -5219,6 +5273,7 @@ mod tests {
         let launch = TerminalStartup::AgentLaunch {
             command: "claude".to_string(),
             args: vec!["--model".to_string(), "opus".to_string()],
+            account_id: None,
         };
         let json = serde_json::to_value(&launch).expect("serialize agent launch");
         assert_eq!(

@@ -2,11 +2,19 @@
 // are held back (plan D13: no push while a client shows the panel). The gateway forgets a client
 // that goes quiet after PANEL_PRESENCE_STALE (120 s), so a heartbeat well inside that keeps a
 // shown panel counted and a crashed or suspended page stops counting by itself.
+//
+// Every report also says whether the screen is being recorded or mirrored, so the gateway can
+// keep secrets out of pushes while it is. Only the native mobile shell can tell
+// (`get_screen_captured`, iOS); the web app and PWA report `false`.
 import { useEffect } from "react";
 
 import { jsonPost, type PushRequest } from "../lib/pushSubscription";
 
 export const PANEL_PRESENCE_HEARTBEAT_MS = 45_000;
+/** The native shell's command answering `{ supported, captured }`. */
+export const SCREEN_CAPTURED_COMMAND = "get_screen_captured";
+/** Dispatched on `window` by the native shell whenever capture starts or stops (`{ captured }`). */
+export const SCREEN_CAPTURE_EVENT = "ferryx:screen-capture-changed";
 
 /** Privacy signals sent with a presence report; a field left undefined is not sent. */
 export type PanelPresencePrivacy = {
@@ -15,6 +23,32 @@ export type PanelPresencePrivacy = {
   /** The person asked for pushes to stay silent. */
   readonly privacySilence?: boolean;
 };
+
+/** Reads the capture state; null when this runtime cannot tell (the report then says `false`). */
+export type ScreenCaptureReader = () => Promise<boolean> | null;
+
+type InvokeFn = (command: string) => Promise<unknown>;
+
+function inNativeShell(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+async function defaultInvoke(command: string): Promise<unknown> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke(command);
+}
+
+/**
+ * Asks the native shell whether the screen is captured. Outside the shell it answers null; an
+ * invoke failure or a malformed answer is `false`, never a thrown error.
+ */
+export function readScreenCaptured(invoke: InvokeFn = defaultInvoke, native: boolean = inNativeShell()): Promise<boolean> | null {
+  if (!native) return null;
+  return invoke(SCREEN_CAPTURED_COMMAND).then(
+    (state) => (state as { captured?: unknown } | null)?.captured === true,
+    () => false,
+  );
+}
 
 /** One report. Resolves false on any failure: presence is best effort, never user-facing. */
 export async function reportPanelVisible(
@@ -35,31 +69,67 @@ export async function reportPanelVisible(
 
 /**
  * Reports `shown` (the panel is the screen) while the page is in the foreground: on show, on a
- * heartbeat, and a final hidden on hide, background or unmount. `request` null reports nothing.
+ * heartbeat, on focus, on a capture change, and a final hidden on hide, background or unmount.
+ * Each report reads the capture state first; reports go out in the order they were asked for.
+ * `request` null reports nothing.
  */
-export function usePanelPresence(request: PushRequest | null, shown: boolean): void {
+export function usePanelPresence(
+  request: PushRequest | null,
+  shown: boolean,
+  readCapture: ScreenCaptureReader = readScreenCaptured,
+): void {
   useEffect(() => {
     if (!request) return;
     let reporting = false;
     let timer: ReturnType<typeof setInterval> | undefined;
+    // Reports waiting on a capture read; a report with nothing to wait for and nothing ahead of it
+    // is sent at once, so the web app reports in the same tick as its trigger.
+    let queue: Promise<unknown> | null = null;
+    const report = (visible: boolean, known?: boolean) => {
+      const capture = known === undefined ? readCapture() : null;
+      if (capture === null && queue === null) {
+        void reportPanelVisible(request, visible, { screenCaptured: known ?? false });
+        return;
+      }
+      const screenCaptured = capture ?? Promise.resolve(known ?? false);
+      const next: Promise<unknown> = (queue ?? Promise.resolve())
+        .then(() => screenCaptured)
+        .then((captured) => reportPanelVisible(request, visible, { screenCaptured: captured }))
+        .finally(() => {
+          if (queue === next) queue = null;
+        });
+      queue = next;
+    };
     const sync = () => {
       const visible = shown && document.visibilityState !== "hidden";
       if (visible && !reporting) {
         reporting = true;
-        void reportPanelVisible(request, true);
-        timer = setInterval(() => void reportPanelVisible(request, true), PANEL_PRESENCE_HEARTBEAT_MS);
+        report(true);
+        timer = setInterval(() => report(true), PANEL_PRESENCE_HEARTBEAT_MS);
       } else if (!visible && reporting) {
         reporting = false;
         clearInterval(timer);
-        void reportPanelVisible(request, false);
+        report(false);
       }
+    };
+    const onFocus = () => {
+      if (reporting) report(true);
+    };
+    const onCaptureChanged = (event: Event) => {
+      if (!reporting) return;
+      const captured = (event as CustomEvent<{ captured?: unknown } | null>).detail?.captured;
+      report(true, captured === true);
     };
     sync();
     document.addEventListener("visibilitychange", sync);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener(SCREEN_CAPTURE_EVENT, onCaptureChanged);
     return () => {
       document.removeEventListener("visibilitychange", sync);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener(SCREEN_CAPTURE_EVENT, onCaptureChanged);
       clearInterval(timer);
-      if (reporting) void reportPanelVisible(request, false);
+      if (reporting) report(false);
     };
-  }, [request, shown]);
+  }, [request, shown, readCapture]);
 }

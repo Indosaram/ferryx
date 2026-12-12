@@ -1,5 +1,5 @@
-import { Radio, RotateCcw, X } from "lucide-react";
-import type { KeyboardEvent } from "react";
+import { Radio, RotateCcw, Send, X } from "lucide-react";
+import { useState, type KeyboardEvent } from "react";
 
 import { isBroadcastActive, type BroadcastReceipt } from "../state/paneBroadcast";
 
@@ -13,6 +13,9 @@ export type BroadcastBannerProps = {
   /** Leaves broadcast mode (button or Escape while the banner has focus). */
   onExit: () => void;
   retrying?: boolean;
+  /** Sends one line to every selected pane; omitted, the banner offers no input. */
+  onSend?: (text: string) => void;
+  sending?: boolean;
 };
 
 function outcomeSummary(receipt: BroadcastReceipt): string[] {
@@ -34,7 +37,10 @@ export function BroadcastBanner({
   onRetryFailed,
   onExit,
   retrying = false,
+  onSend,
+  sending = false,
 }: BroadcastBannerProps) {
+  const [draft, setDraft] = useState("");
   if (!isBroadcastActive(selectedLeafIds)) return null;
   const retryable = receipt?.retryableLeafIds ?? [];
   const summary = receipt ? outcomeSummary(receipt) : [];
@@ -43,6 +49,11 @@ export function BroadcastBanner({
     event.preventDefault();
     event.stopPropagation();
     onExit();
+  };
+  const send = () => {
+    if (!onSend || sending || draft.length === 0) return;
+    onSend(draft);
+    setDraft("");
   };
 
   return (
@@ -61,6 +72,35 @@ export function BroadcastBanner({
         <span data-testid="broadcast-banner-summary" className="truncate text-muted-foreground">
           {summary.join(" · ")}
         </span>
+      ) : null}
+      {onSend ? (
+        <form
+          className="flex min-w-0 flex-1 items-center gap-1"
+          onSubmit={(event) => {
+            event.preventDefault();
+            send();
+          }}
+        >
+          <input
+            type="text"
+            data-testid="broadcast-banner-input"
+            aria-label="Broadcast input"
+            placeholder="Type a line for every selected pane"
+            value={draft}
+            disabled={sending}
+            onChange={(event) => setDraft(event.currentTarget.value)}
+            className="h-6 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-[12px] text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
+          />
+          <button
+            type="submit"
+            data-testid="broadcast-banner-send"
+            disabled={sending || draft.length === 0}
+            className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-0.5 hover:bg-accent disabled:opacity-50"
+          >
+            <Send className="size-3" aria-hidden />
+            Send
+          </button>
+        </form>
       ) : null}
       <div className="ml-auto flex items-center gap-1.5">
         {retryable.length > 0 ? (

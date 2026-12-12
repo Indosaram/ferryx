@@ -3418,12 +3418,37 @@ async fn follow_holder_pairing_with<P, PF>(
 /// The hub directory: the directory of the hub database this daemon opens (the open hub's,
 /// else the configured one before it opened).
 fn daemon_hub_dir() -> std::path::PathBuf {
-    let database = match supervisor_launch() {
-        Some(launch) => launch.config.database_path.clone(),
-        None => HubConfig::load().ok().and_then(|config| config.database_path),
+    hub_database_path().parent().map(std::path::Path::to_path_buf).unwrap_or_default()
+}
+
+/// The hub database: the open hub's, else the configured one, else the default. Blocking when
+/// no hub is open in this process (reads the hub config).
+pub fn hub_database_path() -> std::path::PathBuf {
+    match supervisor_launch() {
+        Some(launch) => hub_database(&launch.config),
+        None => hub_database(&HubConfig::load().unwrap_or_default()),
     }
-    .unwrap_or_else(ferryx_hub::hub::default_database_path);
-    database.parent().map(std::path::Path::to_path_buf).unwrap_or_default()
+}
+
+/// A hub database pool for an operator command: the open hub's own pool when this process
+/// opened it, else a one-connection pool over the existing hub database, never created or
+/// migrated here (the desktop process reading the daemon's hub).
+pub async fn operator_hub_pool() -> Result<ferryx_hub::goals::SqlitePool, String> {
+    if let Some(launch) = supervisor_launch() {
+        return Ok(launch.hub.pool.clone());
+    }
+    let path = tokio::task::spawn_blocking(hub_database_path)
+        .await
+        .map_err(|error| format!("hub database path: {error}"))?;
+    ferryx_hub::storage::connect_existing(&path)
+        .await
+        .map_err(|error| format!("hub database {}: {error}", path.display()))
+}
+
+/// The agent control over this machine's daemon socket, for an operator command run outside
+/// the daemon. Reads only: a send through it would never be confirmed (no in-process observer).
+pub fn operator_agent_control() -> Arc<dyn AgentControl> {
+    Arc::new(DaemonBridge { client: DaemonClient::new(), gateway: None })
 }
 
 /// First-rollout adoption (plan todo 13): the first time this daemon learns another machine
@@ -4894,13 +4919,13 @@ pub async fn supervisor_read(
         SupervisorReadAction::Memory => supervisor_memory(state, SupervisorCaller::Desktop).await,
         SupervisorReadAction::Transcript { cursor } => supervisor_transcript(state, cursor.unwrap_or(0)).await,
         SupervisorReadAction::Panel => Ok(json!(supervisor_panel(state).await)),
-        SupervisorReadAction::Prs => Ok(json!(supervisor_prs().unwrap_or(
-            ferryx_hub::supervisor::pr_lane::PrLane {
+        SupervisorReadAction::Prs => Ok(json!(supervisor_prs()
+            .unwrap_or(ferryx_hub::supervisor::pr_lane::PrLane {
                 prs: Vec::new(),
                 outage: None,
                 refreshed_at_ms: 0,
-            }
-        ))),
+            })
+            .feed())),
         SupervisorReadAction::Fleet => Ok(json!({ "sessions": panel_autonomy::fleet_sessions(state).await })),
         SupervisorReadAction::Role => Ok(supervisor_role()),
     }
@@ -5114,7 +5139,7 @@ pub fn publish_panel_prs(lane: &ferryx_hub::supervisor::pr_lane::PrLane) {
         changed
     };
     if changed {
-        let _ = PANEL_EVENTS.send(json!({ "type": PANEL_PRS_EVENT, "lane": lane }));
+        let _ = PANEL_EVENTS.send(json!({ "type": PANEL_PRS_EVENT, "lane": lane.feed() }));
     }
 }
 
@@ -5181,14 +5206,27 @@ pub async fn supervisor_panel(state: &Arc<RemoteGatewayState>) -> ferryx_hub::su
         }
         Err(_) => PANEL_PAUSED.load(std::sync::atomic::Ordering::Acquire),
     };
-    ferryx_hub::fleet::assemble_panel(
+    let snapshot = ferryx_hub::fleet::assemble_panel(
         &sources,
         sessions,
         paused,
         hub_running(state).await,
         unix_ms() - PANEL_LOG_WINDOW_MS,
     )
-    .await
+    .await;
+    with_pr_lane(snapshot, supervisor_prs().as_ref())
+}
+
+/// The panel snapshot with the pull-request lane's typed feed ([`PrLane::feed`]), every PR's
+/// individual checks included; unchanged before the first lane refresh.
+///
+/// [`PrLane::feed`]: ferryx_hub::supervisor::pr_lane::PrLane::feed
+fn with_pr_lane(
+    mut snapshot: ferryx_hub::supervisor::panel_contract::PanelSnapshot,
+    lane: Option<&ferryx_hub::supervisor::pr_lane::PrLane>,
+) -> ferryx_hub::supervisor::panel_contract::PanelSnapshot {
+    snapshot.pr_lane = lane.map(ferryx_hub::supervisor::pr_lane::PrLane::feed);
+    snapshot
 }
 
 /// This daemon's supervisor role for a local reader: `standby` with the holder, or serving.
@@ -10399,5 +10437,72 @@ mod tests {
                 .await
                 .unwrap()
         }
+    }
+
+    #[test]
+    fn the_panel_snapshot_carries_the_pr_lane_feed_with_each_failing_check() {
+        use ferryx_hub::supervisor::panel_contract::PanelSnapshot;
+        use ferryx_hub::supervisor::pr_lane::{CheckState, PrCheck, PrCheckState, PrLane, PrLaneKind, PullRequest};
+        let empty = PanelSnapshot {
+            decisions: Vec::new(),
+            handling: Vec::new(),
+            sessions: Vec::new(),
+            log: Vec::new(),
+            rules: Vec::new(),
+            paused: false,
+            setup_required: false,
+            work: Vec::new(),
+            pr_lane: None,
+        };
+        let before = serde_json::to_value(with_pr_lane(empty.clone(), None)).unwrap();
+        assert!(before.get("prLane").is_none(), "no lane before the first refresh");
+
+        let lane = PrLane {
+            prs: vec![PullRequest {
+                url: "https://github.com/o/r/pull/7".into(),
+                title: "Fix build".into(),
+                number: 7,
+                repo: "o/r".into(),
+                head_ref_name: "feat/fix".into(),
+                is_draft: false,
+                review_decision: None,
+                checks: CheckState::Failure,
+                pr_checks: vec![
+                    PrCheck {
+                        name: "lint".into(),
+                        state: PrCheckState::Failing,
+                        details_url: Some("https://ci.example/lint".into()),
+                        truncated_hint: false,
+                    },
+                    PrCheck {
+                        name: "unit".into(),
+                        state: PrCheckState::Passing,
+                        details_url: None,
+                        truncated_hint: false,
+                    },
+                ],
+                review_requested: false,
+                updated_at: "2026-12-10T00:00:00Z".into(),
+                lane: PrLaneKind::Failing,
+            }],
+            outage: None,
+            refreshed_at_ms: 9,
+        };
+        let snapshot = with_pr_lane(empty, Some(&lane));
+        let wire = serde_json::to_value(&snapshot).unwrap();
+        let feed = &wire["prLane"];
+        assert_eq!(feed["status"], json!({ "kind": "ok" }));
+        assert_eq!(feed["refreshedAtMs"], 9);
+        assert_eq!(feed["outage"], Value::Null);
+        let pr = &feed["prs"][0];
+        assert_eq!(pr["lane"], "failing");
+        assert_eq!(pr["checks"], "failure");
+        assert_eq!(
+            pr["prChecks"][0],
+            json!({ "name": "lint", "state": "failing", "detailsUrl": "https://ci.example/lint", "truncatedHint": false })
+        );
+        assert_eq!(pr["prChecks"][1]["state"], "passing");
+        let read: PanelSnapshot = serde_json::from_value(wire).unwrap();
+        assert_eq!(read.pr_lane, Some(lane.feed()));
     }
 }

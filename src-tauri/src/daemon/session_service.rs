@@ -55,6 +55,7 @@ mod session_metadata_events;
 mod session_metadata_forward;
 #[path = "session_metadata_provider.rs"]
 mod session_metadata_provider;
+pub(crate) use session_metadata_provider::AgentReportObservation;
 
 const SPAWN_REQUEST_TTL: Duration = Duration::from_secs(30);
 
@@ -202,6 +203,39 @@ pub(crate) struct SpawnOptions {
 
 pub(crate) type WorktreeCustodyCallback = Arc<dyn Fn(&str, &Path) + Send + Sync>;
 
+/// The managed account home a manual agent launch names (`AgentLaunch.account_id`). The
+/// account must exist and belong to the provider the launch command starts; a launch without
+/// an account keeps the default home. A refusal keeps the account's typed code. Account homes
+/// live on this machine, so an SSH project's launch cannot name one.
+async fn launch_account_pane(
+    workspace_id: &str,
+    startup: Option<&TerminalStartup>,
+) -> Result<PaneSpawnOptions, SpawnError> {
+    let Some(TerminalStartup::AgentLaunch { command, account_id: Some(account_id), .. }) = startup else {
+        return Ok(PaneSpawnOptions::default());
+    };
+    if crate::ssh::projects::is_remote(workspace_id) {
+        return Err(SpawnError::Structured(crate::ipc::IpcError::new(
+            crate::ipc::error::IpcErrorCode::Unsupported,
+            "ACCOUNT_REMOTE_UNSUPPORTED: an account can be picked only for agents on this computer",
+        )));
+    }
+    let account_id = account_id.clone();
+    let program = vec![command.trim().to_string()];
+    let (account_id, home) = crate::ipc::run_blocking(move || {
+        let store = crate::agent_accounts::AgentAccountStore::from_env()?;
+        let profile = store.profile(&account_id)?;
+        if crate::agent_accounts::AccountProvider::from_command(&program) != Some(profile.provider) {
+            return Err(crate::agent_accounts::AccountError::ProviderMismatch.into());
+        }
+        let home = store.resolve_account_home(&account_id)?;
+        Ok((account_id, home))
+    })
+    .await
+    .map_err(SpawnError::Structured)?;
+    Ok(PaneSpawnOptions { account_id: Some(account_id), resolved_account_home: Some(home), ..Default::default() })
+}
+
 /// Internal extension kept separate because wire callers construct SpawnOptions exhaustively.
 #[derive(Clone, Default)]
 pub(crate) struct PaneSpawnOptions {
@@ -219,6 +253,84 @@ pub(crate) struct PaneSpawnOptions {
 impl SpawnOptions {
     pub(crate) fn with_pane_env(self, pane: PaneSpawnOptions) -> (Self, PaneSpawnOptions) {
         (self, pane)
+    }
+}
+
+/// Names this daemon runtime in the pane custody ledger: its socket path, shared by every
+/// handover generation of one runtime and distinct for a development build.
+pub(crate) fn pane_custody_owner() -> String {
+    super::get_socket_path().to_string_lossy().into_owned()
+}
+
+/// The daemon's own worktree custody hooks: a pane whose cwd lies in a managed checkout holds it
+/// (lock reason `ferryx:<session id>`) from spawn to exit, recorded in `ledger` so a crash is
+/// reconciled at the next start. A cwd outside every managed checkout is a no-op, and a custody
+/// failure is logged without failing the spawn or the exit. Both hooks block (Git and the
+/// ledger); the spawn path calls them on its blocking worker.
+pub(crate) fn pane_custody_callbacks(
+    ledger: PathBuf,
+    owner: String,
+) -> (WorktreeCustodyCallback, WorktreeCustodyCallback) {
+    let spawn_ledger = ledger.clone();
+    let on_spawn: WorktreeCustodyCallback = Arc::new(move |session_id: &str, path: &Path| {
+        let now_ms = crate::agent_accounts::now_ms();
+        if let Err(error) =
+            crate::worktree::custody::acquire_for_pane(&spawn_ledger, &owner, path, session_id, now_ms)
+        {
+            tracing::warn!(session_id, path = %path.display(), %error, "Worktree custody was not taken; the pane runs without it");
+        }
+    });
+    let on_exit: WorktreeCustodyCallback = Arc::new(move |session_id: &str, path: &Path| {
+        let now_ms = crate::agent_accounts::now_ms();
+        if let Err(error) = crate::worktree::custody::release_for_pane(&ledger, session_id, now_ms) {
+            tracing::warn!(session_id, path = %path.display(), %error, "Worktree custody was not released; the next start reconciles it");
+        }
+    });
+    (on_spawn, on_exit)
+}
+
+#[cfg(test)]
+mod pane_custody_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn the_daemon_custody_hooks_hold_a_managed_checkout_from_spawn_to_exit_and_restart_clears_a_crash() {
+        let (temp, manager) = crate::worktree::tests::setup_test_repo();
+        let path = manager.worktree_path_for("ws", "hooked").unwrap();
+        manager
+            .create_worktree(crate::worktree::CreateWorktreeOptions::new("ws", "hooked", &path))
+            .unwrap();
+        let ledger = temp.path().join("state").join(crate::worktree::custody::PANE_LEDGER_FILE);
+        let (on_spawn, on_exit) = pane_custody_callbacks(ledger.clone(), "runtime-a".into());
+        let canonical = fs::canonicalize(&path).unwrap();
+        let lock = || {
+            crate::worktree::git_worktree_list(manager.repo_root())
+                .unwrap()
+                .into_iter()
+                .find(|row| row.path == canonical)
+                .unwrap()
+                .locked
+        };
+
+        on_spawn("pane-1", &path);
+        assert_eq!(lock().as_deref(), Some("ferryx:pane-1"));
+        on_exit("pane-1", &path);
+        assert_eq!(lock(), None);
+
+        // The daemon dies with a pane open: its exit hook never runs, and the next start
+        // releases the holder because no live session answers for it.
+        on_spawn("pane-crashed", &path);
+        assert_eq!(lock().as_deref(), Some("ferryx:pane-crashed"));
+        let candidates = crate::worktree::custody::pane_holders(&ledger, "runtime-a").unwrap();
+        assert_eq!(candidates, BTreeSet::from(["pane-crashed".to_string()]));
+        crate::worktree::custody::reconcile_pane_holders(&ledger, &candidates, &BTreeSet::new(), 10).unwrap();
+        assert_eq!(lock(), None);
+
+        // A pane outside every managed checkout takes no custody and records nothing.
+        on_spawn("pane-primary", manager.repo_root());
+        on_exit("pane-primary", manager.repo_root());
+        assert!(crate::worktree::custody::pane_holders(&ledger, "runtime-a").unwrap().is_empty());
     }
 }
 
@@ -990,6 +1102,12 @@ pub struct DaemonSessionService {
 }
 
 impl DaemonSessionService {
+    /// Where this daemon records the worktree custody its panes hold, beside its other durable
+    /// state.
+    pub(crate) fn pane_custody_ledger(&self) -> PathBuf {
+        self.remote_sessions_path.with_file_name(crate::worktree::custody::PANE_LEDGER_FILE)
+    }
+
     #[cfg(test)]
     pub(crate) fn set_test_shell_command(&self, cmd: portable_pty::CommandBuilder) {
         *self.test_shell_command.lock() = Some(cmd);
@@ -1703,7 +1821,7 @@ impl DaemonSessionService {
                 client_request_id,
                 workspace_id,
                 SpawnOptions { worktree, cwd: Some(cwd), cols: 120, rows: 32, shell: None },
-                Some(TerminalStartup::AgentLaunch { command, args }),
+                Some(TerminalStartup::AgentLaunch { command, args, account_id: None }),
                 None,
                 #[cfg(test)]
                 None,
@@ -3656,8 +3774,9 @@ impl DaemonSessionService {
         startup: Option<TerminalStartup>,
         #[cfg(test)] helper_home: Option<String>,
     ) -> Result<String, SpawnError> {
+        let pane = launch_account_pane(workspace_id, startup.as_ref()).await?;
         self.handle_spawn_with_pane_env(
-            client_request_id, workspace_id, options.with_pane_env(PaneSpawnOptions::default()), startup,
+            client_request_id, workspace_id, options.with_pane_env(pane), startup,
             #[cfg(test)] helper_home,
         ).await
     }
@@ -3670,7 +3789,12 @@ impl DaemonSessionService {
         startup: Option<TerminalStartup>,
         #[cfg(test)] helper_home: Option<String>,
     ) -> Result<String, SpawnError> {
-        let (options, pane_options) = options;
+        let (options, mut pane_options) = options;
+        if pane_options.on_worktree_spawn.is_none() && pane_options.on_worktree_exit.is_none() {
+            let (on_spawn, on_exit) = pane_custody_callbacks(self.pane_custody_ledger(), pane_custody_owner());
+            pane_options.on_worktree_spawn = Some(on_spawn);
+            pane_options.on_worktree_exit = Some(on_exit);
+        }
         if pane_options.account_id.is_some() && pane_options.resolved_account_home.is_none() {
             return Err(SpawnError::Other("ACCOUNT_HOME_UNRESOLVED".into()));
         }
@@ -4486,7 +4610,13 @@ impl DaemonSessionService {
                         },
                     )
                     .map_err(|e| SpawnError::Other(e.to_string()))?;
-                let custody_path = spawn_worktree.as_ref().map(|_| default_cwd.clone());
+                // A pane opened in a managed checkout (by identity, or by a cwd inside one) holds it.
+                let custody_path = spawn_worktree
+                    .as_ref()
+                    .map(|_| default_cwd.clone())
+                    .or_else(|| {
+                        crate::worktree::custody::pane_checkout(&resolved_cwd).map(|(_, root, _)| root)
+                    });
                 if let (Some(callback), Some(path)) = (&pane_options.on_worktree_spawn, &custody_path) {
                     callback(&session_id, path);
                 }

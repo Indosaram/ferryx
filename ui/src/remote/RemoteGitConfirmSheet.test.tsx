@@ -5,7 +5,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { remoteGitWriteBody, RemoteGitConfirmSheet, type RemoteGitConfirmSheetProps } from "./RemoteGitConfirmSheet";
+import { APPROVAL_ISSUE_PATH, remoteGitWriteBody, RemoteGitConfirmSheet, type RemoteGitConfirmSheetProps } from "./RemoteGitConfirmSheet";
 
 const transport = vi.hoisted(() => ({
   relayE2EFor: vi.fn(),
@@ -179,6 +179,38 @@ describe("RemoteGitConfirmSheet", () => {
     const [first, second] = posted().map((call) => call.body.confirmation as { requestId: string; expectedHeadSha: string });
     expect(second.expectedHeadSha).toBe(HEAD2);
     expect(second.requestId).not.toBe(first.requestId);
+  });
+
+  it("asks the computer to approve the shown digest before a merge and sends the receipt it issued", async () => {
+    const worktreePath = "/repo/.ferryx-worktrees/ws-1/feature";
+    transport.remoteFetchE2E
+      .mockResolvedValueOnce(reply(200, { receiptId: "receipt-9" }))
+      .mockResolvedValueOnce(
+        reply(200, { requestId: "r", action: "prMergeSquash", repoId: "ws-1/ws-1/feature", repository: "o/r", prNumber: 12, headBranch: BRANCH, baseBranch: "main", expectedHeadSha: HEAD, status: "applied", recordedAtMs: 1 }),
+      );
+    renderSheet({ approvalReceiptId: null, worktreePath });
+    const shownDigest = screen.getByTestId("git-write-digest").getAttribute("title");
+
+    fireEvent.click(confirmButton());
+    await screen.findByTestId("git-write-receipt");
+
+    const [issue, merge] = posted();
+    expect(issue).toEqual({ path: APPROVAL_ISSUE_PATH, body: { op: "prMergeSquash", targetDigest: shownDigest, worktreePath } });
+    expect(merge.path).toBe("/api/v1/github/pr/merge");
+    expect(merge.body.approvalReceiptId).toBe("receipt-9");
+    expect((merge.body.confirmation as { confirmationDigest: string }).confirmationDigest).toBe(shownDigest);
+    const [, , issueInit] = transport.remoteFetchE2E.mock.calls[0];
+    expect((issueInit as RequestInit).headers).toEqual({ Authorization: "Bearer device-token", "Content-Type": "application/json" });
+  });
+
+  it("sends no write when the approval is refused, and lets the person retry", async () => {
+    transport.remoteFetchE2E.mockResolvedValueOnce(reply(403, { code: "APPROVAL_REQUIRED", message: "owner must approve" }));
+    renderSheet({ action: "land", prNumber: null, approvalReceiptId: null, worktreePath: "/repo/.ferryx-worktrees/ws-1/feature" });
+    fireEvent.click(confirmButton("Confirm land"));
+
+    expect((await screen.findByTestId("git-write-error")).getAttribute("data-error-code")).toBe("APPROVAL_REQUIRED");
+    expect(posted().map((call) => call.path)).toEqual([APPROVAL_ISSUE_PATH]);
+    expect(confirmButton("Retry land")).not.toBeDisabled();
   });
 
   it("builds commit and push bodies from ids and the fence only, never a path", () => {
