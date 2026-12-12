@@ -510,7 +510,7 @@ pub struct PairedOwnerSnapshot {
     pub exit_code: Option<i32>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PairedRecoveryOutcome {
     pub backend_session_id: String,
@@ -520,6 +520,18 @@ pub struct PairedRecoveryOutcome {
     pub state: String,
     pub blocked_reason: Option<String>,
     pub exit_code: Option<i32>,
+}
+
+/// Publishes `next` only when it differs from the current outcome, so a subscriber wakes once
+/// per real change and never for a republish of the same tuple.
+fn publish_outcome(sender: &tokio::sync::watch::Sender<PairedRecoveryOutcome>, next: PairedRecoveryOutcome) {
+    sender.send_if_modified(|current| {
+        if *current == next {
+            return false;
+        }
+        *current = next;
+        true
+    });
 }
 
 #[cfg(feature = "local-split-qa")]
@@ -962,7 +974,11 @@ impl Runtime {
                 *task_live.lock() = proxy.live_state();
                 let (outcome, exit_code) = proxy.outcome();
                 *actor_status.lock() = (outcome.into(), proxy.controller(), exit_code, proxy.blocked_reason().map(str::to_owned));
-                outcome_tx.send_replace(PairedRecoveryOutcome {
+                // Every pass of this loop republishes, including keepalive pings and route
+                // wake-ups that change nothing. Subscribers (attach streams, the machine
+                // gateway) emit one status frame per notification, so only a real change may
+                // notify them.
+                publish_outcome(&outcome_tx, PairedRecoveryOutcome {
                     backend_session_id: task_id.clone(),
                     daemon_epoch: proxy.descriptor().target.daemon_epoch.0.to_string(),
                     incarnation: actor_incarnation.clone(),
@@ -1134,12 +1150,14 @@ impl Runtime {
                         recovery_at = None;
                         if proxy.can_recover() {
                             *actor_status.lock() = ("owner_unavailable".into(), None, None, None);
-                            outcome_tx.send_modify(|outcome| {
-                                outcome.state = "owner_unavailable".into();
-                                outcome.generation = None;
-                                outcome.blocked_reason = None;
-                                outcome.exit_code = None;
-                            });
+                            let unavailable = PairedRecoveryOutcome {
+                                state: "owner_unavailable".into(),
+                                generation: None,
+                                blocked_reason: None,
+                                exit_code: None,
+                                ..outcome_tx.borrow().clone()
+                            };
+                            publish_outcome(&outcome_tx, unavailable);
                             let mut geometry = None;
                             let recovery_host = proxy.descriptor().host_id.clone();
                             let recovery_epoch = proxy.descriptor().target.daemon_epoch.0.to_string();
@@ -3061,6 +3079,25 @@ mod tests {
         assert_eq!(snapshot.generation, None);
         assert_eq!(snapshot.exit_code, None);
         runtime.detach(&id).await.unwrap();
+    }
+
+    #[test]
+    fn republishing_the_same_outcome_does_not_wake_subscribers() {
+        let outcome = PairedRecoveryOutcome {
+            backend_session_id: "s".into(),
+            daemon_epoch: "1".into(),
+            incarnation: "i".into(),
+            generation: None,
+            state: "blocked".into(),
+            blocked_reason: Some("PAIRED_HOST_UNAUTHORIZED".into()),
+            exit_code: None,
+        };
+        let (sender, mut receiver) = tokio::sync::watch::channel(outcome.clone());
+        publish_outcome(&sender, outcome.clone());
+        assert!(!receiver.has_changed().unwrap(), "an identical outcome must not notify");
+        publish_outcome(&sender, PairedRecoveryOutcome { state: "owner_unavailable".into(), blocked_reason: None, ..outcome });
+        assert!(receiver.has_changed().unwrap(), "a changed outcome must notify");
+        assert_eq!(receiver.borrow_and_update().state, "owner_unavailable");
     }
 
     #[cfg(feature = "local-split-qa")]
