@@ -60,6 +60,7 @@ pub mod session;
 mod sleep_inhibit;
 pub mod windows_logic;
 pub mod windows_session;
+pub mod worker_control;
 
 #[cfg(test)]
 #[path = "../../test-support/allocations.rs"]
