@@ -97,6 +97,16 @@ impl DaemonSessionService {
             return Ok(());
         }
         let _recovery = self.session_router.recovery_lock.lock().await;
+        self.recover_retained_session_locked(id, paired_hosts).await
+    }
+
+    /// Runs dead-predecessor retained-session recovery while the caller already holds
+    /// `self.session_router.recovery_lock`.
+    pub(crate) async fn recover_retained_session_locked(
+        &self,
+        id: &str,
+        paired_hosts: &crate::paired_host::service::PairedHostService,
+    ) -> Result<(), String> {
         let Some(peer) = self.session_router.find_legacy_peer_for_session(id) else {
             return Ok(());
         };

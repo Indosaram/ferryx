@@ -177,11 +177,14 @@ async fn cooperative_drain_releases_ssh_session_from_draining_predecessor_and_re
     let pred_terminals = Arc::new(TerminalService::with_remote_connector_for_test(Arc::new(
         RetryConnector(pred_helper),
     )));
+    let shared_config = dir.path().join("shared-config");
+    let shared_auth = dir.path().join("shared-auth");
     let predecessor = Arc::new(DaemonServer::new_with_terminal_service(
-        Some(dir.path().join("pred-config")),
-        Some(dir.path().join("pred-auth")),
+        Some(shared_config.clone()),
+        Some(shared_auth.clone()),
         Some(pred_terminals),
     ));
+    persist_ssh(&predecessor, "drain-ssh");
     let record = handover_persistence_record("drain-ssh", "existing-target");
     let descriptor: crate::terminal::remote::RemoteSessionDescriptor =
         serde_json::from_value(record["descriptor"].clone()).unwrap();
@@ -189,6 +192,13 @@ async fn cooperative_drain_releases_ssh_session_from_draining_predecessor_and_re
         .terminal_service
         .remote()
         .restore(descriptor)
+        .unwrap();
+    predecessor
+        .session_service
+        .record_desktop_geometry("drain-ssh", 120, 40);
+    predecessor
+        .session_service
+        .watch_remote_session("drain-ssh")
         .unwrap();
     assert!(predecessor.terminal_service.remote().contains("drain-ssh"));
 
@@ -215,7 +225,8 @@ async fn cooperative_drain_releases_ssh_session_from_draining_predecessor_and_re
         .unwrap();
     assert!(predecessor.handover_manager.is_draining());
 
-    // Build successor with the same durable remote session descriptor and legacy route.
+    // Build successor sharing the same config/auth directories (and therefore the same
+    // `remote_sessions.json` file on disk) just like real generation handover.
     let (_succ_reads, succ_rx) = tokio::sync::mpsc::unbounded_channel();
     let (_, succ_inner_rx) = tokio::sync::mpsc::unbounded_channel();
     let succ_helper = Arc::new(RetryHelper {
@@ -229,11 +240,14 @@ async fn cooperative_drain_releases_ssh_session_from_draining_predecessor_and_re
         RetryConnector(succ_helper),
     )));
     let successor = Arc::new(DaemonServer::new_with_terminal_service(
-        Some(dir.path().join("succ-config")),
-        Some(dir.path().join("succ-auth")),
+        Some(shared_config),
+        Some(shared_auth),
         Some(succ_terminals),
     ));
-    persist_ssh(&successor, "drain-ssh");
+    assert_eq!(
+        predecessor.remote_sessions_path, successor.remote_sessions_path,
+        "predecessor and successor must share remote_sessions.json"
+    );
     let peer = Arc::new(crate::daemon::proxy::LegacyPeer::new(
         legacy_sock,
         vec!["drain-ssh".into()],
@@ -245,11 +259,19 @@ async fn cooperative_drain_releases_ssh_session_from_draining_predecessor_and_re
         .drain_retained_sessions(&successor.paired_hosts)
         .await;
     let _ = tokio::time::timeout(Duration::from_secs(5), pred_task).await;
+    // Give predecessor's background `watch_remote_session` task time to observe `release_local`
+    // and run its teardown branch so any accidental `remove_persisted_remote_record` would fire.
+    tokio::time::sleep(Duration::from_millis(100)).await;
 
     assert_eq!(drained, 1, "expected 1 retained SSH session to be cooperatively drained");
     assert!(
         !predecessor.terminal_service.remote().contains("drain-ssh"),
         "predecessor must release local ownership of drained SSH session"
+    );
+    assert_eq!(
+        predecessor.session_service.desktop_geometry("drain-ssh"),
+        None,
+        "predecessor must release local desktop geometry metadata on cooperative drain"
     );
     assert!(
         retired_flag.load(std::sync::atomic::Ordering::SeqCst),
@@ -262,6 +284,23 @@ async fn cooperative_drain_releases_ssh_session_from_draining_predecessor_and_re
     assert!(
         successor.session_router.find_legacy_peer_for_session("drain-ssh").is_none(),
         "legacy route must be pruned after cooperative drain"
+    );
+    let persisted = crate::session::load_session_from_path(&successor.remote_sessions_path)
+        .expect("shared remote_sessions.json must still load");
+    let records = persisted
+        .extra
+        .get("remoteSessions")
+        .and_then(|value| value.as_array())
+        .expect("remoteSessions array must survive predecessor watcher exit");
+    assert!(
+        records.iter().any(|entry| {
+            entry
+                .get("descriptor")
+                .and_then(|d| d.get("backendSessionId"))
+                .and_then(|v| v.as_str())
+                == Some("drain-ssh")
+        }),
+        "predecessor watcher must NOT delete shared remote_sessions.json entry on cooperative release"
     );
     successor.terminal_service.remote().close("drain-ssh").await.unwrap();
 }
@@ -295,3 +334,148 @@ async fn cooperative_drain_refuses_when_predecessor_is_not_draining() {
     assert!(!successor.terminal_service.remote().contains("active-ssh"));
     assert!(successor.session_router.find_legacy_peer_for_session("active-ssh").is_some());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn concurrent_remote_session_details_never_returns_null_during_cooperative_drain() {
+    let (dir, _) = fixture();
+    let (_pred_reads, pred_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_, pred_inner_rx) = tokio::sync::mpsc::unbounded_channel();
+    let pred_helper = Arc::new(RetryHelper {
+        inner: LiveFakeHelper {
+            reads: tokio::sync::Mutex::new(pred_inner_rx),
+            written: tokio::sync::watch::channel(Vec::new()).0,
+        },
+        reads: tokio::sync::Mutex::new(pred_rx),
+    });
+    let pred_terminals = Arc::new(TerminalService::with_remote_connector_for_test(Arc::new(
+        RetryConnector(pred_helper),
+    )));
+    let shared_config = dir.path().join("race-config");
+    let shared_auth = dir.path().join("race-auth");
+    let predecessor = Arc::new(DaemonServer::new_with_terminal_service(
+        Some(shared_config.clone()),
+        Some(shared_auth.clone()),
+        Some(pred_terminals),
+    ));
+    persist_ssh(&predecessor, "race-ssh");
+    let record = handover_persistence_record("race-ssh", "existing-target");
+    let descriptor: crate::terminal::remote::RemoteSessionDescriptor =
+        serde_json::from_value(record["descriptor"].clone()).unwrap();
+    predecessor
+        .terminal_service
+        .remote()
+        .restore(descriptor)
+        .unwrap();
+    predecessor.handover_manager.set_retirement_action(|| {});
+
+    let legacy_sock = dir.path().join(format!("legacy-{}-3.sock", std::process::id()));
+    let listener = tokio::net::UnixListener::bind(&legacy_sock).unwrap();
+    predecessor.handover_manager.force_prepared_for_test(legacy_sock.clone());
+    predecessor
+        .handover_manager
+        .commit_handover(&predecessor.terminal_service)
+        .unwrap();
+
+    // Predecessor proxy that adds a 40ms pause right after executing `ReleaseRetainedSession`
+    // before returning `ReleaseRetainedSessionOk`, widening the handover window to make any
+    // unlocked `RemoteSessionDetails` probe deterministic.
+    let pred_serving = Arc::clone(&predecessor);
+    let pred_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let pred_conn = Arc::clone(&pred_serving);
+            tokio::spawn(async move {
+                let (client_r, mut client_w) = stream.into_split();
+                let (proxy_a, proxy_b) = tokio::io::duplex(65536);
+                let pred_worker = tokio::spawn(async move {
+                    pred_conn.handle_client(proxy_b).await;
+                });
+                let (proxy_r, mut proxy_w) = tokio::io::split(proxy_a);
+                let forward_req = async move {
+                    let mut lines = BufReader::new(client_r).lines();
+                    while let Ok(Some(mut line)) = lines.next_line().await {
+                        line.push('\n');
+                        if proxy_w.write_all(line.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        let _ = proxy_w.flush().await;
+                    }
+                };
+                let forward_resp = async move {
+                    let mut lines = BufReader::new(proxy_r).lines();
+                    while let Ok(Some(mut line)) = lines.next_line().await {
+                        if line.contains("releaseRetainedSessionOk") {
+                            tokio::time::sleep(Duration::from_millis(40)).await;
+                        }
+                        line.push('\n');
+                        if client_w.write_all(line.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        let _ = client_w.flush().await;
+                    }
+                };
+                tokio::join!(forward_req, forward_resp);
+                let _ = pred_worker.await;
+            });
+        }
+    });
+
+    let (_succ_reads, succ_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_, succ_inner_rx) = tokio::sync::mpsc::unbounded_channel();
+    let succ_helper = Arc::new(RetryHelper {
+        inner: LiveFakeHelper {
+            reads: tokio::sync::Mutex::new(succ_inner_rx),
+            written: tokio::sync::watch::channel(Vec::new()).0,
+        },
+        reads: tokio::sync::Mutex::new(succ_rx),
+    });
+    let succ_terminals = Arc::new(TerminalService::with_remote_connector_for_test(Arc::new(
+        RetryConnector(succ_helper),
+    )));
+    let successor = Arc::new(DaemonServer::new_with_terminal_service(
+        Some(shared_config),
+        Some(shared_auth),
+        Some(succ_terminals),
+    ));
+    successor.session_router.add_legacy_peer(Arc::new(
+        crate::daemon::proxy::LegacyPeer::new(legacy_sock, vec!["race-ssh".into()]),
+    ));
+
+    let succ_drain = Arc::clone(&successor);
+    let drain_fut = async move {
+        succ_drain
+            .session_service
+            .drain_retained_sessions(&succ_drain.paired_hosts)
+            .await
+    };
+    let succ_probe = Arc::clone(&successor);
+    let probe_fut = async move {
+        for _ in 0..8 {
+            tokio::time::sleep(Duration::from_millis(8)).await;
+            let resp = request(
+                &succ_probe,
+                DaemonRequest::RemoteSessionDetails {
+                    session_id: "race-ssh".into(),
+                },
+            )
+            .await;
+            match resp {
+                DaemonResponse::RemoteSessionDetailsOk {
+                    details: Some(details),
+                    ..
+                } => {
+                    assert_eq!(details.descriptor.backend_session_id, "race-ssh");
+                }
+                other => panic!(
+                    "RemoteSessionDetails must never return details:null or error during drain: {other:?}"
+                ),
+            }
+        }
+    };
+
+    let (drained, ()) = tokio::join!(drain_fut, probe_fut);
+    assert_eq!(drained, 1);
+    pred_task.abort();
+    successor.terminal_service.remote().close("race-ssh").await.unwrap();
+}
+
