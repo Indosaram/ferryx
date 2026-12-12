@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::sync::Mutex;
 use std::time::Instant;
 
+use crate::modifier_keys::{is_modifier_key, KeyAction, ModifierKeys};
 use ferryx_rd_proto::{map_to_host_pixels, InputEvent, InputEventType, Modifiers};
 use thiserror::Error;
 
@@ -63,6 +64,58 @@ fn quartz_scroll_pixels(remainder: &mut (f32, f32), dx: f32, dy: f32) -> (i32, i
     let vertical = axis(&mut remainder.1, dy);
     let horizontal = axis(&mut remainder.0, dx);
     (vertical, horizontal)
+}
+
+/// Wire pixels per macOS `ScrollEventUnit::LINE` step for discrete mouse wheels.
+/// Both standard 100px and 120px notches round to 3 lines per notch.
+#[cfg(target_os = "macos")]
+const DISCRETE_PIXELS_PER_LINE: f32 = 40.0;
+
+/// Converts discrete wire scroll deltas (+dy down, +dx right) to integer Quartz
+/// `ScrollEventUnit::LINE` steps `(axis1, axis2)` (positive up/left). Any
+/// non-zero finite discrete notch emits at least `±1` line.
+#[cfg(target_os = "macos")]
+fn quartz_scroll_lines(dx: f32, dy: f32) -> (i32, i32) {
+    let axis = |pixels: f32| {
+        if !pixels.is_finite() || pixels == 0.0 {
+            return 0;
+        }
+        let negated = -pixels;
+        let lines = (negated / DISCRETE_PIXELS_PER_LINE)
+            .round()
+            .clamp(-(i16::MAX as f32), i16::MAX as f32) as i32;
+        if lines == 0 {
+            negated.signum() as i32
+        } else {
+            lines
+        }
+    };
+    (axis(dy), axis(dx))
+}
+
+/// CoreGraphics `CGEventKeyboardSetUnicodeString` truncates past 20 UTF-16 units.
+const MAX_CG_UNICODE_UTF16_UNITS: usize = 20;
+
+/// Splits `text` into UTF-16 chunks of at most 20 code units without ever
+/// splitting a surrogate pair across chunk boundaries.
+fn split_utf16_chunks(text: &str) -> Vec<Vec<u16>> {
+    let mut chunks = Vec::new();
+    let mut current = Vec::new();
+    let mut buf = [0_u16; 2];
+    for ch in text.chars() {
+        if ch == '\0' {
+            continue;
+        }
+        let encoded = ch.encode_utf16(&mut buf);
+        if current.len() + encoded.len() > MAX_CG_UNICODE_UTF16_UNITS && !current.is_empty() {
+            chunks.push(std::mem::take(&mut current));
+        }
+        current.extend_from_slice(encoded);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
 }
 
 /// macOS virtual key for a MahoRD extended key, where one exists. Print
@@ -194,15 +247,21 @@ pub struct InputInjector {
     // CGEventSource is !Send/!Sync: create, use, and drop on the session thread.
     #[cfg(target_os = "macos")]
     event_source: std::cell::RefCell<Option<core_graphics::event_source::CGEventSource>>,
+    /// Dedicated `Private` source for Unicode events so host keyboard layouts,
+    /// active IMEs (e.g. Korean), and real host modifiers cannot reinterpret key 0.
+    #[cfg(target_os = "macos")]
+    unicode_source: std::cell::RefCell<Option<core_graphics::event_source::CGEventSource>>,
     #[cfg(all(test, target_os = "macos"))]
     source_creations: std::cell::Cell<usize>,
     #[cfg(target_os = "macos")]
     cursor: std::cell::Cell<Option<TrackedCursor>>,
-    // Track held mouse buttons and keys for Reset event
+    // Track held mouse buttons, keys, and modifier sides for Reset/Drop and NX flags
     #[cfg(target_os = "macos")]
     active_mouse_buttons: std::cell::RefCell<HashSet<u8>>,
     #[cfg(target_os = "macos")]
     active_keys: std::cell::RefCell<HashSet<u16>>,
+    #[cfg(target_os = "macos")]
+    held_modifiers: std::cell::RefCell<ModifierKeys>,
     #[cfg(target_os = "macos")]
     pending_surrogate: std::cell::Cell<Option<u16>>,
     #[cfg(target_os = "macos")]
@@ -232,6 +291,8 @@ impl InputInjector {
             }),
             #[cfg(target_os = "macos")]
             event_source: std::cell::RefCell::new(None),
+            #[cfg(target_os = "macos")]
+            unicode_source: std::cell::RefCell::new(None),
             #[cfg(all(test, target_os = "macos"))]
             source_creations: std::cell::Cell::new(0),
             #[cfg(target_os = "macos")]
@@ -240,6 +301,8 @@ impl InputInjector {
             active_mouse_buttons: std::cell::RefCell::new(HashSet::new()),
             #[cfg(target_os = "macos")]
             active_keys: std::cell::RefCell::new(HashSet::new()),
+            #[cfg(target_os = "macos")]
+            held_modifiers: std::cell::RefCell::new(ModifierKeys::default()),
             #[cfg(target_os = "macos")]
             pending_surrogate: std::cell::Cell::new(None),
             #[cfg(target_os = "macos")]
@@ -337,6 +400,14 @@ impl InputInjector {
         if try_post_nx_media_key(event)? {
             return Ok(());
         }
+        if event.event_type == InputEventType::Reset {
+            let (x, y) = self.map_coordinates(event)?;
+            let point = core_graphics::geometry::CGPoint::new(x as f64, y as f64);
+            for release_event in self.create_reset_events(point)? {
+                release_event.post(core_graphics::event::CGEventTapLocation::HID);
+            }
+            return Ok(());
+        }
         if let Some(cg_event) = self.create_event(event)? {
             cg_event.post(core_graphics::event::CGEventTapLocation::HID);
             // The UnicodeChar event is a key-down on virtual key 0. Nothing
@@ -346,6 +417,27 @@ impl InputInjector {
                 self.create_unicode_release(event)?
                     .post(core_graphics::event::CGEventTapLocation::HID);
             }
+        }
+        Ok(())
+    }
+
+    /// Injects bulk UTF-8 Unicode text using a dedicated `Private` event source,
+    /// chunked into <=20 UTF-16 code units per key-down/key-up pair and
+    /// rate-limited once per call rather than per character.
+    #[cfg(target_os = "macos")]
+    pub fn inject_unicode_text(&self, text: &str) -> Result<(), InputError> {
+        if !accessibility_is_trusted() {
+            return Err(InputError::PermissionDenied);
+        }
+        if text.is_empty() {
+            return Ok(());
+        }
+        if !self.allow_event() {
+            return Err(InputError::RateLimited);
+        }
+        for (down, up) in self.create_unicode_text_events(text)? {
+            down.post(core_graphics::event::CGEventTapLocation::HID);
+            up.post(core_graphics::event::CGEventTapLocation::HID);
         }
         Ok(())
     }
@@ -370,6 +462,49 @@ impl InputInjector {
         Ok(created)
     }
 
+    /// Dedicated `Private` event source for Unicode text injection so host
+    /// keyboard layouts / IMEs and physical modifier state stay isolated.
+    #[cfg(target_os = "macos")]
+    fn unicode_source(&self) -> Result<core_graphics::event_source::CGEventSource, InputError> {
+        use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
+
+        let mut source = self.unicode_source.borrow_mut();
+        if let Some(source) = source.as_ref() {
+            return Ok(source.clone());
+        }
+        let created = CGEventSource::new(CGEventSourceStateID::Private)
+            .map_err(|_| InputError::EventCreation)?;
+        *source = Some(created.clone());
+        Ok(created)
+    }
+
+    /// Builds `(key_down, key_up)` `CGEvent` pairs for bulk UTF-8 Unicode text.
+    #[cfg(target_os = "macos")]
+    fn create_unicode_text_events(
+        &self,
+        text: &str,
+    ) -> Result<Vec<(core_graphics::event::CGEvent, core_graphics::event::CGEvent)>, InputError> {
+        use core_graphics::event::{CGEvent, CGEventFlags};
+
+        self.pending_surrogate.set(None);
+        let chunks = split_utf16_chunks(text);
+        let mut pairs = Vec::with_capacity(chunks.len());
+        for units in chunks {
+            let down = CGEvent::new_keyboard_event(self.unicode_source()?, 0, true)
+                .map_err(|_| InputError::EventCreation)?;
+            down.set_string_from_utf16_unchecked(&units);
+            down.set_flags(CGEventFlags::empty());
+
+            let up = CGEvent::new_keyboard_event(self.unicode_source()?, 0, false)
+                .map_err(|_| InputError::EventCreation)?;
+            up.set_string("");
+            up.set_flags(CGEventFlags::empty());
+
+            pairs.push((down, up));
+        }
+        Ok(pairs)
+    }
+
     /// Key-up partner for a `UnicodeChar` key-down on virtual key 0. Intentionally
     /// sets `""` to end the key-down without duplicating the character, and clears
     /// inherited modifier flags.
@@ -379,11 +514,61 @@ impl InputInjector {
         _event: &InputEvent,
     ) -> Result<core_graphics::event::CGEvent, InputError> {
         let release =
-            core_graphics::event::CGEvent::new_keyboard_event(self.shared_source()?, 0, false)
+            core_graphics::event::CGEvent::new_keyboard_event(self.unicode_source()?, 0, false)
                 .map_err(|_| InputError::EventCreation)?;
         release.set_string("");
         release.set_flags(core_graphics::event::CGEventFlags::empty());
         Ok(release)
+    }
+
+    /// Synthesizes release events for every tracked mouse button, ordinary key,
+    /// and modifier key, clearing all tracked state without posting.
+    #[cfg(target_os = "macos")]
+    fn create_reset_events(
+        &self,
+        point: core_graphics::geometry::CGPoint,
+    ) -> Result<Vec<core_graphics::event::CGEvent>, InputError> {
+        use core_graphics::event::{CGEvent, CGEventFlags, CGEventType, CGMouseButton};
+
+        self.pending_surrogate.set(None);
+        self.wheel_remainder.set((0.0, 0.0));
+        let buttons: Vec<u8> = self.active_mouse_buttons.borrow_mut().drain().collect();
+        let keys: Vec<u16> = self.active_keys.borrow_mut().drain().collect();
+        let modifier_actions = self.held_modifiers.borrow_mut().release_all();
+        let mut events = Vec::with_capacity(buttons.len() + keys.len() + modifier_actions.len());
+        for button_code in buttons {
+            let (event_type, button) = match button_code {
+                0 => (CGEventType::LeftMouseUp, CGMouseButton::Left),
+                1 => (CGEventType::RightMouseUp, CGMouseButton::Right),
+                2 => (CGEventType::OtherMouseUp, CGMouseButton::Center),
+                _ => continue,
+            };
+            if let Ok(release_event) =
+                CGEvent::new_mouse_event(self.shared_source()?, event_type, point, button)
+            {
+                release_event.set_flags(CGEventFlags::empty());
+                events.push(release_event);
+            }
+        }
+        for key_code in keys {
+            if let Ok(release_event) =
+                CGEvent::new_keyboard_event(self.shared_source()?, key_code, false)
+            {
+                release_event.set_flags(CGEventFlags::empty());
+                events.push(release_event);
+            }
+        }
+        for action in modifier_actions {
+            if let KeyAction::Release(key_code) = action {
+                if let Ok(release_event) =
+                    CGEvent::new_keyboard_event(self.shared_source()?, key_code, false)
+                {
+                    release_event.set_flags(CGEventFlags::empty());
+                    events.push(release_event);
+                }
+            }
+        }
+        Ok(events)
     }
 
     // Separate construction from posting so native tests never inject input.
@@ -399,44 +584,11 @@ impl InputInjector {
 
         let (x, y) = self.map_coordinates(event)?;
         let point = CGPoint::new(x as f64, y as f64);
-        let flags = cg_flags(event.modifiers);
         let source = || self.shared_source();
 
-        // Handle Reset by synthesizing key and button up events for all active state
+        // Handle Reset by clearing all active state (posting happens in `inject`/`Drop`).
         if event.event_type == InputEventType::Reset {
-            self.pending_surrogate.set(None);
-            self.wheel_remainder.set((0.0, 0.0));
-            let buttons = self.active_mouse_buttons.borrow().clone();
-            let keys = self.active_keys.borrow().clone();
-            // Synthesize releases for held buttons and keys
-            for button_code in buttons {
-                let button = match button_code {
-                    0 => CGMouseButton::Left,
-                    1 => CGMouseButton::Right,
-                    2 => CGMouseButton::Center,
-                    _ => continue,
-                };
-                if let Ok(release_event) = CGEvent::new_mouse_event(
-                    source()?,
-                    match button_code {
-                        0 => CGEventType::LeftMouseUp,
-                        1 => CGEventType::RightMouseUp,
-                        2 => CGEventType::OtherMouseUp,
-                        _ => unreachable!(),
-                    },
-                    point,
-                    button,
-                ) {
-                    release_event.post(core_graphics::event::CGEventTapLocation::HID);
-                }
-            }
-            for key_code in keys {
-                if let Ok(release_event) = CGEvent::new_keyboard_event(source()?, key_code, false) {
-                    release_event.post(core_graphics::event::CGEventTapLocation::HID);
-                }
-            }
-            self.active_mouse_buttons.borrow_mut().clear();
-            self.active_keys.borrow_mut().clear();
+            let _ = self.create_reset_events(point)?;
             return Ok(None);
         }
 
@@ -496,40 +648,69 @@ impl InputInjector {
                 )
             }
             InputEventType::ScrollWheel => {
-                let mut remainder = self.wheel_remainder.get();
-                let (vertical, horizontal) =
-                    quartz_scroll_pixels(&mut remainder, event.scroll_dx, event.scroll_dy);
-                self.wheel_remainder.set(remainder);
-                if vertical == 0 && horizontal == 0 {
-                    return Ok(None);
+                if event.is_discrete_wheel() {
+                    let (vertical, horizontal) =
+                        quartz_scroll_lines(event.scroll_dx, event.scroll_dy);
+                    if vertical == 0 && horizontal == 0 {
+                        return Ok(None);
+                    }
+                    CGEvent::new_scroll_event(
+                        source()?,
+                        ScrollEventUnit::LINE,
+                        2,
+                        vertical,
+                        horizontal,
+                        0,
+                    )
+                } else {
+                    let mut remainder = self.wheel_remainder.get();
+                    let (vertical, horizontal) =
+                        quartz_scroll_pixels(&mut remainder, event.scroll_dx, event.scroll_dy);
+                    self.wheel_remainder.set(remainder);
+                    if vertical == 0 && horizontal == 0 {
+                        return Ok(None);
+                    }
+                    CGEvent::new_scroll_event(
+                        source()?,
+                        ScrollEventUnit::PIXEL,
+                        2,
+                        vertical,
+                        horizontal,
+                        0,
+                    )
                 }
-                CGEvent::new_scroll_event(
-                    source()?,
-                    ScrollEventUnit::PIXEL,
-                    2,
-                    vertical,
-                    horizontal,
-                    0,
-                )
             }
             InputEventType::KeyDown => {
                 let Some(key_code) = extended_to_macos(event.key_code) else {
                     return Ok(None);
                 };
-                self.active_keys.borrow_mut().insert(key_code);
+                if is_modifier_key(key_code) {
+                    self.held_modifiers.borrow_mut().key_changed(key_code, true);
+                } else {
+                    self.active_keys.borrow_mut().insert(key_code);
+                }
                 CGEvent::new_keyboard_event(source()?, key_code, true)
             }
             InputEventType::KeyUp => {
                 let Some(key_code) = extended_to_macos(event.key_code) else {
                     return Ok(None);
                 };
-                self.active_keys.borrow_mut().remove(&key_code);
+                if is_modifier_key(key_code) {
+                    self.held_modifiers
+                        .borrow_mut()
+                        .key_changed(key_code, false);
+                } else {
+                    self.active_keys.borrow_mut().remove(&key_code);
+                }
                 CGEvent::new_keyboard_event(source()?, key_code, false)
             }
             InputEventType::FlagsChanged => {
                 if event.key_code >= 0x100 {
                     return Ok(None);
                 }
+                self.held_modifiers
+                    .borrow_mut()
+                    .flags_changed(event.key_code, event.modifiers);
                 CGEvent::new_keyboard_event(source()?, event.key_code, true)
             }
             InputEventType::MiddleMouseDown => {
@@ -589,7 +770,7 @@ impl InputInjector {
                     self.pending_surrogate.set(None);
                     String::from_utf16_lossy(&[code])
                 };
-                let cg_event = CGEvent::new_keyboard_event(source()?, 0, true)
+                let cg_event = CGEvent::new_keyboard_event(self.unicode_source()?, 0, true)
                     .map_err(|_| InputError::EventCreation)?;
                 cg_event.set_string(&unicode_str);
                 cg_event.set_flags(core_graphics::event::CGEventFlags::empty());
@@ -623,6 +804,8 @@ impl InputInjector {
                 self.track_cursor(target.x, target.y, false);
                 moved.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, dx as i64);
                 moved.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y, dy as i64);
+                let flags =
+                    cg_flags_with_held(event.modifiers, self.held_modifiers.borrow().held_keys());
                 moved.set_flags(flags);
                 return Ok(Some(moved));
             }
@@ -667,6 +850,7 @@ impl InputInjector {
             };
             cg_event.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, count);
         }
+        let flags = cg_flags_with_held(event.modifiers, self.held_modifiers.borrow().held_keys());
         cg_event.set_flags(flags);
         Ok(Some(cg_event))
     }
@@ -714,6 +898,11 @@ impl InputInjector {
     pub fn inject(&self, _event: &InputEvent) -> Result<(), InputError> {
         Err(InputError::Unsupported)
     }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn inject_unicode_text(&self, _text: &str) -> Result<(), InputError> {
+        Err(InputError::Unsupported)
+    }
 }
 
 /// The host user's double-click interval in seconds.
@@ -723,25 +912,74 @@ fn double_click_interval() -> f64 {
 }
 
 #[cfg(target_os = "macos")]
-fn cg_flags(modifiers: Modifiers) -> core_graphics::event::CGEventFlags {
+const NX_DEVICELCTLKEYMASK: u64 = 0x0001;
+#[cfg(target_os = "macos")]
+const NX_DEVICELSHIFTKEYMASK: u64 = 0x0002;
+#[cfg(target_os = "macos")]
+const NX_DEVICERSHIFTKEYMASK: u64 = 0x0004;
+#[cfg(target_os = "macos")]
+const NX_DEVICELCMDKEYMASK: u64 = 0x0008;
+#[cfg(target_os = "macos")]
+const NX_DEVICERCMDKEYMASK: u64 = 0x0010;
+#[cfg(target_os = "macos")]
+const NX_DEVICELALTKEYMASK: u64 = 0x0020;
+#[cfg(target_os = "macos")]
+const NX_DEVICERALTKEYMASK: u64 = 0x0040;
+#[cfg(target_os = "macos")]
+const NX_DEVICERCTLKEYMASK: u64 = 0x2000;
+
+#[cfg(target_os = "macos")]
+fn cg_flags_with_held(modifiers: Modifiers, held: &[u16]) -> core_graphics::event::CGEventFlags {
     use core_graphics::event::CGEventFlags;
-    let mut flags = CGEventFlags::empty();
+    let mut raw: u64 = 0;
     if modifiers.contains(Modifiers::SHIFT) {
-        flags.insert(CGEventFlags::CGEventFlagShift);
+        raw |= CGEventFlags::CGEventFlagShift.bits();
+        let left = held.contains(&56);
+        let right = held.contains(&60);
+        if left || !right {
+            raw |= NX_DEVICELSHIFTKEYMASK;
+        }
+        if right {
+            raw |= NX_DEVICERSHIFTKEYMASK;
+        }
     }
     if modifiers.contains(Modifiers::CONTROL) {
-        flags.insert(CGEventFlags::CGEventFlagControl);
+        raw |= CGEventFlags::CGEventFlagControl.bits();
+        let left = held.contains(&59);
+        let right = held.contains(&62);
+        if left || !right {
+            raw |= NX_DEVICELCTLKEYMASK;
+        }
+        if right {
+            raw |= NX_DEVICERCTLKEYMASK;
+        }
     }
     if modifiers.contains(Modifiers::OPTION) {
-        flags.insert(CGEventFlags::CGEventFlagAlternate);
+        raw |= CGEventFlags::CGEventFlagAlternate.bits();
+        let left = held.contains(&58);
+        let right = held.contains(&61);
+        if left || !right {
+            raw |= NX_DEVICELALTKEYMASK;
+        }
+        if right {
+            raw |= NX_DEVICERALTKEYMASK;
+        }
     }
     if modifiers.contains(Modifiers::COMMAND) {
-        flags.insert(CGEventFlags::CGEventFlagCommand);
+        raw |= CGEventFlags::CGEventFlagCommand.bits();
+        let left = held.contains(&55);
+        let right = held.contains(&54);
+        if left || !right {
+            raw |= NX_DEVICELCMDKEYMASK;
+        }
+        if right {
+            raw |= NX_DEVICERCMDKEYMASK;
+        }
     }
     if modifiers.contains(Modifiers::CAPS_LOCK) {
-        flags.insert(CGEventFlags::CGEventFlagAlphaShift);
+        raw |= CGEventFlags::CGEventFlagAlphaShift.bits();
     }
-    flags
+    CGEventFlags::from_bits_retain(raw)
 }
 
 #[cfg(target_os = "macos")]
@@ -793,7 +1031,10 @@ pub fn request_accessibility() -> bool {
 impl Drop for InputInjector {
     fn drop(&mut self) {
         self.pending_surrogate.set(None);
-        if self.active_mouse_buttons.borrow().is_empty() && self.active_keys.borrow().is_empty() {
+        if self.active_mouse_buttons.borrow().is_empty()
+            && self.active_keys.borrow().is_empty()
+            && !self.held_modifiers.borrow().has_held()
+        {
             return;
         }
         // Synthesizing events without Accessibility access cannot reach the
@@ -801,18 +1042,13 @@ impl Drop for InputInjector {
         if !accessibility_is_trusted() {
             return;
         }
-        let reset = InputEvent {
-            event_type: InputEventType::Reset,
-            x: 0.0,
-            y: 0.0,
-            key_code: 0,
-            modifiers: Modifiers::empty(),
-            scroll_dx: 0.0,
-            scroll_dy: 0.0,
-        };
-        // The Reset path posts an up event for every tracked button and key and
-        // returns no event of its own. Errors are unactionable during drop.
-        let _ = self.create_event(&reset);
+        // Release every tracked button, key, and modifier. Errors are unactionable during drop.
+        if let Ok(events) = self.create_reset_events(core_graphics::geometry::CGPoint::new(0.0, 0.0))
+        {
+            for release_event in events {
+                release_event.post(core_graphics::event::CGEventTapLocation::HID);
+            }
+        }
     }
 }
 
@@ -911,21 +1147,22 @@ mod tests {
         for _ in 0..16 {
             for mask in (0..32).rev() {
                 let expected_flags = [
-                    CGEventFlags::CGEventFlagShift,
-                    CGEventFlags::CGEventFlagControl,
-                    CGEventFlags::CGEventFlagAlternate,
-                    CGEventFlags::CGEventFlagCommand,
-                    CGEventFlags::CGEventFlagAlphaShift,
+                    CGEventFlags::CGEventFlagShift.bits() | NX_DEVICELSHIFTKEYMASK,
+                    CGEventFlags::CGEventFlagControl.bits() | NX_DEVICELCTLKEYMASK,
+                    CGEventFlags::CGEventFlagAlternate.bits() | NX_DEVICELALTKEYMASK,
+                    CGEventFlags::CGEventFlagCommand.bits() | NX_DEVICELCMDKEYMASK,
+                    CGEventFlags::CGEventFlagAlphaShift.bits(),
                 ]
                 .into_iter()
                 .enumerate()
-                .fold(CGEventFlags::empty(), |flags, (bit, flag)| {
+                .fold(0_u64, |bits, (bit, flag)| {
                     if mask & (1 << bit) != 0 {
-                        flags | flag
+                        bits | flag
                     } else {
-                        flags
+                        bits
                     }
                 });
+                let expected_flags = CGEventFlags::from_bits_retain(expected_flags);
                 for (event_type, key_code, expected_type, button) in cases {
                     let input = InputEvent {
                         event_type,
@@ -1201,7 +1438,12 @@ mod tests {
         drop(first);
         drop(second);
         // Then retained events stay valid, with no inherited/sticky modifiers.
-        assert_eq!(held.get_flags(), CGEventFlags::CGEventFlagCommand);
+        assert_eq!(
+            held.get_flags(),
+            CGEventFlags::from_bits_retain(
+                CGEventFlags::CGEventFlagCommand.bits() | NX_DEVICELCMDKEYMASK
+            )
+        );
         for event in [clear_first, clear_second] {
             assert_eq!(event.get_flags(), CGEventFlags::empty());
             assert_eq!(
@@ -1436,5 +1678,160 @@ mod tests {
         let up = injector.create_unicode_release(&unicode).unwrap();
         assert_eq!(down.get_flags(), CGEventFlags::empty());
         assert_eq!(up.get_flags(), CGEventFlags::empty());
+        // Unicode events use a dedicated Private source (unique ID != HIDSystemState 1 / CombinedSessionState 0).
+        let down_source =
+            down.get_integer_value_field(core_graphics::event::EventField::EVENT_SOURCE_STATE_ID);
+        let up_source =
+            up.get_integer_value_field(core_graphics::event::EventField::EVENT_SOURCE_STATE_ID);
+        assert_ne!(down_source, 1);
+        assert_ne!(down_source, 0);
+        assert_eq!(down_source, up_source);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn discrete_wheel_uses_line_unit_and_pixel_wheel_uses_pixel_unit() {
+        use core_graphics::event::EventField;
+
+        let injector = InputInjector::new(1920.0, 1080.0);
+        let discrete = InputEvent::scroll_wheel(0.5, 0.5, 0.0, 120.0, Modifiers::empty(), true);
+        let line_event = injector.create_event(&discrete).unwrap().unwrap();
+        assert_eq!(
+            line_event.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_IS_CONTINUOUS),
+            0
+        );
+        assert_eq!(
+            line_event.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_1),
+            -3
+        );
+
+        // Even a small non-zero discrete notch emits at least ±1 line.
+        let small_discrete =
+            InputEvent::scroll_wheel(0.5, 0.5, -5.0, 5.0, Modifiers::empty(), true);
+        let small_line = injector.create_event(&small_discrete).unwrap().unwrap();
+        assert_eq!(
+            small_line.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_IS_CONTINUOUS),
+            0
+        );
+        assert_eq!(
+            small_line.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_1),
+            -1
+        );
+        assert_eq!(
+            small_line.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_2),
+            1
+        );
+
+        let pixel = InputEvent::scroll_wheel(0.5, 0.5, 0.0, 12.0, Modifiers::empty(), false);
+        let pixel_event = injector.create_event(&pixel).unwrap().unwrap();
+        assert_eq!(
+            pixel_event.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_IS_CONTINUOUS),
+            1
+        );
+        assert_eq!(
+            pixel_event.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1),
+            -12
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn modifier_sides_set_nx_device_flags_and_reset_releases_held_modifiers() {
+        use core_graphics::event::{CGEventFlags, EventField};
+
+        let injector = InputInjector::new(1920.0, 1080.0);
+        let right_shift_down = InputEvent {
+            event_type: InputEventType::FlagsChanged,
+            x: 0.0,
+            y: 0.0,
+            key_code: 60,
+            modifiers: Modifiers::SHIFT,
+            scroll_dx: 0.0,
+            scroll_dy: 0.0,
+        };
+        let rs_event = injector.create_event(&right_shift_down).unwrap().unwrap();
+        assert_eq!(
+            rs_event.get_flags().bits(),
+            CGEventFlags::CGEventFlagShift.bits() | NX_DEVICERSHIFTKEYMASK
+        );
+
+        let right_cmd_down = InputEvent {
+            event_type: InputEventType::FlagsChanged,
+            x: 0.0,
+            y: 0.0,
+            key_code: 54,
+            modifiers: Modifiers::SHIFT | Modifiers::COMMAND,
+            scroll_dx: 0.0,
+            scroll_dy: 0.0,
+        };
+        let rc_event = injector.create_event(&right_cmd_down).unwrap().unwrap();
+        assert_eq!(
+            rc_event.get_flags().bits(),
+            CGEventFlags::CGEventFlagShift.bits()
+                | NX_DEVICERSHIFTKEYMASK
+                | CGEventFlags::CGEventFlagCommand.bits()
+                | NX_DEVICERCMDKEYMASK
+        );
+
+        assert!(injector.held_modifiers.borrow().has_held());
+        let releases = injector
+            .create_reset_events(core_graphics::geometry::CGPoint::new(0.0, 0.0))
+            .unwrap();
+        assert!(!injector.held_modifiers.borrow().has_held());
+        assert_eq!(releases.len(), 2);
+        let mut released_codes: Vec<i64> = releases
+            .iter()
+            .map(|e| {
+                assert_eq!(e.get_flags(), CGEventFlags::empty());
+                e.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE)
+            })
+            .collect();
+        released_codes.sort();
+        assert_eq!(released_codes, vec![54, 60]);
+    }
+
+    #[test]
+    fn unicode_text_chunking_respects_20_unit_cap_and_surrogate_boundaries() {
+        // 19 ASCII chars + 1 emoji (2 UTF-16 units) = 21 units -> must split 19 + 2, never 20 + 1.
+        let text = format!("{}🚀안녕", "a".repeat(19));
+        let chunks = split_utf16_chunks(&text);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].len(), 19);
+        assert_eq!(chunks[1].len(), 4); // 2 surrogate units + 2 Hangul BMP units
+        let reconstructed: String = chunks
+            .iter()
+            .map(|units| String::from_utf16(units).expect("valid UTF-16 chunk"))
+            .collect();
+        assert_eq!(reconstructed, text);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unicode_text_events_use_private_source_and_clear_flags() {
+        use core_graphics::event::{CGEventFlags, CGEventType, EventField};
+
+        let injector = InputInjector::new(1920.0, 1080.0);
+        let text = format!("{}🚀한글", "x".repeat(19));
+        let pairs = injector.create_unicode_text_events(&text).unwrap();
+        assert_eq!(pairs.len(), 2);
+        let expected_source = pairs[0]
+            .0
+            .get_integer_value_field(EventField::EVENT_SOURCE_STATE_ID);
+        assert_ne!(expected_source, 1);
+        assert_ne!(expected_source, 0);
+        for (down, up) in &pairs {
+            assert_eq!(down.get_type() as u32, CGEventType::KeyDown as u32);
+            assert_eq!(up.get_type() as u32, CGEventType::KeyUp as u32);
+            assert_eq!(down.get_flags(), CGEventFlags::empty());
+            assert_eq!(up.get_flags(), CGEventFlags::empty());
+            assert_eq!(
+                down.get_integer_value_field(EventField::EVENT_SOURCE_STATE_ID),
+                expected_source
+            );
+            assert_eq!(
+                up.get_integer_value_field(EventField::EVENT_SOURCE_STATE_ID),
+                expected_source
+            );
+        }
     }
 }

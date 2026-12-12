@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 use ferryx_rd_proto::{InputEvent as WireInputEvent, InputEventType};
 
 use crate::inject_linux::{
-    decode_utf16_unit, flushes_pending_text, inject_x11_unicode_for_display,
-    macos_keycode_to_evdev, map_normalized_to_output, text_input_route, OutputGeometry,
-    TextInputRoute, UnicodeBatch, UnicodeWorker,
+    clipboard_paste_fallback, decode_utf16_unit, flushes_pending_text, inject_unicode_text_with,
+    inject_x11_unicode_for_display, macos_keycode_to_evdev, map_normalized_to_output,
+    text_input_route, OutputGeometry, TextInputRoute, UnicodeBatch, UnicodeWorker,
 };
 use crate::modifier_keys::{is_modifier_key, KeyAction, ModifierKeys};
 use crate::session::{linux_capture_pipeline, native_pipeline, LinuxRawFrame};
@@ -440,6 +440,7 @@ pub struct X11InputInjector {
     x11: &'static X11Lib,
     xtest: &'static XTestLib,
     display: DisplayPtr,
+    display_name: std::ffi::OsString,
     geometry: OutputGeometry,
     modifiers: ModifierKeys,
     held_keys: std::collections::HashSet<u16>,
@@ -458,7 +459,10 @@ const X11_PIXELS_PER_NOTCH: f32 = 100.0;
 /// Converts wire wheel pixels to whole X11 notches, keeping the sub-notch
 /// remainder so slow trackpad scrolling still accumulates into clicks.
 fn x11_wheel_notches(remainder: &mut (f32, f32), dx: f32, dy: f32) -> (i32, i32) {
-    let mut axis = |carried: &mut f32, pixels: f32| {
+    let axis = |carried: &mut f32, pixels: f32| {
+        if (*carried > 0.0 && pixels < 0.0) || (*carried < 0.0 && pixels > 0.0) {
+            *carried = 0.0;
+        }
         let total = *carried + pixels;
         let notches = (total / X11_PIXELS_PER_NOTCH).trunc();
         *carried = total - notches * X11_PIXELS_PER_NOTCH;
@@ -467,6 +471,31 @@ fn x11_wheel_notches(remainder: &mut (f32, f32), dx: f32, dy: f32) -> (i32, i32)
     let x = axis(&mut remainder.0, dx);
     let y = axis(&mut remainder.1, dy);
     (x, y)
+}
+
+fn x11_discrete_axis(pixels: f32) -> i32 {
+    if !pixels.is_finite() || pixels == 0.0 {
+        return 0;
+    }
+    let notches = (pixels / X11_PIXELS_PER_NOTCH).round() as i32;
+    if notches == 0 {
+        pixels.signum() as i32
+    } else {
+        notches.clamp(-10, 10)
+    }
+}
+
+fn x11_wheel_notches_for_unit(
+    remainder: &mut (f32, f32),
+    dx: f32,
+    dy: f32,
+    discrete: bool,
+) -> (i32, i32) {
+    if discrete {
+        (x11_discrete_axis(dx), x11_discrete_axis(dy))
+    } else {
+        x11_wheel_notches(remainder, dx, dy)
+    }
 }
 
 impl Drop for X11InputInjector {
@@ -492,10 +521,12 @@ impl X11InputInjector {
         }
         let worker_display: std::ffi::OsString =
             std::os::unix::ffi::OsStringExt::from_vec(display_name.as_bytes().to_vec());
+        let saved_display = worker_display.clone();
         Ok(Self {
             x11,
             xtest,
             display,
+            display_name: saved_display,
             geometry,
             modifiers: ModifierKeys::default(),
             held_keys: std::collections::HashSet::new(),
@@ -506,6 +537,48 @@ impl X11InputInjector {
             }),
             wheel_remainder: (0.0, 0.0),
         })
+    }
+
+    fn inject_ctrl_v(&self) -> io::Result<()> {
+        let held_mods: Vec<u16> = self.modifiers.held_keys().to_vec();
+        if !held_mods.is_empty() {
+            let releases: Vec<KeyAction> =
+                held_mods.iter().copied().map(KeyAction::Release).collect();
+            self.apply_modifiers(&releases);
+        }
+        self.fake_key_evdev(evdev::KeyCode::KEY_LEFTCTRL.code(), true);
+        self.fake_key_evdev(evdev::KeyCode::KEY_V.code(), true);
+        self.fake_key_evdev(evdev::KeyCode::KEY_V.code(), false);
+        self.fake_key_evdev(evdev::KeyCode::KEY_LEFTCTRL.code(), false);
+        if !held_mods.is_empty() {
+            let presses: Vec<KeyAction> = held_mods.into_iter().map(KeyAction::Press).collect();
+            self.apply_modifiers(&presses);
+        }
+        unsafe {
+            (self.x11.flush)(self.display);
+        }
+        Ok(())
+    }
+
+    /// Injects bulk UTF-8 Unicode text whole via `xdotool type --clearmodifiers
+    /// --delay 12`, falling back to X11 clipboard-save -> write -> Ctrl+V -> restore.
+    pub fn inject_unicode_text(&mut self, text: &str) -> io::Result<()> {
+        self.flush_pending_text();
+        self.unicode_worker.wait_idle();
+        self.pending_surrogate = None;
+        let display_name = self.display_name.clone();
+        inject_unicode_text_with(
+            text,
+            |whole| inject_x11_unicode_for_display(Some(display_name.as_os_str()), whole),
+            |whole| {
+                clipboard_paste_fallback(
+                    crate::clipboard_linux::ClipboardBackend::X11,
+                    Some(display_name.as_os_str()),
+                    whole,
+                    || self.inject_ctrl_v(),
+                )
+            },
+        )
     }
 
     pub fn update_geometry(&mut self, geometry: OutputGeometry) {
@@ -613,10 +686,11 @@ impl X11InputInjector {
             InputEventType::ScrollWheel => {
                 // Wire scroll is in browser pixels (positive dy scrolls content
                 // down, as on uinput and Windows); X11 has only whole notches.
-                let (dx, dy) = x11_wheel_notches(
+                let (dx, dy) = x11_wheel_notches_for_unit(
                     &mut self.wheel_remainder,
                     event.scroll_dx,
                     event.scroll_dy,
+                    event.is_discrete_wheel(),
                 );
                 let steps_y = dy.abs().clamp(0, 10);
                 let btn_y = if dy < 0 { 4u32 } else { 5u32 };
@@ -719,5 +793,23 @@ mod wheel_tests {
         assert_eq!(x11_wheel_notches(&mut remainder, 0.0, 40.0), (0, 0));
         assert_eq!(x11_wheel_notches(&mut remainder, 0.0, 20.0), (0, 1));
         assert_eq!(x11_wheel_notches(&mut remainder, -120.0, -100.0), (-1, -1));
+    }
+
+    #[test]
+    fn discrete_wheel_emits_at_least_one_notch_immediately() {
+        let mut remainder = (0.0, 0.0);
+        assert_eq!(
+            x11_wheel_notches_for_unit(&mut remainder, 0.0, 10.0, true),
+            (0, 1)
+        );
+        assert_eq!(
+            x11_wheel_notches_for_unit(&mut remainder, -10.0, -10.0, true),
+            (-1, -1)
+        );
+        // Pixel mode still requires accumulation to cross 100px.
+        assert_eq!(
+            x11_wheel_notches_for_unit(&mut remainder, 0.0, 10.0, false),
+            (0, 0)
+        );
     }
 }

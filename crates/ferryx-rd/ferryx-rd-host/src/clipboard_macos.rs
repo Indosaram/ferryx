@@ -16,13 +16,15 @@
 //! Selections marked `org.nspasteboard.ConcealedType` / `TransientType`
 //! (password managers) are never sent to the client.
 
-use ferryx_rd_proto::MAX_CLIPBOARD_TEXT_BYTES;
+use ferryx_rd_proto::MAX_CLIPBOARD_TEXT_CHUNK_TOTAL_BYTES;
 use std::time::Duration;
 use thiserror::Error;
 
 use crate::windows_logic::ClipboardEchoSuppressor;
 
 pub const POLL_INTERVAL: Duration = Duration::from_millis(500);
+const MAX_CLIPBOARD_TEXT_LIMIT: usize = MAX_CLIPBOARD_TEXT_CHUNK_TOTAL_BYTES as usize;
+const MAX_TIFF_INPUT_BYTES: usize = 64 * 1024 * 1024;
 
 const CONCEALED_TYPES: [&str; 2] = [
     "org.nspasteboard.ConcealedType",
@@ -33,7 +35,7 @@ const CONCEALED_TYPES: [&str; 2] = [
 pub enum ClipboardError {
     #[error("macOS pasteboard unavailable in this session")]
     Unavailable,
-    #[error("clipboard text exceeds the 4 KiB protocol limit")]
+    #[error("clipboard text exceeds the 2 MiB protocol limit")]
     TooLarge,
     #[error("invalid clipboard image: {0}")]
     Image(#[from] std::io::Error),
@@ -45,6 +47,9 @@ pub trait Pasteboard {
     fn types(&self) -> Vec<String>;
     fn text(&self) -> Option<String>;
     fn png(&self) -> Option<Vec<u8>>;
+    fn tiff(&self) -> Option<Vec<u8>> {
+        None
+    }
     /// Replaces the pasteboard contents; returns false when AppKit rejects it.
     fn set_text(&self, text: &str) -> bool;
     fn set_png(&self, bytes: &[u8]) -> bool;
@@ -89,6 +94,15 @@ impl Pasteboard for GeneralPasteboard {
         })
     }
 
+    fn tiff(&self) -> Option<Vec<u8>> {
+        objc2::rc::autoreleasepool(|_| {
+            let pasteboard = objc2_app_kit::NSPasteboard::generalPasteboard();
+            // SAFETY: NSPasteboardTypeTIFF is an immutable AppKit constant.
+            let data = unsafe { pasteboard.dataForType(objc2_app_kit::NSPasteboardTypeTIFF) }?;
+            (data.len() <= MAX_TIFF_INPUT_BYTES).then(|| data.to_vec())
+        })
+    }
+
     fn set_text(&self, text: &str) -> bool {
         objc2::rc::autoreleasepool(|_| {
             let pasteboard = objc2_app_kit::NSPasteboard::generalPasteboard();
@@ -108,6 +122,41 @@ impl Pasteboard for GeneralPasteboard {
             unsafe { pasteboard.setData_forType(Some(&data), objc2_app_kit::NSPasteboardTypePNG) }
         })
     }
+}
+
+/// Converts `public.tiff` bytes to PNG using AppKit's `NSBitmapImageRep`
+/// inside an autorelease pool (zero extra crate dependencies).
+fn tiff_to_png(tiff: &[u8]) -> Option<Vec<u8>> {
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    use objc2_foundation::NSData;
+
+    if tiff.is_empty() || tiff.len() > MAX_TIFF_INPUT_BYTES {
+        return None;
+    }
+    objc2::rc::autoreleasepool(|_| {
+        let data = NSData::with_bytes(tiff);
+        // SAFETY: `NSBitmapImageRep` + `imageRepWithData:` takes an `NSData *`
+        // and returns an autoreleased `NSBitmapImageRep *` or nil.
+        let rep: Option<Retained<AnyObject>> =
+            unsafe { msg_send![class!(NSBitmapImageRep), imageRepWithData: &*data] };
+        let rep = rep?;
+        // SAFETY: `+[NSDictionary dictionary]` returns an empty autoreleased dictionary.
+        let empty_props: Retained<AnyObject> = unsafe { msg_send![class!(NSDictionary), dictionary] };
+        // `NSBitmapImageFileTypePNG` == 4 (`NSUInteger`).
+        const NS_BITMAP_IMAGE_FILE_TYPE_PNG: usize = 4;
+        // SAFETY: `representationUsingType:properties:` returns an autoreleased `NSData *` or nil.
+        let png_data: Option<Retained<NSData>> = unsafe {
+            msg_send![
+                &*rep,
+                representationUsingType: NS_BITMAP_IMAGE_FILE_TYPE_PNG,
+                properties: &*empty_props
+            ]
+        };
+        let png_data = png_data?;
+        (png_data.len() <= crate::clipboard_image::LIMIT).then(|| png_data.to_vec())
+    })
 }
 
 /// `changeCount` is an NSInteger; the shared suppressor compares u32
@@ -158,7 +207,7 @@ impl<P: Pasteboard> MacClipboard<P> {
     }
 
     /// Poll once. `Ok(None)` means unchanged, echo-suppressed, concealed,
-    /// empty, non-text, or over the protocol's 4 KiB UTF-8 cap.
+    /// empty, non-text, or over the protocol's 2 MiB UTF-8 cap.
     pub fn poll(&mut self) -> Result<Option<String>, ClipboardError> {
         if !self
             .suppressor
@@ -172,14 +221,14 @@ impl<P: Pasteboard> MacClipboard<P> {
         let Some(text) = self.pasteboard.text() else {
             return Ok(None);
         };
-        if text.is_empty() || text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+        if text.is_empty() || text.len() > MAX_CLIPBOARD_TEXT_LIMIT {
             return Ok(None);
         }
         Ok(self.suppressor.observe_text(&text).then_some(text))
     }
 
     pub fn apply_remote_text(&mut self, text: &str) -> Result<(), ClipboardError> {
-        if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+        if text.len() > MAX_CLIPBOARD_TEXT_LIMIT {
             return Err(ClipboardError::TooLarge);
         }
         if !self.pasteboard.set_text(text) {
@@ -208,8 +257,8 @@ impl<P: Pasteboard> MacClipboard<P> {
         Ok(())
     }
 
-    /// Reads `public.png` only when the change count moved, so a large image
-    /// is not copied out of the pasteboard server every 500 ms.
+    /// Reads `public.png` (or converts `public.tiff` to PNG) only when the
+    /// change count moved, so a large image is not copied out every 500 ms.
     pub fn poll_image(&mut self) -> Result<Option<Vec<u8>>, ClipboardError> {
         let change_count = self.pasteboard.change_count();
         if self.image_change_count == Some(change_count) {
@@ -219,9 +268,15 @@ impl<P: Pasteboard> MacClipboard<P> {
         if self.concealed() {
             return Ok(None);
         }
-        let Some(bytes) = self.pasteboard.png() else {
-            self.image = None;
-            return Ok(None);
+        let bytes = match self.pasteboard.png() {
+            Some(png) => png,
+            None => match self.pasteboard.tiff().and_then(|tiff| tiff_to_png(&tiff)) {
+                Some(png) => png,
+                None => {
+                    self.image = None;
+                    return Ok(None);
+                }
+            },
         };
         crate::clipboard_image::validate_png(&bytes)?;
         if self.image.as_ref() == Some(&bytes) {
@@ -243,6 +298,7 @@ mod tests {
         types: RefCell<Vec<String>>,
         text: RefCell<Option<String>>,
         png: RefCell<Option<Vec<u8>>>,
+        tiff: RefCell<Option<Vec<u8>>>,
         reject_writes: bool,
     }
 
@@ -251,6 +307,7 @@ mod tests {
             *self.count.borrow_mut() += 1;
             *self.text.borrow_mut() = Some(text.to_owned());
             *self.png.borrow_mut() = None;
+            *self.tiff.borrow_mut() = None;
             *self.types.borrow_mut() = vec!["public.utf8-plain-text".to_owned()];
         }
     }
@@ -267,6 +324,9 @@ mod tests {
         }
         fn png(&self) -> Option<Vec<u8>> {
             self.png.borrow().clone()
+        }
+        fn tiff(&self) -> Option<Vec<u8>> {
+            self.tiff.borrow().clone()
         }
         fn set_text(&self, text: &str) -> bool {
             if self.reject_writes {
@@ -342,12 +402,48 @@ mod tests {
         assert_eq!(clipboard.poll().unwrap(), None);
         fake.local_copy("");
         assert_eq!(clipboard.poll().unwrap(), None);
-        fake.local_copy(&"x".repeat(MAX_CLIPBOARD_TEXT_BYTES + 1));
+        // Texts above legacy 4 KiB up to 2 MiB are supported by the backend.
+        let large = "y".repeat(64 * 1024);
+        fake.local_copy(&large);
+        assert_eq!(clipboard.poll().unwrap().as_deref(), Some(large.as_str()));
+        clipboard.apply_remote_text(&large).unwrap();
+        assert_eq!(clipboard.poll().unwrap(), None);
+
+        fake.local_copy(&"x".repeat(MAX_CLIPBOARD_TEXT_LIMIT + 1));
         assert_eq!(clipboard.poll().unwrap(), None);
         assert!(matches!(
-            clipboard.apply_remote_text(&"x".repeat(MAX_CLIPBOARD_TEXT_BYTES + 1)),
+            clipboard.apply_remote_text(&"x".repeat(MAX_CLIPBOARD_TEXT_LIMIT + 1)),
             Err(ClipboardError::TooLarge)
         ));
+    }
+
+    #[test]
+    fn poll_image_converts_tiff_fallback_to_valid_png() {
+        let png_src = png();
+        let tiff_bytes = objc2::rc::autoreleasepool(|_| {
+            let data = objc2_foundation::NSData::with_bytes(&png_src);
+            let image = objc2_app_kit::NSImage::initWithData(objc2::AnyThread::alloc(), &data)
+                .expect("NSImage from PNG");
+            image
+                .TIFFRepresentation()
+                .expect("TIFF representation")
+                .to_vec()
+        });
+
+        let fake = Fake::default();
+        let mut clipboard = MacClipboard::with_pasteboard(&fake);
+        *fake.count.borrow_mut() += 1;
+        *fake.png.borrow_mut() = None;
+        *fake.tiff.borrow_mut() = Some(tiff_bytes);
+        *fake.types.borrow_mut() = vec!["public.tiff".to_owned()];
+
+        let converted = clipboard
+            .poll_image()
+            .unwrap()
+            .expect("TIFF should convert to PNG");
+        crate::clipboard_image::validate_png(&converted).unwrap();
+        // Unchanged change count does not re-emit.
+        assert_eq!(clipboard.poll_image().unwrap(), None);
     }
 
     #[test]

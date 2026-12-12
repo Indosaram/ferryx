@@ -5,7 +5,7 @@ use std::{
     thread,
 };
 
-use ferryx_rd_proto::MAX_CLIPBOARD_TEXT_BYTES;
+use ferryx_rd_proto::{MAX_CLIPBOARD_TEXT_BYTES, MAX_CLIPBOARD_TEXT_CHUNK_TOTAL_BYTES};
 use thiserror::Error;
 
 pub const CLIPBOARD_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
@@ -31,15 +31,35 @@ pub struct ClipboardSynchronizer {
     last_change_count: u64,
     last_written_change_count: Option<u64>,
     last_text_hash: Option<u64>,
+    max_text_bytes: usize,
 }
 
 impl ClipboardSynchronizer {
     pub fn new(initial_change_count: u64) -> Self {
+        Self::with_max_bytes(initial_change_count, MAX_CLIPBOARD_TEXT_BYTES)
+    }
+
+    pub fn with_max_bytes(initial_change_count: u64, max_text_bytes: usize) -> Self {
         Self {
             last_change_count: initial_change_count,
             last_written_change_count: None,
             last_text_hash: None,
+            max_text_bytes,
         }
+    }
+
+    /// Updates the maximum accepted UTF-8 text size based on whether the peer
+    /// negotiated `Capabilities::CLIPBOARD_TEXT_CHUNK`.
+    pub fn set_chunked_text_supported(&mut self, supported: bool) {
+        self.max_text_bytes = if supported {
+            MAX_CLIPBOARD_TEXT_CHUNK_TOTAL_BYTES as usize
+        } else {
+            MAX_CLIPBOARD_TEXT_BYTES
+        };
+    }
+
+    pub fn max_text_bytes(&self) -> usize {
+        self.max_text_bytes
     }
 
     /// Records a remote write and returns the modeled resulting change count.
@@ -57,6 +77,26 @@ impl ClipboardSynchronizer {
     }
 
     pub fn poll(&mut self, change_count: u64, text: &str, types: &[&str]) -> ClipboardDecision {
+        self.poll_inner(change_count, text, types, false)
+    }
+
+    pub fn poll_snapshot(&mut self, snapshot: &ClipboardSnapshot) -> ClipboardDecision {
+        let type_refs: Vec<&str> = snapshot.types.iter().map(String::as_str).collect();
+        self.poll_inner(
+            snapshot.change_count,
+            snapshot.text.as_deref().unwrap_or_default(),
+            &type_refs,
+            snapshot.oversized,
+        )
+    }
+
+    fn poll_inner(
+        &mut self,
+        change_count: u64,
+        text: &str,
+        types: &[&str],
+        oversized: bool,
+    ) -> ClipboardDecision {
         if self.last_written_change_count == Some(change_count) {
             self.last_written_change_count = None;
             self.last_change_count = change_count;
@@ -72,6 +112,9 @@ impl ClipboardSynchronizer {
         {
             return ClipboardDecision::Concealed;
         }
+        if oversized {
+            return ClipboardDecision::Oversized;
+        }
         if text.is_empty() {
             return ClipboardDecision::Empty;
         }
@@ -79,7 +122,7 @@ impl ClipboardSynchronizer {
         if self.last_text_hash == Some(hash) {
             return ClipboardDecision::Duplicate;
         }
-        if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+        if text.len() > self.max_text_bytes {
             return ClipboardDecision::Oversized;
         }
         self.last_text_hash = Some(hash);
@@ -98,6 +141,8 @@ pub struct ClipboardSnapshot {
     pub change_count: u64,
     pub text: Option<String>,
     pub types: Vec<String>,
+    /// True when the OS clipboard held text exceeding the platform read cap (2 MiB).
+    pub oversized: bool,
 }
 
 #[derive(Debug, Error)]
@@ -144,22 +189,21 @@ impl<C: PlatformClipboard> ClipboardMonitor<C> {
         Ok(())
     }
 
+    pub fn set_chunked_text_supported(&self, supported: bool) -> Result<(), ClipboardError> {
+        self.synchronizer
+            .lock()
+            .map_err(|_| ClipboardError::Unavailable("clipboard state lock poisoned".to_owned()))?
+            .set_chunked_text_supported(supported);
+        Ok(())
+    }
+
     pub fn poll_once(&self) -> Result<ClipboardDecision, ClipboardError> {
         let mut state = self
             .synchronizer
             .lock()
             .map_err(|_| ClipboardError::Unavailable("clipboard state lock poisoned".to_owned()))?;
         let snapshot = self.clipboard.snapshot()?;
-        let type_refs = snapshot
-            .types
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>();
-        Ok(state.poll(
-            snapshot.change_count,
-            snapshot.text.as_deref().unwrap_or_default(),
-            &type_refs,
-        ))
+        Ok(state.poll_snapshot(&snapshot))
     }
 
     pub fn start(
@@ -181,16 +225,7 @@ impl<C: PlatformClipboard> ClipboardMonitor<C> {
             // before the callback so apply_remote cannot interleave between them.
             let decision = synchronizer.lock().ok().and_then(|mut state| {
                 let snapshot = clipboard.snapshot().ok()?;
-                let type_refs = snapshot
-                    .types
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>();
-                Some(state.poll(
-                    snapshot.change_count,
-                    snapshot.text.as_deref().unwrap_or_default(),
-                    &type_refs,
-                ))
+                Some(state.poll_snapshot(&snapshot))
             });
             if let Some(ClipboardDecision::Send(text)) = decision {
                 on_local_change(text);
@@ -235,55 +270,86 @@ impl PlatformClipboard for MemoryClipboard {
         state.change_count = state.change_count.wrapping_add(1);
         state.text = Some(text.to_owned());
         state.types = vec!["public.utf8-plain-text".to_owned()];
+        state.oversized = false;
         Ok(state.change_count)
     }
 }
 
 #[cfg(target_os = "macos")]
 pub mod platform {
+    use std::ffi::c_void;
+
     use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
     use objc2_foundation::NSString;
 
     use super::{ClipboardError, ClipboardSnapshot, PlatformClipboard};
+
+    #[link(name = "objc")]
+    extern "C" {
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+
+    struct AutoreleasePoolGuard(*mut c_void);
+
+    impl Drop for AutoreleasePoolGuard {
+        fn drop(&mut self) {
+            // SAFETY: paired with `objc_autoreleasePoolPush` on the same thread.
+            unsafe { objc_autoreleasePoolPop(self.0) };
+        }
+    }
+
+    /// Runs `f` inside a fresh Objective-C autorelease pool so background
+    /// `NSPasteboard` polling never leaks autoreleased AppKit objects.
+    fn autoreleasepool<R>(f: impl FnOnce() -> R) -> R {
+        // SAFETY: `objc_autoreleasePoolPush` returns an opaque pool token drained on drop.
+        let _guard = AutoreleasePoolGuard(unsafe { objc_autoreleasePoolPush() });
+        f()
+    }
 
     #[derive(Debug, Default, Clone, Copy)]
     pub struct SystemClipboard;
 
     impl PlatformClipboard for SystemClipboard {
         fn snapshot(&self) -> Result<ClipboardSnapshot, ClipboardError> {
-            let pasteboard = NSPasteboard::generalPasteboard();
-            let change_count = pasteboard.changeCount() as u64;
-            let types = pasteboard
-                .types()
-                .map(|types| {
-                    types
-                        .to_vec()
-                        .into_iter()
-                        .map(|ty| ty.to_string())
-                        .collect()
+            autoreleasepool(|| {
+                let pasteboard = NSPasteboard::generalPasteboard();
+                let change_count = pasteboard.changeCount() as u64;
+                let types = pasteboard
+                    .types()
+                    .map(|types| {
+                        types
+                            .to_vec()
+                            .into_iter()
+                            .map(|ty| ty.to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let text = unsafe { pasteboard.stringForType(NSPasteboardTypeString) }
+                    .map(|text| text.to_string());
+                Ok(ClipboardSnapshot {
+                    change_count,
+                    text,
+                    types,
+                    oversized: false,
                 })
-                .unwrap_or_default();
-            let text = unsafe { pasteboard.stringForType(NSPasteboardTypeString) }
-                .map(|text| text.to_string());
-            Ok(ClipboardSnapshot {
-                change_count,
-                text,
-                types,
             })
         }
 
         fn set_text(&self, text: &str) -> Result<u64, ClipboardError> {
-            let pasteboard = NSPasteboard::generalPasteboard();
-            let text = NSString::from_str(text);
-            unsafe {
-                pasteboard.clearContents();
-                if !pasteboard.setString_forType(&text, NSPasteboardTypeString) {
-                    return Err(ClipboardError::Unavailable(
-                        "AppKit rejected the string write".to_owned(),
-                    ));
+            autoreleasepool(|| {
+                let pasteboard = NSPasteboard::generalPasteboard();
+                let text = NSString::from_str(text);
+                unsafe {
+                    pasteboard.clearContents();
+                    if !pasteboard.setString_forType(&text, NSPasteboardTypeString) {
+                        return Err(ClipboardError::Unavailable(
+                            "AppKit rejected the string write".to_owned(),
+                        ));
+                    }
+                    Ok(pasteboard.changeCount() as u64)
                 }
-                Ok(pasteboard.changeCount() as u64)
-            }
+            })
         }
     }
 }

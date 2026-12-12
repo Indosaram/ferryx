@@ -21,9 +21,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ferryx_rd_proto::MAX_CLIPBOARD_TEXT_CHUNK_TOTAL_BYTES;
 use thiserror::Error;
 
-pub const MAX_CLIPBOARD_BYTES: usize = 4 * 1024;
+pub const MAX_CLIPBOARD_BYTES: usize = MAX_CLIPBOARD_TEXT_CHUNK_TOTAL_BYTES as usize;
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(500);
 pub const DEFAULT_ECHO_PERIOD: Duration = Duration::from_secs(2);
 /// `wl-paste`/`xclip` block until the selection owner answers. A frozen owner
@@ -72,7 +73,7 @@ pub enum ClipboardError {
     Command(String),
     #[error("clipboard text is not valid UTF-8")]
     InvalidUtf8,
-    #[error("clipboard text exceeds the 4 KiB protocol limit")]
+    #[error("clipboard text exceeds the 2 MiB protocol limit")]
     TooLarge,
     #[error("clipboard command did not answer within the deadline")]
     Timeout,
@@ -161,37 +162,58 @@ impl LinuxClipboard {
 
     pub fn apply_remote_image(&mut self, bytes: &[u8]) -> Result<(), ClipboardError> {
         crate::clipboard_image::validate_png(bytes)?;
-        if self.backend != ClipboardBackend::Wayland {
-            return Err(ClipboardError::Unavailable);
-        }
-        write_command_bounded(
-            Command::new("wl-copy").args(["--type", "image/png"]),
-            bytes,
-            WRITE_COMMAND_TIMEOUT,
-        )?;
+        let mut command = match self.backend {
+            ClipboardBackend::Wayland => {
+                let mut command = Command::new("wl-copy");
+                command.args(["--type", "image/png"]);
+                command
+            }
+            ClipboardBackend::X11 => {
+                let mut command = Command::new("xclip");
+                command.args(["-selection", "clipboard", "-t", "image/png", "-i"]);
+                command
+            }
+        };
+        write_command_bounded(&mut command, bytes, WRITE_COMMAND_TIMEOUT)?;
         self.image = Some(bytes.to_vec());
         Ok(())
     }
 
     pub fn poll_image(&mut self) -> Result<Option<Vec<u8>>, ClipboardError> {
-        if self.backend != ClipboardBackend::Wayland || self.wayland_selection_is_concealed()? {
-            return Ok(None);
-        }
-        let types = read_command_bounded(
-            Command::new("wl-paste").arg("--list-types"),
-            MAX_TYPE_LIST_BYTES,
-        )?;
-        if !String::from_utf8_lossy(&types)
-            .lines()
-            .any(|mime| mime == "image/png")
-        {
-            self.image = None;
-            return Ok(None);
-        }
-        let bytes = read_command_bounded(
-            Command::new("wl-paste").args(["--type", "image/png"]),
-            crate::clipboard_image::LIMIT,
-        )?;
+        let bytes = match self.backend {
+            ClipboardBackend::Wayland => {
+                if self.wayland_selection_is_concealed()? {
+                    return Ok(None);
+                }
+                let types = read_command_bounded(
+                    Command::new("wl-paste").arg("--list-types"),
+                    MAX_TYPE_LIST_BYTES,
+                )?;
+                if !mime_list_contains_png(&types) {
+                    self.image = None;
+                    return Ok(None);
+                }
+                read_command_bounded(
+                    Command::new("wl-paste").args(["--type", "image/png"]),
+                    crate::clipboard_image::LIMIT,
+                )?
+            }
+            ClipboardBackend::X11 => {
+                let targets = read_command_bounded(
+                    Command::new("xclip").args(["-selection", "clipboard", "-t", "TARGETS", "-o"]),
+                    MAX_TYPE_LIST_BYTES,
+                )?;
+                if !mime_list_contains_png(&targets) {
+                    self.image = None;
+                    return Ok(None);
+                }
+                read_command_bounded(
+                    Command::new("xclip")
+                        .args(["-selection", "clipboard", "-t", "image/png", "-o"]),
+                    crate::clipboard_image::LIMIT,
+                )?
+            }
+        };
         crate::clipboard_image::validate_png(&bytes)?;
         if self.image.as_ref() == Some(&bytes) {
             return Ok(None);
@@ -271,6 +293,78 @@ impl LinuxClipboard {
             .lines()
             .any(|mime| CONCEALED_TYPES.contains(&mime.trim())))
     }
+}
+
+fn mime_list_contains_png(list: &[u8]) -> bool {
+    String::from_utf8_lossy(list)
+        .lines()
+        .any(|mime| mime.trim() == "image/png")
+}
+
+/// Reads the current clipboard text once for the requested Linux backend
+/// (used by the Unicode clipboard-paste fallback).
+pub(crate) fn read_text_once(
+    backend: ClipboardBackend,
+    x11_display: Option<&std::ffi::OsStr>,
+) -> Result<Option<String>, ClipboardError> {
+    let bytes = match backend {
+        ClipboardBackend::Wayland => read_command_bounded(
+            Command::new("wl-paste").args(["--no-newline", "--type", "text/plain;charset=utf-8"]),
+            MAX_CLIPBOARD_BYTES,
+        )
+        .or_else(|error| {
+            if matches!(error, ClipboardError::Command(_)) {
+                read_command_bounded(
+                    Command::new("wl-paste").args(["--no-newline", "--type", "text/plain"]),
+                    MAX_CLIPBOARD_BYTES,
+                )
+            } else {
+                Err(error)
+            }
+        })?,
+        ClipboardBackend::X11 => {
+            let mut command = Command::new("xclip");
+            command.args(["-selection", "clipboard", "-out"]);
+            if let Some(display) = x11_display {
+                command.env("DISPLAY", display);
+            }
+            read_command_bounded(&mut command, MAX_CLIPBOARD_BYTES)?
+        }
+    };
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| ClipboardError::InvalidUtf8)
+}
+
+/// Writes clipboard text once for the requested Linux backend using the
+/// bounded non-hanging writer (used by the Unicode clipboard-paste fallback).
+pub(crate) fn write_text_once(
+    backend: ClipboardBackend,
+    x11_display: Option<&std::ffi::OsStr>,
+    text: &str,
+) -> Result<(), ClipboardError> {
+    if text.len() > MAX_CLIPBOARD_BYTES {
+        return Err(ClipboardError::TooLarge);
+    }
+    let mut command = match backend {
+        ClipboardBackend::Wayland => {
+            let mut command = Command::new("wl-copy");
+            command.args(["--type", "text/plain;charset=utf-8"]);
+            command
+        }
+        ClipboardBackend::X11 => {
+            let mut command = Command::new("xclip");
+            command.args(["-selection", "clipboard", "-in"]);
+            if let Some(display) = x11_display {
+                command.env("DISPLAY", display);
+            }
+            command
+        }
+    };
+    write_command_bounded(&mut command, text.as_bytes(), WRITE_COMMAND_TIMEOUT)
 }
 
 /// Writes `input` to a clipboard owner's stdin and reaps the child within `timeout`.
@@ -473,7 +567,7 @@ fn read_command_bounded_within(
                 Err(error) => return Err(io::Error::from(error).into()),
             };
             if ready {
-                let mut chunk = [0; 1024];
+                let mut chunk = [0; 8192];
                 let count = stdout.read(&mut chunk)?;
                 eof = count == 0;
                 bytes.extend_from_slice(&chunk[..count]);
@@ -540,9 +634,17 @@ mod tests {
     }
 
     #[test]
-    fn four_kibibyte_limit_is_utf8_bytes() {
-        assert_eq!("é".repeat(2048).len(), MAX_CLIPBOARD_BYTES);
-        assert!("é".repeat(2049).len() > MAX_CLIPBOARD_BYTES);
+    fn two_mib_limit_is_utf8_bytes() {
+        assert_eq!(MAX_CLIPBOARD_BYTES, 2 * 1024 * 1024);
+        assert_eq!("é".repeat(1024 * 1024).len(), MAX_CLIPBOARD_BYTES);
+        assert!("é".repeat(1024 * 1024 + 1).len() > MAX_CLIPBOARD_BYTES);
+    }
+
+    #[test]
+    fn mime_list_detects_image_png_for_wayland_and_x11_targets() {
+        assert!(mime_list_contains_png(b"TIMESTAMP\nTARGETS\nimage/png\n"));
+        assert!(mime_list_contains_png(b"text/plain\r\nimage/png \r\n"));
+        assert!(!mime_list_contains_png(b"UTF8_STRING\ntext/plain\n"));
     }
 
     #[test]

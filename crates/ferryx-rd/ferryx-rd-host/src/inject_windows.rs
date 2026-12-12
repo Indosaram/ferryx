@@ -12,14 +12,6 @@
 use std::{collections::HashSet, io, mem::size_of};
 
 use ferryx_rd_proto::{InputEvent, InputEventType};
-use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
-use windows::Win32::Security::{
-    Authorization::ConvertSidToStringSidW, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER,
-};
-use windows::Win32::System::Registry::{RegGetValueW, HKEY_USERS, RRF_RT_REG_DWORD};
-use windows::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::{
     Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
@@ -41,7 +33,10 @@ pub use crate::windows_logic::{
     TargetDisplay, VirtualDesktop,
 };
 use crate::modifier_keys::{is_modifier_key, KeyAction, ModifierKeys};
-use crate::windows_logic::{macos_keycode_to_windows_key, vk_is_extended};
+use crate::windows_logic::{
+    build_windows_unicode_char_steps, build_windows_unicode_text_steps,
+    macos_keycode_to_windows_key, vk_is_extended, WindowsUnicodeStep, WindowsWheelRemainder,
+};
 
 pub struct WindowsInputInjector {
     gamepads: crate::gamepad_windows::Gamepads,
@@ -52,9 +47,8 @@ pub struct WindowsInputInjector {
     // dropped session can release them instead of leaving them stuck.
     active_keys: HashSet<(u16, bool)>,
     active_buttons: HashSet<u8>,
-    // `HKEY_USERS` path of the interactive user's mouse settings; the worker
-    // runs as SYSTEM, so its own HKCU does not hold the user's preferences.
-    mouse_settings_key: Option<Vec<u16>>,
+    pending_surrogate: Option<u16>,
+    wheel: WindowsWheelRemainder,
 }
 
 impl WindowsInputInjector {
@@ -74,9 +68,18 @@ impl WindowsInputInjector {
             modifiers: ModifierKeys::default(),
             active_keys: HashSet::new(),
             active_buttons: HashSet::new(),
-            mouse_settings_key: interactive_user_sid()
-                .map(|sid| wide_nul(&format!("{sid}\\Control Panel\\Mouse"))),
+            pending_surrogate: None,
+            wheel: WindowsWheelRemainder::default(),
         })
+    }
+
+    /// Injects bulk UTF-8 Unicode text in one atomic `SendInput` batch,
+    /// temporarily releasing any held non-Shift modifiers (`Ctrl`/`Alt`/`Win`)
+    /// around the batch and keeping surrogate pairs paired together.
+    pub fn inject_unicode_text(&mut self, text: &str) -> io::Result<()> {
+        self.pending_surrogate = None;
+        let steps = build_windows_unicode_text_steps(text, self.modifiers.held_keys());
+        send_inputs(&unicode_step_inputs(&steps))
     }
 
     pub fn update_target(&mut self, target: TargetDisplay) {
@@ -178,15 +181,19 @@ impl WindowsInputInjector {
                     inputs.push(key_input(vk.0, true));
                 }
                 self.active_buttons.clear();
+                self.pending_surrogate = None;
+                self.wheel.reset();
                 send_inputs(&inputs)
             }
             InputEventType::ScrollWheel => {
                 let mut inputs = Vec::with_capacity(2);
-                // Read per event: the user can toggle the setting mid-session.
-                let (vertical, horizontal) = wheel_data_from_scroll(
+                // `SendInput(MOUSEEVENTF_WHEEL)` injects raw wheel direction directly
+                // into Win32; do not invert on `ReverseMouseWheelDirection`.
+                let (vertical, horizontal) = self.wheel.convert(
                     event.scroll_dx,
                     event.scroll_dy,
-                    self.host_wheel_reversed(),
+                    event.is_discrete_wheel(),
+                    false,
                 );
                 if vertical != 0 {
                     inputs.push(mouse_input(0, 0, vertical as u32, MOUSEEVENTF_WHEEL));
@@ -219,12 +226,12 @@ impl WindowsInputInjector {
                 send_inputs(&modifier_inputs(&actions))
             }
             InputEventType::UnicodeChar => {
-                // Unicode text input: emit key down and key up with KEYEVENTF_UNICODE
-                let inputs = vec![
-                    unicode_input(event.key_code, false),
-                    unicode_input(event.key_code, true),
-                ];
-                send_inputs(&inputs)
+                let steps = build_windows_unicode_char_steps(
+                    &mut self.pending_surrogate,
+                    event.key_code,
+                    self.modifiers.held_keys(),
+                );
+                send_inputs(&unicode_step_inputs(&steps))
             }
         }
     }
@@ -253,79 +260,29 @@ impl Drop for WindowsInputInjector {
     }
 }
 
-impl WindowsInputInjector {
-    /// Whether Windows will reverse injected wheel input because the host user
-    /// enabled "Reverse scrolling direction" (Settings > Mouse).
-    fn host_wheel_reversed(&self) -> bool {
-        let Some(key) = self.mouse_settings_key.as_ref() else {
-            return false;
-        };
-        let value = wide_nul("ReverseMouseWheelDirection");
-        let mut data = 0u32;
-        let mut size = size_of::<u32>() as u32;
-        // SAFETY: both strings are NUL-terminated and `data`/`size` describe a valid DWORD buffer.
-        let status = unsafe {
-            RegGetValueW(
-                HKEY_USERS,
-                PCWSTR(key.as_ptr()),
-                PCWSTR(value.as_ptr()),
-                RRF_RT_REG_DWORD,
-                None,
-                Some((&mut data as *mut u32).cast()),
-                Some(&mut size),
-            )
-        };
-        status.is_ok() && data != 0
-    }
-}
-
-fn wide_nul(value: &str) -> Vec<u16> {
-    value.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-/// SID string of the user logged on to the console, falling back to the
-/// current process user when not running as SYSTEM (for example a user task).
-fn interactive_user_sid() -> Option<String> {
-    let mut token = HANDLE::default();
-    // SAFETY: `token` is valid output storage and is closed below on every path.
-    unsafe {
-        if WTSQueryUserToken(WTSGetActiveConsoleSessionId(), &mut token).is_err() {
-            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+fn unicode_step_inputs(steps: &[WindowsUnicodeStep]) -> Vec<INPUT> {
+    let mut inputs = Vec::with_capacity(steps.len());
+    for &step in steps {
+        match step {
+            WindowsUnicodeStep::ModifierRelease(key_code) => {
+                if let Some((vk, extended)) = macos_keycode_to_windows_key(key_code) {
+                    inputs.push(key_input_with_extended(vk, extended, true));
+                }
+            }
+            WindowsUnicodeStep::ModifierPress(key_code) => {
+                if let Some((vk, extended)) = macos_keycode_to_windows_key(key_code) {
+                    inputs.push(key_input_with_extended(vk, extended, false));
+                }
+            }
+            WindowsUnicodeStep::UnicodeDown(code_unit) => {
+                inputs.push(unicode_input(code_unit, false));
+            }
+            WindowsUnicodeStep::UnicodeUp(code_unit) => {
+                inputs.push(unicode_input(code_unit, true));
+            }
         }
-        let sid = token_user_sid(token);
-        let _ = CloseHandle(token);
-        sid
     }
-}
-
-/// # Safety
-/// `token` must be a valid token handle opened with `TOKEN_QUERY` access.
-unsafe fn token_user_sid(token: HANDLE) -> Option<String> {
-    let mut needed = 0u32;
-    // SAFETY: a size query with no buffer only writes `needed`.
-    let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
-    if needed == 0 {
-        return None;
-    }
-    // u64 storage keeps the TOKEN_USER header suitably aligned.
-    let mut buffer = vec![0u64; (needed as usize).div_ceil(size_of::<u64>())];
-    // SAFETY: `buffer` holds at least `needed` bytes and outlives every use of the SID.
-    unsafe {
-        GetTokenInformation(
-            token,
-            TokenUser,
-            Some(buffer.as_mut_ptr().cast()),
-            needed,
-            &mut needed,
-        )
-        .ok()?;
-        let user = &*(buffer.as_ptr() as *const TOKEN_USER);
-        let mut text = PWSTR::null();
-        ConvertSidToStringSidW(user.User.Sid, &mut text).ok()?;
-        let sid = text.to_string().ok();
-        let _ = LocalFree(Some(HLOCAL(text.0.cast())));
-        sid
-    }
+    inputs
 }
 
 fn current_virtual_desktop() -> io::Result<VirtualDesktop> {
