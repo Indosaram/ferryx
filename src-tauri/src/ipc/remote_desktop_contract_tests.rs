@@ -7,7 +7,7 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use ferryx_rd_app::{frame_queue::PlayoutMode, ClientSession, PairingStore, SessionConfig};
-use ferryx_rd_host::session::{DisplayInfo, SyntheticHostObserver, SyntheticHostSpec, QUIC_TUNNEL_MAX_UDP_PAYLOAD_BYTES};
+use ferryx_rd_host::session::{stop_server, DisplayInfo, SyntheticHostObserver, SyntheticHostSpec, QUIC_TUNNEL_MAX_UDP_PAYLOAD_BYTES};
 use ferryx_rd_host::{HostConfig, HostServer};
 use ferryx_rd_proto::{InputEventType, StreamCodecPreference};
 use tauri::ipc::{Channel, InvokeResponseBody, Response};
@@ -70,6 +70,7 @@ struct Harness {
     bridge: Option<tokio::task::JoinHandle<()>>,
     bridge_stop: tokio::sync::watch::Sender<bool>,
     host_stop: Arc<AtomicBool>,
+    host_tcp: SocketAddr,
     host_done: mpsc::Receiver<()>,
     host_thread: Option<std::thread::JoinHandle<()>>,
     viewer_stop: Arc<AtomicBool>,
@@ -145,7 +146,8 @@ impl Harness {
             // Media cadence is stimulus, not a synchronization delay.
             frame_interval: Duration::from_secs(1) / 60,
         }).unwrap();
-        state.remote_desktop.set_test_endpoints(host.tcp_addr().unwrap(), host.udp_addr().unwrap());
+        let host_tcp = host.tcp_addr().unwrap();
+        state.remote_desktop.set_test_endpoints(host_tcp, host.udp_addr().unwrap());
         let host_stop = Arc::new(AtomicBool::new(false));
         let (host_tx, host_done) = mpsc::channel();
         let host_thread = std::thread::spawn({
@@ -237,7 +239,7 @@ impl Harness {
         });
         Self { rt, _dir: dir, state, device_id: device.id, host_id, _quic: quic, _peer: peer,
             host_mux, client_mux, reader, server, bridge: Some(bridge), bridge_stop,
-            host_stop, host_done, host_thread: Some(host_thread), viewer_stop, viewer_done,
+            host_stop, host_tcp, host_done, host_thread: Some(host_thread), viewer_stop, viewer_done,
             viewer_thread: Some(viewer_thread), frames, shared, session, observer }
     }
 
@@ -304,7 +306,7 @@ impl Harness {
         assert!(self.shared.frame_queue.current().is_none());
         assert!(self.shared.session_handle.lock().is_none());
         assert_eq!(self.shared.audio.lock().queued_samples(), 0);
-        self.host_stop.store(true, Ordering::SeqCst);
+        stop_server(&self.host_stop, self.host_tcp);
         self.host_done.recv_timeout(BOUND).expect("host shutdown is bounded");
         self.host_thread.take().unwrap().join().expect("host did not panic");
     }
@@ -315,7 +317,7 @@ impl Drop for Harness {
         self.viewer_stop.store(true, Ordering::SeqCst);
         self.session.interrupt();
         self.bridge_stop.send_replace(true);
-        self.host_stop.store(true, Ordering::SeqCst);
+        stop_server(&self.host_stop, self.host_tcp);
         if let Some(bridge) = &self.bridge { bridge.abort(); }
         self.server.abort();
         self.reader.abort();

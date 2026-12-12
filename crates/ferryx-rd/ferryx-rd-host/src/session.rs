@@ -114,6 +114,59 @@ pub static SERVER_TLS_SUCCESSES: std::sync::atomic::AtomicU32 =
 pub static SERVER_LOOP_ITERATIONS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// Longest an idle accept loop waits for a connection before it re-reads its stop flag on its
+/// own. [`stop_server`] makes a stop take effect at once; this bound covers a flag raised without
+/// that wake, and keeps [`SERVER_LOOP_ITERATIONS`] moving well inside the standalone host's 30 s
+/// stalled-accept-loop limit (`standalone.rs`). An idle host therefore wakes once per interval
+/// instead of polling `accept`.
+const ACCEPT_IDLE_RECHECK: Duration = Duration::from_secs(10);
+
+/// Blocks until `listener` has a connection to accept or `timeout` has passed.
+#[cfg(unix)]
+fn wait_for_connection(listener: &TcpListener, timeout: Duration) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let mut fd = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let millis = libc::c_int::try_from(timeout.as_millis()).unwrap_or(libc::c_int::MAX);
+    // SAFETY: `fd` is one valid pollfd that outlives the call.
+    if unsafe { libc::poll(&mut fd, 1, millis) } < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+/// Without a readiness wait here the accept loop keeps its short poll.
+#[cfg(not(unix))]
+fn wait_for_connection(_listener: &TcpListener, _timeout: Duration) -> io::Result<()> {
+    thread::sleep(Duration::from_millis(100));
+    Ok(())
+}
+
+/// Stops a [`HostServer::serve_with_stop`] loop whose listener is bound to `addr`: raises `stop`,
+/// then connects once so a loop waiting for a connection sees the flag now rather than at its
+/// next [`ACCEPT_IDLE_RECHECK`].
+pub fn stop_server(stop: &AtomicBool, addr: SocketAddr) {
+    stop.store(true, Ordering::SeqCst);
+    let target = match addr.ip() {
+        std::net::IpAddr::V4(ip) if ip.is_unspecified() => {
+            SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, addr.port()))
+        }
+        std::net::IpAddr::V6(ip) if ip.is_unspecified() => {
+            SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, addr.port()))
+        }
+        _ => addr,
+    };
+    if let Err(error) = TcpStream::connect_timeout(&target, Duration::from_secs(1)) {
+        debug!(%target, %error, "server: stop wake failed; the accept loop sees the flag at its next recheck");
+    }
+}
+
 /// Pure session activity watch used by the watchdog thread to detect stalled
 /// sessions. It does not hold sockets or streams, making it trivially unit-testable.
 pub(crate) struct SessionWatch {
@@ -4334,6 +4387,10 @@ impl HostServer {
             SERVER_LOOP_ITERATIONS.fetch_add(1, Ordering::Relaxed);
             match this.tcp_listener.accept() {
                 Ok((tcp, peer)) => {
+                    if stop.load(Ordering::Relaxed) {
+                        // The wake connection of `stop_server`, or a peer racing the stop.
+                        break;
+                    }
                     let admission_deadline = Instant::now() + this.preauth_timeout;
                     let mut count = active_connections.load(Ordering::Relaxed);
                     let admitted = loop {
@@ -4377,7 +4434,7 @@ impl HostServer {
                     }
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    wait_for_connection(&this.tcp_listener, ACCEPT_IDLE_RECHECK)?;
                     continue;
                 }
                 Err(e) => return Err(SessionError::Io(e)),
@@ -11628,9 +11685,10 @@ mod tests {
         let server = HostServer::bind(config).unwrap();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop);
+        let tcp_addr = server.tcp_addr().unwrap();
         let server_thread = thread::spawn(move || server.serve_with_stop(stop_clone));
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        stop_server(&stop, tcp_addr);
         let result = server_thread.join().expect("server thread joined");
         assert!(result.is_ok());
     }
@@ -12227,7 +12285,7 @@ mod tests {
         let _ = send_tcp_control(&mut tcp_b, ControlMessage::Disconnect);
         drop(tcp_b);
         drop(sock_a);
-        stop.store(true, Ordering::Relaxed);
+        stop_server(&stop, tcp_addr);
         let _ = server_thread.join();
     }
 

@@ -512,7 +512,7 @@ impl RemoteDesktopHost {
 
     fn stop_locked(inner: &mut Inner) {
         if let Some(mut running) = inner.running.take() {
-            running.stop.store(true, Ordering::SeqCst);
+            ferryx_rd_host::session::stop_server(&running.stop, running.tcp);
             running.registry.kick_all();
             if let Some(thread) = running.thread.take() {
                 if thread.join().is_err() {
@@ -636,8 +636,9 @@ fn spawn_host(
             Err(RdError::new("RD_HOST_UNAVAILABLE", message))
         }
         Err(_) => {
-            // A start that outlives the bound is abandoned: the flag makes it exit as soon as
-            // it reaches the accept loop instead of serving with nobody able to stop it.
+            // A start that outlives the bound is abandoned: the flag makes it exit at its
+            // accept loop (within one idle recheck) instead of serving with nobody able to
+            // stop it.
             stop.store(true, Ordering::SeqCst);
             Err(RdError::new(
                 "RD_HOST_UNAVAILABLE",
