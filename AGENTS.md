@@ -12,10 +12,10 @@ Rust Tauri v2 + Tokio headless daemon + Axum gateway + libghostty-vt/WGPU native
 ```
 ferryx/
 ├── src-tauri/          # Rust backend: headless PTY daemon, Tauri IPC, Axum remote server
-│   ├── src/daemon/    # UDS protocol v5 daemon; macOS launchd agent owns its lifetime
+│   ├── src/daemon/    # UDS protocol v6 daemon; macOS launchd agent owns its lifetime
 │   ├── src/ipc/       # Tauri command handlers, run_blocking, 20-byte binary stream framing
 │   ├── src/remote/    # Axum gateway, PIN auth, active desktop session lock
-│   ├── src/terminal/  # portable-pty lifecycle, 512 KiB sequenced ring buffers, Ghostty config
+│   ├── src/terminal/  # PTY readers, output hub (RawLog ring + RetainedHistory + screen mirror), Ghostty config
 │   ├── src/native_terminal/ # libghostty-vt FFI and WGPU child view rendering engine
 │   ├── src/worktree/  # Git worktree isolation in .ferryx-worktrees/ with root jail (naming.rs)
 │   └── src/notification/ # OS notification dispatch, Rodio audio player, Dock badge sync
@@ -28,11 +28,15 @@ ferryx/
 ## WHERE TO LOOK
 | Task | Location | Notes |
 |------|----------|-------|
-| Headless PTY Daemon & Sockets | `src-tauri/src/daemon/` | UDS v5 server at `/tmp/ferryx-{uid}/daemon.sock`, flock sync |
+| Headless PTY Daemon & Sockets | `src-tauri/src/daemon/` | UDS v6 server at `/tmp/ferryx-{uid}/daemon.sock`, flock sync |
 | Binary IPC & Command Layer | `src-tauri/src/ipc/` | Typed Tauri commands, 20-byte stream headers, `run_blocking` |
 | Remote Gateway & Auth | `src-tauri/src/remote/` | Axum server, 6-digit PIN pairing, active desktop session lock |
 | Cloud Host Sandboxes | `src-tauri/src/cloud_host/` | 6 provider adapters, pinned omo bootstrap, catalog/reaper, relay slots, `ferryx-cli cloud` |
-| Terminal Ring Buffer & PTY | `src-tauri/src/terminal/` | `portable-pty`, 512 KiB ring buffer with `ReplayGap` detection |
+| Terminal Output Hub & PTY | `src-tauri/src/terminal/` | `portable-pty`, per-session heap `RawLog` recovery ring (512 KiB, `ReplayGap`), `RetainedHistory`, one `ScreenMirror` |
+| PTY Keeper (macOS) | `crates/ferryx-ptykeeper/` | Holds PTY masters across daemon crashes; `fd-handoff-v1` lets the daemon read them directly into a shared-memory `RawLog` |
+| Remote SSH Helper | `src-tauri/src/ferryx_scope/ssh/` | One event-loop thread per helper, idle exit, `retire` and in-place `upgrade` |
+| Hub Runtime | `src-tauri/src/hub_runtime.rs` | Supervisor hub; a stopped hub stays parked until `hub start` or a supervisor surface opens it |
+| CPU/Memory Perf Gate | `scripts/perf/perf-gate.mjs` | idle/busy/helper/gui scenarios, `--compare` against baselines; see `docs/perf/README.md` |
 | Native Terminal Engine | `src-tauri/src/native_terminal/` | `libghostty-vt` FFI, WGPU child view rendering across OS targets |
 | Worktree Git Management | `src-tauri/src/worktree/` | `<prefix>/<ws-id>/<slug>` branch allocation (`naming.rs`), root jail safety |
 | Native OS Notifications | `src-tauri/src/notification/` | Rodio audio cues, macOS Cocoa Dock badges, preflight checks |
@@ -47,7 +51,7 @@ ferryx/
 | `terminalEvents` | Module | `ui/src/lib/terminalEvents.ts` | High | Multiplexes terminal events and output backlog |
 | `nativeTerminalLifecycle` | Module | `ui/src/lib/nativeTerminalLifecycle.ts` | High | Manages native terminal surface attachment and visibility |
 | `useWorkspaceStore` | Hook | `ui/src/state/workspaceStore.ts` | High | React reducer for binary pane split trees and session IDs |
-| `TerminalOutputHub` | Struct | `src-tauri/src/terminal/` | High | 512 KiB circular ring buffer with monotonic sequence numbers |
+| `TerminalOutputHub` | Struct | `src-tauri/src/terminal/output_hub.rs` | High | Sequences each PTY chunk into the session's `RawLog` ring, `RetainedHistory` and `ScreenMirror`; fans it out as `Bytes` |
 | `run_blocking` | Function | `src-tauri/src/ipc/` | High | Spawns synchronous disk/git operations onto dedicated blocking threads |
 
 ## CONVENTIONS
@@ -71,9 +75,31 @@ ferryx/
   - The claim file keeps its two-field format (`pid <pid>` or `until <epoch>`) so an older picker reads a claim written here as held. Claims made by this code are written via an exclusive hard link, so two runs of *this* code cannot both win a host, and a claim is never removed by name: it is taken away by `mv` under a per-host guard (`.guard`, a hard link whose contents are the holder's pid) and only after a re-read proves it is still the one the caller means to remove, so a release cannot drop a claim a concurrent run installed in the same instant. **Host exclusivity is not established against an older picker**: it checks the lock and then writes it with a truncating redirect and an unconditional `rm`, so it can still replace or remove a live claim at any moment. No check in these scripts closes that, and a single session must not treat a host as safely exclusive while an unpatched picker may be sharing it. A claim that cannot be read or parsed is treated as held, never free, and only becomes reapable after `FERRYX_BUILD_CLAIM_GRACE` seconds (default 120); a pid claim whose owner died waits out the same window, because a remote command can outlive its client and SIGKILL leaves no chance to convert the lease. That window is bounded and does not prevent overlap: a remote command still running when it expires will be overlapped by the next claim. Only an acquire that wants the host reaps those states; a release never does. `--release` removes a claim only when its `pid` field is the caller's own pid or, with `--lease <epoch>`, when it is exactly the `until <epoch>` lease the caller was handed; an ownerless `--release` (`-`) otherwise removes only an `until` lease whose time has passed - a live claim, a dead owner's pid claim, and an unparsable claim all exit 5. `--force` is still accepted and changes none of that. `scripts/build-remote.sh` owns its claim for its process lifetime and releases it on the normal path; on INT/TERM/HUP **and when the remote side sends no exit marker** it converts the claim to a wall-clock lease of `FERRYX_BUILD_CLAIM_TTL` instead, because in both cases the remote command may still be running - and a release that refuses is reported as exit 5/1 rather than discarded. Exit 5 means the claim is not yours; do not force it.
   - A roster line may add `slots=<n>` (default 1; `slots=1` behaves exactly as before) so one large host runs up to n builds at once. Slot 1 keeps the `<host>` claim file an older picker reads and is filled first; slot k>1 is `<host>@<k>`, each slot with its own guard and the same acquire/release rules. While any slot holds a live claim, the host stays eligible for a free slot whatever its load and running cargo/rustc/zig (one build saturates every core, so any load gate would block the second slot) as long as the RAM/disk floors hold; with no live claim the idle checks above apply. stdout is still only the host name and stderr names the slot. `--release <host>` (pid or `--lease <epoch>`) removes only the caller's own slot, and each slot's lease epoch has its own residue modulo n, so two live leases on one host never share an epoch. `scripts/build-remote.sh` holds, converts and releases whichever slot it got.
   - Exit code 3 means no idle host: wait and retry, or ask the user before using paid XenoCI. Never start a second build on a host the picker reported as busy or claimed.
-- **Binary Stream Framing**: 20-byte fixed header; stream pumps coalesce bursts (`10ms` interval or `32KB` max).
+- **Binary Stream Framing**: 20-byte fixed header; stream pumps coalesce bursts (`10ms` interval or `32KB` max). This is the Tauri IPC framing (`src-tauri/src/ipc/`). Daemon attach streams have their own 20-byte binary frame, used only after `AttachOk` acknowledges `binaryOutput` (see `src-tauri/src/daemon/AGENTS.md`).
 - **macOS Is arm64 Only**: Every macOS app, CLI, keeper and FFmpeg build targets `aarch64-apple-darwin` only. Never build `x86_64-apple-darwin` or `universal-apple-darwin` app/CLI slices and never `lipo` them together, in releases, local notarized builds or ad-hoc build scripts. The only x86_64 macOS artifact is the bundled remote helper (`src-tauri/resources/helpers/x86_64-apple-darwin`), which serves Intel Macs reached over SSH.
 - **Remote Desktop Is Default**: `remote-desktop` (`crates/ferryx-rd`) is in `src-tauri` default features and links LGPL FFmpeg 9 via `FFMPEG_DIR` (`.cargo/config.toml` → `src-tauri/resources/ffmpeg/sdk`, filled by `bun scripts/fetch-ffmpeg.mjs` from the sha256-pinned `pin.json` `sdk` prerelease). Headless bins (`ferryx-cli`, `ferryx-relay`, `ferryx-account`) always build with `--no-default-features`; `ferryx-relay` and `ferryx-account` also need `--features server` (their `required-features`), which keeps them out of the desktop bundle. Never ship GPL/nonfree/OpenH264 FFmpeg; release hosts build FFmpeg from source via `scripts/build-ffmpeg-lgpl.sh`.
+
+## OUTPUT PATH & EFFICIENCY
+The cpu-mem efficiency overhaul (plan `cpu-mem-efficiency-overhaul-20261209`) shaped the terminal
+output path. `docs/perf/README.md` has the details and the measurements.
+- **One parse per session in the daemon**: `ScreenMirror` is the only daemon-side libghostty
+  instance per session. Full attaches, `SubscribeGrid` frames (`gridFramesV1`), titles and the agent
+  observer all read it; never add a second private parser for a session.
+- **RawLog everywhere**: the hub's recovery ring is a heap `RawLog` from `ferryx-ptykeeper`. A
+  keeper-owned session uses the same record format in shared memory. `RetainedHistory` is separate
+  and keeps the longer history a full replay uses.
+- **Binary attach streams**: clients send `Attach { binaryOutput: true }`, and the stream switches
+  to binary frames only when `AttachOk` echoes it. Older daemons and legacy-peer routes stay on
+  JSON + base64. This needed no protocol version bump.
+- **Keeper fd handoff (macOS)**: with `fd-handoff-v1` the daemon gets a duplicate of the PTY master
+  (`ACQUIRE_PTY`) and appends every read to the keeper's shared-memory `RawLog` before using it,
+  so output does not cross the keeper socket and a daemon crash loses at most one read, which is
+  reported as a gap. Without it the daemon pages the log with `REPLAY`.
+- **No `ps` forks**: foreground detection lists processes in process (`terminal/foreground/`).
+- **Hub lazy start**: a hub the owner stopped is parked; only `control.sock` runs until
+  `hub start` or a supervisor surface needs it.
+- **Measure, do not guess**: run `scripts/perf/perf-gate.mjs` on the same host and build profile
+  for both sides of a comparison.
 
 ## ANTI-PATTERNS (THIS PROJECT)
 - NEVER execute synchronous disk I/O or git commands on async Tokio runtime threads; use `run_blocking`.

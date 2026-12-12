@@ -1,12 +1,15 @@
 //! The PTY reader loop shared by spawned and adopted sessions, and where it runs.
 //!
-//! Unix: every session's reader is a task on ONE process-wide reactor thread
-//! (`ferryx-pty-reactor`, a current-thread tokio runtime with only the I/O driver). The master is
+//! Unix: a session's reader is a task, not its own thread (see the fallback below). The master is
 //! already non-blocking, so the task reads until `WouldBlock` and then waits on epoll/kqueue
-//! readiness of the master and of the session's wake socket together. A daemon with 50 panes holds
-//! one reader thread instead of 50. The reactor is not the daemon's own runtime on purpose: a
-//! handover export blocks a runtime thread in `await_reader_parked` while the reader parks, a test
-//! runtime may end while its sessions live on, and neither may stall or orphan a reader.
+//! readiness of the master and of the session's wake socket together. A session spawned inside
+//! the daemon's multi-thread runtime runs its reader on that runtime, so the reader and the output
+//! pump it feeds share workers and a published chunk wakes the pump without a cross-thread hop.
+//! Any other caller (a current-thread runtime, as most tests use, or no runtime) gets ONE
+//! process-wide reactor thread (`ferryx-pty-reactor`, a current-thread tokio runtime with only the
+//! I/O driver): a current-thread runtime could not run the reader while its only thread waits in
+//! `await_reader_parked` during a handover export, and a test runtime may end while its sessions
+//! live on.
 //!
 //! Windows: ConPTY output is an anonymous pipe, which no readiness API reports, so each session
 //! keeps one blocking reader, on a dedicated thread with a small explicit stack

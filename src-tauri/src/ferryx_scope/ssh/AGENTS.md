@@ -5,6 +5,29 @@ The remote helper (`ferryx-remote-helper`, built from this directory by `remote-
 on an SSH host. One daemon per `(host, runtime root)` serves `<versions>/<HELPER_VERSION>/<name>`
 over `helper.sock` (Unix) or loopback TCP (Windows), published in `endpoint.json` with a token.
 
+## EVENT LOOP (`reactor.rs`)
+- One thread owns every socket the helper serves (the IPC listener, each bridge connection, the
+  agent-state listener and its report connections) and, on Unix, every PTY master. Blocking work
+  (spawn, git, file I/O) runs on a pool of at most `WORKERS` (4) threads, started on demand.
+- A long poll (`pty.read` / `dag.next` with `waitMs`, a `pty.write` the child is not reading) is
+  parked in the loop, not held on a thread. Every off-thread state change (worker, DAG watcher,
+  ConPTY reader) wakes the poller after the change, and parked requests are re-checked every turn.
+- Requests on one connection or mux channel are answered strictly in order; the bridge relies on
+  it. Ending a connection never ends a PTY: sessions belong to the runtime.
+- A PTY gets at most 16 reads per readiness event, so one chatty pane cannot starve the others.
+- One desktop daemon keeps one SSH connection per host; `bridge --mux` (`process/mux.rs`) carries
+  every pane, DAG watcher and control RPC over it as separate channels.
+- DAG subscriptions on one journal directory share one watcher (`dag_stream.rs`) that sleeps on
+  filesystem notifications (polling once a second only where they are unavailable), with a full
+  content-hash sweep every 5 minutes.
+
+## RETIRE VS TRANSFER
+- `retire` transfers nothing: the old helper keeps its sessions until they end, and new sessions
+  go to the new helper. It is the only path on Windows.
+- `upgrade` transfers everything to the new binary in the same PID (PTYs, listeners, client
+  connections, state), as the migration contract below describes. `retire` never kills a PTY;
+  `upgrade` keeps every PTY unless both the new image and the fallback re-exec fail (see below).
+
 ## HELPER LIFECYCLE
 - **Idle exit**: a daemon with no live PTY and no open connection exits after `IDLE_EXIT_AFTER`
   (600 s); `FERRYX_HELPER_IDLE_EXIT_SECS` overrides it (`0` = never). It unpublishes

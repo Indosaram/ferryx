@@ -11,6 +11,31 @@
 //!
 //! The keeper itself is Unix-only. On every other target this crate builds only [`rawlog`], whose
 //! heap backing the daemon's output hub uses on all platforms.
+//!
+//! # Output data path
+//!
+//! Each keeper session's output lives in one shared-memory [`RawLog`] (`bytelog::ByteLog`), the
+//! same record format the daemon's per-session hub ring uses on the heap. The object is mapped at
+//! [`rawlog::SHM_CAPACITY`], but the ring in use starts at [`rawlog::SHM_INITIAL_CAPACITY`] and
+//! doubles only when an append would overwrite output no checkpoint covers yet or would not fit,
+//! so an idle or regularly checkpointed session keeps few pages resident. Bytes reach the log one
+//! of two ways:
+//!
+//! - **Direct (`fd-handoff-v1`, module `handoff`)**: the daemon sends `ACQUIRE_PTY`, receives
+//!   a duplicate of the master and the log's descriptor, and reads the PTY itself, appending each
+//!   read to the log before it uses the bytes. The keeper's own reader is parked meanwhile and
+//!   takes the PTY back only on `RELEASE_PTY` or when the acquiring connection reaches EOF (the
+//!   daemon is gone).
+//! - **Paged**: the keeper's reader appends to the log and the daemon pages it with `REPLAY`. A
+//!   daemon without the capability, one in the middle of a handover, or one whose acquire was
+//!   refused uses this path.
+//!
+//! Either way the log outlives a daemon crash: at most one in-flight direct read
+//! (`handoff::DIRECT_READ_BYTES`, 64 KiB) can be lost, and that loss is written as a gap record.
+//! The writer protocol and the reader's seqlock are documented in [`rawlog`]. Checkpoints the
+//! daemon produced are stored by module `checkpoint`, uploaded as base64 chunks or, with
+//! `checkpoint-fd-v1`, as one shared-memory descriptor; module `budget` admits sessions and
+//! checkpoints against the keeper's memory caps.
 
 #[cfg(unix)]
 pub mod budget;
