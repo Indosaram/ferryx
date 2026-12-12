@@ -4594,6 +4594,8 @@ enum StreamStatusSource {
         updates: tokio::sync::watch::Receiver<crate::terminal::paired_runtime::PairedRecoveryOutcome>,
         descriptor: crate::terminal::paired_daemon::Descriptor,
         initial: Box<crate::terminal::paired_runtime::PairedRecoveryOutcome>,
+        /// Encoded bytes of the last frame this stream wrote; a repeat is not sent again.
+        last_frame: Vec<u8>,
     },
     Remote {
         updates: tokio::sync::watch::Receiver<crate::terminal::remote::RemoteSessionDetails>,
@@ -4619,6 +4621,7 @@ impl StreamStatusSource {
                 updates,
                 descriptor,
                 initial,
+                last_frame,
             } => {
                 let outcome = updates.borrow_and_update().clone();
                 if outcome.backend_session_id != initial.backend_session_id
@@ -4668,6 +4671,11 @@ impl StreamStatusSource {
                 if crate::daemon::protocol::encode_daemon_stream_message(&status, binary, buf).is_err() {
                     return false;
                 }
+                if *buf == *last_frame {
+                    buf.clear();
+                    return true;
+                }
+                last_frame.clone_from(buf);
             }
             Self::Remote {
                 updates,
@@ -12394,6 +12402,7 @@ impl DaemonServer {
                 updates,
                 descriptor,
                 initial: Box::new(initial),
+                last_frame: Vec::new(),
             })
         } else if let Ok(updates) = self.terminal_service.remote().subscribe_status(&session_id) {
             Some(StreamStatusSource::Remote {
