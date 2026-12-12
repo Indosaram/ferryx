@@ -1393,8 +1393,10 @@ pub mod viewer {
         pub max_present_fps: Arc<AtomicU32>,
         /// True once the host sent PCM, so the meta reports audio as available.
         pub audio_available: Arc<AtomicBool>,
-        /// DOM presentation modes use JPEG frames rather than the native aspect-fit surface.
+        /// DOM presentation modes use JPEG frames rather than the native surface.
         pub canvas_presentation: Arc<AtomicBool>,
+        /// The native surface fills its bounds instead of aspect-fitting the frame.
+        pub stretch_presentation: Arc<AtomicBool>,
         pub retry_renderer: Arc<AtomicBool>,
         /// Last decoded frame size, which outruns the control channel's stream state.
         pub last_frame_size: Arc<Mutex<(u32, u32)>>,
@@ -1425,6 +1427,7 @@ pub mod viewer {
                 max_present_fps: Arc::new(AtomicU32::new(DEFAULT_MAX_PRESENT_FPS)),
                 audio_available: Arc::new(AtomicBool::new(false)),
                 canvas_presentation: Arc::new(AtomicBool::new(false)),
+                stretch_presentation: Arc::new(AtomicBool::new(false)),
                 retry_renderer: Arc::new(AtomicBool::new(false)),
                 last_frame_size: Arc::new(Mutex::new((0, 0))),
             }
@@ -2077,6 +2080,10 @@ pub mod viewer {
         let mut last_meta_emit = Instant::now();
         let mut reconnecting = false;
         let mut ended: Option<String> = None;
+        // Clipboard and reconnect polls take session locks and clone SessionInfo; once per
+        // interval is enough, and media datagrams in between are handled without them.
+        const HOUSEKEEPING_INTERVAL: Duration = Duration::from_millis(5);
+        let mut last_housekeeping: Option<Instant> = None;
 
         while !stop.load(Ordering::SeqCst) && ended.is_none() {
             if signals.viewer_closed.load(Ordering::SeqCst) {
@@ -2157,7 +2164,17 @@ pub mod viewer {
                     Err(error) => ended = Some(format!("Remote desktop connection lost: {error}")),
                 }
             }
-            if let Ok(Some(png)) = session.take_clipboard_image() {
+            let housekeeping_due = last_housekeeping
+                .is_none_or(|at| at.elapsed() >= HOUSEKEEPING_INTERVAL);
+            if housekeeping_due {
+                last_housekeeping = Some(Instant::now());
+            }
+            let clipboard_image = if housekeeping_due {
+                session.take_clipboard_image()
+            } else {
+                Ok(None)
+            };
+            if let Ok(Some(png)) = clipboard_image {
                 if session.clipboard_allowed().unwrap_or(false) {
                     if let Err(err) = crate::clipboard_image::write_clipboard_image_png(&png) {
                         tracing::debug!(%err, "remote desktop local clipboard image write skipped");
@@ -2170,10 +2187,14 @@ pub mod viewer {
                     }
                 }
             }
-            let now_reconnecting = matches!(
-                session.session_info().map(|info| info.reconnect),
-                Ok(ReconnectState::Reconnecting { .. })
-            );
+            let now_reconnecting = if housekeeping_due {
+                matches!(
+                    session.session_info().map(|info| info.reconnect),
+                    Ok(ReconnectState::Reconnecting { .. })
+                )
+            } else {
+                reconnecting
+            };
             if now_reconnecting != reconnecting {
                 reconnecting = now_reconnecting;
                 signals.reconnecting.store(reconnecting, Ordering::SeqCst);
@@ -2322,6 +2343,7 @@ pub mod viewer {
             let Some(surface) = slot.surface.as_mut() else {
                 return NativeOutcome::NotAttached;
             };
+            surface.set_stretch(shared.stretch_presentation.load(Ordering::Relaxed));
             match surface.present_frame(picture) {
                 Ok((width, height)) => {
                     let announce = slot.presented.observe(width, height);
@@ -2904,6 +2926,8 @@ pub mod commands {
         pub codec: Option<String>,
         pub clipboard_enabled: Option<bool>,
         pub canvas_presentation: Option<bool>,
+        /// Optional so an older renderer that never sends it keeps aspect-fit.
+        pub stretch_presentation: Option<bool>,
         pub retry_renderer: Option<bool>,
     }
 
@@ -3485,6 +3509,9 @@ pub mod commands {
         if let Some(canvas) = options.canvas_presentation {
             shared.canvas_presentation.store(canvas, Ordering::SeqCst);
         }
+        if let Some(stretch) = options.stretch_presentation {
+            shared.stretch_presentation.store(stretch, Ordering::Relaxed);
+        }
         if let Some(mode) = options.playout_mode {
             shared.set_playout_mode(mode);
         }
@@ -3951,11 +3978,16 @@ pub mod commands {
         visible: bool,
     ) -> Result<(), IpcError> {
         let entry = session_or_not_found(&rd_session_id)?;
-        let mut slot = entry.shared.surface_slot.lock();
-        if let Some(surface) = slot.surface.as_mut() {
-            surface.update_bounds(bounds.map(Into::into), visible);
-        }
-        Ok(())
+        // The decode thread holds the slot lock through present, and configure is a
+        // swapchain rebuild; neither may stall an async runtime worker.
+        crate::ipc::run_blocking(move || {
+            let mut slot = entry.shared.surface_slot.lock();
+            if let Some(surface) = slot.surface.as_mut() {
+                surface.update_bounds(bounds.map(Into::into), visible);
+            }
+            Ok(())
+        })
+        .await
     }
 
     #[tauri::command]

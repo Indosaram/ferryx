@@ -136,15 +136,23 @@ async fn serve_registration(config: &HostRelayConfig) -> Result<(), String> {
         .send(Message::Text(register.into()))
         .await
         .map_err(|error| error.to_string())?;
-    let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<Message>();
+    // Bounded so a stalled relay socket cannot queue video without limit: UDP
+    // media is dropped when full (ordinary datagram loss), TCP frames wait.
+    // Replies produced by this loop go straight to the socket, never through
+    // the channel this loop drains.
+    let (outbound_tx, mut outbound_rx) = mpsc::channel::<Message>(OUTBOUND_CAPACITY);
     let mut sessions: HashMap<String, SessionLink> = HashMap::new();
     loop {
         tokio::select! {
             incoming = socket.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
-                        if let Err(error) = handle_text(config, &text, &outbound_tx, &mut sessions).await {
-                            tracing::warn!(%error, "relay control failed");
+                        match handle_text(config, &text, &outbound_tx, &mut sessions).await {
+                            Ok(Some(reply)) => {
+                                socket.send(reply).await.map_err(|error| error.to_string())?;
+                            }
+                            Ok(None) => {}
+                            Err(error) => tracing::warn!(%error, "relay control failed"),
                         }
                     }
                     Some(Ok(Message::Binary(bytes))) => {
@@ -153,7 +161,10 @@ async fn serve_registration(config: &HostRelayConfig) -> Result<(), String> {
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
-                        let _ = outbound_tx.send(Message::Pong(payload));
+                        socket
+                            .send(Message::Pong(payload))
+                            .await
+                            .map_err(|error| error.to_string())?;
                     }
                     Some(Ok(Message::Pong(_))) => {}
                     Some(Ok(Message::Close(_))) | None => return Err("relay socket closed".to_owned()),
@@ -164,7 +175,17 @@ async fn serve_registration(config: &HostRelayConfig) -> Result<(), String> {
             outgoing = outbound_rx.recv() => {
                 match outgoing {
                     Some(message) => {
-                        socket.send(message).await.map_err(|error| error.to_string())?;
+                        // Feed the whole queued burst, then flush once.
+                        socket.feed(message).await.map_err(|error| error.to_string())?;
+                        let mut fed = 1;
+                        while fed < OUTBOUND_CAPACITY {
+                            let Ok(next) = outbound_rx.try_recv() else {
+                                break;
+                            };
+                            socket.feed(next).await.map_err(|error| error.to_string())?;
+                            fed += 1;
+                        }
+                        socket.flush().await.map_err(|error| error.to_string())?;
                     }
                     None => return Err("relay writer closed".to_owned()),
                 }
@@ -182,12 +203,15 @@ struct SessionLink {
     downlink: mpsc::UnboundedSender<Downlink>,
 }
 
+const OUTBOUND_CAPACITY: usize = 256;
+
+/// Returns the reply the caller must write to the relay socket itself.
 async fn handle_text(
     config: &HostRelayConfig,
     text: &str,
-    outbound: &mpsc::UnboundedSender<Message>,
+    outbound: &mpsc::Sender<Message>,
     sessions: &mut HashMap<String, SessionLink>,
-) -> Result<(), String> {
+) -> Result<Option<Message>, String> {
     let control: RelayControl = serde_json::from_str(text).map_err(|error| error.to_string())?;
     match control {
         RelayControl::Incoming { session_id } => {
@@ -209,9 +233,6 @@ async fn handle_text(
                 session_id: session_id.clone(),
             })
             .map_err(|error| error.to_string())?;
-            outbound
-                .send(Message::Text(accept.into()))
-                .map_err(|error| error.to_string())?;
             let uplink = outbound.clone();
             tokio::spawn(async move {
                 let mut tcp_buf = vec![0_u8; 16 * 1024];
@@ -238,7 +259,7 @@ async fn handle_text(
                                 Ok(0) | Err(_) => break,
                                 Ok(size) => {
                                     if let Ok(frame) = encode_relay_frame(session.as_bytes(), RELAY_CHANNEL_TCP, &tcp_buf[..size]) {
-                                        if uplink.send(Message::Binary(frame.into())).is_err() {
+                                        if uplink.send(Message::Binary(frame.into())).await.is_err() {
                                             break;
                                         }
                                     }
@@ -249,8 +270,9 @@ async fn handle_text(
                             match read {
                                 Ok(size) => {
                                     if let Ok(frame) = encode_relay_frame(session.as_bytes(), RELAY_CHANNEL_UDP, &udp_buf[..size]) {
-                                        if uplink.send(Message::Binary(frame.into())).is_err() {
-                                            break;
+                                        match uplink.try_send(Message::Binary(frame.into())) {
+                                            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                                            Err(mpsc::error::TrySendError::Closed(_)) => break,
                                         }
                                     }
                                 }
@@ -260,17 +282,14 @@ async fn handle_text(
                     }
                 }
             });
-            Ok(())
+            Ok(Some(Message::Text(accept.into())))
         }
         RelayControl::Ping => {
             let pong =
                 serde_json::to_string(&RelayControl::Pong).map_err(|error| error.to_string())?;
-            outbound
-                .send(Message::Text(pong.into()))
-                .map_err(|error| error.to_string())?;
-            Ok(())
+            Ok(Some(Message::Text(pong.into())))
         }
-        _ => Ok(()),
+        _ => Ok(None),
     }
 }
 

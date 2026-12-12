@@ -219,6 +219,19 @@ impl WireCodec for FrameChunk {
     }
 
     fn decode(input: &[u8]) -> Result<Self, CodecError> {
+        let (frame_id, chunk_index) = Self::decode_header(input)?;
+        Ok(Self {
+            frame_id,
+            chunk_index,
+            data: input[Self::HEADER_SIZE..].to_vec(),
+        })
+    }
+}
+
+impl FrameChunk {
+    /// Validates the header and the data bound; on success `input` is at
+    /// least [`Self::HEADER_SIZE`] bytes long.
+    fn decode_header(input: &[u8]) -> Result<(u32, u16), CodecError> {
         let mut decoder = Decoder::new(input);
         let frame_id = decoder.u32("frame chunk ID")?;
         let chunk_index = decoder.u16("frame chunk index")?;
@@ -236,10 +249,19 @@ impl WireCodec for FrameChunk {
                 max: MAX_VIDEO_CHUNK_BYTES,
             });
         }
+        Ok((frame_id, chunk_index))
+    }
+
+    /// Same wire format and validation as [`WireCodec::decode`], but reuses
+    /// the owned buffer (header bytes drained in place) instead of copying
+    /// the chunk data into a fresh allocation.
+    pub fn decode_owned(mut input: Vec<u8>) -> Result<Self, CodecError> {
+        let (frame_id, chunk_index) = Self::decode_header(&input)?;
+        input.drain(..Self::HEADER_SIZE);
         Ok(Self {
             frame_id,
             chunk_index,
-            data: data.to_vec(),
+            data: input,
         })
     }
 }
@@ -494,6 +516,27 @@ mod tests {
         let chunk = FrameChunk::decode(&bytes).unwrap();
         assert_eq!(chunk.chunk_index, MAX_CHUNKS_PER_FRAME - 1);
         assert_eq!(chunk.data, vec![0xaa]);
+        assert_eq!(FrameChunk::decode_owned(bytes.to_vec()).unwrap(), chunk);
+    }
+
+    #[test]
+    fn frame_chunk_decode_owned_matches_borrowed_decode() {
+        let chunk = FrameChunk {
+            frame_id: 0x0102_0304,
+            chunk_index: 7,
+            data: (0..=255).collect(),
+        };
+        let bytes = chunk.encode().unwrap();
+        assert_eq!(FrameChunk::decode_owned(bytes.clone()).unwrap(), chunk);
+        for cut in 0..FrameChunk::HEADER_SIZE {
+            assert_eq!(
+                FrameChunk::decode_owned(bytes[..cut].to_vec()),
+                FrameChunk::decode(&bytes[..cut])
+            );
+        }
+        let mut bad_index = bytes;
+        bad_index[4..6].copy_from_slice(&MAX_CHUNKS_PER_FRAME.to_le_bytes());
+        assert!(FrameChunk::decode_owned(bad_index).is_err());
     }
 
     #[test]

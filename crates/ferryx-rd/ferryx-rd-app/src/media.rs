@@ -47,6 +47,9 @@ struct FrameAssembly {
     timestamp_ms: u32,
     payload_bytes: usize,
     parity: BTreeMap<u16, ferryx_rd_proto::FrameParity>,
+    /// Stripe count of the first retained parity; fixed for the frame even
+    /// after completed stripes drop their parity.
+    parity_count: Option<u16>,
     recovered: u64,
     nack_at: Option<Instant>,
     nack_count: u8,
@@ -204,13 +207,14 @@ impl FrameAssembler {
                 timestamp_ms,
                 payload_bytes,
                 parity: BTreeMap::new(),
+                parity_count: None,
                 recovered: 0,
                 nack_at: None,
                 nack_count: 0,
             };
             self.frames.insert(frame_id, assembly);
         }
-        self.repair(frame_id);
+        self.repair(frame_id, None);
         let completed = self.finish_if_complete(frame_id, now)?;
         if self.frames.len() > MAX_INCOMPLETE_FRAMES {
             let oldest = self
@@ -264,11 +268,16 @@ impl FrameAssembler {
             if !assembly.chunks.contains_key(&chunk.chunk_index) {
                 assembly.payload_bytes += chunk.data.len();
             }
+            // Only this chunk's stripe can have changed; every other stripe
+            // was already checked when its own inputs last arrived.
+            let stripe = assembly.parity_count.map(|count| chunk.chunk_index % count);
             assembly
                 .chunks
                 .entry(chunk.chunk_index)
                 .or_insert(chunk.data);
-            self.repair(chunk.frame_id);
+            if let Some(stripe) = stripe {
+                self.repair(chunk.frame_id, Some(stripe));
+            }
             return self.finish_if_complete(chunk.frame_id, now);
         }
 
