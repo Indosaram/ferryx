@@ -917,43 +917,98 @@ pub async fn device_approve_get(
 
 /// Shared shell for the two pages a browser can land on from the emailed link. Self-contained and
 /// mobile-first: this is opened from a phone mail client, with no session and no app shell around
-/// it. Dark-mode aware and centre-anchored with a short measure so long lines never stretch.
-fn approval_document(title: &str, accent: &str, badge: &str, body: &str) -> String {
+/// it. Cardless full-viewport dot-matrix stage matching `/approve`, dark- and light-mode aware.
+fn approval_document(title: &str, tone: &str, badge: &str, body: &str) -> String {
     format!(
-        r#"<!DOCTYPE html>
+        r##"<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"/>
-<meta name="color-scheme" content="light dark"/>
+<meta name="color-scheme" content="dark light"/>
 <meta name="robots" content="noindex,nofollow"/>
 <title>{title} · Ferryx</title>
 <style>
-:root{{--bg:#f6f7f9;--card:#fff;--fg:#111827;--muted:#5b6472;--line:#e8eaee;--accent:{accent};--badge:{accent}}}
-@media (prefers-color-scheme:dark){{:root{{--bg:#0c0e12;--card:#15181e;--fg:#f3f4f6;--muted:#98a1af;--line:#252a33}}}}
+:root{{--bg:#0a0a0a;--bg-rgb:10,10,10;--fg:#f5f5f5;--fg-rgb:245,245,245;--fg-2:#a1a1a1;--fg-3:#858585;--line:rgba(255,255,255,.12);--dot-a:.16;--acc:#86efac;--acc-rgb:134,239,172;--on-acc:#0a0a0a;--halo-a:.18;--wave-a:.68}}
+[data-tone="warning"]{{--acc:#fbbf24;--acc-rgb:251,191,36;--on-acc:#0a0a0a;--halo-a:.15;--wave-a:.52}}
+@media (prefers-color-scheme:light){{
+:root{{--bg:#ffffff;--bg-rgb:255,255,255;--fg:#0a0a0a;--fg-rgb:10,10,10;--fg-2:#52525b;--fg-3:#63636d;--line:rgba(10,10,10,.12);--dot-a:.14;--acc:#166534;--acc-rgb:22,101,52;--on-acc:#ffffff;--halo-a:.14;--wave-a:.48}}
+[data-tone="warning"]{{--acc:#92400e;--acc-rgb:146,64,14;--on-acc:#ffffff;--halo-a:.12;--wave-a:.42}}
+}}
 *{{box-sizing:border-box}}
-html,body{{margin:0;min-height:100%}}
-body{{background:var(--bg);color:var(--fg);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;line-height:1.6;display:flex;align-items:center;justify-content:center;padding:24px 18px calc(24px + env(safe-area-inset-bottom))}}
-main{{width:100%;max-width:27rem;background:var(--card);border:1px solid var(--line);border-radius:18px;padding:30px 24px;text-align:center;box-shadow:0 1px 2px rgba(16,24,40,.04),0 12px 32px -12px rgba(16,24,40,.16)}}
-.mark{{display:inline-flex;align-items:center;gap:7px;margin:0 0 22px;font-size:12px;font-weight:600;letter-spacing:.11em;text-transform:uppercase;color:var(--muted)}}
-.dot{{width:7px;height:7px;border-radius:2px;background:var(--accent)}}
-.badge{{width:52px;height:52px;margin:0 auto 18px;display:grid;place-items:center;border-radius:16px;background:color-mix(in srgb,var(--badge) 14%,transparent);color:var(--badge)}}
-h1{{margin:0 0 10px;font-size:22px;line-height:1.25;letter-spacing:-.01em}}
-p{{margin:0;font-size:14.5px;color:var(--muted)}}
-p+p{{margin-top:12px}}
-.hint{{margin-top:22px;padding-top:18px;border-top:1px solid var(--line);font-size:13px}}
-kbd{{font:inherit;font-weight:600;color:var(--fg);background:color-mix(in srgb,var(--fg) 7%,transparent);border-radius:6px;padding:1px 6px}}
+html,body{{margin:0;padding:0;min-height:100%;background:var(--bg);color:var(--fg)}}
+body{{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;-webkit-font-smoothing:antialiased;line-height:1.6}}
+::selection{{background:rgba(var(--acc-rgb),.24);color:var(--fg)}}
+.stage{{position:relative;isolation:isolate;min-height:100dvh;width:100%;display:grid;place-items:center;overflow-x:clip;padding:max(4.5rem,env(safe-area-inset-top,0px)) max(1rem,env(safe-area-inset-right,0px)) max(3.5rem,env(safe-area-inset-bottom,0px)) max(1rem,env(safe-area-inset-left,0px))}}
+@media (min-width:600px){{.stage{{padding-top:max(5.5rem,env(safe-area-inset-top,0px));padding-bottom:max(4.5rem,env(safe-area-inset-bottom,0px))}}}}
+.grid-bg{{position:fixed;inset:0;z-index:0;pointer-events:none;overflow:hidden}}
+.grid-svg{{display:block;width:100%;height:100%}}
+.dot-base{{fill:rgba(var(--fg-rgb),var(--dot-a))}}
+.dot-lit{{fill:rgba(var(--acc-rgb),var(--wave-a))}}
+.wave-ring{{transform-origin:720px 396px;opacity:.32;transform:scale(.42)}}
+.vignette{{position:fixed;inset:0;z-index:1;pointer-events:none;background:radial-gradient(closest-side at 50% 44%,rgba(var(--bg-rgb),0) 38%,rgba(var(--bg-rgb),.88) 100%)}}
+.mid{{position:relative;z-index:2;width:100%;max-width:22.5rem;display:flex;flex-direction:column;align-items:center;text-align:center;gap:1.5rem}}
+@media (min-width:600px){{.mid{{gap:1.75rem}}}}
+.mark-wrap{{position:relative;display:grid;place-items:center;width:4.75rem;height:4.75rem}}
+@media (min-width:600px){{.mark-wrap{{width:5.25rem;height:5.25rem}}}}
+.mark-halo{{position:absolute;width:11.5rem;height:11.5rem;border-radius:9999px;pointer-events:none;background:radial-gradient(circle,rgba(var(--acc-rgb),var(--halo-a)) 0%,rgba(var(--acc-rgb),0) 70%)}}
+.mark-tile{{position:relative;z-index:1;width:100%;height:100%;display:block;border-radius:1.125rem}}
+@media (min-width:600px){{.mark-tile{{border-radius:1.25rem}}}}
+.mark-status{{position:absolute;right:-4px;bottom:-4px;z-index:2;width:24px;height:24px;border-radius:9999px;display:grid;place-items:center;background:var(--acc);color:var(--on-acc);box-shadow:0 0 0 2px var(--bg)}}
+.copy{{width:100%}}
+h1{{margin:0;font-size:21px;font-weight:600;line-height:1.35;letter-spacing:-.025em;color:var(--fg);text-wrap:balance}}
+@media (min-width:600px){{h1{{font-size:22px}}}}
+p{{margin:.5rem 0 0;font-size:14px;line-height:1.65;color:var(--fg-2);text-wrap:balance}}
+.hint{{margin-top:1.125rem;font-size:12.5px;line-height:1.7;color:var(--fg-3)}}
+kbd{{font-family:ui-monospace,'SF Mono',Menlo,Monaco,Consolas,monospace;font-size:12px;font-weight:600;color:var(--fg);background:rgba(var(--fg-rgb),.08);border:1px solid var(--line);border-radius:6px;padding:1px 6px}}
+@keyframes stage-in{{from{{opacity:0;transform:translateY(6px)}}to{{opacity:1;transform:none}}}}
+@keyframes stage-wave{{0%{{opacity:0;transform:scale(.16)}}12%{{opacity:.92}}65%{{opacity:.28}}100%{{opacity:0;transform:scale(1.38)}}}}
+@media (prefers-reduced-motion:no-preference){{
+.mid>*{{animation:stage-in .28s ease both}}
+.mid>:nth-child(2){{animation-delay:40ms}}
+.wave-ring{{animation:stage-wave 6.8s cubic-bezier(.22,.61,.36,1) infinite}}
+}}
 </style>
 </head>
 <body>
-<main>
-<p class="mark"><span class="dot"></span>Ferryx</p>
-<div class="badge" aria-hidden="true">{badge}</div>
+<main class="stage" data-tone="{tone}">
+<div class="grid-bg" aria-hidden="true">
+<svg class="grid-svg" viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice" focusable="false">
+<defs>
+<pattern id="fx-dot-base" width="26" height="26" patternUnits="userSpaceOnUse"><circle cx="13" cy="13" r="1.25" class="dot-base"/></pattern>
+<pattern id="fx-dot-lit" width="26" height="26" patternUnits="userSpaceOnUse"><circle cx="13" cy="13" r="1.35" class="dot-lit"/></pattern>
+<radialGradient id="fx-ring-grad" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="black"/><stop offset="68%" stop-color="black"/><stop offset="84%" stop-color="white"/><stop offset="100%" stop-color="black"/></radialGradient>
+<mask id="fx-ring-mask"><rect width="1440" height="900" fill="black"/><circle cx="720" cy="396" r="460" fill="url(#fx-ring-grad)" class="wave-ring"/></mask>
+</defs>
+<rect width="1440" height="900" fill="url(#fx-dot-base)"/>
+<rect width="1440" height="900" fill="url(#fx-dot-lit)" mask="url(#fx-ring-mask)"/>
+</svg>
+</div>
+<div class="vignette" aria-hidden="true"></div>
+<div class="mid">
+<div class="mark-wrap" aria-hidden="true">
+<div class="mark-halo"></div>
+<svg class="mark-tile" viewBox="0 0 84 84" fill="none" xmlns="http://www.w3.org/2000/svg">
+<defs>
+<linearGradient id="fx-tile" x1="12" y1="6" x2="72" y2="78" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#1e2025"/><stop offset="50%" stop-color="#0b0c0e"/><stop offset="100%" stop-color="#050607"/></linearGradient>
+<linearGradient id="fx-bezel" x1="14" y1="6" x2="70" y2="78" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#ffffff" stop-opacity=".42"/><stop offset="45%" stop-color="#ffffff" stop-opacity=".14"/><stop offset="100%" stop-color="#ffffff" stop-opacity=".28"/></linearGradient>
+<linearGradient id="fx-crown-l" x1="16" y1="24" x2="42" y2="54" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#f3f4f6"/><stop offset="100%" stop-color="#9ca3af"/></linearGradient>
+<linearGradient id="fx-crown-r" x1="42" y1="24" x2="68" y2="54" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#d4d7dd"/><stop offset="100%" stop-color="#6b7280"/></linearGradient>
+</defs>
+<rect x="1" y="1" width="82" height="82" rx="19" fill="url(#fx-tile)" stroke="url(#fx-bezel)" stroke-width="1.25"/>
+<path d="M42 23.5L36.2 31.2L30.4 27.6L26.8 34.4L22.2 33.4L16.2 46.8L25.6 58.6L28.6 56.2L22.6 46.2L31.6 38.6L42 36.8Z" fill="url(#fx-crown-l)"/>
+<path d="M42 23.5L47.8 31.2L53.6 27.6L57.2 34.4L61.8 33.4L67.8 46.8L58.4 58.6L55.4 56.2L61.4 46.2L52.4 38.6L42 36.8Z" fill="url(#fx-crown-r)"/>
+</svg>
+<span class="mark-status">{badge}</span>
+</div>
+<div class="copy">
 <h1>{title}</h1>
 {body}
+</div>
+</div>
 </main>
 </body>
-</html>"#
+</html>"##
     )
 }
 
@@ -961,29 +1016,29 @@ kbd{{font:inherit;font-weight:600;color:var(--fg);background:color-mix(in srgb,v
 /// app: this endpoint approves a machine and mints nothing for the browser, so any route out of
 /// here would only land the owner in a remote session they never asked for.
 fn approval_success_page() -> String {
-    let check = r#"<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>"#;
-    let body = r#"<p>This computer is now authorized for your Ferryx account. You do not need to sign in here.</p>
-<p class="hint">Go back to your terminal - the machine finishes enrolling on its own. You can close this tab.</p>"#;
-    approval_document("Computer approved", "#10b981", check, body)
+    let check = r#"<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>"#;
+    let body = r#"<p>Go back to your terminal — the computer finishes enrolling on its own. You can close this tab.</p>
+<p class="hint">This link only authorized that computer for your Ferryx account. You are not signed in here.</p>"#;
+    approval_document("Computer approved", "success", check, body)
 }
 
 fn approval_error_page(error: &ApiError) -> String {
     let (heading, body) = match error.code {
         "EMAIL_TOKEN_REQUIRED" => (
             "This link is incomplete",
-            "Open the approval link straight from the email - the code and token have to come together.",
+            "Open the approval link straight from the email — the code and token have to come together.",
         ),
         _ => (
             "This link has expired",
             "Approval links work once and expire after 15 minutes. Start the request again on the computer and use the new email.",
         ),
     };
-    let cross = r#"<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>"#;
+    let cross = r#"<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>"#;
     let detail = format!(
         r#"<p>{body}</p><p class="hint">Run <kbd>ferryx-cli up</kbd> on the computer to request a fresh link.</p>"#,
         body = body
     );
-    approval_document(heading, "#f59e0b", cross, &detail)
+    approval_document(heading, "warning", cross, &detail)
 }
 
 pub async fn login_request(
