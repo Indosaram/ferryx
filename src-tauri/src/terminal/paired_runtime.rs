@@ -524,7 +524,10 @@ pub struct PairedRecoveryOutcome {
 
 /// Publishes `next` only when it differs from the current outcome, so a subscriber wakes once
 /// per real change and never for a republish of the same tuple.
-fn publish_outcome(sender: &tokio::sync::watch::Sender<PairedRecoveryOutcome>, next: PairedRecoveryOutcome) {
+fn publish_outcome(
+    sender: &tokio::sync::watch::Sender<PairedRecoveryOutcome>,
+    next: PairedRecoveryOutcome,
+) {
     sender.send_if_modified(|current| {
         if *current == next {
             return false;
@@ -3095,7 +3098,14 @@ mod tests {
         let (sender, mut receiver) = tokio::sync::watch::channel(outcome.clone());
         publish_outcome(&sender, outcome.clone());
         assert!(!receiver.has_changed().unwrap(), "an identical outcome must not notify");
-        publish_outcome(&sender, PairedRecoveryOutcome { state: "owner_unavailable".into(), blocked_reason: None, ..outcome });
+        publish_outcome(
+            &sender,
+            PairedRecoveryOutcome {
+                state: "owner_unavailable".into(),
+                blocked_reason: None,
+                ..outcome
+            },
+        );
         assert!(receiver.has_changed().unwrap(), "a changed outcome must notify");
         assert_eq!(receiver.borrow_and_update().state, "owner_unavailable");
     }
