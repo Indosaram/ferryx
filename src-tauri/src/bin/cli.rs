@@ -8,7 +8,7 @@ use ferryx_lib::cli::{
     run_session_cli, AccountCliError, LaunchMode, SESSION_EXIT_INVALID_OR_UNAVAILABLE,
 };
 
-const USAGE: &str = "ferryx-cli <up [--key-stdin|--key-env] [--email <hint>] [--origin <url>] [--name <name>] [--no-service] [--json]|service <install|status|uninstall> [--json]|daemon crash-report [--ips <path>] [--dsym <dir>] [--out <dir>] [--json]|agents|supervisor goal <set|show|mode|approve|discard|accept-revision|reject-revision>|supervisor setup --owner <p> --project <name> --repo-identity <id> --host <id> --git-common-dir <dir>|mcp|hub migrate --from-omo <db>|account <enroll|login>|cloud <create|list|stop|resume|delete|socket|exec|reconcile>|vault <mcp|list|add|edit|rm|reveal|request|exec|http|leases|revoke|policy|audit|import|devices|status|whoami>|pair|remote|session <list|send --id <sessionId> <text>> [--json]|direct-trust|browser|file cp <src> <dst> [--json]|exec --host <id> -- <cmd...>|tunnel --host <id> -L <local:remote_host:remote_port>|theme <show|set|clear|guide>|mail <list|search <query>|read <email-id>|send --account <id> --to <addr> --subject <text> --body <text>|queue|cancel <id>|import-maho [--from <dir>]>|api <list|describe <command>>|--daemon>";
+const USAGE: &str = "ferryx-cli <up [--key-stdin|--key-env] [--email <hint>] [--origin <url>] [--name <name>] [--no-service] [--json]|service <install|status|uninstall> [--json]|daemon crash-report [--ips <path>] [--dsym <dir>] [--out <dir>] [--json]|agents|supervisor goal <set|show|mode|approve|discard|accept-revision|reject-revision>|supervisor setup --owner <p> --project <name> --repo-identity <id> --host <id> --git-common-dir <dir>|mcp|hub migrate --from-omo <db>|account <enroll|login>|cloud <create|list|stop|resume|delete|socket|exec|reconcile>|vault <mcp|list|add|edit|rm|reveal|request|exec|http|leases|revoke|policy|audit|import|devices|status|whoami>|pair|remote|session <list|send --id <sessionId> <text>> [--json]|direct-trust|browser|file cp <src> <dst> [--json]|exec --host <id> -- <cmd...>|tunnel --host <id> -L <local:remote_host:remote_port>|theme <show|set|clear|guide>|mail <list|search <query>|read <email-id>|send --account <id> --to <addr> --subject <text> --body <text>|queue|cancel <id>|import-maho [--from <dir>]>|api <list|describe <command>>|rd-host|--daemon>";
 
 fn main() -> std::process::ExitCode {
     // The daemon, the hub runtime and every relay command run from this binary; install the
@@ -37,6 +37,23 @@ fn main() -> std::process::ExitCode {
     {
         println!("{}\nUsage: {USAGE}", ferryx_lib::cli::cli_version_line());
         return std::process::ExitCode::SUCCESS;
+    }
+    if args.get(1).is_some_and(|arg| arg == "rd-host") {
+        #[cfg(feature = "remote-desktop")]
+        {
+            match ferryx_lib::rd_host::run(std::env::args_os().skip(2)) {
+                Ok(()) => std::process::exit(0),
+                Err(error) => {
+                    eprintln!("ferryx-cli rd-host: {error:#}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        #[cfg(not(feature = "remote-desktop"))]
+        {
+            eprintln!("RD_HOST_FEATURE_NOT_COMPILED: rd-host requires the remote-desktop feature");
+            std::process::exit(2);
+        }
     }
     if args.get(1).is_some_and(|arg| arg == "rd-bridge") {
         std::process::exit(ferryx_lib::cli::run_rd_bridge_cli());

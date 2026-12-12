@@ -246,6 +246,7 @@ pub fn worker_control_file_sddl(user_sid: Option<&str>) -> String {
 /// daemon. Both the subcommand and the flag must be present.
 pub fn is_reapable_worker(image_name: &str, command_line: &str) -> bool {
     if !image_name.eq_ignore_ascii_case("ferryx.exe")
+        && !image_name.eq_ignore_ascii_case("ferryx-cli.exe")
         && !image_name.eq_ignore_ascii_case("ferryx-daemon.exe")
     {
         return false;
@@ -587,6 +588,10 @@ mod tests {
             "matching is case- and spacing-insensitive"
         );
         assert!(
+            is_reapable_worker("ferryx-cli.exe", WORKER_RECORD_COMMAND),
+            "a session worker spawned from ferryx-cli.exe must also be reaped"
+        );
+        assert!(
             is_reapable_worker("ferryx-daemon.exe", WORKER_RECORD_COMMAND),
             "a session worker spawned from ferryx-daemon.exe must also be reaped"
         );
@@ -596,6 +601,7 @@ mod tests {
             ("ferryx.exe", "rd-host --service-run"),
             ("ferryx.exe", ""),
             ("ferryx.exe", "--daemon"),
+            ("ferryx-cli.exe", "--daemon"),
             ("ferryx-daemon.exe", "--daemon"),
             ("ferryx.exe", "rd-host --pin generate"),
             ("ferryx.exe", "--session-worker"),
