@@ -102,6 +102,36 @@ describe("mail transport", () => {
     });
   });
 
+  it("maps connection, offline-queue and calendar notices to the router callbacks events.ts reads", async () => {
+    const { callbackRouter } = await load();
+    const status: unknown[][] = [];
+    const mutation: unknown[][] = [];
+    const calendar: unknown[][] = [];
+    callbackRouter.onStatusChanged.addListener((...args: unknown[]) => status.push(args));
+    callbackRouter.onMutation.addListener((...args: unknown[]) => mutation.push(args));
+    callbackRouter.onCalendar.addListener((...args: unknown[]) => calendar.push(args));
+    await vi.waitFor(() => expect(mocks.handlers.has("mail://event")).toBe(true));
+
+    fire({ kind: "connection", accountId: "a", connected: false });
+    fire({ kind: "connection", accountId: "a", connected: true });
+    fire({ kind: "pendingMutations", accountId: "a", state: "queued" });
+    fire({ kind: "pendingMutations", accountId: "a", state: "flushed" });
+    fire({ kind: "calendarAutoDeclined", accountId: "a", count: 2 });
+    fire({ kind: "rsvpReply", accountId: "a", state: "failed", eventId: "ev1", summary: "Review", error: "rejected" });
+    fire({ kind: "rsvpReply", accountId: "a", state: "drained", eventId: "ev1", summary: "Review", error: null });
+
+    expect(status).toEqual([["a", false], ["a", true]]);
+    expect(mutation.map(([account, json]) => [account, JSON.parse(json as string)])).toEqual([
+      ["a", { event: "mutation-queued", data: { account_id: "a" } }],
+      ["a", { event: "mutations-flushed", data: { account_id: "a" } }],
+    ]);
+    expect(calendar.map(([account, json]) => [account, JSON.parse(json as string)])).toEqual([
+      ["a", { event: "calendar-auto-declined", data: 2 }],
+      ["a", { event: "calendar-rsvp-reply-failed", data: { event_id: "ev1", summary: "Review", error: "rejected" } }],
+      ["a", { event: "calendar-rsvp-reply-drained", data: { event_id: "ev1", summary: "Review", error: "" } }],
+    ]);
+  });
+
   it("retries a failed mail://event subscription instead of staying unsubscribed", async () => {
     vi.useFakeTimers();
     try {

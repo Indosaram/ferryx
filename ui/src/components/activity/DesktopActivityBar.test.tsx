@@ -45,6 +45,22 @@ describe("DesktopActivityBar", () => {
     expect(screen.getByTestId("desktop-activity-bar")).toHaveStyle({ width: `${ACTIVITY_BAR_WIDTH}px` });
   });
 
+  it("puts Mail right under the modes, outside the tablist, ahead of the bottom controls", () => {
+    const onOpenMail = vi.fn();
+    render(<Harness onOpenMail={onOpenMail} mailBadge={3} onOpenResources={vi.fn()} onOpenSettings={vi.fn()} />);
+
+    const mail = screen.getByTestId("activity-mail");
+    const tablist = screen.getByRole("tablist", { name: "Activity" });
+    expect(tablist).not.toContainElement(mail);
+    expect(tablist.nextElementSibling).toContainElement(mail);
+    expect(mail.compareDocumentPosition(screen.getByTestId("activity-resources")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.getByTestId("activity-mail-badge")).toHaveTextContent("3");
+
+    fireEvent.click(mail);
+    expect(onOpenMail).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("mode")).toHaveTextContent("worktrees");
+  });
+
   it("selects a mode on click and marks exactly one tab selected", () => {
     render(<Harness />);
 

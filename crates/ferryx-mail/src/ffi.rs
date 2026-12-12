@@ -323,6 +323,25 @@ pub fn emit_accounts_changed_event(account_id: &str) {
     emit_event("accounts-changed", account_id, "", "");
 }
 
+pub fn emit_connection_event(account_id: &str, connected: bool) {
+    emit_event("connection", account_id, if connected { "connected" } else { "disconnected" }, "");
+}
+
+/// `state` is `queued` or `flushed`; the UI re-reads the queue on either.
+pub fn emit_pending_mutations_event(account_id: &str, state: &str) {
+    emit_event("pendingMutations", account_id, state, "");
+}
+
+pub fn emit_calendar_auto_declined_event(account_id: &str, count: u32) {
+    emit_event("calendarAutoDeclined", account_id, &count.to_string(), "");
+}
+
+/// `state` is `failed` or `drained`.
+pub fn emit_rsvp_reply_event(account_id: &str, state: &str, event_id: &str, summary: &str, error: Option<&str>) {
+    let reason = serde_json::json!({ "eventId": event_id, "summary": summary, "error": error }).to_string();
+    emit_event("rsvpReply", account_id, state, &reason);
+}
+
 pub fn emit_new_mail_event(
     account_id: &str,
     email_id: &str,

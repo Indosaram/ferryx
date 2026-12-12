@@ -305,11 +305,12 @@ pub(super) async fn flush(ctx: &crate::state::AppCtx, account: &str) -> Result<u
             offline_queue::list_deliverable_mail_mutations(&conn, &account)?
         };
         let mut delivered = 0;
+        let mut discarded = 0;
         let mut errors = Vec::new();
         for row in rows.into_iter().take(FLUSH_BATCH) {
             match deliver(&pool, &key, &row)? {
                 Outcome::Delivered => delivered += 1,
-                Outcome::Discarded(_) => {}
+                Outcome::Discarded(_) => discarded += 1,
                 Outcome::Retained(error) => errors.push(format!("{}: {error}", row.id)),
                 Outcome::Unreachable(error) => {
                     // Every other row needs the same server: stop here and
@@ -318,6 +319,9 @@ pub(super) async fn flush(ctx: &crate::state::AppCtx, account: &str) -> Result<u
                     break;
                 }
             }
+        }
+        if delivered + discarded > 0 {
+            crate::ffi::emit_pending_mutations_event(&account, "flushed");
         }
         if !errors.is_empty() {
             return Err(MailFfiError::Internal(format!("Pending mail delivery failed: {}", errors.join("; "))));

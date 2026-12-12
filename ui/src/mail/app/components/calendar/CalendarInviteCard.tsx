@@ -6,6 +6,7 @@ import type { CalendarEvent } from "../../types";
 import { Button } from "../ui/Button";
 import { Badge } from "../ui/Badge";
 import { useToast } from "../ui/Toast";
+import { isMailRsvpReplyQueued } from "../../mail_errors";
 import { parseAllDayDate } from "../../utils/calendarDate";
 import { mailIntlLocale } from "../ui/utils";
 
@@ -110,6 +111,12 @@ export function CalendarInviteCard({ emailId, accountId, bodyText, bodyHtml }: C
       const updated = await api.updateRsvp(event.id, status);
       setEvent(updated);
     } catch (err) {
+      if (isMailRsvpReplyQueued(err)) {
+        // Saved; the reply to the organizer goes out with a later sync.
+        setEvent({ ...event, rsvp_status: status });
+        toast("info", t("calendar.rsvpToast.queuedTitle"), t("calendar.rsvpToast.queuedDescription", { summary: event.summary }));
+        return;
+      }
       toast("error", err instanceof Error ? err.message : t("calendar.rsvpFailed", "RSVP failed"));
     } finally {
       setLoadingRsvp(null);

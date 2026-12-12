@@ -71,6 +71,29 @@ pub enum MailEvent {
         op: String,
         error: String,
     },
+    /// Whether an account reached its server on its last sync pass: `false` after a pass that
+    /// failed on the network, `true` after one that succeeded. Sent on every pass, so a window
+    /// that subscribes later learns the state at the next one.
+    #[serde(rename_all = "camelCase")]
+    Connection { account_id: String, connected: bool },
+    /// The account's offline queue changed: `state` is `queued` (an intent could not be
+    /// delivered and waits for a later flush) or `flushed` (queued intents left the queue).
+    #[serde(rename_all = "camelCase")]
+    PendingMutations { account_id: String, state: String },
+    /// A calendar sync declined `count` invitations on the owner's behalf.
+    #[serde(rename_all = "camelCase")]
+    CalendarAutoDeclined { account_id: String, count: u32 },
+    /// A queued RSVP organizer reply left the queue: `state` is `drained` (a later flush sent
+    /// it) or `failed` (delivery is uncertain, so it is not retried automatically). A reply that
+    /// could not be sent at once is reported to its caller (`MAIL_RSVP_REPLY_QUEUED`).
+    #[serde(rename_all = "camelCase")]
+    RsvpReply {
+        account_id: String,
+        state: String,
+        event_id: String,
+        summary: String,
+        error: Option<String>,
+    },
 }
 
 pub type EventSender = tokio::sync::broadcast::Sender<MailEvent>;
@@ -244,7 +267,12 @@ fn text(ptr: *const c_char) -> String {
 /// - `sync`: `provider` is the state (`started` | `finished` | `error`), `reason` the error
 ///   text (empty for none);
 /// - `mutationFailed`: `provider` is the operation, `reason` is JSON
-///   `{"emailIds": [String], "error": String}`.
+///   `{"emailIds": [String], "error": String}`;
+/// - `connection`: `provider` is `connected` or `disconnected`;
+/// - `pendingMutations`: `provider` is the state (`queued` | `flushed`);
+/// - `calendarAutoDeclined`: `provider` is the decimal count;
+/// - `rsvpReply`: `provider` is the state (`failed` | `drained`), `reason` is JSON
+///   `{"eventId": String, "summary": String, "error": String|null}`.
 fn map_event(event_type: &str, account_id: String, provider: String, reason: String) -> Option<MailEvent> {
     let non_empty = |text: String| Some(text).filter(|text| !text.is_empty());
     Some(match event_type {
@@ -286,6 +314,29 @@ fn map_event(event_type: &str, account_id: String, provider: String, reason: Str
                     .and_then(|error| error.as_str())
                     .map(str::to_owned)
                     .unwrap_or_else(|| reason.clone()),
+            }
+        }
+        "connection" => MailEvent::Connection {
+            account_id,
+            connected: provider == "connected",
+        },
+        "pendingMutations" => MailEvent::PendingMutations {
+            account_id,
+            state: provider,
+        },
+        "calendarAutoDeclined" => MailEvent::CalendarAutoDeclined {
+            account_id,
+            count: provider.parse().unwrap_or_default(),
+        },
+        "rsvpReply" => {
+            let detail: serde_json::Value = serde_json::from_str(&reason).unwrap_or_default();
+            let field = |name: &str| detail.get(name).and_then(|value| value.as_str()).map(str::to_owned);
+            MailEvent::RsvpReply {
+                account_id,
+                state: provider,
+                event_id: field("eventId").unwrap_or_default(),
+                summary: field("summary").unwrap_or_default(),
+                error: field("error"),
             }
         }
         other => {
@@ -414,6 +465,38 @@ mod tests {
             })
         );
         assert!(map_event("something-new", "a".into(), String::new(), String::new()).is_none());
+    }
+
+    #[test]
+    fn connection_queue_and_calendar_events_map_to_their_wire_shape() {
+        let wire = |event_type: &str, provider: &str, reason: &str| {
+            serde_json::to_value(map_event(event_type, "a".into(), provider.into(), reason.into()).unwrap()).unwrap()
+        };
+        assert_eq!(
+            wire("connection", "disconnected", ""),
+            serde_json::json!({"kind": "connection", "accountId": "a", "connected": false})
+        );
+        assert_eq!(wire("connection", "connected", "")["connected"], true);
+        assert_eq!(
+            wire("pendingMutations", "queued", ""),
+            serde_json::json!({"kind": "pendingMutations", "accountId": "a", "state": "queued"})
+        );
+        assert_eq!(
+            wire("calendarAutoDeclined", "3", ""),
+            serde_json::json!({"kind": "calendarAutoDeclined", "accountId": "a", "count": 3})
+        );
+        assert_eq!(
+            wire("rsvpReply", "failed", r#"{"eventId":"ev1","summary":"Review","error":"rejected"}"#),
+            serde_json::json!({
+                "kind": "rsvpReply",
+                "accountId": "a",
+                "state": "failed",
+                "eventId": "ev1",
+                "summary": "Review",
+                "error": "rejected",
+            })
+        );
+        assert_eq!(wire("rsvpReply", "drained", r#"{"eventId":"ev1","summary":"","error":null}"#)["error"], serde_json::Value::Null);
     }
 
     #[cfg(unix)]

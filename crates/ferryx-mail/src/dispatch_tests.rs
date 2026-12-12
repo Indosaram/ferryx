@@ -176,6 +176,23 @@ fn an_ai_not_configured_refusal_keeps_its_wire_code() {
 }
 
 #[test]
+fn rsvp_queue_and_pgp_passphrase_refusals_keep_their_wire_codes() {
+    let code = |message: &str| DispatchError::Failed(message.into()).code();
+    assert_eq!(
+        code("core error: Network error: MAIL_RSVP_REPLY_QUEUED: connection refused"),
+        "MAIL_RSVP_REPLY_QUEUED"
+    );
+    assert_eq!(
+        code("core error: Validation error: MAIL_PGP_PASSPHRASE_REQUIRED: protected"),
+        "MAIL_PGP_PASSPHRASE_REQUIRED"
+    );
+    assert_eq!(
+        code("core error: Validation error: MAIL_PGP_PASSPHRASE_INCORRECT: wrong"),
+        "MAIL_PGP_PASSPHRASE_INCORRECT"
+    );
+}
+
+#[test]
 fn owner_only_methods_are_known_methods() {
     let names = [
         "SendEmail", "QueueEmail", "FlushOutbox", "RetryOutboxItem", "ScheduleSend", "SendMdnReceipt",
