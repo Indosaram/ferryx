@@ -79,12 +79,6 @@ if ! command -v bun >/dev/null 2>&1; then
   export PATH="$HOME/.bun/bin:$PATH"
 fi
 
-# Sccache configuration if omarchy is reachable
-if [ -n "${FERRYX_SCCACHE_REDIS:-}" ]; then
-  export RUSTC_WRAPPER=sccache
-  export SCCACHE_REDIS="$FERRYX_SCCACHE_REDIS"
-fi
-
 eval "$*"
 VMSCRIPT
 )
