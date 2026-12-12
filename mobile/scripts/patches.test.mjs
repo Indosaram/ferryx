@@ -60,9 +60,9 @@ describe("android patches", () => {
 describe("ios patches", () => {
   const yml = fixture("project.yml");
 
-  test("project spec is iPhone-only and declares export compliance", () => {
+  test("project spec preserves iPhone+iPad device family (1,2) and declares export compliance", () => {
     const out = patchProjectYml(yml, undefined);
-    expect(out).toMatch(/settings:\n      base:\n        TARGETED_DEVICE_FAMILY: "1"\n/);
+    expect(out).toMatch(/settings:\n      base:\n        TARGETED_DEVICE_FAMILY: "1,2"\n/);
     expect(out).toContain("        ITSAppUsesNonExemptEncryption: false\n");
     // The call surface records audio; without the purpose string iOS kills the app on first record.
     expect(out).toContain("        NSMicrophoneUsageDescription: Talk to the supervisor by voice.\n");
