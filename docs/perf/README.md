@@ -155,11 +155,12 @@ on the daemon runtime.
 | p99 echo | 0.832 (-17%) | [0.765, 0.902] |
 | p50 echo | 0.915 | [0.912, 0.917] |
 
-### Batch B3 (todos 18, 23, 27): not on main when this was written
+### Batch B3 (todos 18, 23, 27)
 
-These changes passed their lanes but had not merged into main when this file was written.
-Below is what their lane reports describe; check `git log` for "Merge todo 18/23/27" before
-relying on it.
+Landed on main in `bfc56016c` (merges `c162f44c1`, `3d469cc4e`, `1d1ed7206`). Busy 50 x 3 min
+release A/B on `bb0cbcf0d1d3`, merged head `4f2de69f8` vs main `4a1a7613d`, 2 rounds each: daemon
+cpuSecPerMiBOut 0.170 vs 0.249 (-31.7%), threadsMax 16-18 both, footprint p50 252.7 vs 252.4 MiB,
+wakeups/s 544 vs 540.
 
 - **Todo 18** (lane head `d637fbaaa`): the daemon advertises `binaryStreamV1` in its capability
   vector, and attach output reaches consumers as zero-copy `Bytes`. The foreground observer
