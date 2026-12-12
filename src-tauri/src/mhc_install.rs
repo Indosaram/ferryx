@@ -1200,7 +1200,9 @@ mod tests {
     fn the_compiled_pin_names_every_release_triple() {
         let pin = pin();
         assert_eq!(pin.schema_version, 1);
-        for triple in ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-pc-windows-msvc"] {
+        // mhc stopped publishing linux-aarch64 (and macos-x86_64) in v2026.12.03, so the pin
+        // covers exactly the triples mhc still releases.
+        for triple in ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"] {
             assert!(expected_stamp(&pin, triple).is_some(), "{triple}");
         }
         assert!(minisign_verify::PublicKey::decode(pin.mhc.public_key.trim()).is_ok());

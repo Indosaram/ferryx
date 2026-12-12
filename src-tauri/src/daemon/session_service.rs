@@ -5736,24 +5736,36 @@ mod tests {
     }
 
     // Spawns into different workspaces fork in parallel; spawns into one workspace stay ordered.
-    // The hook stands in for a 200 ms fork, so 20 spawns over 4 workspaces take ~1 s instead of
-    // the ~4 s the global spawn lock used to impose.
+    // Proven by state, not wall-clock time: every fork waits until all four workspaces have a
+    // fork in flight, which only per-workspace admission can satisfy (the old global spawn lock
+    // admits one fork at a time, so the rendezvous times out), and no workspace ever has two.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn spawns_across_workspaces_are_admitted_per_workspace() {
-        let in_fork = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let max_in_fork = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (current, peak) = (Arc::clone(&in_fork), Arc::clone(&max_in_fork));
-        let hook: LocalSpawnHook = Arc::new(move |_: &str| {
-            use std::sync::atomic::Ordering;
-            let now = current.fetch_add(1, Ordering::SeqCst) + 1;
-            peak.fetch_max(now, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(200));
-            current.fetch_sub(1, Ordering::SeqCst);
+        #[derive(Default)]
+        struct Forks {
+            in_flight: [usize; 4],
+            entered: std::collections::HashSet<usize>,
+            overlapped_in_workspace: bool,
+            rendezvous_timed_out: bool,
+        }
+        let forks = Arc::new((parking_lot::Mutex::new(Forks::default()), parking_lot::Condvar::new()));
+        let observed = Arc::clone(&forks);
+        let hook: LocalSpawnHook = Arc::new(move |request: &str| {
+            let index: usize = request.trim_start_matches("admission-request-").parse().unwrap();
+            let workspace = index % 4;
+            let (state, entered_all) = &*observed;
+            let mut forks = state.lock();
+            forks.in_flight[workspace] += 1;
+            forks.overlapped_in_workspace |= forks.in_flight[workspace] > 1;
+            forks.entered.insert(workspace);
+            entered_all.notify_all();
+            let waited = entered_all.wait_while_for(&mut forks, |forks| forks.entered.len() < 4, Duration::from_secs(10));
+            forks.rendezvous_timed_out |= waited.timed_out();
+            forks.in_flight[workspace] -= 1;
             Ok(())
         });
         let (server, _repos) = spawn_admission_server(4, hook).await;
-        let started = Instant::now();
         let spawns: Vec<_> = (0..20)
             .map(|index| {
                 let server = Arc::clone(&server);
@@ -5774,15 +5786,12 @@ mod tests {
         for spawn in spawns {
             sessions.push(spawn.await.unwrap().expect("spawn succeeds"));
         }
-        let elapsed = started.elapsed();
         let distinct: std::collections::HashSet<_> = sessions.iter().collect();
         assert_eq!(distinct.len(), 20, "every request gets its own session");
         assert_eq!(server.spawn_claims.in_flight(), 0, "every claim is released");
-        assert!(
-            max_in_fork.load(std::sync::atomic::Ordering::SeqCst) <= 4,
-            "one fork in flight per workspace at most"
-        );
-        assert!(elapsed < Duration::from_millis(1500), "20 spawns over 4 workspaces took {elapsed:?}");
+        let forks = forks.0.lock();
+        assert!(!forks.rendezvous_timed_out, "forks in different workspaces never ran at the same time");
+        assert!(!forks.overlapped_in_workspace, "one fork in flight per workspace at most");
         close_all(&server, &sessions).await;
     }
 

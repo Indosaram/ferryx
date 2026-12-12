@@ -8430,15 +8430,22 @@ impl DaemonServer {
                         && !recovery_id.is_some_and(|id| self.handover_manager.session_not_owned(id))
                     {
                         if let Some(id) = recovery_id {
-                            let res = if legacy_route_guard.is_some() {
-                                self.session_service
-                                    .recover_retained_session_locked(id, &self.paired_hosts)
-                                    .await
-                            } else {
-                                self.session_service
-                                    .recover_retained_session(id, &self.paired_hosts)
-                                    .await
-                            };
+                            // Boxed: this function's poll frame is already ~1.4 MB in an
+                            // unoptimized build (see DAEMON_WORKER_STACK_BYTES), and both recovery
+                            // futures inline would grow it on every connection.
+                            let holds_recovery_lock = legacy_route_guard.is_some();
+                            let res = Box::pin(async {
+                                if holds_recovery_lock {
+                                    self.session_service
+                                        .recover_retained_session_locked(id, &self.paired_hosts)
+                                        .await
+                                } else {
+                                    self.session_service
+                                        .recover_retained_session(id, &self.paired_hosts)
+                                        .await
+                                }
+                            })
+                            .await;
                             res.err().map(daemon_error)
                         } else { None }
                     } else { None };
@@ -10842,54 +10849,7 @@ impl DaemonServer {
                     }
                 }
                 Ok(DaemonRequest::ReleaseRetainedSession { session_id }) => {
-                    if !self.handover_manager.is_draining() {
-                        DaemonResponse::Error {
-                            code: Some("NOT_DRAINING".to_string()),
-                            message: format!(
-                                "Refusing to release retained session '{session_id}': daemon is not draining"
-                            ),
-                            details: None,
-                        }
-                    } else if crate::terminal::paired_runtime::Runtime::owns(&session_id) {
-                        match self.terminal_service.paired().detach(&session_id).await {
-                            Ok(()) => {
-                                self.terminal_service.output_hub().remove_session(&session_id);
-                                self.session_service.unwatch_agent_session(&session_id);
-                                self.session_service.release_session_ownership(&session_id);
-                                self.handover_manager
-                                    .check_retirement_if_empty(&self.terminal_service);
-                                DaemonResponse::ReleaseRetainedSessionOk
-                            }
-                            Err(error) => DaemonResponse::Error {
-                                code: Some("RELEASE_FAILED".to_string()),
-                                message: format!("Failed to detach retained paired session '{session_id}': {error}"),
-                                details: None,
-                            },
-                        }
-                    } else if self.terminal_service.remote().contains(&session_id) {
-                        match self.terminal_service.remote().release_local(&session_id).await {
-                            Ok(()) => {
-                                self.session_service.unwatch_agent_session(&session_id);
-                                self.session_service.release_session_ownership(&session_id);
-                                self.handover_manager
-                                    .check_retirement_if_empty(&self.terminal_service);
-                                DaemonResponse::ReleaseRetainedSessionOk
-                            }
-                            Err(error) => DaemonResponse::Error {
-                                code: Some("RELEASE_FAILED".to_string()),
-                                message: format!("Failed to release retained SSH session '{session_id}': {error}"),
-                                details: None,
-                            },
-                        }
-                    } else {
-                        DaemonResponse::Error {
-                            code: Some("SESSION_NOT_OWNED".to_string()),
-                            message: format!(
-                                "Retained session '{session_id}' is not an SSH or paired session owned by this daemon"
-                            ),
-                            details: None,
-                        }
-                    }
+                    Box::pin(self.release_retained_session(&session_id)).await
                 }
                 Ok(DaemonRequest::AbortHandover) => {
                     // `abort_handover` writes the decision transaction with create_new + fsync +
@@ -11808,6 +11768,59 @@ impl DaemonServer {
     fn serves_paired_here(&self, session_id: &str) -> bool {
         crate::terminal::paired_runtime::Runtime::owns(session_id)
             && self.session_router.find_legacy_peer_for_session(session_id).is_none()
+    }
+
+    /// Answers `ReleaseRetainedSession`. Kept out of `handle_client_on_transport`, whose poll frame
+    /// is already ~1.4 MB in an unoptimized build (see `DAEMON_WORKER_STACK_BYTES`).
+    async fn release_retained_session(&self, session_id: &str) -> DaemonResponse {
+        if !self.handover_manager.is_draining() {
+            DaemonResponse::Error {
+                code: Some("NOT_DRAINING".to_string()),
+                message: format!(
+                    "Refusing to release retained session '{session_id}': daemon is not draining"
+                ),
+                details: None,
+            }
+        } else if crate::terminal::paired_runtime::Runtime::owns(session_id) {
+            match self.terminal_service.paired().detach(session_id).await {
+                Ok(()) => {
+                    self.terminal_service.output_hub().remove_session(session_id);
+                    self.session_service.unwatch_agent_session(session_id);
+                    self.session_service.release_session_ownership(session_id);
+                    self.handover_manager
+                        .check_retirement_if_empty(&self.terminal_service);
+                    DaemonResponse::ReleaseRetainedSessionOk
+                }
+                Err(error) => DaemonResponse::Error {
+                    code: Some("RELEASE_FAILED".to_string()),
+                    message: format!("Failed to detach retained paired session '{session_id}': {error}"),
+                    details: None,
+                },
+            }
+        } else if self.terminal_service.remote().contains(session_id) {
+            match self.terminal_service.remote().release_local(session_id).await {
+                Ok(()) => {
+                    self.session_service.unwatch_agent_session(session_id);
+                    self.session_service.release_session_ownership(session_id);
+                    self.handover_manager
+                        .check_retirement_if_empty(&self.terminal_service);
+                    DaemonResponse::ReleaseRetainedSessionOk
+                }
+                Err(error) => DaemonResponse::Error {
+                    code: Some("RELEASE_FAILED".to_string()),
+                    message: format!("Failed to release retained SSH session '{session_id}': {error}"),
+                    details: None,
+                },
+            }
+        } else {
+            DaemonResponse::Error {
+                code: Some("SESSION_NOT_OWNED".to_string()),
+                message: format!(
+                    "Retained session '{session_id}' is not an SSH or paired session owned by this daemon"
+                ),
+                details: None,
+            }
+        }
     }
 
     #[cfg(unix)]
