@@ -139,6 +139,13 @@ async function attachStream(port, sessionId, timeoutMs = 15000, clock = deadline
       let decoded = "";
       let terminalError = null;
       const waiters = [];
+      // A ConPTY pane asks for the cursor position (ESC[6n) and prints nothing until a terminal
+      // answers; queries seen before a handler is set are answered when it is set.
+      let cursorQueries = 0, onCursorQuery = null;
+      const takeCursorQueries = (text) => {
+        cursorQueries += text.split("\x1b[6n").length - 1;
+        while (onCursorQuery && cursorQueries > 0) { cursorQueries -= 1; onCursorQuery(); }
+      };
       client.onClose((error) => {
         terminalError = error;
         for (const waiter of waiters.splice(0)) {
@@ -158,13 +165,13 @@ async function attachStream(port, sessionId, timeoutMs = 15000, clock = deadline
       };
 
       client.onMessage((msg) => {
-        if (msg.type === "attachOk" && msg.history) {
-          decoded += Buffer.from(msg.history, "base64").toString("utf8");
-          notify();
-        } else if (msg.type === "output" && msg.data) {
-          decoded += Buffer.from(msg.data, "base64").toString("utf8");
-          notify();
-        }
+        const chunk = msg.type === "attachOk" && msg.history ? msg.history
+          : msg.type === "output" && msg.data ? msg.data : null;
+        if (chunk === null) return;
+        const text = Buffer.from(chunk, "base64").toString("utf8");
+        decoded += text;
+        takeCursorQueries(text);
+        notify();
       });
 
       const hs = await client.request(handshakeRequest(), timeoutMs);
@@ -186,6 +193,7 @@ async function attachStream(port, sessionId, timeoutMs = 15000, clock = deadline
             waiters.push({ marker, resolve: res, reject: rej, timer });
           });
         },
+        onCursorQuery(handler) { onCursorQuery = handler; takeCursorQueries(""); },
         close: () => client.close(),
       };
   } catch (error) {
@@ -469,6 +477,10 @@ async function main() {
 
     // Subscribe/attach to output stream BEFORE writing
     streamClient = await attachStream(port, sessionId);
+    streamClient.onCursorQuery(() => {
+      controlClient.request({ type: "write", sessionId, data: Buffer.from("\x1b[1;1R").toString("base64") })
+        .catch((error) => console.log(`WARN: cursor position reply failed: ${error?.message ?? error}`));
+    });
     const before = await controlClient.request({ type: "describeSession", sessionId });
     const endBefore = Number(before.session?.endSequence ?? before.end_sequence ?? 0);
 
