@@ -25,12 +25,13 @@ export function discoverySidebarModel(status: MachineDiscoveryStatus | undefined
       continue;
     }
     const slug = option.worktreeSlug;
+    const detached = option.detached === true || Boolean(option.worktreeLabel?.startsWith("detached@"));
     (rows[workspaceId] ??= []).push({
       path: option.worktreePath ?? (slug ? `${repoRoot}/${slug}` : repoRoot),
       head: "",
-      branch: option.worktreeLabel ? `refs/heads/${option.worktreeLabel}` : null,
+      branch: detached ? null : (option.worktreeLabel ? `refs/heads/${option.worktreeLabel}` : null),
       bare: false,
-      detached: false,
+      detached,
       locked: null,
       prunable: null,
       identity: slug ? { wsId: workspaceId, slug } : null,

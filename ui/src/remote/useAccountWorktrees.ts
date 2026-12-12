@@ -42,6 +42,8 @@ export interface AccountWorktreeOption extends RemoteContextOption {
   daemonEpoch?: string | null;
   projectLabel?: string | null;
   workspaceLabel?: string | null;
+  /** True when the git worktree is checked out on a detached HEAD. */
+  detached?: boolean;
   /** Null means no source has reported a state for this session yet. */
   inventoryActivityState?: "working" | "waiting" | "done" | null;
 }
@@ -509,6 +511,7 @@ export function useAccountWorktrees(
                 workspaceId: wsId,
                 worktreeSlug: slug,
                 worktreeLabel: label,
+                ...(wt.detached ? { detached: true } : {}),
                 ...(isUnmanagedNonRoot && typeof wt.path === "string" ? { worktreePath: wt.path.trim() } : {}),
                 machineId: machine.machineId,
                 machineDisplayName: machineName,

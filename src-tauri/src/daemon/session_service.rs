@@ -4082,7 +4082,9 @@ impl DaemonSessionService {
                         default_cwd = mgr
                             .resolve_registered_worktree_path(Path::new(wt_path))
                             .map_err(|_| SpawnError::Other("WORKTREE_NOT_FOUND".into()))?;
-                        external_worktree_verified = !default_cwd.starts_with(mgr.repo_root());
+                        let canonical_repo_root = fs::canonicalize(mgr.repo_root())
+                            .unwrap_or_else(|_| mgr.repo_root().to_path_buf());
+                        external_worktree_verified = !default_cwd.starts_with(&canonical_repo_root);
                     }
                 }
                 // A local spawn needs the catalog stable only while it resolves its target; the
