@@ -119,7 +119,7 @@ export type BrowserShortcutAction =
   | "split-right"
   | "split-down"
   | `workspace-select-${1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9}`
-  | `activity-mode-${1 | 2 | 3 | 4}`
+  | `activity-mode-${1 | 2 | 3 | 4 | 5}`
   // Native only: Control released while a guest owns focus (commits the Maho tab switcher).
   | "control-released";
 
@@ -157,7 +157,7 @@ export function browserWorkspaceSelectIndex(action: string): number | null {
 export function browserActivityModeIndex(action: string): number | null {
   if (!action.startsWith("activity-mode-")) return null;
   const digit = Number(action.slice("activity-mode-".length));
-  return Number.isInteger(digit) && digit >= 1 && digit <= 4 ? digit - 1 : null;
+  return Number.isInteger(digit) && digit >= 1 && digit <= 5 ? digit - 1 : null;
 }
 
 export type BrowserShortcutRequestedPayload = {

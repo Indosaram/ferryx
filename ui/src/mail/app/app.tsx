@@ -1681,7 +1681,13 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
       )}
 
       <div className="flex min-w-0 flex-1 flex-col">
-        <button type="button" className="mail-navigation-trigger items-center gap-2 p-3" aria-label={t("app.openMailboxFolders")} onClick={() => setDrawerOpen(true)}>
+        <button
+          type="button"
+          className="mail-navigation-trigger items-center gap-2 p-3"
+          style={{ paddingLeft: "calc(0.75rem + var(--mail-traffic-light-clearance, 0px))" }}
+          aria-label={t("app.openMailboxFolders")}
+          onClick={() => setDrawerOpen(true)}
+        >
           <Menu size={18} /> {t("sidebar.folders")}
         </button>
         {authBanner}
