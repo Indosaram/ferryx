@@ -12,7 +12,7 @@ default-run = "ferryx"
 
 [lib]
 name = "ferryx_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [[bin]]
 name = "ferryx"
@@ -420,7 +420,9 @@ wry = { version = "0.55", default-features = false }
 
 [profile.release]
 lto = "thin"
-codegen-units = 1
+# Parallel LLVM codegen across 16 CGUs while ThinLTO still optimizes across units.
+# `codegen-units = 1` serialized `ferryx_lib` onto a single core (25-30 min per pass x 3 passes).
+codegen-units = 16
 strip = "symbols"
 
 # `strip = "symbols"` is also applied to proc-macro dylibs. On macOS that
