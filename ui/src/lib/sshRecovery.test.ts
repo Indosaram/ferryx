@@ -52,7 +52,7 @@ describe("SSH recovery", () => {
     const dispatch = vi.fn();
     const list = vi.fn(async () => [{ sessionId: "stable", daemonEpoch: "new" }]);
     const recovery = startSshRecovery({ sessions: [session], dispatch,
-      subscribe: async handler => { emit = handler; return vi.fn(); },
+      subscribe: async handler => { emit = handler; return () => {}; },
       status: () => new Promise<RemoteSessionStatusResponse>(() => {}),
       list, onError: error => { throw error; },
     });

@@ -54,6 +54,7 @@ function createStore(source: SessionStatusSource = {}) {
   let reloadTimer: ReturnType<typeof setTimeout> | undefined;
   let failures = 0;
   let nextReloadAt = 0;
+  let setupRefreshNotBefore = 0;
   let loaded = false;
   let resyncPending = false;
 
@@ -155,6 +156,7 @@ function createStore(source: SessionStatusSource = {}) {
     if (reloadTimer !== undefined) return;
     reloadTimer = setTimeout(() => {
       reloadTimer = undefined;
+      if (raw.setupRequired) setupRefreshNotBefore = Date.now() + SETUP_REQUIRED_REFRESH_MS;
       void reload();
     }, Math.max(250, nextReloadAt - Date.now()));
   }
@@ -188,8 +190,18 @@ function createStore(source: SessionStatusSource = {}) {
     if (started && !inFlight) {
       if (!loaded) void reload();
       // A standby device reports setupRequired for as long as its hub is down; refetching the
-      // whole panel per event there is a hot loop, so those refreshes ride the throttled timer.
-      else if (raw.setupRequired) scheduleReload();
+      // whole panel per event there is a hot loop, so those refreshes are spaced by the throttle:
+      // the first event reads at once (the owner may just have enabled the supervisor), and
+      // events inside the following window share one deferred read.
+      else if (raw.setupRequired) {
+        if (Date.now() >= setupRefreshNotBefore) {
+          setupRefreshNotBefore = Date.now() + SETUP_REQUIRED_REFRESH_MS;
+          void reload();
+        } else {
+          nextReloadAt = Math.max(nextReloadAt, setupRefreshNotBefore);
+          scheduleReload();
+        }
+      }
     }
   }
 
@@ -231,7 +243,7 @@ function createStore(source: SessionStatusSource = {}) {
       const baseline = !loaded && sequence === 0;
       loaded = true;
       failures = 0;
-      nextReloadAt = Date.now() + (next.setupRequired ? SETUP_REQUIRED_REFRESH_MS : 1000);
+      nextReloadAt = Date.now() + 1000;
       publish(baseline);
     }, (error: unknown) => {
       if (epoch !== generation) return;

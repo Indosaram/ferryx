@@ -4598,7 +4598,7 @@ enum StreamStatusSource {
     Remote {
         updates: tokio::sync::watch::Receiver<crate::terminal::remote::RemoteSessionDetails>,
         /// Details behind the last frame this stream wrote; `None` until the first one.
-        last_written: Option<crate::terminal::remote::RemoteSessionDetails>,
+        last_written: Option<Box<crate::terminal::remote::RemoteSessionDetails>>,
     },
 }
 
@@ -4685,7 +4685,7 @@ impl StreamStatusSource {
                 if unchanged {
                     return true;
                 }
-                *last_written = Some(details.clone());
+                *last_written = Some(Box::new(details.clone()));
                 let status = DaemonStreamMessage::RemoteStatus {
                     session_id: Cow::Borrowed(session_id),
                     state: details.state,
