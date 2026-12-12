@@ -1102,6 +1102,18 @@ impl BridgeConnection {
         self.check_stderr()
     }
 
+    /// Exit status is observable only through a locally owned handle; an imported connection
+    /// reports `None` (unknown) rather than probing its recorded pid. Retries once after a brief
+    /// yield in case pipe EOF arrived microseconds ahead of the kernel's zombie state transition.
+    async fn observe_child_exit_code(&mut self) -> Option<i32> {
+        let mut exit_code = self.child_guard.as_mut().and_then(|g| g.try_wait_code());
+        if exit_code.is_none() && self.child_guard.is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            exit_code = self.child_guard.as_mut().and_then(|g| g.try_wait_code());
+        }
+        exit_code
+    }
+
     pub(crate) async fn spawn_plan(plan: &ShellCommandPlan) -> Result<Self, BridgeError> {
         #[cfg(unix)]
         {
@@ -1388,11 +1400,24 @@ impl BridgeConnection {
         });
 
         if let Err(e) = write_frame_async(writer, &request, timeout_dur).await {
+            if matches!(e, BridgeError::Io(_)) {
+                if let Some(task) = self.stderr_task.take() {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+                }
+            }
             let stderr = self.check_stderr();
+            let exit_code = if matches!(e, BridgeError::Io(_)) {
+                self.observe_child_exit_code().await
+            } else {
+                self.child_guard.as_mut().and_then(|g| g.try_wait_code())
+            };
             let _ = self.close().await;
             return Err(match e {
-                BridgeError::Io(_) if !stderr.is_empty() => {
-                    BridgeError::ProcessExited { code: None, stderr }
+                BridgeError::Io(_) if !stderr.is_empty() || exit_code.is_some() => {
+                    BridgeError::ProcessExited {
+                        code: exit_code,
+                        stderr,
+                    }
                 }
                 other => other,
             });
@@ -1417,19 +1442,7 @@ impl BridgeConnection {
                     let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
                 }
                 let stderr = self.check_stderr();
-                // Exit status is observable only through a locally owned handle; an imported
-                // connection reports `None` (unknown) rather than probing its recorded pid.
-                let mut exit_code = if let Some(guard) = self.child_guard.as_mut() {
-                    guard.try_wait_code()
-                } else {
-                    None
-                };
-                if exit_code.is_none() && self.child_guard.is_some() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                    if let Some(guard) = self.child_guard.as_mut() {
-                        exit_code = guard.try_wait_code();
-                    }
-                }
+                let exit_code = self.observe_child_exit_code().await;
                 let _ = self.close().await;
                 return Err(BridgeError::ProcessExited {
                     code: exit_code,
@@ -1437,8 +1450,15 @@ impl BridgeConnection {
                 });
             }
             Err(e) => {
+                if matches!(e, BridgeError::Io(_)) {
+                    if let Some(task) = self.stderr_task.take() {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+                    }
+                }
                 let stderr = self.check_stderr();
-                let exit_code = if let Some(guard) = self.child_guard.as_mut() {
+                let exit_code = if matches!(e, BridgeError::Io(_)) {
+                    self.observe_child_exit_code().await
+                } else if let Some(guard) = self.child_guard.as_mut() {
                     guard.try_wait_code()
                 } else {
                     None
@@ -1446,7 +1466,7 @@ impl BridgeConnection {
                 let pid = self.child_id();
                 let _ = self.close().await;
                 return Err(match e {
-                    BridgeError::Io(_) if !stderr.is_empty() => {
+                    BridgeError::Io(_) if !stderr.is_empty() || exit_code.is_some() => {
                         BridgeError::ProcessExited { code: exit_code, stderr }
                     }
                     BridgeError::Timeout(msg) => {
