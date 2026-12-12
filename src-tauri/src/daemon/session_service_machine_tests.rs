@@ -332,6 +332,7 @@ fn request(workspace: String) -> CreateSessionRequest {
         request_id: uuid::Uuid::new_v4().to_string(),
         workspace_id: workspace,
         worktree: None,
+        worktree_path: None,
         cols: 80,
         rows: 24,
         inherit_from_session_id: None,
@@ -1842,4 +1843,82 @@ async fn projector_refuses_non_ready_workspace() {
         "daemon::session_service::machine_tests::projector_desktop_gui_child_non_ready_workspace",
     )
     .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn spawn_machine_supports_verified_external_git_worktree_and_refuses_unregistered_path() {
+    let (root, owner, template) = fixture().await;
+    let service = owner.session_service.clone();
+    let repo_root = root.path().join("project");
+    let ext_wt = root.path().join("external-wt/lane-a");
+    let rogue_dir = root.path().join("rogue-dir");
+    std::fs::create_dir_all(ext_wt.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(&rogue_dir).unwrap();
+
+    crate::worktree::run_git(&repo_root, &["init"]).unwrap();
+    crate::worktree::run_git(&repo_root, &["config", "user.email", "test@ferryx.dev"]).unwrap();
+    crate::worktree::run_git(&repo_root, &["config", "user.name", "Ferryx Test"]).unwrap();
+    std::fs::write(repo_root.join("README.md"), "hello\n").unwrap();
+    crate::worktree::run_git(&repo_root, &["add", "README.md"]).unwrap();
+    crate::worktree::run_git(&repo_root, &["commit", "-m", "init"]).unwrap();
+    crate::worktree::run_git(
+        &repo_root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "lane/a",
+            ext_wt.to_str().unwrap(),
+        ],
+    )
+    .unwrap();
+
+    let mut shell = portable_pty::CommandBuilder::new("/bin/sh");
+    shell.args(["-s"]);
+    shell.env_remove("ENV");
+    shell.env_remove("BASH_ENV");
+    service.set_test_shell_command(shell);
+
+    let mut ok_req = template.clone();
+    ok_req.request_id = uuid::Uuid::new_v4().to_string();
+    ok_req.worktree_path = Some(ext_wt.to_string_lossy().into_owned());
+    let session_id = service
+        .spawn_machine(
+            ok_req.clone(),
+            "device".into(),
+            "digest-ext-ok".into(),
+            target(),
+            Instant::now() + Duration::from_secs(10),
+            Arc::new(|| Ok(())),
+        )
+        .await
+        .expect("registered external git worktree must spawn");
+    let expected_cwd = std::fs::canonicalize(&ext_wt).unwrap();
+    let record = service
+        .workspace_service
+        .journal
+        .session(&session_id)
+        .unwrap()
+        .expect("journaled session");
+    assert_eq!(record.session.cwd, expected_cwd.to_string_lossy());
+
+    let mut bad_req = template.clone();
+    bad_req.request_id = uuid::Uuid::new_v4().to_string();
+    bad_req.worktree_path = Some(rogue_dir.to_string_lossy().into_owned());
+    let err = service
+        .spawn_machine(
+            bad_req,
+            "device".into(),
+            "digest-ext-bad".into(),
+            target(),
+            Instant::now() + Duration::from_secs(10),
+            Arc::new(|| Ok(())),
+        )
+        .await
+        .expect_err("unregistered directory must be refused");
+    assert_eq!(err, "WORKTREE_NOT_FOUND");
+
+    let _ = service.handle_close(&session_id).await;
+    drop(root);
 }

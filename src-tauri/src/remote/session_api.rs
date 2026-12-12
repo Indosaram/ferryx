@@ -107,6 +107,7 @@ fn decode_create(body: &[u8]) -> Result<CreateSessionRequest, String> {
             "requestId",
             "workspaceId",
             "worktree",
+            "worktreePath",
             "cols",
             "rows",
             "inheritFromSessionId",
@@ -138,12 +139,22 @@ fn decode_create(body: &[u8]) -> Result<CreateSessionRequest, String> {
         || request.cols > 1000
         || request.rows > 1000
         || (request.cwd_relative.is_some() && request.inherit_from_session_id.is_some())
+        || (request.worktree_path.is_some()
+            && (request.worktree.is_some() || request.inherit_from_session_id.is_some()))
         || request
             .worktree
             .as_ref()
             .is_some_and(|w| w.ws_id != request.workspace_id)
     {
         return Err("INVALID_REQUEST".into());
+    }
+    if let Some(worktree_path) = &request.worktree_path {
+        if worktree_path.len() > 4096
+            || worktree_path.chars().any(char::is_control)
+            || !std::path::Path::new(worktree_path).is_absolute()
+        {
+            return Err("INVALID_PATH".into());
+        }
     }
     if let Some(relative) = &request.cwd_relative {
         if relative.len() > 4096

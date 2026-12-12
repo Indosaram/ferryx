@@ -72,37 +72,61 @@ impl DaemonSessionService {
     /// authority for which repo root a path belongs to. Managed worktrees live under
     /// `<root>/<managed-dir>/<workspace>/<slug>` (`.ferryx-worktrees`, or the legacy
     /// `.orca-worktrees`), which also recovers the worktree identity.
+    fn managed_worktree_for_path(
+        workspace_id: &str,
+        repo_root: &std::path::Path,
+        cwd: &std::path::Path,
+    ) -> Option<crate::worktree::model::WorktreeIdentity> {
+        let root = std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+        let real_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        let relative = real_cwd.strip_prefix(&root).ok()?;
+        let parts: Vec<_> = relative.components().collect();
+        if parts.len() >= 3 {
+            let (first, second, third) = (parts[0], parts[1], parts[2]);
+            if first
+                .as_os_str()
+                .to_str()
+                .is_some_and(crate::worktree::naming::is_worktree_dir)
+                && second.as_os_str() == workspace_id
+            {
+                return Some(crate::worktree::model::WorktreeIdentity {
+                    ws_id: workspace_id.to_owned(),
+                    slug: third.as_os_str().to_string_lossy().into_owned(),
+                });
+            }
+        }
+        None
+    }
+
     fn derive_workspace_for_path(
         &self,
         cwd: &std::path::Path,
     ) -> Option<(String, Option<crate::worktree::model::WorktreeIdentity>)> {
         let catalog = self.workspace_service.catalog().ok()?;
         let real_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        let linked_main_root =
+            crate::worktree::manager::linked_worktree_main_repo_root(&real_cwd);
         let mut best: Option<(usize, String, Option<crate::worktree::model::WorktreeIdentity>)> = None;
         for (workspace_id, row) in catalog.workspaces.iter() {
             let root = std::fs::canonicalize(&row.repo_root)
                 .unwrap_or_else(|_| row.repo_root.clone());
+            if linked_main_root.as_deref() == Some(root.as_path()) {
+                let verified = crate::worktree::WorktreeManager::try_new(root.clone())
+                    .ok()
+                    .and_then(|mgr| mgr.resolve_registered_worktree_ancestor(&real_cwd))
+                    .is_some();
+                if verified {
+                    let score = root.as_os_str().len().saturating_add(1_000_000);
+                    if best.as_ref().is_none_or(|(len, _, _)| score > *len) {
+                        best = Some((score, workspace_id.clone(), None));
+                    }
+                    continue;
+                }
+            }
             if !real_cwd.starts_with(&root) {
                 continue;
             }
-            let mut worktree = None;
-            if let Ok(relative) = real_cwd.strip_prefix(&root) {
-                let parts: Vec<_> = relative.components().collect();
-                if parts.len() >= 3 {
-                    let (first, second, third) = (parts[0], parts[1], parts[2]);
-                    if first
-                        .as_os_str()
-                        .to_str()
-                        .is_some_and(crate::worktree::naming::is_worktree_dir)
-                        && second.as_os_str() == workspace_id.as_str()
-                    {
-                        worktree = Some(crate::worktree::model::WorktreeIdentity {
-                            ws_id: workspace_id.clone(),
-                            slug: third.as_os_str().to_string_lossy().into_owned(),
-                        });
-                    }
-                }
-            }
+            let worktree = Self::managed_worktree_for_path(workspace_id, &root, &real_cwd);
             let depth = root.as_os_str().len();
             if best.as_ref().is_none_or(|(len, _, _)| depth > *len) {
                 best = Some((depth, workspace_id.clone(), worktree));
@@ -149,9 +173,20 @@ impl DaemonSessionService {
                         let Some(row) = catalog.workspaces.get(&workspace_id) else {
                             continue;
                         };
-                        let cwd = row.repo_root.clone();
+                        let repo_root = row.repo_root.clone();
                         drop(catalog);
-                        (workspace_id, None, cwd)
+                        let actual_cwd = self
+                            .terminal_service
+                            .get_session(&session_id)
+                            .and_then(|pty| {
+                                pty.worktree_path().or_else(|| {
+                                    pty.pid().and_then(crate::ipc::terminal::process_cwd)
+                                })
+                            });
+                        let cwd = actual_cwd.unwrap_or_else(|| repo_root.clone());
+                        let worktree =
+                            Self::managed_worktree_for_path(&workspace_id, &repo_root, &cwd);
+                        (workspace_id, worktree, cwd)
                     }
                 }
                 None => {

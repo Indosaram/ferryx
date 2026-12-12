@@ -21,6 +21,55 @@ thread_local! {
     pub(crate) static PRUNE_PROBE: std::cell::RefCell<Option<PruneProbe>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Resolves the canonical main repository root when `dir` sits inside a linked Git worktree
+/// whose `.git` regular file points at `<main_repo>/.git/worktrees/<entry>`.
+pub(crate) fn linked_worktree_main_repo_root(dir: &Path) -> Option<PathBuf> {
+    let mut cursor = Some(dir);
+    while let Some(current) = cursor {
+        let dot_git = current.join(".git");
+        if let Ok(meta) = fs::metadata(&dot_git) {
+            if meta.is_file() {
+                let raw = fs::read_to_string(&dot_git).ok()?;
+                let first_line = raw.lines().next()?.trim();
+                let gitdir_raw = first_line.strip_prefix("gitdir:")?.trim();
+                let gitdir_path = if Path::new(gitdir_raw).is_absolute() {
+                    PathBuf::from(gitdir_raw)
+                } else {
+                    current.join(gitdir_raw)
+                };
+                let canonical_gitdir = fs::canonicalize(&gitdir_path).ok()?;
+                let worktrees_dir = canonical_gitdir.parent()?;
+                if worktrees_dir.file_name().and_then(|n| n.to_str()) != Some("worktrees") {
+                    return None;
+                }
+                let commondir_file = canonical_gitdir.join("commondir");
+                let common_git_dir = if let Ok(common_raw) = fs::read_to_string(&commondir_file) {
+                    let trimmed = common_raw.lines().next().unwrap_or("").trim();
+                    if trimmed.is_empty() {
+                        worktrees_dir.parent()?.to_path_buf()
+                    } else if Path::new(trimmed).is_absolute() {
+                        PathBuf::from(trimmed)
+                    } else {
+                        canonical_gitdir.join(trimmed)
+                    }
+                } else {
+                    worktrees_dir.parent()?.to_path_buf()
+                };
+                let canonical_common = fs::canonicalize(&common_git_dir).ok()?;
+                if canonical_common.file_name().and_then(|n| n.to_str()) == Some(".git") {
+                    return canonical_common.parent().and_then(|p| fs::canonicalize(p).ok());
+                }
+                return None;
+            }
+            if meta.is_dir() {
+                return None;
+            }
+        }
+        cursor = current.parent();
+    }
+    None
+}
+
 /// Formats a worktree session ID scoped to a remote host, e.g. `"host-abc::sess-123"`.
 pub fn format_host_scoped_session_id(host_id: &str, session_id: &str) -> String {
     format!("{host_id}::{session_id}")
@@ -815,6 +864,68 @@ impl WorktreeManager {
             }
         }
         Ok(None)
+    }
+
+    /// Resolves any existing non-bare, non-prunable Git worktree recorded for this repository
+    /// (including external/sibling checkouts outside `repo_root`) by exact checkout path.
+    /// Arbitrary directories not present in `git worktree list` are rejected.
+    pub fn resolve_registered_worktree_path(&self, target: &Path) -> Result<PathBuf, WorktreeError> {
+        let canonical = fs::canonicalize(target).map_err(|_| WorktreeError::WorktreeNotFound {
+            path: target.to_path_buf(),
+        })?;
+        if !canonical.is_dir() {
+            return Err(WorktreeError::WorktreeNotFound {
+                path: target.to_path_buf(),
+            });
+        }
+        if canonical == self.repo_root {
+            return Ok(canonical);
+        }
+        if !self.is_git_backed() {
+            return Err(WorktreeError::WorktreeNotFound {
+                path: target.to_path_buf(),
+            });
+        }
+        for wt in git_worktree_list(&self.repo_root)? {
+            if wt.bare || wt.prunable.is_some() {
+                continue;
+            }
+            if let Ok(wt_canonical) = fs::canonicalize(&wt.path) {
+                if wt_canonical == canonical && wt_canonical.is_dir() {
+                    return Ok(canonical);
+                }
+            }
+        }
+        Err(WorktreeError::WorktreeNotFound {
+            path: target.to_path_buf(),
+        })
+    }
+
+    /// Returns the deepest registered non-bare Git worktree root of this repository that contains
+    /// `target_cwd` (including external/sibling checkouts outside `repo_root`).
+    pub fn resolve_registered_worktree_ancestor(&self, target_cwd: &Path) -> Option<PathBuf> {
+        let canonical = fs::canonicalize(target_cwd).ok()?;
+        if !canonical.is_dir() || !self.is_git_backed() {
+            return None;
+        }
+        let mut best: Option<PathBuf> = None;
+        for wt in git_worktree_list(&self.repo_root).ok()? {
+            if wt.bare || wt.prunable.is_some() {
+                continue;
+            }
+            let Ok(wt_canonical) = fs::canonicalize(&wt.path) else {
+                continue;
+            };
+            if wt_canonical.is_dir() && canonical.starts_with(&wt_canonical) {
+                let replace = best
+                    .as_ref()
+                    .is_none_or(|prev| wt_canonical.as_os_str().len() > prev.as_os_str().len());
+                if replace {
+                    best = Some(wt_canonical);
+                }
+            }
+        }
+        best
     }
 
     pub fn find_worktree_by_slug(
