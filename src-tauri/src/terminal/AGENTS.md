@@ -51,7 +51,7 @@ daemon-side parse of each session's screen.
   fork, so this CPU now shows up in the daemon's own numbers, where it used to be in reaped
   children (see `docs/perf/README.md`).
 - A busy pane asks for a listing at most once per `FOREGROUND_LISTING_INTERVAL` (2 s,
-  `daemon/server.rs`). Sampling frequency is not a state timeout: only positive process evidence
+  `src-tauri/src/daemon/server.rs`). Sampling frequency is not a state timeout: only positive process evidence
   changes state.
 
 ## COMMANDS
