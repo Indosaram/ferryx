@@ -151,13 +151,34 @@ struct PtyInput {
     enqueued: u64,
     written: u64,
     failed: Option<String>,
+    /// Windows: a writer thread owns the ConPTY input pipe right now.
+    #[cfg(windows)]
+    writer_running: bool,
     /// Test seam: holds queued input back, as a child that stopped reading would.
     #[cfg(test)]
     held: bool,
 }
 
+/// Windows: the ConPTY input pipe while no writer thread holds it, and the event-loop waker the
+/// writer calls after each write.
+#[cfg(windows)]
+struct ConptyInput {
+    pipe: Box<dyn Write + Send>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+/// Windows: how long a writer thread waits for more input before it hands the pipe back and
+/// exits, so a burst of keystrokes reuses one thread and an idle pane holds none.
+#[cfg(windows)]
+const INPUT_WRITER_LINGER: Duration = Duration::from_secs(2);
+
+/// Stack of the per-ConPTY reader and writer threads.
+#[cfg(windows)]
+const CONPTY_THREAD_STACK: usize = 64 * 1024;
+
 /// The I/O side of one PTY session, shared by the session and whatever moves its bytes: the
-/// event loop on Unix, one reader and one writer thread per ConPTY on Windows.
+/// event loop on Unix; on Windows one reader thread per ConPTY and a writer thread only while
+/// input is pending.
 pub(crate) struct PtyIo {
     session_id: String,
     output: Arc<(Mutex<Output>, Condvar)>,
@@ -166,6 +187,9 @@ pub(crate) struct PtyIo {
     /// The master, non-blocking. Owned here, so it stays open while the loop watches it.
     #[cfg(unix)]
     fd: std::os::fd::OwnedFd,
+    /// `None` while a writer thread holds the pipe (or after it failed).
+    #[cfg(windows)]
+    writer: Mutex<Option<ConptyInput>>,
 }
 
 impl PtyIo {
@@ -192,7 +216,8 @@ impl PtyIo {
     }
 
     /// Queues input and returns the ticket that is done once every byte up to it is written.
-    fn enqueue(&self, bytes: &[u8]) -> Result<u64, String> {
+    /// On Windows this starts the session's writer thread when none is running.
+    fn enqueue(self: &Arc<Self>, bytes: &[u8]) -> Result<u64, String> {
         let mut input = self.input.lock().map_err(|e| e.to_string())?;
         if let Some(error) = &input.failed {
             return Err(error.clone());
@@ -200,8 +225,23 @@ impl PtyIo {
         input.queue.extend(bytes);
         input.enqueued += bytes.len() as u64;
         let ticket = input.enqueued;
+        #[cfg(windows)]
+        let start_writer = !std::mem::replace(&mut input.writer_running, true);
         drop(input);
         self.input_changed.notify_all();
+        #[cfg(windows)]
+        if start_writer {
+            let io = self.clone();
+            if let Err(error) = std::thread::Builder::new()
+                .name("ferryx-ssh-pty-input".into())
+                .stack_size(CONPTY_THREAD_STACK)
+                .spawn(move || io.pump_input())
+            {
+                let error = format!("RESOURCE_EXHAUSTED: ConPTY writer: {error}");
+                self.close_input(&error);
+                return Err(error);
+            }
+        }
         Ok(ticket)
     }
 
@@ -284,16 +324,24 @@ impl PtyIo {
     }
 
     /// Windows: the writer thread's loop. ConPTY pipes cannot be watched by the event loop, so
-    /// each session has one small thread that blocks on its own pipe and nothing else.
+    /// a thread blocks on the session's pipe while input is pending. Once the queue has stayed
+    /// empty for `INPUT_WRITER_LINGER` it hands the pipe back and exits; the next `enqueue`
+    /// starts a new one. Both happen under the input lock, so input is never left unwritten.
     #[cfg(windows)]
-    fn pump_input(&self, writer: &mut dyn Write, wake: &(dyn Fn() + Send + Sync)) {
+    fn pump_input(&self) {
+        let Some(mut conpty) = self.writer.lock().ok().and_then(|mut slot| slot.take()) else {
+            self.close_input("ConPTY input pipe unavailable");
+            return;
+        };
         loop {
             let batch: Vec<u8> = {
                 let Ok(mut input) = self.input.lock() else {
                     return;
                 };
+                let mut idle_since: Option<Instant> = None;
                 loop {
                     if input.failed.is_some() {
+                        input.writer_running = false;
                         return;
                     }
                     #[cfg(test)]
@@ -303,14 +351,33 @@ impl PtyIo {
                     if !input.queue.is_empty() && !held {
                         break;
                     }
-                    input = match self.input_changed.wait(input) {
-                        Ok(input) => input,
+                    if !input.queue.is_empty() {
+                        idle_since = None;
+                        input = match self.input_changed.wait(input) {
+                            Ok(input) => input,
+                            Err(_) => return,
+                        };
+                        continue;
+                    }
+                    let since = *idle_since.get_or_insert_with(Instant::now);
+                    let left = INPUT_WRITER_LINGER.saturating_sub(since.elapsed());
+                    if left.is_zero() {
+                        if let Ok(mut slot) = self.writer.lock() {
+                            *slot = Some(conpty);
+                        }
+                        input.writer_running = false;
+                        drop(input);
+                        self.input_changed.notify_all();
+                        return;
+                    }
+                    input = match self.input_changed.wait_timeout(input, left) {
+                        Ok((input, _)) => input,
                         Err(_) => return,
                     };
                 }
                 input.queue.iter().copied().collect()
             };
-            let result = writer.write_all(&batch).and_then(|_| writer.flush());
+            let result = conpty.pipe.write_all(&batch).and_then(|_| conpty.pipe.flush());
             if let Ok(mut input) = self.input.lock() {
                 match result {
                     Ok(()) => {
@@ -325,8 +392,20 @@ impl PtyIo {
                 }
             }
             self.input_changed.notify_all();
-            wake();
+            (conpty.wake)();
         }
+    }
+
+    /// Test seam: waits until no writer thread holds the ConPTY input pipe.
+    #[cfg(all(test, windows))]
+    fn wait_input_writer_idle(&self, timeout: Duration) -> bool {
+        let Ok(input) = self.input.lock() else {
+            return false;
+        };
+        self.input_changed
+            .wait_timeout_while(input, timeout, |input| input.writer_running)
+            .map(|(input, _)| !input.writer_running)
+            .unwrap_or(false)
     }
 
     #[cfg(test)]
@@ -371,27 +450,19 @@ fn nonblocking_master(fd: std::os::fd::RawFd) -> Result<std::os::fd::OwnedFd, St
     Ok(owned)
 }
 
-/// Windows: one reader and one writer thread per ConPTY, each with a small stack. The reader
-/// wakes the event loop after every chunk so parked reads are answered.
+/// Windows: the ConPTY reader thread, with a small stack. It wakes the event loop after every
+/// chunk so parked reads are answered. Input has no thread of its own until some is queued
+/// (`PtyIo::enqueue`).
 #[cfg(windows)]
-fn start_conpty_io(
+fn start_conpty_reader(
     io: Arc<PtyIo>,
     mut reader: Box<dyn Read + Send>,
-    mut writer: Box<dyn Write + Send>,
     agent: Option<Arc<agent_state::AgentStateServer>>,
     wake: Arc<dyn Fn() + Send + Sync>,
 ) -> Result<(), String> {
-    const STACK: usize = 64 * 1024;
-    let input = io.clone();
-    let input_wake = wake.clone();
-    std::thread::Builder::new()
-        .name("ferryx-ssh-pty-input".into())
-        .stack_size(STACK)
-        .spawn(move || input.pump_input(&mut *writer, &*input_wake))
-        .map_err(|e| e.to_string())?;
     std::thread::Builder::new()
         .name("ferryx-ssh-pty-output".into())
-        .stack_size(STACK)
+        .stack_size(CONPTY_THREAD_STACK)
         .spawn(move || {
             let mut buffer = [0; 8192];
             while let Ok(n) = reader.read(&mut buffer) {
@@ -1184,6 +1255,13 @@ impl Runtime {
         io.wait_input_pending(timeout)
     }
 
+    /// Test seam: true once no ConPTY writer thread runs for the session, waiting up to `timeout`.
+    #[cfg(all(test, windows))]
+    pub(crate) fn input_writer_idle_for_test(&self, session_id: &str, timeout: Duration) -> bool {
+        let io = self.sessions.lock().unwrap()[session_id].io.clone();
+        io.wait_input_writer_idle(timeout)
+    }
+
     #[cfg(test)]
     pub fn session_token(&self, session_id: &str) -> Option<String> {
         self.agent_state
@@ -1722,11 +1800,14 @@ impl Runtime {
                         output: output.clone(),
                         input: Mutex::new(PtyInput::default()),
                         input_changed: Condvar::new(),
+                        writer: Mutex::new(Some(ConptyInput {
+                            pipe: pair.master.take_writer().map_err(|e| e.to_string())?,
+                            wake: self.reactor.waker(),
+                        })),
                     });
-                    start_conpty_io(
+                    start_conpty_reader(
                         io.clone(),
                         pair.master.try_clone_reader().map_err(|e| e.to_string())?,
-                        pair.master.take_writer().map_err(|e| e.to_string())?,
                         self.agent_state.clone(),
                         self.reactor.waker(),
                     )?;

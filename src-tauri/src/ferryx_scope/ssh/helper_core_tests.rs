@@ -1642,6 +1642,50 @@ fn hold_input<'a>(runtime: &'a Runtime, session_id: &str) -> HeldInput<'a> {
     }
 }
 
+#[cfg(windows)]
+fn write_text(runtime: &Runtime, token: &str, target: &Value, text: &str) {
+    runtime
+        .handle(Request {
+            protocol: 1,
+            token: token.to_string(),
+            op: "pty.write".to_string(),
+            params: json!({ "target": target, "text": text }),
+        })
+        .unwrap();
+}
+
+/// A ConPTY holds no writer thread while its input is idle (40 idle panes used to cost 40
+/// threads), and input queued after the writer exited is still written.
+#[cfg(windows)]
+#[test]
+fn conpty_writer_thread_runs_only_while_input_is_pending() {
+    let runtime_dir = tempfile::tempdir().unwrap();
+    let project_dir = tempfile::tempdir().unwrap();
+    let token = "tok-conpty-writer";
+    let runtime = make_runtime(&runtime_dir, token);
+    register_project(&runtime, token, "p-writer", project_dir.path()).unwrap();
+    let (target, session_id) = setup_session(&runtime, token, "p-writer");
+    assert!(
+        runtime.input_writer_idle_for_test(&session_id, Duration::ZERO),
+        "a freshly spawned ConPTY must not start a writer thread"
+    );
+
+    let mut cursor = "0".to_string();
+    initialize_terminal(&runtime, token, &target, &mut cursor);
+    for round in 0..2 {
+        let marker = format!("WRITER_{round}_{}", uuid::Uuid::new_v4().simple());
+        write_text(&runtime, token, &target, &env_set("WRITER_MARK", &marker));
+        write_text(&runtime, token, &target, &env_echo("WRITER_MARK"));
+        let expected = format!("WRITER_MARK={marker}");
+        read_until(&runtime, token, &target, &mut cursor, &expected, Duration::from_secs(10))
+            .unwrap_or_else(|error| panic!("round {round}: input never reached the shell: {error}"));
+        assert!(
+            runtime.input_writer_idle_for_test(&session_id, Duration::from_secs(10)),
+            "round {round}: the writer thread must exit once input is idle"
+        );
+    }
+}
+
 #[test]
 fn ssh_input_isolation_blocked_writer_does_not_stall_unrelated_session() {
     let runtime_dir = tempfile::tempdir().unwrap();
