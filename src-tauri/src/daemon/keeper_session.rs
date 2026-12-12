@@ -4275,4 +4275,102 @@ mod direct_read_tests {
         }
         runtime.close("direct-1").expect("close");
     }
+
+    /// A stand-in keeper on `dir`'s socket: it grants the first `grants` `ACQUIRE_PTY`s and answers
+    /// every later verb under a request id nobody sent, which is how the late reply to a timed-out
+    /// call reaches the next one. Hands over a duplicate of its end of the connection once the
+    /// daemon connected, so a test can watch for the EOF that makes a real keeper take every PTY on
+    /// it back.
+    fn desyncing_keeper(dir: &Path, grants: usize) -> std::sync::mpsc::Receiver<std::os::unix::net::UnixStream> {
+        use ferryx_ptykeeper::protocol::{self, Frame, Kind};
+        use std::os::fd::{AsRawFd, OwnedFd};
+        let listener = std::os::unix::net::UnixListener::bind(KeeperClient::socket_path(dir)).expect("bind");
+        let (conn_tx, conn_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            conn_tx.send(stream.try_clone().expect("dup")).expect("hand the connection over");
+            let fd = stream.as_raw_fd();
+            let hello = protocol::recv_frame(fd).expect("hello");
+            let capabilities = serde_json::json!({ "capabilities": [ferryx_ptykeeper::CAPABILITY_FD_HANDOFF] });
+            protocol::send_frame(fd, &Frame::new(Kind::HelloAck, hello.request_id, 0, capabilities)).expect("hello ack");
+            let mut held = Vec::new();
+            while let Ok(request) = protocol::recv_frame(fd) {
+                let reply = if request.kind == Kind::AcquirePty && held.len() < grants {
+                    let mut log = ferryx_ptykeeper::bytelog::ByteLog::create(ferryx_ptykeeper::rawlog::MIN_CAPACITY)
+                        .expect("log");
+                    log.raw_mut().release_writer().expect("the daemon claims the writer role");
+                    let shared = log.raw().shm_fd().expect("shared log").try_clone_to_owned().expect("dup log");
+                    let (master, peer) = std::os::unix::net::UnixStream::pair().expect("master stand-in");
+                    let reply = Frame::new(Kind::AcquirePtyAck, request.request_id, request.frame_sequence, serde_json::json!({}))
+                        .with_fds(vec![OwnedFd::from(master), shared]);
+                    held.push((log, peer));
+                    reply
+                } else {
+                    Frame::new(request.kind, "late-reply-to-a-timed-out-call", request.frame_sequence, serde_json::json!({}))
+                };
+                if protocol::send_frame(fd, &reply).is_err() {
+                    break;
+                }
+            }
+        });
+        conn_rx
+    }
+
+    /// Whether the keeper end has seen the daemon close the connection, without consuming input.
+    fn keeper_saw_eof(stream: &std::os::unix::net::UnixStream, wait: Option<Duration>) -> bool {
+        use std::os::fd::AsRawFd;
+        let fd = stream.as_raw_fd();
+        if let Some(wait) = wait {
+            let mut ready = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            assert!(unsafe { libc::poll(&mut ready, 1, wait.as_millis() as i32) } > 0, "the connection never closed");
+        }
+        let mut byte = 0u8;
+        let n = unsafe { libc::recv(fd, (&mut byte as *mut u8).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
+        n == 0
+    }
+
+    fn stop_requested(handoff: &PtyHandoff) -> bool {
+        let mut ready = libc::pollfd { fd: handoff.stop_fd().expect("stop channel"), events: libc::POLLIN, revents: 0 };
+        unsafe { libc::poll(&mut ready, 1, 0) > 0 }
+    }
+
+    /// F2 M1: a broken handoff call must not close the connection while direct readers hold PTYs
+    /// on it, because the keeper takes every PTY on a closed connection back and starts reading them
+    /// itself. The readers are stopped first; the connection closes when the last one gave its PTY
+    /// back.
+    #[test]
+    fn a_desynced_acquire_keeps_the_connection_until_every_held_pty_is_given_back() {
+        let dir = tempfile::tempdir().expect("runtime dir");
+        let keeper = desyncing_keeper(dir.path(), 2);
+        let handoff = PtyHandoff::new(dir.path());
+        let first = handoff.acquire("held-1", 1).expect("first acquire");
+        let keeper = keeper.recv_timeout(WAIT).expect("the handoff connected");
+        let second = handoff.acquire("held-2", 1).expect("second acquire");
+        assert!(handoff.acquire("third", 1).is_none(), "a late reply fails the acquire");
+        assert!(!keeper_saw_eof(&keeper, None), "the connection closed under two live direct readers");
+        assert!(stop_requested(&handoff), "every direct reader is told to give its PTY back");
+        handoff.release(first, false);
+        assert!(!keeper_saw_eof(&keeper, None), "the connection closed under a live direct reader");
+        handoff.release(second, false);
+        assert!(keeper_saw_eof(&keeper, Some(WAIT)));
+        assert!(!stop_requested(&handoff), "readers acquire again, on a fresh connection");
+    }
+
+    /// F2 M1: a `RELEASE_PTY` that failed leaves the stream desynchronised; the next call must not
+    /// be what closes the connection under the readers still holding PTYs on it.
+    #[test]
+    fn a_failed_release_never_lets_a_later_call_close_the_connection_under_live_readers() {
+        let dir = tempfile::tempdir().expect("runtime dir");
+        let keeper = desyncing_keeper(dir.path(), 2);
+        let handoff = PtyHandoff::new(dir.path());
+        let first = handoff.acquire("held-1", 1).expect("first acquire");
+        let keeper = keeper.recv_timeout(WAIT).expect("the handoff connected");
+        let second = handoff.acquire("held-2", 1).expect("second acquire");
+        handoff.release(first, false);
+        assert!(handoff.acquire("third", 1).is_none(), "no acquire on a desynchronised stream");
+        assert!(!keeper_saw_eof(&keeper, None), "the connection closed under a live direct reader");
+        assert!(stop_requested(&handoff), "the remaining reader is told to give its PTY back");
+        handoff.release(second, false);
+        assert!(keeper_saw_eof(&keeper, Some(WAIT)));
+    }
 }

@@ -187,6 +187,25 @@ pub const WRITER_LOCK_STEAL_AFTER: std::time::Duration = std::time::Duration::fr
 /// Largest metadata a record can carry (read timestamp plus replay gap).
 const MAX_META_LEN: usize = 24;
 
+#[cfg(test)]
+thread_local! {
+    /// Runs inside `commit`/`commit_through` right after the epoch check, so a test can stall a
+    /// writer between that check and its first store into the ring.
+    static AFTER_COMMIT_CHECK: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+    /// Runs once when a writer-side step finds the header lock held by a live process and keeps
+    /// waiting instead of taking it.
+    static WAITING_FOR_LIVE_HOLDER: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_test_hook(hook: &'static std::thread::LocalKey<std::cell::RefCell<Option<Box<dyn FnMut()>>>>) {
+    hook.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+}
+
 /// The header lock held by one writer-side step; released on drop.
 struct WriterLock(Arc<Region>);
 
@@ -1384,6 +1403,8 @@ impl RecordSlot<'_> {
         // its successor already published.
         let _lock = log.lock_writer();
         log.check()?;
+        #[cfg(test)]
+        run_test_hook(&AFTER_COMMIT_CHECK);
         let phys = self.phys;
         let header = RawHeader {
             seq: self.seq,
@@ -1434,6 +1455,8 @@ impl RecordSlot<'_> {
         // `write_offset` over its successor's records.
         let _lock = log.lock_writer();
         log.check()?;
+        #[cfg(test)]
+        run_test_hook(&AFTER_COMMIT_CHECK);
         let phys = self.phys;
         let header = RawHeader {
             seq: self.seq,
@@ -2259,5 +2282,74 @@ mod tests {
         assert_eq!(log.h().flags.load(Ordering::SeqCst) & HEADER_WRITER_LOCK, 0, "released after the step");
         log.append(&plain(), b"alive").unwrap();
         assert_eq!(log.read(0, usize::MAX).unwrap().records.last().unwrap().bytes, b"alive");
+    }
+
+    /// F2 M3: a writer stalled inside `commit`, after its epoch check and before its first store,
+    /// is alive, so a take-over must wait for it instead of taking the lock and publishing padding
+    /// the stalled writer then overwrites with a stale record header.
+    #[cfg(unix)]
+    #[test]
+    fn rawlog_a_stalled_live_writer_keeps_the_lock_through_a_take_over() {
+        use std::os::fd::AsFd;
+        use std::sync::mpsc;
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+        #[derive(Debug)]
+        enum Event {
+            Checked,
+            TakeOverWaiting,
+            TookOver,
+        }
+        let keeper = RawLog::create_shm(MIN_CAPACITY).unwrap();
+        let share = || keeper.shm_fd().unwrap().as_fd().try_clone_to_owned().unwrap();
+        let (daemon_fd, taker_fd) = (share(), share());
+        let (events_tx, events) = mpsc::channel::<Event>();
+        let (go_tx, go) = mpsc::channel::<()>();
+
+        let checked_tx = events_tx.clone();
+        let daemon = std::thread::spawn(move || {
+            let mut daemon = RawLog::open_shm(daemon_fd).unwrap();
+            daemon.claim_writer(WriterRole::Daemon).unwrap();
+            daemon.append(&plain(), b"daemon").unwrap();
+            AFTER_COMMIT_CHECK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    checked_tx.send(Event::Checked).unwrap();
+                    go.recv().unwrap();
+                }));
+            });
+            let mut slot = daemon.begin_record(&plain(), 4).unwrap();
+            slot.payload_mut().copy_from_slice(b"late");
+            slot.commit(4).map(|appended| appended.seq)
+        });
+        assert!(matches!(events.recv_timeout(WAIT).unwrap(), Event::Checked));
+
+        let waiting_tx = events_tx.clone();
+        let taker = std::thread::spawn(move || {
+            let mut keeper = RawLog::open_shm(taker_fd).unwrap();
+            WAITING_FOR_LIVE_HOLDER.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    let _ = waiting_tx.send(Event::TakeOverWaiting);
+                }));
+            });
+            keeper.take_over_writer(WriterRole::Daemon, WriterRole::Keeper, 4).unwrap();
+            let _ = events_tx.send(Event::TookOver);
+            keeper
+        });
+        // Either the take-over waits for the live holder (the invariant) or it took the lock from
+        // under it; both are what the stalled writer resumes into.
+        let first = events.recv_timeout(WAIT).unwrap();
+        go_tx.send(()).unwrap();
+        let committed = daemon.join().unwrap();
+        let mut keeper = taker.join().unwrap();
+        keeper.append(&plain(), b"after").unwrap();
+
+        let records = keeper.read(0, usize::MAX).expect("the published window parses").records;
+        let bytes: Vec<&[u8]> = records.iter().map(|r| r.bytes.as_slice()).collect();
+        assert!(
+            matches!(first, Event::TakeOverWaiting),
+            "the take-over took the lock from a live writer ({first:?}); records {bytes:?}"
+        );
+        assert_eq!(committed.expect("the stalled commit finished before the take-over"), 2);
+        assert_eq!(bytes, vec![&b"daemon"[..], b"late", b"after"]);
+        assert_eq!(records.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![1, 2, 3]);
     }
 }
