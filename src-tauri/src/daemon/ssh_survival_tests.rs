@@ -610,7 +610,7 @@ async fn ssh_full_attach_reports_a_gap_only_for_lost_history() {
 #[tokio::test]
 async fn ssh_reconnect_safety_gap_precedes_recovered_output() {
     let hub = Arc::new(TerminalOutputHub::default());
-    let (_, rx) = hub.register_session_channels("gap-session");
+    let rx = hub.register_session("gap-session");
     let (client, server) = tokio::io::duplex(32 * 1024);
     let pump = tokio::spawn(DaemonServer::pump_sequenced_stream(
         "gap-session".into(),
@@ -1474,7 +1474,7 @@ async fn ssh_session_stays_with_the_committed_predecessor_and_the_successor_rest
         .await
         .expect("output never continued after the commit")
         .unwrap();
-    assert_eq!(chunk, b"todo8-ssh-output".to_vec());
+    assert_eq!(&chunk.bytes[..], b"todo8-ssh-output");
 
     // Chained upgrade B -> C while A's SSH session is open: B owns nothing, commits, retires;
     // its route is never written and A's route is untouched, so C routes to A directly.
@@ -1643,6 +1643,7 @@ async fn retained_ssh_agent_state_changes_reach_clients_attached_through_the_suc
         session_id: "retained-ssh".into(),
         after_sequence: None,
         control_only: false,
+        binary_output: false,
     })
     .unwrap();
     attach.push(b'\n');

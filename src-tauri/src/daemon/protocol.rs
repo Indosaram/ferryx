@@ -7,10 +7,20 @@ use crate::ssh::tunnel::{TunnelHostIdentity, TunnelSpec, TunnelView};
 use crate::terminal::output_hub::ReplayGap;
 use crate::terminal::TerminalSignal;
 use crate::worktree::WorktreeIdentity;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::path::PathBuf;
+
+/// Local owner sockets serve `SubscribeGrid` frames from the daemon's shared screen mirror.
+pub const GRID_FRAMES_CAPABILITY: &str = "gridFramesV1";
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GridResize {
+    pub cols: u16,
+    pub rows: u16,
+}
 
 #[cfg(not(any(feature = "qa-protocol-bump", feature = "qa-protocol-next")))]
 pub const DAEMON_PROTOCOL_VERSION: u32 = 6;
@@ -58,6 +68,12 @@ pub const AGENT_MEMORY_BLOCK_CAPABILITY: &str = "agentMemoryBlockV1";
 pub const TERMINAL_CONTINUE_CAPABILITY: &str = "terminalContinueV1";
 /// Advertised in `GetCapabilities` by a daemon that honours `Attach { controlOnly: true }`.
 pub const CONTROL_STREAM_CAPABILITY: &str = "controlStreamV1";
+/// Advertised by a daemon that answers `Attach { binaryOutput: true }` with
+/// `AttachOk { binaryOutput: true }` and then writes the stream as binary frames (see
+/// [`encode_daemon_stream_message`]). The acknowledgement, not the advertisement, switches the
+/// framing: a route that cannot serve binary (a legacy peer, an older daemon that ignores the
+/// field) answers without it and keeps newline-delimited JSON.
+pub const BINARY_STREAM_CAPABILITY: &str = "binaryStreamV1";
 /// Advertised in `GetCapabilities` by a daemon built with the `remote-desktop` feature, which
 /// serves `RemoteDesktopHost{Get,Set,Respond}`. Consent prompts reach the GUI as the remote event
 /// `rd-host-consent` `{requestId, clientName}`.
@@ -965,6 +981,7 @@ mod tunnel_wire_tests {
     #[test]
     fn capability_constant_and_protocol_version_pinned() {
         assert_eq!(SSH_TUNNEL_CAPABILITY, "sshTunnelV1");
+        assert_eq!(BINARY_STREAM_CAPABILITY, "binaryStreamV1");
         // This base already advanced to v6 (QA v7); tunnels must NOT bump it.
         #[cfg(not(feature = "qa-protocol-bump"))]
         assert_eq!(DAEMON_PROTOCOL_VERSION, 6);
@@ -1520,6 +1537,11 @@ pub enum DaemonRequest {
         /// ignores the field and streams output as before. Omitted from the wire when false.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         control_only: bool,
+        /// Ask for binary stream frames after `AttachOk`. Honoured only when the answer carries
+        /// `binaryOutput: true` ([`BINARY_STREAM_CAPABILITY`]); an older daemon ignores the field.
+        /// Omitted from the wire when false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        binary_output: bool,
     },
     #[serde(rename_all = "camelCase")]
     SaveSession {
@@ -1865,6 +1887,8 @@ pub enum DaemonRequest {
     /// until the client disconnects. A client skips a frame whose event kind it does not know.
     /// Local owner socket only. Gated by `mailV1`.
     SubscribeMail,
+    #[serde(rename_all = "camelCase")]
+    SubscribeGrid { session_id: String, cols: u16, rows: u16 },
     /// One-time import of a decrypted Maho Mail store before this machine's mail store exists.
     /// Local owner socket only, never from inside a Ferryx pane. Gated by `mailV1`.
     /// `plain_copy` must be the CLI's `ferryx-maho-import-*/plain.db` temporary copy; any other
@@ -2607,6 +2631,10 @@ pub enum DaemonResponse {
         history_segments: Vec<HistorySegmentWire>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         remote_generation: Option<u64>,
+        /// The stream after this answer is binary frames instead of JSON lines. Set only for an
+        /// attach that asked for it; omitted from the wire when false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        binary_output: bool,
     },
     SaveSessionOk,
     #[serde(rename_all = "camelCase")]
@@ -2672,6 +2700,7 @@ pub enum DaemonResponse {
     #[serde(rename_all = "camelCase")]
     MailOk { value: serde_json::Value },
     SubscribeMailOk,
+    SubscribeGridOk,
     /// Read-only broker readiness of this daemon generation.
     #[serde(rename_all = "camelCase")]
     VaultStatusV1Ok {
@@ -2733,7 +2762,7 @@ pub enum DaemonStreamMessage<'a> {
         session_id: Cow<'a, str>,
         sequence: u64,
         #[serde(with = "base64_serde")]
-        data: Cow<'a, [u8]>,
+        data: Bytes,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         metrics_read_unix_micros: Option<u64>,
     },
@@ -2804,6 +2833,22 @@ pub enum DaemonStreamMessage<'a> {
             deserialize_with = "deserialize_lenient_option"
         )]
         kind: Option<AgentBlockedKind>,
+    },
+    /// What the daemon reads on this session's screen (its mirror): the agent the screen names and,
+    /// on a reading the agent observer published, the activity the screen shows (`working`,
+    /// `blocked`, `idle`). Without `state` it only refreshes the screen's agent, sent ahead of a
+    /// report that names an engine (`omo`, `pi`) or nobody so the pane can name the real agent.
+    /// The GUI runs no screen detection of its own. A client that predates this frame decodes it as
+    /// unrecognized and skips it.
+    #[serde(rename_all = "camelCase")]
+    AgentScreen {
+        session_id: Cow<'a, str>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state: Option<Cow<'a, str>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<Cow<'a, str>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rule_id: Option<Cow<'a, str>>,
     },
     #[serde(rename_all = "camelCase")]
     RemoteStatus {
@@ -2989,6 +3034,200 @@ pub fn encode_daemon_stream_frame(message: &DaemonStreamMessage<'_>) -> serde_js
 /// Parse one daemon streaming message using the production newline-delimited JSON frame.
 pub fn decode_daemon_stream_frame(frame: &str) -> serde_json::Result<DaemonStreamMessage<'static>> {
     serde_json::from_str(frame.trim())
+}
+
+/// Fixed header of a binary attach-stream frame, the same 20-byte shape as the GUI output channel
+/// header (`ipc/terminal.rs`), all integers little-endian:
+///
+/// | offset | size | field |
+/// |--------|------|-------|
+/// | 0 | 1 | kind ([`BINARY_STREAM_KIND_OUTPUT`] or [`BINARY_STREAM_KIND_JSON`]) |
+/// | 1 | 1 | flags (bit 0: an 8-byte read timestamp in micros follows the header) |
+/// | 2 | 2 | reserved, zero |
+/// | 4 | 8 | output sequence (zero for JSON) |
+/// | 12 | 4 | payload length |
+/// | 16 | 4 | reserved, zero |
+///
+/// An output payload is the raw terminal bytes; a JSON payload is one [`DaemonStreamMessage`]
+/// object without the trailing newline. A reader skips a frame of unknown kind.
+pub const BINARY_STREAM_HEADER_BYTES: usize = 20;
+pub const BINARY_STREAM_KIND_OUTPUT: u8 = 1;
+pub const BINARY_STREAM_KIND_JSON: u8 = 2;
+const BINARY_STREAM_FLAG_READ_MICROS: u8 = 1 << 0;
+/// Spare room the binary reader keeps for the next socket read. Frames are split off this shared
+/// buffer without a copy, so one allocation serves every frame that fits in it, and a corrupt
+/// length grows the buffer only as fast as bytes actually arrive.
+const BINARY_STREAM_READ_CHUNK: usize = 64 * 1024;
+const BINARY_STREAM_MIN_SPARE: usize = 4 * 1024;
+
+fn push_binary_stream_header(buf: &mut Vec<u8>, kind: u8, flags: u8, sequence: u64, len: u32) {
+    buf.push(kind);
+    buf.push(flags);
+    buf.extend_from_slice(&[0, 0]);
+    buf.extend_from_slice(&sequence.to_le_bytes());
+    buf.extend_from_slice(&len.to_le_bytes());
+    buf.extend_from_slice(&[0, 0, 0, 0]);
+}
+
+fn frame_too_large() -> serde_json::Error {
+    <serde_json::Error as serde::ser::Error>::custom("stream frame payload exceeds u32::MAX bytes")
+}
+
+/// Appends the header (and read timestamp) of a binary output frame carrying `data_len` bytes.
+/// The caller writes the data itself, so the producer never copies a chunk into a frame buffer.
+pub fn encode_binary_output_prefix(
+    buf: &mut Vec<u8>,
+    sequence: u64,
+    metrics_read_unix_micros: Option<u64>,
+    data_len: usize,
+) -> serde_json::Result<()> {
+    let len = u32::try_from(data_len).map_err(|_| frame_too_large())?;
+    let flags = if metrics_read_unix_micros.is_some() { BINARY_STREAM_FLAG_READ_MICROS } else { 0 };
+    push_binary_stream_header(buf, BINARY_STREAM_KIND_OUTPUT, flags, sequence, len);
+    if let Some(micros) = metrics_read_unix_micros {
+        buf.extend_from_slice(&micros.to_le_bytes());
+    }
+    Ok(())
+}
+
+/// Appends one stream message to `buf` in the framing the attach negotiated: a JSON line, or a
+/// binary frame whose output payload is the raw bytes and whose control payload is the JSON object.
+pub fn encode_daemon_stream_message(
+    message: &DaemonStreamMessage<'_>,
+    binary: bool,
+    buf: &mut Vec<u8>,
+) -> serde_json::Result<()> {
+    if !binary {
+        serde_json::to_writer(&mut *buf, message)?;
+        buf.push(b'\n');
+        return Ok(());
+    }
+    if let DaemonStreamMessage::Output { sequence, data, metrics_read_unix_micros, .. } = message {
+        encode_binary_output_prefix(buf, *sequence, *metrics_read_unix_micros, data.len())?;
+        buf.extend_from_slice(data);
+        return Ok(());
+    }
+    let start = buf.len();
+    push_binary_stream_header(buf, BINARY_STREAM_KIND_JSON, 0, 0, 0);
+    serde_json::to_writer(&mut *buf, message)?;
+    let len = u32::try_from(buf.len() - start - BINARY_STREAM_HEADER_BYTES).map_err(|_| frame_too_large())?;
+    buf[start + 12..start + 16].copy_from_slice(&len.to_le_bytes());
+    Ok(())
+}
+
+/// One read from an attach stream.
+#[derive(Debug)]
+pub enum DaemonStreamRead {
+    Message(DaemonStreamMessage<'static>),
+    /// A complete frame this build does not understand; the stream continues after it.
+    Unrecognized,
+    /// The peer closed the stream (possibly mid-frame).
+    End,
+}
+
+struct BinaryStreamHeader {
+    kind: u8,
+    has_read_micros: bool,
+    sequence: u64,
+    len: usize,
+}
+
+fn parse_binary_stream_header(header: &[u8; BINARY_STREAM_HEADER_BYTES]) -> BinaryStreamHeader {
+    BinaryStreamHeader {
+        kind: header[0],
+        has_read_micros: header[1] & BINARY_STREAM_FLAG_READ_MICROS != 0,
+        sequence: u64::from_le_bytes(header[4..12].try_into().expect("eight header bytes")),
+        len: u32::from_le_bytes(header[12..16].try_into().expect("four header bytes")) as usize,
+    }
+}
+
+fn binary_stream_message(
+    header: &BinaryStreamHeader,
+    read_micros: Option<u64>,
+    payload: Bytes,
+    session_id: &str,
+) -> DaemonStreamRead {
+    match header.kind {
+        BINARY_STREAM_KIND_OUTPUT => DaemonStreamRead::Message(DaemonStreamMessage::Output {
+            session_id: Cow::Owned(session_id.to_owned()),
+            sequence: header.sequence,
+            data: payload,
+            metrics_read_unix_micros: read_micros,
+        }),
+        BINARY_STREAM_KIND_JSON => serde_json::from_slice(&payload)
+            .map_or(DaemonStreamRead::Unrecognized, DaemonStreamRead::Message),
+        _ => DaemonStreamRead::Unrecognized,
+    }
+}
+
+/// Decodes the binary frame at the start of `frames` for the stream of `session_id` (an output
+/// frame names no session: an attach stream carries exactly one) and removes it from `frames`.
+/// The output payload is split off `frames` without a copy. Returns `None` while the frame is
+/// incomplete, leaving `frames` untouched.
+pub fn decode_binary_stream_frame(frames: &mut BytesMut, session_id: &str) -> Option<DaemonStreamRead> {
+    let header: &[u8; BINARY_STREAM_HEADER_BYTES] =
+        frames.get(..BINARY_STREAM_HEADER_BYTES)?.try_into().ok()?;
+    let header = parse_binary_stream_header(header);
+    let prefix = BINARY_STREAM_HEADER_BYTES + if header.has_read_micros { 8 } else { 0 };
+    if frames.len() < prefix + header.len {
+        return None;
+    }
+    let read_micros = header.has_read_micros.then(|| {
+        u64::from_le_bytes(
+            frames[BINARY_STREAM_HEADER_BYTES..prefix]
+                .try_into()
+                .expect("eight timestamp bytes"),
+        )
+    });
+    bytes::Buf::advance(frames, prefix);
+    let payload = frames.split_to(header.len).freeze();
+    Some(binary_stream_message(&header, read_micros, payload, session_id))
+}
+
+/// Reads an attach stream in the framing its `AttachOk` negotiated. Binary frames are decoded out
+/// of one shared read buffer, so an output payload reaches its consumer as a [`Bytes`] view of the
+/// socket read with no per-frame allocation. Cancel-safe: a cancelled read loses nothing, the next
+/// one resumes from the bytes already buffered.
+pub struct DaemonStreamDecoder {
+    binary: bool,
+    session_id: String,
+    line: String,
+    frames: BytesMut,
+}
+
+impl DaemonStreamDecoder {
+    pub fn new(binary: bool, session_id: impl Into<String>) -> Self {
+        Self { binary, session_id: session_id.into(), line: String::new(), frames: BytesMut::new() }
+    }
+
+    pub async fn read<R>(&mut self, reader: &mut R) -> std::io::Result<DaemonStreamRead>
+    where
+        R: tokio::io::AsyncBufRead + Unpin,
+    {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+        if !self.binary {
+            self.line.clear();
+            if self.line.capacity() > 128 * 1024 {
+                self.line.shrink_to(64 * 1024);
+            }
+            if reader.read_line(&mut self.line).await? == 0 {
+                return Ok(DaemonStreamRead::End);
+            }
+            return Ok(decode_daemon_stream_frame(self.line.as_str())
+                .map_or(DaemonStreamRead::Unrecognized, DaemonStreamRead::Message));
+        }
+        loop {
+            if let Some(read) = decode_binary_stream_frame(&mut self.frames, &self.session_id) {
+                return Ok(read);
+            }
+            if self.frames.capacity() - self.frames.len() < BINARY_STREAM_MIN_SPARE {
+                self.frames.reserve(BINARY_STREAM_READ_CHUNK);
+            }
+            if reader.read_buf(&mut self.frames).await? == 0 {
+                return Ok(DaemonStreamRead::End);
+            }
+        }
+    }
 }
 
 /// Which runtime owns a live session.
@@ -3223,6 +3462,32 @@ mod tests {
         assert_eq!(DAEMON_PROTOCOL_VERSION, 6);
         #[cfg(feature = "qa-protocol-bump")]
         assert_eq!(DAEMON_PROTOCOL_VERSION, 7);
+    }
+
+    #[test]
+    fn agent_screen_frame_round_trips_and_omits_absent_fields() {
+        let reading = DaemonStreamMessage::AgentScreen {
+            session_id: "s".into(),
+            state: Some("blocked".into()),
+            agent: Some("claude".into()),
+            rule_id: Some("claude-approval".into()),
+        };
+        let wire = serde_json::to_value(&reading).expect("encode reading");
+        assert_eq!(
+            wire,
+            serde_json::json!({"type":"agentScreen","sessionId":"s","state":"blocked",
+                "agent":"claude","ruleId":"claude-approval"})
+        );
+        assert_eq!(decode_daemon_stream_frame(&wire.to_string()).expect("decode reading"), reading);
+        let identity = DaemonStreamMessage::AgentScreen {
+            session_id: "s".into(),
+            state: None,
+            agent: None,
+            rule_id: None,
+        };
+        let wire = serde_json::to_string(&identity).expect("encode identity");
+        assert_eq!(wire, r#"{"type":"agentScreen","sessionId":"s"}"#);
+        assert_eq!(decode_daemon_stream_frame(&wire).expect("decode identity"), identity);
     }
 
     #[test]
@@ -3847,11 +4112,189 @@ mod tests {
     }
 
     #[test]
+    fn binary_attach_fields_are_optional_and_omitted_when_false() {
+        // An N-1 client never sends `binaryOutput`; a new daemon decodes it as a JSON attach.
+        let legacy: DaemonRequest =
+            serde_json::from_str(r#"{"type":"attach","sessionId":"s","afterSequence":null}"#).unwrap();
+        assert!(matches!(legacy, DaemonRequest::Attach { binary_output: false, control_only: false, .. }));
+        let plain = DaemonRequest::Attach {
+            session_id: "s".into(),
+            after_sequence: None,
+            control_only: false,
+            binary_output: false,
+        };
+        assert!(!serde_json::to_string(&plain).unwrap().contains("binaryOutput"));
+        let binary = DaemonRequest::Attach {
+            session_id: "s".into(),
+            after_sequence: Some(3),
+            control_only: false,
+            binary_output: true,
+        };
+        let wire = serde_json::to_string(&binary).unwrap();
+        assert!(wire.contains(r#""binaryOutput":true"#), "{wire}");
+        assert!(matches!(
+            serde_json::from_str::<DaemonRequest>(&wire).unwrap(),
+            DaemonRequest::Attach { binary_output: true, .. }
+        ));
+    }
+
+    fn decode_all(wire: &[u8], session_id: &str) -> Vec<DaemonStreamMessage<'static>> {
+        let mut frames = BytesMut::from(wire);
+        let mut messages = Vec::new();
+        while !frames.is_empty() {
+            match decode_binary_stream_frame(&mut frames, session_id).expect("complete frame") {
+                DaemonStreamRead::Message(message) => messages.push(message),
+                other => panic!("unexpected read: {other:?}"),
+            }
+        }
+        messages
+    }
+
+    #[test]
+    fn binary_stream_round_trips_output_gap_lag_and_exit() {
+        let payload: Vec<u8> = (0..=255u8).cycle().take(70_000).collect();
+        let messages = vec![
+            DaemonStreamMessage::Output {
+                session_id: Cow::Borrowed("s1"),
+                sequence: 7,
+                data: Bytes::from(payload.clone()),
+                metrics_read_unix_micros: None,
+            },
+            DaemonStreamMessage::Output {
+                session_id: Cow::Borrowed("s1"),
+                sequence: 8,
+                data: Bytes::from_static(b"\n\x1b[0m{\"type\":\"exit\"}\n"),
+                metrics_read_unix_micros: Some(1_700_000_000_123_456),
+            },
+            DaemonStreamMessage::Gap {
+                session_id: Cow::Borrowed("s1"),
+                requested_after_sequence: 8,
+                available_from_sequence: 12,
+            },
+            DaemonStreamMessage::Lagged {
+                session_id: Cow::Borrowed("s1"),
+                requested_after_sequence: 12,
+                available_from_sequence: 13,
+                start_sequence: Some(13),
+                end_sequence: Some(20),
+                history: Bytes::from_static(b"replayed"),
+                segments: Vec::new(),
+                replay_is_delta: Some(false),
+            },
+            DaemonStreamMessage::Exit {
+                session_id: Cow::Borrowed("s1"),
+                exit_code: Some(3),
+                incarnation: Some(Cow::Borrowed("inc-1")),
+            },
+        ];
+        let mut wire = Vec::new();
+        for message in &messages {
+            encode_daemon_stream_message(message, true, &mut wire).unwrap();
+        }
+        // Output is raw: the 70 000 payload bytes cost 70 000 wire bytes plus one header, not base64.
+        let first_len = BINARY_STREAM_HEADER_BYTES + payload.len();
+        assert_eq!(wire[0], BINARY_STREAM_KIND_OUTPUT);
+        assert_eq!(&wire[BINARY_STREAM_HEADER_BYTES..first_len], payload.as_slice());
+        assert_eq!(decode_all(&wire, "s1"), messages);
+        // Every prefix shorter than the whole first frame is incomplete, never a wrong message,
+        // and leaves the buffered bytes for the read that completes it.
+        for cut in [0, 1, BINARY_STREAM_HEADER_BYTES - 1, BINARY_STREAM_HEADER_BYTES, first_len - 1] {
+            let mut frames = BytesMut::from(&wire[..cut]);
+            assert!(decode_binary_stream_frame(&mut frames, "s1").is_none(), "cut at {cut}");
+            assert_eq!(frames.len(), cut);
+        }
+    }
+
+    #[test]
+    fn binary_output_payloads_share_the_read_buffer() {
+        let mut wire = Vec::new();
+        for (sequence, data) in [(1, b"first".as_slice()), (2, b"second".as_slice())] {
+            let message = DaemonStreamMessage::Output {
+                session_id: Cow::Borrowed("s"),
+                sequence,
+                data: Bytes::copy_from_slice(data),
+                metrics_read_unix_micros: None,
+            };
+            encode_daemon_stream_message(&message, true, &mut wire).unwrap();
+        }
+        let mut frames = BytesMut::from(wire.as_slice());
+        let base = frames.as_ptr() as usize;
+        let end = base + frames.len();
+        for expected in [b"first".as_slice(), b"second".as_slice()] {
+            let Some(DaemonStreamRead::Message(DaemonStreamMessage::Output { data, .. })) =
+                decode_binary_stream_frame(&mut frames, "s")
+            else {
+                panic!("output frame");
+            };
+            assert_eq!(data.as_ref(), expected);
+            let at = data.as_ptr() as usize;
+            assert!((base..end).contains(&at), "payload copied out of the read buffer");
+        }
+    }
+
+    #[test]
+    fn binary_stream_skips_a_frame_of_unknown_kind() {
+        let mut wire = Vec::new();
+        push_binary_stream_header(&mut wire, 9, 0, 0, 3);
+        wire.extend_from_slice(b"???");
+        let exit = DaemonStreamMessage::Exit {
+            session_id: Cow::Borrowed("s"),
+            exit_code: None,
+            incarnation: None,
+        };
+        encode_daemon_stream_message(&exit, true, &mut wire).unwrap();
+        let mut frames = BytesMut::from(wire.as_slice());
+        let read = decode_binary_stream_frame(&mut frames, "s").unwrap();
+        assert!(matches!(read, DaemonStreamRead::Unrecognized));
+        assert_eq!(wire.len() - frames.len(), BINARY_STREAM_HEADER_BYTES + 3);
+        assert_eq!(decode_all(&frames, "s"), vec![exit]);
+    }
+
+    #[tokio::test]
+    async fn stream_reader_decodes_both_framings_and_reports_a_truncated_frame_as_end() {
+        let messages = vec![
+            DaemonStreamMessage::Output {
+                session_id: Cow::Borrowed("s"),
+                sequence: 1,
+                data: Bytes::from_static(b"hello"),
+                metrics_read_unix_micros: Some(5),
+            },
+            DaemonStreamMessage::Exit {
+                session_id: Cow::Borrowed("s"),
+                exit_code: Some(0),
+                incarnation: None,
+            },
+        ];
+        for binary in [false, true] {
+            let mut wire = Vec::new();
+            for message in &messages {
+                encode_daemon_stream_message(message, binary, &mut wire).unwrap();
+            }
+            let mut reader = tokio::io::BufReader::new(wire.as_slice());
+            let mut decoder = DaemonStreamDecoder::new(binary, "s");
+            for expected in &messages {
+                match decoder.read(&mut reader).await.unwrap() {
+                    DaemonStreamRead::Message(message) => assert_eq!(&message, expected, "binary={binary}"),
+                    other => panic!("binary={binary}: {other:?}"),
+                }
+            }
+            assert!(matches!(decoder.read(&mut reader).await.unwrap(), DaemonStreamRead::End));
+            if binary {
+                let truncated = &wire[..wire.len() - 1];
+                let mut reader = tokio::io::BufReader::new(truncated);
+                let mut decoder = DaemonStreamDecoder::new(true, "s");
+                assert!(matches!(decoder.read(&mut reader).await.unwrap(), DaemonStreamRead::Message(_)));
+                assert!(matches!(decoder.read(&mut reader).await.unwrap(), DaemonStreamRead::End));
+            }
+        }
+    }
+
+    #[test]
     fn test_daemon_stream_message_compact_base64_encoding() {
         let output = DaemonStreamMessage::Output {
             session_id: Cow::Borrowed("s1"),
             sequence: 42,
-            data: Cow::Borrowed(b"hello world"),
+            data: Bytes::from_static(b"hello world"),
             metrics_read_unix_micros: None,
         };
         let json = serde_json::to_string(&output).expect("serialize output");
@@ -4386,6 +4829,7 @@ mod tests {
             pty_rows: None,
             history_segments: Vec::new(),
             remote_generation: None,
+            binary_output: false,
         };
         let resp_json = serde_json::to_string(&attach_resp).expect("serialize attach resp");
         assert!(!resp_json.contains('['));
@@ -4407,6 +4851,7 @@ mod tests {
                 pty_rows,
                 history_segments,
                 remote_generation,
+                binary_output,
             } => {
                 assert_eq!(epoch, 12345);
                 assert_eq!(session_id, "term-1");
@@ -4418,6 +4863,7 @@ mod tests {
                 assert_eq!(pty_rows, None);
                 assert_eq!(history_segments, Vec::<HistorySegmentWire>::new());
                 assert_eq!(remote_generation, None);
+                assert!(!binary_output);
             }
             _ => panic!("Expected AttachOk variant"),
         }
@@ -4438,6 +4884,7 @@ mod tests {
                 pty_rows,
                 history_segments,
                 remote_generation,
+                binary_output,
             } => {
                 assert_eq!(epoch, 12345);
                 assert_eq!(session_id, "term-1");
@@ -4449,6 +4896,7 @@ mod tests {
                 assert_eq!(pty_rows, None);
                 assert_eq!(history_segments, Vec::<HistorySegmentWire>::new());
                 assert_eq!(remote_generation, None);
+                assert!(!binary_output, "an answer without the field keeps JSON framing");
             }
             _ => panic!("Expected AttachOk variant"),
         }
@@ -4476,6 +4924,7 @@ mod tests {
                 },
             ],
             remote_generation: None,
+            binary_output: false,
         };
         let seg_resp_json =
             serde_json::to_string(&segmented_attach_resp).expect("serialize segmented attach resp");
@@ -4519,6 +4968,7 @@ mod tests {
             pty_rows: Some(30),
             history_segments: Vec::new(),
             remote_generation: None,
+            binary_output: false,
         };
         let sized_resp_json =
             serde_json::to_string(&sized_attach_resp).expect("serialize sized attach resp");

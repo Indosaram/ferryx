@@ -27,7 +27,7 @@ import { planWorktreeSessionAdoption } from "./orphanAdoption";
 import { withTimeout } from "../lib/withTimeout";
 import { isPairedWorkspaceId, isRemoteWorkspaceId, resolvePairedStartup } from "../lib/remoteProject";
 import { createStandbyBackendSessionId, isStandbyBackendSessionId, REMOTE_SESSION_GONE_REASON } from "../lib/sessionLifecycle";
-import { findGroupForWorkspace, groupProjects } from "../lib/projectGrouping";
+import { groupProjects } from "../lib/projectGrouping";
 import { hasValidProjectTarget } from "../lib/projectIdentity";
 import { getCachedSshHosts } from "../lib/sshHosts";
 import { getMigratedItem, PROJECTS_STORAGE_KEY } from "../lib/storageKeys";
@@ -4488,13 +4488,28 @@ export type ActivityNotificationEvent = ActivityNotificationTarget & {
  */
 export type SessionActivitySeenEvent = { workspaceId: string; sessionId: string };
 
+let notificationWorkspaceLabelCache: {
+  rawProjects: string | null;
+  sshHosts: ReturnType<typeof getCachedSshHosts>;
+  labelsByWorkspaceId: Map<string, string>;
+} | null = null;
+
 /** Match ProjectHeader labels without tying parked-workspace events to the active project. */
 export function selectNotificationWorkspaceLabel(state: WorkspaceState): string | undefined {
   const workspaceId = state.workspaceId;
   if (!workspaceId) return undefined;
+  const rawProjects = getMigratedItem(PROJECTS_STORAGE_KEY);
+  const sshHosts = getCachedSshHosts();
+  if (
+    notificationWorkspaceLabelCache
+    && notificationWorkspaceLabelCache.rawProjects === rawProjects
+    && notificationWorkspaceLabelCache.sshHosts === sshHosts
+  ) {
+    return notificationWorkspaceLabelCache.labelsByWorkspaceId.get(workspaceId) ?? workspaceId;
+  }
   let projects: RegisteredProject[];
   try {
-    const stored: unknown = JSON.parse(getMigratedItem(PROJECTS_STORAGE_KEY) ?? "[]");
+    const stored: unknown = JSON.parse(rawProjects ?? "[]");
     if (!Array.isArray(stored)) return workspaceId;
     projects = stored.filter((project): project is RegisteredProject =>
       project && typeof project.workspaceId === "string" && typeof project.repoRoot === "string" &&
@@ -4504,13 +4519,32 @@ export function selectNotificationWorkspaceLabel(state: WorkspaceState): string 
     console.error("Failed to resolve notification workspace label", error);
     return workspaceId;
   }
-  const project = projects.find((candidate) => candidate.workspaceId === workspaceId);
-  const remote = project?.target?.kind === "ssh" ? project.target : null;
-  if (!project || !remote) return workspaceId;
-  const folderName = project.repoRoot.replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).at(-1) ?? "/";
-  const hostLabel = getCachedSshHosts()?.find((host) => host.id === remote.hostId)?.label ?? project.hostLabel ?? remote.hostId;
-  const standalone = findGroupForWorkspace(groupProjects(projects), workspaceId)?.memberProjects.length === 1;
-  return standalone && hostLabel ? `${folderName} (${hostLabel})` : folderName;
+  const labelsByWorkspaceId = new Map<string, string>();
+  const hasSshProject = projects.some((candidate) => candidate.target?.kind === "ssh");
+  if (hasSshProject) {
+    const groups = groupProjects(projects);
+    const groupSizeByWorkspaceId = new Map<string, number>();
+    for (const group of groups) {
+      const size = group.memberProjects.length;
+      for (const member of group.memberProjects) {
+        groupSizeByWorkspaceId.set(member.workspaceId, size);
+      }
+    }
+    const sshHostLabelById = new Map<string, string>();
+    for (const host of sshHosts ?? []) {
+      if (host.label) sshHostLabelById.set(host.id, host.label);
+    }
+    for (const project of projects) {
+      const remote = project.target?.kind === "ssh" ? project.target : null;
+      if (!remote) continue;
+      const folderName = project.repoRoot.replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).at(-1) ?? "/";
+      const hostLabel = sshHostLabelById.get(remote.hostId) ?? project.hostLabel ?? remote.hostId;
+      const standalone = groupSizeByWorkspaceId.get(project.workspaceId) === 1;
+      labelsByWorkspaceId.set(project.workspaceId, standalone && hostLabel ? `${folderName} (${hostLabel})` : folderName);
+    }
+  }
+  notificationWorkspaceLabelCache = { rawProjects, sshHosts, labelsByWorkspaceId };
+  return labelsByWorkspaceId.get(workspaceId) ?? workspaceId;
 }
 
 function notificationTarget(state: WorkspaceState, sessionId: string, tabId: string): ActivityNotificationTarget {

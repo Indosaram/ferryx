@@ -191,7 +191,7 @@ impl AgentStateServer {
     /// ingest path notifies — so a test awaits the exact report instead of racing later
     /// `pty.read` calls against accept timing.
     #[cfg(test)]
-    pub(super) fn wait_for_agent_revision_for_test(
+    pub(crate) fn wait_for_agent_revision_for_test(
         &self,
         session_id: &str,
         revision: u64,

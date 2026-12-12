@@ -151,7 +151,7 @@ impl Fixture {
                         let mut has_dsr = history.windows(4).any(|w| w == b"\x1b[6n");
                         if !has_dsr {
                             while let Ok(chunk) = rx.try_recv() {
-                                if chunk.windows(4).any(|w| w == b"\x1b[6n") {
+                                if chunk.bytes.windows(4).any(|w| w == b"\x1b[6n") {
                                     has_dsr = true;
                                     break;
                                 }

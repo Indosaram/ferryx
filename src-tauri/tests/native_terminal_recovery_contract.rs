@@ -157,7 +157,7 @@ async fn lagged_recovery_with_contiguous_delta_keeps_resident_history() {
     tx.send(DaemonStreamMessage::Output {
         session_id: Cow::Owned(session_id.to_string()),
         sequence: 4,
-        data: Cow::Owned(b"streamed-line\r\n".to_vec()),
+        data: bytes::Bytes::from(b"streamed-line\r\n".to_vec()),
         metrics_read_unix_micros: None,
     })
     .await
@@ -488,7 +488,7 @@ async fn output_at_or_below_the_watermark_is_discarded_instead_of_replayed() {
         tx.send(DaemonStreamMessage::Output {
             session_id: Cow::Owned(session_id.to_string()),
             sequence,
-            data: Cow::Owned(payload.to_vec()),
+            data: bytes::Bytes::from(payload.to_vec()),
             metrics_read_unix_micros: None,
         })
         .await
@@ -628,7 +628,7 @@ async fn a_new_epoch_without_an_end_sequence_clears_the_stale_cursor() {
     tx.send(DaemonStreamMessage::Output {
         session_id: Cow::Owned(session_id.to_string()),
         sequence: 1,
-        data: Cow::Owned(b"new-epoch-first-output\r\n".to_vec()),
+        data: bytes::Bytes::from(b"new-epoch-first-output\r\n".to_vec()),
         metrics_read_unix_micros: None,
     })
     .await

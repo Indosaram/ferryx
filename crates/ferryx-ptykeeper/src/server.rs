@@ -12,7 +12,7 @@
 //! `ATTACH`, `REPLAY` and `CHECKPOINT_FETCH` answer with a framed run (see the protocol module),
 //! every frame of which repeats the request's `request_id` and `frame_sequence`; the run ends at its
 //! own end frame or at an `ERROR`. A run is paged by [`RESPONSE_BYTES_PER_REQUEST`] and says so in
-//! its end frame, so an 8 MiB replay is fetched in bounded steps instead of one oversize frame. A
+//! its end frame, so a whole retained log is fetched in bounded steps instead of one oversize frame. A
 //! reply is written whole, under a socket send timeout, so a peer that stops reading cannot pin this
 //! thread.
 //!
@@ -80,16 +80,13 @@ pub const REPLAY_CHUNK_BYTES: usize = 64 * 1024;
 /// Largest byte run carried in one live `OUTPUT` frame, for the same reason as [`REPLAY_CHUNK_BYTES`].
 pub const OUTPUT_CHUNK_BYTES: usize = 32 * 1024;
 
-/// How long an idle attachment waits for a frame before checking for new output.
-pub const OUTPUT_POLL: Duration = Duration::from_millis(25);
-
 /// How long one reply write may block before the peer is treated as gone.
 pub const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Most raw bytes one `REPLAY*` run carries before it ends with `more: true`.
 ///
-/// A session's retained log can reach 8 MiB, whose base64 is four times the 1 MiB frame cap, so a
-/// whole log cannot be one run: past this page the run stops and the reader asks for the next one at
+/// A session's retained log can reach its 4 MiB ring, whose base64 is over five times the 1 MiB
+/// frame cap, so a whole log cannot be one run: past this page the run stops and the reader asks for the next one at
 /// the offset `REPLAY_END` reported.
 pub const RESPONSE_BYTES_PER_REQUEST: usize = 512 * 1024;
 
@@ -499,7 +496,11 @@ fn dispatch_verb(state: &ServerState, frame: &Frame) -> KeeperResult<Reply> {
                     "protocolMinor": crate::PROTOCOL_MINOR,
                     "keeperVersion": crate::KEEPER_VERSION,
                     "pid": std::process::id(),
-                    "capabilities": [crate::CAPABILITY_EPOCH_FENCED_CHECKPOINT],
+                    "capabilities": [
+                        crate::CAPABILITY_EPOCH_FENCED_CHECKPOINT,
+                        crate::CAPABILITY_FD_HANDOFF,
+                        crate::CAPABILITY_CHECKPOINT_FD,
+                    ],
                 }),
             )]))
         }
@@ -772,7 +773,23 @@ fn dispatch_verb(state: &ServerState, frame: &Frame) -> KeeperResult<Reply> {
             let sequence_offset = required_u64(&frame.payload, "sequenceOffset")?;
             let epoch = fenced_epoch(state, &session_id, &frame.payload)?;
             let total_bytes = optional_u64(&frame.payload, "totalBytes")?;
-            let data = bytes_at(&frame.payload, "data")?;
+            // `checkpoint-fd-v1`: the data rides as one shared-memory descriptor instead of base64.
+            let data = match frame.fds.first() {
+                Some(fd) => {
+                    let total = total_bytes
+                        .ok_or_else(|| bad("a checkpoint descriptor needs totalBytes"))?;
+                    if total > crate::checkpoint::MAX_CHECKPOINT_BYTES {
+                        return Err(bad(format!(
+                            "a {total} byte checkpoint exceeds the {} byte cap",
+                            crate::checkpoint::MAX_CHECKPOINT_BYTES
+                        )));
+                    }
+                    Some(crate::handoff::read_shared(fd, total as usize).map_err(|error| {
+                        bad(format!("the checkpoint descriptor is unreadable: {error}"))
+                    })?)
+                }
+                None => bytes_at(&frame.payload, "data")?,
+            };
             let ack = match data {
                 // Complete in one frame: commit immediately. A declaration that disagrees with the
                 // bytes carried is passed through rather than corrected, so the store's typed
@@ -922,6 +939,13 @@ fn dispatch_verb(state: &ServerState, frame: &Frame) -> KeeperResult<Reply> {
                 }),
             )]))
         }
+
+        // `ACQUIRE_PTY` / `RELEASE_PTY` belong to the connection that sent them (the PTY returns to the
+        // keeper when that connection closes), so `serve_connection` answers them, never `dispatch`.
+        Kind::AcquirePty | Kind::ReleasePty => Err(bad(format!(
+            "{:?} is served per connection",
+            frame.kind
+        ))),
 
         // A kind that only the keeper may originate is a peer bug, and it is named rather than
         // silently dropped so a version skew shows up in the daemon's log.
@@ -1183,7 +1207,7 @@ struct PollReady {
 /// Polls the client socket and, when a live output tap is armed, its event wakeup pipe.
 ///
 /// With a wake pipe armed, `timeout` is `None` (infinite wait in `poll(2)`), so an idle attached
-/// connection burns 0 Hz CPU instead of polling every [`OUTPUT_POLL`]. Passing `timeout =
+/// connection burns 0 Hz CPU: output reaches it only through the wake pipe. Passing `timeout =
 /// Some(Duration::ZERO)` performs a non-blocking readiness check on the client fd between
 /// streamed output chunks so incoming requests stay responsive without throttling throughput.
 fn wait_ready(
@@ -1221,14 +1245,11 @@ fn wait_ready(
 /// Keeps the connection's [`OutputTapRegistration`] aligned with its active [`Attachment`].
 fn sync_tap_registration(
     keeper: &Keeper,
-    waker: Option<&Arc<OutputWaker>>,
+    waker: &Arc<OutputWaker>,
     tap: Option<&Attachment>,
     registered_session: &mut Option<String>,
     tap_reg: &mut Option<OutputTapRegistration>,
 ) {
-    let Some(waker) = waker else {
-        return;
-    };
     let next_session = tap.map(|att| att.session_id.as_str());
     if registered_session.as_deref() == next_session {
         return;
@@ -1557,29 +1578,25 @@ fn serve_connection(
     // until the process exits. The timeout only ever fires mid-frame, because the loop polls first.
     stream.set_read_timeout(Some(SEND_TIMEOUT))?;
 
-    // Per-connection non-blocking wake pipe. If fd exhaustion prevents creating it, fall back to
-    // the legacy periodic poll timeout instead of rejecting the connection.
-    let waker = OutputWaker::new().ok().map(Arc::new);
+    // Per-connection non-blocking wake pipe: the only way a live tap learns about new output. A
+    // keeper out of descriptors refuses the connection rather than polling for it; the peer's next
+    // connect retries once descriptors are free.
+    let waker = Arc::new(OutputWaker::new()?);
     let mut tap: Option<Attachment> = None;
     let mut registered_session: Option<String> = None;
     let mut tap_reg: Option<OutputTapRegistration> = None;
     let mut uploads = OpenUploads::new(&state.keeper);
+    let mut handoffs = PtyHandoffs::new(&state.keeper);
     loop {
-        let (wake_fd, timeout) = match (&tap, &waker) {
-            (Some(_), Some(waker)) => (Some(waker.read_fd()), None),
-            (Some(_), None) => (None, Some(OUTPUT_POLL)),
-            (None, _) => (None, None),
-        };
-        let ready = wait_ready(fd, wake_fd, timeout)?;
+        let wake_fd = tap.as_ref().map(|_| waker.read_fd());
+        let ready = wait_ready(fd, wake_fd, None)?;
         if !ready.client {
-            if ready.wake || wake_fd.is_none() {
+            if ready.wake {
                 if let Some(active) = tap.as_mut() {
                     loop {
                         // Drain the wake pipe *before* reading the replay log so any bytes pushed
                         // concurrently by the pump re-arm the pipe and cannot be missed.
-                        if let Some(waker) = &waker {
-                            waker.clear();
-                        }
+                        waker.clear();
                         match output_run(&state.keeper, active) {
                             // The charge is owned by the value being written, so it is still held
                             // while the socket call blocks and is returned only once that call has
@@ -1591,9 +1608,7 @@ fn serve_connection(
                                 // Check non-blockingly for a client request (or EOF) between chunks so
                                 // streaming throughput is uncapped while control verbs stay responsive.
                                 if wait_ready(fd, None, Some(Duration::ZERO))?.client {
-                                    if let Some(waker) = &waker {
-                                        waker.wake();
-                                    }
+                                    waker.wake();
                                     break;
                                 }
                             }
@@ -1605,7 +1620,7 @@ fn serve_connection(
                                 tap = None;
                                 sync_tap_registration(
                                     &state.keeper,
-                                    waker.as_ref(),
+                                    &waker,
                                     None,
                                     &mut registered_session,
                                     &mut tap_reg,
@@ -1627,19 +1642,24 @@ fn serve_connection(
             // keeper itself is unaffected and keeps serving the others.
             Err(_) => return Ok(()),
         };
+        if matches!(frame.kind, Kind::AcquirePty | Kind::ReleasePty) {
+            // The ack carries descriptors, which ride `sendmsg` with the header.
+            if protocol::send_frame(fd, &handoffs.serve(&frame)).is_err() {
+                return Ok(());
+            }
+            continue;
+        }
         let reply = dispatch(&state, &frame);
         tap = next_attachment(tap, &frame, reply.frames());
         sync_tap_registration(
             &state.keeper,
-            waker.as_ref(),
+            &waker,
             tap.as_ref(),
             &mut registered_session,
             &mut tap_reg,
         );
         if frame.kind == Kind::Attach && tap.is_some() {
-            if let Some(waker) = &waker {
-                waker.wake();
-            }
+            waker.wake();
         }
         uploads.track(&frame, &reply);
         // The reply owns its charge, so it is held for as long as the frames are being written and
@@ -1648,6 +1668,80 @@ fn serve_connection(
         drop(reply);
         if written.is_err() {
             return Ok(());
+        }
+    }
+}
+
+/// The PTYs one connection acquired. Dropped when the connection ends, for whatever reason, which
+/// is the keeper's proof that the daemon behind it stopped reading: its reads end with its socket.
+struct PtyHandoffs<'a> {
+    keeper: &'a Keeper,
+    holder: u64,
+    sessions: Vec<String>,
+}
+
+impl<'a> PtyHandoffs<'a> {
+    fn new(keeper: &'a Keeper) -> Self {
+        static NEXT_HOLDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self {
+            keeper,
+            holder: NEXT_HOLDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            sessions: Vec::new(),
+        }
+    }
+
+    fn serve(&mut self, frame: &Frame) -> Frame {
+        match self.serve_verb(frame) {
+            Ok(reply) => reply,
+            Err(error) => error_frame(&frame.request_id, frame.frame_sequence, error),
+        }
+    }
+
+    fn serve_verb(&mut self, frame: &Frame) -> KeeperResult<Frame> {
+        let session_id = required_str(&frame.payload, "sessionId")?;
+        if frame.kind == Kind::ReleasePty {
+            let gap_written = self.keeper.release_pty(&session_id, self.holder)?;
+            self.sessions.retain(|held| *held != session_id);
+            return Ok(acked(
+                frame,
+                serde_json::json!({ "sessionId": session_id, "gapWritten": gap_written }),
+            ));
+        }
+        let epoch = required_u64(&frame.payload, "epoch")?;
+        let acquired = self.keeper.acquire_pty(&session_id, epoch, self.holder)?;
+        self.sessions.push(session_id.clone());
+        Ok(Frame::new(
+            Kind::AcquirePtyAck,
+            frame.request_id.clone(),
+            frame.frame_sequence,
+            serde_json::json!({
+                "sessionId": session_id,
+                "epoch": epoch,
+                "rawlogCapacity": acquired.capacity,
+                "writeOffset": acquired.write_offset,
+                "nextSeq": acquired.head,
+                "writerEpoch": acquired.writer_epoch,
+            }),
+        )
+        .with_fds(vec![acquired.master, acquired.log]))
+    }
+}
+
+impl Drop for PtyHandoffs<'_> {
+    fn drop(&mut self) {
+        for session_id in std::mem::take(&mut self.sessions) {
+            match self.keeper.release_pty(&session_id, self.holder) {
+                Ok(_) => {}
+                // Retired while the daemon held it: nothing is left to take back.
+                Err(error) if error.code == KeeperErrorCode::UnknownSession => {}
+                // A newer attach already took it back from this connection.
+                Err(error)
+                    if error.code == KeeperErrorCode::PtyHandoffRefused
+                        && self.keeper.pty_holder(&session_id) != Some(self.holder) => {}
+                Err(error) => eprintln!(
+                    "ferryx-ptykeeper: session {session_id}: PTY not taken back after its holder left: {error}"
+                ),
+            }
         }
     }
 }
@@ -2654,18 +2748,57 @@ mod tests {
     }
 
     #[test]
+    fn a_checkpoint_installed_through_a_descriptor_reads_back_byte_for_byte() {
+        let (keeper, session_id) = keeper_with_a_checkpoint(b"x", 1);
+        let state = ServerState::new(Arc::clone(&keeper), unsafe { libc::getuid() });
+        let bytes: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        let install = |total: u64, id: &str| {
+            frame(
+                Kind::CheckpointInstall,
+                3,
+                serde_json::json!({
+                    "sessionId": session_id,
+                    "checkpointId": id,
+                    "sequenceOffset": 7,
+                    "totalBytes": total,
+                    "epoch": 1,
+                }),
+            )
+            .with_fds(vec![crate::handoff::shared_copy(&bytes).expect("shared copy")])
+        };
+        // A declaration past what the object holds is refused, and the previous point is kept. (The
+        // object is page-rounded on macOS, so the overrun is well past any page.)
+        let refused = only(&state, &install(bytes.len() as u64 + 1024 * 1024, "cp-too-long"));
+        assert_eq!(refused.kind, Kind::Error, "{refused:?}");
+        assert_eq!(keeper.checkpoint_info(&session_id).expect("info").checkpoint_id, "cp-1");
+
+        let ack = only(&state, &install(bytes.len() as u64, "cp-fd"));
+        assert_eq!(ack.kind, Kind::CheckpointAck, "{ack:?}");
+        assert_eq!(ack.payload["storedBytes"], bytes.len() as u64);
+        let info = keeper.checkpoint_info(&session_id).expect("info");
+        assert_eq!((info.checkpoint_id.as_str(), info.sequence_offset), ("cp-fd", 7));
+        assert_eq!(keeper.checkpoint_bytes(&session_id).expect("committed"), bytes);
+    }
+
+    #[test]
     fn hello_advertises_the_fenced_checkpoint_capability_once_the_daemon_reads_it() {
         // `epoch-fenced-checkpoint-v1` is the daemon's licence to stop sending the unfenced
         // `REPLAY`/`HEAD` verbs: seeing it, the client's `refuse_unfenced` turns an epoch-less read
         // into a hard error. `.omo/evidence/keeper-concurrency/REPLY-daemon-fenced-reads.md` records
-        // the audit that no such call site remains, so the flag is advertised - and it is the exact
-        // list, one element, so a stray second capability is a failure rather than a detail.
+        // the audit that no such call site remains, so the flag is advertised. `fd-handoff-v1` is
+        // the PTY handoff (`ACQUIRE_PTY`/`RELEASE_PTY`), `checkpoint-fd-v1` the descriptor form of
+        // `CHECKPOINT_INSTALL`. It is the exact list, so a stray extra capability is a failure rather
+        // than a detail.
         let reply = only(&state(), &frame(Kind::Hello, 1, serde_json::json!({})));
         assert_eq!(reply.kind, Kind::HelloAck);
         assert_eq!(
             reply.payload["capabilities"],
-            serde_json::json!([crate::CAPABILITY_EPOCH_FENCED_CHECKPOINT]),
-            "the handshake advertises exactly the one capability the daemon audit covers: {:?}",
+            serde_json::json!([
+                crate::CAPABILITY_EPOCH_FENCED_CHECKPOINT,
+                crate::CAPABILITY_FD_HANDOFF,
+                crate::CAPABILITY_CHECKPOINT_FD
+            ]),
+            "the handshake advertises exactly the capabilities this keeper serves: {:?}",
             reply.payload
         );
     }
@@ -3248,6 +3381,148 @@ mod tests {
         ));
         let detach_ack = protocol::recv_frame(client.as_raw_fd()).expect("detach ack");
         assert_eq!(detach_ack.kind, Kind::Detach);
+
+        drop(client);
+        server_thread.join().expect("server thread").expect("clean exit");
+        keeper.kill(&session_id).expect("kill");
+        assert_eq!(keeper.budget().used(), 0);
+    }
+
+    /// The wire a daemon built before the output tap and the fd handoff speaks (the baseline the
+    /// compat QA runs against this keeper): `HELLO`, one `ATTACH` that asks for no tap, then
+    /// `REPLAY` pages from the cursor each page's end names, fenced and in the oldest unfenced form.
+    /// The session's output now lives in a lazily growing shared-memory ring, and those verbs must
+    /// still answer every byte, in order and once, across more than one page.
+    #[test]
+    fn an_old_style_replay_page_poller_reads_every_byte_from_the_raw_log() {
+        use std::time::Instant;
+
+        let keeper = Arc::new(Keeper::with_default_budget("test-generation"));
+        let session_id = "s-old-poller".to_owned();
+        let expected: Vec<u8> = (1..=100_000u32).flat_map(|n| format!("{n}\n").into_bytes()).collect();
+        assert!(expected.len() > RESPONSE_BYTES_PER_REQUEST, "the output must span pages");
+        keeper
+            .spawn(SpawnRequest {
+                session_id: session_id.clone(),
+                request_id: "request-s-old-poller".to_owned(),
+                // `-opost` keeps the tty from turning `\n` into `\r\n`, so the log holds exactly
+                // what `seq` wrote.
+                argv: vec![
+                    "/bin/sh".to_owned(),
+                    "-c".to_owned(),
+                    "stty -opost; seq 1 100000; exec cat".to_owned(),
+                ],
+                env: Vec::new(),
+                cwd: None,
+                cols: 80,
+                rows: 24,
+                epoch: 1,
+            })
+            .expect("spawn");
+
+        let (client, server) = UnixStream::pair().expect("socketpair");
+        client.set_read_timeout(Some(Duration::from_secs(15))).expect("read timeout");
+
+        // Wait for the whole burst on the session's own output wakeups: each pump push wakes the
+        // pipe, and clearing it before reading the head means no push can be missed.
+        let waker = Arc::new(OutputWaker::new().expect("wake pipe"));
+        let registration = keeper.register_output_waker(&session_id, &waker).expect("register");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            waker.clear();
+            if keeper.head(&session_id).expect("head") >= expected.len() as u64 {
+                break;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "the burst never reached the keeper's log");
+            wait_ready(client.as_raw_fd(), Some(waker.read_fd()), Some(left)).expect("wait");
+        }
+        drop(registration);
+
+        let state = Arc::new(ServerState::new(Arc::clone(&keeper), unsafe { libc::getuid() }));
+        let server_thread = std::thread::spawn(move || serve_connection(state, server));
+        let mut seq = 0u64;
+        let mut call = |kind: Kind, payload: serde_json::Value| -> (String, Frame) {
+            seq += 1;
+            let request = frame(kind, seq, payload);
+            protocol::send_frame(client.as_raw_fd(), &request).expect("send");
+            let reply = protocol::recv_frame(client.as_raw_fd()).expect("reply");
+            assert_eq!(reply.request_id, request.request_id, "an old client reads replies only: {reply:?}");
+            (request.request_id, reply)
+        };
+        let read_run = |request_id: &str, data: &mut Vec<u8>| -> serde_json::Value {
+            loop {
+                let frame = protocol::recv_frame(client.as_raw_fd()).expect("run frame");
+                assert_eq!(frame.request_id, request_id, "{frame:?}");
+                match frame.kind {
+                    Kind::ReplayChunk => data.extend(
+                        base64_decode(frame.payload["data"].as_str().expect("data")).expect("base64"),
+                    ),
+                    Kind::ReplayEnd => return frame.payload,
+                    other => panic!("an old poller got {other:?}: {:?}", frame.payload),
+                }
+            }
+        };
+
+        let (_, hello) = call(
+            Kind::Hello,
+            serde_json::json!({ "protocolMajor": crate::PROTOCOL_MAJOR, "protocolMinor": 0, "keeperVersion": "baseline" }),
+        );
+        assert_eq!(hello.kind, Kind::HelloAck, "{:?}", hello.payload);
+
+        // `attach_recovering`: one attach at the daemon's epoch, no tap, the suffix chunked.
+        let (attach_id, ack) = call(
+            Kind::Attach,
+            serde_json::json!({ "sessionId": session_id, "epoch": 2, "afterSequence": 0, "chunked": true, "liveOutput": false }),
+        );
+        assert_eq!(ack.kind, Kind::AttachAck, "{:?}", ack.payload);
+        assert!(ack.payload.get("replayGap").is_none_or(|gap| gap.is_null()), "{:?}", ack.payload);
+        let mut fenced = Vec::new();
+        let mut cursor = if ack.payload["dataChunked"] == serde_json::json!(true) {
+            read_run(&attach_id, &mut fenced)["sequenceOffset"].as_u64().expect("run end")
+        } else {
+            fenced.extend(base64_decode(ack.payload["data"].as_str().expect("data")).expect("base64"));
+            fenced.len() as u64
+        };
+        // `replay_page`: fenced pages from the cursor until the keeper says there is no more.
+        let mut pages = 0;
+        loop {
+            seq += 1;
+            let request = frame(
+                Kind::Replay,
+                seq,
+                serde_json::json!({ "sessionId": session_id, "epoch": 2, "fromSequence": cursor }),
+            );
+            protocol::send_frame(client.as_raw_fd(), &request).expect("send");
+            let end = read_run(&request.request_id, &mut fenced);
+            pages += 1;
+            cursor = end["sequenceOffset"].as_u64().expect("end offset");
+            if end["more"] != serde_json::json!(true) {
+                break;
+            }
+            assert!(pages < 64, "paging must terminate");
+        }
+        assert_eq!(cursor, expected.len() as u64);
+        assert!(fenced == expected, "fenced pages returned {} bytes, not the {} written", fenced.len(), expected.len());
+
+        // The oldest form carries no epoch at all and is still answered from the same log.
+        let mut unfenced = Vec::new();
+        let mut cursor = 0u64;
+        loop {
+            seq += 1;
+            let request = frame(
+                Kind::Replay,
+                seq,
+                serde_json::json!({ "sessionId": session_id, "fromSequence": cursor }),
+            );
+            protocol::send_frame(client.as_raw_fd(), &request).expect("send");
+            let end = read_run(&request.request_id, &mut unfenced);
+            cursor = end["sequenceOffset"].as_u64().expect("end offset");
+            if end["more"] != serde_json::json!(true) {
+                break;
+            }
+        }
+        assert!(unfenced == expected, "unfenced pages returned {} bytes, not the {} written", unfenced.len(), expected.len());
 
         drop(client);
         server_thread.join().expect("server thread").expect("clean exit");

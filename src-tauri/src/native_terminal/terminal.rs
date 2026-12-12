@@ -158,6 +158,19 @@ pub struct NativeTerminal {
 // All access across threads is serialized by Mutex or ownership transfer. No thread-local C state is used.
 unsafe impl Send for NativeTerminal {}
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only libghostty instance counter: terminals created on this thread.
+    static CREATED_ON_THREAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Test-only: how many libghostty terminals were created on the calling thread so far. A
+/// current-thread test reads it before and after a scenario to count the engines it built.
+#[cfg(test)]
+pub(crate) fn instances_created_on_this_thread() -> usize {
+    CREATED_ON_THREAD.with(std::cell::Cell::get)
+}
+
 impl Drop for NativeTerminal {
     fn drop(&mut self) {
         // CRITICAL: Free cached render handles before tearing down the terminal,
@@ -169,9 +182,19 @@ impl Drop for NativeTerminal {
 }
 
 impl NativeTerminal {
+    pub(crate) fn shared_grid_snapshot(
+        &self,
+        previous: Option<&[std::sync::Arc<Vec<super::snapshot::CellSnapshot>>]>,
+    ) -> Result<super::render_pass::SharedRenderSnapshot, NativeTerminalError> {
+        let mut handles = self.render_handles.lock();
+        super::render_pass::capture_shared_render_snapshot(self.handle.as_ptr(), &mut handles, previous)
+    }
+
     /// Creates a new native virtual terminal with the specified cell dimensions.
     pub fn new(cols: u16, rows: u16) -> Result<Self, NativeTerminalError> {
         let (handle, context) = create_native_terminal(cols, rows)?;
+        #[cfg(test)]
+        CREATED_ON_THREAD.with(|created| created.set(created.get() + 1));
         let gesture = match create_selection_gesture() {
             Ok(g) => g,
             Err(e) => {
@@ -548,6 +571,19 @@ impl NativeTerminal {
     /// the same size, aligned row for row so later output lands where it does here.
     pub fn reconstruction_bytes(&self) -> Result<Vec<u8>, NativeTerminalError> {
         super::vt_format::reconstruction_bytes(self.handle)
+    }
+
+    /// Frees the caches that exist only to render this terminal: the libghostty render state and
+    /// row handles, and the decoded Kitty images. The terminal's pages, scrollback, selection and
+    /// image storage are untouched; the next snapshot rebuilds both caches from them.
+    pub fn release_render_caches(&mut self) {
+        self.render_handles.get_mut().take();
+        *self.image_cache.get_mut() = Default::default();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn holds_render_handles(&self) -> bool {
+        self.render_handles.lock().is_some()
     }
 
     /// Plain text of one grid row in screen coordinates (scrollback first).
@@ -2101,5 +2137,34 @@ mod tests {
         let snap_after_reset = terminal.render_snapshot().unwrap();
         assert_eq!(snap_after_reset.row_text(0).trim_end(), "");
         assert!(terminal.render_handles.lock().is_some());
+    }
+
+    #[test]
+    fn release_render_caches_keeps_scrollback_and_selection_and_rebuilds_on_next_snapshot() {
+        let mut terminal = NativeTerminal::new(20, 4).expect("create native terminal");
+        for line in 0..40 {
+            terminal.feed_str(&format!("line {line}\r\n")).unwrap();
+        }
+        terminal.feed_str("tail").unwrap();
+        terminal.select_line_at(3).unwrap();
+        let before = terminal.render_snapshot().unwrap();
+        let selection_before = terminal.selection_range().unwrap();
+        assert!(selection_before.is_some());
+        assert!(terminal.render_handles.lock().is_some());
+
+        terminal.release_render_caches();
+        assert!(terminal.render_handles.lock().is_none(), "render handles are freed");
+
+        assert_eq!(terminal.selection_range().unwrap(), selection_before);
+        assert!(
+            !terminal.search_grid("line 0", true).unwrap().is_empty(),
+            "the earliest scrollback line survives the release"
+        );
+        let after = terminal.render_snapshot().unwrap();
+        assert!(terminal.render_handles.lock().is_some(), "the next snapshot rebuilds the handles");
+        assert_eq!(
+            (0..after.rows as usize).map(|row| after.row_text(row)).collect::<Vec<_>>(),
+            (0..before.rows as usize).map(|row| before.row_text(row)).collect::<Vec<_>>(),
+        );
     }
 }

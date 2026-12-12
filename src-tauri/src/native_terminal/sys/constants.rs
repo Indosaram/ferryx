@@ -118,11 +118,13 @@ pub const GHOSTTY_COLOR_SCHEME_DARK: c_int = 1;
 // GhosttyRenderStateData C integer constants matching `ghostty/vt/render.h`.
 pub const GHOSTTY_RENDER_STATE_DATA_COLS: c_int = 1;
 pub const GHOSTTY_RENDER_STATE_DATA_ROWS: c_int = 2;
+pub const GHOSTTY_RENDER_STATE_DATA_DIRTY: c_int = 3;
 pub const GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR: c_int = 4;
 pub const GHOSTTY_RENDER_STATE_DATA_CURSOR: c_int = 18;
 
 // GhosttyRenderStateRowData C integer constants matching `ghostty/vt/render.h`.
 pub const GHOSTTY_RENDER_STATE_ROW_DATA_CELLS: c_int = 3;
+pub const GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY: c_int = 1;
 
 // GhosttyRenderStateRowCellsData C integer constants matching `ghostty/vt/render.h`.
 pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW: c_int = 1;

@@ -1129,7 +1129,11 @@ pub async fn cmd_native_terminal_attach<R: Runtime>(
         + std::time::Duration::from_millis(remaining_ms.unwrap_or(4_000).min(4_000));
     native_terminal_attach(app.clone(), daemon_client, state, NativeTerminalAttachParams {
         session_id: session_id.clone(), bounds, scale_factor, after_sequence, attach_tuple, deadline,
-    }).await?;
+    }).await.inspect_err(|error| {
+        // The UI only keeps the error code, so the cause of a pane that never attaches is lost
+        // unless it is logged here.
+        tracing::warn!(session_id = %session_id, code = ?error.code, message = %error.message, details = ?error.details, "native terminal attach failed");
+    })?;
     let active = receipt_state.session_attach_tuple(&session_id);
     if active != expected_tuple {
         return Err(IpcError::from(NativeTerminalError::SessionDetached(session_id)));

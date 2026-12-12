@@ -2064,16 +2064,24 @@ pub(crate) fn clean_replay(
     ranges: Vec<crate::terminal::output_hub::HistoryRange>,
     after_sequence: Option<u64>,
 ) -> Vec<crate::terminal::output_hub::HistoryRange> {
+    let start = attachment.snapshot.history_start_sequence;
+    clean_replay_history(&mut attachment.snapshot.history, start, ranges, after_sequence)
+}
+
+/// [`clean_replay`] for history read without an attachment (the grid mirror's deep-scroll parse).
+pub(crate) fn clean_replay_history(
+    history: &mut Vec<u8>,
+    history_start_sequence: Option<u64>,
+    ranges: Vec<crate::terminal::output_hub::HistoryRange>,
+    after_sequence: Option<u64>,
+) -> Vec<crate::terminal::output_hub::HistoryRange> {
     use crate::terminal::output_hub::{retained_history, HistoryRange};
 
-    let original = std::mem::take(&mut attachment.snapshot.history);
-    let cleanup = retained_history::ReplayCleanup::for_request(
-        after_sequence,
-        attachment.snapshot.history_start_sequence,
-    );
+    let original = std::mem::take(history);
+    let cleanup = retained_history::ReplayCleanup::for_request(after_sequence, history_start_sequence);
     let (cleaned, removed) = retained_history::clean_replay_bytes(&original, cleanup);
     if removed.is_empty() {
-        attachment.snapshot.history = original;
+        *history = original;
         return ranges;
     }
     // Bytes removed strictly before `offset`; the part of a run `offset` falls inside also
@@ -2091,7 +2099,7 @@ pub(crate) fn clean_replay(
             })
             .sum()
     };
-    attachment.snapshot.history = cleaned;
+    *history = cleaned;
     ranges
         .into_iter()
         .map(|range| HistoryRange {

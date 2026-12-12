@@ -2,11 +2,7 @@
 use crate::daemon::{
     session_service::SessionMetaTable, workspace_service::DaemonWorkspaceService,
 };
-use crate::{
-    native_terminal::{NativeTerminal, TerminalEngine},
-    remote::machine_protocol::RemoteTerminalTarget,
-    terminal::TerminalService,
-};
+use crate::{remote::machine_protocol::RemoteTerminalTarget, terminal::TerminalService};
 use parking_lot::RwLock;
 use std::sync::Arc;
 
@@ -18,35 +14,26 @@ pub(super) struct MetadataOwner {
 
 impl MetadataOwner {
     /// The target comes from the committed spawn, never from the gateway epoch.
+    ///
+    /// Titles come from the session's daemon screen mirror, which parses every published chunk
+    /// once for every reader; output chunks are only the wake-up that refreshes the cwd and checks
+    /// the mirror's title-changed signal. The owner parses nothing itself.
     pub(super) fn subscribe(
         self,
         target: RemoteTerminalTarget,
     ) -> Result<tokio::task::JoinHandle<()>, String> {
-        let (history, mut receiver) = self
-            .terminals
-            .output_hub()
+        let hub = self.terminals.output_hub();
+        // Subscribe before reading the title, so no title command falls between the two.
+        let (_history, mut receiver) = hub
             .subscribe(&target.session_id)
             .ok_or("SESSION_EXPIRED")?;
-        let mut engine = NativeTerminal::new(80, 24).map_err(|_| "METADATA_PARSER_UNAVAILABLE")?;
-        engine
-            .set_scrollback_limit_lines(Some(0))
-            .map_err(|_| "METADATA_PARSER_UNAVAILABLE")?;
-        engine
-            .feed(&history)
-            .map_err(|_| "METADATA_PARSER_UNAVAILABLE")?;
+        let (mut seen, initial) = hub
+            .screen_title(&target.session_id)
+            .ok_or("METADATA_PARSER_UNAVAILABLE")?;
+        // A title the mirror already holds is reported once, as the replayed history did.
+        let mut title = (seen != 0).then_some(initial);
         Ok(tokio::spawn(async move {
-            'owner: loop {
-                let title = if engine.take_title_changed() {
-                    match engine.title() {
-                        Ok(title) => Some(title),
-                        Err(error) => {
-                            tracing::warn!(%error, "Machine metadata title unavailable");
-                            break;
-                        }
-                    }
-                } else {
-                    None
-                };
+            loop {
                 let owner = Self {
                     workspaces: self.workspaces.clone(),
                     terminals: self.terminals.clone(),
@@ -63,50 +50,23 @@ impl MetadataOwner {
                     tracing::debug!(%error, "Machine metadata owner no longer available");
                     break;
                 }
-                // Feed every queued chunk in order, then refresh once for the whole batch.
-                let mut next = receiver.recv().await;
-                loop {
-                    match next {
-                        Ok(bytes) => {
-                            if let Err(error) = engine.feed(&bytes) {
-                                tracing::warn!(%error, "Machine metadata parser failed");
-                                break 'owner;
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break 'owner,
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            self.workspaces.machine_events.publish(
-                                "inventoryInvalidated",
-                                None,
-                                None,
-                                serde_json::json!({"completeness":"partial","reason":"metadataLag"}),
-                            );
-                            let Some((history, fresh)) =
-                                self.terminals.output_hub().subscribe(&target.session_id)
-                            else {
-                                break 'owner;
-                            };
-                            receiver = fresh;
-                            engine.reset();
-                            if let Err(error) = engine.feed(&history) {
-                                tracing::warn!(%error, "Machine metadata replay failed");
-                                break 'owner;
-                            }
-                            break;
-                        }
-                    }
-                    next = match receiver.try_recv() {
-                        Ok(bytes) => Ok(bytes),
-                        Err(tokio::sync::broadcast::error::TryRecvError::Lagged(skipped)) => {
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped))
-                        }
-                        // Closed is reported by the next recv(), after this batch's refresh.
-                        Err(
-                            tokio::sync::broadcast::error::TryRecvError::Empty
-                            | tokio::sync::broadcast::error::TryRecvError::Closed,
-                        ) => break,
-                    };
+                // Every queued chunk is the same wake-up; refresh once for the whole batch. A
+                // lagged receiver missed only wake-ups: the mirror saw every byte.
+                match receiver.recv().await {
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
+                // Closed is reported by the next recv(), after this batch's refresh.
+                while let Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) =
+                    receiver.try_recv()
+                {}
+                let Some((revision, current)) =
+                    self.terminals.output_hub().screen_title(&target.session_id)
+                else {
+                    break;
+                };
+                title = (revision != seen).then_some(current);
+                seen = revision;
             }
         }))
     }

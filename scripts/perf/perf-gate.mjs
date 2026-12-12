@@ -22,6 +22,10 @@
 //   (required), --compare <baseline.json>, --max-regress <pct> (5), --gates is|none (is with
 //   --compare, else none), --settle-s (10: startup settle before the child baseline and first
 //   sample), --sample-ms (1000).
+//   gui with a local-split-qa GUI: --gui-cycle-tabs (show every tab once, then split tabs 0|1 so
+//   the rest are hidden), --gui-prefill-lines L, --gui-shown-output-lines L (each hidden-to-be pane
+//   prints L lines while shown), --gui-hidden-settle-s S (75), --gui-show-check (after the window,
+//   show tab 2 again; its first and last shown lines must each be found once by the pane search).
 //
 // Per-process samplers, every --sample-ms:
 //   cpu        macOS `ps -o time=`; Linux /proc/<pid>/stat utime+stime; Windows
@@ -105,6 +109,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -174,6 +179,7 @@ import {
   validateResult,
 } from './perf-metrics.mjs';
 import { forkSummary, startChildWatch } from './child-watch.mjs';
+import { seedFirstRunState } from '../lib/qa-scenarios/frontend-server.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const EXE = process.platform === 'win32' ? '.exe' : '';
@@ -185,6 +191,13 @@ const HELPER_PROJECT_ID = 'perf-gate';
 // ---------------------------------------------------------------------------------------------
 // arguments (pure)
 // ---------------------------------------------------------------------------------------------
+
+function freeLoopbackPort() {
+  const probe = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response() });
+  const { port } = probe;
+  probe.stop(true);
+  return port;
+}
 
 /** The binary next to `--daemon-bin`, else in the cargo debug dir. Never a PATH lookup. */
 export function defaultBin(name, { daemonBin = null, env = process.env } = {}) {
@@ -199,6 +212,7 @@ export function parseGateArgs(argv, env = process.env, platform = process.platfo
     sessions: 20,
     minutes: 10,
     bytesPerTick: null,
+    gridViewers: 0,
     keeper: 'off',
     ptys: null,
     dagSubs: 0,
@@ -215,6 +229,11 @@ export function parseGateArgs(argv, env = process.env, platform = process.platfo
     sampleMs: 1000,
     samplerTimeoutMs: 3000,
     guiRestoreTimeoutS: 120,
+    guiCycleTabs: false,
+    guiHiddenSettleS: 75,
+    guiPrefillLines: 0,
+    guiShownOutputLines: 0,
+    guiShowCheck: false,
     guiServeDist: null,
     binGitSha: env.FERRYX_PERF_BIN_GIT_SHA ?? null,
     binSourceDir: env.FERRYX_PERF_BIN_SOURCE_DIR ?? null,
@@ -238,6 +257,7 @@ export function parseGateArgs(argv, env = process.env, platform = process.platfo
       case '--sessions': options.sessions = number(take(++i, flag), flag, { integer: true, min: 1 }); break;
       case '--minutes': options.minutes = number(take(++i, flag), flag); break;
       case '--bytes-per-tick': options.bytesPerTick = number(take(++i, flag), flag, { integer: true }); break;
+      case '--grid-viewers': options.gridViewers = number(take(++i, flag), flag, { integer: true }); break;
       case '--keeper': options.keeper = take(++i, flag); break;
       case '--ptys': options.ptys = number(take(++i, flag), flag, { integer: true, min: 1 }); break;
       case '--dag-subs': options.dagSubs = number(take(++i, flag), flag, { integer: true }); break;
@@ -256,6 +276,11 @@ export function parseGateArgs(argv, env = process.env, platform = process.platfo
       case '--gui-serve-dist': options.guiServeDist = path.resolve(take(++i, flag)); break;
       case '--bin-git-sha': options.binGitSha = take(++i, flag); break;
       case '--bin-source-dir': options.binSourceDir = take(++i, flag); break;
+      case '--gui-cycle-tabs': options.guiCycleTabs = true; break;
+      case '--gui-hidden-settle-s': options.guiHiddenSettleS = number(take(++i, flag), flag, { min: 0 }); break;
+      case '--gui-shown-output-lines': options.guiShownOutputLines = number(take(++i, flag), flag, { integer: true, min: 0 }); break;
+      case '--gui-show-check': options.guiShowCheck = true; break;
+      case '--gui-prefill-lines': options.guiPrefillLines = number(take(++i, flag), flag, { integer: true, min: 0 }); break;
       case '--gui-restore-timeout-s': options.guiRestoreTimeoutS = number(take(++i, flag), flag, { min: 1 }); break;
       case '--help': case '-h': options.help = true; break;
       default:
@@ -686,17 +711,43 @@ async function settleHelperPty(connection, token, target, timeoutMs = 30_000) {
   return queries;
 }
 
-/** Serves a built frontend at the debug GUI's devUrl (127.0.0.1:5173) with SPA fallback. */
+/**
+ * WKWebView keeps the devUrl origin's localStorage per user, not per HOME, so on macOS a debug GUI
+ * inherits what any earlier debug run stored there. Two of those break the scenario: a stored
+ * project list wins over the seeded session_state.json (App.tsx mergeRecoveredProjectBootstrap),
+ * and a feature tip dialog that native panes yield to hides every pane. The served index drops the
+ * stored projects (and their pre-rename keys) and turns feature tips off, as a fresh profile that
+ * never schedules a tip would behave.
+ */
+export function seedPerfGateStorage(html) {
+  const keys = ['projects', 'active-project'].flatMap((key) => ['ferryx', 'rorca', 'orca'].map((prefix) => `${prefix}.${key}`));
+  const settings = 'ferryx.settings.general';
+  const script = '<script>try{'
+    + `for(const k of ${JSON.stringify(keys)})localStorage.removeItem(k);`
+    + `let g={};try{g=JSON.parse(localStorage.getItem(${JSON.stringify(settings)})||'{}')||{}}catch(e){}`
+    + `localStorage.setItem(${JSON.stringify(settings)},JSON.stringify({...g,featureTipsEnabled:false}))`
+    + '}catch(e){}</script>';
+  const head = html.indexOf('<head>');
+  return head === -1 ? script + html : html.slice(0, head + 6) + script + html.slice(head + 6);
+}
+
+/**
+ * Serves a built frontend at the debug GUI's devUrl (127.0.0.1:5173) with SPA fallback. The index
+ * carries the dismissed first-run state, as in every native QA run: off macOS the auto-opened
+ * welcome wizard is a yielding dialog, so no restored pane would ever attach a native surface.
+ */
 function serveDist(dir) {
   const root = path.resolve(dir);
+  const index = path.join(root, 'index.html');
+  const seededIndex = seedPerfGateStorage(seedFirstRunState(readFileSync(index, 'utf8')));
   return Bun.serve({
     hostname: '127.0.0.1',
     port: 5173,
     fetch(request) {
       const pathname = decodeURIComponent(new URL(request.url).pathname);
       const file = path.resolve(root, `.${pathname}`);
-      if (isInside(file, root) && existsSync(file) && statSync(file).isFile()) return new Response(Bun.file(file));
-      return new Response(Bun.file(path.join(root, 'index.html')));
+      if (file !== index && isInside(file, root) && existsSync(file) && statSync(file).isFile()) return new Response(Bun.file(file));
+      return new Response(seededIndex, { headers: { 'content-type': 'text/html; charset=utf-8' } });
     },
   });
 }
@@ -711,7 +762,7 @@ function serveDist(dir) {
  * serializer never writes, so a re-save without it (and with every backend id) proves the GUI
  * restored this workspace.
  */
-export function guiSessionState({ workspaceId, repoRoot, backendIds, daemonEpoch, seed, now }) {
+export function guiSessionState({ workspaceId, repoRoot, backendIds, daemonEpoch, seed, now, split = false, incarnations = new Map() }) {
   const panes = backendIds.map((backendSessionId, index) => ({ localSessionId: `perf-pane-${index}`, backendSessionId }));
   const tabs = panes.map((pane, index) => ({ id: `perf-tab-${index}`, label: 'shell', sessionId: pane.localSessionId }));
   const terminalSessions = Object.fromEntries(panes.map((pane) => [pane.localSessionId, {
@@ -722,7 +773,9 @@ export function guiSessionState({ workspaceId, repoRoot, backendIds, daemonEpoch
     worktreePath: repoRoot,
     createdAt: now,
     daemonEpoch: String(daemonEpoch),
-    incarnation: null,
+    // Without the live incarnation the GUI restores the pane as "reconnecting" and never admits
+    // its native attach (sessionPersistence.ts), so no pane would ever render.
+    incarnation: incarnations.get(pane.backendSessionId) ?? null,
     processState: 'running',
   }]));
   return {
@@ -736,12 +789,88 @@ export function guiSessionState({ workspaceId, repoRoot, backendIds, daemonEpoch
         target: { kind: 'local' },
         worktrees: [{ path: repoRoot, branch: '', head: '', isMain: true, isLocked: false }],
         activeWorktreePath: repoRoot,
-        layout: { tabs, activeTabId: tabs[0]?.id ?? null, splitMode: 'none', primaryTabId: tabs[0]?.id ?? null, secondaryTabId: null },
+        layout: split && tabs.length > 1
+          // Two tabs side by side stay visible; every other tab is hidden behind them.
+          ? { tabs, activeTabId: tabs[0].id, splitMode: 'horizontal', primaryTabId: tabs[0].id, secondaryTabId: tabs[1].id }
+          : { tabs, activeTabId: tabs[0]?.id ?? null, splitMode: 'none', primaryTabId: tabs[0]?.id ?? null, secondaryTabId: null },
         terminalSessions,
         perfGateSeed: seed,
       },
     },
   };
+}
+
+/**
+ * Shows tab `index` through the QA `activate-tab` control and waits for the product's receipt
+ * that the tab's pane attached a native surface. `search` queries are answered in the receipt;
+ * `memory` adds every native terminal's memory as it stood before the tab was shown.
+ */
+export async function activateGuiTab({ dir, runId, operationId, index, sessionIds, guiEntry, search, memory = false, timeoutMs = 30_000 }) {
+  const receipts = path.join(dir, 'activate-tab.receipt.jsonl');
+  writeFileSync(path.join(dir, 'activate-tab.request.json'), JSON.stringify({
+    runId, operationId, tabId: `perf-tab-${index}`, backendSessionId: sessionIds[index], ...(search ? { search } : {}), ...(memory ? { memory } : {}),
+  }));
+  const deadline = Date.now() + timeoutMs;
+  let receipt = null;
+  while (!receipt && Date.now() < deadline) {
+    if (guiEntry.exited) throw new ProcessGoneError(`gui exited while activating tabs (${guiEntry.exitCode})`);
+    let text = '';
+    try { text = readFileSync(receipts, 'utf8'); } catch { /* not written yet */ }
+    receipt = text.split('\n').filter(Boolean).map((line) => JSON.parse(line)).find((line) => line.operationId === operationId) ?? null;
+    if (!receipt) await sleep(100);
+  }
+  if (!receipt?.attached) {
+    throw new UnverifiedError('GUI_TAB_NOT_ATTACHED', `tab perf-tab-${index} did not attach: ${JSON.stringify(receipt)}`);
+  }
+  return receipt;
+}
+
+/**
+ * Activates every seeded tab in turn and then returns to the split of tabs 0 and 1. `onShown(index)`
+ * runs while each tab that ends up hidden (all but 0 and 1) is the shown one. Returns the number of
+ * tabs shown and then hidden again.
+ */
+export async function cycleGuiTabs({ dir, runId, sessionIds, guiEntry, onShown = null, timeoutMs = 30_000 }) {
+  const order = [...sessionIds.keys(), 0, 1];
+  for (const [step, index] of order.entries()) {
+    await activateGuiTab({ dir, runId, operationId: `${runId}-activate-${step}`, index, sessionIds, guiEntry, timeoutMs });
+    if (onShown && step === index && index >= 2) await onShown(index);
+  }
+  return Math.max(0, sessionIds.length - 2);
+}
+
+/** The line `seq` prints as line `n` of a pane's shown output (see printWhileShown). */
+export function shownOutputLine(n) {
+  return `perf-gate shown line ${String(n).padStart(7, '0')} ${'y'.repeat(40)}`;
+}
+
+/**
+ * Makes one pane print `lines` numbered lines and resolves once the daemon's replay history of
+ * that pane holds the end marker, so the output went through the pane while it was the shown tab.
+ * The marker is printed by printf from a format, so the echoed command line never contains it.
+ */
+async function printWhileShown({ endpoint, pid, data, sessionId, lines, timeoutMs = 120_000 }) {
+  const marker = `PERFGATE_SHOWN_DONE_${sessionId.slice(0, 8)}`;
+  const format = shownOutputLine(0).replace(/0+ /, '%07g ');
+  const command = `seq -f '${format}' 1 ${lines}; printf 'PERFGATE_SHOWN_%s_%s\\n' DONE ${sessionId.slice(0, 8)}\r`;
+  const reply = await data.call({ type: 'write', sessionId, data: Buffer.from(command).toString('base64') });
+  if (reply?.type !== 'writeOk') throw new UnverifiedError('OUTPUT_WRITE_FAILED', `write ${sessionId}: ${JSON.stringify(reply).slice(0, 200)}`);
+  const deadline = Date.now() + timeoutMs;
+  let tail = '';
+  while (Date.now() < deadline) {
+    const reader = await connectJsonLines(endpoint, 15_000, 30_000);
+    try {
+      await handshakeWith(reader, pid);
+      const attached = await reader.call({ type: 'attach', sessionId, afterSequence: 0 });
+      if (attached?.type !== 'attachOk') throw new UnverifiedError('OUTPUT_SUBSCRIBE_FAILED', `attach ${sessionId}: ${JSON.stringify(attached).slice(0, 300)}`);
+      tail = Buffer.from(attached.history ?? '', 'base64').toString('latin1').slice(-4096);
+    } finally {
+      reader.close();
+    }
+    if (tail.includes(marker)) return;
+    await sleep(500);
+  }
+  throw new UnverifiedError('SHOWN_OUTPUT_UNSEEN', `${sessionId} did not print ${lines} lines within ${timeoutMs} ms; history ends ${JSON.stringify(tail.slice(-300))}`);
 }
 
 /** True once the GUI has re-saved the seeded workspace: marker gone, every backend id present. */
@@ -842,6 +971,7 @@ async function main(argv = process.argv.slice(2)) {
         sessions: options.sessions,
         minutes: options.minutes,
         bytesPerTick: options.bytesPerTick,
+        gridViewers: options.gridViewers,
         keeper: options.keeper,
         ptys: options.scenario === 'helper' ? options.ptys : undefined,
         dagSubs: options.scenario === 'helper' ? options.dagSubs : undefined,
@@ -859,10 +989,27 @@ async function main(argv = process.argv.slice(2)) {
   const outDir = path.resolve(options.out);
   if (isInside(outDir, root)) throw new GuardError(`--out ${outDir} is inside the temp root ${root}`);
   mkdirSync(outDir, { recursive: true });
+  // Grid viewers need the gateway on a free port: the fixed default can be held by a real
+  // Ferryx on the host. Only a local-split-qa daemon honours the override.
+  const gridPort = options.gridViewers > 0 ? freeLoopbackPort() : null;
   const childEnv = isolatedChildEnv(layout, runId, process.env, {
     FERRYX_KEEPER_OWNERSHIP: options.keeper === 'on' ? 'enabled' : 'disabled',
     FERRYX_QA_ISOLATED: '1',
+    ...(gridPort ? { FERRYX_QA_GATEWAY_PORT: String(gridPort) } : {}),
   }, 'perfgate');
+  // --gui-cycle-tabs drives the GUI through the private QA channel (local-split-qa builds only).
+  // lib.rs qa_primary_window_profile only accepts an existing `<profile>/<runId>/barriers` dir.
+  const qaBarrierDir = options.guiCycleTabs ? path.join(root, runId, 'barriers') : null;
+  if (qaBarrierDir) {
+    mkdirSync(qaBarrierDir, { recursive: true });
+    // With the channel active, every native attach also writes its QA receipts: they need the
+    // operation nonce and the profile's receipts dir, or the attach fails with IO_ERROR
+    // (qa_barrier.rs append_native_binding_persisted).
+    mkdirSync(path.join(root, runId, 'receipts'), { recursive: true });
+    childEnv.FERRYX_QA_BARRIER_DIR = qaBarrierDir;
+    childEnv.FERRYX_QA_RUN_ID = runId;
+    childEnv.FERRYX_QA_OPERATION_ID = `${runId}-gui`;
+  }
   for (const key of ['FERRYX_RUNTIME_DIR', 'FERRYX_DATA_DIR', 'FERRYX_SESSION_DIR', 'HOME', 'TMPDIR']) {
     if (!isInside(childEnv[key], root)) throw new GuardError(`${key} escaped the temp root`);
   }
@@ -879,6 +1026,7 @@ async function main(argv = process.argv.slice(2)) {
       sessions: options.sessions,
       minutes: options.minutes,
       bytesPerTick: options.bytesPerTick,
+      gridViewers: options.gridViewers,
       keeper: options.keeper,
       ptys: options.scenario === 'helper' ? options.ptys : undefined,
       dagSubs: options.scenario === 'helper' ? options.dagSubs : undefined,
@@ -1012,6 +1160,10 @@ async function main(argv = process.argv.slice(2)) {
         if (zombies.size > 0) result.notes.push(`teardown: exited but unreaped by their parent (zombie): ${[...zombies].join(', ')}`);
       }
       for (const file of readdirSync(layout.logs)) logs[file] = path.join(layout.logs, file);
+      // A GUI whose frontend was built with VITE_SWITCH_DEBUG=1 traces surface attach decisions
+      // into its TMPDIR, which is removed with the root below.
+      const switchDebugLog = path.join(layout.tmp, 'ferryx-switch-debug.jsonl');
+      if (existsSync(switchDebugLog)) logs['gui.switch-debug.jsonl'] = switchDebugLog;
       if (result.exitCode !== 0) {
         mkdirSync(path.join(outDir, 'logs'), { recursive: true });
         for (const [file, from] of Object.entries(logs)) { try { copyFileSync(from, path.join(outDir, 'logs', file)); } catch { /* best effort */ } }
@@ -1056,6 +1208,7 @@ async function main(argv = process.argv.slice(2)) {
 
   const roles = new Map();
   let sessionIds = [];
+  const sessionIncarnations = new Map();
   let data = null;
   let helper = null;
   let guiSessionFile = null;
@@ -1199,7 +1352,16 @@ async function main(argv = process.argv.slice(2)) {
       for (let index = 0; index < options.sessions; index += 1) {
         sessionIds.push(await spawnSession(data, {
           clientRequestId: `${runId}-spawn-${index}`, workspaceId: WORKSPACE_ID, cwd: layout.project, label: `${index + 1}/${options.sessions}`,
+          incarnations: sessionIncarnations,
         }));
+      }
+      if (options.guiPrefillLines > 0) {
+        // Each shell prints a numbered history first, so every pane holds real scrollback.
+        const command = `seq -f 'perf-gate prefill line %06g ${'x'.repeat(40)}' 1 ${options.guiPrefillLines}\r`;
+        for (const sessionId of sessionIds) {
+          await data.call({ type: 'write', sessionId, data: Buffer.from(command).toString('base64') });
+        }
+        result.params.guiPrefillLines = options.guiPrefillLines;
       }
       const live = liveSessionCount(await data.call({ type: 'describeLiveSessions' }), sessionIds, sessionPidProbe);
       result.params.liveSessions = live;
@@ -1214,6 +1376,54 @@ async function main(argv = process.argv.slice(2)) {
         }
       }
       roles.set('daemon', { pid: daemonEntry.child.pid, name: path.basename(daemonBin, EXE), entry: daemonEntry });
+      if (options.gridViewers > 0) {
+        if (sessionIds.length !== 1 || options.scenario !== 'busy') {
+          throw new GuardError('--grid-viewers requires busy --sessions 1');
+        }
+        const configured = await data.call({ type: 'remoteConfigure', config: { mode: 'localNetwork', port: 0, allowControl: true } });
+        if (configured.type !== 'remoteConfigureOk') {
+          throw new GuardError(`grid gateway configuration failed: ${JSON.stringify(configured)}`);
+        }
+        const status = await data.call({ type: 'remoteGetStatus' });
+        if (!status.status?.isRunning || !status.status.boundAddress?.startsWith('127.0.0.1:')) {
+          throw new GuardError('grid gateway did not bind loopback');
+        }
+        const base = `http://${status.status.boundAddress}`;
+        const selected = await data.call({ type: 'remoteSetActiveSelection', selection: { workspaceId: WORKSPACE_ID, sessionId: sessionIds[0] } });
+        if (selected.type !== 'remoteSetActiveSelectionOk') throw new GuardError('grid session selection failed');
+        const code = await data.call({ type: 'remoteCreatePairingCode', permission: 'view' });
+        const pairedResponse = await fetch(`${base}/api/v1/pair/exchange`, {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ code: code.code, deviceName: 'L24 perf phone', installationId: runId }),
+        });
+        if (!pairedResponse.ok) throw new GuardError(`grid pairing failed: ${pairedResponse.status}`);
+        const paired = await pairedResponse.json();
+        const frames = Array(options.gridViewers).fill(0);
+        result.params.gridFrames = frames;
+        for (let viewer = 0; viewer < options.gridViewers; viewer += 1) {
+          const target = `/api/v1/terminal/${encodeURIComponent(sessionIds[0])}`;
+          const ticketResponse = await fetch(`${base}/api/v1/socket-ticket`, {
+            method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${paired.token}` },
+            body: JSON.stringify({ target }),
+          });
+          if (!ticketResponse.ok) throw new GuardError(`grid ticket failed: ${ticketResponse.status}`);
+          const ticket = await ticketResponse.json();
+          const socket = new WebSocket(`${base.replace(/^http/, 'ws')}${target}?render=grid&ticket=${encodeURIComponent(ticket.ticket)}`);
+          connections.push(socket);
+          await new Promise((resolve, reject) => {
+            const timer = setTimeout(() => reject(new GuardError('grid viewer did not receive initial frame')), 10_000);
+            socket.addEventListener('error', () => { clearTimeout(timer); reject(new GuardError('grid socket failed')); }, { once: true });
+            socket.addEventListener('message', (event) => {
+              const frame = JSON.parse(event.data);
+              if (frame.type === 'grid' || frame.type === 'gridDiff') {
+                frames[viewer] += 1;
+                clearTimeout(timer);
+                resolve();
+              }
+            });
+          });
+        }
+      }
       if (options.bytesPerTick > 0) {
         // An attach turns its connection into that one session's output stream (server.rs
         // pump_session_stream), so each session gets its own subscriber, as each GUI pane does.
@@ -1230,14 +1440,15 @@ async function main(argv = process.argv.slice(2)) {
           const subscriber = await connectJsonLines(daemonEndpoint(layout, 'data', platform), 15_000, 30_000, (frame) => {
             if (frame.sessionId !== undefined && frame.sessionId !== sessionId) return;
             if (frame.type === 'output') {
-              const bytes = Buffer.from(frame.data ?? '', 'base64');
-              observed.bytes += bytes.length;
+              const bytes = frame.payload ?? Buffer.from(frame.data ?? '', 'base64');
+              observed.bytes += frame.byteLength ?? bytes.length;
               answerQueries(bytes);
             } else if (frame.type === 'replayGap' || frame.type === 'gap') observed.gaps += 1;
           });
           connections.push(subscriber);
           await handshakeWith(subscriber, daemonEntry.child.pid);
-          const attached = await subscriber.call({ type: 'attach', sessionId, afterSequence: 0 });
+          // As the GUI does: ask for binary frames; a daemon without binaryStreamV1 answers JSON.
+          const attached = await subscriber.call({ type: 'attach', sessionId, afterSequence: 0, binaryOutput: true });
           if (attached?.type !== 'attachOk') {
             throw new UnverifiedError('OUTPUT_SUBSCRIBE_FAILED', `attach ${sessionId}: ${JSON.stringify(attached).slice(0, 300)}`);
           }
@@ -1255,8 +1466,12 @@ async function main(argv = process.argv.slice(2)) {
         const seed = `PERFGATESEED${Date.now().toString(36)}`;
         const sessionFile = path.join(layout.sessions, 'session_state.json');
         guiSessionFile = sessionFile;
+        // The GUI registers the project by its canonical path (macOS /tmp is /private/tmp); a seeded
+        // worktree path that differs makes it detach every restored pane as another worktree's.
         writeFileSync(sessionFile, JSON.stringify(guiSessionState({
-          workspaceId: WORKSPACE_ID, repoRoot: layout.project, backendIds: sessionIds, daemonEpoch: connected.handshake.epoch, seed, now: Date.now(),
+          workspaceId: WORKSPACE_ID, repoRoot: realpathSync(layout.project), backendIds: sessionIds, daemonEpoch: connected.handshake.epoch, seed, now: Date.now(),
+          incarnations: sessionIncarnations,
+          split: options.guiCycleTabs,
         })));
         if (options.guiServeDist) {
           try {
@@ -1280,6 +1495,21 @@ async function main(argv = process.argv.slice(2)) {
           throw new UnverifiedError('GUI_PANES_UNVERIFIED', `the GUI did not re-save session_state.json with all ${sessionIds.length} seeded panes within ${options.guiRestoreTimeoutS} s`);
         }
         result.params.guiPanesRestored = sessionIds.length;
+        if (qaBarrierDir) {
+          // --gui-shown-output-lines: each pane that ends up hidden prints that many lines while it is
+          // the shown tab, so its row caches and textures are populated before it is hidden.
+          const onShown = options.guiShownOutputLines > 0
+            ? (index) => printWhileShown({
+              endpoint: daemonEndpoint(layout, 'data', platform), pid: daemonEntry.child.pid, data,
+              sessionId: sessionIds[index], lines: options.guiShownOutputLines,
+            })
+            : null;
+          result.params.guiShownThenHidden = await cycleGuiTabs({ dir: qaBarrierDir, runId, sessionIds, guiEntry, onShown });
+          result.params.guiShownOutputLines = options.guiShownOutputLines;
+          // Past HIDDEN_PANE_RELEASE_DELAY (60 s), so hidden panes have released before sampling.
+          await sleep(options.guiHiddenSettleS * 1000);
+          result.params.guiHiddenSettleS = options.guiHiddenSettleS;
+        }
         roles.set('gui', { pid: guiEntry.child.pid, name: path.basename(options.guiBin, EXE), entry: guiEntry });
       }
     }
@@ -1344,6 +1574,23 @@ async function main(argv = process.argv.slice(2)) {
     for (const state of roles.values()) {
       if (state.entry.exited) throw new ProcessGoneError(`${state.entry.role} exited mid-run (${state.entry.exitCode})`);
     }
+    // ---- --gui-show-check: a pane hidden through the window comes back whole -----------------
+    // Shows the first hidden tab again and asks the product's search for its first and last shown
+    // lines: both must be found once each, so the pane kept its whole scrollback while hidden.
+    if (options.guiShowCheck && qaBarrierDir && options.guiShownOutputLines > 0 && sessionIds.length > 2) {
+      const queries = [shownOutputLine(1), shownOutputLine(options.guiShownOutputLines)];
+      const receipt = await activateGuiTab({
+        dir: qaBarrierDir, runId, operationId: `${runId}-show-check`, index: 2, sessionIds,
+        guiEntry: roles.get('gui').entry, search: queries, memory: true,
+      });
+      const found = queries.map((query) => receipt.search?.find((entry) => entry.query === query)?.totalMatches ?? 0);
+      result.params.guiShowCheck = { tab: 'perf-tab-2', search: receipt.search ?? null, elapsedMs: receipt.elapsedMs };
+      // Each native terminal's memory after the window, before tab 2 is shown again.
+      result.params.guiTerminalMemory = receipt.memory ?? null;
+      if (found.some((count) => count !== 1)) {
+        throw new UnverifiedError('GUI_SHOW_CHECK_FAILED', `shown-again pane search: ${JSON.stringify(receipt.search)}`);
+      }
+    }
     // ---- the workload is still all there at the end of the window ----------------------------
     // Live processes are not enough: shells that died, PTYs that exited or panes the GUI closed
     // make the run cheaper than the workload it reports, so anything short is unverified.
@@ -1368,6 +1615,9 @@ async function main(argv = process.argv.slice(2)) {
       }
     }
     result.params.workloadAtEnd = atEnd;
+    if (options.gridViewers > 0 && !result.params.gridFrames.every((count) => count >= ticks)) {
+      throw new UnverifiedError('GRID_OUTPUT_NOT_OBSERVED', `viewer frames ${JSON.stringify(result.params.gridFrames)}, workload ticks ${ticks}`);
+    }
     const shortfall = workloadShortfall(expected, atEnd);
     if (shortfall.length > 0) {
       throw new UnverifiedError('WORKLOAD_SHRANK', `at the end of the window: ${shortfall.join(', ')}`);

@@ -594,7 +594,7 @@ async fn exercise_child(root: &Path) {
         tokio::time::timeout(Duration::from_secs(10), async {
             while !String::from_utf8_lossy(&history).contains(&expected) {
                 match events.recv().await {
-                    Ok(chunk) => history.extend(chunk),
+                    Ok(chunk) => history.extend_from_slice(&chunk.bytes),
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(e) => panic!("SSH PTY output event: {e}"),
                 }
@@ -681,7 +681,7 @@ async fn exercise_child(root: &Path) {
     tokio::time::timeout(Duration::from_secs(10), async {
         while !String::from_utf8_lossy(&wt_history).contains(&expected_wt) {
             match wt_events.recv().await {
-                Ok(chunk) => wt_history.extend(chunk),
+                Ok(chunk) => wt_history.extend_from_slice(&chunk.bytes),
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(e) => panic!("SSH PTY output event: {e}"),
             }
@@ -790,7 +790,7 @@ async fn exercise_child(root: &Path) {
     tokio::time::timeout(Duration::from_secs(10), async {
         while !String::from_utf8_lossy(&replay).contains(&expected) {
             match output.recv().await {
-                Ok(chunk) => replay.extend(chunk),
+                Ok(chunk) => replay.extend_from_slice(&chunk.bytes),
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(e) => panic!("SSH PTY output event: {e}"),
             }
@@ -876,13 +876,13 @@ fn loopback_ssh_clients(port: u16) -> Vec<String> {
 
 async fn wait_for_marker(
     history: &mut Vec<u8>,
-    events: &mut tokio::sync::broadcast::Receiver<Vec<u8>>,
+    events: &mut tokio::sync::broadcast::Receiver<crate::terminal::output_hub::OutputChunk>,
     marker: &str,
 ) {
     tokio::time::timeout(Duration::from_secs(20), async {
         while !String::from_utf8_lossy(history).contains(marker) {
             match events.recv().await {
-                Ok(chunk) => history.extend(chunk),
+                Ok(chunk) => history.extend_from_slice(&chunk.bytes),
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(e) => panic!("SSH PTY output event: {e}"),
             }

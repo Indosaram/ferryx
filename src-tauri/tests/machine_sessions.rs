@@ -20,7 +20,7 @@ async fn shell_proof(backend: &ferryx_lib::terminal::TerminalService, id: &str) 
     let proof = tokio::time::timeout(Duration::from_secs(10), async {
         let mut bytes = Vec::new();
         loop {
-            bytes.extend(output.recv().await.unwrap());
+            bytes.extend_from_slice(&output.recv().await.unwrap().bytes);
             let text = String::from_utf8_lossy(&bytes);
             if let Some((_, tail)) = text.split_once("A09_PROOF:") {
                 if let Some((proof, _)) = tail.split_once(":END") {

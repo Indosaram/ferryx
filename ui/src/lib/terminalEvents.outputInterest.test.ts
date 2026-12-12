@@ -33,8 +33,8 @@ function listeningCalls(sessionId: string) {
 describe("terminalEventBus output listener registration", () => {
   it("asks the backend for a session's bytes once, after registering the binary channel", async () => {
     const bus = new TerminalEventBus();
-    const first = bus.subscribeOutput("interest-once", () => undefined, false);
-    const second = bus.subscribeOutput("interest-once", () => undefined, false);
+    const first = bus.subscribeOutput("interest-once", () => undefined);
+    const second = bus.subscribeOutput("interest-once", () => undefined);
     await settled(bus);
 
     expect(listeningCalls("interest-once")).toEqual([["interest-once", true]]);
@@ -56,7 +56,7 @@ describe("terminalEventBus output listener registration", () => {
 
   it("sends nothing for a listener that left before its update ran", async () => {
     const bus = new TerminalEventBus();
-    const unsubscribe = bus.subscribeOutput("interest-brief", () => undefined, false);
+    const unsubscribe = bus.subscribeOutput("interest-brief", () => undefined);
     unsubscribe();
     await settled(bus);
 
@@ -65,7 +65,7 @@ describe("terminalEventBus output listener registration", () => {
 
   it("releases the backend byte stream when the session is cleared", async () => {
     const bus = new TerminalEventBus();
-    bus.subscribeOutput("interest-cleared", () => undefined, false);
+    bus.subscribeOutput("interest-cleared", () => undefined);
     await settled(bus);
     bus.clearSession("interest-cleared");
     await settled(bus);

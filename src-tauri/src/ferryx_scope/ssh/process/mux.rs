@@ -184,6 +184,8 @@ pub(crate) struct Inbound {
 }
 
 impl Inbound {
+    /// Only the in-place upgrade (Unix) asks whether a channel holds half a frame.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn is_empty(&self) -> bool {
         self.pending.is_empty()
     }

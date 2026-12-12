@@ -1124,6 +1124,7 @@ async fn remote_terminal_spawn_forwards_worktree_and_cwd_to_daemon() {
                                 pty_rows: Some(30),
                                 history_segments: vec![],
                                 remote_generation: None,
+                                binary_output: false,
                             },
                             _ => DaemonResponse::Pong,
                         };
@@ -3475,6 +3476,7 @@ async fn test_p13_attach_routes_through_descriptor_and_reinstalls_proxy() {
                                     pty_rows: Some(24),
                                     history_segments: vec![],
                                     remote_generation: None,
+                                    binary_output: false,
                                 }
                             } else {
                                 DaemonResponse::Error {
@@ -3642,6 +3644,7 @@ async fn test_p13_paired_attach_keeps_the_target_epoch_on_the_binding_and_report
                             pty_rows: Some(24),
                             history_segments: vec![],
                             remote_generation: None,
+                            binary_output: false,
                         },
                         _ => DaemonResponse::Error {
                             message: "unexpected req".into(), code: None, details: None,
@@ -4259,6 +4262,7 @@ async fn attach_against_mock_daemon(capabilities: Vec<String>) -> (bool, Option<
                                 gap: None, history: bytes::Bytes::from_static(b"h"),
                                 pty_cols: Some(80), pty_rows: Some(24), history_segments: vec![],
                                 remote_generation: None,
+                                binary_output: false,
                             }
                         }
                         _ => DaemonResponse::Error { message: "unexpected req".into(), code: None, details: None },
@@ -4272,7 +4276,7 @@ async fn attach_against_mock_daemon(capabilities: Vec<String>) -> (bool, Option<
                         let frame = crate::daemon::protocol::encode_daemon_stream_frame(&DaemonStreamMessage::Output {
                             session_id: std::borrow::Cow::Owned(session_id),
                             sequence: 2,
-                            data: std::borrow::Cow::Borrowed(&b"legacy-bytes"[..]),
+                            data: bytes::Bytes::from_static(b"legacy-bytes"),
                             metrics_read_unix_micros: None,
                         })
                         .unwrap();

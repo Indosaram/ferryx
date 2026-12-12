@@ -105,7 +105,7 @@ async fn native_session_renders_bytes_from_daemon_attachment_history_and_live_st
     tx.send(DaemonStreamMessage::Output {
         session_id: Cow::Borrowed(session_id),
         sequence: 2,
-        data: Cow::Borrowed(b"live daemon stream output\r\n"),
+        data: bytes::Bytes::from_static(b"live daemon stream output\r\n"),
         metrics_read_unix_micros: None,
     })
     .await
@@ -436,7 +436,7 @@ async fn native_terminal_host_retains_independent_geometry_and_live_content_for_
     tx_a.send(DaemonStreamMessage::Output {
         session_id: Cow::Borrowed(session_a),
         sequence: 1,
-        data: Cow::Borrowed(b"content unique to pane alpha\r\n"),
+        data: bytes::Bytes::from_static(b"content unique to pane alpha\r\n"),
         metrics_read_unix_micros: None,
     })
     .await
@@ -444,7 +444,7 @@ async fn native_terminal_host_retains_independent_geometry_and_live_content_for_
     tx_b.send(DaemonStreamMessage::Output {
         session_id: Cow::Borrowed(session_b),
         sequence: 1,
-        data: Cow::Borrowed(b"content unique to pane beta\r\n"),
+        data: bytes::Bytes::from_static(b"content unique to pane beta\r\n"),
         metrics_read_unix_micros: None,
     })
     .await
@@ -520,7 +520,7 @@ async fn native_terminal_daemon_pump_pushes_title_and_bell_and_detach_stops_even
     tx.send(DaemonStreamMessage::Output {
         session_id: Cow::Borrowed(session_id),
         sequence: 1,
-        data: Cow::Borrowed(b"\x1b]2;my-title\x07"),
+        data: bytes::Bytes::from_static(b"\x1b]2;my-title\x07"),
         metrics_read_unix_micros: None,
     })
     .await
@@ -540,7 +540,7 @@ async fn native_terminal_daemon_pump_pushes_title_and_bell_and_detach_stops_even
     tx.send(DaemonStreamMessage::Output {
         session_id: Cow::Borrowed(session_id),
         sequence: 2,
-        data: Cow::Borrowed(b"\x07"),
+        data: bytes::Bytes::from_static(b"\x07"),
         metrics_read_unix_micros: None,
     })
     .await
@@ -579,7 +579,7 @@ async fn native_terminal_daemon_pump_pushes_title_and_bell_and_detach_stops_even
         .send(DaemonStreamMessage::Output {
             session_id: Cow::Borrowed(session_id),
             sequence: 3,
-            data: Cow::Borrowed(b"\x1b]2;detached-title\x07\x07"),
+            data: bytes::Bytes::from_static(b"\x1b]2;detached-title\x07\x07"),
             metrics_read_unix_micros: None,
         })
         .await;
@@ -610,7 +610,7 @@ async fn native_terminal_daemon_pump_pushes_title_and_bell_and_detach_stops_even
         .send(DaemonStreamMessage::Output {
             session_id: Cow::Borrowed(session_id),
             sequence: 4,
-            data: Cow::Borrowed(b"\x1b]2;closed-title\x07\x07"),
+            data: bytes::Bytes::from_static(b"\x1b]2;closed-title\x07\x07"),
             metrics_read_unix_micros: None,
         })
         .await;
@@ -668,7 +668,7 @@ async fn native_terminal_daemon_pump_emits_scrollbar_only_for_scrollback_state_c
     tx.send(DaemonStreamMessage::Output {
         session_id: Cow::Borrowed(session_id),
         sequence: 1,
-        data: Cow::Borrowed(b"one short line\r\n"),
+        data: bytes::Bytes::from_static(b"one short line\r\n"),
         metrics_read_unix_micros: None,
     })
     .await
@@ -689,7 +689,7 @@ async fn native_terminal_daemon_pump_emits_scrollbar_only_for_scrollback_state_c
     tx.send(DaemonStreamMessage::Output {
         session_id: Cow::Borrowed(session_id),
         sequence: 2,
-        data: Cow::Owned(history.into_bytes()),
+        data: bytes::Bytes::from(history.into_bytes()),
         metrics_read_unix_micros: None,
     })
     .await
@@ -823,7 +823,7 @@ async fn native_terminal_reattach_preserves_retained_output_without_replaying_hi
     tx.send(DaemonStreamMessage::Output {
         session_id: Cow::Borrowed(session_id),
         sequence: 2,
-        data: Cow::Borrowed(b"background-output\r\n"),
+        data: bytes::Bytes::from_static(b"background-output\r\n"),
         metrics_read_unix_micros: None,
     })
     .await

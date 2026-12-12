@@ -155,7 +155,8 @@ pub fn create_native_terminal(
     // which prematurely prunes scrollback after only ~300-500 lines.
     // This daemon therefore never leaves the byte option at that default and never
     // leaves it unset either: an unset byte limit is what let 71 sessions reach a measured
-    // 6.6 GiB peak. `terminal::NATIVE_SCROLLBACK_CEILING_BYTES`
+    // 6.6 GiB peak. `terminal::NATIVE_SCROLLBACK_CEILING_BYTES` (the 64 MiB per-session cap,
+    // not the whole daemon budget; the 50,000-line limit below still applies beneath it)
     // supplies the cap instead, and every per-session ceiling derived from it is kept
     // strictly above the 10 KiB default so the pruning that motivated this stays gone.
     // The output hub narrows this to the session's own share of the daemon-wide

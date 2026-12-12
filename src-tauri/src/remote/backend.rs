@@ -144,6 +144,12 @@ pub trait RemoteSessionBackend: Send + Sync {
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async { Err("Generation resize unsupported".into()) })
     }
+    /// The output hub whose screen mirror holds this session, when this process owns its PTY.
+    /// Grid viewers of such a session read frames from that shared mirror instead of parsing
+    /// the stream themselves.
+    fn grid_hub(&self, _session_id: &str) -> Option<std::sync::Arc<crate::terminal::output_hub::TerminalOutputHub>> {
+        None
+    }
     fn list_sessions(&self) -> BoxFuture<'_, Vec<String>>;
     fn describe_session<'a>(
         &'a self,
@@ -225,6 +231,9 @@ impl RemoteSessionBackend for crate::daemon::session_service::DaemonSessionServi
     fn list_sessions(&self) -> BoxFuture<'_, Vec<String>> {
         RemoteSessionBackend::list_sessions(self.router())
     }
+    fn grid_hub(&self, id: &str) -> Option<std::sync::Arc<crate::terminal::output_hub::TerminalOutputHub>> {
+        self.router().grid_hub(id)
+    }
     fn describe_session<'a>(
         &'a self,
         id: &'a str,
@@ -295,6 +304,13 @@ impl RemoteSessionBackend for crate::daemon::session_service::DaemonSessionServi
 }
 
 impl RemoteSessionBackend for TerminalService {
+    fn grid_hub(&self, session_id: &str) -> Option<std::sync::Arc<crate::terminal::output_hub::TerminalOutputHub>> {
+        let hub = self.output_hub();
+        (hub.has_session(session_id)
+            && !self.remote().contains(session_id)
+            && !crate::terminal::paired_runtime::Runtime::owns(session_id))
+        .then(|| std::sync::Arc::clone(hub))
+    }
     fn acknowledge_agent_outcome<'a>(
         &'a self,
         session_id: &'a str,

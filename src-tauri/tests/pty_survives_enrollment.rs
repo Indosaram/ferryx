@@ -49,7 +49,7 @@ fn read_link(mail_dir: &std::path::Path) -> String {
 }
 
 async fn read_until(
-    rx: &mut tokio::sync::broadcast::Receiver<Vec<u8>>,
+    rx: &mut tokio::sync::broadcast::Receiver<ferryx_lib::terminal::output_hub::OutputChunk>,
     seen: &mut Vec<u8>,
     needle: &str,
     budget: Duration,
@@ -62,7 +62,7 @@ async fn read_until(
         let remaining = deadline.saturating_duration_since(Instant::now());
         match tokio::time::timeout(remaining, rx.recv()).await {
             Ok(Ok(chunk)) => {
-                seen.extend_from_slice(&chunk);
+                seen.extend_from_slice(&chunk.bytes);
                 if String::from_utf8_lossy(seen).contains(needle) {
                     return true;
                 }

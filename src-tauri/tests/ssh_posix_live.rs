@@ -31,7 +31,7 @@ async fn posix_environment_directory_and_real_pty() {
     service.write_input(&id, b"printf '\\106\\130\\121\\101'; pwd -P\n").unwrap();
     let observed = tokio::time::timeout(Duration::from_secs(10), async {
         while !String::from_utf8_lossy(&history).contains(&expected) {
-            history.extend(events.recv().await.unwrap());
+            history.extend_from_slice(&events.recv().await.unwrap().bytes);
         }
     }).await;
     service.close_session(&id).await.unwrap();

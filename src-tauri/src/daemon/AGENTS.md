@@ -1,6 +1,6 @@
 # src-tauri/src/daemon
 
-<!-- Score: 12 | Domain: Background PTY daemon, UDS protocol v5, launchd helper -->
+<!-- Score: 12 | Domain: Background PTY daemon, UDS protocol v6, launchd helper -->
 
 ## OVERVIEW
 Standalone background daemon managing persistent terminal PTY processes, session metadata, and Unix domain socket IPC.
@@ -10,7 +10,10 @@ Standalone background daemon managing persistent terminal PTY processes, session
 |---|---|---|
 | UDS client & reconnect logic | `client.rs` | Connection retry classification, streaming channels, request proxy |
 | UDS server & concurrency | `server.rs` | Socket listener, `flock` lockfile, UID validation, session registry |
-| Wire protocol serialization | `protocol.rs` | Wire schemas v5 (`DaemonRequest`/`Response`), Base64 stream encoding |
+| Wire protocol serialization | `protocol.rs` | Wire schemas v6 (`DaemonRequest`/`Response`), capability names, JSON-line and binary stream frame codecs |
+| Keeper-owned sessions (Unix; keeper launched on macOS) | `keeper_session.rs`, `keeper_client.rs` | Durable per-session owner, checkpoints, the `KeeperPump` (direct `fd-handoff-v1` reads or `REPLAY` paging) |
+| Agent state from the screen | `agent_observer.rs` | One task per live PTY; reads the hub's `ScreenMirror` (`visible_screen_text`), parses nothing itself |
+| Title / cwd metadata events | `session_metadata_events.rs` | Titles come from the mirror's title signal (`screen_title`); output chunks only wake it |
 | macOS launchd ownership | `launchd.rs` | One job per runtime generation, `com.ferryx.daemon.<generation key>`, running the staged runtime; `RunAtLoad` only for the newest |
 | Module entry & exports | `mod.rs` | Public re-exports of client, server, protocol, and launchd |
 
@@ -27,15 +30,28 @@ Standalone background daemon managing persistent terminal PTY processes, session
   `RunAtLoad` false and `KeepAlive` false by plist rewrite only, because
   `KeepAlive { SuccessfulExit }` implies `RunAtLoad`; an older plist is deleted only when
   `launchctl print` shows no pid. `unload` exists only in the explicit user uninstall.
-- **Socket Security & Isolation**: Sockets reside in `/tmp/rorca-{uid}/daemon.sock` (mode 0700); verifies UID ownership, strictly forbids symlinks, and locks `daemon.lock` via `flock`.
-- **Protocol Versioning**: Current protocol is `DAEMON_PROTOCOL_VERSION = 5`. Raw byte payloads are Base64 framed.
+- **Socket Security & Isolation**: Sockets reside in `/tmp/ferryx-{uid}/daemon.sock` (`-dev` suffix for debug builds; the pre-rename `/tmp/rorca-{uid}/daemon.sock` is also served for one release, see the root `AGENTS.md`); verifies UID ownership, strictly forbids symlinks, and locks `daemon.lock` via `flock`.
+- **Protocol Versioning**: Current protocol is `DAEMON_PROTOCOL_VERSION = 6` (the `qa-protocol-bump` / `qa-protocol-next` QA features build 7; keep the default arm first, QA scripts read it with a regex). New behaviour is negotiated by capability (`GetCapabilities`), not by a version bump.
+- **Attach Stream Framing**: a stream is newline-delimited JSON with base64 output `data` unless the client sent `Attach { binaryOutput: true }` and `AttachOk` echoed `binaryOutput: true` (`binaryStreamV1`). Then every message is a binary frame with a 20-byte header (kind, flags, sequence, payload length, little endian), an optional read timestamp, and the payload: raw output bytes, or the JSON object for control messages. The acknowledgement, not the advertisement, switches the framing, so a legacy peer or an older daemon stays on JSON. Clients always ask; never assume binary without the ack.
+- **One Parser Per Session**: the output hub's `ScreenMirror` is the daemon's only VT parser for a session. Full attaches, `SubscribeGrid` (`gridFramesV1`, local owner socket only), titles and the agent observer read it. Do not add another private terminal engine for a session.
 - **Retry-Safety Classification**: Idempotent reads/spawns/handshakes are retry-safe; mutating commands (`write`, `resize`, `signal`, `close`, `saveSession`) are NEVER retried if the connection drops post-send.
 
 ## ANTI-PATTERNS
 - **DO NOT Auto-Respawn Missing Sessions**: On cold restore or epoch mismatch, missing backend sessions must be marked exited rather than spawning unexpected replacement shells.
 - **DO NOT Treat Query Failures as Empty Lists**: Connection errors during session polling must bubble up; do not collapse failures to `[]` which destroys live session tracking.
-- **NEVER Skip Socket Path & UID Validation**: Socket operations must reject paths outside `/tmp/rorca-{uid}/` or owned by different UIDs.
+- **NEVER Skip Socket Path & UID Validation**: Socket operations must reject paths outside the daemon runtime dir (`/tmp/ferryx-{uid}/`, or the legacy `/tmp/rorca-{uid}/`) or owned by different UIDs.
 - **NEVER Forcibly Kill or Restart Daemon on App Replacement**: When deploying release bundles, replacing `/Applications/Ferryx.app`, or relaunching the GUI, never terminate `ferryx --daemon` unless strictly required (e.g. breaking daemon protocol mismatch). Daemon death drops PTY master file descriptors in the kernel and immediately terminates all running terminal processes and agent tasks.
+
+## KEEPER DATA PATH
+- A keeper-owned session's bytes reach the hub through `KeeperPump`. With `fd-handoff-v1` it sends
+  `ACQUIRE_PTY` and reads the duplicated master itself, appending every read to the keeper's
+  shared-memory `RawLog` before forwarding it. Without the capability (an older keeper, a handover
+  in progress, a refused acquire) it pages the same log with fenced `REPLAY`s. A gap from either
+  path resets the receiver's parser before any later byte.
+- One keeper connection carries every acquire, and its lifetime is the claim: if the daemon dies,
+  the keeper sees EOF and takes every PTY back. A handover releases them first (`RELEASE_PTY`).
+- Checkpoints are produced here (the daemon parses; the keeper never does): one per 2 MiB of
+  session output or 60 s, whichever comes first (`CheckpointCadence`).
 
 ## CONTROL CHANNEL (control-v1)
 - `daemon/control.rs` is FROZEN: schema v1 is additive-only forever (new optional fields and new ops only; never remove, rename or retype). `src-tauri/tests/fixtures/control-v1.json` pins it.

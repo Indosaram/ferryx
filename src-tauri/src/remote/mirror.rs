@@ -13,6 +13,178 @@ use std::time::{Duration, Instant};
 const REMOTE_CELL_WIDTH_PX: u32 = 8;
 const REMOTE_CELL_HEIGHT_PX: u32 = 16;
 
+pub struct GridSubscriber {
+    cols: u16,
+    rows: u16,
+    back: usize,
+    epoch: Option<u64>,
+    baseline: Vec<Vec<RemoteGridRun>>,
+    source_rows: Vec<std::sync::Arc<Vec<CellSnapshot>>>,
+    shown: Option<(u16, u16, RemoteGridCursor)>,
+}
+
+pub struct SharedGridMirror {
+    hub: std::sync::Arc<crate::terminal::output_hub::TerminalOutputHub>,
+    session_id: String,
+    subscriber: GridSubscriber,
+}
+
+impl SharedGridMirror {
+    pub fn new(hub: std::sync::Arc<crate::terminal::output_hub::TerminalOutputHub>, session_id: String, cols: u16, rows: u16) -> Self {
+        Self { hub, session_id, subscriber: GridSubscriber::new(cols, rows) }
+    }
+
+    /// The frame for new session output. A viewer scrolled into history keeps the rows it is
+    /// reading, as a per-viewer parser's pinned viewport did, so output costs it no re-read.
+    pub fn frame(&mut self) -> Result<RemoteGridFrame, String> {
+        if let Some(held) = self.subscriber.held_frame() {
+            return Ok(held);
+        }
+        self.hub.grid_frame(&self.session_id, &mut self.subscriber)
+    }
+
+    pub fn full_frame(&mut self) -> Result<RemoteGridFrame, String> {
+        self.subscriber.invalidate();
+        self.frame()
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16) -> Result<RemoteGridFrame, String> {
+        self.subscriber.resize(cols, rows);
+        self.frame()
+    }
+
+    pub fn scroll(&mut self, rows: i16) -> Result<RemoteGridFrame, String> {
+        self.subscriber.scroll(rows);
+        self.frame()
+    }
+}
+
+/// A grid socket's frame source: the session's shared daemon mirror when the backend owns the
+/// session's output hub, else a private parser fed from the attachment stream (SSH workspaces,
+/// paired and legacy peers), exactly as every viewer was served before the shared mirror.
+pub enum GridSource {
+    Shared(SharedGridMirror),
+    Private(RemoteTerminalMirror),
+}
+
+impl GridSource {
+    pub fn is_shared(&self) -> bool {
+        matches!(self, Self::Shared(_))
+    }
+
+    pub fn full_frame(&mut self) -> Result<RemoteGridFrame, String> {
+        match self {
+            Self::Shared(mirror) => mirror.full_frame(),
+            Self::Private(mirror) => mirror.full_frame().map_err(|e| e.to_string()),
+        }
+    }
+
+    /// New session output. The shared mirror already ingested it in the hub, so only a private
+    /// parser consumes the bytes.
+    pub fn output(&mut self, bytes: &[u8]) -> Result<RemoteGridFrame, String> {
+        match self {
+            Self::Shared(mirror) => mirror.frame(),
+            Self::Private(mirror) => mirror.feed(bytes).map_err(|e| e.to_string()),
+        }
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16) -> Result<RemoteGridFrame, String> {
+        match self {
+            Self::Shared(mirror) => mirror.resize(cols, rows),
+            Self::Private(mirror) => mirror.resize(cols, rows).map_err(|e| e.to_string()),
+        }
+    }
+
+    pub fn scroll(&mut self, rows: i16) -> Result<RemoteGridFrame, String> {
+        match self {
+            Self::Shared(mirror) => mirror.scroll(rows),
+            Self::Private(mirror) => mirror.scroll(rows).map_err(|e| e.to_string()),
+        }
+    }
+}
+
+impl GridSubscriber {
+    pub fn new(cols: u16, rows: u16) -> Self {
+        Self { cols: cols.clamp(1, 512), rows: rows.clamp(1, 256), back: 0,
+            epoch: None, baseline: Vec::new(), source_rows: Vec::new(), shown: None }
+    }
+
+    fn held_frame(&self) -> Option<RemoteGridFrame> {
+        if self.back == 0 || self.epoch.is_none() {
+            return None;
+        }
+        let (cols, rows, cursor) = self.shown.clone()?;
+        Some(RemoteGridFrame::GridDiff { cols, rows, cursor, lines: Vec::new() })
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        self.cols = cols.clamp(1, 512);
+        self.rows = rows.clamp(1, 256);
+        self.invalidate();
+    }
+
+    pub fn scroll(&mut self, rows: i16) {
+        if rows < 0 {
+            self.back = self.back.saturating_add(usize::from(rows.unsigned_abs()));
+        } else {
+            self.back = self.back.saturating_sub(usize::from(rows.unsigned_abs()));
+        }
+        self.invalidate();
+    }
+
+    pub fn invalidate(&mut self) { self.epoch = None; }
+
+    pub fn scrollback(&self) -> usize { self.back }
+
+    pub fn frame(&mut self, frame: crate::terminal::screen_mirror::MirrorFrame) -> RemoteGridFrame {
+        let cols = self.cols.min(frame.cols);
+        let rows = self.rows.min(frame.rows);
+        let mut current: Vec<_> = frame.lines.iter().take(usize::from(rows)).enumerate().map(|(index, cells)| {
+            if self.epoch == Some(frame.epoch)
+                && self.source_rows.get(index).is_some_and(|old| std::sync::Arc::ptr_eq(old, cells))
+            {
+                if let Some(runs) = self.baseline.get(index) { return runs.clone(); }
+            }
+            build_runs(&cells[..usize::from(cols).min(cells.len())])
+        }).collect();
+        // A gap seam (possibly wrapped over several rows) only starts on a row whose first
+        // visible character is its opening bracket, so other rows cost one cell scan.
+        let seam: String = crate::terminal::screen_mirror::GAP_SEAM_TEXT.split_whitespace().collect();
+        for (start, row) in frame.lines.iter().enumerate() {
+            let opens = row.iter().map(|cell| cell.text.trim()).find(|text| !text.is_empty())
+                .is_some_and(|text| text.starts_with('['));
+            if !opens { continue; }
+            let mut joined = String::new();
+            for (end, cells) in frame.lines.iter().enumerate().skip(start) {
+                for cell in cells.iter() { joined.extend(cell.text.split_whitespace()); }
+                if joined.is_empty() || !seam.starts_with(&joined) { break; }
+                if joined == seam {
+                    for runs in current.iter_mut().take(end + 1).skip(start) { runs.clear(); }
+                    break;
+                }
+            }
+        }
+        let full = self.epoch != Some(frame.epoch) || self.baseline.len() != current.len();
+        let lines = current.iter().enumerate()
+            .filter(|(index, runs)| full || self.baseline.get(*index) != Some(*runs))
+            .map(|(index, runs)| RemoteGridLine {
+                index: u16::try_from(index).expect("viewport rows are bounded by u16"),
+                runs: runs.clone(),
+            })
+            .collect();
+        let mut cursor = map_cursor(frame.cursor);
+        cursor.visible &= cursor.x < cols && cursor.y < rows;
+        cursor.x = cursor.x.min(cols - 1);
+        cursor.y = cursor.y.min(rows - 1);
+        self.baseline = current;
+        self.source_rows = frame.lines;
+        self.epoch = Some(frame.epoch);
+        self.shown = Some((cols, rows, cursor.clone()));
+        if full { RemoteGridFrame::Grid { cols, rows, cursor, lines } }
+        else { RemoteGridFrame::GridDiff { cols, rows, cursor, lines } }
+    }
+}
+
 pub struct RemoteTerminalMirror {
     engine: NativeTerminal,
     last_cols: Option<u16>,
@@ -1204,6 +1376,96 @@ pub mod headless {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_grid_matches_old_frames_for_terminal_streams() {
+        let fixtures: &[(&str, &[u8])] = &[
+            ("shell", b"$ echo hello\r\nhello\r\n$ "),
+            ("vim", b"\x1b[?1049h\x1b[2J\x1b[Hfile.rs\r\n~\r\n~\x1b[1;3H"),
+            ("htop", b"\x1b[?1049h\x1b[H\x1b[32mCPU 15%\x1b[0m\r\nMEM 128M"),
+            ("wide-emoji", "한국 東京 🦀 e\u{301}\r\n".as_bytes()),
+            ("osc", b"\x1b]2;title\x07\x1b]7501;{\"state\":\"working\"}\x07ok"),
+        ];
+        for (name, bytes) in fixtures {
+            let hub = crate::terminal::output_hub::TerminalOutputHub::new(1024 * 1024);
+            let _rx = hub.register_session(name);
+            hub.record_initial_size(name, 80, 24);
+            let mut old = RemoteTerminalMirror::new(80, 24).unwrap();
+            let mut subscriber = GridSubscriber::new(80, 24);
+            assert_eq!(hub.grid_frame(name, &mut subscriber).unwrap(), old.full_frame().unwrap());
+            for part in bytes.chunks(7) {
+                hub.publish(name, part.to_vec()).unwrap();
+                assert_eq!(serde_json::to_value(hub.grid_frame(name, &mut subscriber).unwrap()).unwrap(), serde_json::to_value(old.feed(part).unwrap()).unwrap(), "{name}");
+            }
+            hub.record_resize(name, 60, 12).unwrap();
+            subscriber.resize(60, 12);
+            assert_eq!(hub.grid_frame(name, &mut subscriber).unwrap(), old.resize(60, 12).unwrap(), "resize {name}");
+            let tail = b"\x1b[?1049l\r\nafter resize\x1b[31mred\x1b[0m";
+            hub.publish(name, tail.to_vec()).unwrap();
+            assert_eq!(serde_json::to_value(hub.grid_frame(name, &mut subscriber).unwrap()).unwrap(), serde_json::to_value(old.feed(tail).unwrap()).unwrap(), "post-resize {name}");
+        }
+    }
+
+    #[test]
+    fn shared_grid_scrollback_beyond_mirror_depth_and_subscribers_are_independent() {
+        let hub = crate::terminal::output_hub::TerminalOutputHub::new(4 * 1024 * 1024);
+        let _rx = hub.register_session("deep");
+        hub.record_initial_size("deep", 80, 24);
+        for block in 0..60 {
+            let input: String = (block * 100..block * 100 + 100).map(|row| format!("row {row:05}\r\n")).collect();
+            hub.publish("deep", input.into_bytes()).unwrap();
+        }
+        // The old path: a per-viewer parser fed the replay a fresh attach hands out.
+        let attach = hub.subscribe_with_sequence("deep", None).unwrap();
+        let mut old = RemoteTerminalMirror::new(80, 24).unwrap();
+        old.feed_segments(&attach.snapshot.history_segments).unwrap();
+        let mut live = GridSubscriber::new(80, 24);
+        let before = hub.grid_frame("deep", &mut live).unwrap();
+        let mut scrolled = GridSubscriber::new(80, 24);
+        scrolled.scroll(-5000);
+        let deep = hub.grid_frame("deep", &mut scrolled).unwrap();
+        assert_eq!(deep, old.scroll(-5000).unwrap());
+        let RemoteGridFrame::Grid { lines, .. } = &deep else { panic!("full scroll frame") };
+        println!("L24_DEEP_SCROLL back=5000 top_row={:?} rows={}", lines[0].runs.first().map(|run| run.text.as_str()), lines.len());
+        assert!(lines[0].runs[0].text.starts_with("row 0"));
+        live.invalidate();
+        assert_eq!(before, hub.grid_frame("deep", &mut live).unwrap());
+        let mut small = GridSubscriber::new(10, 2);
+        assert!(matches!(hub.grid_frame("deep", &mut small).unwrap(), RemoteGridFrame::Grid { cols:10, rows:2, .. }));
+        let mut clamped = GridSubscriber::new(0, u16::MAX);
+        assert!(matches!(hub.grid_frame("deep", &mut clamped).unwrap(), RemoteGridFrame::Grid { cols:1, rows:24, .. }));
+        let mut shared = SharedGridMirror::new(std::sync::Arc::new(hub), "deep".into(), 80, 24);
+        shared.scroll(-5000).unwrap();
+        let mut scrolled_old = RemoteTerminalMirror::new(80, 24).unwrap();
+        scrolled_old.feed_segments(&attach.snapshot.history_segments).unwrap();
+        scrolled_old.scroll(-5000).unwrap();
+        shared.hub.publish("deep", b"live output while scrolled\r\n".to_vec()).unwrap();
+        assert_eq!(
+            serde_json::to_value(shared.frame().unwrap()).unwrap(),
+            serde_json::to_value(scrolled_old.feed(b"live output while scrolled\r\n").unwrap()).unwrap(),
+            "a scrolled viewer keeps its rows while output arrives",
+        );
+        let hub = std::sync::Arc::clone(&shared.hub);
+        hub.publish_gap("deep").unwrap();
+        assert!(matches!(hub.grid_frame("deep", &mut live).unwrap(), RemoteGridFrame::Grid { .. }));
+    }
+
+    #[test]
+    fn shared_grid_filters_wrapped_gap_seams() {
+        let hub = crate::terminal::output_hub::TerminalOutputHub::new(1024 * 1024);
+        let _rx = hub.register_session("seam");
+        hub.record_initial_size("seam", 8, 24);
+        hub.publish("seam", b"before\r\n".to_vec()).unwrap();
+        hub.publish_gap("seam").unwrap();
+        hub.publish("seam", b"after".to_vec()).unwrap();
+        let mut subscriber = GridSubscriber::new(8, 24);
+        let frame = hub.grid_frame("seam", &mut subscriber).unwrap();
+        let RemoteGridFrame::Grid { lines, .. } = frame else { panic!("initial grid") };
+        let text: String = lines.iter().flat_map(|line| line.runs.iter()).map(|run| run.text.as_str()).collect();
+        assert!(text.contains("after"));
+        assert!(!text.contains("output"));
+        assert!(!text.contains("unavaila"));
+    }
 
     #[test]
     fn idle_compression_runs_only_after_activity_and_keeps_frames_intact() {

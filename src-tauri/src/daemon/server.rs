@@ -75,7 +75,12 @@ impl Target {
 /// These base capabilities are shared by the handshake and capability query.
 /// Other capabilities retain their existing feature/target gates at their sites.
 pub(crate) fn capability_vector(is_local_transport: bool, target: Target) -> Vec<&'static str> {
-    let mut capabilities = vec!["machinePairingV1", "sshPasswordV1", "dagStreamingV1"];
+    let mut capabilities = vec![
+        "machinePairingV1",
+        "sshPasswordV1",
+        "dagStreamingV1",
+        super::protocol::BINARY_STREAM_CAPABILITY,
+    ];
     if is_local_transport && matches!(target, Target::Unix) {
         capabilities.push(super::protocol::SSH_TUNNEL_CAPABILITY);
     }
@@ -4319,6 +4324,7 @@ fn request_session_id(request: &DaemonRequest) -> Option<&str> {
         | DaemonRequest::Resume { session_id, .. }
         | DaemonRequest::DescribeSession { session_id }
         | DaemonRequest::Attach { session_id, .. }
+        | DaemonRequest::SubscribeGrid { session_id, .. }
         | DaemonRequest::RemoteWrite { session_id, .. }
         | DaemonRequest::RemoteResize { session_id, .. } => Some(session_id.as_str()),
         _ => None,
@@ -4425,6 +4431,13 @@ pub(crate) struct SequencedStream {
     pub(crate) hub: Arc<TerminalOutputHub>,
 }
 
+/// What one attach stream asked for: no output frames, and binary instead of JSON framing.
+#[derive(Clone, Copy)]
+struct StreamMode {
+    control_only: bool,
+    binary_output: bool,
+}
+
 /// What `pump_sequenced_stream_inner` streams besides the session output itself.
 struct StreamOptions {
     /// Carried by the exit frame; captured before streaming because the PTY leaves the registry
@@ -4435,6 +4448,68 @@ struct StreamOptions {
     /// Stream every non-output frame (status, agent state, gaps, exit) and drop output chunks and
     /// lag replays, so a subscriber that renders the bytes elsewhere costs no output encoding.
     control_only: bool,
+    /// Write binary frames instead of JSON lines; set only for an attach whose `AttachOk` said so.
+    binary_output: bool,
+    /// Screen readings for a pane that renders the stream (see [`ScreenReadings`]).
+    screen: Option<ScreenReadings>,
+}
+
+/// The daemon's agent screen detection for one attach stream that renders the session.
+///
+/// The GUI runs no detection of its own: every reading the agent observer publishes for the
+/// session (debounced output, its quiet timer, heartbeats) wakes this stream, which reads the
+/// verdict from the daemon's screen mirror and sends it as an `AgentScreen` frame. The pane drops
+/// repeats and any reading while the agent reports its own state, as it did for its own detection.
+struct ScreenReadings {
+    readings: broadcast::Receiver<crate::agent_control::events::AgentObservation>,
+    /// The last detected activity, the detector's hysteresis input.
+    last: Option<crate::agent_detect::AgentActivity>,
+}
+
+impl ScreenReadings {
+    fn new(readings: broadcast::Receiver<crate::agent_control::events::AgentObservation>) -> Self {
+        Self { readings, last: None }
+    }
+
+    fn detect(&self, hub: &TerminalOutputHub, session_id: &str) -> Option<crate::agent_detect::Detection> {
+        let screen = hub.visible_screen_text(session_id)?;
+        let input = crate::agent_detect::ScreenInput {
+            rows: screen.text.lines().map(str::to_string).collect(),
+            title: screen.title,
+        };
+        crate::agent_detect::default_engine().detect(&input, self.last)
+    }
+
+    /// The screen's activity and agent now, or `None` when no agent rule matches the screen.
+    fn reading<'s>(&mut self, hub: &TerminalOutputHub, session_id: &'s str) -> Option<DaemonStreamMessage<'s>> {
+        let found = self.detect(hub, session_id)?;
+        self.last = Some(found.state);
+        Some(DaemonStreamMessage::AgentScreen {
+            session_id: Cow::Borrowed(session_id),
+            state: Some(Cow::Borrowed(found.state.as_str())),
+            agent: Some(Cow::Owned(found.manifest_id)),
+            rule_id: Some(Cow::Owned(found.rule_id)),
+        })
+    }
+
+    /// The agent the screen names, sent ahead of a report whose own agent is an engine or absent,
+    /// so the pane resolves the identity from the screen as of this report.
+    fn identity<'s>(
+        &self,
+        hub: &TerminalOutputHub,
+        session_id: &'s str,
+        reported_agent: Option<&str>,
+    ) -> Option<DaemonStreamMessage<'s>> {
+        if !reported_agent.is_none_or(crate::agent_detect::is_engine_owned_identity) {
+            return None;
+        }
+        Some(DaemonStreamMessage::AgentScreen {
+            session_id: Cow::Borrowed(session_id),
+            state: None,
+            agent: self.detect(hub, session_id).map(|found| Cow::Owned(found.manifest_id)),
+            rule_id: None,
+        })
+    }
 }
 
 /// Live local attach streams per session, split by whether they carry output. `DescribeSession`
@@ -4503,7 +4578,7 @@ impl StreamStatusSource {
         }
     }
 
-    fn write_current_frame(&mut self, session_id: &str, buf: &mut Vec<u8>) -> bool {
+    fn write_current_frame(&mut self, session_id: &str, binary: bool, buf: &mut Vec<u8>) -> bool {
         buf.clear();
         match self {
             Self::Paired {
@@ -4556,7 +4631,7 @@ impl StreamStatusSource {
                         "daemonEpoch": outcome.daemon_epoch,
                     })),
                 };
-                if serde_json::to_writer(&mut *buf, &status).is_err() {
+                if crate::daemon::protocol::encode_daemon_stream_message(&status, binary, buf).is_err() {
                     return false;
                 }
             }
@@ -4570,12 +4645,11 @@ impl StreamStatusSource {
                     replay_gap: details.replay_gap,
                     descriptor: Some(serde_json::json!(details.descriptor)),
                 };
-                if serde_json::to_writer(&mut *buf, &status).is_err() {
+                if crate::daemon::protocol::encode_daemon_stream_message(&status, binary, buf).is_err() {
                     return false;
                 }
             }
         }
-        buf.push(b'\n');
         true
     }
 }
@@ -8198,6 +8272,7 @@ impl DaemonServer {
                             | Ok(DaemonRequest::PairedExecAttach { .. })
                             | Ok(DaemonRequest::PairedTcpForwardAttach { .. })
                             | Ok(DaemonRequest::SubscribeMail)
+                            | Ok(DaemonRequest::SubscribeGrid { .. })
                             // The handover exchange itself never holds a guard: the commit waits
                             // for every guarded request to finish, so CommitHandover holding one
                             // would wait on itself.
@@ -9270,6 +9345,7 @@ impl DaemonServer {
                     session_id,
                     after_sequence,
                     control_only,
+                    binary_output,
                 }) => {
                     // Correct a retained identity the pane's process contradicts before the
                     // subscriber's snapshot is taken, so a reloaded `mhc` pane is labelled correctly
@@ -9358,6 +9434,7 @@ impl DaemonServer {
                                     pty_rows,
                                     history_segments,
                                     remote_generation,
+                                    binary_output,
                                 };
                                 // Counted before the answer is written, so a client that has its attach
                                 // answer already sees this stream in `DescribeSession`.
@@ -9385,7 +9462,7 @@ impl DaemonServer {
                                     Some(agent_subscription),
                                     Some(&mut reader),
                                     exit_status,
-                                    control_only,
+                                    StreamMode { control_only, binary_output },
                                 )
                                 .await;
                                 return;
@@ -9878,6 +9955,7 @@ impl DaemonServer {
                     capabilities.push(crate::hub_runtime::SUPERVISOR_READ_CAPABILITY.into());
                     if is_local {
                         capabilities.push(super::mail_service::MAIL_CAPABILITY.into());
+                        capabilities.push(super::protocol::GRID_FRAMES_CAPABILITY.into());
                     }
                     capabilities.push(crate::daemon::protocol::LANE_LIFECYCLE_CAPABILITY.into());
                     capabilities.push(crate::hub_runtime::SUPERVISOR_CONVERSE_CAPABILITY.into());
@@ -10853,6 +10931,50 @@ impl DaemonServer {
                             code: Some(error.code.to_string()),
                             details: error.details,
                         },
+                    }
+                }
+                Ok(DaemonRequest::SubscribeGrid { session_id, cols, rows }) => {
+                    if !is_local {
+                        daemon_error("Grid subscription requires local owner socket")
+                    } else {
+                        let hub = self.terminal_service.output_hub();
+                        let Some(mut output) = hub.subscribe_grid_updates(&session_id) else {
+                            if let Ok(mut json) = serde_json::to_vec(&daemon_error("Session not found")) {
+                                json.push(b'\n');
+                                let _ = write_half.write_all(&json).await;
+                                let _ = write_half.flush().await;
+                            }
+                            return;
+                        };
+                        let mut subscriber = crate::remote::mirror::GridSubscriber::new(cols, rows);
+                        let Ok(mut ok) = serde_json::to_vec(&DaemonResponse::SubscribeGridOk) else { return; };
+                        ok.push(b'\n');
+                        if write_half.write_all(&ok).await.is_err() { return; }
+                        let mut control = String::new();
+                        loop {
+                            let frame = match hub.grid_frame(&session_id, &mut subscriber) {
+                                Ok(frame) => frame,
+                                Err(_) => return,
+                            };
+                            let Ok(mut json) = serde_json::to_vec(&frame) else { return; };
+                            json.push(b'\n');
+                            if write_half.write_all(&json).await.is_err() || write_half.flush().await.is_err() { return; }
+                            control.clear();
+                            tokio::select! {
+                                read = reader.read_line(&mut control) => {
+                                    if !matches!(read, Ok(n) if n > 0) { return; }
+                                    let Ok(size) = serde_json::from_str::<super::protocol::GridResize>(&control) else { return; };
+                                    subscriber.resize(size.cols, size.rows);
+                                }
+                                chunk = output.recv() => {
+                                    match chunk {
+                                        Ok(_) => {},
+                                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => subscriber.invalidate(),
+                                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 Ok(DaemonRequest::SubscribeMail) => {
@@ -12104,7 +12226,7 @@ impl DaemonServer {
         agent_rx: Option<AgentStateSubscription>,
         client_reader: Option<R>,
         exit_status: Option<crate::terminal::output_hub::ExitStatusSlot>,
-        control_only: bool,
+        mode: StreamMode,
     ) where
         W: tokio::io::AsyncWrite + Unpin + Send + 'static,
         R: tokio::io::AsyncRead + Unpin + Send,
@@ -12135,12 +12257,23 @@ impl DaemonServer {
         } else {
             None
         };
+        // Only a stream that renders the session carries screen readings: a control-only stream
+        // feeds no terminal, and a stream without agent state is not a pane's.
+        let screen = (agent_rx.is_some() && !mode.control_only)
+            .then(|| ScreenReadings::new(self.remote_state.agent_events.subscribe()));
         Self::pump_sequenced_stream_inner(
             SequencedStream { session_id, rx, hub },
             writer,
             agent_rx,
             client_reader,
-            StreamOptions { incarnation, exit_status, status_source, control_only },
+            StreamOptions {
+                incarnation,
+                exit_status,
+                status_source,
+                control_only: mode.control_only,
+                binary_output: mode.binary_output,
+                screen,
+            },
         )
         .await;
     }
@@ -12161,7 +12294,14 @@ impl DaemonServer {
             writer,
             agent_state_rx,
             client_reader,
-            StreamOptions { incarnation, exit_status, status_source: None, control_only: false },
+            StreamOptions {
+                incarnation,
+                exit_status,
+                status_source: None,
+                control_only: false,
+                binary_output: false,
+                screen: None,
+            },
         )
         .await
     }
@@ -12176,7 +12316,9 @@ impl DaemonServer {
         W: tokio::io::AsyncWrite + Unpin + Send + 'static,
         R: tokio::io::AsyncRead + Unpin + Send,
     {
-        let StreamOptions { incarnation, exit_status, mut status_source, control_only } = options;
+        use crate::daemon::protocol::encode_daemon_stream_message as encode_stream_message;
+        let StreamOptions { incarnation, exit_status, mut status_source, control_only, binary_output, mut screen } =
+            options;
         let SequencedStream { session_id, mut rx, hub } = stream;
         let mut writer = BufWriter::new(writer);
         // Reused serialization buffer: one allocation serves the whole stream instead of a
@@ -12190,14 +12332,71 @@ impl DaemonServer {
                 buf.shrink_to(64 * 1024);
             }
         }
+        /// Buffers one output chunk: a JSON line, or a binary header followed by the chunk bytes
+        /// copied straight from the shared chunk (never base64). Returns the wire bytes buffered.
+        async fn write_output<W: tokio::io::AsyncWrite + Unpin>(
+            writer: &mut BufWriter<W>,
+            frame_buf: &mut Vec<u8>,
+            session_id: &str,
+            chunk: &crate::terminal::output_hub::OutputChunk,
+            binary: bool,
+        ) -> Option<usize> {
+            frame_buf.clear();
+            if binary {
+                crate::daemon::protocol::encode_binary_output_prefix(
+                    frame_buf,
+                    chunk.sequence,
+                    chunk.metrics_read_unix_micros,
+                    chunk.bytes.len(),
+                )
+                .ok()?;
+                writer.write_all(frame_buf).await.ok()?;
+                writer.write_all(&chunk.bytes).await.ok()?;
+                return Some(frame_buf.len() + chunk.bytes.len());
+            }
+            let msg = DaemonStreamMessage::Output {
+                session_id: Cow::Borrowed(session_id),
+                sequence: chunk.sequence,
+                data: Bytes::copy_from_slice(&chunk.bytes),
+                metrics_read_unix_micros: chunk.metrics_read_unix_micros,
+            };
+            encode_stream_message(&msg, false, frame_buf).ok()?;
+            writer.write_all(frame_buf).await.ok()?;
+            Some(frame_buf.len())
+        }
         if let Some(source) = status_source.as_mut() {
-            if !source.write_current_frame(&session_id, &mut frame_buf) {
+            if !source.write_current_frame(&session_id, binary_output, &mut frame_buf) {
                 return;
             }
             if writer.write_all(&frame_buf).await.is_err() || writer.flush().await.is_err() {
                 return;
             }
             reset_frame_buf(&mut frame_buf);
+        }
+        /// Writes and flushes one non-output frame. False once the client is gone.
+        async fn write_frame<W: tokio::io::AsyncWrite + Unpin>(
+            writer: &mut BufWriter<W>,
+            frame_buf: &mut Vec<u8>,
+            msg: &DaemonStreamMessage<'_>,
+            binary: bool,
+        ) -> bool {
+            frame_buf.clear();
+            let written = encode_stream_message(msg, binary, frame_buf).is_ok()
+                && writer.write_all(frame_buf).await.is_ok()
+                && writer.flush().await.is_ok();
+            reset_frame_buf(frame_buf);
+            written
+        }
+        let snapshot_agent = agent_state_rx
+            .as_ref()
+            .and_then(|subscription| subscription.snapshot.as_ref())
+            .map(|snapshot| snapshot.agent.as_deref());
+        if let (Some(screen), Some(agent)) = (screen.as_ref(), snapshot_agent) {
+            if let Some(msg) = screen.identity(&hub, &session_id, agent) {
+                if !write_frame(&mut writer, &mut frame_buf, &msg, binary_output).await {
+                    return;
+                }
+            }
         }
         if let Some(snapshot) = agent_state_rx
             .as_ref()
@@ -12215,10 +12414,17 @@ impl DaemonServer {
                 outcome: snapshot.outcome,
                 kind: snapshot.kind,
             };
-            let Ok(frame) = crate::daemon::protocol::encode_daemon_stream_frame(&msg) else {
+            if encode_stream_message(&msg, binary_output, &mut frame_buf).is_err() {
                 return;
-            };
-            if writer.write_all(frame.as_bytes()).await.is_err() || writer.flush().await.is_err() {
+            }
+            if writer.write_all(&frame_buf).await.is_err() || writer.flush().await.is_err() {
+                return;
+            }
+            reset_frame_buf(&mut frame_buf);
+        }
+        // The screen as the pane attaches, so an agent already on screen is shown at once.
+        if let Some(msg) = screen.as_mut().and_then(|screen| screen.reading(&hub, &session_id)) {
+            if !write_frame(&mut writer, &mut frame_buf, &msg, binary_output).await {
                 return;
             }
         }
@@ -12266,7 +12472,7 @@ impl DaemonServer {
                                     let Some(source) = status_source.as_mut() else {
                                         break;
                                     };
-                                    if !source.write_current_frame(&session_id, &mut frame_buf) {
+                                    if !source.write_current_frame(&session_id, binary_output, &mut frame_buf) {
                                         break;
                                     }
                                     if writer.write_all(&frame_buf).await.is_err()
@@ -12291,6 +12497,14 @@ impl DaemonServer {
                         } => {
                             match report {
                                 Ok(report) if report.state.session_id == session_id => {
+                                    if let Some(msg) = screen
+                                        .as_ref()
+                                        .and_then(|screen| screen.identity(&hub, &session_id, report.state.agent.as_deref()))
+                                    {
+                                        if !write_frame(&mut writer, &mut frame_buf, &msg, binary_output).await {
+                                            break;
+                                        }
+                                    }
                                     let msg = DaemonStreamMessage::AgentState {
                                         session_id: Cow::Borrowed(&session_id),
                                         state: Cow::Borrowed(&report.state.state),
@@ -12304,10 +12518,9 @@ impl DaemonServer {
                                         kind: report.state.kind,
                                     };
                                     frame_buf.clear();
-                                    if serde_json::to_writer(&mut frame_buf, &msg).is_err() {
+                                    if encode_stream_message(&msg, binary_output, &mut frame_buf).is_err() {
                                         break;
                                     }
-                                    frame_buf.push(b'\n');
                                     if writer.write_all(&frame_buf).await.is_err() {
                                         break;
                                     }
@@ -12320,6 +12533,14 @@ impl DaemonServer {
                                 Err(broadcast::error::RecvError::Lagged(_)) => {
                                     if let Some(subscription) = agent_state_rx.as_mut() {
                                         if let Some(current) = subscription.resynchronize(&session_id) {
+                                            if let Some(msg) = screen
+                                                .as_ref()
+                                                .and_then(|screen| screen.identity(&hub, &session_id, current.agent.as_deref()))
+                                            {
+                                                if !write_frame(&mut writer, &mut frame_buf, &msg, binary_output).await {
+                                                    break;
+                                                }
+                                            }
                                             let msg = DaemonStreamMessage::AgentState {
                                                 session_id: Cow::Borrowed(&session_id),
                                                 state: Cow::Borrowed(&current.state),
@@ -12333,14 +12554,35 @@ impl DaemonServer {
                                                 kind: current.kind,
                                             };
                                             frame_buf.clear();
-                                            if serde_json::to_writer(&mut frame_buf, &msg).is_err() { break; }
-                                            frame_buf.push(b'\n');
+                                            if encode_stream_message(&msg, binary_output, &mut frame_buf).is_err() { break; }
                                             if writer.write_all(&frame_buf).await.is_err() || writer.flush().await.is_err() { break; }
                                             reset_frame_buf(&mut frame_buf);
                                         }
                                     }
                                 }
                                 Err(broadcast::error::RecvError::Closed) => break,
+                            }
+                            continue;
+                        }
+                        reading = async {
+                            match screen.as_mut() {
+                                Some(screen) => screen.readings.recv().await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            match reading {
+                                Ok(reading) if reading.session_id != session_id => continue,
+                                // A lagged receiver missed only wake-ups; the mirror is current.
+                                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                                Err(broadcast::error::RecvError::Closed) => {
+                                    screen = None;
+                                    continue;
+                                }
+                            }
+                            if let Some(msg) = screen.as_mut().and_then(|screen| screen.reading(&hub, &session_id)) {
+                                if !write_frame(&mut writer, &mut frame_buf, &msg, binary_output).await {
+                                    break;
+                                }
                             }
                             continue;
                         }
@@ -12357,15 +12599,16 @@ impl DaemonServer {
                             requested_after_sequence: gap.requested_after_sequence,
                             available_from_sequence: gap.available_from_sequence,
                         };
-                        let Ok(frame) = crate::daemon::protocol::encode_daemon_stream_frame(&msg)
-                        else {
+                        frame_buf.clear();
+                        if encode_stream_message(&msg, binary_output, &mut frame_buf).is_err() {
                             break;
-                        };
-                        if writer.write_all(frame.as_bytes()).await.is_err()
+                        }
+                        if writer.write_all(&frame_buf).await.is_err()
                             || writer.flush().await.is_err()
                         {
                             break;
                         }
+                        reset_frame_buf(&mut frame_buf);
                         last_seen_sequence = Some(chunk.sequence);
                         continue;
                     }
@@ -12376,29 +12619,18 @@ impl DaemonServer {
                     if control_only {
                         continue;
                     }
-                    {
-                        let msg = DaemonStreamMessage::Output {
-                            session_id: Cow::Borrowed(&session_id),
-                            sequence: chunk.sequence,
-                            data: Cow::Borrowed(&chunk.bytes),
-                            metrics_read_unix_micros: chunk.metrics_read_unix_micros,
-                        };
-                        frame_buf.clear();
-                        if serde_json::to_writer(&mut frame_buf, &msg).is_err() {
-                            break;
-                        }
-                        frame_buf.push(b'\n');
-                        if writer.write_all(&frame_buf).await.is_err() {
-                            break;
-                        }
-                    }
+                    let Some(first_bytes) =
+                        write_output(&mut writer, &mut frame_buf, &session_id, &chunk, binary_output).await
+                    else {
+                        break;
+                    };
 
                     // Drain-then-flush (audit M5): absorb any immediately-available output
                     // chunks into the buffered writer before flushing, so a burst costs one
                     // flush per batch instead of one per chunk. Flushing when the queue is
                     // empty keeps interactive latency at a single batch interval.
                     const BATCH_FLUSH_BUDGET_BYTES: usize = 64 * 1024;
-                    let mut batched_bytes = frame_buf.len();
+                    let mut batched_bytes = first_bytes;
                     let mut write_failed = false;
                     while batched_bytes < BATCH_FLUSH_BUDGET_BYTES {
                         match rx.try_recv() {
@@ -12411,22 +12643,12 @@ impl DaemonServer {
                                     continue;
                                 }
                                 last_seen_sequence = Some(next.sequence);
-                                let msg = DaemonStreamMessage::Output {
-                                    session_id: Cow::Borrowed(&session_id),
-                                    sequence: next.sequence,
-                                    data: Cow::Borrowed(&next.bytes),
-                                    metrics_read_unix_micros: next.metrics_read_unix_micros,
-                                };
-                                frame_buf.clear();
-                                if serde_json::to_writer(&mut frame_buf, &msg).is_err() {
-                                    write_failed = true;
-                                    break;
-                                }
-                                frame_buf.push(b'\n');
-                                batched_bytes += frame_buf.len();
-                                if writer.write_all(&frame_buf).await.is_err() {
-                                    write_failed = true;
-                                    break;
+                                match write_output(&mut writer, &mut frame_buf, &session_id, &next, binary_output).await {
+                                    Some(written) => batched_bytes += written,
+                                    None => {
+                                        write_failed = true;
+                                        break;
+                                    }
                                 }
                             }
                             Err(broadcast::error::TryRecvError::Empty) => break,
@@ -12496,10 +12718,9 @@ impl DaemonServer {
                             ),
                         };
                         frame_buf.clear();
-                        if serde_json::to_writer(&mut frame_buf, &msg).is_err() {
+                        if encode_stream_message(&msg, binary_output, &mut frame_buf).is_err() {
                             break;
                         }
-                        frame_buf.push(b'\n');
                         if writer.write_all(&frame_buf).await.is_err() {
                             break;
                         }
@@ -12518,8 +12739,7 @@ impl DaemonServer {
                         incarnation: incarnation.as_deref().map(Cow::Borrowed),
                     };
                     frame_buf.clear();
-                    if serde_json::to_writer(&mut frame_buf, &msg).is_ok() {
-                        frame_buf.push(b'\n');
+                    if encode_stream_message(&msg, binary_output, &mut frame_buf).is_ok() {
                         let _ = writer.write_all(&frame_buf).await;
                         let _ = writer.flush().await;
                     }
@@ -12728,7 +12948,7 @@ mod protocol_release_tests {
                 tokio::time::timeout(Duration::from_secs(10), async {
                     loop {
                         match output.recv().await {
-                            Ok(chunk) => text.push_str(&String::from_utf8_lossy(&chunk)),
+                            Ok(chunk) => text.push_str(&String::from_utf8_lossy(&chunk.bytes)),
                             Err(broadcast::error::RecvError::Lagged(_)) => continue,
                             Err(broadcast::error::RecvError::Closed) => {
                                 panic!("PTY closed before {}", marker)
@@ -12815,12 +13035,15 @@ mod protocol_release_tests {
     }
 
     /// Collects the pane's output until `marker` appears; a protocol handshake, not a delay.
-    async fn output_until(output: &mut broadcast::Receiver<Vec<u8>>, marker: &str) {
+    async fn output_until(
+        output: &mut broadcast::Receiver<crate::terminal::output_hub::OutputChunk>,
+        marker: &str,
+    ) {
         tokio::time::timeout(Duration::from_secs(10), async {
             let mut seen = Vec::new();
             loop {
                 match output.recv().await {
-                    Ok(chunk) => seen.extend(chunk),
+                    Ok(chunk) => seen.extend_from_slice(&chunk.bytes),
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => {
                         panic!("PTY closed before {}", marker)
@@ -13370,7 +13593,7 @@ mod protocol_release_tests {
             let mut text = String::new();
             loop {
                 match pty_output.recv().await {
-                    Ok(chunk) => text.push_str(&String::from_utf8_lossy(&chunk)),
+                    Ok(chunk) => text.push_str(&String::from_utf8_lossy(&chunk.bytes)),
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => panic!("PTY closed before PIDEND"),
                 }
@@ -14094,7 +14317,7 @@ mod tests {
             let mut line = String::new();
             for request in [
                 DaemonRequest::Handshake { version: DAEMON_PROTOCOL_VERSION, token: None },
-                DaemonRequest::Attach { session_id: session_id.clone(), after_sequence: None, control_only: false },
+                DaemonRequest::Attach { session_id: session_id.clone(), after_sequence: None, control_only: false, binary_output: false },
             ] {
                 let attaching = matches!(request, DaemonRequest::Attach { .. });
                 let json = serde_json::to_string(&request).unwrap() + "\n";
@@ -14349,10 +14572,73 @@ mod tests {
         let _ = pump_handle.await;
     }
 
+    /// Todo 18: binary framing carries the same stream JSON lines do - raw output on both sides of
+    /// a gap, then the exit status - and the output bytes cross unencoded.
+    #[tokio::test]
+    async fn binary_stream_pump_carries_output_gap_and_exit() {
+        use crate::daemon::protocol::{DaemonStreamDecoder, DaemonStreamRead};
+        let hub = Arc::new(TerminalOutputHub::default());
+        let rx = hub.register_session("binary-pump");
+        let status = hub.exit_status("binary-pump").expect("exit slot");
+        let (client, server_side) = tokio::io::duplex(64 * 1024);
+        let pump = tokio::spawn(DaemonServer::pump_sequenced_stream_inner(
+            SequencedStream { session_id: "binary-pump".to_string(), rx, hub: Arc::clone(&hub) },
+            server_side,
+            None,
+            None::<tokio::io::Empty>,
+            StreamOptions {
+                incarnation: Some("binary-incarnation".into()),
+                exit_status: Some(status),
+                status_source: None,
+                control_only: false,
+                binary_output: true,
+                screen: None,
+            },
+        ));
+        hub.publish("binary-pump", b"before".to_vec());
+        let _ = hub.publish_gap("binary-pump");
+        hub.publish("binary-pump", b"after\n\x00\xff".to_vec());
+        hub.record_exit("binary-pump", Some(4));
+        hub.remove_session("binary-pump");
+
+        let mut reader = BufReader::new(client);
+        let mut decoder = DaemonStreamDecoder::new(true, "binary-pump");
+        let messages = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut messages = Vec::new();
+            loop {
+                match decoder.read(&mut reader).await.unwrap() {
+                    DaemonStreamRead::Message(message) => {
+                        let exit = matches!(message, DaemonStreamMessage::Exit { .. });
+                        messages.push(message);
+                        if exit {
+                            return messages;
+                        }
+                    }
+                    other => panic!("expected a frame before the exit, got {other:?} after {messages:?}"),
+                }
+            }
+        })
+        .await
+        .expect("frames within bound");
+
+        assert_eq!(messages.len(), 4, "{messages:?}");
+        assert!(matches!(&messages[0], DaemonStreamMessage::Output { data, .. } if data.as_ref() == b"before"));
+        assert!(matches!(&messages[1], DaemonStreamMessage::Gap { .. }));
+        assert!(
+            matches!(&messages[2], DaemonStreamMessage::Output { data, .. } if data.as_ref() == b"after\n\x00\xff")
+        );
+        assert!(matches!(
+            &messages[3],
+            DaemonStreamMessage::Exit { exit_code: Some(4), incarnation: Some(inc), .. } if inc == "binary-incarnation"
+        ));
+        tokio::time::timeout(Duration::from_secs(5), pump)
+            .await.expect("pump completed").expect("pump succeeded");
+    }
+
     #[tokio::test]
     async fn delayed_exit_stream_keeps_its_status_after_hub_removal_and_id_reuse() {
         let hub = Arc::new(TerminalOutputHub::default());
-        let (_, rx) = hub.register_session_channels("delayed-exit");
+        let rx = hub.register_session("delayed-exit");
         let status = hub.exit_status("delayed-exit").expect("original status");
         hub.record_exit("delayed-exit", Some(37));
         hub.remove_session("delayed-exit");
@@ -15609,7 +15895,7 @@ mod tests {
     async fn test_stream_lagged_replay_gap_full_recovery() {
         let hub = Arc::new(TerminalOutputHub::new(128));
         let session_id = "test-lag-session".to_string();
-        let (_raw_rx, rx) = hub.register_session_channels(&session_id);
+        let rx = hub.register_session(&session_id);
 
         for i in 0..1100 {
             hub.publish(&session_id, format!("chunk_{i:04};").into_bytes());
@@ -15925,7 +16211,7 @@ mod tests {
         let other_session = "unrelated-session".to_string();
 
         let hub = Arc::clone(server.terminal_service().output_hub());
-        let (_raw_rx, rx) = hub.register_session_channels(&session_id);
+        let rx = hub.register_session(&session_id);
         let agent_rx = server.agent_states.subscribe(&session_id);
 
         let pump = tokio::spawn(DaemonServer::pump_sequenced_stream_with_agent_state(
@@ -16034,6 +16320,7 @@ mod tests {
                     session_id: session_id.clone(),
                     after_sequence: None,
                     control_only: false,
+                    binary_output: false,
                 },
             ] {
                 let mut frame = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
@@ -17097,6 +17384,7 @@ mod tests {
             session_id: session_id.clone(),
             after_sequence: None,
             control_only: false,
+            binary_output: false,
         };
         let mut attach_json = serde_json::to_string(&attach).unwrap();
         attach_json.push('\n');
@@ -17167,6 +17455,7 @@ mod tests {
                 session_id: session_id.clone(),
                 after_sequence: None,
                 control_only: false,
+                binary_output: false,
             })
             .unwrap();
             attach_json.push('\n');
@@ -17206,6 +17495,278 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), server_task)
                 .await.expect("attach task ends").expect("attach task succeeds");
         }
+    }
+
+    /// Todo 18 compatibility: one session, two attaches through the real `handle_client`. The
+    /// attach that asks for binary is acknowledged and gets raw frames; the one that does not (an
+    /// N-1 GUI, `ferryx-cli`, the JS QA scripts) gets the unchanged JSON stream, byte-for-byte
+    /// without any binary acknowledgement. Both see the same output and the same exit code.
+    #[tokio::test]
+    async fn binary_and_json_attaches_share_one_session_without_crossing_framing() {
+        use crate::daemon::protocol::{DaemonStreamDecoder, DaemonStreamRead};
+        let server = Arc::new(DaemonServer::new());
+        let repo = init_test_git_repo();
+        server
+            .handle_register_workspace("default", repo.path().to_str().unwrap())
+            .unwrap();
+        let session_id = server
+            .handle_spawn(
+                "req-binary-json-compat",
+                "default",
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None, cwd: None, cols: 80, rows: 24,
+                    shell: Some("/bin/sh".to_string()),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        let mut clients = Vec::new();
+        for binary in [false, true] {
+            let (client_stream, server_stream) = UnixStream::pair().expect("isolated UDS pair");
+            let server_clone = Arc::clone(&server);
+            let server_task = tokio::spawn(async move {
+                server_clone.handle_client(server_stream).await;
+            });
+            let (read_half, mut write_half) = tokio::io::split(client_stream);
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            for request in [
+                DaemonRequest::Handshake { version: DAEMON_PROTOCOL_VERSION, token: None },
+                DaemonRequest::Attach {
+                    session_id: session_id.clone(),
+                    after_sequence: None,
+                    control_only: false,
+                    binary_output: binary,
+                },
+            ] {
+                let mut json = serde_json::to_string(&request).unwrap();
+                json.push('\n');
+                write_half.write_all(json.as_bytes()).await.unwrap();
+                write_half.flush().await.unwrap();
+                line.clear();
+                tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+                    .await.expect("response within bound").unwrap();
+            }
+            let resp: DaemonResponse = serde_json::from_str(line.trim()).unwrap();
+            assert!(
+                matches!(resp, DaemonResponse::AttachOk { binary_output, .. } if binary_output == binary),
+                "binary={binary}: {line}"
+            );
+            assert_eq!(line.contains("binaryOutput"), binary, "{line}");
+            clients.push((binary, reader, write_half, server_task));
+        }
+
+        // The echoed command shows `\102`; only the command's output spells the marker.
+        server
+            .terminal_service()
+            .write_input(&session_id, b"printf '\\102IN-MARK\\n'; exit 5\n")
+            .expect("write command");
+
+        for (binary, mut reader, write_half, server_task) in clients {
+            let (output, exit_code) = tokio::time::timeout(Duration::from_secs(30), async {
+                let mut output = Vec::new();
+                let mut decoder = DaemonStreamDecoder::new(binary, session_id.clone());
+                loop {
+                    match decoder
+                        .read(&mut reader)
+                        .await
+                        .expect("read stream frame")
+                    {
+                        DaemonStreamRead::Message(DaemonStreamMessage::Output { data, .. }) => {
+                            output.extend_from_slice(&data)
+                        }
+                        DaemonStreamRead::Message(DaemonStreamMessage::Exit { exit_code, .. }) => {
+                            return (output, exit_code)
+                        }
+                        DaemonStreamRead::Message(_) => {}
+                        DaemonStreamRead::Unrecognized => {
+                            panic!("binary={binary}: a frame this build cannot decode")
+                        }
+                        DaemonStreamRead::End => panic!("binary={binary}: stream ended without an exit frame"),
+                    }
+                }
+            })
+            .await
+            .expect("exit frame within bound");
+            assert!(
+                output.windows(b"BIN-MARK".len()).any(|window| window == b"BIN-MARK"),
+                "binary={binary}: {}",
+                String::from_utf8_lossy(&output)
+            );
+            assert_eq!(exit_code, Some(5), "binary={binary}");
+            drop(reader);
+            drop(write_half);
+            tokio::time::timeout(Duration::from_secs(5), server_task)
+                .await.expect("attach task ends").expect("attach task succeeds");
+        }
+    }
+
+    /// Todo 27: the pane's agent state comes from the daemon. A scripted fake agent on a real PTY,
+    /// attached through the real `handle_client`: the attach stream carries the daemon's screen
+    /// readings (`AgentScreen`, working then blocked), and a report that names only the engine
+    /// (`omo`) is preceded by the agent the screen names. The blocked reading must reach the
+    /// stream within 500 ms of the program drawing its approval card.
+    #[tokio::test]
+    async fn attach_stream_carries_the_daemons_screen_readings() {
+        use crate::daemon::protocol::{DaemonStreamDecoder, DaemonStreamRead};
+        const APPROVAL_SCREEN: &str =
+            include_str!("../remote/reference_chat/fixtures/claude/prompt/approval-command.screen");
+        let (directory, script) = crate::ipc::run_blocking(|| {
+            let directory = tempfile::tempdir().unwrap();
+            let script = directory.path().join("fake-agent");
+            std::fs::write(
+                &script,
+                format!(
+                    concat!(
+                        "printf '\\033]2;⠋ Claude Code\\007\\033[2J\\033[HWorking on task...\\r\\n'\n",
+                        "read step\n",
+                        "printf '\\033]2;Claude Code\\007\\033[2J\\033[H'\n",
+                        "cat <<'__FERRYX_APPROVAL__'\n{approval}\n__FERRYX_APPROVAL__\n",
+                        "read answer\n",
+                    ),
+                    approval = APPROVAL_SCREEN.trim_end(),
+                ),
+            )
+            .unwrap();
+            Ok((directory, script))
+        })
+        .await
+        .unwrap();
+        let server = Arc::new(DaemonServer::new());
+        let repo = init_test_git_repo();
+        server
+            .handle_register_workspace("default", repo.path().to_str().unwrap())
+            .unwrap();
+        let session_id = server
+            .handle_spawn(
+                "req-agent-screen",
+                "default",
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None, cwd: None, cols: 120, rows: 40,
+                    shell: Some("/bin/sh".to_string()),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        server.remote_state.agent_observers.watch(&session_id);
+
+        let (client_stream, server_stream) = UnixStream::pair().expect("isolated UDS pair");
+        let server_clone = Arc::clone(&server);
+        let server_task = tokio::spawn(async move {
+            server_clone.handle_client(server_stream).await;
+        });
+        let (read_half, mut write_half) = tokio::io::split(client_stream);
+        let mut reader = BufReader::new(read_half);
+        let mut line = String::new();
+        for request in [
+            DaemonRequest::Handshake { version: DAEMON_PROTOCOL_VERSION, token: None },
+            DaemonRequest::Attach {
+                session_id: session_id.clone(),
+                after_sequence: None,
+                control_only: false,
+                binary_output: false,
+            },
+        ] {
+            let mut json = serde_json::to_string(&request).unwrap();
+            json.push('\n');
+            write_half.write_all(json.as_bytes()).await.unwrap();
+            write_half.flush().await.unwrap();
+            line.clear();
+            tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+                .await.expect("response within bound").unwrap();
+        }
+        assert!(line.contains("attachOk"), "{line}");
+        let mut decoder = DaemonStreamDecoder::new(false, session_id.clone());
+
+        // Reads frames until `wanted` picks one, returning it with every agent frame before it.
+        async fn next_agent_frame<R: tokio::io::AsyncBufRead + Unpin>(
+            reader: &mut R,
+            decoder: &mut DaemonStreamDecoder,
+            wanted: impl Fn(&DaemonStreamMessage<'static>) -> bool,
+        ) -> (DaemonStreamMessage<'static>, Vec<DaemonStreamMessage<'static>>) {
+            let mut seen = Vec::new();
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    match decoder
+                        .read(reader)
+                        .await
+                        .expect("read stream frame")
+                    {
+                        DaemonStreamRead::Message(message) if wanted(&message) => return (message, seen),
+                        DaemonStreamRead::Message(
+                            message @ (DaemonStreamMessage::AgentScreen { .. }
+                            | DaemonStreamMessage::AgentState { .. }),
+                        ) => seen.push(message),
+                        DaemonStreamRead::Message(_) => {}
+                        DaemonStreamRead::Unrecognized => panic!("a frame this build cannot decode"),
+                        DaemonStreamRead::End => panic!("stream ended"),
+                    }
+                }
+            })
+            .await
+            .expect("agent frame within bound")
+        }
+        let screen_state = |wanted: &'static str| {
+            move |message: &DaemonStreamMessage<'static>| {
+                matches!(message, DaemonStreamMessage::AgentScreen { state: Some(state), .. } if state == wanted)
+            }
+        };
+
+        server
+            .terminal_service()
+            .write_input(&session_id, format!("/bin/sh '{}'\n", script.display()).as_bytes())
+            .expect("start the fake agent");
+        let (working, _) = next_agent_frame(&mut reader, &mut decoder, screen_state("working")).await;
+        let screen_agent = match &working {
+            DaemonStreamMessage::AgentScreen { agent: Some(agent), .. } => agent.to_string(),
+            other => panic!("a working reading names its agent: {other:?}"),
+        };
+
+        // The extension names only the engine hosting it; the screen's agent rides just ahead.
+        server.agent_states.publish_canonical(AgentState {
+            session_id: session_id.clone(),
+            state: "working".into(),
+            agent: Some("omo".into()),
+            provider_session: None,
+            detail: None,
+            origin: crate::daemon::protocol::AgentStateOrigin::Agent,
+            outcome: None,
+            kind: None,
+        });
+        let (report, before) = next_agent_frame(&mut reader, &mut decoder, |message| {
+            matches!(message, DaemonStreamMessage::AgentState { .. })
+        })
+        .await;
+        assert!(
+            matches!(&report, DaemonStreamMessage::AgentState { agent: Some(agent), .. } if agent == "omo"),
+            "{report:?}"
+        );
+        assert!(
+            matches!(
+                before.last(),
+                Some(DaemonStreamMessage::AgentScreen { state: None, agent: Some(agent), .. }) if *agent == screen_agent
+            ),
+            "the screen's agent precedes an engine-only report: {before:?}"
+        );
+
+        let stepped = std::time::Instant::now();
+        server
+            .terminal_service()
+            .write_input(&session_id, b"\n")
+            .expect("advance the fake agent");
+        let (blocked, _) = next_agent_frame(&mut reader, &mut decoder, screen_state("blocked")).await;
+        let blocked_ms = stepped.elapsed().as_millis();
+        eprintln!("L27_DAEMON_BLOCKED_FRAME_MS={blocked_ms} screen_agent={screen_agent} frame={blocked:?}");
+        assert!(blocked_ms < 500, "the blocked reading took {blocked_ms} ms");
+
+        drop(reader);
+        drop(write_half);
+        tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await.expect("attach task ends").expect("attach task succeeds");
+        drop(directory);
     }
 
     #[tokio::test]
@@ -18254,7 +18815,7 @@ mod instance_lock_deadline_tests {
         let session_id = server.terminal_service.paired().install(proxy).unwrap();
 
         let (client, server_writer) = tokio::io::duplex(32 * 1024);
-        let (_, rx) = hub.register_session_channels(&session_id);
+        let rx = hub.register_session(&session_id);
 
         let pump_server = server.clone();
         let pump_session_id = session_id.clone();
@@ -18266,7 +18827,7 @@ mod instance_lock_deadline_tests {
                     None,
                     None,
                     None,
-                    false,
+                    StreamMode { control_only: false, binary_output: false },
                 )
                 .await;
         });

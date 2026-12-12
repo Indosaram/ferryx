@@ -166,7 +166,7 @@ async fn journal_writer_preserves_real_machine_socket_attachment() {
             loop {
                 #[cfg(windows)]
                 while let Ok(chunk) = raw_rx.try_recv() {
-                    raw_history.extend_from_slice(&chunk);
+                    raw_history.extend_from_slice(&chunk.bytes);
                 }
                 let frame = socket.next().await.unwrap().unwrap();
                 if let tokio_tungstenite::tungstenite::Message::Text(text) = &frame {
@@ -238,7 +238,7 @@ async fn journal_writer_preserves_real_machine_socket_attachment() {
         #[cfg(windows)]
         {
             while let Ok(chunk) = raw_rx.try_recv() {
-                raw_history.extend_from_slice(&chunk);
+                raw_history.extend_from_slice(&chunk.bytes);
             }
             let input_progress = input_observation.0.borrow().clone();
             eprintln!(

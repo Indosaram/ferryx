@@ -46,6 +46,7 @@ pub mod prompt_opencode;
 pub mod prompt_pi;
 pub mod prompts;
 pub mod screen;
+pub mod screen_cache;
 pub mod types;
 pub mod watch;
 

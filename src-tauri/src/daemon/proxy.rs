@@ -418,6 +418,7 @@ impl LegacyPeer {
             session_id: session_id.to_string(),
             after_sequence,
             control_only: false,
+            binary_output: false,
         };
         let mut req_json = serde_json::to_string(&attach_req).map_err(|e| e.to_string())?;
         req_json.push('\n');
@@ -570,6 +571,7 @@ impl LegacyPeer {
             session_id: session_id.to_string(),
             after_sequence,
             control_only: false,
+            binary_output: false,
         };
         let mut req_json = serde_json::to_string(&attach_req).map_err(|e| e.to_string())?;
         req_json.push('\n');
@@ -646,7 +648,7 @@ impl LegacyPeer {
                             if tx
                                 .send(OutputChunk {
                                     sequence,
-                                    bytes: data.into_owned().into(),
+                                    bytes: data,
                                     metrics_read_unix_micros,
                                     replay_gap: None,
                                 })
@@ -721,6 +723,7 @@ impl LegacyPeer {
             session_id: id.into(),
             after_sequence: None,
             control_only: false,
+            binary_output: false,
         };
         let mut wire = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
         wire.push(b'\n');
@@ -945,6 +948,12 @@ impl SessionRouter {
 }
 
 impl RemoteSessionBackend for SessionRouter {
+    fn grid_hub(&self, id: &str) -> Option<Arc<crate::terminal::output_hub::TerminalOutputHub>> {
+        if self.find_legacy_peer_for_session(id).is_some() {
+            return None;
+        }
+        self.terminal_service.grid_hub(id)
+    }
     fn acknowledge_agent_outcome<'a>(
         &'a self,
         id: &'a str,

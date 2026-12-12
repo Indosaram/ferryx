@@ -1307,7 +1307,7 @@ async fn windows_loopback_peers_are_told_apart_by_their_owning_process() {
             tokio::select! {
                 accepted = listener.accept() => break accepted.unwrap().0,
                 chunk = output.recv(), if open => match chunk {
-                    Ok(chunk) if chunk.windows(4).any(|w| w == b"\x1b[6n") => {
+                    Ok(chunk) if chunk.bytes.windows(4).any(|w| w == b"\x1b[6n") => {
                         server.terminal_service.write_input(&pane_id, b"\x1b[1;1R").unwrap();
                     }
                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
