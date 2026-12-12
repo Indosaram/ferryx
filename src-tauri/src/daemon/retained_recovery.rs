@@ -199,6 +199,13 @@ impl DaemonSessionService {
     ) -> usize {
         let mut drained = 0usize;
         let peers = self.session_router.legacy_peers();
+        let holding = peers.iter().filter(|peer| !peer.session_ids().is_empty()).count();
+        if holding >= 2 {
+            tracing::warn!(
+                predecessors = holding,
+                "Older daemon generations still hold retained sessions; each one stays running until its sessions are drained or closed"
+            );
+        }
         for peer in peers {
             for session_id in peer.session_ids() {
                 match self.drain_retained_session(&session_id, paired_hosts).await {

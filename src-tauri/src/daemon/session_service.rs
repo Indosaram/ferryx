@@ -2898,6 +2898,16 @@ impl DaemonSessionService {
         let _recovery = self.session_router.recovery_lock.lock().await;
         self.ensure_agent_sink();
         self.migrate_legacy_remote_persistence(&path).await?;
+        if let Some(dir) = path.parent().map(Path::to_path_buf) {
+            // Off the restore path: a large backlog of markers must not delay session recovery.
+            tokio::spawn(crate::ipc::run_blocking(move || {
+                let removed = sweep_stale_remote_requests(&dir, REMOTE_REQUEST_TTL, SystemTime::now());
+                if removed > 0 {
+                    tracing::info!(removed, "swept stale remote spawn request markers");
+                }
+                Ok(())
+            }));
+        }
         let paired_path = path.with_file_name("paired_descriptors.json");
         self.terminal_service.paired().set_store_path(paired_path);
         let read_path = path.clone();
@@ -6037,5 +6047,124 @@ mod tests {
         table.remove("b");
         assert!(table.sessions_for_request("r1").is_empty());
         assert_eq!(table.len(), 1);
+    }
+}
+
+/// How long a remote spawn's request marker (`remote-request-<sha256>.json`) is kept. The marker
+/// only refuses a retry of the same client request id while that spawn's outcome is uncertain;
+/// nothing else reads it, and it is never removed on success, so without a sweep they accumulate
+/// (one file plus one `.json.lock` per remote spawn, ever).
+const REMOTE_REQUEST_TTL: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Removes request markers in `dir` (and their lock files) whose last write is older than `ttl`,
+/// plus lock files older than `ttl` whose marker is already gone. A marker whose lock someone
+/// holds right now is skipped. Blocking: call through `crate::ipc::run_blocking`. Returns how many
+/// files were removed.
+fn sweep_stale_remote_requests(dir: &Path, ttl: std::time::Duration, now: SystemTime) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !name.starts_with("remote-request-") {
+            continue;
+        }
+        // `DirEntry::metadata` does not follow symlinks; only regular files are swept.
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let old_enough = meta
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= ttl);
+        if !meta.is_file() || !old_enough {
+            continue;
+        }
+        let path = entry.path();
+        let (marker, lock_path) = if let Some(stem) = name.strip_suffix(".json.lock") {
+            let marker = dir.join(format!("{stem}.json"));
+            if std::fs::symlink_metadata(&marker).is_ok() {
+                // The marker decides for both files.
+                continue;
+            }
+            (None, path)
+        } else if name.ends_with(".json") {
+            let lock_path = path.with_extension("json.lock");
+            (Some(path), lock_path)
+        } else {
+            continue;
+        };
+        let lock = std::fs::OpenOptions::new().read(true).write(true).open(&lock_path).ok();
+        if let Some(lock) = &lock {
+            if lock.try_lock().is_err() {
+                continue;
+            }
+        }
+        if let Some(marker) = &marker {
+            if std::fs::remove_file(marker).is_err() {
+                continue;
+            }
+            removed += 1;
+        }
+        // Unlock before unlinking: Windows cannot delete a file that is still open.
+        let held = lock.is_some();
+        drop(lock);
+        if held && std::fs::remove_file(&lock_path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+#[cfg(test)]
+mod remote_request_sweep_tests {
+    use super::*;
+
+    const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+    fn touch(path: &Path, modified: SystemTime) {
+        let file = std::fs::File::create(path).unwrap();
+        file.set_modified(modified).unwrap();
+    }
+
+    #[test]
+    fn old_markers_and_orphan_locks_go_while_young_and_held_ones_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = SystemTime::now();
+        let old = now - 8 * DAY;
+        let young = now - DAY;
+        let at = |name: &str| dir.path().join(name);
+        touch(&at("remote-request-old.json"), old);
+        touch(&at("remote-request-old.json.lock"), old);
+        touch(&at("remote-request-young.json"), young);
+        touch(&at("remote-request-young.json.lock"), young);
+        touch(&at("remote-request-held.json"), old);
+        touch(&at("remote-request-held.json.lock"), old);
+        touch(&at("remote-request-orphan.json.lock"), old);
+        touch(&at("remote-sessions.json"), old);
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(at("remote-request-held.json.lock"))
+            .unwrap();
+        holder.lock().unwrap();
+
+        let removed = sweep_stale_remote_requests(dir.path(), REMOTE_REQUEST_TTL, now);
+
+        assert_eq!(removed, 3);
+        assert!(!at("remote-request-old.json").exists());
+        assert!(!at("remote-request-old.json.lock").exists());
+        assert!(!at("remote-request-orphan.json.lock").exists());
+        assert!(at("remote-request-young.json").exists());
+        assert!(at("remote-request-young.json.lock").exists());
+        assert!(at("remote-request-held.json").exists(), "a held lock protects its marker");
+        assert!(at("remote-request-held.json.lock").exists());
+        assert!(at("remote-sessions.json").exists(), "other files are never touched");
+        drop(holder);
     }
 }

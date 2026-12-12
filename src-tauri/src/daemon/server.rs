@@ -4597,6 +4597,8 @@ enum StreamStatusSource {
     },
     Remote {
         updates: tokio::sync::watch::Receiver<crate::terminal::remote::RemoteSessionDetails>,
+        /// Details behind the last frame this stream wrote; `None` until the first one.
+        last_written: Option<crate::terminal::remote::RemoteSessionDetails>,
     },
 }
 
@@ -4604,10 +4606,12 @@ impl StreamStatusSource {
     async fn changed(&mut self) -> Result<(), tokio::sync::watch::error::RecvError> {
         match self {
             Self::Paired { updates, .. } => updates.changed().await,
-            Self::Remote { updates } => updates.changed().await,
+            Self::Remote { updates, .. } => updates.changed().await,
         }
     }
 
+    /// Encodes the current status into `buf`. False ends the stream; true with an empty `buf`
+    /// means the status matches the last frame written (output cursor aside) and nothing is sent.
     fn write_current_frame(&mut self, session_id: &str, binary: bool, buf: &mut Vec<u8>) -> bool {
         buf.clear();
         match self {
@@ -4665,8 +4669,23 @@ impl StreamStatusSource {
                     return false;
                 }
             }
-            Self::Remote { updates } => {
+            Self::Remote {
+                updates,
+                last_written,
+            } => {
                 let details = updates.borrow_and_update().clone();
+                let unchanged = last_written.as_mut().is_some_and(|last| {
+                    last.descriptor.remote_cursor = details.descriptor.remote_cursor;
+                    last.state == details.state
+                        && last.generation == details.generation
+                        && last.failure == details.failure
+                        && last.replay_gap == details.replay_gap
+                        && last.descriptor == details.descriptor
+                });
+                if unchanged {
+                    return true;
+                }
+                *last_written = Some(details.clone());
                 let status = DaemonStreamMessage::RemoteStatus {
                     session_id: Cow::Borrowed(session_id),
                     state: details.state,
@@ -12376,8 +12395,11 @@ impl DaemonServer {
                 descriptor,
                 initial: Box::new(initial),
             })
-        } else if let Ok(updates) = self.terminal_service.remote().subscribe(&session_id) {
-            Some(StreamStatusSource::Remote { updates })
+        } else if let Ok(updates) = self.terminal_service.remote().subscribe_status(&session_id) {
+            Some(StreamStatusSource::Remote {
+                updates,
+                last_written: None,
+            })
         } else {
             None
         };
@@ -12599,8 +12621,9 @@ impl DaemonServer {
                                     if !source.write_current_frame(&session_id, binary_output, &mut frame_buf) {
                                         break;
                                     }
-                                    if writer.write_all(&frame_buf).await.is_err()
-                                        || writer.flush().await.is_err()
+                                    if !frame_buf.is_empty()
+                                        && (writer.write_all(&frame_buf).await.is_err()
+                                            || writer.flush().await.is_err())
                                     {
                                         break;
                                     }
@@ -18913,6 +18936,97 @@ mod instance_lock_deadline_tests {
         drop(client_lines);
         let _ = server_handler.await;
         peer_task.abort();
+    }
+
+    #[test]
+    fn remote_status_source_skips_frames_that_differ_only_in_cursor() {
+        use crate::terminal::remote::{RemoteConnectionState, RemoteSessionDetails};
+        let details = RemoteSessionDetails {
+            descriptor: crate::terminal::remote::RemoteSessionDescriptor {
+                backend_session_id: "s1".to_string(),
+                target: crate::scoped_contracts::TargetRef {
+                    host_id: "test-host".to_string(),
+                    owner_id: "test-owner".to_string(),
+                    epoch: crate::scoped_contracts::Epoch(42),
+                    backend_session_id: "remote-target-id".to_string(),
+                },
+                config: crate::terminal::remote::RemoteSessionConfig {
+                    host: crate::ssh::SshHost {
+                        os: None,
+                        id: "test-host".to_string(),
+                        label: "test-host".to_string(),
+                        hostname: "127.0.0.1".to_string(),
+                        username: None,
+                        port: None,
+                        identity_file: None,
+                        jump_host: None,
+                        source: crate::ssh::SshHostSource::Config,
+                        auth_method: crate::ssh::SshAuthMethod::Agent,
+                        disabled: None,
+                        shell: None,
+                    },
+                    environment: crate::ssh::runtime::RemoteEnvironment {
+                        os: None,
+                        platform: crate::ssh::runtime::RemotePlatform::Posix,
+                        executor: crate::ssh::runtime::RemoteExecutor::Sh,
+                        version: "test".to_string(),
+                        home: "/home".to_string(),
+                        temp: "/tmp".to_string(),
+                        git: true,
+                    },
+                    helper: crate::ssh::helper_setup::HelperLocation {
+                        executable: "/bin/helper".to_string(),
+                        root: "/tmp".to_string(),
+                    },
+                    project_id: "proj".to_string(),
+                    project_path: "/proj".to_string(),
+                    worktree: None,
+                    agent_identity: None,
+                },
+                client_request_id: "req-123".to_string(),
+                remote_cursor: crate::ssh::bridge::RemoteCursor(0),
+                cols: 100,
+                rows: 30,
+            },
+            state: RemoteConnectionState::Connected,
+            generation: 4,
+            attempts: 0,
+            failure: None,
+            replay_gap: None,
+            pid: None,
+        };
+        let (tx, rx) = tokio::sync::watch::channel(details.clone());
+        let mut source = StreamStatusSource::Remote {
+            updates: rx,
+            last_written: None,
+        };
+        let mut buf = Vec::new();
+        assert!(source.write_current_frame("s1", false, &mut buf));
+        assert!(!buf.is_empty(), "the first frame after subscribe is always written");
+
+        let mut next = details.clone();
+        for cursor in 1..=100 {
+            next.descriptor.remote_cursor = crate::ssh::bridge::RemoteCursor(cursor);
+            next.pid = Some(crate::ssh::bridge::RemotePid(cursor as u32));
+            tx.send_replace(next.clone());
+            assert!(source.write_current_frame("s1", false, &mut buf));
+            assert!(buf.is_empty(), "cursor/pid-only change at {cursor} must not be re-sent");
+        }
+
+        next.state = RemoteConnectionState::Reconnecting;
+        next.generation = 5;
+        tx.send_replace(next.clone());
+        assert!(source.write_current_frame("s1", true, &mut buf));
+        assert!(!buf.is_empty(), "a state transition must be written");
+        assert!(source.write_current_frame("s1", true, &mut buf));
+        assert!(buf.is_empty(), "the same transition is written once");
+
+        let mut resubscribed = StreamStatusSource::Remote {
+            updates: tx.subscribe(),
+            last_written: None,
+        };
+        assert!(resubscribed.write_current_frame("s1", false, &mut buf));
+        assert!(!buf.is_empty(), "a new stream starts with the current status");
     }
 
     #[tokio::test]

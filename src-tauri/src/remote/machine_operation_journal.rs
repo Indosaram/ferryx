@@ -131,6 +131,35 @@ fn now() -> u64 {
         .expect("clock after epoch")
         .as_secs()
 }
+/// How long an answered or vanished card is kept after it was settled.
+const RESOLVED_PENDING_INPUT_TTL_SECS: u64 = 24 * 60 * 60;
+/// At most this many settled cards are kept, newest first.
+const RESOLVED_PENDING_INPUT_KEEP: usize = 100;
+
+/// Bounds the settled rows of the pending-input table. Every pane poll that settles a card rewrites
+/// the whole journal, so an unbounded tail of settled rows makes each of those writes grow. Settled
+/// rows older than [`RESOLVED_PENDING_INPUT_TTL_SECS`] go, then only the newest
+/// [`RESOLVED_PENDING_INPUT_KEEP`] stay. A card still open is never dropped: the agent is blocked
+/// on it.
+fn prune_resolved_pending_inputs(inputs: &mut BTreeMap<String, PendingInput>, now: u64) {
+    inputs.retain(|_, input| {
+        input
+            .resolution
+            .as_ref()
+            .is_none_or(|resolved| now.saturating_sub(resolved.at) < RESOLVED_PENDING_INPUT_TTL_SECS)
+    });
+    let mut settled: Vec<(u64, String)> = inputs
+        .iter()
+        .filter_map(|(key, input)| Some((input.resolution.as_ref()?.at, key.clone())))
+        .collect();
+    if settled.len() <= RESOLVED_PENDING_INPUT_KEEP {
+        return;
+    }
+    settled.sort_unstable_by(|a, b| b.cmp(a));
+    for (_, key) in settled.into_iter().skip(RESOLVED_PENDING_INPUT_KEEP) {
+        inputs.remove(&key);
+    }
+}
 fn key(device: &str, request: &str) -> String {
     serde_json::to_string(&(device, request)).expect("string tuple")
 }
@@ -716,12 +745,7 @@ impl MachineOperationJournal {
         if candidate.pending_inputs == before.pending_inputs {
             return Ok(recorded);
         }
-        candidate.pending_inputs.retain(|_, input| {
-            input
-                .resolution
-                .as_ref()
-                .is_none_or(|resolved| now.saturating_sub(resolved.at) < 7 * 86400)
-        });
+        prune_resolved_pending_inputs(&mut candidate.pending_inputs, now);
         self.persist(&mut state, candidate)?;
         Ok(recorded)
     }
@@ -878,15 +902,7 @@ impl MachineOperationJournal {
         Ok(result)
     }
     fn retain_recent(&self, candidate: &mut Store) {
-        let now = now();
-        // Bounded: answered cards are dropped after a week, so the journal cannot grow without
-        // limit. A card still open is never dropped - the agent is blocked on it.
-        candidate.pending_inputs.retain(|_, input| {
-            input
-                .resolution
-                .as_ref()
-                .is_none_or(|resolved| now.saturating_sub(resolved.at) < 7 * 86400)
-        });
+        prune_resolved_pending_inputs(&mut candidate.pending_inputs, now());
     }
     pub(crate) fn save_session(&self, session: MachineSession) -> Result<(), String> {
         let mut state = self.state.lock();
@@ -1405,5 +1421,101 @@ mod agent_stamp_tests {
             "changed stamp on newly-observed session must persist, got: {observed:?}"
         );
         assert_eq!(journal.agent_stamps().unwrap()["s2"], stamps("r3", 500, 600));
+    }
+
+    #[test]
+    fn a_burst_of_stamp_updates_is_one_journal_write_that_keeps_the_last_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("machine-operations.v1.json");
+        let journal = journal_with(&dir, &["s1"]);
+        let persists = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&persists);
+        *journal.probe.write() = Some(std::sync::Arc::new(move |phase| {
+            if phase == "persist" {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }));
+        let (queue, updates) = std::sync::mpsc::channel();
+        for revision in 0..20 {
+            queue
+                .send(crate::agent_control::events::JournalUpdate::Stamps(
+                    "s1".into(),
+                    stamps(&format!("r{revision}"), revision, revision),
+                ))
+                .unwrap();
+        }
+        // Closing the queue is the writer's shutdown: the pending batch must still be written.
+        drop(queue);
+        let (batch, closed) = crate::agent_control::events::next_journal_batch(
+            &updates,
+            std::time::Duration::from_millis(1),
+        )
+        .expect("the burst is one batch");
+        assert!(closed);
+        journal.record_journal(batch).unwrap();
+        assert!(crate::agent_control::events::next_journal_batch(
+            &updates,
+            std::time::Duration::from_millis(1)
+        )
+        .is_none());
+        assert_eq!(persists.load(std::sync::atomic::Ordering::SeqCst), 1);
+        drop(journal);
+        let reopened = MachineOperationJournal::open(path);
+        assert_eq!(reopened.agent_stamps().unwrap()["s1"], stamps("r19", 19, 19));
+    }
+}
+
+#[cfg(test)]
+mod pending_input_retention_tests {
+    use super::*;
+
+    const NOW: u64 = 10 * 86_400;
+
+    fn row(prompt: &str, resolved_at: Option<u64>) -> PendingInput {
+        let mut value = serde_json::json!({
+            "promptId": prompt,
+            "sessionId": "s1",
+            "screenRevision": "rev",
+            "openedAt": 1,
+        });
+        if let Some(at) = resolved_at {
+            value["resolution"] = serde_json::json!({ "at": at, "outcome": "gone" });
+        }
+        serde_json::from_value(value).expect("a pending input row")
+    }
+
+    #[test]
+    fn settled_rows_expire_after_a_day_and_open_rows_never_do() {
+        let mut inputs = BTreeMap::from([
+            ("open-old".to_string(), row("open-old", None)),
+            ("settled-old".to_string(), row("settled-old", Some(NOW - RESOLVED_PENDING_INPUT_TTL_SECS))),
+            ("settled-new".to_string(), row("settled-new", Some(NOW - 60))),
+        ]);
+        prune_resolved_pending_inputs(&mut inputs, NOW);
+        let kept: Vec<_> = inputs.keys().cloned().collect();
+        assert_eq!(kept, vec!["open-old".to_string(), "settled-new".to_string()]);
+    }
+
+    #[test]
+    fn only_the_newest_settled_rows_are_kept_and_every_open_row_stays() {
+        let mut inputs = BTreeMap::new();
+        for index in 0..150u64 {
+            let key = format!("settled-{index:03}");
+            inputs.insert(key.clone(), row(&key, Some(NOW - 1000 + index)));
+        }
+        for index in 0..120u64 {
+            let key = format!("open-{index:03}");
+            inputs.insert(key.clone(), row(&key, None));
+        }
+        prune_resolved_pending_inputs(&mut inputs, NOW);
+        let settled: Vec<_> = inputs
+            .iter()
+            .filter(|(_, input)| input.resolution.is_some())
+            .map(|(key, _)| key.clone())
+            .collect();
+        assert_eq!(settled.len(), RESOLVED_PENDING_INPUT_KEEP);
+        assert_eq!(settled.first().map(String::as_str), Some("settled-050"));
+        assert_eq!(settled.last().map(String::as_str), Some("settled-149"));
+        assert_eq!(inputs.values().filter(|input| input.is_open()).count(), 120);
     }
 }

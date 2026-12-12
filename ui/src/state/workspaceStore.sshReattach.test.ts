@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { workspaceReducer, type WorkspaceState } from "./workspaceStore";
+import { createLayoutState } from "./layout";
 
 describe("SSH same-process reattachment", () => {
   it("preserves agent identity, activity and pane layout when the stable backend is reattached", () => {
@@ -130,6 +131,24 @@ describe("SSH same-process reattachment", () => {
     });
     expect(gone.sessions.pane.backendSessionId).toBe("standby:pane");
     expect(gone.layout).toBe(state.layout);
+  });
+
+  it("keeps the state identity when SESSION_REMOTE_STATUS repeats the published status", () => {
+    const state: WorkspaceState = {
+      workspaceId: "ssh:host-one:project", worktrees: [], activeWorktreePath: "/srv/project",
+      sessions: { pane: { id: "pane", workspaceId: "ssh:host-one:project", cwd: "/srv/project", worktree: null,
+        backendSessionId: "active-backend", lifecycle: "working", daemonEpoch: "epoch" } },
+      layout: createLayoutState(), unreadTabIds: {}, unreadWorktreePaths: {},
+    };
+    const action = { type: "SESSION_REMOTE_STATUS" as const, daemonEpoch: "epoch",
+      status: { sessionId: "active-backend", state: "disconnected" as const, generation: 3,
+        failure: { kind: "network" as const, message: "timed out" }, replayGap: null } };
+    const first = workspaceReducer(state, action);
+    expect(first).not.toBe(state);
+    expect(workspaceReducer(first, { ...action, status: { ...action.status, failure: { ...action.status.failure } } })).toBe(first);
+    const next = workspaceReducer(first, { ...action, status: { ...action.status, generation: 4 } });
+    expect(next).not.toBe(first);
+    expect(next.sessions.pane.remoteGeneration).toBe(4);
   });
 
   it("ignores stale SESSION_BACKEND_UNAVAILABLE with backendSessionId: null when session is already bound", () => {

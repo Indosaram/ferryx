@@ -97,6 +97,26 @@ describe("sessionStatusStore", () => {
     expect(transport.load.mock.calls.length).toBeLessThan(10);
   });
 
+  it("throttles full-panel refetches while the hub reports setupRequired", async () => {
+    vi.useFakeTimers();
+    const transport = source(vi.fn(async () => ({ ...emptyPanelSnapshot(), setupRequired: true })));
+    await startSessionStatusStore();
+    expect(transport.load).toHaveBeenCalledTimes(1);
+    for (let i = 0; i < 50; i++) {
+      transport.emit({ type: "panel.session", session: session("local:s1", { updatedAtMs: 100 + i }) });
+    }
+    expect(transport.load).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(transport.load).toHaveBeenCalledTimes(2);
+    for (let i = 0; i < 50; i++) {
+      transport.emit({ type: "panel.session", session: session("local:s1", { updatedAtMs: 200 + i }) });
+    }
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(transport.load).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(transport.load).toHaveBeenCalledTimes(3);
+  });
+
   it("expires live working leases to seen, never to unread", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(1000);

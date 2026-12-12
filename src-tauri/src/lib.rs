@@ -1533,6 +1533,7 @@ fn start_remote_event_bridge<R: tauri::Runtime>(
                 Ok(mut events) => {
                     let _ = app.emit("desktop_local_projects_resync", ());
                     while let Some(event) = events.recv().await {
+                        crate::ipc::debug::record_webview_emit(&event.event, &event.payload);
                         if let Err(error) = app.emit(event.event.as_str(), event.payload) {
                             tracing::debug!("Failed to relay remote event: {error}");
                         }
@@ -2539,6 +2540,7 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         cmd_browser_import_password_file,
     ]);
     builder.invoke_handler(move |invoke: tauri::ipc::Invoke<R>| {
+        crate::ipc::debug::record_webview_invoke(invoke.message.command());
         if invoke.message.command() == "cmd_retry_paired_session" {
             let handler: Box<tauri::ipc::InvokeHandler<R>> =
                 Box::new(tauri::generate_handler![crate::ipc::paired_host::cmd_retry_paired_session]);

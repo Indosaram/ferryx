@@ -346,26 +346,36 @@ export function startSshRecovery(options: {
     }
     maxObservedGenerations.set(status.sessionId, Math.max(maxObserved ?? 0, status.generation));
 
-    const previous = latest.get(status.sessionId)?.state;
+    const previousStatus = latest.get(status.sessionId);
+    const previous = previousStatus?.state;
     const scheduler = getOrCreateScheduler(status.sessionId);
+    // A repeat of the status already published changes nothing: re-dispatching it and re-listing
+    // every session per repeat is what saturated the WebView main thread.
+    const unchanged = previousStatus !== undefined && sameRemoteStatus(previousStatus, status);
 
     if (status.state === "connected") {
-      setLatest(status.sessionId, status);
-      apply(status);
-      void reconcile(status, undefined, status);
+      if (!unchanged) {
+        setLatest(status.sessionId, status);
+        apply(status);
+        void reconcile(status, undefined, status);
+      }
 
-      const proof: RecoveryReceiptProof = {
-        token: scheduler.getToken(),
-        identityKey: scheduler.getIdentityKey(),
-      };
-      scheduler.reportReady(status, proof);
+      if (scheduler.getPhase() !== "ready") {
+        const proof: RecoveryReceiptProof = {
+          token: scheduler.getToken(),
+          identityKey: scheduler.getIdentityKey(),
+        };
+        scheduler.reportReady(status, proof);
+      }
       return;
     }
 
     if (status.state === "reconnecting") {
-      setLatest(status.sessionId, status);
-      apply(status);
-      void reconcile(status, undefined, status);
+      if (!unchanged) {
+        setLatest(status.sessionId, status);
+        apply(status);
+        void reconcile(status, undefined, status);
+      }
 
       if (scheduler.getPhase() === "ready") {
         scheduler.start(false);
@@ -452,6 +462,7 @@ export function startSshRecovery(options: {
     }
 
     if (status.state === "disconnected") {
+      if (unchanged) return;
       setLatest(status.sessionId, status);
       apply(status);
       void reconcile(status, undefined, status);
@@ -578,6 +589,17 @@ export function startSshRecovery(options: {
  * call, so each still sees a result issued after it asked, but a burst of remote status events
  * cannot queue one list per event behind the shared daemon connection.
  */
+function sameRemoteStatus(a: SshRecoveryStatus, b: SshRecoveryStatus): boolean {
+  return a.state === b.state
+    && a.generation === b.generation
+    && (a.daemonEpoch ?? null) === (b.daemonEpoch ?? null)
+    && (a.incarnation ?? null) === (b.incarnation ?? null)
+    && a.failure?.kind === b.failure?.kind
+    && a.failure?.message === b.failure?.message
+    && a.replayGap?.requestedAfterCursor === b.replayGap?.requestedAfterCursor
+    && a.replayGap?.availableFromCursor === b.replayGap?.availableFromCursor;
+}
+
 export function coalesceListCalls<T>(list: () => Promise<T>): () => Promise<T> {
   let inFlight: Promise<T> | null = null;
   let queued: Promise<T> | null = null;

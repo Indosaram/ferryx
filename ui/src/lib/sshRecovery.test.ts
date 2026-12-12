@@ -47,6 +47,28 @@ describe("SSH recovery", () => {
     expect(dispose).toHaveBeenCalledOnce();
   });
 
+  it("publishes a repeated identical status once and re-lists only on a transition", async () => {
+    let emit: (status: TerminalRemoteStatus) => Promise<void> | void = () => {};
+    const dispatch = vi.fn();
+    const list = vi.fn(async () => [{ sessionId: "stable", daemonEpoch: "new" }]);
+    const recovery = startSshRecovery({ sessions: [session], dispatch,
+      subscribe: async handler => { emit = handler; return vi.fn(); },
+      status: () => new Promise<RemoteSessionStatusResponse>(() => {}),
+      list, onError: error => { throw error; },
+    });
+    await recovery.subscribed;
+    const connected: TerminalRemoteStatus = { ...sshAuthority, sessionId: "stable", state: "connected", generation: 3, failure: null, replayGap: null };
+    for (let i = 0; i < 100; i++) await emit({ ...connected });
+    await vi.waitFor(() => expect(dispatch).toHaveBeenCalledTimes(2));
+    expect(dispatch.mock.calls.every(([action]) => action.status.generation === 3)).toBe(true);
+    expect(list).toHaveBeenCalledTimes(1);
+
+    await emit({ ...connected, generation: 4 });
+    await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+    expect(dispatch.mock.calls.at(-1)?.[0]).toMatchObject({ daemonEpoch: "new", status: { generation: 4 } });
+    recovery.stop();
+  });
+
   it.each([null, [], [{ sessionId: "stable", daemonEpoch: "new", running: false }]])("restores SSH identity without treating list availability or epoch as process loss: %j", live => {
     const layout = createLayoutState();
     layout.tabs = [{ id: "tab", sessionId: "pane", label: "SSH" }];

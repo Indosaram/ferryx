@@ -142,7 +142,7 @@ pub struct RemoteReplayGap {
     pub requested_after_cursor: RemoteCursor,
     pub available_from_cursor: RemoteCursor,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteSessionDetails {
     pub descriptor: RemoteSessionDescriptor,
@@ -281,6 +281,10 @@ pub(crate) struct Session {
     transport: Option<Arc<dyn Transport>>,
     task: Option<tokio::task::JoinHandle<()>>,
     updates: watch::Sender<RemoteSessionDetails>,
+    /// Same details as `updates`, but an output read that only advances `remote_cursor` stores
+    /// the new value without waking receivers. Feeds the daemon's per-stream `RemoteStatus`
+    /// frames, which must not be re-sent once per output chunk.
+    status: watch::Sender<RemoteSessionDetails>,
     /// Latest client-requested size that never reached the remote PTY because the
     /// session was disconnected or the in-flight RPC failed. Re-applied on the next
     /// successful connect so pane geometry survives the connection race instead of
@@ -321,11 +325,36 @@ pub(crate) struct Entry {
 impl Entry {
     fn notify(s: &Session) {
         s.updates.send_replace(s.details.clone());
+        s.status.send_replace(s.details.clone());
+    }
+    /// Output-read publication. `updates` keeps exact per-read wakeups; `status` stores the exact
+    /// details (cursor included) but only wakes when something other than `remote_cursor`
+    /// changed, or when `force` marks a transition the details cannot show (replay gap, agent ack).
+    fn notify_output(s: &Session, force: bool) {
+        s.updates.send_replace(s.details.clone());
+        publish_output_details(&s.status, &s.details, force);
     }
     #[cfg(all(test, unix))]
     pub(crate) fn notify_for_test(&self) {
         Self::notify(&self.state.lock());
     }
+}
+/// Stores `next` in the watch and returns whether receivers were woken. A cursor-only advance
+/// updates the stored value silently, so `borrow()`/`details()` still see the exact cursor while
+/// subscribers are not woken once per output chunk.
+fn publish_output_details(
+    updates: &watch::Sender<RemoteSessionDetails>,
+    next: &RemoteSessionDetails,
+    force: bool,
+) -> bool {
+    updates.send_if_modified(|current| {
+        current.descriptor.remote_cursor = next.descriptor.remote_cursor;
+        if !force && *current == *next {
+            return false;
+        }
+        *current = next.clone();
+        true
+    })
 }
 pub struct RemoteRuntime {
     sessions: Mutex<HashMap<String, Arc<Entry>>>,
@@ -700,6 +729,7 @@ impl RemoteRuntime {
             pid: None,
         };
         let (updates, _) = watch::channel(details.clone());
+        let (status, _) = watch::channel(details.clone());
         let (queue_tx, queue_rx) = mpsc::unbounded_channel();
         let permits = Arc::new(parking_lot::Mutex::new(QueuePermits {
             allocated_entries: 0,
@@ -709,6 +739,7 @@ impl RemoteRuntime {
             state: Mutex::new(Session {
                 details,
                 updates,
+                status,
                 transport: None,
                 task: None,
                 pending_size: None,
@@ -836,6 +867,14 @@ impl RemoteRuntime {
         id: &str,
     ) -> Result<watch::Receiver<RemoteSessionDetails>, RemoteFailure> {
         Ok(self.entry(id)?.state.lock().updates.subscribe())
+    }
+    /// Like [`Self::subscribe`], but not woken by output reads that only advance the cursor;
+    /// `borrow()` still returns the exact current cursor.
+    pub fn subscribe_status(
+        &self,
+        id: &str,
+    ) -> Result<watch::Receiver<RemoteSessionDetails>, RemoteFailure> {
+        Ok(self.entry(id)?.state.lock().status.subscribe())
     }
     /// Atomically captures the history snapshot from the hub while holding the remote session lock,
     /// guaranteeing the snapshot and remote generation cannot desync across reconnects.
@@ -1301,6 +1340,7 @@ impl RemoteRuntime {
             pid: state.pid,
         };
         let (updates, _) = watch::channel(details.clone());
+        let (status, _) = watch::channel(details.clone());
         let (queue_tx, queue_rx) = mpsc::unbounded_channel();
         let permits = Arc::new(parking_lot::Mutex::new(QueuePermits {
             allocated_entries: 0,
@@ -1310,6 +1350,7 @@ impl RemoteRuntime {
             state: Mutex::new(Session {
                 details,
                 updates,
+                status,
                 transport: transport.clone(),
                 task: None,
                 pending_size: state.pending_size,
@@ -1644,6 +1685,7 @@ async fn run(
                     }
                 }
                 s.details.descriptor.remote_cursor = read.cursor;
+                let ack_before = s.agent_ack;
                 if let Some(ref snapshot) = read.agent_state {
                     let sink_guard = sink.read();
                     if let Some(new_ack) = process_agent_snapshot(
@@ -1656,7 +1698,7 @@ async fn run(
                         s.agent_ack = new_ack;
                     }
                 }
-                Entry::notify(&s);
+                Entry::notify_output(&s, read.gap || s.agent_ack != ack_before);
                 drop(s);
                 spawn_program_status_replies(&e, generation, replies);
                 if read.exited {
@@ -1823,6 +1865,7 @@ async fn run_live(
             }
         }
         s.details.descriptor.remote_cursor = read.cursor;
+        let ack_before = s.agent_ack;
         if let Some(ref snapshot) = read.agent_state {
             let sink_guard = sink.read();
             if let Some(new_ack) = process_agent_snapshot(
@@ -1835,7 +1878,7 @@ async fn run_live(
                 s.agent_ack = new_ack;
             }
         }
-        Entry::notify(&s);
+        Entry::notify_output(&s, read.gap || s.agent_ack != ack_before);
         if read.exited {
             let failure = RemoteFailure::new(RemoteFailureKind::Expired, "Remote target exited");
             fail(&mut s, failure);
@@ -2260,6 +2303,148 @@ mod tests {
             cols: 100,
             rows: 30,
         }
+    }
+
+    fn sample_details(cursor: u64) -> RemoteSessionDetails {
+        RemoteSessionDetails {
+            descriptor: sample_descriptor("sess-status", cursor),
+            state: RemoteConnectionState::Connected,
+            generation: 3,
+            attempts: 0,
+            failure: None,
+            replay_gap: None,
+            pid: Some(RemotePid(7)),
+        }
+    }
+
+    #[test]
+    fn status_publication_skips_cursor_only_reads_and_wakes_once_per_transition() {
+        let (tx, mut rx) = watch::channel(sample_details(0));
+        let mut next = sample_details(0);
+        for cursor in 1..=1000 {
+            next.descriptor.remote_cursor = RemoteCursor(cursor);
+            assert!(!publish_output_details(&tx, &next, false));
+        }
+        assert!(!rx.has_changed().unwrap(), "cursor-only reads must not wake receivers");
+        assert_eq!(rx.borrow().descriptor.remote_cursor, RemoteCursor(1000));
+
+        next.state = RemoteConnectionState::Reconnecting;
+        next.descriptor.remote_cursor = RemoteCursor(1001);
+        assert!(publish_output_details(&tx, &next, false));
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(rx.borrow_and_update().state, RemoteConnectionState::Reconnecting);
+        assert!(!publish_output_details(&tx, &next, false));
+        assert!(!rx.has_changed().unwrap(), "a repeated state must not wake again");
+
+        next.replay_gap = Some(RemoteReplayGap {
+            requested_after_cursor: RemoteCursor(1001),
+            available_from_cursor: RemoteCursor(1005),
+        });
+        assert!(publish_output_details(&tx, &next, false));
+        assert_eq!(rx.borrow_and_update().replay_gap, next.replay_gap);
+        assert!(publish_output_details(&tx, &next, true), "forced publication always wakes");
+        assert!(rx.has_changed().unwrap());
+    }
+
+    fn status_read(target: &TargetRef, cursor: u64, gap: bool) -> ReadResult {
+        ReadResult {
+            target: target.clone(),
+            pid: RemotePid(777),
+            cwd: "/proj".into(),
+            cursor: RemoteCursor(cursor),
+            after_sequence: cursor,
+            gap,
+            exited: false,
+            chunks: vec![ReadChunk {
+                cursor: RemoteCursor(cursor),
+                sequence: cursor,
+                data_base64: String::new(),
+                bytes: format!("c{cursor};").into_bytes(),
+            }],
+            agent_state: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_status_stream_is_not_woken_by_cursor_only_reads() {
+        let hub = Arc::new(TerminalOutputHub::default());
+        let runtime = RemoteRuntime::with_connector(
+            hub.clone(),
+            Arc::new(NonConnectingDialer { calls: AtomicUsize::new(0) }),
+        );
+        let (tx, rx) = mpsc::unbounded_channel();
+        let transport = Arc::new(TestTransport {
+            reads: tokio::sync::Mutex::new(rx),
+            describes: AtomicUsize::new(0),
+            writes: AtomicUsize::new(0),
+            resizes: AtomicUsize::new(0),
+            stops: AtomicUsize::new(0),
+            bridge_client: None,
+        });
+        let descriptor = sample_descriptor("sess-status", 0);
+        let target = descriptor.target.clone();
+        runtime
+            .import_transferred(
+                RemoteExportState {
+                    descriptor,
+                    generation: 1,
+                    pending_size: None,
+                    pid: Some(RemotePid(777)),
+                    bridge_transfer: None,
+                },
+                Some(transport),
+            )
+            .expect("live import");
+        let mut output = hub
+            .subscribe_with_sequence("sess-status", None)
+            .expect("hub session")
+            .receiver;
+        async fn next_chunk(
+            output: &mut tokio::sync::broadcast::Receiver<crate::terminal::output_hub::OutputChunk>,
+        ) -> crate::terminal::output_hub::OutputChunk {
+            tokio::time::timeout(Duration::from_secs(5), output.recv())
+                .await
+                .expect("output deadline")
+                .expect("output channel")
+        }
+
+        // The first read proves the pump finished its connect-time publications.
+        tx.send(Ok(status_read(&target, 1, false))).unwrap();
+        while &*next_chunk(&mut output).await.bytes != b"c1;" {}
+        let mut status = runtime.subscribe_status("sess-status").unwrap();
+        let mut all = runtime.subscribe("sess-status").unwrap();
+        all.borrow_and_update();
+
+        for cursor in 2..=1001 {
+            tx.send(Ok(status_read(&target, cursor, false))).unwrap();
+            assert_eq!(&*next_chunk(&mut output).await.bytes, format!("c{cursor};").as_bytes());
+        }
+        // `details` takes the session lock the pump publishes under, so the last read is settled.
+        let details = runtime.details("sess-status").unwrap();
+        assert_eq!(details.descriptor.remote_cursor, RemoteCursor(1001));
+        assert!(!status.has_changed().unwrap(), "1000 cursor-only reads woke the status stream");
+        assert_eq!(status.borrow().descriptor.remote_cursor, RemoteCursor(1001));
+        assert!(all.has_changed().unwrap(), "exact-cursor subscribers still see every read");
+
+        // A replay gap is a transition: exactly one wakeup carrying the gap and the exact cursor.
+        tx.send(Ok(status_read(&target, 1010, true))).unwrap();
+        loop {
+            if !next_chunk(&mut output).await.bytes.is_empty() {
+                break;
+            }
+        }
+        runtime.details("sess-status").unwrap();
+        assert!(status.has_changed().unwrap());
+        let gap = status.borrow_and_update().clone();
+        assert_eq!(gap.descriptor.remote_cursor, RemoteCursor(1010));
+        assert_eq!(
+            gap.replay_gap,
+            Some(RemoteReplayGap {
+                requested_after_cursor: RemoteCursor(1001),
+                available_from_cursor: RemoteCursor(1010),
+            })
+        );
+        assert!(!status.has_changed().unwrap(), "a transition must wake exactly once");
     }
 
     #[tokio::test]

@@ -23,6 +23,7 @@ import { onAgentSpawned, type AgentSpawnedEvent } from "../lib/agentSpawned";
 import { ensureTerminalEvents, terminalEventBus } from "../lib/terminalEvents";
 import { isAbsoluteTerminalCwd } from "../lib/terminalCwd";
 import { switchDebug } from "../lib/switchDebug";
+import { recordDispatch } from "../lib/perfCounters";
 import { planWorktreeSessionAdoption } from "./orphanAdoption";
 import { withTimeout } from "../lib/withTimeout";
 import { isPairedWorkspaceId, isRemoteWorkspaceId, resolvePairedStartup } from "../lib/remoteProject";
@@ -1487,6 +1488,7 @@ function useWorkspaceStoreCore({
 
   const dispatch = useCallback(
     (action: WorkspaceAction) => {
+      recordDispatch(action.type);
       dispatchDepthRef.current += 1;
       try {
         const previous = stateRef.current;
@@ -4353,10 +4355,22 @@ function workspaceHostId(workspaceId: string, projects: readonly RegisteredProje
   return "local";
 }
 
+const scopedAttentionMaps = new WeakMap<AttentionBySessionId, boolean>();
+
+/** Attention maps are immutable once built, so whether one is scoped is computed once per map. */
+function isScopedAttentionMap(entries: AttentionBySessionId): boolean {
+  let scoped = scopedAttentionMaps.get(entries);
+  if (scoped === undefined) {
+    scoped = Object.keys(entries).some((key) => key.includes("\0"));
+    scopedAttentionMaps.set(entries, scoped);
+  }
+  return scoped;
+}
+
 function workspaceSessionAttention(entries: AttentionBySessionId, workspaceId: string | undefined, backendId: string) {
   const scoped = entries[`${workspaceId}\0${backendId}`] ?? entries[`${workspaceHostId(workspaceId ?? "default")}\0${backendId}`];
   // Legacy callers supply only backend ids. A scoped map must never fall back across hosts.
-  return scoped ?? (Object.keys(entries).some((key) => key.includes("\0")) ? undefined : entries[backendId]);
+  return scoped ?? (isScopedAttentionMap(entries) ? undefined : entries[backendId]);
 }
 
 /** Add live sessions with no mounted or parked tab to both sidebar activity projections. */
@@ -5351,6 +5365,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
     case "SESSION_REMOTE_STATUS": {
       const sessions = { ...state.sessions };
       const lostSessionIds: string[] = [];
+      let changed = false;
       for (const [id, session] of Object.entries(sessions)) {
         if (session.backendSessionId !== action.status.sessionId || !isRemoteWorkspaceId(session.workspaceId)) continue;
         // Only an expired target failure confirms process loss. Retry exhaustion also emits an
@@ -5365,20 +5380,32 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
           // its identity and agent on a standby backend and is resumed on the same remote host.
           lostSessionIds.push(id);
           sessions[id] = remoteSessionGone(session, action.status.failure);
+          changed = true;
           continue;
         }
         const epochChanged = action.daemonEpoch != null && action.daemonEpoch !== session.daemonEpoch;
+        const lifecycle = action.status.state === "connected" ? "running" : session.lifecycle;
+        // A repeated status must keep the state identity, or every repeat invalidates the
+        // sidebar summaries of every mounted and parked workspace.
+        if (!epochChanged
+          && session.remoteConnectionState === action.status.state
+          && session.remoteGeneration === action.status.generation
+          && sameData(session.remoteFailure ?? null, action.status.failure ?? null)
+          && sameData(session.remoteReplayGap ?? null, action.status.replayGap ?? null)
+          && session.lifecycle === lifecycle) continue;
+        changed = true;
         sessions[id] = {
           ...session,
           remoteConnectionState: action.status.state,
           remoteGeneration: action.status.generation,
           remoteFailure: action.status.failure,
           remoteReplayGap: action.status.replayGap,
-          lifecycle: lost ? "exited" : action.status.state === "connected" ? "running" : session.lifecycle,
+          lifecycle,
           ...(action.daemonEpoch != null ? { daemonEpoch: action.daemonEpoch } : {}),
           ...(epochChanged ? { lastOutputSequence: null } : {}),
         };
       }
+      if (!changed) return state;
       return settleActivityForDeadSessions({ ...state, sessions }, lostSessionIds);
     }
     case "REMOTE_SESSION_GONE": {

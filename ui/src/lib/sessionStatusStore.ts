@@ -32,6 +32,9 @@ export function effectiveSessionAttentionGroup(session: FleetSession, nowMs = Da
 
 type Ack = { episodeId: string | null; promptId: string | null; ackedAtMs: number };
 
+/** Spacing of the full-panel refetches a device keeps doing while its hub reports setupRequired. */
+const SETUP_REQUIRED_REFRESH_MS = 5000;
+
 function createStore(source: SessionStatusSource = {}) {
   let raw = emptyPanelSnapshot();
   let version = 0;
@@ -182,7 +185,12 @@ function createStore(source: SessionStatusSource = {}) {
     journal?.push(event);
     raw = applyPanelEvent(raw, event);
     publish();
-    if (started && !inFlight && (!loaded || raw.setupRequired)) void reload();
+    if (started && !inFlight) {
+      if (!loaded) void reload();
+      // A standby device reports setupRequired for as long as its hub is down; refetching the
+      // whole panel per event there is a hot loop, so those refreshes ride the throttled timer.
+      else if (raw.setupRequired) scheduleReload();
+    }
   }
 
   function reload(): Promise<void> {
@@ -223,7 +231,7 @@ function createStore(source: SessionStatusSource = {}) {
       const baseline = !loaded && sequence === 0;
       loaded = true;
       failures = 0;
-      nextReloadAt = Date.now() + 1000;
+      nextReloadAt = Date.now() + (next.setupRequired ? SETUP_REQUIRED_REFRESH_MS : 1000);
       publish(baseline);
     }, (error: unknown) => {
       if (epoch !== generation) return;

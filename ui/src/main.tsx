@@ -90,6 +90,8 @@ async function boot() {
     }
     const { installDesktopLaneLifecycleTransport } = await import("./lib/desktopLaneLifecycle");
     installDesktopLaneLifecycleTransport();
+    const { startPerfCounters } = await import("./lib/perfCounters");
+    import.meta.hot?.dispose(startPerfCounters());
     const { default: App } = await import("./App");
     void bootTrace("app.imported");
     ReactDOM.createRoot(el).render(

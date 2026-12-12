@@ -241,6 +241,8 @@ pub fn should_persist_entry(debug_enabled: bool, event: &str) -> bool {
         || event.starts_with("terminal.surface.input.stage")
         || event.starts_with("terminal.surface.input.stall")
         || event.starts_with("app.watchdog")
+        // Periodic traffic and long-task summaries: at most one record per kind every 30 s.
+        || event.starts_with("app.perf.")
         // Per-chunk render receipts are debug-only: one disk write per output chunk is the
         // dominant idle-and-streaming cost of a release build.
         || (event.starts_with("terminal.render.") && event != "terminal.render.vt_consumed")
@@ -404,6 +406,22 @@ pub fn is_allowlisted_detail_key(k: &str) -> bool {
             | "registrationAttempt"
             | "recoveredFromHmr"
             | "backendOverride"
+            // `app.perf.*` summaries (WebView traffic, frontend long tasks and dispatches).
+            | "intervalMs"
+            | "emits"
+            | "invokes"
+            | "dispatches"
+            | "name"
+            | "count"
+            | "bytes"
+            | "emitCount"
+            | "emitBytes"
+            | "invokeCount"
+            | "dispatchCount"
+            | "longTaskCount"
+            | "longTaskTotalMs"
+            | "longTaskMaxMs"
+            | "truncated"
     )
 }
 
@@ -534,6 +552,152 @@ pub(crate) fn log_native_switch_debug(entry: Value) {
     tauri::async_runtime::spawn_blocking(persist);
     #[cfg(not(feature = "desktop"))]
     std::thread::spawn(persist);
+}
+
+/// Event name of the periodic WebView traffic summary.
+pub const WEBVIEW_TRAFFIC_EVENT: &str = "app.perf.webview_traffic";
+/// A summary is written once this much time has passed since the window opened, on the next
+/// counted call, so an idle app writes nothing.
+const TRAFFIC_SUMMARY_INTERVAL_MS: u64 = 30_000;
+/// Names listed per kind; the rest are only in the totals, which keeps a record under
+/// [`MAX_ENTRY_BYTES`].
+const TRAFFIC_SUMMARY_TOP: usize = 12;
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct Traffic {
+    count: u64,
+    bytes: u64,
+}
+
+#[derive(Clone, Copy)]
+enum TrafficKind {
+    Emit,
+    Invoke,
+}
+
+/// Events the desktop emitted to its WebView and invoke calls the WebView made, by name, since
+/// `started_ms`.
+#[derive(Default)]
+struct TrafficWindow {
+    started_ms: u64,
+    emits: HashMap<String, Traffic>,
+    invokes: HashMap<String, Traffic>,
+}
+
+impl TrafficWindow {
+    fn add(&mut self, kind: TrafficKind, name: &str, bytes: u64) {
+        let map = match kind {
+            TrafficKind::Emit => &mut self.emits,
+            TrafficKind::Invoke => &mut self.invokes,
+        };
+        if let Some(slot) = map.get_mut(name) {
+            slot.count += 1;
+            slot.bytes += bytes;
+            return;
+        }
+        // The name is copied only the first time it is seen in a window.
+        let slot = map.entry(name.to_owned()).or_default();
+        slot.count += 1;
+        slot.bytes += bytes;
+    }
+
+    /// The summary record once the window is at least [`TRAFFIC_SUMMARY_INTERVAL_MS`] old; the
+    /// window then restarts at `now_ms`.
+    fn take_summary_if_due(&mut self, now_ms: u64) -> Option<Value> {
+        let interval_ms = now_ms.saturating_sub(self.started_ms);
+        if interval_ms < TRAFFIC_SUMMARY_INTERVAL_MS {
+            return None;
+        }
+        let summary = traffic_summary(interval_ms, &self.emits, &self.invokes);
+        self.emits.clear();
+        self.invokes.clear();
+        self.started_ms = now_ms;
+        summary
+    }
+}
+
+/// The `app.perf.webview_traffic` record, or `None` when nothing was counted.
+fn traffic_summary(
+    interval_ms: u64,
+    emits: &HashMap<String, Traffic>,
+    invokes: &HashMap<String, Traffic>,
+) -> Option<Value> {
+    if emits.is_empty() && invokes.is_empty() {
+        return None;
+    }
+    fn top(map: &HashMap<String, Traffic>, with_bytes: bool) -> Vec<Value> {
+        let mut rows: Vec<(&String, &Traffic)> = map.iter().collect();
+        rows.sort_by(|a, b| b.1.count.cmp(&a.1.count).then_with(|| a.0.cmp(b.0)));
+        rows.into_iter()
+            .take(TRAFFIC_SUMMARY_TOP)
+            .map(|(name, traffic)| {
+                if with_bytes {
+                    serde_json::json!({ "name": name, "count": traffic.count, "bytes": traffic.bytes })
+                } else {
+                    serde_json::json!({ "name": name, "count": traffic.count })
+                }
+            })
+            .collect()
+    }
+    Some(serde_json::json!({
+        "event": WEBVIEW_TRAFFIC_EVENT,
+        "details": {
+            "intervalMs": interval_ms,
+            "emitCount": emits.values().map(|t| t.count).sum::<u64>(),
+            "emitBytes": emits.values().map(|t| t.bytes).sum::<u64>(),
+            "invokeCount": invokes.values().map(|t| t.count).sum::<u64>(),
+            "emits": top(emits, true),
+            "invokes": top(invokes, false),
+            "truncated": emits.len() > TRAFFIC_SUMMARY_TOP || invokes.len() > TRAFFIC_SUMMARY_TOP,
+        },
+    }))
+}
+
+static TRAFFIC: Mutex<Option<TrafficWindow>> = Mutex::new(None);
+
+fn record_traffic(kind: TrafficKind, name: &str, bytes: u64) {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0);
+    let summary = {
+        let mut guard = TRAFFIC.lock().unwrap_or_else(|p| p.into_inner());
+        let window = guard.get_or_insert_with(|| TrafficWindow {
+            started_ms: now_ms,
+            ..TrafficWindow::default()
+        });
+        window.add(kind, name, bytes);
+        window.take_summary_if_due(now_ms)
+    };
+    // Written by the switch-debug sink on a blocking thread, outside the counter lock.
+    if let Some(summary) = summary {
+        log_native_switch_debug(summary);
+    }
+}
+
+/// Counts bytes a serializer writes without keeping them.
+struct ByteCounter(u64);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len() as u64;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Counts one event emitted to the WebView and its JSON payload size.
+pub fn record_webview_emit<S: Serialize + ?Sized>(event: &str, payload: &S) {
+    let mut counter = ByteCounter(0);
+    let _ = serde_json::to_writer(&mut counter, payload);
+    record_traffic(TrafficKind::Emit, event, counter.0);
+}
+
+/// Counts one invoke call from the WebView.
+pub fn record_webview_invoke(command: &str) {
+    record_traffic(TrafficKind::Invoke, command, 0);
 }
 
 fn append_switch_debug_entry(
@@ -824,6 +988,59 @@ pub fn collect_pane_liveness(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn traffic_window_writes_one_summary_per_interval_and_only_when_nonzero() {
+        let mut window = TrafficWindow { started_ms: 1_000, ..TrafficWindow::default() };
+        assert!(window.take_summary_if_due(1_000 + TRAFFIC_SUMMARY_INTERVAL_MS).is_none(), "nothing counted");
+        window.started_ms = 1_000;
+        for _ in 0..3 {
+            window.add(TrafficKind::Emit, "supervisor_panel_event", 40);
+        }
+        window.add(TrafficKind::Emit, "terminal_remote_status", 10);
+        window.add(TrafficKind::Invoke, "cmd_supervisor_panel", 0);
+        window.add(TrafficKind::Invoke, "cmd_supervisor_panel", 0);
+        assert!(window.take_summary_if_due(1_000 + TRAFFIC_SUMMARY_INTERVAL_MS - 1).is_none());
+        let due = 1_000 + TRAFFIC_SUMMARY_INTERVAL_MS;
+        let summary = window.take_summary_if_due(due).expect("a due summary");
+        assert_eq!(
+            summary,
+            serde_json::json!({
+                "event": WEBVIEW_TRAFFIC_EVENT,
+                "details": {
+                    "intervalMs": TRAFFIC_SUMMARY_INTERVAL_MS,
+                    "emitCount": 4,
+                    "emitBytes": 130,
+                    "invokeCount": 2,
+                    "emits": [
+                        { "name": "supervisor_panel_event", "count": 3, "bytes": 120 },
+                        { "name": "terminal_remote_status", "count": 1, "bytes": 10 },
+                    ],
+                    "invokes": [{ "name": "cmd_supervisor_panel", "count": 2 }],
+                    "truncated": false,
+                },
+            })
+        );
+        assert_eq!(window.started_ms, due, "the next window starts at the flush");
+        assert!(window.emits.is_empty() && window.invokes.is_empty());
+    }
+
+    #[test]
+    fn traffic_summary_survives_sanitization_and_persists_in_release() {
+        let mut emits = HashMap::new();
+        for index in 0..40 {
+            emits.insert(format!("event_with_a_fairly_long_name_{index:02}"), Traffic { count: index, bytes: 1 << 20 });
+        }
+        let summary = traffic_summary(30_000, &emits, &HashMap::new()).expect("a summary");
+        let details = sanitize_switch_debug_details(WEBVIEW_TRAFFIC_EVENT, &summary["details"]);
+        assert_eq!(details, summary["details"], "every summary key is allowlisted");
+        assert_eq!(details["emits"].as_array().map(Vec::len), Some(TRAFFIC_SUMMARY_TOP));
+        assert_eq!(details["emits"][0]["name"], "event_with_a_fairly_long_name_39");
+        assert_eq!(details["truncated"], true);
+        assert!(serde_json::to_string(&summary).unwrap().len() < MAX_ENTRY_BYTES);
+        assert!(should_persist_to_disk_entry(false, WEBVIEW_TRAFFIC_EVENT));
+        assert!(should_persist_to_disk_entry(false, "app.perf.frontend"));
+    }
 
     #[test]
     fn parsed_entries_append_to_injected_portable_root() {
