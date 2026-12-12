@@ -958,7 +958,7 @@ dependencies = [
 
 [[package]]
 name = "ferryx-mobile"
-version = "1.0.0"
+version = "1.4.0"
 dependencies = [
  "block2",
  "objc2",
