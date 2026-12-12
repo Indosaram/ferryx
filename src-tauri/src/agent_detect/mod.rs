@@ -1399,11 +1399,24 @@ mod parity_screens {
     #[test]
     fn pattern_sets_detect_the_rule_that_rule_by_rule_matching_detects() {
         let engine = default_engine();
-        assert!(engine.uses_pattern_sets(), "a shipped region fell back to per-rule matching");
+        assert!(
+            engine.uses_pattern_sets(),
+            "a shipped region fell back to per-rule matching"
+        );
         let wide = "x".repeat(200);
-        let mut texts: Vec<&str> = all_fixtures().into_iter().map(|(_, (_, text))| text).collect();
+        let mut texts: Vec<&str> = all_fixtures()
+            .into_iter()
+            .map(|(_, (_, text))| text)
+            .collect();
         texts.extend(["", "$ ", wide.as_str(), "  \n\n  "]);
-        let titles = ["", "⠋ Claude Code", "✳ Claude Code", "codex", "OpenCode", "pi - ferryx"];
+        let titles = [
+            "",
+            "⠋ Claude Code",
+            "✳ Claude Code",
+            "codex",
+            "OpenCode",
+            "pi - ferryx",
+        ];
         let mut matched = 0;
         for text in &texts {
             for title in titles {

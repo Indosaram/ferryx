@@ -323,7 +323,8 @@ impl DetectionEngine {
         self.sorted_rules.iter().find_map(|entry| {
             let manifest = &self.manifests[entry.manifest_idx];
             let rule = &manifest.rules[entry.rule_idx];
-            rule.matches(input).then(|| (manifest.id.clone(), rule.id.clone()))
+            rule.matches(input)
+                .then(|| (manifest.id.clone(), rule.id.clone()))
         })
     }
 
