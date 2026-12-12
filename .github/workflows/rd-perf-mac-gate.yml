@@ -1,0 +1,124 @@
+name: RD perf macOS gate (one-off)
+
+# One-off verification gate for the RD perf branch. No caches: the repository's 10 GB
+# Actions cache cap must not evict main's entries.
+on:
+  push:
+    branches:
+      - 'ci/rd-perf-mac-20261212'
+      - 'ci/rd-perf-mac-base-20261212'
+
+jobs:
+  gate:
+    name: RD perf gate (macOS)
+    runs-on: macos-15
+    timeout-minutes: 300
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+      DYLD_FALLBACK_LIBRARY_PATH: ${{ github.workspace }}/src-tauri/resources/ffmpeg/sdk/lib
+    steps:
+      - name: 'Checkout repository (submodules: recursive)'
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+          use-cache: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+          components: rustfmt, clippy
+
+      - name: Configure git identity and TMPDIR for fixtures
+        shell: bash
+        run: |
+          git config --global user.name "ferryx-ci"
+          git config --global user.email "ferryx-ci@users.noreply.github.com"
+          git config --global init.defaultBranch main
+          ISOLATED_TMPDIR="${RUNNER_TEMP}/ferryx-ci-tmp"
+          mkdir -p "$ISOLATED_TMPDIR"
+          echo "TMPDIR=$ISOLATED_TMPDIR" >> "$GITHUB_ENV"
+          echo "GIT_CEILING_DIRECTORIES=$ISOLATED_TMPDIR" >> "$GITHUB_ENV"
+          df -h . "$RUNNER_TEMP"
+
+      - name: Fetch FFmpeg SDK (remote-desktop)
+        run: bun scripts/fetch-ffmpeg.mjs --target aarch64-apple-darwin
+
+      - name: s1 cargo fmt --check
+        id: s1
+        continue-on-error: true
+        shell: bash
+        run: |
+          rc=0
+          (cd crates/ferryx-rd && cargo fmt --all --check) || rc=1
+          (cd src-tauri && cargo fmt --all --check) || rc=1
+          exit $rc
+
+      - name: s6a bun install + ui build (needed for Tauri asset embed)
+        id: s6a
+        continue-on-error: true
+        shell: bash
+        run: |
+          bun install --frozen-lockfile || bun install
+          bun install --cwd ui --frozen-lockfile || bun install --cwd ui
+          bun run --cwd ui build
+
+      - name: s2 ferryx-rd clippy
+        id: s2
+        continue-on-error: true
+        working-directory: crates/ferryx-rd
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: s3 ferryx-rd test
+        id: s3
+        continue-on-error: true
+        working-directory: crates/ferryx-rd
+        run: cargo test --workspace --no-fail-fast
+
+      - name: s4 src-tauri cargo check --all-targets
+        id: s4
+        continue-on-error: true
+        run: cargo check --manifest-path src-tauri/Cargo.toml --all-targets
+
+      - name: s5 src-tauri lib remote_desktop tests
+        id: s5
+        continue-on-error: true
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib remote_desktop
+
+      - name: s6b ui test
+        id: s6b
+        continue-on-error: true
+        run: bun run --cwd ui test
+
+      - name: Disk usage
+        if: always()
+        run: df -h . "$RUNNER_TEMP"
+
+      - name: Gate verdict
+        if: always()
+        shell: bash
+        run: |
+          failed=""
+          [ "${{ steps.s1.outcome }}" = success ] || failed="$failed s1-fmt(${{ steps.s1.outcome }})"
+          [ "${{ steps.s2.outcome }}" = success ] || failed="$failed s2-clippy(${{ steps.s2.outcome }})"
+          [ "${{ steps.s3.outcome }}" = success ] || failed="$failed s3-rd-test(${{ steps.s3.outcome }})"
+          [ "${{ steps.s4.outcome }}" = success ] || failed="$failed s4-tauri-check(${{ steps.s4.outcome }})"
+          [ "${{ steps.s5.outcome }}" = success ] || failed="$failed s5-tauri-rd-test(${{ steps.s5.outcome }})"
+          [ "${{ steps.s6a.outcome }}" = success ] || failed="$failed s6a-ui-build(${{ steps.s6a.outcome }})"
+          [ "${{ steps.s6b.outcome }}" = success ] || failed="$failed s6b-ui-test(${{ steps.s6b.outcome }})"
+          if [ -n "$failed" ]; then echo "GATE FAILED:$failed"; exit 1; fi
+          echo "GATE PASSED"
