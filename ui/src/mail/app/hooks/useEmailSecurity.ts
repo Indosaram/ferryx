@@ -3,6 +3,10 @@ import * as api from "../api";
 import i18next from "i18next";
 import type { EmailDetail } from "../types";
 import type { PgpVerifyResult, SmimeVerifyResult } from "../types";
+import { MAIL_ERROR_CODES, mailErrorCode } from "../mail_errors";
+
+/** Why the reader asks for the passphrase of a protected PGP private key. */
+export type PgpPassphrasePrompt = "required" | "incorrect";
 
 interface UseEmailSecurityOptions {
   emailDetail: EmailDetail | null;
@@ -15,7 +19,9 @@ interface UseEmailSecurityResult {
   pgpDecrypting: boolean;
   pgpDecryptError: string | null;
   pgpVerifyResult: PgpVerifyResult | null;
-  handlePgpDecrypt: () => Promise<void>;
+  /** Set while the private key waits for its passphrase; decrypt again with it. */
+  pgpPassphrasePrompt: PgpPassphrasePrompt | null;
+  handlePgpDecrypt: (passphrase?: string) => Promise<void>;
   handlePgpVerify: () => Promise<void>;
   isSmimeEncrypted: boolean;
   isSmimeSigned: boolean;
@@ -35,6 +41,7 @@ export function useEmailSecurity({
   const [pgpDecrypting, setPgpDecrypting] = useState(false);
   const [pgpDecryptError, setPgpDecryptError] = useState<string | null>(null);
   const [pgpVerifyResult, setPgpVerifyResult] = useState<PgpVerifyResult | null>(null);
+  const [pgpPassphrasePrompt, setPgpPassphrasePrompt] = useState<PgpPassphrasePrompt | null>(null);
 
   const [smimeDecryptedText, setSmimeDecryptedText] = useState<string | null>(null);
   const [smimeDecrypting, setSmimeDecrypting] = useState(false);
@@ -66,17 +73,24 @@ export function useEmailSecurity({
     bodyText.includes("signed-data") ||
     bodyText.includes("multipart/signed");
 
-  const handlePgpDecrypt = useCallback(async () => {
+  const handlePgpDecrypt = useCallback(async (passphrase?: string) => {
     if (!email) return;
     const generation = ++generationRef.current;
     const isCurrent = () => generation === generationRef.current;
     try {
       setPgpDecrypting(true);
       setPgpDecryptError(null);
-      const decrypted = await api.decryptEmailPgp(email.account_id, bodyText);
-      if (isCurrent()) setPgpDecryptedText(decrypted);
+      const decrypted = await api.decryptEmailPgp(email.account_id, bodyText, passphrase);
+      if (isCurrent()) {
+        setPgpPassphrasePrompt(null);
+        setPgpDecryptedText(decrypted);
+      }
     } catch (err) {
-      if (isCurrent()) setPgpDecryptError(err instanceof Error ? err.message : i18next.t("email.decryptionFailed"));
+      if (!isCurrent()) return;
+      const code = mailErrorCode(err);
+      if (code === MAIL_ERROR_CODES.pgpPassphraseRequired) setPgpPassphrasePrompt("required");
+      else if (code === MAIL_ERROR_CODES.pgpPassphraseIncorrect) setPgpPassphrasePrompt("incorrect");
+      else setPgpDecryptError(err instanceof Error ? err.message : i18next.t("email.decryptionFailed"));
     } finally {
       if (isCurrent()) setPgpDecrypting(false);
     }
@@ -152,6 +166,7 @@ export function useEmailSecurity({
     setPgpDecrypting(false);
     setPgpDecryptError(null);
     setPgpVerifyResult(null);
+    setPgpPassphrasePrompt(null);
     setSmimeDecryptedText(null);
     setSmimeDecrypting(false);
     setSmimeDecryptError(null);
@@ -166,6 +181,7 @@ export function useEmailSecurity({
       pgpDecrypting,
       pgpDecryptError,
       pgpVerifyResult,
+      pgpPassphrasePrompt,
       handlePgpDecrypt,
       handlePgpVerify,
       isSmimeEncrypted,
@@ -185,6 +201,7 @@ export function useEmailSecurity({
       pgpDecrypting,
       pgpDecryptError,
       pgpVerifyResult,
+      pgpPassphrasePrompt,
       handlePgpDecrypt,
       handlePgpVerify,
       isSmimeEncrypted,

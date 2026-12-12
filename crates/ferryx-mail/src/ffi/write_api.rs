@@ -91,10 +91,15 @@ fn queue_intent(
 /// Delivers intents queued by a committed transaction. Runs with no lease
 /// held; whatever does not go through stays queued for the next flush.
 fn deliver_queued(ctx: &crate::state::AppCtx, queued: &[ferryx_mail_core::services::offline_queue::PendingMutation]) {
+    let mut retained = std::collections::BTreeSet::new();
     for pending in queued {
         if let Err(error) = mail_replay::deliver_and_ack(&ctx.pool, &ctx.credential_key, pending) {
             log::warn!("{} retained for retry ({}): {error}", pending.mutation_type, pending.id);
+            retained.insert(pending.account_id.as_str());
         }
+    }
+    for account_id in retained {
+        crate::ffi::emit_pending_mutations_event(account_id, "queued");
     }
 }
 
@@ -397,6 +402,10 @@ fn batch_mark_read_impl(
         if group_ok {
             succeeded_accounts.push(account_id.clone());
         }
+    }
+
+    for account_id in groups.keys().filter(|account_id| !succeeded_accounts.contains(account_id)) {
+        crate::ffi::emit_pending_mutations_event(account_id, "queued");
     }
 
     // ---------- Phase C: short lease acknowledging only succeeded groups ----------

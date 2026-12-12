@@ -60,6 +60,42 @@ pub(super) fn check_existing(
     Ok(())
 }
 
+/// A failure that proves nothing was sent: a definite pre-send failure or an SMTP rejection.
+/// The intent stays queued for the next flush. In particular a spawn_blocking join failure is
+/// not proof of no send.
+pub(super) fn is_retryable(error: &MailFfiError) -> bool {
+    matches!(error, MailFfiError::Core(AppError::Validation(_) | AppError::Network(_) | AppError::Auth(_)))
+}
+
+/// Whether the queued RSVP intent `id` still allows automatic replay. Unreadable state counts
+/// as not replayable; it only decides whether a failure is reported.
+fn replayable(ctx: &AppCtx, id: &str) -> bool {
+    let Ok(db) = ctx.pool.get() else { return false };
+    let payload = db
+        .query_row("SELECT payload_json FROM pending_mutations WHERE id=?1", [id], |r| r.get::<_, Option<String>>(0))
+        .optional();
+    match payload {
+        Ok(Some(payload)) => serde_json::from_str::<serde_json::Value>(payload.as_deref().unwrap_or(""))
+            .is_ok_and(|payload| check_state(&payload).is_ok()),
+        _ => false,
+    }
+}
+
+/// Reports one RSVP reply transition to the UI with the event's title.
+fn notify_rsvp(ctx: &AppCtx, account: &str, event_id: &str, state: &str, error: Option<&str>) {
+    let summary = ctx
+        .pool
+        .get()
+        .ok()
+        .and_then(|db| {
+            db.query_row("SELECT summary FROM calendar_events WHERE id=?1", [event_id], |r| r.get::<_, Option<String>>(0))
+                .ok()
+                .flatten()
+        })
+        .unwrap_or_default();
+    crate::ffi::emit_rsvp_reply_event(account, state, event_id, &summary, error);
+}
+
 pub(crate) async fn flush(ctx: &AppCtx, account: &str) -> Result<usize> {
     let _guard = lock(ctx, account).await?;
     let rows = {
@@ -71,11 +107,31 @@ pub(crate) async fn flush(ctx: &AppCtx, account: &str) -> Result<usize> {
     let mut delivered = 0;
     let mut errors = Vec::new();
     for row in rows {
+        let rsvp_event = (row.mutation_type == "calendar_rsvp_reply")
+            .then(|| row.calendar_event_id.clone().unwrap_or_default());
+        // A reply awaiting reconciliation fails here on every flush; only the attempt that
+        // turns automatic replay off is reported.
+        let was_replayable = rsvp_event.is_some() && replayable(ctx, &row.id);
         match replay_locked(ctx, &row).await {
-            Ok(true) => delivered += 1,
+            Ok(true) => {
+                delivered += 1;
+                if let Some(event_id) = &rsvp_event {
+                    notify_rsvp(ctx, account, event_id, "drained", None);
+                }
+            }
             Ok(false) => {},
-            Err(error) => errors.push(format!("{} ({}): {}", row.id, row.mutation_type, error)),
+            Err(error) => {
+                if let Some(event_id) = &rsvp_event {
+                    if was_replayable && !is_retryable(&error) && !replayable(ctx, &row.id) {
+                        notify_rsvp(ctx, account, event_id, "failed", Some(&error.to_string()));
+                    }
+                }
+                errors.push(format!("{} ({}): {}", row.id, row.mutation_type, error));
+            }
         }
+    }
+    if delivered > 0 {
+        crate::ffi::emit_pending_mutations_event(account, "flushed");
     }
     if !errors.is_empty() {
         return Err(MailFfiError::Internal(format!(
@@ -119,9 +175,7 @@ pub(super) async fn replay_locked(ctx: &AppCtx, snapshot: &PendingMutation) -> R
             Ok(true)
         }
         Err(error) => {
-            // Only definite pre-send failure or SMTP rejection is retryable.
-            // In particular a spawn_blocking join failure is not proof of no send.
-            if matches!(&error, MailFfiError::Core(AppError::Validation(_) | AppError::Network(_) | AppError::Auth(_))) {
+            if is_retryable(&error) {
                 let db = ctx.pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
                 db.execute("UPDATE pending_mutations SET payload_json=?1 WHERE id=?2 AND account_id=?3",
                     params![mutation.payload_json, mutation.id, mutation.account_id])?;

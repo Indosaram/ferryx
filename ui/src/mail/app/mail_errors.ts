@@ -33,6 +33,12 @@ export const MAIL_ERROR_CODES = {
   aiNotConfigured: "MAIL_AI_NOT_CONFIGURED",
   /** The owner keeps this account from the assistant. */
   assistantExcluded: "ASSISTANT_EXCLUDED",
+  /** The RSVP is saved; its reply to the organizer waits offline and a later sync sends it. */
+  rsvpReplyQueued: "MAIL_RSVP_REPLY_QUEUED",
+  /** The PGP private key is protected; ask for its passphrase and call again with it. */
+  pgpPassphraseRequired: "MAIL_PGP_PASSPHRASE_REQUIRED",
+  /** The passphrase given does not open the PGP private key. */
+  pgpPassphraseIncorrect: "MAIL_PGP_PASSPHRASE_INCORRECT",
 } as const;
 
 export class MailCallError extends Error {
@@ -98,6 +104,10 @@ export function isMailUnavailable(error: unknown): boolean {
 
 export function isMailNoTrash(error: unknown): boolean {
   return mailErrorCode(error) === MAIL_ERROR_CODES.noTrash;
+}
+
+export function isMailRsvpReplyQueued(error: unknown): boolean {
+  return mailErrorCode(error) === MAIL_ERROR_CODES.rsvpReplyQueued;
 }
 
 /** A user-facing message: the backend's message, or `fallback` when it has none. */

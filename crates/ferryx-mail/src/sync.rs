@@ -128,6 +128,11 @@ fn is_auth_error(err: &MailFfiError) -> bool {
     crate::account::is_auth_error(err)
 }
 
+/// The server could not be reached: a network failure that is not a sign-in refusal.
+fn is_connection_error(err: &MailFfiError) -> bool {
+    matches!(err, MailFfiError::Core(ferryx_mail_core::error::AppError::Network(_))) && !is_auth_error(err)
+}
+
 async fn sync_loop(
     ctx: Arc<AppCtx>,
     account_id: String,
@@ -215,13 +220,22 @@ async fn idle_loop(
 /// One sync pass of an account, reported as `sync {accountId, state, error}`
 /// events (contract C1): `started`, then `finished` or `error`. Carried by the
 /// generic backend event callback with the state in the `provider` slot and
-/// the error text in `reason`.
+/// the error text in `reason`. Each pass also reports whether the server was reachable
+/// (`connection`); a failure that is not a network one leaves that state as it was.
 pub async fn sync_account_once(ctx: Arc<AppCtx>, account_id: &str) -> Result<usize> {
     crate::ffi::emit_event("sync", account_id, "started", "");
     let result = sync_account_pass(ctx, account_id).await;
     match &result {
-        Ok(_) => crate::ffi::emit_event("sync", account_id, "finished", ""),
-        Err(error) => crate::ffi::emit_event("sync", account_id, "error", &error.to_string()),
+        Ok(_) => {
+            crate::ffi::emit_event("sync", account_id, "finished", "");
+            crate::ffi::emit_connection_event(account_id, true);
+        }
+        Err(error) => {
+            crate::ffi::emit_event("sync", account_id, "error", &error.to_string());
+            if is_connection_error(error) {
+                crate::ffi::emit_connection_event(account_id, false);
+            }
+        }
     }
     result
 }
@@ -236,6 +250,10 @@ async fn sync_account_pass(ctx: Arc<AppCtx>, account_id: &str) -> Result<usize> 
     // them; whatever stays queued keeps hiding only its own UIDs.
     if let Err(error) = crate::ffi::write_api::flush_pending_mail(&ctx, &account_id).await {
         log::info!("[mail-ffi] pending mail intents for {account_id} stay queued: {error}");
+    }
+    // Calendar intents queued offline (RSVP replies, event changes) go out on the same pass.
+    if let Err(error) = crate::ffi::calendar_api::calendar_replay::flush(&ctx, &account_id).await {
+        log::info!("[mail-ffi] pending calendar intents for {account_id} stay queued: {error}");
     }
     // No database lease is held across the network: credential resolution
     // (including an OAuth2 refresh) and the IMAP connect take their own short

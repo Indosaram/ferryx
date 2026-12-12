@@ -680,6 +680,10 @@ pub(crate) fn subject_prefix_for_partstat(partstat: &str) -> &'static str {
 }
 
 // --- SMTP / RSVP Send Helper ---
+
+/// Wire code of an RSVP whose organizer reply could not reach the server: the response is
+/// saved and the reply waits in the offline queue.
+pub(crate) const MAIL_RSVP_REPLY_QUEUED: &str = "MAIL_RSVP_REPLY_QUEUED";
 #[path = "calendar_replay.rs"]
 pub(crate) mod calendar_replay;
 
@@ -790,8 +794,18 @@ pub(crate) async fn send_ics_rsvp_reply(ctx: &AppCtx, rsvp_ctx: IcsRsvpContext) 
         tx.commit()?;
         mutation
     };
-    calendar_replay::replay_locked(ctx, &mutation).await?;
-    Ok(())
+    match calendar_replay::replay_locked(ctx, &mutation).await {
+        Ok(_) => Ok(()),
+        // Offline: the reply stays queued and a later sync pass sends it. The caller still
+        // fails, with a code that tells the UI the response was saved and is queued.
+        Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Network(message))) => {
+            crate::ffi::emit_pending_mutations_event(&rsvp_ctx.account_id, "queued");
+            Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Network(format!(
+                "{MAIL_RSVP_REPLY_QUEUED}: {message}"
+            ))))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Serialize and reload one persisted RSVP before attempting delivery.
@@ -1757,6 +1771,7 @@ pub(crate) async fn sync_internal(
 
     let mut events_upserted: u32 = 0;
     let mut events_deleted: u32 = 0;
+    let mut auto_declined: u32 = 0;
 
     for cal in &calendars {
         {
@@ -1823,9 +1838,11 @@ pub(crate) async fn sync_internal(
                 .map_err(|e| MailFfiError::Pool(e.to_string()))?;
             for event in &events {
                 match upsert_event(&db, account_id, account_email.as_deref(), &cal.id, event) {
-                    Ok(UpsertOutcome::Inserted)
-                    | Ok(UpsertOutcome::Updated)
-                    | Ok(UpsertOutcome::AutoDeclined) => events_upserted += 1,
+                    Ok(UpsertOutcome::Inserted) | Ok(UpsertOutcome::Updated) => events_upserted += 1,
+                    Ok(UpsertOutcome::AutoDeclined) => {
+                        events_upserted += 1;
+                        auto_declined += 1;
+                    }
                     Ok(UpsertOutcome::Deleted) => events_deleted += 1,
                     _ => {}
                 }
@@ -1844,6 +1861,9 @@ pub(crate) async fn sync_internal(
         }
     }
 
+    if auto_declined > 0 {
+        crate::ffi::emit_calendar_auto_declined_event(account_id, auto_declined);
+    }
     Ok(GoogleCalendarSyncResult {
         calendars_synced: calendars.len() as u32,
         events_upserted,
@@ -2611,6 +2631,7 @@ pub extern "C" fn MahoMailUpdateRsvp(
                                             &event_id,
                                             Some(&rsvp_status),
                                         )?;
+                                        crate::ffi::emit_pending_mutations_event(&account_id, "queued");
                                         db.execute(
                                             "UPDATE calendar_events SET rsvp_status = ?1, updated_at = datetime('now') WHERE id = ?2",
                                             params![rsvp_status, event_id],
@@ -2868,6 +2889,7 @@ pub extern "C" fn MahoMailDeleteCalendarEvent(
                                                 "external_id": target_id,
                                             }).to_string()),
                                         )?;
+                                        crate::ffi::emit_pending_mutations_event(&account_id, "queued");
                                     }
                                     Err(e) => return Err(e),
                                 }
@@ -3100,6 +3122,7 @@ pub extern "C" fn MahoMailCreateCalendarEvent(
                                     &id,
                                     Some(&body.to_string()),
                                 )?;
+                                crate::ffi::emit_pending_mutations_event(&req.account_id, "queued");
                                 let record = db.query_row(
                                     "SELECT ce.id, ce.account_id, ce.email_id, ce.uid, ce.summary, ce.description, \
                                             ce.dtstart, ce.dtend, ce.location, ce.organizer, ce.status, ce.rsvp_status, \
@@ -3279,6 +3302,7 @@ pub extern "C" fn MahoMailUpdateCalendarEvent(
                                                 "destination_calendar_id": target_cal_id,
                                             }).to_string()),
                                         )?;
+                                        crate::ffi::emit_pending_mutations_event(&account_id, "queued");
                                         db.execute(
                                             "UPDATE calendar_events SET google_calendar_id = ?1 WHERE id = ?2",
                                             params![target_cal_id, req.event_id],
@@ -3396,6 +3420,7 @@ pub extern "C" fn MahoMailUpdateCalendarEvent(
                                         &req.event_id,
                                         Some(&patch.to_string()),
                                     )?;
+                                    crate::ffi::emit_pending_mutations_event(&account_id, "queued");
                                     let record = db.query_row(
                                         "SELECT ce.id, ce.account_id, ce.email_id, ce.uid, ce.summary, ce.description, \
                                                 ce.dtstart, ce.dtend, ce.location, ce.organizer, ce.status, ce.rsvp_status, \
@@ -3827,6 +3852,7 @@ pub extern "C" fn MahoMailDuplicateCalendarEvent(
                                     &id,
                                     Some(&body.to_string()),
                                 )?;
+                                crate::ffi::emit_pending_mutations_event(&req.account_id, "queued");
                                 let record = db.query_row(
                                     "SELECT ce.id, ce.account_id, ce.email_id, ce.uid, ce.summary, ce.description, \
                                             ce.dtstart, ce.dtend, ce.location, ce.organizer, ce.status, ce.rsvp_status, \

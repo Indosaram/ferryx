@@ -180,8 +180,10 @@ export const mailSettingsHandler = {
     return { permission: permission() };
   },
 
-  mailGeneratePgpKey: (accountId: string, email: string, _passphrase: string) =>
-    okOrError("GeneratePgpKey", [JSON.stringify({ account_id: accountId, email, name: email, key_type: "rsa2048" })]),
+  mailGeneratePgpKey: (accountId: string, email: string, passphrase: string) =>
+    okOrError("GeneratePgpKey", [
+      JSON.stringify({ account_id: accountId, email, name: email, key_type: "rsa2048", ...(passphrase ? { passphrase } : {}) }),
+    ]),
   mailImportPgpKey: (accountId: string, keyBlock: string, passphrase: string | null) =>
     okOrError("ImportPgpKey", [JSON.stringify({ account_id: accountId, key_data: keyBlock, ...(passphrase ? { passphrase } : {}) })]),
   mailListPgpKeys: (accountId: string): Promise<Result> => callMail("ListPgpKeys", [accountId]),

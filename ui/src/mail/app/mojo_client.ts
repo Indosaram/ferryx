@@ -56,6 +56,17 @@ export type MailBackendEvent =
       readonly emailIds: readonly string[];
       readonly op: string;
       readonly error: string;
+    }
+  | { readonly kind: "connection"; readonly accountId: string; readonly connected: boolean }
+  | { readonly kind: "pendingMutations"; readonly accountId: string; readonly state: "queued" | "flushed" }
+  | { readonly kind: "calendarAutoDeclined"; readonly accountId: string; readonly count: number }
+  | {
+      readonly kind: "rsvpReply";
+      readonly accountId: string;
+      readonly state: "failed" | "drained";
+      readonly eventId: string;
+      readonly summary: string;
+      readonly error?: string | null;
     };
 
 function toWire(value: unknown): unknown {
@@ -279,8 +290,15 @@ export function syncArgs(event: MailBackendEvent): unknown[] | null {
   }
 }
 
-/** `onMutation(accountId, payloadJson)` with `{ event: "mutation-failed", data }`. */
+/**
+ * `onMutation(accountId, payloadJson)` with `{ event, data }`: `mutation-failed` for a dead-lettered
+ * intent, `mutation-queued` / `mutations-flushed` when the offline queue changed.
+ */
 export function mutationArgs(event: MailBackendEvent): unknown[] | null {
+  if (event.kind === "pendingMutations") {
+    const name = event.state === "queued" ? "mutation-queued" : "mutations-flushed";
+    return [event.accountId, JSON.stringify({ event: name, data: { account_id: event.accountId } })];
+  }
   if (event.kind !== "mutationFailed") return null;
   return [
     event.accountId,
@@ -289,6 +307,24 @@ export function mutationArgs(event: MailBackendEvent): unknown[] | null {
       data: { account_id: event.accountId, email_ids: [...event.emailIds], op: event.op, error: event.error },
     }),
   ];
+}
+
+/** `onCalendar(accountId, payloadJson)` with the `{ event, data }` of the `calendar-*` notices. */
+export function calendarArgs(event: MailBackendEvent): unknown[] | null {
+  switch (event.kind) {
+    case "calendarAutoDeclined":
+      return [event.accountId, JSON.stringify({ event: "calendar-auto-declined", data: event.count })];
+    case "rsvpReply":
+      return [
+        event.accountId,
+        JSON.stringify({
+          event: `calendar-rsvp-reply-${event.state}`,
+          data: { event_id: event.eventId, summary: event.summary, error: event.error ?? "" },
+        }),
+      ];
+    default:
+      return null;
+  }
 }
 
 export const callbackRouter = {
@@ -306,11 +342,11 @@ export const callbackRouter = {
   onOutbox: silent,
   onScheduler: route(schedulerArgs),
   onAgentStream: silent,
-  onCalendar: silent,
+  onCalendar: route(calendarArgs),
   onImport: silent,
   onSyncEvent: route(syncArgs),
   onBackfillEvent: silent,
-  onStatusChanged: silent,
+  onStatusChanged: route((e) => (e.kind === "connection" ? [e.accountId, e.connected] : null)),
   onBrowserUiPrefsChanged: silent,
 } as unknown as Omit<PageCallbackRouter, "$">;
 

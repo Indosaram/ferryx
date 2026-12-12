@@ -111,8 +111,8 @@ function RailBadge({ badge, testId }: { readonly badge: ActivityBadge; readonly 
 }
 
 /**
- * The desktop shell's fixed left rail: four activity modes, then Resources, Settings and the
- * drawer toggle. It sits OUTSIDE `SidebarView` so the remote/mobile sidebar keeps its own tree,
+ * The desktop shell's fixed left rail: four activity modes and Mail at the top, then Resources,
+ * Settings and the drawer toggle at the bottom. It sits OUTSIDE `SidebarView` so the remote/mobile sidebar keeps its own tree,
  * and it stays visible when `Cmd+B` hides the drawer next to it.
  */
 export function DesktopActivityBar({
@@ -247,8 +247,10 @@ export function DesktopActivityBar({
         })}
       </div>
 
-      <div className="mt-auto flex w-full flex-col items-center gap-1 px-1.5 pb-2 pt-1">
-        {onOpenMail ? (
+      {onOpenMail ? (
+        // Mail opens a tab on the Worktrees surface instead of switching the mode, so it sits
+        // with the modes but outside their tablist and its arrow-key cycle.
+        <div className="flex w-full flex-col items-center px-1.5 pb-1">
           <button
             type="button"
             aria-label="Mail"
@@ -260,7 +262,10 @@ export function DesktopActivityBar({
             <Mail className="size-4" aria-hidden="true" />
             {mailBadge ? <RailBadge badge={mailBadge} testId="activity-mail-badge" /> : null}
           </button>
-        ) : null}
+        </div>
+      ) : null}
+
+      <div className="mt-auto flex w-full flex-col items-center gap-1 px-1.5 pb-2 pt-1">
         {onOpenResources ? (
           <button
             type="button"

@@ -491,8 +491,9 @@ export const encryptAttachmentPgp = (accountId: string, recipientEmails: string[
   })), 'encryptAttachmentPgp')
     .then(response => Array.from(atob(response.encrypted_data), byte => byte.charCodeAt(0)));
 
-export const decryptEmailPgp = (accountId: string, ciphertext: string): Promise<string> =>
-  wrapMojoCall<{ plaintext: string }>(() => handler.decryptEmailPgp(JSON.stringify({ account_id: accountId, ciphertext })), 'decryptEmailPgp')
+/** `passphrase` opens a protected private key (asked for after `MAIL_PGP_PASSPHRASE_REQUIRED`). */
+export const decryptEmailPgp = (accountId: string, ciphertext: string, passphrase?: string): Promise<string> =>
+  wrapMojoCall<{ plaintext: string }>(() => handler.decryptEmailPgp(JSON.stringify({ account_id: accountId, ciphertext, ...(passphrase === undefined ? {} : { passphrase }) })), 'decryptEmailPgp')
     .then(response => response.plaintext);
 
 export const signEmailPgp = (accountId: string, message: string): Promise<string> =>

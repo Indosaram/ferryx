@@ -337,6 +337,47 @@ fn extract_email_from_public(pk: &SignedPublicKey) -> String {
     String::new()
 }
 
+/// Wire code of a call that needs the passphrase of a protected private key.
+pub(crate) const MAIL_PGP_PASSPHRASE_REQUIRED: &str = "MAIL_PGP_PASSPHRASE_REQUIRED";
+/// Wire code of a passphrase that does not open the private key.
+pub(crate) const MAIL_PGP_PASSPHRASE_INCORRECT: &str = "MAIL_PGP_PASSPHRASE_INCORRECT";
+
+/// A non-empty passphrase, or none: the settings form sends "" for "no passphrase".
+fn given_passphrase(passphrase: Option<String>) -> Option<String> {
+    passphrase.filter(|passphrase| !passphrase.is_empty())
+}
+
+/// Whether the primary key or a subkey of `key` is protected by a passphrase.
+fn is_protected(key: &SignedSecretKey) -> bool {
+    key.primary_key.secret_params().is_encrypted()
+        || key.secret_subkeys.iter().any(|sub| sub.key.secret_params().is_encrypted())
+}
+
+/// The passphrase that opens `key`: empty for an unprotected key. A protected key needs
+/// `passphrase`, and it has to open the primary key and every subkey.
+fn key_passphrase(key: &SignedSecretKey, passphrase: Option<&str>) -> Result<String, MailFfiError> {
+    if !is_protected(key) {
+        return Ok(String::new());
+    }
+    let Some(passphrase) = passphrase.filter(|passphrase| !passphrase.is_empty()) else {
+        return Err(validation_err(format!(
+            "{MAIL_PGP_PASSPHRASE_REQUIRED}: this private key is protected by a passphrase"
+        )));
+    };
+    let opens = key.unlock(|| passphrase.to_owned(), |_| Ok(())).is_ok()
+        && key
+            .secret_subkeys
+            .iter()
+            .all(|sub| sub.unlock(|| passphrase.to_owned(), |_| Ok(())).is_ok());
+    if opens {
+        Ok(passphrase.to_owned())
+    } else {
+        Err(validation_err(format!(
+            "{MAIL_PGP_PASSPHRASE_INCORRECT}: the passphrase does not open this private key"
+        )))
+    }
+}
+
 fn get_default_private_key(
     conn: &rusqlite::Connection,
     credential_key: &[u8; 32],
@@ -448,6 +489,8 @@ struct GeneratePgpKeyRequest {
     email: String,
     name: String,
     key_type: String,
+    /// Protects the private key (primary and subkey); none or "" leaves it unprotected.
+    passphrase: Option<String>,
 }
 
 #[no_mangle]
@@ -468,6 +511,11 @@ pub extern "C" fn MahoMailGeneratePgpKey(
                 let primary_kt = resolve_key_type(&req.key_type)?;
                 let sub_kt = resolve_subkey_type(&req.key_type)?;
                 let user_id = format!("{} <{}>", req.name, req.email);
+                let passphrase = given_passphrase(req.passphrase);
+                let key_pw = {
+                    let passphrase = passphrase.clone().unwrap_or_default();
+                    move || passphrase.clone()
+                };
 
                 let mut rng = rand::thread_rng();
 
@@ -477,7 +525,7 @@ pub extern "C" fn MahoMailGeneratePgpKey(
                     .can_certify(true)
                     .can_sign(true)
                     .primary_user_id(user_id)
-                    .passphrase(None)
+                    .passphrase(passphrase.clone())
                     .preferred_symmetric_algorithms(smallvec![
                         SymmetricKeyAlgorithm::AES256,
                         SymmetricKeyAlgorithm::AES192,
@@ -493,7 +541,7 @@ pub extern "C" fn MahoMailGeneratePgpKey(
                         SubkeyParamsBuilder::default()
                             .key_type(sub_kt)
                             .can_encrypt(true)
-                            .passphrase(None)
+                            .passphrase(passphrase)
                             .build()
                             .map_err(|e| {
                                 internal_err(format!("Failed to build subkey params: {}", e))
@@ -509,12 +557,12 @@ pub extern "C" fn MahoMailGeneratePgpKey(
                     .map_err(|e| internal_err(format!("Failed to generate key: {}", e)))?;
 
                 let signed_secret_key: SignedSecretKey = secret_key
-                    .sign(&mut rng, String::new)
+                    .sign(&mut rng, key_pw.clone())
                     .map_err(|e| internal_err(format!("Failed to sign key: {}", e)))?;
 
                 let signed_public_key: SignedPublicKey = signed_secret_key
                     .public_key()
-                    .sign(&mut rng, &signed_secret_key, String::new)
+                    .sign(&mut rng, &signed_secret_key, key_pw)
                     .map_err(|e| internal_err(format!("Failed to sign public key: {}", e)))?;
                 let fingerprint = format_fingerprint(signed_public_key.fingerprint().as_bytes());
 
@@ -566,6 +614,8 @@ pub extern "C" fn MahoMailGeneratePgpKey(
 struct ImportPgpKeyRequest {
     account_id: String,
     key_data: String,
+    /// When given, it has to open an imported private key; the key keeps its protection.
+    passphrase: Option<String>,
 }
 
 #[no_mangle]
@@ -616,6 +666,9 @@ pub extern "C" fn MahoMailImportPgpKey(
                         Ok(info)
                     }
                     Any::SecretKey(sk) => {
+                        if let Some(passphrase) = given_passphrase(req.passphrase.clone()) {
+                            key_passphrase(&sk, Some(&passphrase))?;
+                        }
                         let pk: SignedPublicKey = sk.clone().into();
                         let fingerprint = format_fingerprint(pk.fingerprint().as_bytes());
                         let key_type = detect_key_type_from_public(&pk);
@@ -964,6 +1017,8 @@ pub extern "C" fn MahoMailEncryptAttachmentPgp(
 struct DecryptEmailPgpRequest {
     account_id: String,
     ciphertext: String,
+    /// Opens a protected private key; see [`MAIL_PGP_PASSPHRASE_REQUIRED`].
+    passphrase: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -993,13 +1048,15 @@ pub extern "C" fn MahoMailDecryptEmailPgp(
                 let (_key_id, secret_key) =
                     get_default_private_key(&conn, &ctx.credential_key, &req.account_id)?;
 
+                let key_pw = key_passphrase(&secret_key, req.passphrase.as_deref())?;
+
                 let (message, _headers) = Message::from_armor_single(req.ciphertext.as_bytes())
                     .map_err(|e| {
                         internal_err(format!("Failed to parse encrypted message: {}", e))
                     })?;
 
                 let (decrypted, _key_ids) = message
-                    .decrypt(String::new, &[&secret_key])
+                    .decrypt(|| key_pw.clone(), &[&secret_key])
                     .map_err(|e| internal_err(format!("Failed to decrypt message: {}", e)))?;
 
                 let plaintext_bytes = decrypted
@@ -1021,6 +1078,8 @@ pub extern "C" fn MahoMailDecryptEmailPgp(
 struct SignEmailPgpRequest {
     account_id: String,
     message: String,
+    /// Opens a protected private key; see [`MAIL_PGP_PASSPHRASE_REQUIRED`].
+    passphrase: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1050,10 +1109,12 @@ pub extern "C" fn MahoMailSignEmailPgp(
                 let (_key_id, secret_key) =
                     get_default_private_key(&conn, &ctx.credential_key, &req.account_id)?;
 
+                let key_pw = key_passphrase(&secret_key, req.passphrase.as_deref())?;
+
                 let mut rng = rand::thread_rng();
                 let lit_msg = Message::new_literal_bytes("message.txt", req.message.as_bytes());
                 let signed_msg = lit_msg
-                    .sign(&mut rng, &secret_key, String::new, HashAlgorithm::SHA2_256)
+                    .sign(&mut rng, &secret_key, || key_pw.clone(), HashAlgorithm::SHA2_256)
                     .map_err(|e| internal_err(format!("Failed to sign message: {}", e)))?;
 
                 let armored = signed_msg
@@ -1788,6 +1849,62 @@ mod tests {
     fn test_resolve_key_type_invalid() {
         let result = resolve_key_type("invalid");
         assert!(result.is_err());
+    }
+
+    fn ed25519_secret_key(passphrase: Option<&str>) -> SignedSecretKey {
+        let mut rng = rand::thread_rng();
+        let passphrase = passphrase.map(str::to_owned);
+        let key = SecretKeyParamsBuilder::default()
+            .key_type(KeyType::EdDSALegacy)
+            .can_certify(true)
+            .can_sign(true)
+            .primary_user_id("Test <test@example.com>".into())
+            .passphrase(passphrase.clone())
+            .preferred_symmetric_algorithms(smallvec![SymmetricKeyAlgorithm::AES256])
+            .preferred_hash_algorithms(smallvec![HashAlgorithm::SHA2_256])
+            .preferred_compression_algorithms(smallvec![])
+            .subkey(
+                SubkeyParamsBuilder::default()
+                    .key_type(KeyType::ECDH(ECCCurve::Curve25519))
+                    .can_encrypt(true)
+                    .passphrase(passphrase.clone())
+                    .build()
+                    .unwrap(),
+            )
+            .build()
+            .unwrap()
+            .generate(&mut rng)
+            .unwrap();
+        let key_pw = passphrase.unwrap_or_default();
+        key.sign(&mut rng, move || key_pw.clone()).unwrap()
+    }
+
+    #[test]
+    fn a_protected_private_key_opens_only_with_its_passphrase() {
+        let open = ed25519_secret_key(None);
+        assert!(!is_protected(&open));
+        assert_eq!(key_passphrase(&open, None).unwrap(), "");
+
+        let protected = ed25519_secret_key(Some("correct horse"));
+        assert!(is_protected(&protected));
+        let refusal = |passphrase: Option<&str>| key_passphrase(&protected, passphrase).unwrap_err().to_string();
+        assert!(refusal(None).contains(MAIL_PGP_PASSPHRASE_REQUIRED));
+        assert!(refusal(Some("")).contains(MAIL_PGP_PASSPHRASE_REQUIRED));
+        assert!(refusal(Some("wrong")).contains(MAIL_PGP_PASSPHRASE_INCORRECT));
+        assert_eq!(key_passphrase(&protected, Some("correct horse")).unwrap(), "correct horse");
+    }
+
+    #[test]
+    fn a_protected_private_key_signs_with_its_passphrase() {
+        let protected = ed25519_secret_key(Some("correct horse"));
+        let key_pw = key_passphrase(&protected, Some("correct horse")).unwrap();
+        let signed = Message::new_literal_bytes("message.txt", b"hello")
+            .sign(rand::thread_rng(), &protected, || key_pw.clone(), HashAlgorithm::SHA2_256)
+            .unwrap();
+        signed.verify(&protected).unwrap();
+        assert!(Message::new_literal_bytes("message.txt", b"hello")
+            .sign(rand::thread_rng(), &protected, String::new, HashAlgorithm::SHA2_256)
+            .is_err());
     }
 
     #[cfg(not(windows))]

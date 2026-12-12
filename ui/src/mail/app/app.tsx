@@ -13,7 +13,7 @@ import {
   parseMailAccounts,
 } from '../common/mail/mail_onboarding_api';
 import { handler, callbackRouter } from './mojo_client';
-import { isMailAuthError, isMailNoTrash } from './mail_errors';
+import { isMailAuthError, isMailNoTrash, isMailRsvpReplyQueued } from './mail_errors';
 import { deleteOrConfirmPermanent, discardDraft } from './delete_flow';
 import { queueUndoableSend, undoQueuedSend, type UndoOutcome } from './undo_send';
 import type { UseSettingsReturn } from "./hooks/useSettings";
@@ -373,19 +373,9 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
         return;
       }
 
+      // A pass that could not reach the server also reports the account disconnected
+      // (connection-status-changed); this toast is the one message for that failure.
       toast("error", `${t("notifications.syncError")}: ${event.error}`);
-    },
-    onConnectionError: (accountId, error, errorType) => {
-      const account = mail.accounts.find((item) => item.id === accountId);
-      const accountLabel = account?.email ?? account?.display_name ?? accountId;
-
-      if (errorType === "auth") {
-        console.info("[AutoSync] auth connection error handled by reconnect banner:", `${accountLabel} — Sign-in expired, please reconnect.`, error);
-        return;
-      }
-
-      console.error("[AutoSync] connection error:", accountId, error, errorType);
-      toast("error", `${t("notifications.connectionError")}: ${error}`);
     },
     onSnoozeTriggered: (emailIds) => {
       notify(t("app.snoozedEmail"), t("app.snoozedReturned", { count: emailIds.length }));
@@ -1924,6 +1914,13 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
               setSelectedEvent(updated);
               void handleSelectSynthetic("calendar");
             } catch (err) {
+              if (isMailRsvpReplyQueued(err)) {
+                // Saved; the reply to the organizer goes out with a later sync.
+                setSelectedEvent((current) => (current?.id === eventId ? { ...current, rsvp_status: status } : current));
+                void handleSelectSynthetic("calendar");
+                toast("info", t("calendar.rsvpToast.queuedTitle"), t("calendar.rsvpToast.queuedDescription", { summary: selectedEvent?.summary ?? "" }));
+                return;
+              }
               toast("error", errorToastMessage(err, t("app.failedToRsvp")));
             }
           }}

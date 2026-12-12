@@ -226,7 +226,7 @@ export function EmailContent({
 
   const {
     isPgpEncrypted, isPgpSigned,
-    pgpDecryptedText, pgpDecrypting, pgpDecryptError, pgpVerifyResult,
+    pgpDecryptedText, pgpDecrypting, pgpDecryptError, pgpVerifyResult, pgpPassphrasePrompt,
     handlePgpDecrypt, handlePgpVerify,
     isSmimeEncrypted, isSmimeSigned,
     smimeDecryptedText, smimeDecrypting, smimeDecryptError, smimeVerifyResult,
@@ -864,7 +864,41 @@ export function EmailContent({
                 <Lock size={12} />
                 {t("email.pgpEncrypted")}
               </span>
-              {!pgpDecryptedText && (
+              {!pgpDecryptedText && pgpPassphrasePrompt && (
+                <form
+                  className="flex flex-wrap items-center gap-1.5"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    const passphrase = new FormData(event.currentTarget).get("pgp-passphrase");
+                    void handlePgpDecrypt(typeof passphrase === "string" ? passphrase : "");
+                  }}
+                >
+                  <input
+                    name="pgp-passphrase"
+                    type="password"
+                    autoComplete="off"
+                    autoFocus
+                    aria-label={t("email.pgpPassphrase")}
+                    placeholder={t("email.pgpPassphrase")}
+                    className="pointer-coarse:min-h-11 h-8 w-44 rounded-lg border border-border bg-card/50 px-2.5 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  />
+                  <button
+                    type="submit"
+                    disabled={pgpDecrypting}
+                    className="mail-pressable pointer-coarse:min-h-11 flex h-8 items-center gap-1.5 rounded-lg border border-border bg-card/50 px-3 text-xs text-muted-foreground hover:bg-surface-hover hover:text-foreground disabled:opacity-50"
+                  >
+                    {pgpDecrypting ? <Loader2 size={12} className="animate-spin" /> : <Unlock size={12} />}
+                    {t("email.decrypt")}
+                  </button>
+                  <span
+                    role={pgpPassphrasePrompt === "incorrect" ? "alert" : undefined}
+                    className={pgpPassphrasePrompt === "incorrect" ? "text-xs text-destructive" : "text-xs text-muted-foreground"}
+                  >
+                    {t(pgpPassphrasePrompt === "incorrect" ? "email.pgpPassphraseIncorrect" : "email.pgpPassphraseRequired")}
+                  </span>
+                </form>
+              )}
+              {!pgpDecryptedText && !pgpPassphrasePrompt && (
                 <button
                   type="button"
                   onClick={() => void handlePgpDecrypt()}

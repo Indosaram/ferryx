@@ -220,6 +220,23 @@ impl DispatchError {
             {
                 crate::ffi::onboarding_api::MAIL_CREDENTIALS_REQUIRED
             }
+            // An RSVP saved while its organizer reply waits offline in the queue.
+            Self::Failed(message)
+                if message.contains(crate::ffi::calendar_api::MAIL_RSVP_REPLY_QUEUED) =>
+            {
+                crate::ffi::calendar_api::MAIL_RSVP_REPLY_QUEUED
+            }
+            // A protected PGP private key: the UI asks for its passphrase.
+            Self::Failed(message)
+                if message.contains(crate::ffi::crypto_api::MAIL_PGP_PASSPHRASE_REQUIRED) =>
+            {
+                crate::ffi::crypto_api::MAIL_PGP_PASSPHRASE_REQUIRED
+            }
+            Self::Failed(message)
+                if message.contains(crate::ffi::crypto_api::MAIL_PGP_PASSPHRASE_INCORRECT) =>
+            {
+                crate::ffi::crypto_api::MAIL_PGP_PASSPHRASE_INCORRECT
+            }
             // No AI provider configured: the UI offers the AI settings.
             Self::Failed(message) if message.contains(crate::ffi::ai_api::MAIL_AI_NOT_CONFIGURED) => {
                 crate::ffi::ai_api::MAIL_AI_NOT_CONFIGURED
