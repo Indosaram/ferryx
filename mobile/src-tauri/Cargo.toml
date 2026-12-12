@@ -1,6 +1,6 @@
 [package]
 name = "ferryx-mobile"
-version = "1.0.0"
+version = "1.4.0"
 edition = "2021"
 rust-version = "1.90"
 license-file = "../../LICENSE"
