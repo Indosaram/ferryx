@@ -30,11 +30,20 @@ mkdir -p "$CARGO_TARGET_DIR" "$out/release" "$out/bundle/macos" "$out/ffmpeg-pay
 unset APPLE_SIGNING_IDENTITY APPLE_API_KEY APPLE_API_KEY_PATH APPLE_API_ISSUER APPLE_ID APPLE_PASSWORD \
   TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PATH TAURI_SIGNING_PRIVATE_KEY_PASSWORD
 export SOURCE_DATE_EPOCH=$epoch CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_DEBUG=1
-# Release links are thin-LTO with one codegen unit and debug info: four of them at once exceed the
-# memory of an 18 GB build host and the kernel SIGKILLs rustc. One job keeps one link in flight.
-export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-1}
+# Keep link concurrency bounded on an 18 GB Darwin build host while letting dependency
+# compilation and sccache hits overlap (profile.release uses thin-LTO with 16 CGUs).
+export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
 triple=aarch64-apple-darwin
 rel="$CARGO_TARGET_DIR/$triple/release"
+
+# Prune stale (>3d) build/deps artifacts in the shared cargo-target if free space is below 25 GiB,
+# so long release compiles do not hit ENOSPC mid-codegen.
+avail_kb=$(df -Pk "$CARGO_TARGET_DIR" | awk 'NR==2 {print $4}')
+if [[ "${avail_kb:-0}" -lt 26214400 ]]; then
+  find "$rel/build" -mindepth 2 -maxdepth 2 -type d -mtime +2 -exec rm -rf {} + 2>/dev/null || true
+  find "$rel/deps" -mindepth 1 -maxdepth 1 -mtime +2 -exec rm -rf {} + 2>/dev/null || true
+  find "$CARGO_TARGET_DIR/release/build" -mindepth 2 -maxdepth 2 -type d -mtime +2 -exec rm -rf {} + 2>/dev/null || true
+fi
 
 bun scripts/sync-version.mjs --tag "$tag"
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' src-tauri/Cargo.toml | head -1)
