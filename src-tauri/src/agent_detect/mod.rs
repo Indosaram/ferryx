@@ -1413,10 +1413,17 @@ mod parity_screens {
                 let found = engine
                     .detect(&input, Some(AgentActivity::Idle))
                     .map(|d| (d.manifest_id, d.rule_id));
-                assert_eq!(found, Some(expected.unwrap_or_default()), "title {title:?}, screen:\n{text}");
+                assert_eq!(
+                    found,
+                    Some(expected.unwrap_or_default()),
+                    "title {title:?}, screen:\n{text}"
+                );
             }
         }
-        assert!(matched > texts.len(), "the screens must exercise matching rules, matched {matched}");
+        assert!(
+            matched > texts.len(),
+            "the screens must exercise matching rules, matched {matched}"
+        );
     }
 }
 

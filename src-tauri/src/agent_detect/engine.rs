@@ -4,9 +4,7 @@ use std::sync::OnceLock;
 use regex::{RegexSet, SetMatches};
 use serde::{Deserialize, Serialize};
 
-use super::manifest::{
-    load_manifest_from_str, matcher_needs_lower, CompiledManifest, RuleState,
-};
+use super::manifest::{load_manifest_from_str, matcher_needs_lower, CompiledManifest, RuleState};
 use super::matcher::CompiledMatcherNode;
 use super::region::{Region, RegionView, ScreenInput};
 
@@ -260,10 +258,16 @@ impl DetectionEngine {
             let matched = if let (Some(indexed), Some(sets)) =
                 (&entry.indexed, &self.region_sets[entry.region_idx])
             {
-                let CachedRegion { view, text_lower, facts } = cached;
+                let CachedRegion {
+                    view,
+                    text_lower,
+                    facts,
+                } = cached;
                 let facts = facts.get_or_insert_with(|| {
                     let lower = if !sets.literals.is_empty() {
-                        text_lower.get_or_insert_with(|| view.text.to_lowercase()).as_str()
+                        text_lower
+                            .get_or_insert_with(|| view.text.to_lowercase())
+                            .as_str()
                     } else {
                         ""
                     };
