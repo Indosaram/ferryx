@@ -108,28 +108,34 @@ pub use inject_macos::{accessibility_is_trusted, request_accessibility, InputInj
 #[cfg(target_os = "windows")]
 pub use inject_windows::WindowsInputInjector;
 
-/// Builds the Windows host configuration for a service-spawned session worker,
-/// waiting for DXGI to describe an output instead of failing.
+/// Builds the Windows host configuration, waiting up to `limit` for DXGI to
+/// describe an output instead of failing at once.
 ///
 /// A worker spawned onto the secure desktop starts before any output can be
 /// enumerated. Returning an error there would exit the process and the service
-/// would respawn it immediately, so this retries until the desktop becomes
-/// capturable or the startup budget runs out.
+/// would respawn it immediately, so the worker waits for the startup budget
+/// ([`windows_session::WORKER_OUTPUT_STARTUP_LIMIT`]). An embedded host calls
+/// this only while serving a request and passes that request's budget. Each
+/// probe creates a D3D11 device, so the retries back off
+/// ([`windows_session::output_wait_backoff`]).
 #[cfg(target_os = "windows")]
 pub fn windows_default_blocking(
     bootstrap_pin: Option<String>,
     pairing_store: session::PairingStore,
+    limit: std::time::Duration,
 ) -> Result<session::HostConfig, session::SessionError> {
     let started = std::time::Instant::now();
+    let mut attempt = 0_u32;
     loop {
         match session::HostConfig::windows_default(bootstrap_pin.clone(), pairing_store.clone()) {
             Ok(config) => return Ok(config),
             Err(error) => {
-                if !windows_session::keep_waiting_for_output(started.elapsed()) {
+                if !windows_session::keep_waiting_for_output(started.elapsed(), limit) {
                     return Err(error);
                 }
                 tracing::debug!(%error, "waiting for a capturable output");
-                std::thread::sleep(windows_session::WORKER_OUTPUT_POLL);
+                std::thread::sleep(windows_session::output_wait_backoff(attempt));
+                attempt = attempt.saturating_add(1);
             }
         }
     }

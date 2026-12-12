@@ -317,16 +317,31 @@ const OTHER_FAILURE_ABORT_THRESHOLD: u32 = 30;
 const REACQUIRE_FLOOR_MILLIS: u64 = 33;
 const REACQUIRE_CAP_MILLIS: u64 = 1000;
 
-/// Polling interval while a session worker waits for a capturable output.
+/// Longest pause between two output probes while waiting for a capturable output.
 pub const WORKER_OUTPUT_POLL: Duration = Duration::from_millis(500);
 
-/// Whether a worker that cannot yet describe an output should keep waiting.
+const OUTPUT_WAIT_FLOOR_MILLIS: u64 = 50;
+
+/// Pause before output probe `attempt + 1`: doubling from 50 ms, capped at
+/// [`WORKER_OUTPUT_POLL`], so a display that appears a moment later is found
+/// quickly and a missing one is not probed more than twice a second.
+pub fn output_wait_backoff(attempt: u32) -> Duration {
+    let cap = WORKER_OUTPUT_POLL.as_millis() as u64;
+    let millis = OUTPUT_WAIT_FLOOR_MILLIS
+        .checked_shl(attempt)
+        .unwrap_or(cap)
+        .min(cap);
+    Duration::from_millis(millis)
+}
+
+/// Whether a caller that cannot yet describe an output should keep waiting.
 ///
 /// A worker spawned onto the secure desktop starts before DXGI can enumerate an
 /// output. Exiting there makes the supervisor respawn it in a tight loop, so the
-/// worker waits instead, bounded so a genuinely displayless host still gives up.
-pub fn keep_waiting_for_output(elapsed: Duration) -> bool {
-    elapsed < WORKER_OUTPUT_STARTUP_LIMIT
+/// worker waits instead, bounded by `limit` so a genuinely displayless host
+/// still gives up.
+pub fn keep_waiting_for_output(elapsed: Duration, limit: Duration) -> bool {
+    elapsed < limit
 }
 
 /// How long a session worker waits for an output before giving up.
@@ -710,7 +725,7 @@ mod tests {
         ] {
             // Then: it keeps waiting rather than exiting into a respawn loop.
             assert!(
-                keep_waiting_for_output(elapsed),
+                keep_waiting_for_output(elapsed, WORKER_OUTPUT_STARTUP_LIMIT),
                 "gave up after {elapsed:?}"
             );
         }
@@ -721,11 +736,20 @@ mod tests {
         ] {
             // Then: a genuinely displayless host still terminates.
             assert!(
-                !keep_waiting_for_output(elapsed),
+                !keep_waiting_for_output(elapsed, WORKER_OUTPUT_STARTUP_LIMIT),
                 "waited forever at {elapsed:?}"
             );
         }
         assert!(WORKER_OUTPUT_POLL < WORKER_OUTPUT_STARTUP_LIMIT);
+    }
+
+    #[test]
+    fn output_probes_back_off_to_the_poll_cap() {
+        let waits: Vec<u64> = (0..6)
+            .map(|attempt| output_wait_backoff(attempt).as_millis() as u64)
+            .collect();
+        assert_eq!(waits, [50, 100, 200, 400, 500, 500]);
+        assert_eq!(output_wait_backoff(u32::MAX), WORKER_OUTPUT_POLL);
     }
 
     #[test]

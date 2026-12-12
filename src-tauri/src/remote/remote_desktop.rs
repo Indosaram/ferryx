@@ -58,11 +58,18 @@ pub const CONSENT_EVENT: &str = "rd-host-consent";
 pub const STATE_CHANGED_EVENT: &str = "rd-host-state-changed";
 /// Bound on how long starting the host (capture probe, encoder setup, bind) may take.
 const START_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long one request waits for Windows to describe a capturable output (the secure desktop or
+/// a display that is still waking up) before it fails. Inside [`START_TIMEOUT`].
+#[cfg(target_os = "windows")]
+const REQUEST_OUTPUT_WAIT: Duration = Duration::from_secs(20);
 const SETTINGS_FILE: &str = "host-settings.json";
 const PAIRINGS_FILE: &str = "host-pairings.json";
 
 pub type RdEventSink = Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>;
 pub type WorkerControlProbe = Arc<dyn Fn() -> Option<WorkerControlEndpoint> + Send + Sync>;
+/// Describes the display the in-process host captures. It probes the capture stack (on Windows
+/// a D3D11 device per try), so it runs only for a request that needs the host.
+type HostConfigProbe = Arc<dyn Fn(PairingStore) -> Result<HostConfig, String> + Send + Sync>;
 
 /// A typed failure; `code` reaches the GUI as the IPC error code.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +147,7 @@ pub struct RemoteDesktopHost {
     allow_clipboard: Arc<AtomicBool>,
     sink: Arc<RwLock<Option<RdEventSink>>>,
     external_worker_probe: RwLock<WorkerControlProbe>,
+    config_probe: RwLock<HostConfigProbe>,
     /// Test-only loopback endpoints standing in for a running host (no capture needed).
     #[cfg(test)]
     test_endpoints: Mutex<Option<(SocketAddr, SocketAddr)>>,
@@ -220,9 +228,15 @@ impl RemoteDesktopHost {
             allow_clipboard: Arc::new(AtomicBool::new(defaults.allow_clipboard)),
             sink: Arc::new(RwLock::new(None)),
             external_worker_probe: RwLock::new(default_worker_control_probe()),
+            config_probe: RwLock::new(Arc::new(host_config) as HostConfigProbe),
             #[cfg(test)]
             test_endpoints: Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_host_config_probe(&self, probe: HostConfigProbe) {
+        *self.config_probe.write() = probe;
     }
 
     #[cfg(test)]
@@ -380,7 +394,9 @@ impl RemoteDesktopHost {
         }
     }
 
-    /// Starts the host at daemon boot when the owner left it enabled.
+    /// Reconciles an external session worker at daemon boot. The in-process host is not started
+    /// here: it starts on the first request that needs it (`pair`, `pair_local`, `endpoints`), so
+    /// an idle daemon probes no display and runs no accept loop.
     pub fn restore(&self) {
         let mut inner = self.inner.lock();
         self.ensure_loaded(&mut inner);
@@ -401,10 +417,6 @@ impl RemoteDesktopHost {
                     );
                 }
             }
-            return;
-        }
-        if inner.settings.enabled && inner.running.is_none() {
-            self.start_locked(&mut inner);
         }
     }
 
@@ -448,7 +460,10 @@ impl RemoteDesktopHost {
         };
         RdHostState {
             enabled: inner.settings.enabled,
-            running: inner.running.is_some(),
+            // An enabled host that has not been asked for yet is ready to start on demand, so it
+            // reports running until a start fails.
+            running: inner.running.is_some()
+                || (inner.settings.enabled && inner.error.is_none()),
             allow_input: inner.settings.allow_input,
             allow_clipboard: inner.settings.allow_clipboard,
             sessions,
@@ -497,7 +512,8 @@ impl RemoteDesktopHost {
                 return Ok(Self::snapshot_from_worker(inner.settings, updated));
             }
             if inner.running.is_none() {
-                self.start_locked(&mut inner);
+                // The next request starts the host; a stale failure must not mark it stopped.
+                inner.error = None;
             }
         } else {
             Self::stop_locked(&mut inner);
@@ -735,7 +751,13 @@ impl RemoteDesktopHost {
             self.start_locked(&mut inner);
         }
         let running = inner.running.as_ref().ok_or_else(|| {
-            RdError::new("RD_HOST_UNAVAILABLE", "remote desktop host is not running")
+            RdError::new(
+                "RD_HOST_UNAVAILABLE",
+                inner
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "remote desktop host is not running".into()),
+            )
         })?;
         let loopback = |addr: SocketAddr| SocketAddr::from((Ipv4Addr::LOCALHOST, addr.port()));
         Ok((loopback(running.tcp), loopback(running.udp)))
@@ -745,6 +767,7 @@ impl RemoteDesktopHost {
         match self.store().and_then(|store| {
             spawn_host(
                 store,
+                Arc::clone(&self.config_probe.read()),
                 Arc::clone(&self.allow_input),
                 Arc::clone(&self.allow_clipboard),
                 Arc::clone(&self.sink),
@@ -787,7 +810,8 @@ fn host_config(store: PairingStore) -> Result<HostConfig, String> {
 
 #[cfg(target_os = "windows")]
 fn host_config(store: PairingStore) -> Result<HostConfig, String> {
-    ferryx_rd_host::windows_default_blocking(None, store).map_err(|error| error.to_string())
+    ferryx_rd_host::windows_default_blocking(None, store, REQUEST_OUTPUT_WAIT)
+        .map_err(|error| error.to_string())
 }
 
 #[cfg(target_os = "linux")]
@@ -826,6 +850,7 @@ struct Started {
 
 fn spawn_host(
     store: PairingStore,
+    config_probe: HostConfigProbe,
     allow_input: Arc<AtomicBool>,
     allow_clipboard: Arc<AtomicBool>,
     sink: Arc<RwLock<Option<RdEventSink>>>,
@@ -836,7 +861,7 @@ fn spawn_host(
     let thread = std::thread::Builder::new()
         .name("ferryx-rd-host".into())
         .spawn(move || {
-            let server = host_config(store).and_then(|mut config| {
+            let server = config_probe(store).and_then(|mut config| {
                 config.allow_input = allow_input;
                 config.allow_clipboard = allow_clipboard;
                 // Media may ride direct QUIC datagrams; keep every packet inside that budget.
@@ -1605,9 +1630,51 @@ mod tests {
         assert!(host.state().running);
 
         server.stop();
-        assert!(!host.state().running);
+        // With the worker gone the in-process host stands by; nothing is started until asked.
+        let standby = host.state();
+        assert!(standby.running && standby.error.is_none());
+        assert!(host.inner.lock().running.is_none());
         let disabled = host.set(false, true, true).expect("disable after worker stop");
         assert!(!disabled.enabled && !disabled.running);
+    }
+
+    #[test]
+    fn the_in_process_host_probes_a_display_only_when_a_request_needs_it() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host = RemoteDesktopHost::new(Some(dir.path().to_path_buf()));
+        host.set_test_worker_control_probe(Arc::new(|| None));
+        let probes = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&probes);
+        host.set_test_host_config_probe(Arc::new(move |_store: PairingStore| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Err("no capturable output".into())
+        }));
+
+        // Boot, state reads and settings writes probe nothing.
+        host.restore();
+        let idle = host.state();
+        assert!(idle.enabled && idle.running && idle.error.is_none());
+        let updated = host.set(true, false, true).expect("update policy");
+        assert!(updated.running && !updated.allow_input);
+        assert_eq!(probes.load(Ordering::SeqCst), 0);
+        assert!(host.inner.lock().running.is_none());
+
+        // The first request probes, and its failure reaches the caller and the state.
+        let refused = host.endpoints().unwrap_err();
+        assert_eq!(refused.code, "RD_HOST_UNAVAILABLE");
+        assert_eq!(refused.message, "no capturable output");
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+        let failed = host.state();
+        assert!(!failed.running);
+        assert_eq!(failed.error.as_deref(), Some("no capturable output"));
+
+        // A later request probes again: the display may have appeared since.
+        assert_eq!(host.pair("device-a", "Laptop").unwrap_err().code, "RD_HOST_UNAVAILABLE");
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+        let _ = host.state();
+        assert_eq!(probes.load(Ordering::SeqCst), 2, "state reads probe nothing");
     }
 
     mod datagram_route {
