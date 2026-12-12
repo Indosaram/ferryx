@@ -5,10 +5,10 @@
 // Run: bun script/qa/win-daemon-e2e.mjs [repoRoot]
 // Self-test: bun script/qa/win-daemon-e2e.mjs --self-test
 
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
 import assert from "node:assert/strict";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 export function normalizePath(p) {
   if (typeof p !== "string") return "";
@@ -51,6 +51,10 @@ const PROTOCOL_VERSION = Number(
   readFileSync(new URL("../../src-tauri/src/daemon/protocol.rs", import.meta.url), "utf8")
     .match(/pub const DAEMON_PROTOCOL_VERSION: u32 = (\d+);/)?.[1],
 );
+// The per-boot transport token (daemon.token beside daemon.port) that the first frame of every
+// connection must carry; null in the self-test, whose peers check no token.
+let transportToken = null;
+const handshakeRequest = () => ({ type: "handshake", version: PROTOCOL_VERSION, ...(transportToken ? { token: transportToken } : {}) });
 // DaemonStreamMessage plus the separate DaemonRemoteEvent envelope.
 const streamTypes = new Set(["output", "gap", "replayGap", "agentState", "remoteStatus", "exit"]);
 
@@ -163,7 +167,7 @@ async function attachStream(port, sessionId, timeoutMs = 15000, clock = deadline
         }
       });
 
-      const hs = await client.request({ type: "handshake", version: PROTOCOL_VERSION }, timeoutMs);
+      const hs = await client.request(handshakeRequest(), timeoutMs);
       if (hs.type !== "handshakeOk") throw new Error(`Stream handshake failed: ${JSON.stringify(hs)}`);
       const att = await client.request({ type: "attach", sessionId, afterSequence: null }, timeoutMs);
       if (att.type !== "attachOk") throw new Error(`Stream attach failed: ${JSON.stringify(att)}`);
@@ -207,7 +211,7 @@ export function runPureSelfTest() {
 }
 
 function controlHandshake(client) {
-  return client.request({ type: "handshake", version: PROTOCOL_VERSION });
+  return client.request(handshakeRequest());
 }
 
 async function closeOwnedSession(controlClient, streamClient, sessionId) {
@@ -440,13 +444,15 @@ async function main() {
   const portFile = customPortFile ?? join(process.env.LOCALAPPDATA ?? "C:\\ProgramData", "Ferryx", "runtime", "daemon.port");
   const port = customPort ?? Number(readFileSync(portFile, "utf8").trim());
   if (!Number.isInteger(port) || port <= 0) throw new Error(`Invalid daemon port: ${port}`);
+  const tokenFile = join(dirname(portFile), "daemon.token");
+  if (existsSync(tokenFile)) transportToken = readFileSync(tokenFile, "utf8").trim() || null;
   console.log(`INFO: target daemon port ${port}, repoRoot=${repoRoot}`);
 
   let controlClient = null, streamClient = null, sessionId = null;
   try {
     controlClient = await connectClient(port);
     const hs = await controlHandshake(controlClient);
-    if (hs.type !== "handshakeOk") throw new Error("handshake failed");
+    if (hs.type !== "handshakeOk") throw new Error(`handshake failed: ${JSON.stringify(hs)}`);
 
     // Inline structured error probe
     const errProbe = await controlClient.request({ type: "describeSession", sessionId: `probe-bad-${Date.now()}` });
