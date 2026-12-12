@@ -10681,7 +10681,7 @@ impl DaemonServer {
                                         // has already promised the successor a handover, and nothing
                                         // downstream can recover a session that was never sent. Name
                                         // every casualty instead of silently skipping it.
-                                        match self.terminal_service.pty_manager().export_session(&session_id) {
+                                        match self.terminal_service.pty_manager().export_session_off_runtime(&session_id).await {
                                             Ok(export) => {
                                                 self.handover_manager.note_transferred_local(&session_id);
                                                 // The successor can only take ownership of a session

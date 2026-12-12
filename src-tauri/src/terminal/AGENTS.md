@@ -26,7 +26,9 @@ daemon-side parse of each session's screen.
   only thread waits in `await_reader_parked`. If neither can take it, a dedicated thread runs the
   same loop. Windows ConPTY output is a pipe with no readiness API, so each session keeps one
   blocking reader thread. Every driver keeps the `PtySession` contract (pause before read, drain
-  on stop, `reader_finished` exactly once).
+  on stop, `reader_finished` exactly once). A handover export waits for that reader to park and
+  for its pump to publish, so async code exports with `export_session_off_runtime` (blocking
+  pool), never `export_session` on a worker the reader may need.
 - **Recovery ring** (`output_hub.rs`, `BoundedBuffer`). Each published chunk becomes one record in a
   per-session heap `RawLog` (`crates/ferryx-ptykeeper/src/rawlog.rs`), the same record format a
   keeper-owned session shares over memory. The payload budget is 512 KiB
