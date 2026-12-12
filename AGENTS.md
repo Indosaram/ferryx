@@ -146,31 +146,20 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib
 cargo run --manifest-path src-tauri/Cargo.toml -- --daemon
 ```
 
-## REMOTE BUILDS: CODESPACES / CIRCLECI (PREFER THESE)
+## REMOTE BUILDS: GITHUB ACTIONS FARM-TEST
 
-Use Codespaces or CircleCI when a Linux build must not run on the local machine. Do **not** use Google Cloud Shell for this repo: measured 2026-11-06, a full Linux debug build takes **29 min** and `target/` grows to **5.5 GB**, which does not fit Cloud Shell's 4.8 GB persistent home — every run becomes a cold rebuild, and its 40 min inactivity cap leaves no headroom. Cloud Shell also ends at 100% disk unless `crate-type` is reduced.
-
-Routine development still builds locally on the 16-core Mac, where `target/` is warm and incremental. Remote builds are for clean Linux x86-64 verification only.
+When a Linux/macOS/Windows cargo check or test should fan out onto fresh GitHub-hosted runners (using this repository's own `.github/workflows/farm-test.yml` and shared S3 `sccache`), dispatch through `scripts/farm-test.sh`:
 
 ```bash
-# Codespaces — 32 GB persistent /workspaces, ssh, sudo. Default machine is
-# basicLinux32gb (2 vCPU / 8 GB); a 4-core standardLinux32gb codespace in the hub is reused if present.
-~/code/project/build-farm/bin/remote-build codespace --project ferryx
-~/code/project/build-farm/bin/remote-build codespace --project ferryx --release
-
-# CircleCI — fresh container per run. The backend already selects resource_class
-# `large` (4 vCPU / 8 GB) when --project ferryx is given.
-~/code/project/build-farm/bin/remote-build circleci --project ferryx
+# Run a targeted check/test on a fresh GitHub-hosted runner (each call is its own runner)
+scripts/farm-test.sh --ref main -- 'cargo test --manifest-path src-tauri/Cargo.toml --lib -- daemon::session_service'
+scripts/farm-test.sh --ref wip/my-branch --detach -- 'cargo check --manifest-path crates/ferryx-rd/ferryx-rd-proto/Cargo.toml'
+scripts/farm-test.sh --attach <RUN_ID>
 ```
 
-Backend connectivity and full builds verified 2026-11-06:
-
-- **CircleCI `--project ferryx` builds green** — `Finished dev profile [unoptimized] target(s) in 14m 21s`, producing `ferryx` (411 MB), `ferryx-cli`, `ferryx-relay`, `ferryx-account` (`STATUS: success`). It uses resource_class `large` (4 vCPU / 8 GB, measured).
-- **Codespaces works as a build host but is too small for a cold build** — a run compiled `libspa-sys` and `ffmpeg-sys-next` cleanly, then the `ferryx` lib rustc was SIGTERM'd. The hub codespace is 2 vCPU / 8 GB with a 30 min idle timeout, so a ~25 min cold build sits on the edge. Use CircleCI for full builds; Codespaces is for quick probes.
-- **The backend now sends the local recipe** (gist + URL, since CircleCI rejects pipeline parameter values past ~500 chars). Previously `--project` read `recipes/` from the hub repo on GitHub, so local fixes silently did not apply.
-- **CircleCI's default image for recipes is `cimg/base:current`**, not `ubuntu:24.04` — the plain ubuntu image has no `curl`.
-
-- CircleCI `--project` picks up this checkout's `recipes/` even before they are committed. The remote job still clones `Indosaram/ferryx` at the given ref, so source edits must be pushed.
+- Workflow: `.github/workflows/farm-test.yml` (`workflow_dispatch`, `permissions: contents: read`; reads `vars.SCCACHE_S3_ENDPOINT`, `secrets.SCCACHE_S3_ACCESS_KEY_ID`, `secrets.SCCACHE_S3_SECRET_ACCESS_KEY`).
+- Recipes: `scripts/farm-test/{lib.sh,ferryx-test.sh,ferryx-build.sh}` (sets up swap/SDK cleanup, Zig `0.17.0`, Bun, Tauri/PipeWire/FFmpeg Linux deps, and `sccache 0.21.0` with `SCCACHE_IDLE_TIMEOUT=0`).
+- Host `sccache` setup: `scripts/sccache/{install-host.sh,sccache-wrap,s3.toml}` (expects `~/.config/sccache/s3.env`, never committed).
 
 Linux build facts that cost a full experiment to learn — apply them when a remote build fails:
 

@@ -1,0 +1,89 @@
+name: Farm Test
+run-name: farm-test@${{ inputs.ref || github.ref_name }} on ${{ inputs.runner }} ${{ inputs.tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch, tag, or commit SHA in this repository (defaults to workflow ref)'
+        required: false
+        default: ''
+        type: string
+      cmd:
+        description: 'Cargo check/test command to run inside scripts/farm-test/ferryx-test.sh'
+        required: true
+        type: string
+      runner:
+        description: 'GitHub-hosted runner label'
+        required: false
+        default: 'ubuntu-latest'
+        type: choice
+        options:
+          - ubuntu-latest
+          - ubuntu-24.04
+          - macos-15
+          - windows-latest
+      profile:
+        description: 'Cargo build profile (dev or release)'
+        required: false
+        default: 'dev'
+        type: choice
+        options:
+          - dev
+          - release
+      tag:
+        description: 'Optional caller correlation tag'
+        required: false
+        default: ''
+        type: string
+      artifact_name:
+        description: 'Optional artifact name to upload'
+        required: false
+        default: ''
+        type: string
+      artifact_path:
+        description: 'Optional path to upload as artifact'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  farm-test:
+    name: Farm Test (${{ inputs.runner }})
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository (submodules recursive)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Run farm-test
+        shell: bash
+        env:
+          SCCACHE_ENDPOINT: ${{ vars.SCCACHE_S3_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_S3_SECRET_ACCESS_KEY }}
+          BUILD_PROFILE: ${{ inputs.profile }}
+          BF_CMD: ${{ inputs.cmd }}
+        run: |
+          set -euo pipefail
+          if [ ! -f scripts/farm-test/ferryx-test.sh ]; then
+            echo "scripts/farm-test/ferryx-test.sh missing at checked-out ref" >&2
+            exit 1
+          fi
+          bash scripts/farm-test/ferryx-test.sh
+
+      - name: Upload artifact
+        if: ${{ inputs.artifact_path != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact_name || 'farm-test-output' }}
+          path: ${{ inputs.artifact_path }}
+          if-no-files-found: error
+          retention-days: 7
