@@ -2,7 +2,7 @@ export const PROJECTS_STORAGE_KEY = "ferryx.projects";
 export const ACTIVE_PROJECT_STORAGE_KEY = "ferryx.active-project";
 export const SIDEBAR_OPEN_STORAGE_KEY = "ferryx.sidebar.open";
 export const SIDEBAR_WIDTH_STORAGE_KEY = "ferryx.sidebar.width";
-/** The desktop Activity Bar's last selected mode (`supervisor`, `worktrees`, `browser`, `remoteDesktop`). */
+/** The desktop Activity Bar's last selected mode (`supervisor`, `worktrees`, `browser`, `remoteDesktop`, `mail`). */
 export const ACTIVITY_MODE_STORAGE_KEY = "ferryx.activity.mode";
 export const SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY = "ferryx.sidebar.collapsedProjects";
 export const SIDEBAR_WORKTREE_ORDER_STORAGE_KEY = "ferryx.sidebar.worktreeOrder";

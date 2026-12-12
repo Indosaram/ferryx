@@ -1,4 +1,4 @@
-// Integration coverage for the Activity Bar shell: the real `<App />` across all four modes.
+// Integration coverage for the Activity Bar shell: the real `<App />` across all five modes.
 //
 // What this suite is for: the Wave 1-3 pieces were each tested alone, and the risk this todo
 // exists to retire is the *seam* - the rail switching modes without unmounting the worktree
@@ -292,6 +292,17 @@ vi.mock("./components/remoteDesktop/GlobalRemoteDesktopCanvas", () => ({
     Object.keys(state.sessions ?? {}).length,
 }));
 
+// Mail is a large lazy tree; the probe records mount persistence, visibility, and traffic-light clearance.
+vi.mock("./components/MailPane", () => ({
+  MailPane: ({ visible, trafficLightClearancePx = 0 }: { visible: boolean; trafficLightClearancePx?: number }) => (
+    <div
+      data-testid="mail-pane-probe"
+      data-visible={String(visible)}
+      data-traffic-light-clearance={String(trafficLightClearancePx)}
+    />
+  ),
+}));
+
 // The Settings dialog is a lazy heavy tree; the Activity Bar suite never drives it, so it is
 // replaced with a placeholder that keeps the shell's Suspense contract visible.
 vi.mock("./components/SettingsDialog", () => ({
@@ -369,7 +380,7 @@ import { isMacShortcutPlatform } from "./lib/shortcuts";
 import { remoteHostStore } from "./state/remoteHostStore";
 
 /** The rail's mode button, by its user-facing name. */
-function railTab(name: "Supervisor" | "Worktrees" | "Browser" | "Remote Desktop") {
+function railTab(name: "Supervisor" | "Worktrees" | "Browser" | "Remote Desktop" | "Mail") {
   return screen.getByRole("tab", { name });
 }
 
@@ -429,13 +440,15 @@ describe("Activity Bar shell integration", () => {
     vi.restoreAllMocks();
   });
 
-  it("keeps the worktree surface and the Remote Desktop canvas mounted across all four modes", async () => {
+  it("keeps the worktree surface, Remote Desktop canvas, and visited Mail surface mounted across all five modes", async () => {
     render(<App />);
 
     const surface = await screen.findByTestId("workspace-surface");
     expect(surface).toBeVisible();
+    // Mail mounts lazily on first visit instead of slowing startup when Worktrees is active.
+    expect(screen.queryByTestId("activity-canvas-mail")).toBeNull();
 
-    // Supervisor -> Worktrees -> Browser -> Remote Desktop -> Worktrees.
+    // Supervisor -> Worktrees -> Browser -> Remote Desktop -> Mail -> Worktrees.
     act(() => { railTab("Supervisor").click(); });
     expect(screen.getByTestId("desktop-supervisor-workspace")).toBeVisible();
     expect(screen.getByTestId("workspace-surface")).toBeInTheDocument();
@@ -456,10 +469,22 @@ describe("Activity Bar shell integration", () => {
     expect(screen.getByTestId("global-rd-canvas")).toHaveAttribute("data-active", "true");
     expect(screen.getByTestId("workspace-surface")).toHaveAttribute("hidden");
 
+    act(() => { railTab("Mail").click(); });
+    expect(railTab("Mail")).toHaveAttribute("aria-selected", "true");
+    expect(localStorage.getItem(ACTIVITY_MODE_STORAGE_KEY)).toBe("mail");
+    expect(screen.getByTestId("activity-canvas-mail")).toHaveAttribute("data-active", "true");
+    expect(screen.getByTestId("activity-canvas-mail")).toBeVisible();
+    expect(screen.getByTestId("mail-pane-probe")).toHaveAttribute("data-visible", "true");
+    expect(screen.getByTestId("mail-pane-probe")).toHaveAttribute("data-traffic-light-clearance", "24");
+    expect(screen.getByTestId("workspace-surface")).toHaveAttribute("hidden");
+
     act(() => { railTab("Worktrees").click(); });
     expect(screen.getByTestId("workspace-surface")).toBeVisible();
-    // The RD canvas is still mounted, only hidden: a live session must survive a mode switch.
+    // Both RD and Mail stay mounted while hidden so live sessions, drafts, and scroll survive.
     expect(screen.getByTestId("global-rd-canvas")).toHaveAttribute("data-active", "false");
+    expect(screen.getByTestId("activity-canvas-mail")).toHaveAttribute("data-active", "false");
+    expect(screen.getByTestId("activity-canvas-mail")).toHaveAttribute("hidden");
+    expect(screen.getByTestId("mail-pane-probe")).toHaveAttribute("data-visible", "false");
     expect(rdStore.disconnect).not.toHaveBeenCalled();
   });
 
@@ -948,6 +973,10 @@ describe("Activity Bar shell integration", () => {
     expect(screen.getByTestId("activity-canvas-browser")).toBeInTheDocument();
     expect(railTab("Browser")).toHaveAttribute("aria-selected", "true");
 
+    act(() => { native.selectActivityModeMenuHandler?.(5); });
+    expect(screen.getByTestId("activity-canvas-mail")).toHaveAttribute("data-active", "true");
+    expect(railTab("Mail")).toHaveAttribute("aria-selected", "true");
+
     // Ctrl+Cmd+2 switches to Worktrees even when focus is inside a text input.
     const input = document.createElement("input");
     document.body.appendChild(input);
@@ -958,8 +987,54 @@ describe("Activity Bar shell integration", () => {
       });
       expect(railTab("Worktrees")).toHaveAttribute("aria-selected", "true");
       expect(screen.getByTestId("workspace-surface")).toBeVisible();
+
+      act(() => {
+        fireEvent.keyDown(input, { key: "5", code: "Digit5", metaKey: true, ctrlKey: true });
+      });
+      expect(railTab("Mail")).toHaveAttribute("aria-selected", "true");
+      expect(screen.getByTestId("activity-canvas-mail")).toBeVisible();
     } finally {
       input.remove();
+    }
+  });
+
+  it("shows unread Mail count on the rail tab and switches to Mail mode from the command palette", async () => {
+    const { setMailUnreadCount } = await import("./mail/unreadStore");
+    setMailUnreadCount(4);
+    try {
+      render(<App />);
+      await screen.findByTestId("workspace-surface");
+
+      await waitFor(() => expect(screen.getByTestId("activity-mode-mail-badge")).toHaveTextContent("4"));
+
+      act(() => {
+        fireEvent.keyDown(window, { key: "k", metaKey: true });
+      });
+      const openMail = await screen.findByText("Open Mail");
+      act(() => {
+        fireEvent.click(openMail);
+      });
+
+      expect(railTab("Mail")).toHaveAttribute("aria-selected", "true");
+      expect(screen.getByTestId("activity-canvas-mail")).toBeVisible();
+      expect(screen.getByTestId("workspace-surface")).toHaveAttribute("hidden");
+
+      // Worktree layout shortcuts stay silent while Mail mode hides the workspace surface.
+      act(() => {
+        native.closeTabMenuHandler?.();
+        native.newTerminalMenuHandler?.();
+        native.splitRightMenuHandler?.();
+        native.splitDownMenuHandler?.();
+        fireEvent.keyDown(window, { key: "w", metaKey: true });
+        fireEvent.keyDown(window, { key: "t", metaKey: true });
+        fireEvent.keyDown(window, { key: "d", metaKey: true });
+      });
+      expect(workspace.closeTab).not.toHaveBeenCalled();
+      expect(workspace.closePane).not.toHaveBeenCalled();
+      expect(workspace.openTab).not.toHaveBeenCalled();
+      expect(workspace.splitPane).not.toHaveBeenCalled();
+    } finally {
+      setMailUnreadCount(0);
     }
   });
 

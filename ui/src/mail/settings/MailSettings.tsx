@@ -100,6 +100,11 @@ export function MailSettings({ initialPane, onClose }: { initialPane: string; on
           "flex shrink-0 gap-0.5",
           wide ? "w-52 flex-col overflow-visible border-r border-border p-3" : "overflow-x-auto border-b border-border p-2",
         )}
+        style={
+          wide
+            ? { paddingTop: "calc(0.75rem + var(--mail-traffic-light-top-clearance, 0px))" }
+            : { paddingLeft: "calc(0.5rem + var(--mail-traffic-light-clearance, 0px))" }
+        }
         aria-label={t("mailSettings.sectionsLabel")}
       >
         <button

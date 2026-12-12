@@ -131,9 +131,9 @@ function activityModes(): string[] {
   return within(tablist).getAllByRole("tab").map((tab) => tab.getAttribute("aria-label") ?? tab.textContent ?? "");
 }
 
-// The Activity Bar is the shell's top-level navigation, so all four modes are core entry points:
+// The Activity Bar is the shell's top-level navigation, so all five modes are core entry points:
 // `advancedFeatures` gates the DAG badge, new browser tabs and advanced settings, never the rail.
-const ACTIVITY_MODES = ["Supervisor", "Worktrees", "Browser", "Remote Desktop"];
+const ACTIVITY_MODES = ["Supervisor", "Worktrees", "Browser", "Remote Desktop", "Mail"];
 
 const CORE_ENTRIES = {
   activityModes: ACTIVITY_MODES,

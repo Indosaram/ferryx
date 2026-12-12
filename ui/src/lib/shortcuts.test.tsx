@@ -320,6 +320,7 @@ describe("shortcut registry", () => {
       "activity.mode2",
       "activity.mode3",
       "activity.mode4",
+      "activity.mode5",
       "global.summonFerryx",
       "help.showShortcuts",
     ]);

@@ -24,13 +24,13 @@ export const DEFAULT_SIDEBAR_RANGE: SidebarWidthRange = {
 export const SUPERVISOR_SIDEBAR_RANGE: SidebarWidthRange = { min: 320, max: 480, initial: 380 };
 
 /**
- * The four desktop Activity Bar modes, in rail order.
+ * The five desktop Activity Bar modes, in rail order.
  *
  * The strings are the persisted values in `ferryx.activity.mode` AND the suffix of each per-mode
  * width key (`ferryx.sidebar.width.<mode>`), so renaming one orphans a user's stored width: they
  * are treated as a storage format, not internal identifiers.
  */
-export const ACTIVITY_MODES = ["supervisor", "worktrees", "browser", "remoteDesktop"] as const;
+export const ACTIVITY_MODES = ["supervisor", "worktrees", "browser", "remoteDesktop", "mail"] as const;
 
 export type ActivityMode = (typeof ACTIVITY_MODES)[number];
 
@@ -44,6 +44,7 @@ export const SIDEBAR_RANGE_BY_MODE: Record<ActivityMode, SidebarWidthRange> = {
   worktrees: DEFAULT_SIDEBAR_RANGE,
   browser: { min: 240, max: 420, initial: 300 },
   remoteDesktop: { min: 240, max: 400, initial: 280 },
+  mail: { min: 200, max: 400, initial: 240 },
 };
 
 export type WorktreeOrder = Record<string, string[]>;
