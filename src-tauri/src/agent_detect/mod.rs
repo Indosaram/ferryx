@@ -1392,6 +1392,32 @@ mod parity_screens {
             );
         }
     }
+
+    // The engine answers every rule from per-region pattern sets; each captured screen, under
+    // titles that the osc_title rules read, plus screens no rule matches, must get the rule that
+    // evaluating every rule with its own matcher picks.
+    #[test]
+    fn pattern_sets_detect_the_rule_that_rule_by_rule_matching_detects() {
+        let engine = default_engine();
+        assert!(engine.uses_pattern_sets(), "a shipped region fell back to per-rule matching");
+        let wide = "x".repeat(200);
+        let mut texts: Vec<&str> = all_fixtures().into_iter().map(|(_, (_, text))| text).collect();
+        texts.extend(["", "$ ", wide.as_str(), "  \n\n  "]);
+        let titles = ["", "⠋ Claude Code", "✳ Claude Code", "codex", "OpenCode", "pi - ferryx"];
+        let mut matched = 0;
+        for text in &texts {
+            for title in titles {
+                let input = screen(text, title);
+                let expected = engine.detect_rule_by_rule(&input);
+                matched += usize::from(expected.is_some());
+                let found = engine
+                    .detect(&input, Some(AgentActivity::Idle))
+                    .map(|d| (d.manifest_id, d.rule_id));
+                assert_eq!(found, Some(expected.unwrap_or_default()), "title {title:?}, screen:\n{text}");
+            }
+        }
+        assert!(matched > texts.len(), "the screens must exercise matching rules, matched {matched}");
+    }
 }
 
 #[cfg(test)]
