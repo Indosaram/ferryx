@@ -155,6 +155,30 @@ on the daemon runtime.
 | p99 echo | 0.832 (-17%) | [0.765, 0.902] |
 | p50 echo | 0.915 | [0.912, 0.917] |
 
+### Batch B3 (todos 18, 23, 27): not on main when this was written
+
+These changes passed their lanes but had not merged into main when this file was written.
+Below is what their lane reports describe; check `git log` for "Merge todo 18/23/27" before
+relying on it.
+
+- **Todo 18** (lane head `d637fbaaa`): the daemon advertises `binaryStreamV1` in its capability
+  vector, and attach output reaches consumers as zero-copy `Bytes`. The foreground observer
+  indexes each process listing once (by group, parent and tty), and on Linux it reads
+  `/proc/<pid>/task/<pid>/stat` instead of `/proc/<pid>/stat`. The busy-50 rows above with
+  `d637fbaaa` measure this. Codec bench: binary encode+decode is 34.7x faster than JSON at
+  64 KiB. `DAEMON_PROTOCOL_VERSION` stays 6.
+- **Todo 23** (`529bfb257`): the keeper server drops its 25 ms `OUTPUT_POLL` fallback and waits
+  only on its output waker. Verbs older daemons call stay and answer from the `RawLog`. The
+  daemon's unused live-tap client path is removed. The keeper budget charges each session the
+  log it actually maps (`SESSION_RESERVATION_BYTES` = 4,194,368 B, 4 MiB + header) instead of
+  8 MiB, and a unit test admits 100 sessions.
+- **Todo 27** (`7b806b12d`): the GUI no longer runs agent screen detection (the 50 ms / 250 ms
+  throttles and the 60 ms trailing timer are gone). The daemon sends a new `AgentScreen`
+  stream frame computed from its screen mirror on each agent-observer reading, and older clients
+  skip it. Measured: the daemon emitted the Blocked frame 317 ms after the screen changed
+  (target < 500 ms). GUI CPU in `perf-gate gui --sessions 12 --minutes 5` showed no measurable
+  change (5.03 -> 5.12% on nirvana-build, 5.68 -> 5.32% on omarchy).
+
 ### Reference-chat screen reads (Linux)
 
 100 consecutive reads of a 120x40 pane with 334,920 B of retained history, through the in-process

@@ -25,7 +25,8 @@ over `helper.sock` (Unix) or loopback TCP (Windows), published in `endpoint.json
 - `retire` transfers nothing: the old helper keeps its sessions until they end, and new sessions
   go to the new helper. It is the only path on Windows.
 - `upgrade` transfers everything to the new binary in the same PID (PTYs, listeners, client
-  connections, state), as the migration contract below describes. Neither path ever kills a PTY.
+  connections, state), as the migration contract below describes. `retire` never kills a PTY;
+  `upgrade` keeps every PTY unless both the new image and the fallback re-exec fail (see below).
 
 ## HELPER LIFECYCLE
 - **Idle exit**: a daemon with no live PTY and no open connection exits after `IDLE_EXIT_AFTER`
