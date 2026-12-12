@@ -337,8 +337,10 @@ fn direct_quic_decodes_video_records_telemetry_and_queues_headless_pcm() {
 /// server between the two WebSocket ends only forwards the stream's bytes, so it is left out.
 #[test]
 fn relay_stream_session_moves_media_to_a_direct_udp_path() {
-    if ferryx_rd_net::direct_path::local_ipv4_candidates().is_empty() {
-        eprintln!("skipped: no non-loopback IPv4 interface");
+    if ferryx_rd_host::session::self_deliverable_ipv4_candidates().is_empty() {
+        eprintln!(
+            "skipped: no interface address delivers this process its own datagrams (host firewall)"
+        );
         return;
     }
     let mut h = Harness::with(false, true);

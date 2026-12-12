@@ -830,6 +830,49 @@ pub struct SyntheticHostSpec {
     pub frame_interval: Duration,
 }
 
+/// The interface addresses a direct path is offered on (see
+/// [`ferryx_rd_net::direct_path::local_ipv4_candidates`]) at which this process receives a
+/// datagram it sends to itself.
+///
+/// Dev-only: loopback direct-path tests run the host and the client in one process, so they can
+/// only exercise the path on an address the host firewall delivers to that process. A macOS
+/// application firewall that has not allowed the test executable (an unsigned `cargo test`
+/// binary on a managed Mac, where the allow list cannot be changed) silently drops its UDP on
+/// every non-loopback address, its own included; an empty list means the direct path cannot be
+/// observed on this host, not that it is broken. Signed Ferryx builds are allowed by the same
+/// firewall and are unaffected.
+#[cfg(any(test, feature = "testing"))]
+pub fn self_deliverable_ipv4_candidates() -> Vec<std::net::Ipv4Addr> {
+    let deliverable = |ip: std::net::Ipv4Addr| -> io::Result<bool> {
+        let receiver = UdpSocket::bind("0.0.0.0:0")?;
+        // A datagram to one's own address arrives at once or never: the firewall drops it.
+        receiver.set_read_timeout(Some(Duration::from_millis(500)))?;
+        let to = SocketAddr::new(ip.into(), receiver.local_addr()?.port());
+        let nonce = rand::random::<u64>().to_be_bytes();
+        UdpSocket::bind("0.0.0.0:0")?.send_to(&nonce, to)?;
+        let mut buffer = [0_u8; 16];
+        loop {
+            match receiver.recv_from(&mut buffer) {
+                Ok((length, _)) if buffer[..length] == nonce => return Ok(true),
+                Ok(_) => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => return Ok(false),
+                Err(error) => return Err(error),
+            }
+        }
+    };
+    ferryx_rd_net::direct_path::local_ipv4_candidates()
+        .into_iter()
+        .filter(|&ip| match deliverable(ip) {
+            Ok(delivered) => delivered,
+            Err(error) => {
+                warn!(%ip, %error, "cannot probe self-delivery on a direct path candidate");
+                false
+            }
+        })
+        .collect()
+}
+
 #[cfg(feature = "testing")]
 #[derive(Debug, Default)]
 struct SyntheticObserved {

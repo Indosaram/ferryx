@@ -61,12 +61,14 @@ fn host_nat(lan: IpAddr, host: SocketAddr, to_client: Arc<AtomicU64>) -> SocketA
 
 #[test]
 fn host_reachable_only_at_its_stun_address_gets_a_direct_path() {
-    let Some(lan) = ferryx_rd_net::direct_path::local_ipv4_candidates()
+    let Some(lan) = ferryx_rd_host::session::self_deliverable_ipv4_candidates()
         .into_iter()
         .next()
         .map(IpAddr::V4)
     else {
-        eprintln!("skipped: no non-loopback IPv4 interface");
+        eprintln!(
+            "skipped: no interface address delivers this process its own datagrams (host firewall)"
+        );
         return;
     };
     let stun = UdpSocket::bind("127.0.0.1:0").unwrap();
