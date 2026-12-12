@@ -64,6 +64,9 @@ pub struct SnapshotSlot {
     /// Wakes the session pump after a request read scrollback (search, select-all, copy), which
     /// restores compressed pages, so the pump re-arms idle compression.
     history_read: tokio::sync::Notify,
+    /// Test hook: every idle wait the session pump armed, in order.
+    #[cfg(test)]
+    idle_wakeups: Mutex<Vec<std::time::Duration>>,
 }
 
 impl Default for SnapshotSlot {
@@ -85,7 +88,21 @@ impl SnapshotSlot {
             frame_builder: Mutex::new(None),
             animation_wake: tokio::sync::Notify::new(),
             history_read: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            idle_wakeups: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Records an idle wait the session pump armed (test hook).
+    #[cfg(test)]
+    pub(crate) fn note_idle_wakeup(&self, wakeup: std::time::Duration) {
+        self.idle_wakeups.lock().push(wakeup);
+    }
+
+    /// The idle waits the session pump armed so far (test hook).
+    #[cfg(test)]
+    pub(crate) fn idle_wakeups(&self) -> Vec<std::time::Duration> {
+        self.idle_wakeups.lock().clone()
     }
 
     pub fn set_attached(&self, attached: bool) -> u64 {

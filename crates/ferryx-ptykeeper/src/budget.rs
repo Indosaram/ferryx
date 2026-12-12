@@ -4,21 +4,19 @@
 //! replay bytes. Both are hard: a charge that does not fit is refused with a typed error the daemon
 //! can act on, never granted and never silently truncated.
 //!
-//! The replay sub-cap is 640 MiB rather than the plan's original 512 MiB because a session's whole
-//! replay allocation is charged at spawn (see [`crate::keeper::SESSION_RESERVATION_BYTES`]), which
-//! turns the byte cap into a session ceiling of `cap / 8 MiB`: at 512 MiB that ceiling is 64, below
-//! the plan's own measured production shape of 71 panes (Phase 1, Test B), so the 71-session
-//! footprint soak was refused at spawn 65. 640 MiB admits 80 sessions - the 71 the plan measures
-//! with headroom - and still leaves 128 MiB of the 768 MiB aggregate for checkpoints and reply
-//! buffers, so neither cap stops bounding anything.
+//! The replay sub-cap is 640 MiB rather than the plan's original 512 MiB. A session's whole output
+//! log mapping is charged at spawn (see [`crate::keeper::SESSION_RESERVATION_BYTES`], 4 MiB plus a
+//! 64-byte header), which turns the byte cap into a session ceiling of 159; the aggregate cap's own
+//! ceiling is 191, so the sub-cap binds first and leaves the rest of the 768 MiB for checkpoints and
+//! reply buffers.
 //!
 //! Four kinds of memory are charged:
 //!
-//! * **replay bytes** - retained bytes of the replay logs, charged as they grow and released when a
-//!   checkpoint truncates them or an overflow reset discards them. Bounded by
-//!   [`REPLAY_AGGREGATE_BYTES`] as well as by the aggregate cap. A session's whole per-session
-//!   replay allocation is charged here at spawn, because [`crate::replay::ReplayLog`] allocates its
-//!   full capacity up front; see [`crate::keeper::SESSION_RESERVATION_BYTES`].
+//! * **replay bytes** - the sessions' output logs. Each session's log is a shared-memory ring
+//!   ([`crate::bytelog::ByteLog`]) whose mapping is fixed at creation while the ring in use grows
+//!   lazily inside it, possibly from a daemon that acquired the PTY, so the keeper charges the whole
+//!   mapping here at spawn and returns it when the session is dropped. Bounded by
+//!   [`REPLAY_AGGREGATE_BYTES`] as well as by the aggregate cap.
 //! * **reply buffers** - the copy one answer makes out of a replay log or a checkpoint, plus the
 //!   base64 text and the serialized frame built from it. Reserved as a [`Charge`] before the copy
 //!   exists and released only after the socket write returns.
@@ -49,9 +47,8 @@ pub const BUDGET_AGGREGATE_BYTES: usize = 768 * 1024 * 1024;
 
 /// Aggregate replay cap: 640 MiB across all session replay logs.
 ///
-/// Sized so the plan's 71-session shape fits: reservations are charged at the full 8 MiB per
-/// session up front, so this cap is also a session ceiling of 80 (`640 MiB / 8 MiB`). The plan's
-/// original 512 MiB admitted only 64, one pane short of the 71 it asks the soak to run.
+/// Reservations are charged per session at the mapped size of its output log, so this cap is also a
+/// session ceiling of 159 (`640 MiB / (4 MiB + 64 B)`), above the plan's 96-session target.
 pub const REPLAY_AGGREGATE_BYTES: usize = 640 * 1024 * 1024;
 
 /// Why a charge was refused. Each variant maps to the wire code the daemon already understands.

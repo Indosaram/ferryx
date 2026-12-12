@@ -199,6 +199,7 @@ async fn machine_terminal_websocket_publishes_authoritative_agent_state_and_igno
             request_id: uuid::Uuid::new_v4().to_string(),
             workspace_id: workspace_id.clone(),
             worktree: None,
+            worktree_path: None,
             cols: 80,
             rows: 24,
             inherit_from_session_id: None,
@@ -430,6 +431,7 @@ async fn loopback_relay_round_trips_agent_control_list_send_and_read() {
                             request_id: uuid::Uuid::new_v4().to_string(),
                             workspace_id,
                             worktree: None,
+                            worktree_path: None,
                             cols: 80,
                             rows: 24,
                             inherit_from_session_id: None,
@@ -559,6 +561,7 @@ async fn gateway_stop_for_a_paired_session_ref_is_forwarded_and_audited_once_und
                             request_id: uuid::Uuid::new_v4().to_string(),
                             workspace_id,
                             worktree: None,
+                            worktree_path: None,
                             cols: 80,
                             rows: 24,
                             inherit_from_session_id: None,
@@ -669,6 +672,7 @@ async fn loopback_fleet_lists_a_live_host_a_failure_and_a_stale_cache() {
                             request_id: uuid::Uuid::new_v4().to_string(),
                             workspace_id,
                             worktree: None,
+                            worktree_path: None,
                             cols: 80,
                             rows: 24,
                             inherit_from_session_id: None,
@@ -734,7 +738,7 @@ async fn paired_machine_input_is_fenced_by_the_admitted_host_controller() {
         tokio::time::timeout(Duration::from_secs(10), async {
             let mut bytes = Vec::new();
             loop {
-                bytes.extend_from_slice(&output.recv().await.unwrap());
+                bytes.extend_from_slice(&output.recv().await.unwrap().bytes);
                 if bytes.windows(expected.len()).any(|window| window == expected) { break; }
             }
         }).await.expect("host PTY must report the expected geometry");
@@ -755,7 +759,7 @@ async fn paired_machine_input_is_fenced_by_the_admitted_host_controller() {
         tokio::time::timeout(Duration::from_secs(10), async {
             let mut bytes = Vec::new();
             loop {
-                bytes.extend_from_slice(&output.recv().await.unwrap());
+                bytes.extend_from_slice(&output.recv().await.unwrap().bytes);
                 if bytes.windows(marker.len()).any(|window| window == marker.as_bytes()) {
                     break;
                 }
@@ -782,7 +786,7 @@ async fn paired_machine_input_is_fenced_by_the_admitted_host_controller() {
             generation: host.generation,
             operation: Operation::CreateSession { request: m::CreateSessionRequest {
                 request_id: uuid::Uuid::new_v4().to_string(), workspace_id,
-                worktree: None, cols: 80, rows: 24, inherit_from_session_id: None,
+                worktree: None, worktree_path: None, cols: 80, rows: 24, inherit_from_session_id: None,
                 cwd_relative: None, startup: m::Startup::Shell,
             } },
         }).await.unwrap();

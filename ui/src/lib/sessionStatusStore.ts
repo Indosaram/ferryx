@@ -32,6 +32,9 @@ export function effectiveSessionAttentionGroup(session: FleetSession, nowMs = Da
 
 type Ack = { episodeId: string | null; promptId: string | null; ackedAtMs: number };
 
+/** Spacing of the full-panel refetches a device keeps doing while its hub reports setupRequired. */
+const SETUP_REQUIRED_REFRESH_MS = 5000;
+
 function createStore(source: SessionStatusSource = {}) {
   let raw = emptyPanelSnapshot();
   let version = 0;
@@ -51,6 +54,7 @@ function createStore(source: SessionStatusSource = {}) {
   let reloadTimer: ReturnType<typeof setTimeout> | undefined;
   let failures = 0;
   let nextReloadAt = 0;
+  let setupRefreshNotBefore = 0;
   let loaded = false;
   let resyncPending = false;
 
@@ -152,6 +156,7 @@ function createStore(source: SessionStatusSource = {}) {
     if (reloadTimer !== undefined) return;
     reloadTimer = setTimeout(() => {
       reloadTimer = undefined;
+      if (raw.setupRequired) setupRefreshNotBefore = Date.now() + SETUP_REQUIRED_REFRESH_MS;
       void reload();
     }, Math.max(250, nextReloadAt - Date.now()));
   }
@@ -182,7 +187,22 @@ function createStore(source: SessionStatusSource = {}) {
     journal?.push(event);
     raw = applyPanelEvent(raw, event);
     publish();
-    if (started && !inFlight && (!loaded || raw.setupRequired)) void reload();
+    if (started && !inFlight) {
+      if (!loaded) void reload();
+      // A standby device reports setupRequired for as long as its hub is down; refetching the
+      // whole panel per event there is a hot loop, so those refreshes are spaced by the throttle:
+      // the first event reads at once (the owner may just have enabled the supervisor), and
+      // events inside the following window share one deferred read.
+      else if (raw.setupRequired) {
+        if (Date.now() >= setupRefreshNotBefore) {
+          setupRefreshNotBefore = Date.now() + SETUP_REQUIRED_REFRESH_MS;
+          void reload();
+        } else {
+          nextReloadAt = Math.max(nextReloadAt, setupRefreshNotBefore);
+          scheduleReload();
+        }
+      }
+    }
   }
 
   function reload(): Promise<void> {

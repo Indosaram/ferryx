@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use ferryx_rd_app::{ClientSession, SessionConfig};
 use ferryx_rd_host::session::{
-    DisplayInfo, HostConfig, HostServer, PairingRecord, PairingStore, SyntheticHostSpec,
-    DEFAULT_MAX_UDP_PAYLOAD_BYTES,
+    stop_server, DisplayInfo, HostConfig, HostServer, PairingRecord, PairingStore,
+    SyntheticHostSpec, DEFAULT_MAX_UDP_PAYLOAD_BYTES,
 };
 use ferryx_rd_proto::StreamCodecPreference;
 
@@ -109,6 +109,7 @@ pub struct Rig {
     pub tunnel: Tunnel,
     /// The host's media port (its socket listens on every interface).
     pub host_udp_port: u16,
+    host_tcp: SocketAddr,
     stop: Arc<AtomicBool>,
     control: Option<thread::JoinHandle<()>>,
     host: Option<thread::JoinHandle<()>>,
@@ -204,6 +205,7 @@ pub fn rig(before_connect: impl FnOnce(u16)) -> Rig {
         session,
         tunnel,
         host_udp_port,
+        host_tcp,
         stop,
         control: Some(control),
         host: Some(host_thread),
@@ -253,7 +255,7 @@ impl Rig {
 
     pub fn shutdown(mut self) {
         self.session.disconnect().unwrap();
-        self.stop.store(true, Ordering::SeqCst);
+        stop_server(&self.stop, self.host_tcp);
         let _ = self.control.take().unwrap().join();
         let _ = self.host.take().unwrap().join();
     }

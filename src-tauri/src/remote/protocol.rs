@@ -386,6 +386,8 @@ pub struct RemoteSelectWorkspaceRequest {
     pub worktree_slug: Option<String>,
     #[serde(default)]
     pub worktree_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
     #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default, alias = "activeTabId")]
@@ -404,6 +406,8 @@ pub struct RemoteSelectionRequestPayload {
     pub worktree_slug: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

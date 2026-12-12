@@ -6,9 +6,15 @@ export interface ProjectGroup {
   memberProjects: RegisteredProject[];
 }
 
+const NORMALIZED_REMOTE_CACHE_LIMIT = 512;
+const normalizedRemoteCache = new Map<string, string | null>();
+
 export function normalizeGitRemote(url: string | null | undefined): string | null {
   const value = url?.trim();
   if (!value || /^[a-z]:[\\/]/i.test(value)) return null;
+  if (normalizedRemoteCache.has(value)) {
+    return normalizedRemoteCache.get(value) ?? null;
+  }
   const scp = value.includes("://") ? null : /^(?:[^@\s/:]+@)?([^:\s/]+):(.+)$/.exec(value);
   let host: string;
   let path: string;
@@ -18,18 +24,33 @@ export function normalizeGitRemote(url: string | null | undefined): string | nul
   } else {
     try {
       const parsed = new URL(value);
-      if (!["https:", "http:", "ssh:", "git:"].includes(parsed.protocol)) return null;
+      if (!["https:", "http:", "ssh:", "git:"].includes(parsed.protocol)) {
+        cacheNormalizedRemote(value, null);
+        return null;
+      }
       host = parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.host : parsed.hostname;
       path = parsed.pathname;
     } catch (error) {
-      if (error instanceof TypeError) return null;
+      if (error instanceof TypeError) {
+        cacheNormalizedRemote(value, null);
+        return null;
+      }
       throw error;
     }
   }
   if (host === "ssh.github.com") host = "github.com";
   if (host === "github.com") path = path.toLowerCase();
   path = path.replace(/^\/+|\/+$/g, "").replace(/\.git$/, "");
-  return host && path ? `${host}/${path}` : null;
+  const normalized = host && path ? `${host}/${path}` : null;
+  cacheNormalizedRemote(value, normalized);
+  return normalized;
+}
+
+function cacheNormalizedRemote(raw: string, normalized: string | null): void {
+  if (normalizedRemoteCache.size >= NORMALIZED_REMOTE_CACHE_LIMIT) {
+    normalizedRemoteCache.clear();
+  }
+  normalizedRemoteCache.set(raw, normalized);
 }
 
 export function getProjectFolderName(project: RegisteredProject): string {
@@ -75,28 +96,70 @@ function normalizeGitDirectory(path: string): string {
 
 export function groupProjects(projects: RegisteredProject[]): ProjectGroup[] {
   const groups: ProjectGroup[] = [];
+  const byWorkspace = new Map<string, ProjectGroup>();
+  const byCommonDir = new Map<string, ProjectGroup>();
+  const byRemote = new Map<string, ProjectGroup>();
+
+  const projectKeys = (project: RegisteredProject) => {
+    const host = project.target && project.target.kind !== "local"
+      ? `${project.target.kind}:${project.target.hostId}`
+      : "local";
+    const ownRoot = isOwnGitRoot(project);
+    const workspaceKey = `${host}\0${project.workspaceId}`;
+    const commonDirKey = project.gitCommonDir && ownRoot
+      ? `${host}\0${normalizeGitDirectory(project.gitCommonDir)}`
+      : null;
+    const remoteKey = ownRoot ? normalizeGitRemote(project.gitRemote) : null;
+    return { workspaceKey, commonDirKey, remoteKey };
+  };
+
+  const indexProject = (project: RegisteredProject, group: ProjectGroup) => {
+    const { workspaceKey, commonDirKey, remoteKey } = projectKeys(project);
+    byWorkspace.set(workspaceKey, group);
+    if (commonDirKey) byCommonDir.set(commonDirKey, group);
+    if (remoteKey) byRemote.set(remoteKey, group);
+  };
 
   for (const project of projects) {
-    const matching = groups.filter((group) =>
-      group.memberProjects.some((member) => matchesSameProject(member, project)),
-    );
-    const existing = matching[0];
-    if (existing) {
+    const { workspaceKey, commonDirKey, remoteKey } = projectKeys(project);
+    const matched = new Set<ProjectGroup>();
+    const gWorkspace = byWorkspace.get(workspaceKey);
+    if (gWorkspace) matched.add(gWorkspace);
+    if (commonDirKey) {
+      const gCommon = byCommonDir.get(commonDirKey);
+      if (gCommon) matched.add(gCommon);
+    }
+    if (remoteKey) {
+      const gRemote = byRemote.get(remoteKey);
+      if (gRemote) matched.add(gRemote);
+    }
+
+    if (matched.size > 0) {
+      const matching = matched.size === 1
+        ? [...matched]
+        : [...matched].sort((left, right) => groups.indexOf(left) - groups.indexOf(right));
+      const existing = matching[0];
       // A newly resolved checkout can connect a host-local worktree group to a remote group.
       for (const group of matching.slice(1)) {
-        existing.memberProjects.push(...group.memberProjects);
+        for (const member of group.memberProjects) {
+          existing.memberProjects.push(member);
+          indexProject(member, existing);
+        }
         groups.splice(groups.indexOf(group), 1);
       }
       existing.memberProjects.push(project);
+      indexProject(project, existing);
       existing.primaryProject = existing.memberProjects.find((member) => !member.target || member.target.kind === "local")
         ?? existing.primaryProject;
       existing.groupId = existing.primaryProject.workspaceId;
     } else {
-      groups.push({
+      const created: ProjectGroup = {
         groupId: project.workspaceId,
         primaryProject: project,
         memberProjects: [project],
-      });
+      };
+      groups.push(created);
+      indexProject(project, created);
     }
   }
 

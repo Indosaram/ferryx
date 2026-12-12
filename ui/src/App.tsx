@@ -94,6 +94,7 @@ import { getSetupStatus, setupFinished, setupProjectsFrom } from "./lib/supervis
 import { DesktopSupervisorSetupBanner } from "./components/supervisor/DesktopSupervisorSetupBanner";
 import { getNativeWindowFocused, startNativeWindowFocusTracking } from "./lib/nativeWindowFocus";
 import { NativeTerminalVisibilityProvider } from "./lib/nativeTerminalVisibility";
+import { listenForNativeQaTabActivation } from "./lib/nativeQaReceipts";
 import { PRIMARY_WINDOW_LABEL, currentWindowLabel, isPrimaryWindow, windowScopedStorageKey } from "./lib/windowIdentity";
 import {
   forwardNotificationTarget,
@@ -274,7 +275,7 @@ import { startParkedRemoteRecovery } from "./lib/parkedRemoteRecovery";
 import { reconnectLocalSession, replaceExitedShellSession, restartPaneSession } from "./lib/shellReplacement";
 import { initialGridFields, measureInitialGeometry } from "./lib/initialPtyGeometry";
 import { enqueueStrictPersistence } from "./lib/persistenceQueue";
-import { workspaceReducer, requestLocalRecoveryAdmission, localRecoveryBlockReason, type LocalRecoveryAdmissionResult, type WorkspaceAction } from "./state/workspaceStore";
+import { canonicalWorktreeKey, workspaceReducer, requestLocalRecoveryAdmission, localRecoveryBlockReason, type LocalRecoveryAdmissionResult, type WorkspaceAction } from "./state/workspaceStore";
 import {
   createBrowserPaneContent,
   createMailPaneContent,
@@ -3605,6 +3606,7 @@ function WorkspaceApp({
     workspaceId: string;
     createTerminal?: boolean;
     slug?: string | null;
+    worktreePath?: string | null;
     tabId?: string | null;
   } | null>(null);
   const [pendingNotificationTarget, setPendingNotificationTarget] = useState<NotificationTarget | null>(null);
@@ -3912,6 +3914,18 @@ function WorkspaceApp({
     [activateTab, ensureTabForWorktree, reportRuntimeError, recordContinuityIntent],
   );
 
+  useEffect(() => {
+    let live = true;
+    let unlisten: (() => void) | undefined;
+    void listenForNativeQaTabActivation(activateTab).then(stop => {
+      if (live) unlisten = stop; else stop();
+    });
+    return () => {
+      live = false;
+      unlisten?.();
+    };
+  }, [activateTab]);
+
   const activateRemoteEntry = useCallback(
     (entryId: string) => {
       const { tabId, leafId } = parseRemotePaneId(entryId);
@@ -3935,9 +3949,11 @@ function WorkspaceApp({
         workspaceRestoreStatus === "idle" || workspaceRestoreStatus === "loading")) return;
     const target = pendingRemoteSlug.slug
       ? matchWorktreeBySlug(state.worktrees, pendingRemoteSlug.slug)
-      : (state.worktrees.find((wt) => worktreeIdentity(wt) === null) ??
-         state.worktrees.find((wt) => wt.path === activeProject.repoRoot) ??
-         state.worktrees[0]);
+      : pendingRemoteSlug.worktreePath
+        ? state.worktrees.find((wt) => canonicalWorktreeKey(wt.path) === canonicalWorktreeKey(pendingRemoteSlug.worktreePath!))
+        : (state.worktrees.find((wt) => canonicalWorktreeKey(wt.path) === canonicalWorktreeKey(activeProject.repoRoot)) ??
+           state.worktrees.find((wt) => worktreeIdentity(wt) === null) ??
+           state.worktrees[0]);
     if (!target) return;
     const requestedEntryId = pendingRemoteSlug.tabId ?? null;
     setPendingRemoteSlug(null);
@@ -3982,14 +3998,21 @@ function WorkspaceApp({
 
       if (isCurrentProject) {
         if (!requestedEntryId) {
-          setPendingRemoteSlug({ workspaceId: payload.workspaceId, slug: payload.worktreeSlug ?? null, createTerminal: payload.createTerminal });
+          setPendingRemoteSlug({
+            workspaceId: payload.workspaceId,
+            slug: payload.worktreeSlug ?? null,
+            worktreePath: payload.worktreePath ?? null,
+            createTerminal: payload.createTerminal,
+          });
           return;
         }
         const targetWorktree = payload.worktreeSlug
           ? matchWorktreeBySlug(stateRef.current.worktrees, payload.worktreeSlug)
-          : (stateRef.current.worktrees.find((wt) => worktreeIdentity(wt) === null) ??
-             stateRef.current.worktrees.find((wt) => wt.path === activeProjectRef.current.repoRoot) ??
-             stateRef.current.worktrees[0]);
+          : payload.worktreePath
+            ? stateRef.current.worktrees.find((wt) => canonicalWorktreeKey(wt.path) === canonicalWorktreeKey(payload.worktreePath!))
+            : (stateRef.current.worktrees.find((wt) => canonicalWorktreeKey(wt.path) === canonicalWorktreeKey(activeProjectRef.current.repoRoot)) ??
+               stateRef.current.worktrees.find((wt) => worktreeIdentity(wt) === null) ??
+               stateRef.current.worktrees[0]);
 
         if (targetWorktree) {
           if (!isTerminalTabInWorktree(stateRef.current, targetWorktree, requestedEntryId)) return;
@@ -4012,6 +4035,7 @@ function WorkspaceApp({
         setPendingRemoteSlug({
           workspaceId: targetProject.workspaceId,
           slug: payload.worktreeSlug ?? null,
+          worktreePath: payload.worktreePath ?? null,
           tabId: requestedEntryId,
           createTerminal: payload.createTerminal,
         });

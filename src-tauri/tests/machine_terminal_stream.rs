@@ -152,7 +152,7 @@ async fn machine_streams_use_original_owner_and_ignore_mirror_focus() {
         replacement.send(Message::Binary(b"printf '\\nA10_%s:%s:END\\n' FENCE \"${A10_STALE-unset}\"\r".to_vec().into())).await.unwrap();
         tokio::time::timeout(DEADLINE, async {
             let mut bytes = Vec::new();
-            loop { bytes.extend(raw.recv().await.unwrap()); if String::from_utf8_lossy(&bytes).contains("A10_FENCE:unset:END") { break; } }
+            loop { bytes.extend_from_slice(&raw.recv().await.unwrap().bytes); if String::from_utf8_lossy(&bytes).contains("A10_FENCE:unset:END") { break; } }
         }).await.unwrap();
         assert_eq!(pty.pid(), original_pid);
         let hub = backend.output_hub();
@@ -198,7 +198,7 @@ async fn machine_streams_use_original_owner_and_ignore_mirror_focus() {
         backend.write_input(id, b"printf '\\nA10_%s:%s:END\\n' REVOKED \"${A10_REVOKED-unset}\"\r").unwrap();
         tokio::time::timeout(DEADLINE, async {
             let mut bytes = Vec::new();
-            loop { bytes.extend(raw.recv().await.unwrap()); if String::from_utf8_lossy(&bytes).contains("A10_REVOKED:unset:END") { break; } }
+            loop { bytes.extend_from_slice(&raw.recv().await.unwrap().bytes); if String::from_utf8_lossy(&bytes).contains("A10_REVOKED:unset:END") { break; } }
         }).await.unwrap();
         eprintln!("A10 controller replacement/stale-input/stale-resize/conflict/HTTP-close-conflict/replay/gap/empty/ticket-reuse/64KiB+1/16KiB+1/revoked-input passed original_pid={original_pid:?} epoch={epoch}");
     }).catch_unwind().await;

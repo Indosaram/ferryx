@@ -165,7 +165,7 @@ fn canonical_text(path: &Path) -> Option<String> {
 }
 
 /// Reads a small regular file. Never opens FIFOs or devices that could block.
-fn read_marker(path: &Path) -> Option<String> {
+pub(super) fn read_marker(path: &Path) -> Option<String> {
     if !std::fs::symlink_metadata(path).ok()?.is_file() {
         return None;
     }
@@ -190,7 +190,25 @@ pub(super) fn parse_branch(head: &str) -> Option<String> {
     (!branch.is_empty() && !branch.chars().any(char::is_control)).then(|| branch.to_owned())
 }
 
-fn parse_gitdir(dir: &Path, marker: &str) -> Option<PathBuf> {
+/// The branch a reftable repository's HEAD file names. Reftable keeps refs out of files and
+/// leaves HEAD as `ref: refs/heads/.invalid`, a name git refuses for any real branch.
+const REFTABLE_HEAD_STUB: &str = ".invalid";
+
+/// The branch checked out at `worktree`, whose admin directory is `git_dir`, read from its HEAD
+/// file. Only a reftable repository, whose HEAD file is a stub, asks git (`symbolic-ref`).
+/// `None` for a detached or unreadable HEAD. Blocking.
+pub(super) fn head_branch(worktree: &Path, git_dir: &Path) -> Option<String> {
+    let branch = parse_branch(&read_marker(&git_dir.join("HEAD"))?)?;
+    if branch != REFTABLE_HEAD_STUB {
+        return Some(branch);
+    }
+    crate::worktree::git::run_git(worktree, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .ok()
+        .map(|output| output.trim().to_owned())
+        .filter(|branch| !branch.is_empty() && !branch.chars().any(char::is_control))
+}
+
+pub(super) fn parse_gitdir(dir: &Path, marker: &str) -> Option<PathBuf> {
     let target = marker.lines().next()?.trim().strip_prefix("gitdir:")?.trim();
     if target.is_empty() || target.chars().any(char::is_control) {
         return None;
@@ -232,9 +250,7 @@ pub(super) fn inspect(dir: &Path) -> Option<DiscoveredRepository> {
     } else {
         return None;
     };
-    let branch = git_dir
-        .and_then(|git_dir| read_marker(&git_dir.join("HEAD")))
-        .and_then(|head| parse_branch(&head));
+    let branch = git_dir.and_then(|git_dir| head_branch(dir, &git_dir));
     Some(DiscoveredRepository {
         repo_root: path_text(dir)?,
         is_linked_worktree: linked,

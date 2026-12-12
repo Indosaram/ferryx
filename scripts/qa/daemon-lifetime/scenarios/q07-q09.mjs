@@ -145,7 +145,31 @@ export async function seedPair(ctx, conn, tag, { ssh: withSsh = true } = {}) {
   return { local, ssh: spawned.sessionId, tag, sshOwnerPid };
 }
 
-/** The process that must stay alive while the SSH session is open: the generation it was spawned on. */
+/**
+ * Waits a bounded time for a cooperatively drained SSH session to finish its reattach handshake on
+ * the successor (populating `connected: true` and `remotePid`) and updates `pair.sshOwnerPid` to
+ * whichever generation now serves `pair.ssh` (the successor after cooperative drain, or the
+ * older predecessor if a cross-revision predecessor declined drain and kept its legacy route).
+ */
+export async function settlePostUpgradeDescribe(ctx, conn, pair, succPid, { deadlineMs = 20_000, intervalMs = 200 } = {}) {
+  const deadline = Date.now() + deadlineMs;
+  let after = await describeWithRoutes(ctx, conn);
+  while (pair.ssh && Date.now() < deadline) {
+    const entry = after.sessions?.find((s) => s.backendId === pair.ssh);
+    if (entry?.connected && entry?.remotePid != null) break;
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+    after = await describeWithRoutes(ctx, conn);
+  }
+  if (pair.ssh) {
+    const stillRouted = (after.routed ?? []).some((r) => r.backendId === pair.ssh);
+    if (!stillRouted && after.sessions?.some((s) => s.backendId === pair.ssh)) {
+      pair.sshOwnerPid = succPid;
+    }
+  }
+  return after;
+}
+
+/** The process that must stay alive while the SSH session is open: whichever generation currently owns it. */
 export function sshOwnerProbeTarget(pair, pred) {
   return pair.sshOwnerPid ?? pred.pid;
 }
@@ -275,15 +299,13 @@ export async function upgradeStep(ctx, result, artifact, pair, tag, { guiDriven 
     : await ctx.jobs.inspect(staged.key);
   assertion(result, `${tag}: successor runs under its own generation job`, job.pid !== null && job.pid === succ.pid, { jobPid: job.pid, succ: succ.pid });
   assertion(result, `${tag}: successor parent is not the predecessor`, row && row.ppid !== pred.pid, row);
-  // The generation that owns the SSH session keeps serving it (draining) and is still alive. For
-  // B_C that is A, not B: routes are direct and B never owned the session (plan line 51).
-  if (pair.ssh) {
-    const sshOwner = sshOwnerProbeTarget(pair, pred);
-    assertion(result, `${tag}: SSH-owning generation still alive while it serves the SSH session`, (await ctx.agent.call('probe', { pid: sshOwner })) !== null, { sshOwner, pred: pred.pid });
-  }
   await ctx.agent.call('record', { pid: succ.pid, role: `daemon-${artifact.name}`, executable: succ.os.executable });
   const conn = guiDriven ? await successorDataConn(ctx, result, tag, succ.pid) : await dataConn(ctx);
-  const after = await describeWithRoutes(ctx, conn);
+  const after = await settlePostUpgradeDescribe(ctx, conn, pair, succ.pid);
+  if (pair.ssh) {
+    const sshOwner = sshOwnerProbeTarget(pair, pred);
+    assertion(result, `${tag}: SSH-owning generation still alive while it serves the SSH session`, (await ctx.agent.call('probe', { pid: sshOwner })) !== null, { sshOwner, pred: pred.pid, succ: succ.pid });
+  }
   await evidence(ctx, result, `${tag}-describe.json`, { before, after });
   assertInventoryKept(result, before, after, `${tag}: local + SSH identities`);
   if (pair.ssh) {
@@ -508,17 +530,20 @@ export async function Q08(ctx, result) {
   for (const fn of [(g) => ctx.gui.quit(g), (g) => ctx.gui.kill(g), (g) => ctx.gui.forceTerminate(g)]) await surviveGuiEnd(ctx, result, fn, ctx.artifacts.B);
   const bc = await upgradeStep(ctx, result, ctx.artifacts.C, pair, 'B_C');
   for (const fn of [(g) => ctx.gui.quit(g), (g) => ctx.gui.kill(g), (g) => ctx.gui.forceTerminate(g)]) await surviveGuiEnd(ctx, result, fn, ctx.artifacts.C);
-  // A and B drain; the SSH session still lives on A (routes are direct, never chained).
-  const aExit = ctx.agent.call('waitExit', { pid: ab.pred.pid, deadlineMs: 60_000 });
-  const bExit = ctx.agent.call('waitExit', { pid: bc.pred.pid, deadlineMs: 60_000 });
-  const bExited = await bExit;
-  assertion(result, 'B exited after its commit (it owns no SSH session)', !bExited.timedOut, bExited);
-  assertion(result, 'A still alive while the SSH session is open', (await ctx.agent.call('probe', { pid: ab.pred.pid })) !== null, ab.pred.pid);
-  await ctx.state.conn.call(D.close(pair.ssh));
-  const aExited = await aExit;
-  assertion(result, 'A exited only after the SSH session closed', !aExited.timedOut, aExited);
+  // Cooperative retained-session drain: A drained its SSH session to B on A_B and B drained it
+  // to C on B_C, so both A and B reach zero live sessions and exit promptly while pair.ssh stays
+  // live and writable on C without interrupting the remote helper PTY.
+  const [aExited, bExited] = await Promise.all([
+    ctx.agent.call('waitExit', { pid: ab.pred.pid, deadlineMs: 60_000 }),
+    ctx.agent.call('waitExit', { pid: bc.pred.pid, deadlineMs: 60_000 }),
+  ]);
+  assertion(result, 'A exited after cooperatively draining its retained SSH session', !aExited.timedOut, aExited);
+  assertion(result, 'B exited after cooperatively draining its retained SSH session', !bExited.timedOut, bExited);
+  assertion(result, 'C owns the drained SSH session after A and B exit', pair.sshOwnerPid === bc.succ.pid, { sshOwnerPid: pair.sshOwnerPid, succPid: bc.succ.pid });
   const manifest = await ctx.agent.call('readFile', { file: hjoin(ctx.layout.runtime, 'handover_routes.json') });
   assertion(result, 'A route removed from the manifest', !manifest || !JSON.parse(manifest).routes?.some((r) => r.sessions?.includes(pair.ssh)), manifest);
+  await nonceRoundTrip(ctx, ctx.state.conn, pair.ssh, result, 'C serves SSH session after A and B exited');
+  await ctx.state.conn.call(D.close(pair.ssh));
   // todo 8's four authority-transfer failure variants (missing fd kind, getsockname mismatch,
   // lock fd not locked, request expired), then the forced commit failure as its own case, then
   // the remaining commit-phase faults; each from C to B, each leaving both sessions writable.

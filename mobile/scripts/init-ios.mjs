@@ -53,7 +53,10 @@ const yml = readFileSync(path.join(apple, "project.yml"), "utf8");
 // Re-patch when the spec does not yet reflect the requested team: a project generated earlier
 // still carries the old signing settings, and skipping here left it without a DEVELOPMENT_TEAM
 // forever (xcodebuild then refuses with "requires a development team").
-const needsYmlPatch = !yml.includes("PrivacyInfo.xcprivacy") || (team !== undefined && !yml.includes(`DEVELOPMENT_TEAM: ${team}`));
+const needsYmlPatch =
+  !yml.includes("PrivacyInfo.xcprivacy") ||
+  !yml.includes('TARGETED_DEVICE_FAMILY: "1,2"') ||
+  (team !== undefined && !yml.includes(`DEVELOPMENT_TEAM: ${team}`));
 if (needsYmlPatch) patch("project.yml", s => patchProjectYml(s, team, profileName, identity));
 if (carplay) {
   // The scene sources are copied in before xcodegen runs so the generated target lists them.
@@ -81,4 +84,4 @@ patch(path.join(plistDir, "Info.plist"), patchInfoPlist);
 const localNetworking = readFileSync(path.join(mobile, "ios-templates/Info-local-networking.plist"), "utf8");
 patch(path.join(plistDir, "Info.plist"), s => patchLocalNetworkingInfoPlist(s, localNetworking));
 if (carplay) patch(path.join(plistDir, "Info.plist"), patchCarPlayInfoPlist);
-console.log(`ios project patched: iPhone-only, privacy manifest, export compliance, loopback-only local networking, dark launch screen, team ${team ?? "<unset>"}${carplay ? ", CarPlay voice surface" : ""}.`);
+console.log(`ios project patched: universal (iPhone+iPad), privacy manifest, export compliance, loopback-only local networking, dark launch screen, team ${team ?? "<unset>"}${carplay ? ", CarPlay voice surface" : ""}.`);

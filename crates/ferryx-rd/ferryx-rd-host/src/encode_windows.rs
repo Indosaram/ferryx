@@ -215,6 +215,8 @@ pub struct MediaFoundationEncoder {
     first_keyframe_emitted: bool,
     parameter_sets: Vec<Vec<u8>>,
     pending_inputs: PendingInputs,
+    /// Fixed until the output type changes; cleared on `MF_E_TRANSFORM_STREAM_CHANGE`.
+    output_stream_info: Option<windows::Win32::Media::MediaFoundation::MFT_OUTPUT_STREAM_INFO>,
     // Rust drops fields in declaration order: all COM objects precede runtime.
     _runtime: MediaFoundationRuntime,
 }
@@ -312,6 +314,7 @@ impl MediaFoundationEncoder {
             first_keyframe_emitted: false,
             parameter_sets,
             pending_inputs: PendingInputs::default(),
+            output_stream_info: None,
         })
     }
 
@@ -504,7 +507,14 @@ impl MediaFoundationEncoder {
                 ..Default::default()
             });
         }
-        let stream_info = unsafe { self.transform.GetOutputStreamInfo(0)? };
+        let stream_info = match self.output_stream_info {
+            Some(info) => info,
+            None => {
+                let info = unsafe { self.transform.GetOutputStreamInfo(0)? };
+                self.output_stream_info = Some(info);
+                info
+            }
+        };
         let transform_provides_sample = stream_info.dwFlags
             & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32
                 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32)
@@ -561,6 +571,7 @@ impl MediaFoundationEncoder {
                     apply_codec_properties(api, self.config);
                 }
                 unsafe { self.transform.SetOutputType(0, &new_type, 0)? };
+                self.output_stream_info = None;
                 self.output_type = new_type;
                 self.parameter_sets = media_type_parameter_sets(&self.output_type, self.codec);
                 return self.take_output();

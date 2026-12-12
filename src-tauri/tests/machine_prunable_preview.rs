@@ -63,7 +63,7 @@ async fn missing_checkout_rich_preview_http() {
                 tokio::time::timeout(Duration::from_secs(10), async {
                     let mut bytes = initial;
                     while !String::from_utf8_lossy(&bytes).contains("A08_READY") {
-                        bytes.extend(output.recv().await.unwrap());
+                        bytes.extend_from_slice(&output.recv().await.unwrap().bytes);
                     }
                 }).await.unwrap();
             }

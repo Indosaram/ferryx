@@ -80,6 +80,7 @@ export function useRemoteSidebarMachines(input: RemoteSidebarMachinesInput): Rem
         const offline = machine.online === false || status?.status === "offline";
         // An online machine is only read over an open tunnel; without one it keeps its last list.
         const link = offline ? null : input.linkFor(machine.machineId);
+        const discovered = discoverySidebarModel(status);
         return {
           machineId: machine.machineId,
           platform: normalizeHostPlatform(machine.platform),
@@ -90,7 +91,8 @@ export function useRemoteSidebarMachines(input: RemoteSidebarMachinesInput): Rem
           inventory: input.inventories[machine.machineId] ?? null,
           selection: machine.machineId === input.activeMachineId ? selection : null,
           unreachable: offline || status?.status === "error",
-          fallback: link ? null : discoverySidebarModel(status),
+          fallback: link ? null : discovered,
+          discovered,
         };
       });
       break;

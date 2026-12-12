@@ -1818,6 +1818,7 @@ export interface AccountLastSelectedTarget {
   workspaceId: string;
   worktreeSlug?: string | null;
   worktreeLabel?: string | null;
+  worktreePath?: string | null;
   sessionId?: string | null;
 }
 
@@ -1902,6 +1903,9 @@ export function getAccountLastSelectedTarget(relayUrl: string): AccountLastSelec
       workspaceId: parsed.workspaceId,
       worktreeSlug: typeof parsed.worktreeSlug === "string" ? parsed.worktreeSlug : null,
       worktreeLabel: typeof parsed.worktreeLabel === "string" ? parsed.worktreeLabel : null,
+      ...(typeof parsed.worktreePath === "string" && parsed.worktreePath
+        ? { worktreePath: parsed.worktreePath }
+        : {}),
       ...(typeof parsed.sessionId === "string" ? { sessionId: parsed.sessionId } : {}),
     };
   } catch (err) {

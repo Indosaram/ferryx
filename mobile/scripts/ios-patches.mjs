@@ -9,8 +9,10 @@ function replaceRequired(source, pattern, replacement, label) {
 }
 
 /**
- * project.yml (XcodeGen spec): iPhone-only, optional development team, export
- * compliance key, and the privacy manifest as an explicit resource.
+ * project.yml (XcodeGen spec): universal iPhone+iPad device family ("1,2",
+ * required by App Store Connect ITMS-90101 continuity with shipped com.ferryx.mobile
+ * versions 1.0–1.3), optional development team, export compliance key, and the
+ * privacy manifest as an explicit resource.
  * `team` is APPLE_DEVELOPMENT_TEAM (undefined leaves signing to Xcode/owner).
  */
 export function patchProjectYml(source, team, profileName, identity) {
@@ -18,7 +20,7 @@ export function patchProjectYml(source, team, profileName, identity) {
   // project was generated earlier) rewrites them instead of appending duplicates. DEVELOPMENT_TEAM is
   // only stripped when a team is being written, so an init without one cannot drop a template value.
   let owned = source
-    .replace(/^ *TARGETED_DEVICE_FAMILY: "1"\n/gm, "")
+    .replace(/^ *TARGETED_DEVICE_FAMILY: "(?:1|1,2)"\n/gm, "")
     .replace(/^ *ITSAppUsesNonExemptEncryption: false\n/gm, "")
     .replace(/^ *NSMicrophoneUsageDescription: .*\n/gm, "")
     .replace(/^ *CODE_SIGN_STYLE: Manual\n/gm, "")
@@ -30,7 +32,7 @@ export function patchProjectYml(source, team, profileName, identity) {
   let s = replaceRequired(
     owned,
     /(\n    settings:\n      base:\n)/,
-    `$1        TARGETED_DEVICE_FAMILY: "1"\n${team ? `        DEVELOPMENT_TEAM: ${team}\n` : ""}${
+    `$1        TARGETED_DEVICE_FAMILY: "1,2"\n${team ? `        DEVELOPMENT_TEAM: ${team}\n` : ""}${
       // A box VM has no Xcode account, so an automatic-signing build cannot resolve a profile.
       // Naming the profile pins the archive to the one Apple issued for this capability.
       profileName

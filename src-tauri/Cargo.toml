@@ -12,7 +12,7 @@ default-run = "ferryx"
 
 [lib]
 name = "ferryx_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [[bin]]
 name = "ferryx"
@@ -153,6 +153,7 @@ ferryx-rd-render = { path = "../crates/ferryx-rd/ferryx-rd-render", optional = t
 ferryx-rd-app = { path = "../crates/ferryx-rd/ferryx-rd-app", optional = true, features = ["ffmpeg"] }
 ferryx-browser-import = { path = "../crates/ferryx-browser-import" }
 ferryx-mail = { path = "../crates/ferryx-mail" }
+ferryx-ptykeeper = { path = "../crates/ferryx-ptykeeper" }
 ferryx-browser-engine-protocol = { path = "../crates/browser-engine-protocol" }
 async-trait = "0.1"
 tauri = { version = "2", features = ["macos-private-api", "test", "unstable", "image-png", "devtools"], optional = true }
@@ -168,6 +169,8 @@ age = { version = "0.11", default-features = false, features = ["armor", "cli-co
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 bytes = "1.12"
 libc = "0.2"
+# The remote helper's event loop (ferryx_scope/ssh/reactor.rs), compiled into this crate too.
+polling = "3.11"
 # kimi keys its session folders by md5(cwd); the history reader re-derives it to recover the cwd.
 md-5 = "0.10"
 anyhow = "1.0"
@@ -425,7 +428,9 @@ wry = { version = "0.55", default-features = false }
 
 [profile.release]
 lto = "thin"
-codegen-units = 1
+# Parallel LLVM codegen across 16 CGUs while ThinLTO still optimizes across units.
+# `codegen-units = 1` serialized `ferryx_lib` onto a single core (25-30 min per pass x 3 passes).
+codegen-units = 16
 strip = "symbols"
 
 # `strip = "symbols"` is also applied to proc-macro dylibs. On macOS that

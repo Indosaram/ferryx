@@ -438,6 +438,7 @@ impl TestAttachStream {
             session_id: session_id.to_string(),
             after_sequence,
             control_only: false,
+            binary_output: false,
         };
         let mut req_json = serde_json::to_string(&req)?;
         req_json.push('\n');

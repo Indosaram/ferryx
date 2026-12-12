@@ -604,18 +604,10 @@ impl KeeperClient {
 
     /// Reads one frame and correlates it with `request_id`, turning an `ERROR` into `Refused`.
     ///
-    /// Frames the keeper pushes on its own (`OUTPUT`, `REPLAY_GAP`) carry no request id. Nothing in
-    /// this client asks for a live tap, so such a frame can only be stray: it is dropped rather than
-    /// buffered (which would let one session's bytes grow a connection's memory) or mistaken for the
-    /// outstanding reply.
+    /// This client never asks for a live tap (`liveOutput` is always false), so the keeper sends it
+    /// nothing unsolicited: every frame is a reply, and one for another request is a protocol error.
     fn receive(&mut self, request_id: &str) -> Result<KeeperFrame, KeeperClientError> {
-        let reply = loop {
-            let frame = self.read_frame()?;
-            if Self::is_tap_frame(&frame) {
-                continue;
-            }
-            break frame;
-        };
+        let reply = self.read_frame()?;
         if reply.kind == KeeperKind::Error {
             return Err(refusal(&reply.payload));
         }
@@ -626,12 +618,6 @@ impl KeeperClient {
             )));
         }
         Ok(reply)
-    }
-
-    /// Whether a frame is keeper-initiated tap traffic rather than a reply to a verb.
-    fn is_tap_frame(frame: &KeeperFrame) -> bool {
-        frame.request_id == KEEPER_NO_REQUEST_ID
-            && matches!(frame.kind, KeeperKind::Output | KeeperKind::ReplayGapEvent)
     }
 
     /// Reads exactly one frame, refusing an announced payload before allocating for it.
@@ -740,21 +726,6 @@ impl KeeperClient {
     /// last held it, so the keeper acts only when the presented epoch is the newest one.
     pub fn kill(&mut self, session_id: &str, epoch: u64) -> Result<(), KeeperClientError> {
         self.echo(KeeperKind::Kill, json!({ "sessionId": session_id, "epoch": epoch }))
-    }
-
-    /// Attaches at `epoch` and takes the retained suffix back in the ack -- one round trip, applied
-    /// exactly once because `sequence_offset` already covers those bytes.
-    ///
-    /// `live_output` asks the keeper to arm this connection as the session's output tap, which is
-    /// what makes later output arrive without a poll; `chunked` lets a suffix larger than one frame
-    /// arrive as a following run instead of a `FRAME_TOO_LARGE` refusal. Both flags travel with the
-    /// request because the keeper decides the tap from them before it fences the epoch.
-    pub fn attach(&mut self, session_id: &str, epoch: u64, after_sequence: u64,
-        chunked: bool, live_output: bool) -> Result<AttachReply, KeeperClientError> {
-        let payload = json!({ "sessionId": session_id, "epoch": epoch,
-            "afterSequence": after_sequence, "chunked": chunked, "liveOutput": live_output });
-        let reply = Self::expect_kind(self.call(KeeperKind::Attach, payload)?, KeeperKind::AttachAck)?;
-        Ok(attach_reply(&reply.payload))
     }
 
     /// Attaches at `epoch` and takes the recovery answer with it: the ack, the retained bytes from
@@ -922,6 +893,32 @@ impl KeeperClient {
             payload["data"] = Value::String(base64_encode(bytes));
         }
         self.checkpoint_call(KeeperKind::CheckpointInstall, payload)
+    }
+
+    /// Installs a whole checkpoint in one frame whose data rides as a shared-memory descriptor
+    /// (`checkpoint-fd-v1`), so the keeper copies the bytes once instead of decoding base64 out of
+    /// JSON. Only for a keeper that advertises [`ferryx_ptykeeper::CAPABILITY_CHECKPOINT_FD`].
+    pub fn checkpoint_install_fd(&mut self, session_id: &str, epoch: u64, checkpoint_id: &str,
+        sequence_offset: u64, data: &[u8]) -> Result<CheckpointReply, KeeperClientError> {
+        use ferryx_ptykeeper::protocol::{self as wire, Frame, Kind};
+        use std::os::fd::AsRawFd as _;
+        let shared = ferryx_ptykeeper::handoff::shared_copy(data)?;
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let frame = Frame::new(
+            Kind::CheckpointInstall,
+            request_id.clone(),
+            self.next_sequence,
+            json!({ "sessionId": session_id, "epoch": epoch, "checkpointId": checkpoint_id,
+                "sequenceOffset": sequence_offset, "totalBytes": data.len() as u64 }),
+        )
+        .with_fds(vec![shared]);
+        self.next_sequence = self.next_sequence.wrapping_add(1);
+        wire::send_frame(self.stream.as_raw_fd(), &frame).map_err(|error| match error {
+            wire::WireError::Io(error) => KeeperClientError::Io(error),
+            other => protocol_error(other.to_string()),
+        })?;
+        let reply = self.receive(&request_id)?;
+        Ok(checkpoint_reply(&Self::expect_kind(reply, KeeperKind::CheckpointAck)?.payload))
     }
 
     /// Sends one chunk of an open checkpoint upload, in `chunk_index` order.

@@ -9,8 +9,10 @@ Read this before touching `renderer/shaders.rs`, `renderer/pipeline.rs`,
 1. `coretext_raster.rs` (macOS) draws the glyph white-on-transparent into a
    premultiplied RGBA CoreGraphics context and copies per-channel coverage into an
    atlas buffer.
-2. `atlas.rs` uploads that buffer to the `Rgba8Unorm` mask texture. `Alpha` glyphs are
-   expanded to `[a, a, a, a]`; `Subpixel` glyphs are uploaded verbatim.
+2. `atlas.rs` uploads that coverage to the `R8Unorm` mask texture. `Alpha` glyphs are
+   uploaded as is; `Subpixel` glyphs keep only their alpha (max coverage) byte. Color
+   glyphs go to the separate `Rgba8Unorm` color texture. Renderers on one GPU device with
+   the same font family, font size, cell size and scale share one atlas.
 3. The background pass writes each cell's background with `BlendState::REPLACE`.
 4. The glyph pass draws one quad per cell with `BlendState::ALPHA_BLENDING`, so the GPU
    evaluates `fg * coverage + dst * (1 - coverage)` where `dst` is that cell background.
@@ -35,7 +37,7 @@ reads as soft. This was the confirmed cause of "Ferryx looks blurrier than cmux"
 The glyph fragment shader therefore pre-compensates the ramp:
 
 ```wgsl
-let coverage = pow(cov.a, 0.7142857) * in.color.a;
+let coverage = pow(cov.r, 0.7142857) * in.color.a;
 ```
 
 The exponent is `1 / 1.4`, a deliberately conservative midpoint.

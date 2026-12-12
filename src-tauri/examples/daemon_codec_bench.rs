@@ -1,12 +1,14 @@
-use ferryx_lib::daemon::DaemonStreamMessage;
+use ferryx_lib::daemon::{
+    decode_binary_stream_frame, encode_daemon_stream_message, DaemonStreamMessage, DaemonStreamRead,
+};
 use serde_json::{from_str, to_string};
 use std::borrow::Cow;
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-const PAYLOAD_SIZES: [usize; 4] = [4 * 1024, 32 * 1024, 128 * 1024, 512 * 1024];
+const PAYLOAD_SIZES: [usize; 5] = [4 * 1024, 32 * 1024, 64 * 1024, 128 * 1024, 512 * 1024];
 const TARGET_BYTES_PER_MEASUREMENT: usize = 128 * 1024 * 1024;
-const RAW_DECODE_MIN_ITERATIONS: usize = 1_000_000;
+const SESSION_ID: &str = "throughput-bench-session";
 
 #[derive(Clone, Copy)]
 struct Measurement {
@@ -29,19 +31,20 @@ fn synthetic_terminal_bytes(size: usize) -> Vec<u8> {
     bytes
 }
 
-fn raw_length_prefixed_encode(payload: &[u8]) -> Vec<u8> {
-    let len = u32::try_from(payload.len()).expect("benchmark payload must fit u32");
-    let mut frame = Vec::with_capacity(4 + payload.len());
-    frame.extend_from_slice(&len.to_le_bytes());
-    frame.extend_from_slice(payload);
+fn binary_encode(message: &DaemonStreamMessage<'_>) -> Vec<u8> {
+    let mut frame = Vec::new();
+    encode_daemon_stream_message(message, true, &mut frame).expect("encode binary frame");
     frame
 }
 
-fn raw_length_prefixed_decode(frame: &[u8]) -> &[u8] {
-    assert!(frame.len() >= 4, "raw frame is missing its length prefix");
-    let payload_len = u32::from_le_bytes(frame[..4].try_into().expect("four-byte prefix")) as usize;
-    assert_eq!(frame.len(), payload_len + 4, "raw frame length mismatch");
-    &frame[4..]
+/// Decodes like the client's stream reader: the frame lands in a read buffer (the one copy a
+/// socket read makes) and the payload is split off it without another.
+fn binary_decode(frame: &[u8]) -> DaemonStreamMessage<'static> {
+    let mut frames = bytes::BytesMut::from(frame);
+    match decode_binary_stream_frame(&mut frames, SESSION_ID) {
+        Some(DaemonStreamRead::Message(message)) if frames.is_empty() => message,
+        _ => panic!("binary frame did not decode"),
+    }
 }
 
 fn measurement(total_payload_bytes: usize, elapsed: Duration) -> Measurement {
@@ -52,80 +55,63 @@ fn measurement(total_payload_bytes: usize, elapsed: Duration) -> Measurement {
     }
 }
 
-fn benchmark_size(size: usize) -> (Measurement, Measurement, Measurement, Measurement) {
+fn timed(iterations: usize, size: usize, mut step: impl FnMut()) -> Measurement {
+    let start = Instant::now();
+    for _ in 0..iterations {
+        step();
+    }
+    measurement(iterations * size, start.elapsed())
+}
+
+fn benchmark_size(size: usize) -> [Measurement; 4] {
     let payload = synthetic_terminal_bytes(size);
     let iterations = (TARGET_BYTES_PER_MEASUREMENT / size).max(1);
     let warmup_iterations = ((1024 * 1024) / size).clamp(4, 256);
     let message = DaemonStreamMessage::Output {
-        session_id: Cow::Borrowed("throughput-bench-session"),
+        session_id: Cow::Borrowed(SESSION_ID),
         sequence: 42,
-        data: Cow::Borrowed(&payload),
+        data: bytes::Bytes::from(payload.clone()),
         metrics_read_unix_micros: None,
     };
 
-    // client.rs/server.rs currently call serde_json::{from_str,to_string} directly around the
-    // real DaemonStreamMessage type, so the benchmark imports and invokes those exact functions.
+    // The JSON side is the production NDJSON + base64 path a client without `binaryStreamV1`
+    // keeps; the binary side is the frame codec the daemon and client use once it is negotiated.
     for _ in 0..warmup_iterations {
         let mut frame = to_string(black_box(&message)).expect("encode warmup frame");
         frame.push('\n');
         let decoded: DaemonStreamMessage<'static> =
             from_str(black_box(frame.trim())).expect("decode warmup frame");
         black_box(decoded);
-        let raw = raw_length_prefixed_encode(black_box(&payload));
-        black_box(raw_length_prefixed_decode(black_box(&raw)));
+        black_box(binary_decode(&binary_encode(black_box(&message))));
     }
 
-    let mut encoded_frame = to_string(&message).expect("encode reference frame");
-    encoded_frame.push('\n');
-    let decoded: DaemonStreamMessage<'static> =
-        from_str(encoded_frame.trim()).expect("decode reference frame");
-    match decoded {
-        DaemonStreamMessage::Output { data, .. } => assert_eq!(data.as_ref(), payload.as_slice()),
-        other => panic!("unexpected decoded frame: {other:?}"),
-    }
-    let raw_frame = raw_length_prefixed_encode(&payload);
-    assert_eq!(raw_length_prefixed_decode(&raw_frame), payload.as_slice());
-
-    let start = Instant::now();
-    for _ in 0..iterations {
-        let mut frame = to_string(black_box(&message)).expect("encode daemon frame");
-        frame.push('\n');
-        black_box(frame);
-    }
-    let json_encode = measurement(iterations * size, start.elapsed());
-
-    let start = Instant::now();
-    for _ in 0..iterations {
-        let decoded: DaemonStreamMessage<'static> =
-            from_str(black_box(encoded_frame.trim())).expect("decode daemon frame");
+    let mut json_frame = to_string(&message).expect("encode reference frame");
+    json_frame.push('\n');
+    let binary_frame = binary_encode(&message);
+    for decoded in [from_str(json_frame.trim()).expect("decode reference frame"), binary_decode(&binary_frame)] {
         match decoded {
-            DaemonStreamMessage::Output { data, .. } => {
-                black_box(data.len());
-            }
+            DaemonStreamMessage::Output { data, sequence: 42, .. } => assert_eq!(data.as_ref(), payload.as_slice()),
             other => panic!("unexpected decoded frame: {other:?}"),
         }
     }
-    let json_decode = measurement(iterations * size, start.elapsed());
 
-    let start = Instant::now();
-    for _ in 0..iterations {
-        let frame = raw_length_prefixed_encode(black_box(&payload));
+    let json_encode = timed(iterations, size, || {
+        let mut frame = to_string(black_box(&message)).expect("encode daemon frame");
+        frame.push('\n');
         black_box(frame);
-    }
-    let raw_encode = measurement(iterations * size, start.elapsed());
-
-    // The raw decoder only validates a four-byte prefix and returns a payload slice, so use a
-    // fixed minimum operation count to keep the result above timer-resolution noise.
-    let raw_decode_iterations = iterations.max(RAW_DECODE_MIN_ITERATIONS);
-    let start = Instant::now();
-    for _ in 0..raw_decode_iterations {
-        let decoded = raw_length_prefixed_decode(black_box(&raw_frame));
-        black_box(decoded.first());
-        black_box(decoded.last());
-    }
-    let raw_decode = measurement(raw_decode_iterations * size, start.elapsed());
-
-    (json_encode, json_decode, raw_encode, raw_decode)
+    });
+    let json_decode = timed(iterations, size, || {
+        let decoded: DaemonStreamMessage<'static> =
+            from_str(black_box(json_frame.trim())).expect("decode daemon frame");
+        black_box(decoded);
+    });
+    let binary_encode_m = timed(iterations, size, || {
+        black_box(binary_encode(black_box(&message)));
+    });
+    let binary_decode_m = timed(iterations, size, || {
+        black_box(binary_decode(black_box(&binary_frame)));
+    });
+    [json_encode, json_decode, binary_encode_m, binary_decode_m]
 }
 
 fn size_label(size: usize) -> String {
@@ -137,44 +123,32 @@ fn size_label(size: usize) -> String {
 }
 
 fn main() {
-    println!("Daemon terminal-output codec benchmark");
+    println!("Daemon terminal-output codec benchmark (JSON+base64 vs binaryStreamV1 frames)");
     println!(
-        "Each JSON/base64 and raw-encode measurement processes ~{} MiB after warmup.",
+        "Each measurement processes ~{} MiB after warmup.",
         TARGET_BYTES_PER_MEASUREMENT / (1024 * 1024)
     );
     println!(
-        "Raw decode uses at least {RAW_DECODE_MIN_ITERATIONS} iterations because it is an O(1) slice baseline."
+        "{:<9} {:>13} {:>13} {:>13} {:>13} {:>16}",
+        "payload", "json enc", "json dec", "binary enc", "binary dec", "enc+dec speedup"
     );
     println!(
-        "{:<9} {:>13} {:>11} {:>13} {:>11} {:>13} {:>11} {:>13} {:>11}",
-        "payload",
-        "json+b64 enc",
-        "enc ms",
-        "json+b64 dec",
-        "dec ms",
-        "raw enc",
-        "enc ms",
-        "raw dec",
-        "dec ms"
-    );
-    println!(
-        "{:<9} {:>13} {:>11} {:>13} {:>11} {:>13} {:>11} {:>13} {:>11}",
-        "", "MiB/s", "", "MiB/s", "", "MiB/s", "", "MiB/s", ""
+        "{:<9} {:>13} {:>13} {:>13} {:>13} {:>16}",
+        "", "MiB/s", "MiB/s", "MiB/s", "MiB/s", "binary/json"
     );
 
     for size in PAYLOAD_SIZES {
-        let (json_encode, json_decode, raw_encode, raw_decode) = benchmark_size(size);
+        let [json_encode, json_decode, binary_encode, binary_decode] = benchmark_size(size);
+        let json_total = json_encode.elapsed + json_decode.elapsed;
+        let binary_total = binary_encode.elapsed + binary_decode.elapsed;
         println!(
-            "{:<9} {:>13.1} {:>11.3} {:>13.1} {:>11.3} {:>13.1} {:>11.3} {:>13.1} {:>11.3}",
+            "{:<9} {:>13.1} {:>13.1} {:>13.1} {:>13.1} {:>15.1}x",
             size_label(size),
             json_encode.mib_per_second,
-            json_encode.elapsed.as_secs_f64() * 1000.0,
             json_decode.mib_per_second,
-            json_decode.elapsed.as_secs_f64() * 1000.0,
-            raw_encode.mib_per_second,
-            raw_encode.elapsed.as_secs_f64() * 1000.0,
-            raw_decode.mib_per_second,
-            raw_decode.elapsed.as_secs_f64() * 1000.0,
+            binary_encode.mib_per_second,
+            binary_decode.mib_per_second,
+            json_total.as_secs_f64() / binary_total.as_secs_f64(),
         );
     }
 }

@@ -23,11 +23,12 @@ import { onAgentSpawned, type AgentSpawnedEvent } from "../lib/agentSpawned";
 import { ensureTerminalEvents, terminalEventBus } from "../lib/terminalEvents";
 import { isAbsoluteTerminalCwd } from "../lib/terminalCwd";
 import { switchDebug } from "../lib/switchDebug";
+import { recordDispatch } from "../lib/perfCounters";
 import { planWorktreeSessionAdoption } from "./orphanAdoption";
 import { withTimeout } from "../lib/withTimeout";
 import { isPairedWorkspaceId, isRemoteWorkspaceId, resolvePairedStartup } from "../lib/remoteProject";
 import { createStandbyBackendSessionId, isStandbyBackendSessionId, REMOTE_SESSION_GONE_REASON } from "../lib/sessionLifecycle";
-import { findGroupForWorkspace, groupProjects } from "../lib/projectGrouping";
+import { groupProjects } from "../lib/projectGrouping";
 import { hasValidProjectTarget } from "../lib/projectIdentity";
 import { getCachedSshHosts } from "../lib/sshHosts";
 import { getMigratedItem, PROJECTS_STORAGE_KEY } from "../lib/storageKeys";
@@ -1487,6 +1488,7 @@ function useWorkspaceStoreCore({
 
   const dispatch = useCallback(
     (action: WorkspaceAction) => {
+      recordDispatch(action.type);
       dispatchDepthRef.current += 1;
       try {
         const previous = stateRef.current;
@@ -4353,10 +4355,22 @@ function workspaceHostId(workspaceId: string, projects: readonly RegisteredProje
   return "local";
 }
 
+const scopedAttentionMaps = new WeakMap<AttentionBySessionId, boolean>();
+
+/** Attention maps are immutable once built, so whether one is scoped is computed once per map. */
+function isScopedAttentionMap(entries: AttentionBySessionId): boolean {
+  let scoped = scopedAttentionMaps.get(entries);
+  if (scoped === undefined) {
+    scoped = Object.keys(entries).some((key) => key.includes("\0"));
+    scopedAttentionMaps.set(entries, scoped);
+  }
+  return scoped;
+}
+
 function workspaceSessionAttention(entries: AttentionBySessionId, workspaceId: string | undefined, backendId: string) {
   const scoped = entries[`${workspaceId}\0${backendId}`] ?? entries[`${workspaceHostId(workspaceId ?? "default")}\0${backendId}`];
   // Legacy callers supply only backend ids. A scoped map must never fall back across hosts.
-  return scoped ?? (Object.keys(entries).some((key) => key.includes("\0")) ? undefined : entries[backendId]);
+  return scoped ?? (isScopedAttentionMap(entries) ? undefined : entries[backendId]);
 }
 
 /** Add live sessions with no mounted or parked tab to both sidebar activity projections. */
@@ -4488,13 +4502,28 @@ export type ActivityNotificationEvent = ActivityNotificationTarget & {
  */
 export type SessionActivitySeenEvent = { workspaceId: string; sessionId: string };
 
+let notificationWorkspaceLabelCache: {
+  rawProjects: string | null;
+  sshHosts: ReturnType<typeof getCachedSshHosts>;
+  labelsByWorkspaceId: Map<string, string>;
+} | null = null;
+
 /** Match ProjectHeader labels without tying parked-workspace events to the active project. */
 export function selectNotificationWorkspaceLabel(state: WorkspaceState): string | undefined {
   const workspaceId = state.workspaceId;
   if (!workspaceId) return undefined;
+  const rawProjects = getMigratedItem(PROJECTS_STORAGE_KEY);
+  const sshHosts = getCachedSshHosts();
+  if (
+    notificationWorkspaceLabelCache
+    && notificationWorkspaceLabelCache.rawProjects === rawProjects
+    && notificationWorkspaceLabelCache.sshHosts === sshHosts
+  ) {
+    return notificationWorkspaceLabelCache.labelsByWorkspaceId.get(workspaceId) ?? workspaceId;
+  }
   let projects: RegisteredProject[];
   try {
-    const stored: unknown = JSON.parse(getMigratedItem(PROJECTS_STORAGE_KEY) ?? "[]");
+    const stored: unknown = JSON.parse(rawProjects ?? "[]");
     if (!Array.isArray(stored)) return workspaceId;
     projects = stored.filter((project): project is RegisteredProject =>
       project && typeof project.workspaceId === "string" && typeof project.repoRoot === "string" &&
@@ -4504,13 +4533,32 @@ export function selectNotificationWorkspaceLabel(state: WorkspaceState): string 
     console.error("Failed to resolve notification workspace label", error);
     return workspaceId;
   }
-  const project = projects.find((candidate) => candidate.workspaceId === workspaceId);
-  const remote = project?.target?.kind === "ssh" ? project.target : null;
-  if (!project || !remote) return workspaceId;
-  const folderName = project.repoRoot.replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).at(-1) ?? "/";
-  const hostLabel = getCachedSshHosts()?.find((host) => host.id === remote.hostId)?.label ?? project.hostLabel ?? remote.hostId;
-  const standalone = findGroupForWorkspace(groupProjects(projects), workspaceId)?.memberProjects.length === 1;
-  return standalone && hostLabel ? `${folderName} (${hostLabel})` : folderName;
+  const labelsByWorkspaceId = new Map<string, string>();
+  const hasSshProject = projects.some((candidate) => candidate.target?.kind === "ssh");
+  if (hasSshProject) {
+    const groups = groupProjects(projects);
+    const groupSizeByWorkspaceId = new Map<string, number>();
+    for (const group of groups) {
+      const size = group.memberProjects.length;
+      for (const member of group.memberProjects) {
+        groupSizeByWorkspaceId.set(member.workspaceId, size);
+      }
+    }
+    const sshHostLabelById = new Map<string, string>();
+    for (const host of sshHosts ?? []) {
+      if (host.label) sshHostLabelById.set(host.id, host.label);
+    }
+    for (const project of projects) {
+      const remote = project.target?.kind === "ssh" ? project.target : null;
+      if (!remote) continue;
+      const folderName = project.repoRoot.replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).at(-1) ?? "/";
+      const hostLabel = sshHostLabelById.get(remote.hostId) ?? project.hostLabel ?? remote.hostId;
+      const standalone = groupSizeByWorkspaceId.get(project.workspaceId) === 1;
+      labelsByWorkspaceId.set(project.workspaceId, standalone && hostLabel ? `${folderName} (${hostLabel})` : folderName);
+    }
+  }
+  notificationWorkspaceLabelCache = { rawProjects, sshHosts, labelsByWorkspaceId };
+  return labelsByWorkspaceId.get(workspaceId) ?? workspaceId;
 }
 
 function notificationTarget(state: WorkspaceState, sessionId: string, tabId: string): ActivityNotificationTarget {
@@ -5317,6 +5365,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
     case "SESSION_REMOTE_STATUS": {
       const sessions = { ...state.sessions };
       const lostSessionIds: string[] = [];
+      let changed = false;
       for (const [id, session] of Object.entries(sessions)) {
         if (session.backendSessionId !== action.status.sessionId || !isRemoteWorkspaceId(session.workspaceId)) continue;
         // Only an expired target failure confirms process loss. Retry exhaustion also emits an
@@ -5331,20 +5380,32 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
           // its identity and agent on a standby backend and is resumed on the same remote host.
           lostSessionIds.push(id);
           sessions[id] = remoteSessionGone(session, action.status.failure);
+          changed = true;
           continue;
         }
         const epochChanged = action.daemonEpoch != null && action.daemonEpoch !== session.daemonEpoch;
+        const lifecycle = action.status.state === "connected" ? "running" : session.lifecycle;
+        // A repeated status must keep the state identity, or every repeat invalidates the
+        // sidebar summaries of every mounted and parked workspace.
+        if (!epochChanged
+          && session.remoteConnectionState === action.status.state
+          && session.remoteGeneration === action.status.generation
+          && sameData(session.remoteFailure ?? null, action.status.failure ?? null)
+          && sameData(session.remoteReplayGap ?? null, action.status.replayGap ?? null)
+          && session.lifecycle === lifecycle) continue;
+        changed = true;
         sessions[id] = {
           ...session,
           remoteConnectionState: action.status.state,
           remoteGeneration: action.status.generation,
           remoteFailure: action.status.failure,
           remoteReplayGap: action.status.replayGap,
-          lifecycle: lost ? "exited" : action.status.state === "connected" ? "running" : session.lifecycle,
+          lifecycle,
           ...(action.daemonEpoch != null ? { daemonEpoch: action.daemonEpoch } : {}),
           ...(epochChanged ? { lastOutputSequence: null } : {}),
         };
       }
+      if (!changed) return state;
       return settleActivityForDeadSessions({ ...state, sessions }, lostSessionIds);
     }
     case "REMOTE_SESSION_GONE": {

@@ -9,10 +9,10 @@ Rust backend powering Ferryx: Tauri v2 desktop shell, headless background PTY da
 | Task / Subsystem | Location | Notes |
 |---|---|---|
 | Desktop app bootstrap & AppKit hooks | `src/lib.rs`, `src/main.rs` | Tauri builder, menu handlers, unshifted Cmd+W monitor |
-| Headless daemon & UDS protocol | `src/daemon/` | Unix domain socket server/client, protocol v2, launchd agent |
+| Headless daemon & UDS protocol | `src/daemon/` | Unix domain socket server/client, protocol v6, launchd agent |
 | Frontend IPC command layer | `src/ipc/` | Tauri invoke commands, binary stream framing, blocking offload |
 | Remote HTTP & WebSocket gateway | `src/remote/` | Axum server, pairing PIN auth, active session lock |
-| PTY lifecycle & output hub | `src/terminal/` | `portable-pty`, 512 KiB ring buffer, Ghostty config auto-import |
+| PTY lifecycle & output hub | `src/terminal/` | `portable-pty`, heap `RawLog` recovery ring (512 KiB) + `RetainedHistory` + `ScreenMirror`, Ghostty config auto-import |
 | Native terminal & WGPU renderer | `src/native_terminal/` | `libghostty-vt` FFI, WGPU child surface, input/mouse translation |
 | Git worktree & workspace engine | `src/worktree/` | `git worktree` operations, `<prefix>/<ws-id>/<slug>` naming in `naming.rs` (`.ferryx-worktrees`, `ferryx` prefix; legacy `.orca-worktrees`/`orca` still recognized), dirty check |
 | Native audio & notifications | `src/notification/` | Rodio audio player, UNUserNotificationCenter, dock badge sync |

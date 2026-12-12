@@ -2,7 +2,7 @@
 
 use std::hash::{Hash, Hasher};
 
-use super::atlas::{GlyphAtlas, GlyphKey, PreparedGlyphs};
+use super::atlas::{glyph_key_hash, GlyphAtlas, GlyphKey, PreparedGlyphs};
 use super::pipeline::{GlyphInstance, RectInstance};
 use super::types::{RendererConfig, SelectionSnapshot};
 use crate::native_terminal::cursor::CursorVisualStyle;
@@ -68,29 +68,43 @@ fn visible_glyph(cell: &CellSnapshot) -> bool {
         && !cell.invisible
 }
 
+fn visible_glyph_cells(snapshot: &RenderSnapshot) -> impl Iterator<Item = &CellSnapshot> {
+    snapshot
+        .grid
+        .iter()
+        .take(snapshot.rows as usize)
+        .flat_map(|row| row.iter().take(snapshot.cols as usize))
+        .filter(|c| visible_glyph(c))
+}
+
 pub fn prepare_visible_glyphs(
     snapshot: &RenderSnapshot,
     config: &RendererConfig,
 ) -> PreparedGlyphs {
     let mut prepared = PreparedGlyphs::default();
-    for row in snapshot.grid.iter().take(snapshot.rows as usize) {
-        for cell in row
-            .iter()
-            .take(snapshot.cols as usize)
-            .filter(|c| visible_glyph(c))
-        {
-            prepared.add(
-                GlyphKey {
-                    text: cell.text.clone(),
-                    bold: cell.bold,
-                    italic: cell.italic,
-                },
-                cell.wide == CellWide::Wide,
-                config,
-            );
-        }
+    for cell in visible_glyph_cells(snapshot) {
+        prepared.add(
+            GlyphKey {
+                text: cell.text.clone(),
+                bold: cell.bold,
+                italic: cell.italic,
+            },
+            cell.wide == CellWide::Wide,
+            config,
+        );
     }
     prepared
+}
+
+/// Live-glyph identities of the visible glyphs that occupy a slot in `atlas`. After a frame
+/// completes, that is every visible glyph whose raster is not empty.
+pub fn resident_visible_glyph_hashes<'a>(
+    snapshot: &'a RenderSnapshot,
+    atlas: &'a GlyphAtlas,
+) -> impl Iterator<Item = u64> + 'a {
+    visible_glyph_cells(snapshot)
+        .filter(|c| atlas.get_entry(&c.text, c.bold, c.italic).is_some())
+        .map(|c| glyph_key_hash(&c.text, c.bold, c.italic))
 }
 
 #[derive(Clone, Debug, Default)]

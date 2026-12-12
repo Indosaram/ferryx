@@ -146,6 +146,11 @@ impl FontManager {
         }
     }
 
+    /// Returns the configured font family.
+    pub fn font_family(&self) -> &str {
+        &self.font_family
+    }
+
     /// Returns the configured font size in points.
     pub fn font_size(&self) -> f32 {
         #[cfg(target_os = "macos")]

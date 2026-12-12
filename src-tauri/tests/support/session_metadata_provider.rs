@@ -45,7 +45,7 @@ pub async fn publish_discovered(owner: &DaemonServer, root: &Path, session: &Val
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut bytes = Vec::new();
         loop {
-            bytes.extend(receiver.recv().await.expect("provider PTY output"));
+            bytes.extend_from_slice(&receiver.recv().await.expect("provider PTY output").bytes);
             if bytes
                 .windows(b"A12_PROVIDER_READY".len())
                 .any(|part| part == b"A12_PROVIDER_READY")

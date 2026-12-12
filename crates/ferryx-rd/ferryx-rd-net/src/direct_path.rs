@@ -13,7 +13,47 @@ use ferryx_rd_proto::MAX_DIRECT_PATH_CANDIDATES;
 /// address. Loopback, link-local, unspecified, broadcast and multicast addresses never qualify.
 /// The list is capped at [`MAX_DIRECT_PATH_CANDIDATES`] and empty when interfaces cannot be read.
 pub fn local_ipv4_candidates() -> Vec<Ipv4Addr> {
-    let addresses = match if_addrs::get_if_addrs() {
+    rank_ipv4_candidates(up_interface_ipv4())
+}
+
+/// IPv4 addresses of the interfaces that are up and running. An interface that is down can keep
+/// its address (macOS leaves it on the `utun` of a disconnected VPN), but it has no route of its
+/// own: a datagram to that address leaves by the default route and is lost, so offering it only
+/// spends a candidate slot and, ranked first, hides the addresses that work.
+#[cfg(unix)]
+fn up_interface_ipv4() -> Vec<Ipv4Addr> {
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: on success `head` owns a list that is freed once below and not used after that.
+    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+        let error = std::io::Error::last_os_error();
+        tracing::debug!(%error, "cannot enumerate interfaces for a direct media path");
+        return Vec::new();
+    }
+    let up = (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_uint;
+    let mut addresses = Vec::new();
+    let mut entry = head;
+    while !entry.is_null() {
+        // SAFETY: `entry` is a node of the live list; an AF_INET `ifa_addr` is a `sockaddr_in`.
+        let interface = unsafe { &*entry };
+        let address = interface.ifa_addr;
+        if interface.ifa_flags & up == up
+            && !address.is_null()
+            && i32::from(unsafe { (*address).sa_family }) == libc::AF_INET
+        {
+            let address = unsafe { &*address.cast::<libc::sockaddr_in>() };
+            addresses.push(Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr)));
+        }
+        entry = interface.ifa_next;
+    }
+    // SAFETY: `head` came from the successful getifaddrs above.
+    unsafe { libc::freeifaddrs(head) };
+    addresses
+}
+
+/// IPv4 addresses of the interfaces Windows reports.
+#[cfg(not(unix))]
+fn up_interface_ipv4() -> Vec<Ipv4Addr> {
+    match if_addrs::get_if_addrs() {
         Ok(interfaces) => interfaces
             .into_iter()
             .filter_map(|interface| match interface.ip() {
@@ -25,8 +65,7 @@ pub fn local_ipv4_candidates() -> Vec<Ipv4Addr> {
             tracing::debug!(%error, "cannot enumerate interfaces for a direct media path");
             Vec::new()
         }
-    };
-    rank_ipv4_candidates(addresses)
+    }
 }
 
 /// Filters, orders and caps `addresses` as [`local_ipv4_candidates`] does.

@@ -70,13 +70,14 @@ pub fn default_desktop_user_agent() -> &'static str {
     static USER_AGENT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     USER_AGENT
         .get_or_init(|| {
-            #[cfg(target_os = "windows")]
+            // Headless builds (`--no-default-features`) link no tauri: they use the fallback major.
+            #[cfg(all(target_os = "windows", feature = "desktop"))]
             let webview_version = tauri::webview_version()
                 .map_err(|error| {
                     tracing::warn!(%error, "could not read the WebView2 runtime version for the user agent")
                 })
                 .ok();
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(not(all(target_os = "windows", feature = "desktop")))]
             let webview_version: Option<String> = None;
             system_user_agent(webview_version.as_deref())
         })
@@ -332,6 +333,8 @@ mod tests {
     fn test_user_agent_per_engine() {
         #[cfg(not(target_os = "windows"))]
         assert_eq!(default_desktop_user_agent(), system_user_agent(None));
+        #[cfg(all(target_os = "windows", not(feature = "desktop")))]
+        assert_eq!(default_desktop_user_agent(), windows_user_agent(None));
         #[cfg(target_os = "windows")]
         assert!(default_desktop_user_agent().starts_with(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/"

@@ -4,24 +4,69 @@ use super::Process;
 use std::os::unix::fs::MetadataExt;
 
 /// Every process: pid, parent, process group and controlling terminal from `/proc/<pid>/stat`.
-/// The command line is read later, only for the rows a classification inspects.
+/// The command line is read later, only for the rows a classification inspects. The path and line
+/// buffers are reused across the walk, which visits every process on the host.
 pub(super) fn sample() -> std::io::Result<Vec<Process>> {
     let mut processes = Vec::new();
+    let mut buffers = StatBuffers::default();
     for entry in std::fs::read_dir("/proc")? {
         let Some(pid) = entry?.file_name().to_str().and_then(|name| name.parse::<u32>().ok())
         else {
             continue;
         };
         // A process that exited since the directory was read is no row.
-        processes.extend(row(pid));
+        processes.extend(buffers.row(pid));
     }
     Ok(processes)
 }
 
 /// One process's row as `/proc/<pid>/stat` shows it now, `None` once it is gone.
 pub(super) fn row(pid: u32) -> Option<Process> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    Some(parse_stat(pid, &stat))
+    StatBuffers::default().row(pid)
+}
+
+#[derive(Default)]
+struct StatBuffers {
+    path: String,
+    line: Vec<u8>,
+}
+
+impl StatBuffers {
+    /// Reads the stat line with one open and normally one read: no size probe first (the
+    /// kernel reports 0 for proc files anyway), and the read stops at the line's newline. The
+    /// leader thread's own stat carries the same pid, comm, parent, group, terminal and start
+    /// time as the process's, without the kernel summing every thread's times for it; the
+    /// process file is the fallback when the leader's entry cannot be opened.
+    fn row(&mut self, pid: u32) -> Option<Process> {
+        use std::fmt::Write as _;
+        use std::io::Read as _;
+        self.path.clear();
+        write!(self.path, "/proc/{pid}/task/{pid}/stat").ok()?;
+        let mut file = match std::fs::File::open(&self.path) {
+            Ok(file) => file,
+            Err(_) => {
+                self.path.clear();
+                write!(self.path, "/proc/{pid}/stat").ok()?;
+                std::fs::File::open(&self.path).ok()?
+            }
+        };
+        self.line.clear();
+        let mut chunk = [0u8; 1024];
+        loop {
+            match file.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => {
+                    self.line.extend_from_slice(&chunk[..read]);
+                    if self.line.last() == Some(&b'\n') {
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return None,
+            }
+        }
+        Some(parse_stat(pid, std::str::from_utf8(&self.line).ok()?))
+    }
 }
 
 /// One `/proc/<pid>/stat` line: `pid (comm) state ppid pgrp session tty_nr ... starttime ...`. The comm may
@@ -32,16 +77,22 @@ fn parse_stat(pid: u32, stat: &str) -> Process {
         (Some(open), Some(close)) if open < close => (&stat[open + 1..close], &stat[close + 1..]),
         _ => ("", ""),
     };
-    let fields: Vec<&str> = rest.split_whitespace().collect();
-    let field = |index: usize| fields.get(index).and_then(|value| value.parse::<i64>().ok());
+    // The fields after the comm, read in order: `skip` passes over the fields before the wanted
+    // one, so a field that does not parse still keeps the later ones at their positions.
+    let mut fields = rest.split_ascii_whitespace();
+    let mut next = |skip: usize| fields.nth(skip).and_then(|value| value.parse::<i64>().ok());
+    let parent = next(1);
+    let pgid = next(0);
+    let tty = next(1);
+    // starttime, field 22: clock ticks since boot.
+    let started = next(14);
     Process {
         pid: Some(pid),
-        parent: field(1).and_then(|value| u32::try_from(value).ok()),
-        pgid: field(2).and_then(|value| u32::try_from(value).ok()),
-        tty: field(4).and_then(terminal_device),
+        parent: parent.and_then(|value| u32::try_from(value).ok()),
+        pgid: pgid.and_then(|value| u32::try_from(value).ok()),
+        tty: tty.and_then(terminal_device),
         name: name.to_string(),
-        // starttime, field 22: clock ticks since boot.
-        started: field(19).and_then(|value| u64::try_from(value).ok()),
+        started: started.and_then(|value| u64::try_from(value).ok()),
         command: std::sync::OnceLock::new(),
     }
 }

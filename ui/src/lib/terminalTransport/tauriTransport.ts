@@ -58,8 +58,8 @@ export class TauriTerminalTransport implements TerminalTransport {
     void terminalEventBus.ensureStarted().catch((error) => {
       console.warn("Failed to start terminal output event bus", error);
     });
-    const unsubscribeOutput = terminalEventBus.subscribeOutput(sessionId, listener, false);
-    // The bus drops the backlog/decoder on a replay gap and never publishes the gap frame's
+    const unsubscribeOutput = terminalEventBus.subscribeOutput(sessionId, listener);
+    // The bus resets the decoder on a replay gap and never publishes the gap frame's
     // history as output, so forward it here or the consumer silently loses those bytes.
     const unsubscribeGap = terminalEventBus.subscribeReplayGap(sessionId, (gap) => {
       const history = typeof gap.history === "string" ? decodeBase64(gap.history) : gap.history;

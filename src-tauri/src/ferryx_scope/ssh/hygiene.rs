@@ -363,6 +363,10 @@ fn kill_and_reap(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+/// Held by anything that forks while an in-place upgrade has cleared `FD_CLOEXEC` on the
+/// descriptors it hands to the new image, so no child inherits them.
+pub(crate) static FORK_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn run_command(program: &str, args: &[String], timeout: Duration) -> Result<CommandOutput, String> {
     let mut cmd = std::process::Command::new(program);
     cmd.args(args)
@@ -371,9 +375,11 @@ fn run_command(program: &str, args: &[String], timeout: Duration) -> Result<Comm
         .stderr(std::process::Stdio::piped());
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("HYGIENE_SPAWN_FAILED: {program}: {e}"))?;
+    let spawned = {
+        let _fork = FORK_GUARD.lock();
+        cmd.spawn()
+    };
+    let mut child = spawned.map_err(|e| format!("HYGIENE_SPAWN_FAILED: {program}: {e}"))?;
 
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();

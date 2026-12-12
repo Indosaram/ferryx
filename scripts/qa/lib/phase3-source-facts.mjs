@@ -117,13 +117,6 @@ function byteStringConst(text, name, source) {
   return match[1];
 }
 
-function durationMillis(text, name, source) {
-  const pattern = new RegExp(`pub const\\s+${name}\\s*:[^=]+=\\s*Duration::from_millis\\((\\d+)\\)`);
-  const match = pattern.exec(text);
-  if (!match) throw new SourceFactError('SOURCE_CONST_ABSENT', `${source}: pub const ${name}`);
-  return Number(match[1]);
-}
-
 const count = (text, re) => (text.match(re) ?? []).length;
 
 /**
@@ -215,7 +208,6 @@ export async function readSourceFacts(root) {
     responseBytesPerRequest: numericConst(server, 'RESPONSE_BYTES_PER_REQUEST', FILES.server),
     replayChunkBytes: numericConst(server, 'REPLAY_CHUNK_BYTES', FILES.server),
     outputChunkBytes: numericConst(server, 'OUTPUT_CHUNK_BYTES', FILES.server),
-    outputPollMillis: durationMillis(server, 'OUTPUT_POLL', FILES.server),
     socketName: stringConst(crashSupervisor, 'KEEPER_SOCKET_NAME', FILES.crashSupervisor),
     qaLabel: stringConst(keeperLaunchd, 'QA_PLIST_LABEL', FILES.keeperLaunchd),
     productionLabel: stringConst(keeperLaunchd, 'PLIST_LABEL', FILES.keeperLaunchd),

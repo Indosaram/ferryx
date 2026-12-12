@@ -18,7 +18,7 @@ async fn child_size(service: &TerminalService, id: &str) -> String {
     service.write_input(id, b"measure\n").unwrap();
     let mut bytes = Vec::new();
     loop {
-        bytes.extend(output.recv().await.expect("child output"));
+        bytes.extend_from_slice(&output.recv().await.expect("child output").bytes);
         let text = String::from_utf8_lossy(&bytes);
         if let Some(start) = text.find("V06_SIZE_BEGIN") {
             let rest = &text[start + "V06_SIZE_BEGIN".len()..];

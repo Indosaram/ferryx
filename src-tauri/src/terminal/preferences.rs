@@ -18,6 +18,10 @@ pub const DEFAULT_SCROLLBACK_BUDGET_BYTES: usize = 1536 * 1024 * 1024; // 1.5 Gi
 /// admits `budget / MIN_SESSION_HISTORY_BYTES` sessions (192 at the default budget) instead of
 /// ever admitting one with a silent zero-history allotment.
 pub const MIN_SESSION_HISTORY_BYTES: usize = 8 * 1024 * 1024;
+/// Largest retained history one session may hold however few sessions share the budget: the
+/// per-session ceiling is `min(budget / live_sessions, MAX_SESSION_HISTORY_BYTES)`, floored at
+/// [`MIN_SESSION_HISTORY_BYTES`]. Without it a lone busy session could pin the whole 1.5 GiB.
+pub const MAX_SESSION_HISTORY_BYTES: usize = 64 * 1024 * 1024;
 /// libghostty-vt's own `max_scrollback_bytes` default (~10 KiB, ~300-500 lines). `lifecycle.rs`
 /// sets that option from the budget instead of unsetting it; every per-session byte ceiling the
 /// budget derives must stay above this value, or the pruning that motivated the change returns.
@@ -30,6 +34,7 @@ pub const MAX_CONCURRENT_SESSIONS: usize =
     DEFAULT_SCROLLBACK_BUDGET_BYTES / MIN_SESSION_HISTORY_BYTES;
 const _: () = assert!(MAX_CONCURRENT_SESSIONS > 0);
 const _: () = assert!(MIN_SESSION_HISTORY_BYTES > LIBGHOSTTY_DEFAULT_SCROLLBACK_BYTES);
+const _: () = assert!(MAX_SESSION_HISTORY_BYTES >= MIN_SESSION_HISTORY_BYTES);
 /// Deployment override for [`DEFAULT_SCROLLBACK_BUDGET_BYTES`]. A reduced-budget deployment gets
 /// a proportionally lower admission limit instead of over-committing; the value is validated, never
 /// trusted, so a typo cannot produce an undefined state.
@@ -37,6 +42,9 @@ pub const SCROLLBACK_BUDGET_ENV: &str = "FERRYX_SCROLLBACK_BUDGET_BYTES";
 /// Deployment override for [`MIN_SESSION_HISTORY_BYTES`]. Must stay strictly above libghostty's own
 /// default, or the premature pruning this budget replaced comes back.
 pub const MIN_SESSION_HISTORY_ENV: &str = "FERRYX_MIN_SESSION_HISTORY_BYTES";
+/// Deployment override for [`MAX_SESSION_HISTORY_BYTES`]. Must stay strictly above libghostty's own
+/// default for the same reason as the minimum; an unusable value falls back to the default.
+pub const MAX_SESSION_HISTORY_ENV: &str = "FERRYX_MAX_SESSION_HISTORY_BYTES";
 
 /// The budget/minimum pair for `raw` overrides, falling back to the defaults whenever the pair is
 /// unusable: unparsable, zero, a minimum at or below libghostty's default, or a minimum larger than
@@ -70,6 +78,19 @@ pub fn configured_scrollback_budget() -> (usize, usize) {
     let budget = env::var(SCROLLBACK_BUDGET_ENV).ok();
     let min = env::var(MIN_SESSION_HISTORY_ENV).ok();
     scrollback_budget_from((budget.as_deref(), min.as_deref()))
+}
+
+/// The per-session cap for a `raw` override: [`MAX_SESSION_HISTORY_BYTES`] unless the value parses
+/// to a number above libghostty's own default. Pure so tests never touch the environment.
+pub fn max_session_history_from(raw: Option<&str>) -> usize {
+    raw.and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|max| *max > LIBGHOSTTY_DEFAULT_SCROLLBACK_BYTES)
+        .unwrap_or(MAX_SESSION_HISTORY_BYTES)
+}
+
+/// The configured per-session retained-history cap.
+pub fn configured_max_session_history() -> usize {
+    max_session_history_from(env::var(MAX_SESSION_HISTORY_ENV).ok().as_deref())
 }
 /// Same key and default as Ghostty 1.4 `scrollback-compression`.
 pub const DEFAULT_SCROLLBACK_COMPRESSION: bool = true;
@@ -1598,6 +1619,20 @@ scrollback-limit-lines = 25000
             (DEFAULT_SCROLLBACK_BUDGET_BYTES, 32 * 1024 * 1024)
         );
         assert_eq!(scrollback_budget_from((None, None)), defaults);
+    }
+
+    #[test]
+    fn max_session_history_override_is_validated_like_the_floor() {
+        assert_eq!(max_session_history_from(None), MAX_SESSION_HISTORY_BYTES);
+        assert_eq!(max_session_history_from(Some("33554432")), 32 * 1024 * 1024);
+        assert_eq!(max_session_history_from(Some(" 134217728 ")), 128 * 1024 * 1024);
+        for unusable in ["", "x", "-1", "0", "10000"] {
+            assert_eq!(
+                max_session_history_from(Some(unusable)),
+                MAX_SESSION_HISTORY_BYTES,
+                "{unusable:?} must fall back to the default cap"
+            );
+        }
     }
 
     #[test]

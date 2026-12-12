@@ -228,6 +228,7 @@ pub fn emit_to_session_owner<R: Runtime, S: Serialize + Clone>(
     event: &str,
     payload: S,
 ) -> tauri::Result<()> {
+    crate::ipc::debug::record_webview_emit(event, &payload);
     let labels: Vec<String> = app
         .try_state::<WindowRegistry>()
         .map(|registry| registry.viewers_of(session_id))

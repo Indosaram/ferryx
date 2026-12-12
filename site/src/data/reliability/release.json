@@ -1,19 +1,12 @@
 {
   "schema": "ferryx-reliability-site/v1",
   "release": {
-    "version": "2026.1203.1",
-    "tag": "v2026.1203.1",
-    "commit": "804322f7f1c83b87466f998197bc35505734b4f8",
-    "date": "2026-12-03T15:29:23Z"
+    "version": "2026.1213.1",
+    "tag": "v2026.1213.1",
+    "commit": "94b4f28c74ab3f361cc16e5f9a4e7fa683f3d19b",
+    "date": "2026-12-12T21:25:45.225Z"
   },
   "survival": null,
   "footprint": null,
-  "throughput": {
-    "file": "throughput.json",
-    "version": "2026.1208.1",
-    "commit": "unknown",
-    "date": "2026-12-08T14:43:42.464Z",
-    "dateKind": "measured",
-    "tag": null
-  }
+  "throughput": null
 }

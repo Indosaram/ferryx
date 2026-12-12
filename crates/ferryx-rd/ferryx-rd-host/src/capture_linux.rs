@@ -16,8 +16,8 @@
 
 use std::{
     fs::File,
-    io::{Read, Seek, SeekFrom},
-    os::fd::AsFd,
+    io::{Seek, SeekFrom},
+    os::fd::{AsFd, AsRawFd},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
@@ -144,10 +144,58 @@ struct BufferDescription {
 }
 
 struct CachedBuffer {
-    file: File,
+    _file: File,
+    map: ShmMap,
     _pool: wl_shm_pool::WlShmPool,
     buffer: wl_buffer::WlBuffer,
     description: BufferDescription,
+}
+
+/// Read-only view of the shm file, mapped once per buffer so each frame copies
+/// straight from shared memory instead of `read`ing the fd.
+struct ShmMap {
+    ptr: *mut u8,
+    len: usize,
+}
+
+// SAFETY: the mapping is owned exclusively and only ever read.
+unsafe impl Send for ShmMap {}
+
+impl ShmMap {
+    fn new(file: &File, len: usize) -> std::io::Result<Self> {
+        // SAFETY: maps `len` bytes of a file sized to at least `len`; checked below.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self {
+            ptr: ptr.cast(),
+            len,
+        })
+    }
+
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: `ptr` maps `len` readable bytes until `drop`.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl Drop for ShmMap {
+    fn drop(&mut self) {
+        // SAFETY: unmaps exactly the region returned by `mmap`.
+        unsafe {
+            libc::munmap(self.ptr.cast(), self.len);
+        }
+    }
 }
 
 struct ActiveCapture {
@@ -170,7 +218,6 @@ struct CaptureState {
     y_inverted: bool,
     active: Option<ActiveCapture>,
     result: Option<Result<CapturedFrame, CaptureError>>,
-    raw_shm_buf: Vec<u8>,
     cached_buffer: Option<CachedBuffer>,
 }
 
@@ -225,6 +272,7 @@ impl CaptureState {
             let mut file = anonymous_mem_file()?;
             file.set_len(size)?;
             file.seek(SeekFrom::Start(0))?;
+            let map = ShmMap::new(&file, size as usize)?;
 
             let shm = self
                 .shm
@@ -247,7 +295,8 @@ impl CaptureState {
                 previous._pool.destroy();
             }
             self.cached_buffer = Some(CachedBuffer {
-                file,
+                _file: file,
+                map,
                 _pool: pool,
                 buffer,
                 description,
@@ -278,35 +327,30 @@ impl CaptureState {
             .ok_or(CaptureError::InvalidBuffer("ready arrived before copy"))?;
         let cached = self
             .cached_buffer
-            .as_mut()
+            .as_ref()
             .ok_or(CaptureError::InvalidBuffer("missing cached buffer"))?;
         let description = active.description;
         let row_bytes = description.width as usize * 4;
         let total_bytes = row_bytes * description.height as usize;
-        let mut bgra = vec![0_u8; total_bytes];
-        cached.file.seek(SeekFrom::Start(0))?;
+        let stride = description.stride as usize;
+        let source = cached
+            .map
+            .bytes()
+            .get(..stride * description.height as usize)
+            .ok_or(CaptureError::InvalidBuffer("shm mapping is smaller than frame"))?;
+        let mut bgra = Vec::with_capacity(total_bytes);
 
-        if !active.y_inverted && description.stride as usize == row_bytes {
-            cached.file.read_exact(&mut bgra)?;
+        if !active.y_inverted && stride == row_bytes {
+            bgra.extend_from_slice(source);
         } else {
-            let source_len = description.stride as usize * description.height as usize;
-            if self.raw_shm_buf.len() < source_len {
-                self.raw_shm_buf.resize(source_len, 0);
-            }
-            cached
-                .file
-                .read_exact(&mut self.raw_shm_buf[..source_len])?;
-
             for destination_y in 0..description.height as usize {
                 let source_y = if active.y_inverted {
                     description.height as usize - 1 - destination_y
                 } else {
                     destination_y
                 };
-                let source_start = source_y * description.stride as usize;
-                let destination_start = destination_y * row_bytes;
-                bgra[destination_start..destination_start + row_bytes]
-                    .copy_from_slice(&self.raw_shm_buf[source_start..source_start + row_bytes]);
+                let source_start = source_y * stride;
+                bgra.extend_from_slice(&source[source_start..source_start + row_bytes]);
             }
         }
 
@@ -403,7 +447,6 @@ impl LinuxCapture {
             y_inverted: false,
             active: None,
             result: None,
-            raw_shm_buf: Vec::new(),
             cached_buffer: None,
         };
         // First roundtrip discovers globals; the second receives wl_output
@@ -797,7 +840,16 @@ impl Dispatch<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, ()> for CaptureSt
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{os::unix::net::UnixStream, sync::mpsc, thread};
+    use std::{io::Read, os::unix::net::UnixStream, sync::mpsc, thread};
+
+    #[test]
+    fn shm_map_reads_file_contents() {
+        let mut file = anonymous_mem_file().expect("allocate anonymous frame buffer");
+        file.set_len(16).unwrap();
+        std::io::Write::write_all(&mut file, &[9_u8; 16]).unwrap();
+        let map = ShmMap::new(&file, 16).unwrap();
+        assert_eq!(map.bytes(), &[9_u8; 16]);
+    }
 
     #[test]
     fn anonymous_mem_file_supports_len_and_readback() {
@@ -886,7 +938,6 @@ mod tests {
                 y_inverted: false,
                 active: None,
                 result: None,
-                raw_shm_buf: Vec::new(),
                 cached_buffer: None,
             },
             config: CaptureConfig::default(),

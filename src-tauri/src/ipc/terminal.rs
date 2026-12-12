@@ -503,9 +503,12 @@ pub fn start_managed_pump_token<R: Runtime>(
                                 descriptor,
                                 ..
                             }) => {
-                                let _ = app.emit("terminal_remote_status", serde_json::json!({"sessionId":session_id_clone,"state":state,"generation":generation,"failure":failure,"replayGap":replay_gap,"descriptor":descriptor}));
+                                let payload = serde_json::json!({"sessionId":session_id_clone,"state":state,"generation":generation,"failure":failure,"replayGap":replay_gap,"descriptor":descriptor});
+                                crate::ipc::debug::record_webview_emit("terminal_remote_status", &payload);
+                                let _ = app.emit("terminal_remote_status", payload);
                             }
                             Ok(DaemonStreamMessage::AgentState { .. })
+                            | Ok(DaemonStreamMessage::AgentScreen { .. })
                             | Ok(DaemonStreamMessage::DagRunUpdated { .. })
                             | Ok(DaemonStreamMessage::DagInventory { .. })
                             | Ok(DaemonStreamMessage::Mail { .. }) => {}
@@ -586,9 +589,12 @@ pub fn start_managed_pump_token<R: Runtime>(
                     descriptor,
                     ..
                 }) => {
-                    let _ = app.emit("terminal_remote_status", serde_json::json!({"sessionId":session_id_clone,"state":state,"generation":generation,"failure":failure,"replayGap":replay_gap,"descriptor":descriptor}));
+                    let payload = serde_json::json!({"sessionId":session_id_clone,"state":state,"generation":generation,"failure":failure,"replayGap":replay_gap,"descriptor":descriptor});
+                    crate::ipc::debug::record_webview_emit("terminal_remote_status", &payload);
+                    let _ = app.emit("terminal_remote_status", payload);
                 }
                 Some(DaemonStreamMessage::AgentState { .. })
+                | Some(DaemonStreamMessage::AgentScreen { .. })
                 | Some(DaemonStreamMessage::DagRunUpdated { .. })
                 | Some(DaemonStreamMessage::DagInventory { .. })
                 | Some(DaemonStreamMessage::Mail { .. }) => {}
@@ -4795,6 +4801,7 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
             request_id: client_request_id.clone(),
             workspace_id: target_workspace_id.clone(),
             worktree: create_worktree.clone(),
+            worktree_path: None,
             cols,
             rows,
             inherit_from_session_id: resolved_inherit.clone(),
@@ -5871,19 +5878,26 @@ pub async fn cmd_terminal_resume(
 pub async fn cmd_terminal_list(
     daemon_client: State<'_, Arc<DaemonClient>>,
 ) -> Result<Vec<TerminalSessionSummary>, IpcError> {
+    use futures_util::stream::{self, StreamExt};
+    const DESCRIBE_CONCURRENCY: usize = 8;
     let session_ids = daemon_client.list_sessions().await?;
-    let mut summaries = Vec::new();
-    for session_id in session_ids {
-        if let Ok((details, daemon_epoch)) = daemon_client.describe_session_identity(&session_id).await {
-            summaries.push(TerminalSessionSummary {
+    let client = daemon_client.inner();
+    let summaries: Vec<TerminalSessionSummary> = stream::iter(session_ids)
+        .map(|session_id| async move {
+            let (details, daemon_epoch) =
+                client.describe_session_identity(&session_id).await.ok()?;
+            Some(TerminalSessionSummary {
                 session_id,
                 worktree_path: details.cwd.map(PathBuf::from),
                 running: details.running,
                 daemon_epoch,
                 incarnation: details.incarnation,
-            });
-        }
-    }
+            })
+        })
+        .buffered(DESCRIBE_CONCURRENCY)
+        .filter_map(std::future::ready)
+        .collect()
+        .await;
     Ok(summaries)
 }
 

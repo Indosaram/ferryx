@@ -634,6 +634,13 @@ impl CheckpointClock {
         self.ready(now)
             && now.saturating_duration_since(self.last_at) >= self.cadence.max_interval
     }
+
+    /// The first instant at which [`Self::interval_elapsed`] holds: the interval after the last
+    /// commit or attempt, or the end of a retry backoff if that is later. `None` when it never does.
+    pub fn interval_deadline(&self) -> Option<Instant> {
+        let due = self.last_at.checked_add(self.cadence.max_interval)?;
+        Some(self.retry_after.map_or(due, |retry_at| retry_at.max(due)))
+    }
 }
 
 /// What one bounded tail read produced.
@@ -710,72 +717,39 @@ impl RecoveredSession {
 /// ordering cosmetic, which is what this type removes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeeperOutput {
-    /// Bytes the keeper retained, in keeper order.
-    Bytes(Vec<u8>),
+    /// Bytes from the keeper's output log, in log order, starting at absolute log `offset`. The
+    /// receiver records the offset with the publish, which is what a checkpoint later names.
+    Bytes { offset: u64, data: Vec<u8> },
     /// The keeper no longer holds the bytes before this point: reset the parser here.
     Gap,
 }
 
-/// Where a pump's output goes.
-///
-/// Two receivers exist because the two entry points promise different things. A spawn starts at
-/// offset 0 of a brand-new session and can never report a gap, so it keeps the `Vec<u8>` shape a
-/// direct PTY produces and every existing caller is untouched. An attach *can* report one, and
-/// gets [`KeeperOutput`] so the seam is in-band.
+/// Where a pump's output goes: one ordered channel for the bytes (with their log offsets) and the
+/// seams between them, for spawned and reattached sessions alike.
 #[derive(Debug)]
-enum PumpSink {
-    Bytes(tokio::sync::mpsc::Sender<Vec<u8>>),
-    Typed(tokio::sync::mpsc::Sender<KeeperOutput>),
-}
-
-/// A sink handed to the pump thread: owned, `'static`, and the only thing that queues output.
-#[derive(Debug)]
-enum OwnedPumpSink {
-    Bytes(tokio::sync::mpsc::Sender<Vec<u8>>),
-    Typed(tokio::sync::mpsc::Sender<KeeperOutput>),
-}
+struct PumpSink(tokio::sync::mpsc::Sender<KeeperOutput>);
 
 impl PumpSink {
-    /// Queues the seam without waiting. `false` means the sink cannot carry one.
+    /// Queues the seam without waiting (the caller is a Tokio worker). `false` means the
+    /// receiver is gone.
     fn try_gap(&self) -> bool {
-        match self {
-            Self::Bytes(_) => false,
-            Self::Typed(tx) => tx.try_send(KeeperOutput::Gap).is_ok(),
-        }
+        self.0.try_send(KeeperOutput::Gap).is_ok()
     }
 
     /// Queues the first chunk without waiting. `false` means the receiver is gone.
-    fn try_bytes(&self, bytes: Vec<u8>) -> bool {
-        match self {
-            Self::Bytes(tx) => tx.try_send(bytes).is_ok(),
-            Self::Typed(tx) => tx.try_send(KeeperOutput::Bytes(bytes)).is_ok(),
-        }
+    fn try_bytes(&self, offset: u64, data: Vec<u8>) -> bool {
+        self.0.try_send(KeeperOutput::Bytes { offset, data }).is_ok()
     }
 
-    fn into_owned(self) -> OwnedPumpSink {
-        match self {
-            Self::Bytes(tx) => OwnedPumpSink::Bytes(tx),
-            Self::Typed(tx) => OwnedPumpSink::Typed(tx),
-        }
-    }
-}
-
-impl OwnedPumpSink {
     /// Queues the seam, blocking on a full channel: the pump must not run ahead of its reader's
-    /// knowledge that the stream is discontinuous. `false` means the sink cannot carry one.
+    /// knowledge that the stream is discontinuous. `false` means the receiver is gone.
     fn blocking_gap(&self) -> bool {
-        match self {
-            Self::Bytes(_) => false,
-            Self::Typed(tx) => tx.blocking_send(KeeperOutput::Gap).is_ok(),
-        }
+        self.0.blocking_send(KeeperOutput::Gap).is_ok()
     }
 
     /// Queues bytes, blocking on a full channel. `false` means the receiver is gone.
-    fn blocking_bytes(&self, bytes: Vec<u8>) -> bool {
-        match self {
-            Self::Bytes(tx) => tx.blocking_send(bytes).is_ok(),
-            Self::Typed(tx) => tx.blocking_send(KeeperOutput::Bytes(bytes)).is_ok(),
-        }
+    fn blocking_bytes(&self, offset: u64, data: Vec<u8>) -> bool {
+        self.0.blocking_send(KeeperOutput::Bytes { offset, data }).is_ok()
     }
 }
 
@@ -1255,6 +1229,11 @@ impl KeeperSessionHost {
         bytes: &[u8],
     ) -> Result<u64, KeeperSessionError> {
         self.with_client(|client| {
+            if client.supports(ferryx_ptykeeper::CAPABILITY_CHECKPOINT_FD) {
+                return client
+                    .checkpoint_install_fd(session_id, epoch, checkpoint_id, offset, bytes)
+                    .map(|reply| reply.stored_bytes);
+            }
             if bytes.len() <= KEEPER_MAX_PAYLOAD_BYTES as usize / 2 {
                 let reply = client.checkpoint_install(
                     session_id,
@@ -1542,8 +1521,9 @@ pub fn checkpoint_id_for(epoch: u64, offset: u64) -> String {
 /// Runs one checkpoint attempt against the keeper: read the serialized state, name the offset that
 /// state covers, and install it.
 ///
-/// The offset comes from the same observation as the bytes (see [`CheckpointSource`]), converted
-/// through `bias` and clamped to what this pump has actually delivered. A commit only advances the
+/// The offset comes from the same observation as the bytes (see [`CheckpointSource`]): the
+/// absolute offset in the keeper's output log just past the last byte the state applied, clamped to
+/// what this pump has actually delivered. A commit only advances the
 /// session's durable offset; a failure records the backoff so the next frame does not immediately
 /// re-serialize and re-upload the whole state.
 fn run_checkpoint(
@@ -1553,7 +1533,6 @@ fn run_checkpoint(
     session_id: &str,
     epoch: u64,
     delivered_offset: u64,
-    bias: KeeperOffsetBias,
 ) {
     let now = Instant::now();
     let Some(source) = checkpoints.read().clone() else {
@@ -1565,9 +1544,9 @@ fn run_checkpoint(
         ownership.checkpoint_postponed(session_id, now);
         return;
     };
-    // The hub can never have applied more than this pump delivered; clamping is what keeps a
-    // mis-measured bias from committing an offset that covers bytes the state never saw.
-    let offset = bias.apply(snapshot.applied_offset).min(delivered_offset);
+    // The hub can never have applied more than this pump delivered; clamping keeps a source that
+    // misreports from committing an offset that covers bytes the state never saw.
+    let offset = snapshot.log_offset.min(delivered_offset);
     let committed = ownership.committed_offset(session_id);
     if offset == 0 || offset <= committed || snapshot.bytes.is_empty() {
         ownership.checkpoint_postponed(session_id, now);
@@ -1641,41 +1620,6 @@ pub fn replay_events(reply: ReplayReply) -> Vec<AttachedEvent> {
             AttachedEvent::Gap { .. } => true,
         })
         .collect()
-}
-
-/// Translates the hub's cumulative published-byte counter into the keeper's output offset.
-///
-/// The two axes differ by a constant known only when the pump starts: the hub has published
-/// `hub_base` bytes and the keeper's next byte is at `keeper_base`. After that every published byte
-/// advances both by one, so the pair stays exact for the life of the pump. A checkpoint must name an
-/// offset derived through this, never the pump's own read count: the pump runs ahead of the hub by
-/// however much sits in the channel, and committing the pump's offset against a state that covers
-/// less makes the keeper truncate replay past what the state knows, silently dropping those bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct KeeperOffsetBias {
-    hub_base: u64,
-    keeper_base: u64,
-}
-
-impl KeeperOffsetBias {
-    pub fn new(hub_base: u64, keeper_base: u64) -> Self {
-        Self {
-            hub_base,
-            keeper_base,
-        }
-    }
-
-    /// The keeper offset of the byte just past the hub's `applied_offset`.
-    pub fn apply(&self, applied_offset: u64) -> u64 {
-        if applied_offset >= self.hub_base {
-            self.keeper_base
-                .saturating_add(applied_offset - self.hub_base)
-        } else {
-            // The hub went backwards (an import resets its counter). Nothing above the base is
-            // covered by this pump, so the honest answer is the base itself.
-            self.keeper_base
-        }
-    }
 }
 
 /// One thing a reader got out of the keeper's output: a page's bytes, or the gap that says the
@@ -1809,6 +1753,24 @@ impl KeeperOwnership {
             .interval_elapsed(now)
     }
 
+    /// When [`Self::checkpoint_interval_elapsed`] next turns true for `session_id`.
+    pub fn checkpoint_interval_deadline(&self, session_id: &str, now: Instant) -> Option<Instant> {
+        let mut clocks = self.clocks.lock();
+        clocks
+            .entry(session_id.to_string())
+            .or_insert_with(|| CheckpointClock::new(self.cadence, now))
+            .interval_deadline()
+    }
+
+    /// How many checkpoint attempts in a row have failed for `session_id`.
+    pub fn checkpoint_failures(&self, session_id: &str) -> u32 {
+        self.clocks
+            .lock()
+            .get(session_id)
+            .map(CheckpointClock::consecutive_failures)
+            .unwrap_or(0)
+    }
+
     /// Seeds a session's clock with the offset the keeper already holds a checkpoint at.
     ///
     /// Call this when a pump starts. A fresh process has no clock, so without the seed its first
@@ -1856,9 +1818,9 @@ impl KeeperOwnership {
 /// embedder holding the parser can produce. Implementors run on the keeper path's own thread and
 /// must be cheap, because a slow source delays the session's output pump.
 pub trait CheckpointSource: Send + Sync {
-    /// The serialized terminal state of `session_id` **and** the exact output offset whose bytes
-    /// that state has applied, or `None` when this runtime has no state for the session yet (the
-    /// checkpoint is then skipped, never faked).
+    /// The serialized terminal state of `session_id` **and** the absolute keeper log offset just
+    /// past the last byte that state has applied, or `None` when this runtime has no state for the
+    /// session yet or no log position describes it (the checkpoint is then skipped, never faked).
     ///
     /// The offset is returned by the same call that serializes the state, and both are taken under
     /// whatever lock the implementor already holds while publishing, so the pair is one atomic
@@ -1878,13 +1840,14 @@ where
     }
 }
 
-/// A serialized terminal state together with the offset it covers.
+/// A serialized terminal state together with the keeper log offset it covers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckpointSnapshot {
     /// The serialized terminal state.
     pub bytes: Vec<u8>,
-    /// Every output byte below this offset is reflected in `bytes`; none at or above it is.
-    pub applied_offset: u64,
+    /// Absolute offset in the session's keeper output log: every log byte below it is reflected
+    /// in `bytes`; none at or above it is. This is the offset the checkpoint is committed at.
+    pub log_offset: u64,
 }
 
 /// What one keeper-backed session is doing right now.
@@ -1935,9 +1898,6 @@ pub type KeeperVaultRevoker = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 pub struct KeeperRuntime {
     host: KeeperSessionHost,
     ownership: Arc<KeeperOwnership>,
-    /// How the receiver is told the keeper dropped bytes, so it resets its parser at the seam
-    /// instead of hiding a discontinuity behind a seamless byte stream.
-    gap_sink: Arc<dyn Fn(&str) + Send + Sync>,
     /// How the committed checkpoint's bytes are applied on recovery, before the retained suffix
     /// that continues from them.
     restore: RestoreHook,
@@ -1949,26 +1909,577 @@ pub struct KeeperRuntime {
     pump_epochs: Arc<parking_lot::Mutex<BTreeMap<String, u64>>>,
     /// One nudge per pump, so a keystroke is drained at once instead of at the next idle interval.
     /// A send carries no payload and a full channel is not an error: it means the pump is already
-    /// awake and will read the bytes the nudge was about.
-    wakes: Arc<parking_lot::Mutex<BTreeMap<String, SyncSender<()>>>>,
+    /// awake and will read the bytes the nudge was about. Removing the entry is how a pump learns
+    /// its session closed.
+    wakes: Arc<parking_lot::Mutex<BTreeMap<String, PumpWake>>>,
     /// How many trailing bytes a recovery reads from the keeper's log, when the runtime knows.
     ///
     /// Set from the hub the recovered bytes are published into, so the first chunk a recovery
     /// publishes is already everything that hub can hold. `None` leaves the keeper's own page as the
     /// only bound, which is what a runtime with no hub behind it needs.
     ring_capacity_bytes: Option<u64>,
-    /// How many bytes the receiver's hub has already published for a session. Read once when a pump
-    /// starts, to convert the hub's byte counter into the keeper's output offset (see
-    /// [`KeeperOffsetBias`]). `None` on a runtime with no hub, which leaves the delivery offset as
-    /// the only available answer.
+    /// How many bytes the receiver's hub has already published for a session, `None` when it holds
+    /// no state for it. Only presence is used: it decides whether a pump resumes from the recorded
+    /// offset (the hub already holds the bytes before it) or recovers the whole retained log.
     hub_published: HubPublishedReader,
     /// How a keeper pane's vault capability is retired when the pane ends. A no-op until the daemon
     /// wires the vault in, so a runtime with no vault simply revokes nothing.
     vault_revoker: KeeperVaultRevoker,
+    /// This daemon's claim on the PTYs its pumps read directly.
+    handoff: Arc<PtyHandoff>,
 }
 
 /// The receiver a keeper session's bytes are pushed into, sized like a direct PTY's read channel.
 const KEEPER_OUTPUT_CAPACITY: usize = 1024;
+
+/// How long direct input waits for a PTY that is not draining, like the keeper's own `WRITE`.
+const DIRECT_INPUT_BUDGET: Duration = Duration::from_secs(2);
+
+/// What the runtime holds for one pump, dropped together when the session closes: the nudge, and
+/// the write end of a socket pair whose read end the pump polls beside the PTY. Its close is what
+/// wakes an idle direct reader, which otherwise sleeps in `poll` with no timeout.
+struct PumpWake {
+    nudge: SyncSender<()>,
+    _closed: std::os::unix::net::UnixStream,
+}
+
+/// Most bytes one catch-up page copies out of the shared log after an acquire.
+const DIRECT_CATCH_UP_BYTES: usize = 512 * 1024;
+
+/// First and longest wait between `ACQUIRE_PTY` attempts for a session that is being paged. A
+/// refusal usually means a predecessor still holds the PTY; it is retried until that one is gone.
+const ACQUIRE_RETRY_FIRST: Duration = Duration::from_secs(1);
+const ACQUIRE_RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// How long a handover waits for every direct reader to give its PTY back.
+const RELEASE_ALL_WAIT: Duration = Duration::from_secs(5);
+
+/// This daemon's claim on the PTYs it reads directly (`fd-handoff-v1`).
+///
+/// One keeper connection carries every acquire, and its lifetime is the claim: if this daemon dies
+/// the keeper sees the connection close and takes every PTY back. A keeper without the capability
+/// is detected once and never asked again, so its sessions keep the `REPLAY` pump.
+///
+/// Because closing the connection hands every PTY on it back to the keeper, which then reads them
+/// itself, a live daemon never closes it while a direct reader still holds one: a connection that
+/// broke or lost track of its replies is poisoned instead, every reader is told to stop, and the
+/// last one to give its PTY back closes it. Two readers of one PTY can then only happen when the
+/// daemon process is gone.
+struct PtyHandoff {
+    socket: PathBuf,
+    client: parking_lot::Mutex<HandoffConnection>,
+    /// Cleared by a handover: readers give their PTYs back and no new acquire starts.
+    enabled: std::sync::atomic::AtomicBool,
+    /// Becomes readable when `release_all` runs; every direct reader polls it with the master.
+    stop: Option<(std::os::unix::net::UnixStream, std::os::unix::net::UnixStream)>,
+    active: parking_lot::Mutex<usize>,
+    released: parking_lot::Condvar,
+    /// Input writers for the PTYs held right now, so keystrokes go straight to the master instead
+    /// of through a keeper `WRITE`. An entry lives exactly as long as the acquire it came from.
+    inputs: parking_lot::Mutex<BTreeMap<String, Arc<ferryx_ptykeeper::handoff::DirectInput>>>,
+}
+
+enum HandoffConnection {
+    Unknown,
+    Unsupported,
+    Open(ferryx_ptykeeper::handoff::HandoffClient),
+    /// Broken or desynchronised (a call timed out or failed mid-reply) while direct readers held
+    /// PTYs on it. Nothing more is sent; it is closed when the last of them gives its PTY back.
+    Poisoned(ferryx_ptykeeper::handoff::HandoffClient),
+}
+
+impl PtyHandoff {
+    fn new(runtime_dir: &Path) -> Self {
+        let stop = std::os::unix::net::UnixStream::pair()
+            .and_then(|(read, write)| {
+                read.set_nonblocking(true)?;
+                write.set_nonblocking(true)?;
+                Ok((read, write))
+            })
+            .map_err(|error| tracing::warn!(%error, "no stop channel; keeper PTYs stay paged"))
+            .ok();
+        Self {
+            socket: KeeperClient::socket_path(runtime_dir),
+            client: parking_lot::Mutex::new(HandoffConnection::Unknown),
+            enabled: std::sync::atomic::AtomicBool::new(stop.is_some()),
+            stop,
+            active: parking_lot::Mutex::new(0),
+            released: parking_lot::Condvar::new(),
+            inputs: parking_lot::Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn stop_fd(&self) -> Option<std::os::fd::RawFd> {
+        use std::os::fd::AsRawFd;
+        self.stop.as_ref().map(|(read, _)| read.as_raw_fd())
+    }
+
+    /// Acquires the session's PTY, or `None` when this session must keep being paged for now.
+    fn acquire(&self, session_id: &str, epoch: u64) -> Option<ferryx_ptykeeper::handoff::DirectPty> {
+        use ferryx_ptykeeper::handoff::HandoffClient;
+        let mut connection = self.client.lock();
+        // Checked under the connection lock, which `release_all` takes to clear it, so no acquire
+        // can start after a handover began releasing.
+        if !self.enabled.load(Ordering::Acquire) {
+            return None;
+        }
+        if matches!(*connection, HandoffConnection::Unknown) {
+            *connection = match HandoffClient::connect(&self.socket) {
+                Ok(client) if client.supports_handoff() => HandoffConnection::Open(client),
+                Ok(_) => HandoffConnection::Unsupported,
+                Err(error) => {
+                    tracing::debug!(session_id, %error, "keeper handoff connection failed");
+                    return None;
+                }
+            };
+        }
+        let HandoffConnection::Open(client) = &mut *connection else {
+            return None;
+        };
+        match client.acquire(session_id, epoch) {
+            Ok(pty) => {
+                *self.active.lock() += 1;
+                match pty.input() {
+                    Ok(input) => {
+                        self.inputs.lock().insert(session_id.to_string(), Arc::new(input));
+                    }
+                    Err(error) => {
+                        tracing::debug!(session_id, %error, "no direct input; keystrokes go through the keeper");
+                    }
+                }
+                Some(pty)
+            }
+            Err(error) => {
+                tracing::debug!(session_id, %error, "ACQUIRE_PTY refused; the session stays paged");
+                if error.code().is_none() {
+                    // A broken connection, or one whose replies no longer match its requests.
+                    self.poison(&mut connection);
+                }
+                None
+            }
+        }
+    }
+
+    /// Retires a connection that can no longer be trusted. With no PTY held on it, it is closed at
+    /// once; otherwise every direct reader is told to stop and the last one closes it (`release`),
+    /// so the keeper never takes a PTY back while this daemon may still be reading it.
+    fn poison(&self, connection: &mut HandoffConnection) {
+        use std::io::Write;
+        let client = match std::mem::replace(connection, HandoffConnection::Unknown) {
+            HandoffConnection::Open(client) | HandoffConnection::Poisoned(client) => client,
+            other => {
+                *connection = other;
+                return;
+            }
+        };
+        if *self.active.lock() == 0 {
+            return;
+        }
+        *connection = HandoffConnection::Poisoned(client);
+        if let Some((_, write)) = &self.stop {
+            let _ = (&*write).write(&[1]);
+        }
+    }
+
+    /// Gives the PTY back: the writer role first, then `RELEASE_PTY`. A fenced reader has nothing
+    /// to give back, because the keeper already took the PTY. The last reader on a poisoned
+    /// connection closes it.
+    fn release(&self, mut pty: ferryx_ptykeeper::handoff::DirectPty, fenced: bool) {
+        use std::io::Read;
+        // Input stops going to the master before the keeper can take it back.
+        self.inputs.lock().remove(pty.session_id());
+        pty.stop_writing();
+        let mut connection = self.client.lock();
+        if !fenced {
+            if let HandoffConnection::Open(client) = &mut *connection {
+                if let Err(error) = client.release(pty.session_id()) {
+                    tracing::warn!(session_id = pty.session_id(), %error, "RELEASE_PTY failed");
+                    // Its reply may still arrive and be read as the answer to the next call.
+                    self.poison(&mut connection);
+                }
+            }
+        }
+        drop(pty);
+        let mut active = self.active.lock();
+        *active = active.saturating_sub(1);
+        if *active == 0 && matches!(*connection, HandoffConnection::Poisoned(_)) {
+            // Every reader stopped: the keeper may take the PTYs back now. The stop request was
+            // this connection's, unless a handover is releasing too, which `resume` drains.
+            *connection = HandoffConnection::Unknown;
+            if self.enabled.load(Ordering::Acquire) {
+                if let Some((read, _)) = &self.stop {
+                    let mut drain = [0u8; 64];
+                    while matches!((&*read).read(&mut drain), Ok(n) if n > 0) {}
+                }
+            }
+        }
+        drop(active);
+        drop(connection);
+        self.released.notify_all();
+    }
+
+    /// Stops every direct reader and waits until each gave its PTY back (handover, before commit).
+    fn release_all(&self) -> bool {
+        use std::io::Write;
+        {
+            let _connection = self.client.lock();
+            self.enabled.store(false, Ordering::Release);
+        }
+        if let Some((_, write)) = &self.stop {
+            let _ = (&*write).write(&[1]);
+        }
+        let mut active = self.active.lock();
+        let deadline = Instant::now() + RELEASE_ALL_WAIT;
+        let mut all_released = true;
+        while *active > 0 {
+            if self.released.wait_until(&mut active, deadline).timed_out() {
+                all_released = *active == 0;
+                break;
+            }
+        }
+        drop(active);
+        // Closing the connection frees its keeper slot for the successor. A reader that did not
+        // stop in time keeps it open: closing it would let the keeper read that PTY concurrently.
+        // The straggler closes it when it stops, or the keeper sees EOF when this process exits.
+        let mut connection = self.client.lock();
+        self.poison(&mut connection);
+        all_released
+    }
+
+    /// The direct input writer of a PTY this daemon holds, if any.
+    fn input(&self, session_id: &str) -> Option<Arc<ferryx_ptykeeper::handoff::DirectInput>> {
+        self.inputs.lock().get(session_id).cloned()
+    }
+
+    /// Lets readers acquire again (a handover that did not commit).
+    fn resume(&self) {
+        use std::io::Read;
+        if let Some((read, _)) = &self.stop {
+            let mut drain = [0u8; 64];
+            while matches!((&*read).read(&mut drain), Ok(n) if n > 0) {}
+            self.enabled.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// How a direct-read phase of a pump ended.
+enum DirectEnd {
+    /// The receiver is gone or the session was closed: the pump ends.
+    Closed,
+    /// The PTY went back to the keeper (child exit, handover, fence or a failed read); the pump
+    /// keeps paging the keeper's log, which also reports whatever ended the session.
+    Paged,
+}
+
+/// One keeper session's output pump: forwards the session's bytes, in order and once, to its
+/// receiver, and runs the checkpoint cadence at the offsets it forwarded.
+///
+/// Bytes reach it two ways over the same byte axis. With `fd-handoff-v1` the pump acquires the PTY
+/// and reads it directly into the keeper's shared log, so output never crosses the keeper socket.
+/// Without it (an older keeper, a handover in progress, a refused acquire) it pages the log with
+/// fenced `REPLAY`s. A gap from either source resets the receiver's parser before any later byte.
+struct KeeperPump {
+    session_id: String,
+    epoch: u64,
+    sink: PumpSink,
+    ownership: Arc<KeeperOwnership>,
+    checkpoints: Arc<parking_lot::RwLock<Option<Arc<dyn CheckpointSource>>>>,
+    statuses: Arc<parking_lot::Mutex<BTreeMap<String, KeeperSessionStatus>>>,
+    host: KeeperSessionHost,
+    floor: Option<u64>,
+    offset: u64,
+    /// Whether the wall-clock half of the checkpoint cadence still has work: output was forwarded
+    /// since the last attempt, or that attempt left something to retry. A direct reader arms a
+    /// timer only while it is set, so a quiet session sleeps without one.
+    checkpoint_armed: bool,
+}
+
+impl KeeperPump {
+    fn run(
+        &mut self,
+        wake_rx: &std::sync::mpsc::Receiver<()>,
+        closed: &std::os::unix::net::UnixStream,
+        handoff: &PtyHandoff,
+    ) {
+        // Start responsive: a session that just spawned usually has a prompt to deliver.
+        let mut wait = KEEPER_POLL_BUSY;
+        // A pooled connection that fails once is replaced by the next poll. A run of them means the
+        // keeper itself is gone or refusing this daemon, which is the same seam the old permanent
+        // tap's close named: the pump ends instead of polling a dead socket for the life of the
+        // process.
+        let mut consecutive_failures = 0u32;
+        let mut acquire_at = Instant::now();
+        let mut acquire_backoff = ACQUIRE_RETRY_FIRST;
+        loop {
+            if Instant::now() >= acquire_at {
+                match handoff.acquire(&self.session_id, self.epoch) {
+                    Some(pty) => {
+                        if matches!(self.read_direct(pty, handoff, wake_rx, closed), DirectEnd::Closed) {
+                            return;
+                        }
+                        acquire_backoff = ACQUIRE_RETRY_FIRST;
+                        wait = KEEPER_POLL_BUSY;
+                    }
+                    None => acquire_backoff = (acquire_backoff * 2).min(ACQUIRE_RETRY_MAX),
+                }
+                acquire_at = Instant::now() + acquire_backoff;
+            }
+            let Some((forwarded, backlog)) = self.poll_once(&mut consecutive_failures) else {
+                return;
+            };
+            // The wall-clock half of the cadence is evaluated on every turn, busy or not: a session
+            // that produced output and then went quiet still checkpoints on time.
+            self.checkpoint_on_interval();
+            wait = if forwarded {
+                KEEPER_POLL_BUSY
+            } else {
+                (wait * 2).min(KEEPER_POLL_IDLE_MAX)
+            };
+            // Only a page that actually moved bytes skips the wait. A `more` with nothing forwarded
+            // is not progress, and continuing on it would spin this pump without advancing the
+            // cursor the keeper is paging from.
+            if backlog && forwarded {
+                continue;
+            }
+            match wake_rx.recv_timeout(wait.min(acquire_at.saturating_duration_since(Instant::now()).max(KEEPER_POLL_BUSY))) {
+                Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+                // The runtime dropped this session's nudge, which happens exactly when the session
+                // was closed: nothing left to pump.
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    }
+
+    /// Reads the acquired PTY until it has to go back to the keeper. First delivers what the keeper
+    /// published before the handoff, from this pump's offset, so nothing between the last page and
+    /// the acquire is skipped.
+    ///
+    /// Event-driven: the reader sleeps in `poll` on the master, the handoff's stop channel and the
+    /// session's close, with a timeout only while a checkpoint is pending, so an idle session costs
+    /// no wakeup. A keeper that took the PTY back is noticed at the next readiness, before any read.
+    fn read_direct(
+        &mut self,
+        mut pty: ferryx_ptykeeper::handoff::DirectPty,
+        handoff: &PtyHandoff,
+        wake_rx: &std::sync::mpsc::Receiver<()>,
+        closed: &std::os::unix::net::UnixStream,
+    ) -> DirectEnd {
+        use ferryx_ptykeeper::handoff::DirectRead;
+        use std::os::fd::AsRawFd;
+        while self.offset < pty.head() {
+            let event = match pty.log().read(self.offset, DIRECT_CATCH_UP_BYTES) {
+                Ok(page) if page.data.is_empty() => break,
+                Ok(page) => AttachedEvent::Output {
+                    sequence_offset: self.offset,
+                    data: page.data,
+                },
+                Err(gap) => AttachedEvent::Gap {
+                    requested_after_sequence: self.offset,
+                    available_from_sequence: gap.resumed_at_offset,
+                },
+            };
+            if self.apply(event).is_none() {
+                handoff.release(pty, false);
+                return DirectEnd::Closed;
+            }
+        }
+        let stops: Vec<std::os::fd::RawFd> = handoff.stop_fd().into_iter().chain([closed.as_raw_fd()]).collect();
+        loop {
+            let (fenced, end) = match pty.read_once(&stops, self.checkpoint_wait()) {
+                Ok(DirectRead::Data { offset, bytes }) => {
+                    if self.apply(AttachedEvent::Output { sequence_offset: offset, data: bytes }).is_none() {
+                        (false, DirectEnd::Closed)
+                    } else {
+                        continue;
+                    }
+                }
+                // The checkpoint timer, or a signal: nothing else ends a wait without readiness.
+                Ok(DirectRead::Idle) => {
+                    self.checkpoint_on_interval();
+                    continue;
+                }
+                // The session's close and the handoff's stop share the stop set; a dropped nudge
+                // tells them apart, because it goes with the close.
+                Ok(DirectRead::Stopped) => {
+                    let closed = loop {
+                        match wake_rx.try_recv() {
+                            Ok(()) => continue,
+                            Err(std::sync::mpsc::TryRecvError::Empty) => break false,
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => break true,
+                        }
+                    };
+                    (false, if closed { DirectEnd::Closed } else { DirectEnd::Paged })
+                }
+                Ok(DirectRead::Eof) => (false, DirectEnd::Paged),
+                Ok(DirectRead::Fenced) => (true, DirectEnd::Paged),
+                Err(error) => {
+                    tracing::warn!(session_id = %self.session_id, %error, "direct PTY read failed; paging the keeper instead");
+                    (false, DirectEnd::Paged)
+                }
+            };
+            handoff.release(pty, fenced);
+            return end;
+        }
+    }
+
+    /// One fenced `REPLAY` page. `None` ends the pump; otherwise whether bytes were forwarded and
+    /// whether the keeper holds more.
+    fn poll_once(&mut self, consecutive_failures: &mut u32) -> Option<(bool, bool)> {
+        match self.host.replay_page(&self.session_id, self.epoch, self.offset) {
+            Ok(reply) => {
+                *consecutive_failures = 0;
+                // `more` says the keeper still holds bytes past this page, so a page that arrives
+                // with a backlog is drained at once instead of waiting, and the idle backoff only
+                // applies to a genuinely quiet session.
+                let backlog = reply.more;
+                let mut forwarded = false;
+                for event in replay_events(reply) {
+                    forwarded |= self.apply(event)?;
+                }
+                Some((forwarded, backlog))
+            }
+            // The keeper has no such session any more: its child exited, or a successor retired
+            // it. Nothing this pump can poll will change that, so it ends and drops the receiver,
+            // which is how the session's output stream closes.
+            Err(error) if keeper_reports_session_gone(&error) => {
+                tracing::info!(
+                    session_id = %self.session_id,
+                    %error,
+                    "keeper no longer holds this session; ending its pump"
+                );
+                None
+            }
+            // A dropped pooled connection says nothing about the session: the next poll
+            // reconnects, so the pump waits and tries again rather than ending a live session's
+            // reader over one socket.
+            Err(error) if error.is_transient() => {
+                *consecutive_failures += 1;
+                tracing::warn!(
+                    session_id = %self.session_id,
+                    %error,
+                    consecutive_failures = *consecutive_failures,
+                    "keeper replay poll failed; retrying on a fresh connection"
+                );
+                (*consecutive_failures < KEEPER_POLL_FAILURES_BEFORE_END).then_some((false, false))
+            }
+            // A fenced epoch, a session the keeper no longer holds or a protocol this client
+            // cannot read is not a condition a retry improves. Ending here is what keeps a
+            // superseded daemon from polling a session a successor owns.
+            Err(error) => {
+                tracing::warn!(
+                    session_id = %self.session_id,
+                    %error,
+                    "keeper replay poll ended this session's pump"
+                );
+                None
+            }
+        }
+    }
+
+    /// Applies one event. `None` when the receiver is gone (the pump's reason to end), otherwise
+    /// whether bytes were forwarded.
+    fn apply(&mut self, event: AttachedEvent) -> Option<bool> {
+        match event {
+            AttachedEvent::Gap {
+                available_from_sequence,
+                ..
+            } => {
+                // The reset is signalled *before* any post-gap byte can be forwarded: the Output arm
+                // below is the only thing that queues bytes, and after a gap it only lets through
+                // bytes at or after `floor`, so the sink always runs first. That is the ordering
+                // plan rev5 requires: reset the parser, then consume.
+                self.offset = available_from_sequence;
+                self.floor = Some(available_from_sequence);
+                // Queued on the reader's own channel, so it lands between exactly the bytes
+                // forwarded before the keeper dropped them and the bytes after. The receiver
+                // forgets its log position at the seam, so no checkpoint names one until the next
+                // bytes arrive with theirs.
+                if !self.sink.blocking_gap() {
+                    return None;
+                }
+                if let Some(status) = self.statuses.lock().get_mut(&self.session_id) {
+                    status.parser_reset_required = true;
+                    status.sequence_offset = self.offset;
+                }
+                Some(false)
+            }
+            AttachedEvent::Output {
+                sequence_offset,
+                data,
+            } => {
+                if let Some(reachable) = self.floor {
+                    if sequence_offset < reachable {
+                        return Some(false);
+                    }
+                    self.floor = None;
+                    if let Some(status) = self.statuses.lock().get_mut(&self.session_id) {
+                        status.parser_reset_required = false;
+                    }
+                }
+                self.offset = sequence_offset.saturating_add(data.len() as u64);
+                if let Some(status) = self.statuses.lock().get_mut(&self.session_id) {
+                    status.sequence_offset = self.offset;
+                }
+                let produced = data.len() as u64;
+                self.checkpoint_armed = true;
+                // A dropped receiver means nobody will read this session again.
+                if !self.sink.blocking_bytes(sequence_offset, data) {
+                    return None;
+                }
+                if self
+                    .ownership
+                    .checkpoint_due(&self.session_id, produced, Instant::now())
+                {
+                    self.checkpoint();
+                }
+                Some(true)
+            }
+        }
+    }
+
+    fn checkpoint_on_interval(&mut self) {
+        if self
+            .ownership
+            .checkpoint_interval_elapsed(&self.session_id, Instant::now())
+        {
+            self.checkpoint();
+        }
+    }
+
+    /// How long a direct reader may sleep before the wall-clock cadence needs it; `None` (no
+    /// timeout) when nothing is pending.
+    fn checkpoint_wait(&self) -> Option<Duration> {
+        if !self.checkpoint_armed {
+            return None;
+        }
+        let now = Instant::now();
+        self.ownership
+            .checkpoint_interval_deadline(&self.session_id, now)
+            .map(|deadline| deadline.saturating_duration_since(now))
+    }
+
+    /// One attempt. It leaves the cadence armed only when another attempt can still change
+    /// something without new output: a failure the backoff retries, or a commit that advanced but
+    /// did not reach what this pump delivered (the state lagged). A postponement, which nothing but
+    /// new output can change, disarms it.
+    fn checkpoint(&mut self) {
+        let failures = self.ownership.checkpoint_failures(&self.session_id);
+        let committed = self.ownership.committed_offset(&self.session_id);
+        run_checkpoint(
+            &self.ownership,
+            &self.checkpoints,
+            &self.host,
+            &self.session_id,
+            self.epoch,
+            self.offset,
+        );
+        let failures_now = self.ownership.checkpoint_failures(&self.session_id);
+        let committed_now = self.ownership.committed_offset(&self.session_id);
+        let retry = failures_now > failures && failures_now < CHECKPOINT_FAILURES_BEFORE_QUIET;
+        let lagged = committed_now > committed && committed_now < self.offset;
+        self.checkpoint_armed = retry || lagged;
+    }
+}
 
 /// How long a pump waits for new output while the session is active.
 ///
@@ -2061,10 +2572,10 @@ impl KeeperRuntime {
         host: KeeperSessionHost,
         ownership: Arc<KeeperOwnership>,
     ) -> Self {
+        let handoff = Arc::new(PtyHandoff::new(host.runtime_dir()));
         Self {
             host,
             ownership,
-            gap_sink: Arc::new(|_| {}),
             restore: Arc::new(|_, _| Ok(())),
             ring_capacity_bytes: None,
             checkpoints: Arc::new(parking_lot::RwLock::new(None)),
@@ -2073,12 +2584,19 @@ impl KeeperRuntime {
             wakes: Arc::new(parking_lot::Mutex::new(BTreeMap::new())),
             hub_published: Arc::new(|_| None),
             vault_revoker: Arc::new(|_| true),
+            handoff,
         }
     }
 
-    /// Installs the hook called when the keeper dropped output, so the session's parser is reset.
-    pub fn set_gap_sink(&mut self, sink: Arc<dyn Fn(&str) + Send + Sync>) {
-        self.gap_sink = sink;
+    /// Gives every directly read PTY back to the keeper and stops new acquires, so a successor can
+    /// take them over (handover, before commit). `false` when a reader did not stop in time.
+    pub fn release_direct_readers(&self) -> bool {
+        self.handoff.release_all()
+    }
+
+    /// Lets pumps acquire their PTYs again (a handover that did not commit).
+    pub fn resume_direct_readers(&self) {
+        self.handoff.resume();
     }
 
     /// Declares how many trailing bytes a recovery may read: the capacity of the hub it feeds.
@@ -2091,11 +2609,8 @@ impl KeeperRuntime {
         self.restore = restore;
     }
 
-    /// Installs the reader of the receiver's cumulative published-byte counter for a session.
-    ///
-    /// This is what lets a checkpoint name the offset its own serialized state covers instead of
-    /// the pump's byte count. Without it the pump cannot know where the hub has got to, and a
-    /// checkpoint would have to be skipped rather than committed against a guessed offset.
+    /// Installs the reader of the receiver's published-byte counter for a session (see
+    /// `hub_published`).
     pub fn set_hub_published(&mut self, read: HubPublishedReader) {
         self.hub_published = read;
     }
@@ -2245,25 +2760,23 @@ impl KeeperRuntime {
         self.statuses.lock().keys().cloned().collect()
     }
 
-    /// Spawns a keeper-owned session and starts its output pump. The returned receiver is the same
-    /// shape a direct-owned session produces, so the caller's output registration is unchanged.
+    /// Spawns a keeper-owned session and starts its output pump. The receiver carries the same
+    /// [`KeeperOutput`] items as a reattached session's, so every byte reaches the hub with its log
+    /// offset and every seam in band.
     pub fn spawn(
         &self,
         spec: &KeeperSpawnSpec,
-    ) -> Result<(OwnershipRecord, tokio::sync::mpsc::Receiver<Vec<u8>>), KeeperSessionError> {
+    ) -> Result<(OwnershipRecord, tokio::sync::mpsc::Receiver<KeeperOutput>), KeeperSessionError> {
         let record = self
             .host
             .spawn(self.ownership.store(), spec, self.ownership.next_epoch())?;
-        // A spawn starts at offset 0 of a brand-new session, so its recovery can never report a
-        // gap. The byte-only sink is therefore lossless here, and it keeps the caller's receiver
-        // the same `Vec<u8>` shape a direct PTY produces.
-        let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(KEEPER_OUTPUT_CAPACITY);
+        let (tx, rx) = tokio::sync::mpsc::channel::<KeeperOutput>(KEEPER_OUTPUT_CAPACITY);
         let (_, status) = self.start_pump(
             &record.session_id,
             record.checkpoint_offset,
             record.pid,
             record.process_start_time,
-            PumpSink::Bytes(tx),
+            PumpSink(tx),
         )?;
         self.statuses.lock().insert(record.session_id.clone(), status);
         Ok((record, rx))
@@ -2317,7 +2830,7 @@ impl KeeperRuntime {
             });
         }
         // A recovery can report a gap, and that gap must reach the reader *between* the bytes it
-        // separates. A typed sink is what makes that ordering structural rather than a race
+        // separates. One ordered channel is what makes that ordering structural rather than a race
         // between the pump thread and the task draining this channel.
         let (tx, rx) = tokio::sync::mpsc::channel::<KeeperOutput>(KEEPER_OUTPUT_CAPACITY);
         let (recovered, status) = self.start_pump(
@@ -2325,7 +2838,7 @@ impl KeeperRuntime {
             self.resume_offset(session_id, stored.checkpoint_offset),
             stored.pid,
             stored.process_start_time,
-            PumpSink::Typed(tx),
+            PumpSink(tx),
         )?;
         self.statuses.lock().insert(session_id.to_string(), status);
         Ok((recovered, rx))
@@ -2340,6 +2853,20 @@ impl KeeperRuntime {
         data: &[u8],
     ) -> Result<(), KeeperSessionError> {
         let epoch = self.current_epoch(session_id)?;
+        // While this daemon holds the PTY its input goes straight to the master: the keeper is not
+        // woken per keystroke. A fenced writer falls back to the keeper, which fences the epoch.
+        if let Some(input) = self.handoff.input(session_id) {
+            match input.write_all(data, DIRECT_INPUT_BUDGET) {
+                Ok(()) => {
+                    self.wake(session_id);
+                    return Ok(());
+                }
+                Err(ferryx_ptykeeper::handoff::DirectInputError::Fenced) => {}
+                Err(ferryx_ptykeeper::handoff::DirectInputError::Io(error)) => {
+                    return Err(KeeperSessionError::Keeper(KeeperClientError::Io(error)));
+                }
+            }
+        }
         let accepted = self.host.write_input(session_id, epoch, data)?;
         demand_full_write(session_id, data.len(), accepted)?;
         self.wake(session_id);
@@ -2367,7 +2894,7 @@ impl KeeperRuntime {
     /// already awake and will read the bytes this nudge was about.
     fn wake(&self, session_id: &str) {
         if let Some(wake) = self.wakes.lock().get(session_id) {
-            let _ = wake.try_send(());
+            let _ = wake.nudge.try_send(());
         }
     }
 
@@ -2483,6 +3010,8 @@ impl KeeperRuntime {
         sink: PumpSink,
     ) -> Result<(RecoveredSession, KeeperSessionStatus), KeeperSessionError> {
         let (wake_tx, wake_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (closed_tx, closed_rx) = std::os::unix::net::UnixStream::pair()
+            .map_err(|error| KeeperSessionError::Incompatible(format!("no close channel for {session_id}: {error}")))?;
         // Everything the reader must see, in the order it must see it, is queued *before* any
         // runtime entry exists. A failure here therefore needs no unwind: nothing was registered.
         //
@@ -2494,40 +3023,34 @@ impl KeeperRuntime {
             (self.restore)(session_id, bytes).map_err(KeeperSessionError::Incompatible)?;
         }
         // The seam is the first item on the same channel as the bytes it precedes, so the consumer
-        // cannot observe a post-gap byte before the reset. A byte-only sink (a spawn, which never
-        // has a gap) cannot carry it and falls back to the runtime's hook.
-        if recovered.requires_parser_reset() && !sink.try_gap() {
-            (self.gap_sink)(session_id);
-        }
+        // cannot observe a post-gap byte before the reset.
+        //
         // `try_send`, not `blocking_send`: this runs on the spawn caller's thread, which is a Tokio
         // worker, where blocking on a channel panics. The channel is empty and sized for far more
         // than one chunk, so the only failure that can happen here is a dropped receiver.
+        if recovered.requires_parser_reset() && !sink.try_gap() {
+            return Err(KeeperSessionError::Incompatible(format!(
+                "the recovery seam of {session_id} could not be queued for its reader"
+            )));
+        }
+        let delivered = recovered.sequence_offset;
         let replayed_len = recovered.replayed.len() as u64;
-        if !recovered.replayed.is_empty() && !sink.try_bytes(recovered.replayed.clone()) {
+        // The replay is the log suffix ending at `delivered`, so it starts at this log offset.
+        let keeper_base = delivered.saturating_sub(replayed_len);
+        if !recovered.replayed.is_empty() && !sink.try_bytes(keeper_base, recovered.replayed.clone()) {
             return Err(KeeperSessionError::Incompatible(format!(
                 "the recovered tail of {session_id} could not be queued for its reader"
             )));
         }
         self.pump_epochs.lock().insert(session_id.to_string(), epoch);
-        self.wakes.lock().insert(session_id.to_string(), wake_tx);
-        let gap_sink = Arc::clone(&self.gap_sink);
-        let sink = sink.into_owned();
-        let ownership = Arc::clone(&self.ownership);
-        let checkpoints = Arc::clone(&self.checkpoints);
-        let statuses = Arc::clone(&self.statuses);
-        let host = self.host.sharing_pool();
-        let pump_session = session_id.to_string();
+        self.wakes.lock().insert(
+            session_id.to_string(),
+            PumpWake {
+                nudge: wake_tx,
+                _closed: closed_tx,
+            },
+        );
         let gap = recovered.replay_gap;
-        let delivered = recovered.sequence_offset;
-        // The hub's published-byte counter and the keeper's output offset are two axes over the
-        // same byte stream. The bias between them is measured here, from the counts as they stand
-        // before any of this pump's bytes reach the hub: the hub has published `hub_base` bytes and
-        // the first byte it will apply next is the one the keeper numbered `delivered -
-        // replayed_len`, because the queued replay is exactly `replayed_len` bytes long. From there
-        // `hub_expected` advances by the length of every chunk this pump forwards, which keeps the
-        // mapping exact even while chunks are still in flight.
-        let hub_base = (self.hub_published)(session_id).unwrap_or(0);
-        let keeper_base = delivered.saturating_sub(replayed_len);
         // What the keeper already holds a checkpoint at, when that is knowable: the retained suffix
         // begins exactly where the committed state ends, so `delivered - replayed_len` is that
         // offset whenever a checkpoint exists and no gap truncated the suffix. Seeding the cadence
@@ -2538,192 +3061,31 @@ impl KeeperRuntime {
             self.ownership
                 .checkpoint_anchor(session_id, keeper_base, Instant::now());
         }
-        // `mut` because a gap re-measures it: the bias has to absorb the jump the keeper's log made.
-        let mut bias = KeeperOffsetBias::new(hub_base, keeper_base);
+        let pump = KeeperPump {
+            session_id: session_id.to_string(),
+            epoch,
+            sink,
+            ownership: Arc::clone(&self.ownership),
+            checkpoints: Arc::clone(&self.checkpoints),
+            statuses: Arc::clone(&self.statuses),
+            host: self.host.sharing_pool(),
+            // The offset a gap named: bytes below it are the ones the keeper dropped, so the reader
+            // resumes at it instead of waiting for a reattach that may never come.
+            floor: gap.map(|gap| gap.available_from_sequence),
+            offset: delivered,
+            // Whatever was recovered may postdate the keeper's checkpoint: one interval attempt.
+            checkpoint_armed: true,
+        };
+        let handoff = Arc::clone(&self.handoff);
         std::thread::Builder::new()
             .name(format!("ferryx-keeper-replay-{session_id}"))
             .spawn(move || {
-                // The offset a gap named: bytes at or below it are the ones the keeper dropped, so
-                // the reader resumes at it instead of waiting for a reattach that may never come.
-                let mut floor: Option<u64> = gap.map(|gap| gap.available_from_sequence);
-                let mut offset = delivered;
-                let mut hub_expected = hub_base;
-                // Start responsive: a session that just spawned usually has a prompt to deliver.
-                let mut wait = KEEPER_POLL_BUSY;
-                // A pooled connection that fails once is replaced by the next poll. A run of them
-                // means the keeper itself is gone or refusing this daemon, which is the same seam
-                // the old permanent tap's close named: the pump ends instead of polling a dead
-                // socket for the life of the process.
-                let mut consecutive_failures = 0u32;
-                'pump: loop {
-                    let mut backlog = false;
-                    let mut forwarded = false;
-                    match host.replay_page(&pump_session, epoch, offset) {
-                        Ok(reply) => {
-                            consecutive_failures = 0;
-                            // `more` says the keeper still holds bytes past this page, so a page that
-                            // arrives with a backlog is drained at once instead of waiting, and the
-                            // idle backoff only applies to a genuinely quiet session.
-                            backlog = reply.more;
-                            for event in replay_events(reply) {
-                                match event {
-                                    AttachedEvent::Gap {
-                                        available_from_sequence,
-                                        ..
-                                    } => {
-                                        // The reset is signalled *before* any post-gap byte can be
-                                        // forwarded: the Output arm below is the only thing that
-                                        // queues bytes, and a gapped page only lets through bytes at
-                                        // or after `floor`, so the sink always runs first. That is
-                                        // the ordering plan rev5 requires: reset the parser, then
-                                        // consume.
-                                        offset = available_from_sequence;
-                                        floor = Some(available_from_sequence);
-                                        // The keeper jumped its offset over the bytes it dropped
-                                        // while the hub never published them. The bias has to absorb
-                                        // that jump, or every later checkpoint would name an offset
-                                        // the serialized state does not cover.
-                                        bias = KeeperOffsetBias::new(
-                                            hub_expected,
-                                            available_from_sequence,
-                                        );
-                                        // Queued on the reader's own channel, so it lands between
-                                        // exactly the bytes forwarded before the keeper dropped
-                                        // them and the bytes after. A byte-only receiver cannot
-                                        // express it and keeps the runtime hook.
-                                        if !sink.blocking_gap() {
-                                            gap_sink(&pump_session);
-                                        }
-                                        if let Some(status) =
-                                            statuses.lock().get_mut(&pump_session)
-                                        {
-                                            status.parser_reset_required = true;
-                                            status.sequence_offset = offset;
-                                        }
-                                    }
-                                    AttachedEvent::Output {
-                                        sequence_offset,
-                                        data,
-                                    } => {
-                                        if let Some(reachable) = floor {
-                                            if sequence_offset < reachable {
-                                                continue;
-                                            }
-                                            floor = None;
-                                            if let Some(status) =
-                                                statuses.lock().get_mut(&pump_session)
-                                            {
-                                                status.parser_reset_required = false;
-                                            }
-                                        }
-                                        offset = sequence_offset
-                                            .saturating_add(data.len() as u64);
-                                        if let Some(status) =
-                                            statuses.lock().get_mut(&pump_session)
-                                        {
-                                            status.sequence_offset = offset;
-                                        }
-                                        let produced = data.len() as u64;
-                                        hub_expected = hub_expected.saturating_add(produced);
-                                        // A dropped receiver means nobody will read this session
-                                        // again, which is this pump's reason to end.
-                                        if !sink.blocking_bytes(data) {
-                                            break 'pump;
-                                        }
-                                        forwarded = true;
-                                        if !ownership.checkpoint_due(
-                                            &pump_session,
-                                            produced,
-                                            Instant::now(),
-                                        ) {
-                                            continue;
-                                        }
-                                        run_checkpoint(
-                                            &ownership,
-                                            &checkpoints,
-                                            &host,
-                                            &pump_session,
-                                            epoch,
-                                            offset,
-                                            bias,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        // The keeper has no such session any more: its child exited, or a successor
-                        // retired it. Nothing this pump can poll will change that, so it ends and
-                        // drops the receiver, which is how the session's output stream closes.
-                        Err(error) if keeper_reports_session_gone(&error) => {
-                            tracing::info!(
-                                session_id = %pump_session,
-                                %error,
-                                "keeper no longer holds this session; ending its pump"
-                            );
-                            break 'pump;
-                        }
-                        // A dropped pooled connection says nothing about the session: the next poll
-                        // reconnects, so the pump waits and tries again rather than ending a live
-                        // session's reader over one socket.
-                        Err(error) if error.is_transient() => {
-                            consecutive_failures += 1;
-                            tracing::warn!(
-                                session_id = %pump_session,
-                                %error,
-                                consecutive_failures,
-                                "keeper replay poll failed; retrying on a fresh connection"
-                            );
-                            if consecutive_failures >= KEEPER_POLL_FAILURES_BEFORE_END {
-                                break 'pump;
-                            }
-                        }
-                        // A fenced epoch, a session the keeper no longer holds or a protocol this
-                        // client cannot read is not a condition a retry improves. Ending here is
-                        // what keeps a superseded daemon from polling a session a successor owns.
-                        Err(error) => {
-                            tracing::warn!(
-                                session_id = %pump_session,
-                                %error,
-                                "keeper replay poll ended this session's pump"
-                            );
-                            break 'pump;
-                        }
-                    }
-                    // The wall-clock half of the cadence is evaluated on every turn, busy or not:
-                    // a session that produced output and then went quiet still checkpoints on time.
-                    if ownership.checkpoint_interval_elapsed(&pump_session, Instant::now()) {
-                        run_checkpoint(
-                            &ownership,
-                            &checkpoints,
-                            &host,
-                            &pump_session,
-                            epoch,
-                            offset,
-                            bias,
-                        );
-                    }
-                    wait = if forwarded {
-                        KEEPER_POLL_BUSY
-                    } else {
-                        (wait * 2).min(KEEPER_POLL_IDLE_MAX)
-                    };
-                    // Only a page that actually moved bytes skips the wait. A `more` with nothing
-                    // forwarded is not progress, and continuing on it would spin this pump without
-                    // advancing the cursor the keeper is paging from.
-                    if backlog && forwarded {
-                        continue;
-                    }
-                    match wake_rx.recv_timeout(wait) {
-                        Ok(()) | Err(RecvTimeoutError::Timeout) => {}
-                        // The runtime dropped this session's nudge, which happens exactly when the
-                        // session was closed: nothing left to pump.
-                        Err(RecvTimeoutError::Disconnected) => break 'pump,
-                    }
-                }
+                let mut pump = pump;
+                pump.run(&wake_rx, &closed_rx, &handoff);
                 // This pump is the only publisher for the session, so its end is the seam where the
                 // cadence state can no longer advance: dropping it keeps a later attach from
                 // inheriting a stale backoff or a committed offset belonging to a dead pump.
-                ownership.forget(&pump_session);
+                pump.ownership.forget(&pump.session_id);
             })
             .map_err(|error| KeeperSessionError::Incompatible(error.to_string()))?;
         Ok((
@@ -3235,7 +3597,7 @@ mod tests {
         };
 
         let error = runtime
-            .begin_pump("refused", 7, recovered, 4242, None, PumpSink::Typed(tx))
+            .begin_pump("refused", 7, recovered, 4242, None, PumpSink(tx))
             .expect_err("a checkpoint the hook cannot apply must fail the pump");
         assert!(
             matches!(error, KeeperSessionError::Incompatible(ref detail)
@@ -3659,6 +4021,34 @@ mod tests {
         assert!(clock.interval_elapsed(at(start, 60)));
     }
 
+    /// A direct reader sleeps exactly until the wall-clock half comes due, so the deadline must be
+    /// the first instant `interval_elapsed` holds, a retry backoff included.
+    #[test]
+    fn the_interval_deadline_is_the_first_instant_the_interval_has_elapsed() {
+        let start = Instant::now();
+        let cadence = CheckpointCadence::default();
+        let mut clock = CheckpointClock::new(cadence, start);
+        let due = clock.interval_deadline().expect("a finite cadence comes due");
+        assert_eq!(due, at(start, 60));
+        assert!(!clock.interval_elapsed(due - Duration::from_millis(1)));
+        assert!(clock.interval_elapsed(due));
+        for _ in 0..CHECKPOINT_FAILURES_BEFORE_QUIET {
+            clock.skipped(start, true);
+        }
+        let backoff_end = clock.interval_deadline().expect("a backoff ends");
+        assert_eq!(backoff_end, start + checkpoint_retry_delay(CHECKPOINT_FAILURES_BEFORE_QUIET, cadence));
+        assert!(!clock.interval_elapsed(backoff_end - Duration::from_millis(1)));
+        assert!(clock.interval_elapsed(backoff_end));
+        let never = CheckpointClock::new(
+            CheckpointCadence {
+                max_interval: Duration::MAX,
+                ..cadence
+            },
+            start,
+        );
+        assert_eq!(never.interval_deadline(), None);
+    }
+
     #[test]
     fn an_anchor_seeds_the_committed_offset_so_the_first_commit_is_not_stale() {
         let start = Instant::now();
@@ -3690,23 +4080,6 @@ mod tests {
         assert_eq!(ownership.committed_offset("s"), 120, "a behind refusal is not a commit");
         finish_checkpoint(&ownership, "s", 140, now, refusal(None));
         assert_eq!(ownership.committed_offset("s"), 120, "a missing wire offset is not proof");
-    }
-
-    #[test]
-    fn the_hub_counter_maps_to_the_keeper_offset_through_its_bias() {
-        // The hub had published 100 bytes when the pump started, and its next byte is keeper byte
-        // 40_000: the two axes differ by a constant that the bias must preserve.
-        let bias = KeeperOffsetBias::new(100, 40_000);
-        assert_eq!(bias.apply(100), 40_000);
-        assert_eq!(bias.apply(150), 40_050);
-        assert_eq!(bias.apply(1000), 40_900);
-        // A hub that went backwards cannot name an offset below the base: that would commit state
-        // covering bytes this pump never delivered.
-        assert_eq!(bias.apply(0), 40_000);
-        assert_eq!(bias.apply(99), 40_000);
-        // No overflow at the top of the range.
-        let edge = KeeperOffsetBias::new(0, u64::MAX - 1);
-        assert_eq!(edge.apply(10), u64::MAX);
     }
 
     #[test]
@@ -3829,27 +4202,18 @@ mod tests {
     }
 
     #[test]
-    fn a_byte_only_sink_cannot_carry_a_gap_and_a_typed_one_keeps_it_in_band() {
-        // A spawn starts at offset 0 and can never report a gap, so it keeps the `Vec<u8>` shape a
-        // direct PTY produces. Asking it to carry a seam must be an explicit `false`, never a
-        // silently dropped item.
-        let (bytes_tx, mut bytes_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
-        let byte_sink = PumpSink::Bytes(bytes_tx);
-        assert!(!byte_sink.try_gap());
-        assert!(byte_sink.try_bytes(vec![1, 2, 3]));
-        drop(byte_sink);
-        assert_eq!(bytes_rx.try_recv().expect("the bytes were queued"), vec![1, 2, 3]);
-
-        // A recovery can report one, and the seam must sit between the bytes it separates.
-        let (typed_tx, mut typed_rx) = tokio::sync::mpsc::channel::<KeeperOutput>(4);
-        let typed_sink = PumpSink::Typed(typed_tx);
-        assert!(typed_sink.try_bytes(vec![7]));
-        assert!(typed_sink.try_gap());
-        assert!(typed_sink.try_bytes(vec![9]));
-        drop(typed_sink);
-        assert_eq!(typed_rx.try_recv().expect("first bytes"), KeeperOutput::Bytes(vec![7]));
-        assert_eq!(typed_rx.try_recv().expect("the seam, in order"), KeeperOutput::Gap);
-        assert_eq!(typed_rx.try_recv().expect("post-gap bytes"), KeeperOutput::Bytes(vec![9]));
+    fn the_sink_keeps_the_seam_in_band_and_each_chunk_with_its_log_offset() {
+        // The seam must sit between the bytes it separates, and every chunk carries the absolute
+        // log offset its first byte has, which is what the hub records for a checkpoint.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<KeeperOutput>(4);
+        let sink = PumpSink(tx);
+        assert!(sink.try_bytes(40, vec![7]));
+        assert!(sink.try_gap());
+        assert!(sink.try_bytes(90, vec![9]));
+        drop(sink);
+        assert_eq!(rx.try_recv().expect("first bytes"), KeeperOutput::Bytes { offset: 40, data: vec![7] });
+        assert_eq!(rx.try_recv().expect("the seam, in order"), KeeperOutput::Gap);
+        assert_eq!(rx.try_recv().expect("post-gap bytes"), KeeperOutput::Bytes { offset: 90, data: vec![9] });
     }
 
     #[test]
@@ -3857,10 +4221,10 @@ mod tests {
         // The pump treats `false` as "this session's reader is gone, end the pump". A closed channel
         // must produce that answer for both item kinds.
         let (typed_tx, typed_rx) = tokio::sync::mpsc::channel::<KeeperOutput>(1);
-        let typed_sink = PumpSink::Typed(typed_tx);
+        let typed_sink = PumpSink(typed_tx);
         drop(typed_rx);
         assert!(!typed_sink.try_gap());
-        assert!(!typed_sink.try_bytes(vec![1]));
+        assert!(!typed_sink.try_bytes(0, vec![1]));
     }
 
     #[test]
@@ -3956,5 +4320,253 @@ mod tests {
             "a successful save leaves no staging file behind: {leftovers:?}"
         );
         assert!(store.load().is_ok(), "the published table is readable");
+    }
+}
+
+#[cfg(test)]
+mod direct_read_tests {
+    use super::*;
+    use ferryx_ptykeeper::handoff::HandoffClient;
+
+    const WAIT: Duration = Duration::from_secs(60);
+
+    /// A real keeper server in this process, on its own socket in `dir`.
+    fn start_keeper(dir: &Path) {
+        let uid = unsafe { libc::getuid() };
+        let endpoint = ferryx_ptykeeper::endpoint::Endpoint::new(dir, uid).expect("endpoint");
+        let listener = endpoint.bind().expect("bind the keeper socket");
+        let keeper = Arc::new(ferryx_ptykeeper::keeper::Keeper::with_default_budget("direct-read-test"));
+        let state = Arc::new(ferryx_ptykeeper::server::ServerState::new(keeper, uid));
+        std::thread::spawn(move || ferryx_ptykeeper::server::serve(listener, state, endpoint));
+    }
+
+    /// Appends one received item to `seen`. A spawned session starts at log offset 0 and has no
+    /// gap here, so every chunk must start exactly at the log offset the bytes before it end at.
+    fn take(item: KeeperOutput, seen: &mut Vec<u8>) {
+        match item {
+            KeeperOutput::Bytes { offset, data } => {
+                assert_eq!(offset, seen.len() as u64, "a chunk carries the log offset of its first byte");
+                seen.extend(data);
+            }
+            KeeperOutput::Gap => panic!("no gap was expected"),
+        }
+    }
+
+    fn await_bytes(rx: &mut tokio::sync::mpsc::Receiver<KeeperOutput>, seen: &mut Vec<u8>, needle: &[u8]) {
+        let deadline = Instant::now() + WAIT;
+        while !seen.windows(needle.len()).any(|window| window == needle) {
+            assert!(Instant::now() < deadline, "{:?} never reached the receiver", String::from_utf8_lossy(needle));
+            match rx.try_recv() {
+                Ok(item) => take(item, seen),
+                Err(_) => std::thread::yield_now(),
+            }
+        }
+    }
+
+    fn await_direct_readers(runtime: &KeeperRuntime, count: usize) {
+        let deadline = Instant::now() + WAIT;
+        while *runtime.handoff.active.lock() != count {
+            assert!(Instant::now() < deadline, "the pump never held {count} PTY(s)");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn a_keeper_session_is_read_directly_and_given_back_for_a_handover() {
+        let dir = tempfile::tempdir().expect("runtime dir");
+        start_keeper(dir.path());
+        let ownership = Arc::new(KeeperOwnership::new(
+            OwnershipStore::in_runtime_dir(dir.path()),
+            CheckpointCadence::default(),
+        ));
+        let runtime = KeeperRuntime::new(KeeperSessionHost::new(dir.path()), ownership);
+        let spec = KeeperSpawnSpec {
+            session_id: "direct-1".into(),
+            argv: vec!["/bin/sh".into(), "-c".into(), "printf READY; exec cat".into()],
+            env: Vec::new(),
+            cwd: None,
+            cols: 80,
+            rows: 24,
+            request_id: "direct-1-spawn".into(),
+        };
+        let (_record, mut rx) = runtime.spawn(&spec).expect("spawn");
+        let mut seen = Vec::new();
+        await_bytes(&mut rx, &mut seen, b"READY");
+        await_direct_readers(&runtime, 1);
+        runtime.write_input("direct-1", b"hello\n").expect("write");
+        await_bytes(&mut rx, &mut seen, b"hello");
+
+        // Handover: the PTY goes back, and a successor (here a rival connection) can take it.
+        assert!(runtime.release_direct_readers(), "every direct reader stopped");
+        assert_eq!(*runtime.handoff.active.lock(), 0);
+        let epoch = runtime.current_epoch("direct-1").expect("epoch");
+        let mut rival = HandoffClient::connect(&KeeperClient::socket_path(dir.path())).expect("connect");
+        let mut taken = rival.acquire("direct-1", epoch).expect("the released PTY can be acquired");
+        taken.stop_writing();
+        assert!(!rival.release("direct-1").expect("release"), "a clean handoff writes no gap");
+        drop(taken);
+
+        // The handover did not commit: the pump pages the keeper, then reads directly again.
+        runtime.resume_direct_readers();
+        runtime.write_input("direct-1", b"again\n").expect("write");
+        await_bytes(&mut rx, &mut seen, b"again");
+        await_direct_readers(&runtime, 1);
+        runtime.write_input("direct-1", b"third\n").expect("write");
+        await_bytes(&mut rx, &mut seen, b"third");
+
+        // Every byte the keeper's log holds reached the receiver once, in order.
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let reply = runtime.host.replay_page("direct-1", epoch, 0).expect("replay");
+            let logged: Vec<u8> = replay_events(reply)
+                .into_iter()
+                .flat_map(|event| match event {
+                    AttachedEvent::Output { data, .. } => data,
+                    AttachedEvent::Gap { .. } => panic!("no gap was expected"),
+                })
+                .collect();
+            while let Ok(item) = rx.try_recv() {
+                take(item, &mut seen);
+            }
+            if logged == seen {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "receiver {:?} != log {:?}",
+                String::from_utf8_lossy(&seen),
+                String::from_utf8_lossy(&logged)
+            );
+            std::thread::yield_now();
+        }
+        runtime.close("direct-1").expect("close");
+    }
+
+    /// F2 M4: an idle direct reader sleeps in `poll` with no timeout, so nothing but an event can
+    /// end its wait. The session's close is one: dropping the runtime's entry for the session (what
+    /// `close` does once the keeper confirmed) wakes it, and it gives the PTY back.
+    #[test]
+    fn an_idle_direct_reader_is_woken_by_its_sessions_close_not_by_a_timer() {
+        let dir = tempfile::tempdir().expect("runtime dir");
+        start_keeper(dir.path());
+        let ownership = Arc::new(KeeperOwnership::new(
+            OwnershipStore::in_runtime_dir(dir.path()),
+            CheckpointCadence::default(),
+        ));
+        let runtime = KeeperRuntime::new(KeeperSessionHost::new(dir.path()), ownership);
+        let spec = KeeperSpawnSpec {
+            session_id: "idle-1".into(),
+            argv: vec!["/bin/sh".into(), "-c".into(), "printf READY; exec cat".into()],
+            env: Vec::new(),
+            cwd: None,
+            cols: 80,
+            rows: 24,
+            request_id: "idle-1-spawn".into(),
+        };
+        let (_record, mut rx) = runtime.spawn(&spec).expect("spawn");
+        let mut seen = Vec::new();
+        await_bytes(&mut rx, &mut seen, b"READY");
+        await_direct_readers(&runtime, 1);
+        runtime.wakes.lock().remove("idle-1");
+        await_direct_readers(&runtime, 0);
+        runtime.close("idle-1").expect("close");
+    }
+
+    /// A stand-in keeper on `dir`'s socket: it grants the first `grants` `ACQUIRE_PTY`s and answers
+    /// every later verb under a request id nobody sent, which is how the late reply to a timed-out
+    /// call reaches the next one. Hands over a duplicate of its end of the connection once the
+    /// daemon connected, so a test can watch for the EOF that makes a real keeper take every PTY on
+    /// it back.
+    fn desyncing_keeper(dir: &Path, grants: usize) -> std::sync::mpsc::Receiver<std::os::unix::net::UnixStream> {
+        use ferryx_ptykeeper::protocol::{self, Frame, Kind};
+        use std::os::fd::{AsRawFd, OwnedFd};
+        let listener = std::os::unix::net::UnixListener::bind(KeeperClient::socket_path(dir)).expect("bind");
+        let (conn_tx, conn_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            conn_tx.send(stream.try_clone().expect("dup")).expect("hand the connection over");
+            let fd = stream.as_raw_fd();
+            let hello = protocol::recv_frame(fd).expect("hello");
+            let capabilities = serde_json::json!({ "capabilities": [ferryx_ptykeeper::CAPABILITY_FD_HANDOFF] });
+            protocol::send_frame(fd, &Frame::new(Kind::HelloAck, hello.request_id, 0, capabilities)).expect("hello ack");
+            let mut held = Vec::new();
+            while let Ok(request) = protocol::recv_frame(fd) {
+                let reply = if request.kind == Kind::AcquirePty && held.len() < grants {
+                    let mut log = ferryx_ptykeeper::bytelog::ByteLog::create(ferryx_ptykeeper::rawlog::MIN_CAPACITY)
+                        .expect("log");
+                    log.raw_mut().release_writer().expect("the daemon claims the writer role");
+                    let shared = log.raw().shm_fd().expect("shared log").try_clone_to_owned().expect("dup log");
+                    let (master, peer) = std::os::unix::net::UnixStream::pair().expect("master stand-in");
+                    let reply = Frame::new(Kind::AcquirePtyAck, request.request_id, request.frame_sequence, serde_json::json!({}))
+                        .with_fds(vec![OwnedFd::from(master), shared]);
+                    held.push((log, peer));
+                    reply
+                } else {
+                    Frame::new(request.kind, "late-reply-to-a-timed-out-call", request.frame_sequence, serde_json::json!({}))
+                };
+                if protocol::send_frame(fd, &reply).is_err() {
+                    break;
+                }
+            }
+        });
+        conn_rx
+    }
+
+    /// Whether the keeper end has seen the daemon close the connection, without consuming input.
+    fn keeper_saw_eof(stream: &std::os::unix::net::UnixStream, wait: Option<Duration>) -> bool {
+        use std::os::fd::AsRawFd;
+        let fd = stream.as_raw_fd();
+        if let Some(wait) = wait {
+            let mut ready = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            assert!(unsafe { libc::poll(&mut ready, 1, wait.as_millis() as i32) } > 0, "the connection never closed");
+        }
+        let mut byte = 0u8;
+        let n = unsafe { libc::recv(fd, (&mut byte as *mut u8).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
+        n == 0
+    }
+
+    fn stop_requested(handoff: &PtyHandoff) -> bool {
+        let mut ready = libc::pollfd { fd: handoff.stop_fd().expect("stop channel"), events: libc::POLLIN, revents: 0 };
+        unsafe { libc::poll(&mut ready, 1, 0) > 0 }
+    }
+
+    /// F2 M1: a broken handoff call must not close the connection while direct readers hold PTYs
+    /// on it, because the keeper takes every PTY on a closed connection back and starts reading them
+    /// itself. The readers are stopped first; the connection closes when the last one gave its PTY
+    /// back.
+    #[test]
+    fn a_desynced_acquire_keeps_the_connection_until_every_held_pty_is_given_back() {
+        let dir = tempfile::tempdir().expect("runtime dir");
+        let keeper = desyncing_keeper(dir.path(), 2);
+        let handoff = PtyHandoff::new(dir.path());
+        let first = handoff.acquire("held-1", 1).expect("first acquire");
+        let keeper = keeper.recv_timeout(WAIT).expect("the handoff connected");
+        let second = handoff.acquire("held-2", 1).expect("second acquire");
+        assert!(handoff.acquire("third", 1).is_none(), "a late reply fails the acquire");
+        assert!(!keeper_saw_eof(&keeper, None), "the connection closed under two live direct readers");
+        assert!(stop_requested(&handoff), "every direct reader is told to give its PTY back");
+        handoff.release(first, false);
+        assert!(!keeper_saw_eof(&keeper, None), "the connection closed under a live direct reader");
+        handoff.release(second, false);
+        assert!(keeper_saw_eof(&keeper, Some(WAIT)));
+        assert!(!stop_requested(&handoff), "readers acquire again, on a fresh connection");
+    }
+
+    /// F2 M1: a `RELEASE_PTY` that failed leaves the stream desynchronised; the next call must not
+    /// be what closes the connection under the readers still holding PTYs on it.
+    #[test]
+    fn a_failed_release_never_lets_a_later_call_close_the_connection_under_live_readers() {
+        let dir = tempfile::tempdir().expect("runtime dir");
+        let keeper = desyncing_keeper(dir.path(), 2);
+        let handoff = PtyHandoff::new(dir.path());
+        let first = handoff.acquire("held-1", 1).expect("first acquire");
+        let keeper = keeper.recv_timeout(WAIT).expect("the handoff connected");
+        let second = handoff.acquire("held-2", 1).expect("second acquire");
+        handoff.release(first, false);
+        assert!(handoff.acquire("third", 1).is_none(), "no acquire on a desynchronised stream");
+        assert!(!keeper_saw_eof(&keeper, None), "the connection closed under a live direct reader");
+        assert!(stop_requested(&handoff), "the remaining reader is told to give its PTY back");
+        handoff.release(second, false);
+        assert!(keeper_saw_eof(&keeper, Some(WAIT)));
     }
 }

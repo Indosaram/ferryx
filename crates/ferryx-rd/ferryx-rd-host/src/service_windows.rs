@@ -10,14 +10,16 @@ use std::time::Duration;
 use windows::core::{BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows::Win32::Security::*;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Environment::*;
-use windows::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId};
+use windows::Win32::System::RemoteDesktop::{
+    ProcessIdToSessionId, WTSGetActiveConsoleSessionId, WTSQueryUserToken,
+};
 use windows::Win32::System::Services::*;
 use windows::Win32::System::StationsAndDesktops::*;
 use windows::Win32::System::Threading::*;
@@ -707,24 +709,19 @@ fn secure_store_directory(path: &Path) {
     apply_store_security(parent);
 }
 
-/// Applies the restrictive descriptor to one path, replacing any ACEs it
-/// inherited from the permissive %ProgramData% default.
-fn apply_store_security(target: &Path) {
-    let sddl = wide(OsStr::new(
-        crate::windows_session::service_store_security_descriptor(),
-    ));
+/// Applies an SDDL DACL string to one path, replacing any inherited ACEs.
+fn apply_sddl_security(target: &Path, sddl_str: &str) -> io::Result<()> {
+    let sddl = wide(OsStr::new(sddl_str));
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
     // SAFETY: the SDDL buffer is NUL-terminated and the descriptor is freed below.
-    let converted = unsafe {
+    unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
             PCWSTR(sddl.as_ptr()),
             SDDL_REVISION_1,
             &mut descriptor,
             None,
         )
-    };
-    if converted.is_err() {
-        return;
+        .map_err(io_error)?;
     }
     let wide_path = wide(target.as_os_str());
     // SAFETY: both the path and descriptor remain valid for the call.
@@ -735,12 +732,26 @@ fn apply_store_security(target: &Path) {
             descriptor,
         )
     };
-    if !applied.as_bool() {
-        tracing::warn!("could not restrict the machine-wide store");
-    }
+    let result = if applied.as_bool() {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    };
     // SAFETY: descriptor came from the conversion above and is freed once.
     unsafe {
         let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+    }
+    result
+}
+
+/// Applies the restrictive descriptor to one path, replacing any ACEs it
+/// inherited from the permissive %ProgramData% default.
+fn apply_store_security(target: &Path) {
+    if let Err(error) = apply_sddl_security(
+        target,
+        crate::windows_session::service_store_security_descriptor(),
+    ) {
+        tracing::warn!(%error, "could not restrict the machine-wide store");
     }
 }
 
@@ -754,7 +765,10 @@ fn record_worker(process_id: u32) {
     let dir = worker_marker_dir();
     secure_store_directory(&dir);
     let _ = std::fs::create_dir_all(&dir);
-    let _ = std::fs::write(dir.join(format!("{process_id}.txt")), "--session-worker");
+    let _ = std::fs::write(
+        dir.join(format!("{process_id}.txt")),
+        crate::windows_session::WORKER_RECORD_COMMAND,
+    );
 }
 
 fn forget_worker(process_id: u32) {
@@ -907,6 +921,7 @@ pub fn spawn_session_worker(session_id: u32, desktop: DesktopKind) -> io::Result
 
 pub fn stop_session_worker(handle: &WorkerHandle) -> io::Result<()> {
     forget_worker(handle.process_id);
+    remove_worker_control(handle.session_id);
     // SAFETY: the process handle is opened with termination access and owned until the call completes.
     unsafe {
         let process = KernelHandle(
@@ -936,4 +951,139 @@ pub fn worker_is_alive(handle: &WorkerHandle) -> bool {
             }
         }
     }
+}
+
+/// Returns the Windows Terminal Services session id of the calling process.
+pub fn current_process_session_id() -> io::Result<u32> {
+    let mut session_id = u32::MAX;
+    // SAFETY: GetCurrentProcessId returns this process's PID and session_id is valid storage.
+    unsafe {
+        ProcessIdToSessionId(GetCurrentProcessId(), &mut session_id).map_err(io_error)?;
+    }
+    Ok(session_id)
+}
+
+/// Resolves the string SID (`S-1-5-21-...`) of the user logged into `session_id`.
+/// Returns `None` on pre-logon screens or when called without `SE_TCB_NAME`.
+fn session_user_sid(session_id: u32) -> Option<String> {
+    // SAFETY: WTSQueryUserToken yields a primary token handle owned by KernelHandle.
+    let token = unsafe {
+        let mut handle = HANDLE::default();
+        if WTSQueryUserToken(session_id, &mut handle).is_err() || handle.is_invalid() {
+            return None;
+        }
+        KernelHandle(handle)
+    };
+    let mut needed = 0u32;
+    // SAFETY: zero-length query writes only the required byte count to `needed`.
+    let _ = unsafe { GetTokenInformation(token.0, TokenUser, None, 0, &mut needed) };
+    if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
+        return None;
+    }
+    let word_len = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+    let mut buf = vec![0usize; word_len];
+    let byte_len = (buf.len() * std::mem::size_of::<usize>()) as u32;
+    // SAFETY: `buf` is usize-aligned (>= align_of::<TOKEN_USER>()) and holds at least `needed` bytes.
+    unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenUser,
+            Some(buf.as_mut_ptr().cast()),
+            byte_len,
+            &mut needed,
+        )
+        .ok()?;
+    }
+    // SAFETY: GetTokenInformation(TokenUser) initialized a TOKEN_USER at the start of `buf`.
+    let user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
+    let mut sid_pwstr = PWSTR::null();
+    // SAFETY: `user.User.Sid` points into `buf` (alive for this call); `sid_pwstr` is freed below.
+    unsafe {
+        ConvertSidToStringSidW(user.User.Sid, &mut sid_pwstr).ok()?;
+    }
+    if sid_pwstr.0.is_null() {
+        return None;
+    }
+    // SAFETY: ConvertSidToStringSidW allocated a NUL-terminated UTF-16 string via LocalAlloc.
+    let sid = unsafe { sid_pwstr.to_string().ok() };
+    // SAFETY: freed once using LocalFree per ConvertSidToStringSidW contract.
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(sid_pwstr.0.cast())));
+    }
+    sid
+}
+
+/// Publishes the session worker's loopback control endpoint to a session-scoped
+/// file readable only by SYSTEM, Administrators, and the console user logged into
+/// `endpoint.session_id`.
+pub fn publish_worker_control(
+    endpoint: &crate::worker_control::WorkerControlEndpoint,
+) -> io::Result<()> {
+    let program_data =
+        std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".to_string());
+    let dir = crate::windows_session::worker_control_dir(&program_data);
+    std::fs::create_dir_all(&dir)?;
+    apply_sddl_security(&dir, crate::windows_session::worker_control_dir_sddl())?;
+
+    let path = crate::windows_session::worker_control_path(&program_data, endpoint.session_id);
+    let staging = dir.join(format!(
+        "session-{}.{}.staging",
+        endpoint.session_id,
+        std::process::id()
+    ));
+    let user_sid = session_user_sid(endpoint.session_id);
+    let file_sddl = crate::windows_session::worker_control_file_sddl(user_sid.as_deref());
+    let bytes = serde_json::to_vec(endpoint)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+
+    // Create an empty staging file and apply its restrictive DACL BEFORE writing
+    // the bearer token so the secret never sits on disk under inherited ACLs.
+    drop(std::fs::File::create(&staging)?);
+    if let Err(error) = apply_sddl_security(&staging, &file_sddl) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::write(&staging, &bytes) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&staging, &path) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(error);
+    }
+    apply_sddl_security(&path, &file_sddl)?;
+    Ok(())
+}
+
+/// Removes the published worker control discovery file for `session_id`.
+pub fn remove_worker_control(session_id: u32) {
+    let program_data =
+        std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".to_string());
+    let path = crate::windows_session::worker_control_path(&program_data, session_id);
+    let _ = std::fs::remove_file(path);
+}
+
+/// Reads the published control endpoint for the calling process's Windows session.
+///
+/// Callers prove liveness and identity by authenticating over loopback with the
+/// endpoint's random bearer token (`WorkerControlClient::status`). We deliberately
+/// do not call `OpenProcess` on the SYSTEM worker PID because a `LeastPrivilege`
+/// user process gets `ERROR_ACCESS_DENIED` on SYSTEM processes.
+pub fn read_session_worker_control() -> Option<crate::worker_control::WorkerControlEndpoint> {
+    let session_id = current_process_session_id().ok()?;
+    let program_data =
+        std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".to_string());
+    let path = crate::windows_session::worker_control_path(&program_data, session_id);
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let endpoint: crate::worker_control::WorkerControlEndpoint =
+        serde_json::from_str(&raw).ok()?;
+    if endpoint.session_id != session_id
+        || endpoint.control_port == 0
+        || endpoint.tcp_port == 0
+        || endpoint.udp_port == 0
+        || endpoint.token.is_empty()
+    {
+        return None;
+    }
+    Some(endpoint)
 }

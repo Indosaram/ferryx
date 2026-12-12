@@ -35,6 +35,7 @@ export type RemoteSessionInventoryEntry = {
   readonly workspaceId: string;
   readonly worktreeSlug: string | null;
   readonly worktreeLabel: string | null;
+  readonly cwd?: string | null;
   readonly sessionId: string;
   readonly daemonEpoch: string | null;
   readonly title: string | null;
@@ -75,6 +76,7 @@ export type SessionActivityObservation = {
 export type SessionLookup = {
   workspaceId: string;
   worktreeSlug: string | null;
+  worktreePath?: string | null;
   sessionId: string;
   daemonEpoch?: string | null;
   /** Attaching requires a live PTY; set false only to inspect a stopped session's row. */
@@ -145,8 +147,84 @@ function epochMatches(a: string | null, b: string | null): boolean {
   return a !== null && b !== null && a === b;
 }
 
-export function worktreeKey(workspaceId: string, worktreeSlug: string | null): string {
+export function worktreeKey(workspaceId: string, worktreeSlug: string | null, worktreePath?: string | null): string {
+  const normalizedPath = worktreeSlug === null ? normalizeRemotePath(worktreePath) : null;
+  if (normalizedPath) return `${workspaceId}\u0000path:${normalizedPath}`;
   return `${workspaceId}\u0000${worktreeSlug ?? ""}`;
+}
+
+export function normalizeRemotePath(p: string | null | undefined): string | null {
+  if (typeof p !== "string") return null;
+  const trimmed = p.trim();
+  if (!trimmed) return null;
+
+  const isWindowsVerbatim = /^\\\\[.?]\\/.test(trimmed);
+  const withoutVerbatim = isWindowsVerbatim
+    ? trimmed.replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\[.?]\\/, "")
+    : trimmed;
+  const isUnc = /^\\\\[^\\/]/.test(withoutVerbatim) || /^\/\/[^/]/.test(withoutVerbatim);
+  const isWindowsDrive = /^[a-zA-Z]:(?:[\\/]|$)/.test(withoutVerbatim);
+  const isWindows = isWindowsVerbatim || isWindowsDrive || /^\\\\/.test(withoutVerbatim);
+
+  let normalized = withoutVerbatim.replace(/\\/g, "/");
+  if (isUnc) {
+    normalized = `//${normalized.replace(/^\/+/, "").replace(/\/+/g, "/")}`;
+  } else {
+    normalized = normalized.replace(/\/+/g, "/");
+  }
+  if (!normalized) return null;
+
+  if (/^[a-zA-Z]:$/.test(normalized)) {
+    normalized = `${normalized}/`;
+  } else if (
+    normalized.length > 1 &&
+    !/^[a-zA-Z]:\/$/.test(normalized) &&
+    !(isUnc && /^\/\/[^/]+\/[^/]+\/$/.test(normalized)) &&
+    normalized.endsWith("/")
+  ) {
+    normalized = normalized.slice(0, -1);
+  }
+  if (isWindows) {
+    normalized = normalized.toLowerCase();
+  }
+  return normalized;
+}
+
+export function isAbsoluteRemotePath(p: string | null | undefined): boolean {
+  const normalized = normalizeRemotePath(p);
+  return (
+    normalized !== null &&
+    (normalized.startsWith("/") || /^[a-z]:\//.test(normalized))
+  );
+}
+
+export function isPathWithinWorktree(cwd: string | null | undefined, worktreePath: string | null | undefined): boolean {
+  const c = normalizeRemotePath(cwd);
+  const w = normalizeRemotePath(worktreePath);
+  if (!c || !w) return false;
+  if (c === w) return true;
+  return w.endsWith("/") ? c.startsWith(w) : c.startsWith(`${w}/`);
+}
+
+export function entryMatchesWorktreeScope(
+  entry: Pick<RemoteSessionInventoryEntry, "workspaceId" | "worktreeSlug" | "cwd">,
+  workspaceId: string,
+  worktreeSlug: string | null,
+  scope?: { readonly worktreePath?: string | null; readonly repoRoot?: string | null },
+): boolean {
+  if (entry.workspaceId !== workspaceId) return false;
+  const slug = worktreeSlug ?? null;
+  if ((entry.worktreeSlug ?? null) !== slug) return false;
+  if (slug !== null) return true;
+  const targetPath = normalizeRemotePath(scope?.worktreePath);
+  if (targetPath) {
+    return isAbsoluteRemotePath(entry.cwd) && isPathWithinWorktree(entry.cwd, targetPath);
+  }
+  const rootPath = normalizeRemotePath(scope?.repoRoot);
+  if (rootPath && isAbsoluteRemotePath(entry.cwd)) {
+    return isPathWithinWorktree(entry.cwd, rootPath);
+  }
+  return true;
 }
 
 export function emptyInventory(machineId: string): RemoteSessionInventory {
@@ -215,11 +293,13 @@ export function parseSessionsPayload(
     seen.add(key);
     const worktree = record(row.worktree);
     const worktreeSlug = text(worktree?.slug);
+    const cwd = text(row.cwd);
     entries.push({
       machineId,
       workspaceId,
       worktreeSlug,
       worktreeLabel: worktreeSlug,
+      ...(cwd ? { cwd } : {}),
       sessionId,
       daemonEpoch,
       title: text(row.title),
@@ -613,11 +693,19 @@ export function selectInventorySession(
 ): SessionLookupResult | null {
   if (!inventory) return null;
   const expectedSlug = lookup.worktreeSlug ?? null;
+  const expectedPath = expectedSlug === null ? normalizeRemotePath(lookup.worktreePath) : null;
   const requireRunning = lookup.requireRunning !== false;
   for (const entry of inventory.entries) {
     if (entry.sessionId !== lookup.sessionId) continue;
     if (entry.workspaceId !== lookup.workspaceId) continue;
     if ((entry.worktreeSlug ?? null) !== expectedSlug) continue;
+    if (
+      expectedPath &&
+      entry.cwd &&
+      (!isAbsoluteRemotePath(entry.cwd) || !isPathWithinWorktree(entry.cwd, expectedPath))
+    ) {
+      continue;
+    }
     if (requireRunning && !entry.running) continue;
     if (lookup.daemonEpoch && entry.daemonEpoch && lookup.daemonEpoch !== entry.daemonEpoch) continue;
     return {
@@ -641,8 +729,9 @@ export function preferredSessionForWorktree(
   workspaceId: string,
   worktreeSlug: string | null,
   preferred: readonly (string | null | undefined)[] = [],
+  scope?: { readonly worktreePath?: string | null; readonly repoRoot?: string | null },
 ): RemoteSessionInventoryEntry | null {
-  const rows = inventorySessionsFor(inventory, workspaceId, worktreeSlug).filter((row) => row.running);
+  const rows = inventorySessionsFor(inventory, workspaceId, worktreeSlug, scope).filter((row) => row.running);
   if (rows.length === 0) return null;
   for (const candidate of preferred) {
     if (!candidate) continue;
@@ -656,11 +745,11 @@ export function inventorySessionsFor(
   inventory: RemoteSessionInventory | null,
   workspaceId: string,
   worktreeSlug: string | null,
+  scope?: { readonly worktreePath?: string | null; readonly repoRoot?: string | null },
 ): RemoteSessionInventoryEntry[] {
   if (!inventory) return [];
-  const slug = worktreeSlug ?? null;
   return inventory.entries
-    .filter((entry) => entry.workspaceId === workspaceId && (entry.worktreeSlug ?? null) === slug)
+    .filter((entry) => entryMatchesWorktreeScope(entry, workspaceId, worktreeSlug, scope))
     .sort((a, b) => (a.sessionId < b.sessionId ? -1 : a.sessionId > b.sessionId ? 1 : 0));
 }
 

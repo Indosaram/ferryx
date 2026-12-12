@@ -5,7 +5,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -113,6 +113,77 @@ pub static SERVER_TLS_SUCCESSES: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(0);
 pub static SERVER_LOOP_ITERATIONS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+
+/// Longest an idle accept loop waits for a connection before it re-reads its stop flag on its
+/// own. [`stop_server`] makes a stop take effect at once; this bound covers a flag raised without
+/// that wake, and keeps [`SERVER_LOOP_ITERATIONS`] moving well inside the standalone host's 30 s
+/// stalled-accept-loop limit (`standalone.rs`). An idle host therefore wakes once per interval
+/// instead of polling `accept`.
+const ACCEPT_IDLE_RECHECK: Duration = Duration::from_secs(10);
+
+/// Blocks until `listener` has a connection to accept or `timeout` has passed.
+#[cfg(unix)]
+fn wait_for_connection(listener: &TcpListener, timeout: Duration) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let mut fd = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let millis = libc::c_int::try_from(timeout.as_millis()).unwrap_or(libc::c_int::MAX);
+    // SAFETY: `fd` is one valid pollfd that outlives the call.
+    if unsafe { libc::poll(&mut fd, 1, millis) } < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+/// Blocks until `listener` has a connection to accept or `timeout` has passed.
+#[cfg(target_os = "windows")]
+fn wait_for_connection(listener: &TcpListener, timeout: Duration) -> io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    use windows::Win32::Networking::WinSock::{WSAPoll, POLLRDNORM, SOCKET, WSAPOLLFD};
+    let mut fd = WSAPOLLFD {
+        fd: SOCKET(listener.as_raw_socket() as usize),
+        events: POLLRDNORM,
+        revents: Default::default(),
+    };
+    let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+    // SAFETY: `fd` is one valid WSAPOLLFD that outlives the call.
+    if unsafe { WSAPoll(&mut fd, 1, millis) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Without a readiness wait here the accept loop keeps its short poll.
+#[cfg(not(any(unix, target_os = "windows")))]
+fn wait_for_connection(_listener: &TcpListener, _timeout: Duration) -> io::Result<()> {
+    thread::sleep(Duration::from_millis(100));
+    Ok(())
+}
+
+/// Stops a [`HostServer::serve_with_stop`] loop whose listener is bound to `addr`: raises `stop`,
+/// then connects once so a loop waiting for a connection sees the flag now rather than at its
+/// next [`ACCEPT_IDLE_RECHECK`].
+pub fn stop_server(stop: &AtomicBool, addr: SocketAddr) {
+    stop.store(true, Ordering::SeqCst);
+    let target = match addr.ip() {
+        std::net::IpAddr::V4(ip) if ip.is_unspecified() => {
+            SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, addr.port()))
+        }
+        std::net::IpAddr::V6(ip) if ip.is_unspecified() => {
+            SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, addr.port()))
+        }
+        _ => addr,
+    };
+    if let Err(error) = TcpStream::connect_timeout(&target, Duration::from_secs(1)) {
+        debug!(%target, %error, "server: stop wake failed; the accept loop sees the flag at its next recheck");
+    }
+}
 
 /// Pure session activity watch used by the watchdog thread to detect stalled
 /// sessions. It does not hold sockets or streams, making it trivially unit-testable.
@@ -828,6 +899,49 @@ pub struct SyntheticHostSpec {
     pub height: u32,
     /// Wall-clock spacing between synthetic frames.
     pub frame_interval: Duration,
+}
+
+/// The interface addresses a direct path is offered on (see
+/// [`ferryx_rd_net::direct_path::local_ipv4_candidates`]) at which this process receives a
+/// datagram it sends to itself.
+///
+/// Dev-only: loopback direct-path tests run the host and the client in one process, so they can
+/// only exercise the path on an address the host firewall delivers to that process. A macOS
+/// application firewall that has not allowed the test executable (an unsigned `cargo test`
+/// binary on a managed Mac, where the allow list cannot be changed) silently drops its UDP on
+/// every non-loopback address, its own included; an empty list means the direct path cannot be
+/// observed on this host, not that it is broken. Signed Ferryx builds are allowed by the same
+/// firewall and are unaffected.
+#[cfg(any(test, feature = "testing"))]
+pub fn self_deliverable_ipv4_candidates() -> Vec<std::net::Ipv4Addr> {
+    let deliverable = |ip: std::net::Ipv4Addr| -> io::Result<bool> {
+        let receiver = UdpSocket::bind("0.0.0.0:0")?;
+        // A datagram to one's own address arrives at once or never: the firewall drops it.
+        receiver.set_read_timeout(Some(Duration::from_millis(500)))?;
+        let to = SocketAddr::new(ip.into(), receiver.local_addr()?.port());
+        let nonce = rand::random::<u64>().to_be_bytes();
+        UdpSocket::bind("0.0.0.0:0")?.send_to(&nonce, to)?;
+        let mut buffer = [0_u8; 16];
+        loop {
+            match receiver.recv_from(&mut buffer) {
+                Ok((length, _)) if buffer[..length] == nonce => return Ok(true),
+                Ok(_) => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => return Ok(false),
+                Err(error) => return Err(error),
+            }
+        }
+    };
+    ferryx_rd_net::direct_path::local_ipv4_candidates()
+        .into_iter()
+        .filter(|&ip| match deliverable(ip) {
+            Ok(delivered) => delivered,
+            Err(error) => {
+                warn!(%ip, %error, "cannot probe self-delivery on a direct path candidate");
+                false
+            }
+        })
+        .collect()
 }
 
 #[cfg(feature = "testing")]
@@ -1665,7 +1779,21 @@ pub fn validate_stream_options(
 #[cfg(target_os = "macos")]
 const SESSION_MEDIA_QUEUE_DEPTH: usize = 2;
 #[cfg(not(target_os = "macos"))]
-const SESSION_MEDIA_QUEUE_DEPTH: usize = 16;
+const SESSION_MEDIA_QUEUE_DEPTH: usize = 4;
+
+/// Delta frames the UDP sender holds while an earlier frame is still being paced.
+///
+/// Off macOS this covers every frame that arrives during the full
+/// [`VIDEO_SEND_DEADLINE`] (plus the one in flight): overflowing abandons the
+/// pending frame and forces an IDR, so a limit below the frames a slow link
+/// still delivers inside the deadline would turn them into IDR cascades.
+fn queued_video_limit(fps: u32) -> usize {
+    if cfg!(target_os = "macos") {
+        return 16;
+    }
+    let window_ms = VIDEO_SEND_DEADLINE.as_millis() as usize;
+    (fps as usize * window_ms / 1000 + 1).clamp(SESSION_MEDIA_QUEUE_DEPTH, 16)
+}
 
 trait MediaHandle: Send {
     #[cfg(target_os = "macos")]
@@ -3838,6 +3966,21 @@ impl HostServer {
         host_displays(&self.config)
     }
 
+    /// [`Self::displays`] as a closure the per-connection probe worker can own.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn display_probe(&self) -> impl Fn() -> Vec<HostDisplay> + Send + 'static {
+        #[cfg(feature = "testing")]
+        let synthetic = self.synthetic.is_some().then(|| self.displays());
+        let config = self.config.clone();
+        move || {
+            #[cfg(feature = "testing")]
+            if let Some(displays) = &synthetic {
+                return displays.clone();
+            }
+            host_displays(&config)
+        }
+    }
+
     fn permission_ceiling(&self, host_caps: Capabilities, clipboard: bool) -> GuestPermissions {
         let policy = self.config.host_policy();
         GuestPermissions {
@@ -4334,6 +4477,10 @@ impl HostServer {
             SERVER_LOOP_ITERATIONS.fetch_add(1, Ordering::Relaxed);
             match this.tcp_listener.accept() {
                 Ok((tcp, peer)) => {
+                    if stop.load(Ordering::Relaxed) {
+                        // The wake connection of `stop_server`, or a peer racing the stop.
+                        break;
+                    }
                     let admission_deadline = Instant::now() + this.preauth_timeout;
                     let mut count = active_connections.load(Ordering::Relaxed);
                     let admitted = loop {
@@ -4377,7 +4524,7 @@ impl HostServer {
                     }
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    wait_for_connection(&this.tcp_listener, ACCEPT_IDLE_RECHECK)?;
                     continue;
                 }
                 Err(e) => return Err(SessionError::Io(e)),
@@ -4682,6 +4829,8 @@ impl HostServer {
         });
         let mut active_scale = 1000u16;
         let mut active_fps = self.config.frames_per_second.max(1);
+        // The sender thread sizes its frame backlog from the live frame rate.
+        let sender_fps = Arc::new(AtomicU32::new(active_fps));
         let mut active_codec = StreamCodecPreference::Auto;
         #[cfg(target_os = "macos")]
         let mut pending_mac: Option<PendingMacPipeline> = None;
@@ -4699,11 +4848,20 @@ impl HostServer {
         #[cfg(target_os = "windows")]
         let mut clipboard = Some(crate::WindowsClipboard::new());
         #[cfg(target_os = "linux")]
-        let mut clipboard = crate::clipboard_linux::LinuxClipboard::new().ok();
+        let clipboard = crate::clipboard_linux::LinuxClipboard::new().ok();
         #[cfg(target_os = "macos")]
         let mut clipboard: Option<crate::clipboard_macos::MacClipboard> = None;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let mut next_clipboard_poll = Instant::now();
+        // Display enumeration (`hyprctl`, DXGI) and the Linux clipboard's
+        // subprocesses run here instead of on the thread that drains input.
+        #[cfg(target_os = "linux")]
+        let mut probes = ProbeWorker::spawn(self.display_probe(), clipboard)?;
+        #[cfg(target_os = "windows")]
+        let mut probes = ProbeWorker::spawn(self.display_probe())?;
+        // The last TLS read returned a frame, so more may already be buffered.
+        #[cfg(unix)]
+        let mut control_read_backlog = false;
         let mut peer_has_stream_options = false;
         let mut last_sent_policy = self.config.host_policy();
         let mut input_disabled_warned = false;
@@ -4779,6 +4937,7 @@ impl HostServer {
                             selected_output = restart.output_name.clone();
                             active_scale = restart.scale_permille;
                             active_fps = restart.fps;
+                            sender_fps.store(active_fps, Ordering::Release);
                             active_codec = restart.codec;
                             if let Some(info) = restart
                                 .output_name
@@ -4861,7 +5020,36 @@ impl HostServer {
                 #[cfg(target_os = "macos")]
                 mac_recovery.observe_health(Instant::now(), media_failed);
                 let read = if state == SessionState::Authenticated {
-                    stream.read_frame_step()
+                    // Wait on the control socket and the UDP lane together, so input and
+                    // NACKs drained below never sit behind a 5 ms blocking TLS read.
+                    #[cfg(unix)]
+                    let read = if control_read_backlog {
+                        read_frame_nonblocking(&mut stream)
+                    } else {
+                        let udp_lane = (peer_caps.contains(Capabilities::FEC_NACK)
+                            || peer_caps.contains(Capabilities::UDP_INPUT))
+                            && udp_peer.is_some()
+                            && c2h_cipher.is_some();
+                        if stream.read_needs_write()
+                            || stream.ssl_stream().ssl().pending() > 0
+                            || control_socket_ready(
+                                stream.ssl_stream().get_ref(),
+                                udp_lane.then_some(&self.udp_socket),
+                                CONTROL_READ_WAIT,
+                            )
+                        {
+                            stream.read_frame_step()
+                        } else {
+                            Ok(None)
+                        }
+                    };
+                    #[cfg(unix)]
+                    {
+                        control_read_backlog = matches!(read, Ok(Some(_)));
+                    }
+                    #[cfg(not(unix))]
+                    let read = stream.read_frame_step();
+                    read
                 } else {
                     stream.read_frame_until(admission_deadline)
                 };
@@ -4896,16 +5084,20 @@ impl HostServer {
                         return Err(SessionError::Tls(error));
                     }
                 };
+                // Decoded once here; the dispatch below reuses it.
+                let mut early_control = None;
                 if state == SessionState::Authenticated {
                     if let Some(packet) = &packet {
                         let (header, payload) = split_packet(packet)?;
-                        if header.packet_type == PacketType::Control
-                            && matches!(
-                                ControlMessage::decode(payload)?,
+                        if header.packet_type == PacketType::Control {
+                            let control = ControlMessage::decode(payload)?;
+                            if matches!(
+                                control,
                                 ControlMessage::Disconnect | ControlMessage::StopStream
-                            )
-                        {
-                            break;
+                            ) {
+                                break;
+                            }
+                            early_control = Some(control);
                         }
                     }
                 }
@@ -4926,13 +5118,53 @@ impl HostServer {
                         }),
                     )?;
                 }
+                // Probe results are applied here, on the control thread, in the
+                // order the worker produced them.
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                let mut probed_displays = None;
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                while let Some(result) = probes.try_result() {
+                    match result {
+                        ProbeResult::Displays(_, displays) => probed_displays = Some(displays),
+                        #[cfg(target_os = "linux")]
+                        ProbeResult::ClipboardText(polled) => {
+                            if clipboard_sync && effective_permissions.clipboard {
+                                report_clipboard_text(&mut stream, polled)?;
+                            }
+                        }
+                        #[cfg(target_os = "linux")]
+                        ProbeResult::ClipboardImage(polled) => {
+                            if clipboard_sync
+                                && effective_permissions.clipboard
+                                && peer_caps.contains(Capabilities::CLIPBOARD_IMAGE)
+                                && host_caps.contains(Capabilities::CLIPBOARD_IMAGE)
+                            {
+                                report_clipboard_image(&mut stream, &mut image_id, polled)?;
+                            }
+                        }
+                    }
+                }
                 // Checked independently of UDP registration: a media pipeline that
                 // died must end the session instead of serving heartbeats forever.
-                if media_failed
-                    || (state == SessionState::Authenticated && Instant::now() >= topology_check)
-                {
+                // A failed pipeline needs the topology now; the periodic check runs
+                // on the probe worker where one exists.
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                let probed = if media_failed {
+                    probes.discard_displays();
+                    Some(self.displays())
+                } else {
+                    if state == SessionState::Authenticated && Instant::now() >= topology_check {
+                        topology_check = Instant::now() + Duration::from_secs(2);
+                        probes.request_displays()?;
+                    }
+                    probed_displays
+                };
+                #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+                let probed = (media_failed
+                    || (state == SessionState::Authenticated && Instant::now() >= topology_check))
+                    .then(|| self.displays());
+                if let Some(displays) = probed {
                     topology_check = Instant::now() + Duration::from_secs(2);
-                    let displays = self.displays();
                     let disappeared = selected_output
                         .as_ref()
                         .is_some_and(|name| !displays.iter().any(|d| &d.name == name));
@@ -5257,12 +5489,17 @@ impl HostServer {
                             );
                             let idr_limiter = Arc::clone(&idr_limiter);
                             let transport_bitrate = transport_bitrate.clone();
+                            let sender_fps = Arc::clone(&sender_fps);
                             let recovery_enabled = peer_caps.contains(Capabilities::FEC_NACK);
                             let nack_rx = nack_rx.take().expect("single sender");
                             let input_echo = peer_caps
                                 .contains(Capabilities::INPUT_ECHO)
                                 .then(|| input.applied.clone());
                             let handle = thread::spawn(move || {
+                                // Pacing waits are sub-millisecond; hold 1 ms timer resolution
+                                // on every pipeline, not only the GPU capture loop.
+                                #[cfg(target_os = "windows")]
+                                let _timer_res = media_gpu_windows::TimerResolution::new();
                                 let mut sender = UdpSender {
                                     input_echo,
                                     audio_source_time_enabled: peer_caps
@@ -5390,7 +5627,11 @@ impl HostServer {
                                             }
 
                                             if sender.pending.is_some() {
-                                                if queued_video.len() == 16 {
+                                                if queued_video.len()
+                                                    >= queued_video_limit(
+                                                        sender_fps.load(Ordering::Acquire),
+                                                    )
+                                                {
                                                     queued_video.clear();
                                                     sender.invalidate_reference(&sender_pipeline);
                                                 } else {
@@ -5584,31 +5825,15 @@ impl HostServer {
                         && now >= next_image_poll
                     {
                         next_image_poll = now + Duration::from_millis(500);
+                        #[cfg(target_os = "linux")]
+                        probes.request_clipboard_image()?;
+                        #[cfg(not(target_os = "linux"))]
                         if let Some(clipboard) = clipboard.as_mut() {
-                            match clipboard.poll_image() {
-                                Ok(Some(bytes)) => {
-                                    image_id = image_id
-                                        .checked_add(1)
-                                        .ok_or(SessionError::MediaStopped)?;
-                                    for (index, chunk) in bytes.chunks(65536).enumerate() {
-                                        send_tcp_control(
-                                            &mut stream,
-                                            ControlMessage::ClipboardImageChunk(
-                                                ferryx_rd_proto::ClipboardImageChunk {
-                                                    transfer_id: image_id,
-                                                    total_bytes: bytes.len() as u32,
-                                                    offset: (index * 65536) as u32,
-                                                    png_bytes: chunk.to_vec(),
-                                                },
-                                            ),
-                                        )?;
-                                    }
-                                }
-                                Ok(None) => {}
-                                Err(error) => {
-                                    tracing::debug!(%error, "clipboard image poll unavailable")
-                                }
-                            }
+                            report_clipboard_image(
+                                &mut stream,
+                                &mut image_id,
+                                clipboard.poll_image(),
+                            )?;
                         }
                     }
                     if peer_has_stream_options
@@ -5658,37 +5883,11 @@ impl HostServer {
                         #[cfg(target_os = "windows")]
                         let clipboard_due = true;
                         if clipboard_due {
+                            #[cfg(target_os = "linux")]
+                            probes.request_clipboard_text()?;
+                            #[cfg(not(target_os = "linux"))]
                             if let Some(clipboard) = clipboard.as_mut() {
-                                let polled = {
-                                    #[cfg(any(target_os = "windows", target_os = "macos"))]
-                                    {
-                                        clipboard.poll()
-                                    }
-                                    #[cfg(target_os = "linux")]
-                                    {
-                                        clipboard.poll(now)
-                                    }
-                                };
-                                match polled {
-                                    Ok(Some(text)) => {
-                                        debug!(bytes = text.len(), "clipboard change detected");
-                                        send_tcp_control(
-                                            &mut stream,
-                                            ControlMessage::ClipboardSyncUpdate(
-                                                ClipboardSyncUpdate {
-                                                    request_id: 0,
-                                                    direction: ClipboardSyncDirection::HostToClient,
-                                                    origin: ClipboardSyncOrigin::LocalPasteboard,
-                                                    text,
-                                                },
-                                            ),
-                                        )?;
-                                    }
-                                    Ok(None) => {}
-                                    Err(error) => {
-                                        debug!(%error, "clipboard poll failed");
-                                    }
-                                }
+                                report_clipboard_text(&mut stream, clipboard.poll())?;
                             }
                         }
                     }
@@ -6104,7 +6303,10 @@ impl HostServer {
                         if state != SessionState::Authenticated {
                             continue;
                         }
-                        let control = ControlMessage::decode(payload)?;
+                        let control = match early_control.take() {
+                            Some(control) => control,
+                            None => ControlMessage::decode(payload)?,
+                        };
                         if !control.message_type().supported_by(
                             host_caps
                                 | Capabilities::STREAM_OPTIONS
@@ -6223,6 +6425,9 @@ impl HostServer {
                                 self.send_display_modes(&mut stream, &self.displays())?;
                                 // Pick the new size up now instead of at the next 2 s tick.
                                 topology_check = Instant::now();
+                                // A probe already in flight may predate the mode change.
+                                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                                probes.discard_displays();
                             }
                             ControlMessage::ClipboardImageChunk(chunk) => {
                                 #[cfg(any(
@@ -6237,6 +6442,9 @@ impl HostServer {
                                 {
                                     match image_assembly.push(chunk, Instant::now()) {
                                         Ok(Some(bytes)) => {
+                                            #[cfg(target_os = "linux")]
+                                            probes.apply_clipboard_image(bytes)?;
+                                            #[cfg(not(target_os = "linux"))]
                                             if let Some(clipboard) = clipboard.as_mut() {
                                                 if let Err(error) =
                                                     clipboard.apply_remote_image(&bytes)
@@ -6630,6 +6838,7 @@ impl HostServer {
                                             selected_output = restart.output_name.clone();
                                             active_scale = request.scale_permille;
                                             active_fps = request.fps as u32;
+                                            sender_fps.store(active_fps, Ordering::Release);
                                             active_codec = resolved_codec;
                                             #[cfg(target_os = "windows")]
                                             if let Some(target) = source.output_target() {
@@ -6686,19 +6895,13 @@ impl HostServer {
                                             | ClipboardSyncDirection::Bidirectional
                                     )
                                 {
+                                    #[cfg(target_os = "linux")]
+                                    probes.apply_clipboard_text(update.text)?;
+                                    #[cfg(not(target_os = "linux"))]
                                     if let Some(clipboard) = clipboard.as_mut() {
-                                        let applied = {
-                                            #[cfg(any(target_os = "windows", target_os = "macos"))]
-                                            {
-                                                clipboard.apply_remote_text(&update.text)
-                                            }
-                                            #[cfg(target_os = "linux")]
-                                            {
-                                                clipboard
-                                                    .apply_remote_text(&update.text, Instant::now())
-                                            }
-                                        };
-                                        if let Err(error) = applied {
+                                        if let Err(error) =
+                                            clipboard.apply_remote_text(&update.text)
+                                        {
                                             warn!(%error, "failed to apply remote clipboard text");
                                         }
                                     }
@@ -7049,6 +7252,8 @@ struct UdpSender {
     audio_opus: Option<crate::audio_opus::AudioOpusEncoder>,
     payload: Vec<u8>,
     datagram: Vec<u8>,
+    /// Empty between frames; only its allocation is kept for the FEC slice table.
+    fec_chunks: Vec<&'static [u8]>,
     #[cfg(target_os = "macos")]
     mac_audio: Option<Arc<MacAudioSlot>>,
     #[cfg(target_os = "macos")]
@@ -7222,13 +7427,24 @@ impl UdpSender {
             &encoded_header,
         )?;
         let parity = if self.recovery.enabled {
-            let chunks: Vec<_> = frame.data.chunks(chunk_size).collect();
-            ferryx_rd_proto::build_parity(
+            // Both element types share one layout, so these in-place collects keep
+            // the scratch allocation; the vector is empty, so `unreachable!` never runs.
+            let mut chunks: Vec<&[u8]> = std::mem::take(&mut self.fec_chunks)
+                .into_iter()
+                .map::<&[u8], _>(|_| unreachable!())
+                .collect();
+            chunks.extend(frame.data.chunks(chunk_size));
+            let parity = ferryx_rd_proto::build_parity(
                 frame_id,
                 &chunks,
                 ferryx_rd_proto::parity_count_for(chunks.len(), self.recovery.redundancy()),
-            )
-            .into()
+            );
+            chunks.clear();
+            self.fec_chunks = chunks
+                .into_iter()
+                .map::<&'static [u8], _>(|_| unreachable!())
+                .collect();
+            parity.into()
         } else {
             VecDeque::new()
         };
@@ -8035,6 +8251,290 @@ fn send_tcp_control(
     send_tcp_packet(stream, PacketType::Control, &message.encode()?)
 }
 
+/// Longest the authenticated control loop waits for TCP or UDP readiness.
+#[cfg(unix)]
+const CONTROL_READ_WAIT: Duration = Duration::from_millis(5);
+
+/// Waits up to `timeout` for the control socket or, when given, the shared UDP
+/// socket. `true` means the TLS read should run now: the control socket is
+/// readable (or hung up), or `poll` failed and the read falls back to the
+/// socket's own timeout. UDP readiness alone returns `false`, so the loop
+/// drains datagrams without first blocking in a TLS read.
+#[cfg(unix)]
+fn control_socket_ready(tcp: &TcpStream, udp: Option<&UdpSocket>, timeout: Duration) -> bool {
+    use rustix::event::{poll, PollFd, PollFlags, Timespec};
+    let Ok(timeout) = Timespec::try_from(timeout) else {
+        return true;
+    };
+    let mut fds = [
+        PollFd::new(tcp, PollFlags::IN),
+        PollFd::new(tcp, PollFlags::empty()),
+    ];
+    let count = match udp {
+        Some(udp) => {
+            fds[1] = PollFd::new(udp, PollFlags::IN);
+            2
+        }
+        None => 1,
+    };
+    match poll(&mut fds[..count], Some(&timeout)) {
+        Ok(_) => !fds[0].revents().is_empty(),
+        Err(_) => true,
+    }
+}
+
+/// One TLS read step that never waits. After a read returned a frame, more may
+/// be buffered above the socket where `poll` cannot see them; this drains them
+/// without blocking for the read timeout once none remain.
+#[cfg(unix)]
+fn read_frame_nonblocking(
+    stream: &mut ferryx_rd_net::TlsPskStream<TcpStream>,
+) -> Result<Option<Vec<u8>>, TlsPskError> {
+    stream
+        .ssl_stream()
+        .get_ref()
+        .set_nonblocking(true)
+        .map_err(TlsPskError::Io)?;
+    let read = stream.read_frame_step();
+    stream
+        .ssl_stream()
+        .get_ref()
+        .set_nonblocking(false)
+        .map_err(TlsPskError::Io)?;
+    read
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+fn report_clipboard_text<E: std::fmt::Display>(
+    stream: &mut ferryx_rd_net::TlsPskStream<TcpStream>,
+    polled: Result<Option<String>, E>,
+) -> Result<(), SessionError> {
+    match polled {
+        Ok(Some(text)) => {
+            debug!(bytes = text.len(), "clipboard change detected");
+            send_tcp_control(
+                stream,
+                ControlMessage::ClipboardSyncUpdate(ClipboardSyncUpdate {
+                    request_id: 0,
+                    direction: ClipboardSyncDirection::HostToClient,
+                    origin: ClipboardSyncOrigin::LocalPasteboard,
+                    text,
+                }),
+            )
+        }
+        Ok(None) => Ok(()),
+        Err(error) => {
+            debug!(%error, "clipboard poll failed");
+            Ok(())
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+fn report_clipboard_image<E: std::fmt::Display>(
+    stream: &mut ferryx_rd_net::TlsPskStream<TcpStream>,
+    image_id: &mut u32,
+    polled: Result<Option<Vec<u8>>, E>,
+) -> Result<(), SessionError> {
+    match polled {
+        Ok(Some(bytes)) => {
+            *image_id = image_id.checked_add(1).ok_or(SessionError::MediaStopped)?;
+            for (index, chunk) in bytes.chunks(65536).enumerate() {
+                send_tcp_control(
+                    stream,
+                    ControlMessage::ClipboardImageChunk(ferryx_rd_proto::ClipboardImageChunk {
+                        transfer_id: *image_id,
+                        total_bytes: bytes.len() as u32,
+                        offset: (index * 65536) as u32,
+                        png_bytes: chunk.to_vec(),
+                    }),
+                )?;
+            }
+            Ok(())
+        }
+        Ok(None) => Ok(()),
+        Err(error) => {
+            tracing::debug!(%error, "clipboard image poll unavailable");
+            Ok(())
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+enum ProbeRequest {
+    Displays(u64),
+    #[cfg(target_os = "linux")]
+    ClipboardText,
+    #[cfg(target_os = "linux")]
+    ClipboardImage,
+    #[cfg(target_os = "linux")]
+    ApplyText(String),
+    #[cfg(target_os = "linux")]
+    ApplyImage(Vec<u8>),
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+enum ProbeResult {
+    /// The request generation and the topology it observed.
+    Displays(u64, Vec<HostDisplay>),
+    #[cfg(target_os = "linux")]
+    ClipboardText(Result<Option<String>, crate::clipboard_linux::ClipboardError>),
+    #[cfg(target_os = "linux")]
+    ClipboardImage(Result<Option<Vec<u8>>, crate::clipboard_linux::ClipboardError>),
+}
+
+/// One connection's slow host probes: display enumeration (`hyprctl`, DXGI)
+/// and the Linux clipboard's `wl-paste`/`xclip`/`wl-copy` subprocesses, kept
+/// off the thread that drains input. Requests run in order, so a remote
+/// clipboard write is never reordered with a local poll. At most one probe of
+/// each kind is in flight. The thread exits once the connection drops this.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+struct ProbeWorker {
+    requests: mpsc::Sender<ProbeRequest>,
+    results: Receiver<ProbeResult>,
+    generation: u64,
+    displays_pending: Option<u64>,
+    #[cfg(target_os = "linux")]
+    text_pending: bool,
+    #[cfg(target_os = "linux")]
+    image_pending: bool,
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+impl ProbeWorker {
+    fn spawn(
+        displays: impl Fn() -> Vec<HostDisplay> + Send + 'static,
+        #[cfg(target_os = "linux")] mut clipboard: Option<crate::clipboard_linux::LinuxClipboard>,
+    ) -> Result<Self, SessionError> {
+        let (requests, request_rx) = mpsc::channel::<ProbeRequest>();
+        let (result_tx, results) = mpsc::channel();
+        thread::Builder::new()
+            .name("ferryx-rd-probe".into())
+            .spawn(move || {
+                for request in request_rx {
+                    let result = match request {
+                        ProbeRequest::Displays(generation) => {
+                            ProbeResult::Displays(generation, displays())
+                        }
+                        #[cfg(target_os = "linux")]
+                        ProbeRequest::ClipboardText => ProbeResult::ClipboardText(
+                            clipboard
+                                .as_mut()
+                                .map_or(Ok(None), |clipboard| clipboard.poll(Instant::now())),
+                        ),
+                        #[cfg(target_os = "linux")]
+                        ProbeRequest::ClipboardImage => ProbeResult::ClipboardImage(
+                            clipboard
+                                .as_mut()
+                                .map_or(Ok(None), |clipboard| clipboard.poll_image()),
+                        ),
+                        #[cfg(target_os = "linux")]
+                        ProbeRequest::ApplyText(text) => {
+                            if let Some(clipboard) = clipboard.as_mut() {
+                                if let Err(error) =
+                                    clipboard.apply_remote_text(&text, Instant::now())
+                                {
+                                    warn!(%error, "failed to apply remote clipboard text");
+                                }
+                            }
+                            continue;
+                        }
+                        #[cfg(target_os = "linux")]
+                        ProbeRequest::ApplyImage(bytes) => {
+                            if let Some(clipboard) = clipboard.as_mut() {
+                                if let Err(error) = clipboard.apply_remote_image(&bytes) {
+                                    warn!(%error, "remote image clipboard failed");
+                                }
+                            }
+                            continue;
+                        }
+                    };
+                    if result_tx.send(result).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            requests,
+            results,
+            generation: 0,
+            displays_pending: None,
+            #[cfg(target_os = "linux")]
+            text_pending: false,
+            #[cfg(target_os = "linux")]
+            image_pending: false,
+        })
+    }
+
+    fn request(&self, request: ProbeRequest) -> Result<(), SessionError> {
+        self.requests
+            .send(request)
+            .map_err(|_| SessionError::Io(io::Error::other("host probe worker stopped")))
+    }
+
+    fn request_displays(&mut self) -> Result<(), SessionError> {
+        if self.displays_pending.is_some() {
+            return Ok(());
+        }
+        self.generation += 1;
+        self.displays_pending = Some(self.generation);
+        self.request(ProbeRequest::Displays(self.generation))
+    }
+
+    /// Ignores the in-flight display probe: the caller just read a newer topology.
+    fn discard_displays(&mut self) {
+        self.displays_pending = None;
+    }
+
+    #[cfg(target_os = "linux")]
+    fn request_clipboard_text(&mut self) -> Result<(), SessionError> {
+        if self.text_pending {
+            return Ok(());
+        }
+        self.text_pending = true;
+        self.request(ProbeRequest::ClipboardText)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn request_clipboard_image(&mut self) -> Result<(), SessionError> {
+        if self.image_pending {
+            return Ok(());
+        }
+        self.image_pending = true;
+        self.request(ProbeRequest::ClipboardImage)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn apply_clipboard_text(&self, text: String) -> Result<(), SessionError> {
+        self.request(ProbeRequest::ApplyText(text))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn apply_clipboard_image(&self, bytes: Vec<u8>) -> Result<(), SessionError> {
+        self.request(ProbeRequest::ApplyImage(bytes))
+    }
+
+    /// The next finished probe, skipping display answers that were discarded.
+    fn try_result(&mut self) -> Option<ProbeResult> {
+        loop {
+            let result = self.results.try_recv().ok()?;
+            match &result {
+                ProbeResult::Displays(generation, _) => {
+                    if self.displays_pending != Some(*generation) {
+                        continue;
+                    }
+                    self.displays_pending = None;
+                }
+                #[cfg(target_os = "linux")]
+                ProbeResult::ClipboardText(_) => self.text_pending = false,
+                #[cfg(target_os = "linux")]
+                ProbeResult::ClipboardImage(_) => self.image_pending = false,
+            }
+            return Some(result);
+        }
+    }
+}
+
 fn send_pairing_reject(
     stream: &mut ferryx_rd_net::TlsPskStream<TcpStream>,
     reason: PairingRejectReason,
@@ -8074,6 +8574,27 @@ fn monotonic_us(origin: Instant, value: Instant) -> u64 {
 mod tests {
     use super::*;
     use ferryx_rd_proto::{AudioFragment, FrameChunk, StreamCodecPreference, StreamOptionsRequest};
+
+    /// Off macOS the sender's frame backlog is the media queue depth at 60 fps and
+    /// grows with the frame rate, so a frame paced over half the send deadline
+    /// never overflows it into a forced IDR.
+    #[test]
+    fn queued_video_limit_covers_the_pacing_window() {
+        if cfg!(target_os = "macos") {
+            assert_eq!(queued_video_limit(60), 16);
+            return;
+        }
+        assert_eq!(queued_video_limit(60), 7);
+        assert_eq!(queued_video_limit(1), SESSION_MEDIA_QUEUE_DEPTH);
+        let window = VIDEO_SEND_DEADLINE.as_secs_f64();
+        for fps in [30, 60, 120, 144] {
+            let arrivals = (f64::from(fps) * window).floor() as usize;
+            assert!(queued_video_limit(fps) > arrivals, "{fps} fps");
+        }
+        assert_eq!(queued_video_limit(240), 16);
+        assert_eq!(queued_video_limit(1000), 16);
+    }
+
     mod sender_trace {
         include!("sender_trace_tests.rs");
     }
@@ -11619,6 +12140,33 @@ mod tests {
         }
     }
 
+    /// The idle accept loop's wake rate is set by this wait, so it must block for its whole
+    /// timeout on an idle listener and return as soon as a connection is pending.
+    #[cfg(any(unix, target_os = "windows"))]
+    #[test]
+    fn an_idle_listener_wait_blocks_until_timeout_and_wakes_on_a_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let started = Instant::now();
+        wait_for_connection(&listener, Duration::from_millis(600)).unwrap();
+        let idle = started.elapsed();
+        assert!(
+            idle >= Duration::from_millis(500),
+            "idle wait returned after {idle:?}"
+        );
+
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let started = Instant::now();
+        wait_for_connection(&listener, Duration::from_secs(30)).unwrap();
+        let woken = started.elapsed();
+        assert!(
+            woken < Duration::from_secs(5),
+            "pending connection took {woken:?}"
+        );
+        assert!(listener.accept().is_ok());
+    }
+
     #[test]
     fn test_serve_with_stop_exits_when_flag_set() {
         let directory = tempdir().unwrap();
@@ -11628,9 +12176,10 @@ mod tests {
         let server = HostServer::bind(config).unwrap();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop);
+        let tcp_addr = server.tcp_addr().unwrap();
         let server_thread = thread::spawn(move || server.serve_with_stop(stop_clone));
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        stop_server(&stop, tcp_addr);
         let result = server_thread.join().expect("server thread joined");
         assert!(result.is_ok());
     }
@@ -12227,7 +12776,7 @@ mod tests {
         let _ = send_tcp_control(&mut tcp_b, ControlMessage::Disconnect);
         drop(tcp_b);
         drop(sock_a);
-        stop.store(true, Ordering::Relaxed);
+        stop_server(&stop, tcp_addr);
         let _ = server_thread.join();
     }
 

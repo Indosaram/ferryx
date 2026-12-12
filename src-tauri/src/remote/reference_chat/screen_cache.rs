@@ -1,0 +1,548 @@
+//! Per-session memo of reference-chat screen reconstructions.
+//!
+//! A reference-chat screen read replays each retained history segment at the geometry it was
+//! recorded at ([`super::screen::snapshot_reference_screen_segments`]), which the live mirror
+//! cannot reproduce. That replay is kept, but its result is memoized per session, keyed by the
+//! hub sequence the read observed and the pane geometry it was read at:
+//!
+//! * a read that finds no new output since the last one returns the cached snapshot without
+//!   building a terminal;
+//! * a read that finds new output feeds only the new segments into the session's retained
+//!   reconstruction mirror;
+//! * anything else (first read, other geometry, replay gap, a backend that answered a resume
+//!   with its whole history) is a fresh full replay, exactly as an uncached read.
+//!
+//! A session's reconstruction is dropped after [`REFERENCE_SCREEN_CACHE_TTL`] without reads.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+
+use crate::remote::backend::RemoteSessionBackend;
+use crate::remote::mirror::RemoteTerminalMirror;
+use crate::terminal::output_hub::{AttachmentSnapshot, HistorySegment};
+
+use super::screen::snapshot_reference_screen_segments;
+use super::types::ReferenceScreenSnapshot;
+
+/// How long a session's reconstruction is kept without a read.
+pub const REFERENCE_SCREEN_CACHE_TTL: Duration = Duration::from_secs(60);
+
+/// Which step of a screen read failed; callers map each to their own refusal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReferenceScreenReadError {
+    /// The session could not be described.
+    Describe(String),
+    /// The session's history could not be attached.
+    Attach(String),
+    /// The history could not be replayed into a terminal.
+    Replay(String),
+}
+
+impl ReferenceScreenReadError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Describe(message) | Self::Attach(message) | Self::Replay(message) => message,
+        }
+    }
+}
+
+/// The last read of one session.
+struct Reconstruction {
+    /// The pane geometry the read was taken at.
+    geometry: (u16, u16),
+    /// The hub sequence the read observed; `None` when the hub had no output, which is never
+    /// treated as a cache hit because a resume needs a sequence to resume from.
+    end_sequence: Option<u64>,
+    /// The replayed terminal, at `geometry`. `None` when the read was gapped, or when the replay
+    /// ended at another size and was resized back: a resize reflows, so output fed after it
+    /// would not equal a fresh replay.
+    mirror: Option<RemoteTerminalMirror>,
+    snapshot: ReferenceScreenSnapshot,
+}
+
+type ReconstructionSlot = Arc<tokio::sync::Mutex<Option<Reconstruction>>>;
+
+struct Slot {
+    last_read: Instant,
+    reconstruction: ReconstructionSlot,
+}
+
+#[derive(Default)]
+struct Slots {
+    by_session: HashMap<String, Slot>,
+    sweeper_running: bool,
+}
+
+/// The gateway's per-session reconstruction memo. See the module docs.
+pub struct ReferenceScreenCache {
+    slots: parking_lot::Mutex<Slots>,
+    /// Terminals this cache built for full replays; a test reads it to prove reads were served
+    /// from the memo.
+    #[cfg(test)]
+    mirrors_built: std::sync::atomic::AtomicUsize,
+}
+
+/// What a resume attach says about the output since the cached read.
+enum Resume {
+    /// No output since; the cached snapshot is current.
+    Unchanged,
+    /// Only the output after the cached sequence.
+    Delta(AttachmentSnapshot),
+    /// The backend answered with its whole history: usable as a full replay.
+    Whole(AttachmentSnapshot),
+    /// A gap or another discontinuity: a full attach is needed.
+    Discontinuous,
+}
+
+impl ReferenceScreenCache {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            slots: parking_lot::Mutex::new(Slots::default()),
+            #[cfg(test)]
+            mirrors_built: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    /// The pane's screen, as an uncached replay of its retained history would render it.
+    pub async fn read(
+        self: &Arc<Self>,
+        backend: &dyn RemoteSessionBackend,
+        session_id: &str,
+    ) -> Result<ReferenceScreenSnapshot, ReferenceScreenReadError> {
+        let details = backend
+            .describe_session(session_id)
+            .await
+            .map_err(ReferenceScreenReadError::Describe)?;
+        let geometry = (details.cols, details.rows);
+        let slot = self.slot(session_id);
+        let mut guard = slot.lock().await;
+        let cached = guard.take().filter(|cached| cached.geometry == geometry);
+
+        if let Some(mut cached) = cached {
+            if let Some(end) = cached.end_sequence {
+                let attachment = backend
+                    .attach_with_sequence(session_id, Some(end))
+                    .await
+                    .map_err(ReferenceScreenReadError::Attach)?;
+                match classify_resume(attachment.snapshot, end) {
+                    Resume::Unchanged => {
+                        let snapshot = cached.snapshot.clone();
+                        *guard = Some(cached);
+                        return Ok(snapshot);
+                    }
+                    Resume::Delta(delta) => {
+                        if let Some(mirror) = cached.mirror.take() {
+                            let next = replay(mirror, geometry, delta).await?;
+                            let snapshot = next.snapshot.clone();
+                            *guard = Some(next);
+                            return Ok(snapshot);
+                        }
+                    }
+                    Resume::Whole(history) => {
+                        let next = self.full_replay(geometry, history).await?;
+                        let snapshot = next.snapshot.clone();
+                        *guard = Some(next);
+                        return Ok(snapshot);
+                    }
+                    Resume::Discontinuous => {}
+                }
+            }
+        }
+
+        let attachment = backend
+            .attach_with_sequence(session_id, None)
+            .await
+            .map_err(ReferenceScreenReadError::Attach)?;
+        let next = self.full_replay(geometry, attachment.snapshot).await?;
+        let snapshot = next.snapshot.clone();
+        *guard = Some(next);
+        Ok(snapshot)
+    }
+
+    async fn full_replay(
+        &self,
+        geometry: (u16, u16),
+        history: AttachmentSnapshot,
+    ) -> Result<Reconstruction, ReferenceScreenReadError> {
+        let mirror = RemoteTerminalMirror::new(geometry.0, geometry.1)
+            .map_err(|error| ReferenceScreenReadError::Replay(error.to_string()))?;
+        #[cfg(test)]
+        self.mirrors_built
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        replay(mirror, geometry, history).await
+    }
+
+    /// The session's slot, marked read now; starts the sweeper when the memo becomes non-empty.
+    fn slot(self: &Arc<Self>, session_id: &str) -> ReconstructionSlot {
+        let now = Instant::now();
+        let mut slots = self.slots.lock();
+        sweep(&mut slots.by_session, now);
+        let slot = slots
+            .by_session
+            .entry(session_id.to_string())
+            .or_insert_with(|| Slot {
+                last_read: now,
+                reconstruction: Arc::default(),
+            });
+        slot.last_read = now;
+        let reconstruction = Arc::clone(&slot.reconstruction);
+        if !slots.sweeper_running {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                slots.sweeper_running = true;
+                runtime.spawn(sweep_until_empty(Arc::downgrade(self)));
+            }
+        }
+        reconstruction
+    }
+
+    #[cfg(test)]
+    fn mirrors_built(&self) -> usize {
+        self.mirrors_built.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    fn sweep_at(&self, now: Instant) -> usize {
+        let mut slots = self.slots.lock();
+        sweep(&mut slots.by_session, now);
+        slots.by_session.len()
+    }
+}
+
+/// Drops every reconstruction not read within the TTL; ends once the memo is empty or dropped.
+async fn sweep_until_empty(cache: Weak<ReferenceScreenCache>) {
+    loop {
+        tokio::time::sleep(REFERENCE_SCREEN_CACHE_TTL).await;
+        let Some(cache) = cache.upgrade() else {
+            return;
+        };
+        let mut slots = cache.slots.lock();
+        sweep(&mut slots.by_session, Instant::now());
+        if slots.by_session.is_empty() {
+            slots.sweeper_running = false;
+            return;
+        }
+    }
+}
+
+fn sweep(slots: &mut HashMap<String, Slot>, now: Instant) {
+    slots.retain(|_, slot| now.saturating_duration_since(slot.last_read) < REFERENCE_SCREEN_CACHE_TTL);
+}
+
+fn classify_resume(snapshot: AttachmentSnapshot, end: u64) -> Resume {
+    if snapshot.gap.is_some() || snapshot.history_incomplete {
+        return Resume::Discontinuous;
+    }
+    match snapshot.history_start_sequence {
+        // Nothing after `end`: the hub still ends where the cached read did.
+        None if snapshot.history_end_sequence == Some(end)
+            && snapshot.history_segments.iter().all(|segment| segment.bytes.is_empty()) =>
+        {
+            Resume::Unchanged
+        }
+        Some(start) if start > end && snapshot.history_end_sequence >= Some(start) => {
+            Resume::Delta(snapshot)
+        }
+        // A backend that does not resume by sequence answers with everything it retains.
+        Some(start) if start <= end => Resume::Whole(snapshot),
+        _ => Resume::Discontinuous,
+    }
+}
+
+/// Feeds `history` into `mirror` (sized at `geometry`) off the reactor and reads the screen.
+async fn replay(
+    mut mirror: RemoteTerminalMirror,
+    geometry: (u16, u16),
+    history: AttachmentSnapshot,
+) -> Result<Reconstruction, ReferenceScreenReadError> {
+    // History that lost output to a replay gap, with no full-screen reset since, is not the
+    // whole screen even on a full attach: it is read as gapped.
+    let whole = history.gap.is_none() && !history.history_incomplete;
+    let end_sequence = history.history_end_sequence;
+    let segments = history.history_segments;
+    crate::ipc::run_blocking(move || {
+        Ok::<_, crate::ipc::error::IpcError>((|| -> Result<Reconstruction, ReferenceScreenReadError> {
+            let reusable = whole && replay_ends_at(&segments, geometry) == geometry;
+            let snapshot = snapshot_reference_screen_segments(
+                &mut mirror,
+                whole.then_some(segments.as_slice()),
+            )
+            .map_err(ReferenceScreenReadError::Replay)?;
+            Ok(Reconstruction {
+                geometry,
+                end_sequence,
+                mirror: reusable.then_some(mirror),
+                snapshot,
+            })
+        })())
+    })
+    .await
+    .map_err(|error| ReferenceScreenReadError::Replay(error.message))?
+}
+
+/// The size a mirror at `start` is at after `segments` replay at their recorded geometry.
+fn replay_ends_at(segments: &[HistorySegment], start: (u16, u16)) -> (u16, u16) {
+    segments
+        .iter()
+        .rev()
+        .find_map(|segment| segment.cols.zip(segment.rows))
+        .unwrap_or(start)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remote::backend::RemoteSessionDetails;
+    use crate::terminal::{SessionAttachment, TerminalOutputHub, TerminalSignal};
+    use futures_util::future::BoxFuture;
+
+    struct HubBackend {
+        session_id: String,
+        hub: TerminalOutputHub,
+        geometry: std::sync::Mutex<(u16, u16)>,
+    }
+
+    impl HubBackend {
+        fn new(session_id: &str, cols: u16, rows: u16) -> Self {
+            let hub = TerminalOutputHub::default();
+            hub.register_session(session_id);
+            hub.record_initial_size(session_id, cols, rows);
+            Self {
+                session_id: session_id.to_string(),
+                hub,
+                geometry: std::sync::Mutex::new((cols, rows)),
+            }
+        }
+
+        fn publish(&self, bytes: &[u8]) {
+            self.hub.publish(&self.session_id, bytes.to_vec()).expect("published");
+        }
+
+        fn resize(&self, cols: u16, rows: u16) {
+            self.hub.record_resize(&self.session_id, cols, rows);
+            *self.geometry.lock().expect("geometry") = (cols, rows);
+        }
+    }
+
+    impl RemoteSessionBackend for HubBackend {
+        fn list_sessions(&self) -> BoxFuture<'_, Vec<String>> {
+            Box::pin(async move { vec![self.session_id.clone()] })
+        }
+        fn describe_session<'a>(
+            &'a self,
+            session_id: &'a str,
+        ) -> BoxFuture<'a, Result<RemoteSessionDetails, String>> {
+            Box::pin(async move {
+                if session_id != self.session_id {
+                    return Err("unknown session".to_string());
+                }
+                let (cols, rows) = *self.geometry.lock().expect("geometry");
+                Ok(RemoteSessionDetails {
+                    session_id: self.session_id.clone(),
+                    workspace_id: None,
+                    worktree_label: None,
+                    worktree_path: None,
+                    running: true,
+                    cols,
+                    rows,
+                })
+            })
+        }
+        fn attach_with_sequence<'a>(
+            &'a self,
+            session_id: &'a str,
+            after_sequence: Option<u64>,
+        ) -> BoxFuture<'a, Result<SessionAttachment, String>> {
+            Box::pin(async move {
+                self.hub
+                    .subscribe_with_sequence(session_id, after_sequence)
+                    .ok_or_else(|| "unknown session".to_string())
+            })
+        }
+        fn write_input<'a>(
+            &'a self,
+            _session_id: &'a str,
+            _data: &'a [u8],
+        ) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Err("read-only".to_string()) })
+        }
+        fn resize<'a>(
+            &'a self,
+            _session_id: &'a str,
+            _cols: u16,
+            _rows: u16,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Err("read-only".to_string()) })
+        }
+        fn signal<'a>(
+            &'a self,
+            _session_id: &'a str,
+            _signal: TerminalSignal,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Err("read-only".to_string()) })
+        }
+    }
+
+    /// The read before this change: a fresh mirror replaying the whole retained history.
+    async fn uncached(backend: &HubBackend) -> ReferenceScreenSnapshot {
+        let details = backend.describe_session(&backend.session_id).await.expect("details");
+        let attachment = backend
+            .attach_with_sequence(&backend.session_id, None)
+            .await
+            .expect("attachment");
+        let mut mirror = RemoteTerminalMirror::new(details.cols, details.rows).expect("mirror");
+        let whole = attachment.snapshot.gap.is_none() && !attachment.snapshot.history_incomplete;
+        snapshot_reference_screen_segments(
+            &mut mirror,
+            whole.then_some(attachment.snapshot.history_segments.as_slice()),
+        )
+        .expect("uncached snapshot")
+    }
+
+    const SESSION: &str = "reference-screen-cache";
+
+    #[tokio::test]
+    async fn reads_without_new_output_build_one_terminal_and_match_the_uncached_read() {
+        let backend = HubBackend::new(SESSION, 60, 12);
+        backend.publish(b"\x1b]2;agent\x07$ make\r\nbuilding...\r\n");
+        backend.publish("Approve? \u{2502} 1. Yes  2. No\r\n> ".as_bytes());
+        let cache = ReferenceScreenCache::new();
+        let expected = uncached(&backend).await;
+
+        for _ in 0..100 {
+            let snapshot = cache.read(&backend, SESSION).await.expect("cached read");
+            assert_eq!(snapshot, expected);
+        }
+
+        assert_eq!(cache.mirrors_built(), 1, "100 unchanged reads built more than one terminal");
+    }
+
+    #[tokio::test]
+    async fn an_incremental_read_after_new_output_equals_a_fresh_full_replay() {
+        let backend = HubBackend::new(SESSION, 40, 8);
+        backend.publish(b"line one\r\nline two\r\n");
+        let cache = ReferenceScreenCache::new();
+        assert_eq!(cache.read(&backend, SESSION).await.expect("first"), uncached(&backend).await);
+
+        backend.publish(b"\x1b]2;renamed\x07line three\r\n\x1b[2;1H\x1b[2Kreplaced two");
+        let incremental = cache.read(&backend, SESSION).await.expect("incremental");
+        assert_eq!(incremental, uncached(&backend).await);
+        assert!(incremental.text.contains("replaced two"));
+        assert_eq!(incremental.title, "renamed");
+
+        // Alternate screen entered after the cached read: the read shows the alt screen.
+        backend.publish(b"\x1b[?1049h\x1b[H\x1b[2Jalt screen menu\r\n> pick one");
+        let alt = cache.read(&backend, SESSION).await.expect("alt read");
+        assert_eq!(alt, uncached(&backend).await);
+        println!("L25_ALT {}", serde_json::json!({ "text": alt.text, "revision": alt.revision, "gap": alt.gap }));
+        assert!(alt.text.starts_with("alt screen menu"), "{:?}", alt.text);
+        assert!(!alt.text.contains("line three"));
+
+        assert_eq!(cache.mirrors_built(), 1, "new output was replayed from scratch");
+    }
+
+    #[tokio::test]
+    async fn a_resize_or_replay_gap_falls_back_to_a_full_replay() {
+        let backend = HubBackend::new(SESSION, 40, 8);
+        backend.publish(b"before resize\r\n");
+        let cache = ReferenceScreenCache::new();
+        cache.read(&backend, SESSION).await.expect("first");
+
+        backend.resize(30, 6);
+        backend.publish(b"after resize");
+        let resized = cache.read(&backend, SESSION).await.expect("resized");
+        assert_eq!(resized, uncached(&backend).await);
+        assert_eq!((resized.cols, resized.rows), (30, 6));
+        assert_eq!(cache.mirrors_built(), 2, "a new geometry is a new key");
+
+        backend.hub.publish_gap(SESSION).expect("gap");
+        backend.publish(b"\r\nafter gap");
+        let gapped = cache.read(&backend, SESSION).await.expect("gapped");
+        assert_eq!(gapped, uncached(&backend).await);
+        assert!(gapped.gap, "a read across a replay gap must stay gapped");
+        // Unchanged after the gap: served from the memo, still gapped.
+        assert_eq!(cache.read(&backend, SESSION).await.expect("again"), gapped);
+    }
+
+    #[tokio::test]
+    async fn a_reconstruction_is_dropped_after_the_ttl_without_reads() {
+        let backend = HubBackend::new(SESSION, 20, 4);
+        backend.publish(b"hello");
+        let cache = ReferenceScreenCache::new();
+        cache.read(&backend, SESSION).await.expect("read");
+        let now = Instant::now();
+
+        assert_eq!(cache.sweep_at(now), 1);
+        assert_eq!(cache.sweep_at(now + REFERENCE_SCREEN_CACHE_TTL), 0);
+
+        cache.read(&backend, SESSION).await.expect("read after expiry");
+        assert_eq!(cache.mirrors_built(), 2, "an expired reconstruction was reused");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn process_cpu_ticks() -> u64 {
+        let stat = std::fs::read_to_string("/proc/self/stat").expect("stat");
+        let fields: Vec<&str> = stat.rsplit_once(')').expect("comm").1.split_whitespace().collect();
+        fields[11].parse::<u64>().expect("utime") + fields[12].parse::<u64>().expect("stime")
+    }
+
+    /// QA evidence for todo 25: process CPU for 100 screen reads of a busy pane, cached and not.
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "measurement: run alone with --ignored --test-threads=1"]
+    async fn measure_cpu_of_one_hundred_screen_reads() {
+        let backend = HubBackend::new(SESSION, 120, 40);
+        for line in 0..6_000 {
+            backend.publish(
+                format!("\x1b[3{}m{line:05} build output with some colour and width \u{2502} \u{d55c}\u{ae00}\x1b[0m\r\n", line % 8)
+                    .as_bytes(),
+            );
+        }
+        backend.publish(b"\x1b[?1049h\x1b[H\x1b[2JApprove the command?\r\n> 1. Yes\r\n  2. No");
+        let history_bytes = backend
+            .hub
+            .subscribe_with_sequence(SESSION, None)
+            .expect("attachment")
+            .snapshot
+            .history
+            .len();
+        let cache = ReferenceScreenCache::new();
+        let expected = uncached(&backend).await;
+
+        let started = process_cpu_ticks();
+        let wall = Instant::now();
+        for _ in 0..100 {
+            assert_eq!(cache.read(&backend, SESSION).await.expect("cached read"), expected);
+        }
+        let cached_ticks = process_cpu_ticks() - started;
+        let cached_wall = wall.elapsed();
+
+        let started = process_cpu_ticks();
+        for _ in 0..100 {
+            assert_eq!(uncached(&backend).await, expected);
+        }
+        let uncached_ticks = process_cpu_ticks() - started;
+
+        // SAFETY: sysconf has no preconditions.
+        let hz = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).expect("clock ticks");
+        let cached_seconds = cached_ticks as f64 / hz as f64;
+        println!(
+            "L25_CPU {}",
+            serde_json::json!({
+                "reads": 100,
+                "history_bytes": history_bytes,
+                "clk_tck": hz,
+                "cached_cpu_ticks": cached_ticks,
+                "cached_cpu_seconds": cached_seconds,
+                "cached_wall_ms": cached_wall.as_millis(),
+                "terminals_built": cache.mirrors_built(),
+                "uncached_cpu_ticks": uncached_ticks,
+                "uncached_cpu_seconds": uncached_ticks as f64 / hz as f64,
+                "screen": expected.text,
+            })
+        );
+        assert_eq!(cache.mirrors_built(), 1);
+        assert!(cached_seconds < 1.0, "100 cached reads took {cached_seconds}s of CPU");
+        assert!(expected.text.starts_with("Approve the command?"), "{:?}", expected.text);
+    }
+}

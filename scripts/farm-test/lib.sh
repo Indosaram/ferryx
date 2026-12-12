@@ -1,0 +1,215 @@
+#!/usr/bin/env bash
+set -euo pipefail
+BUILD_PROFILE="${BUILD_PROFILE:-dev}"
+export CARGO_INCREMENTAL=0 CARGO_TERM_COLOR=never CARGO_PROFILE_DEV_DEBUG=0 CARGO_NET_RETRY=10 CMAKE_POLICY_VERSION_MINIMUM=3.5
+
+for _d in /usr/local/cargo/bin "$HOME/.cargo/bin"; do
+  case ":$PATH:" in *":$_d:"*) ;; *) [ -d "$_d" ] && PATH="$_d:$PATH" ;; esac
+done
+export PATH
+[ -d /usr/local/rustup ] && export RUSTUP_HOME="${RUSTUP_HOME:-/usr/local/rustup}"
+[ -d /usr/local/cargo ] && export CARGO_HOME="${CARGO_HOME:-/usr/local/cargo}"
+unset _d
+
+os() {
+  case "$(uname -s)" in
+    Linux) echo linux;;
+    Darwin) echo macos;;
+    MINGW*|MSYS*|CYGWIN*) echo windows;;
+    *) uname -s;;
+  esac
+}
+
+as_root() {
+  if [ "$(id -u 2>/dev/null || echo 1)" = 0 ]; then "$@"; elif command -v sudo >/dev/null; then sudo "$@"; else "$@"; fi
+}
+
+apt_install() {
+  command -v apt-get >/dev/null || return 0
+  as_root env DEBIAN_FRONTEND=noninteractive apt-get update -qq
+  as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$@" >/dev/null
+}
+
+need_tools() {
+  if ! command -v curl >/dev/null && [ "$(os)" = linux ]; then apt_install curl ca-certificates; fi
+  local missing=()
+  for t in "$@"; do command -v "$t" >/dev/null || missing+=("$t"); done
+  [ ${#missing[@]} -eq 0 ] && return 0
+  if [ "$(os)" = linux ]; then
+    local pkgs=(ca-certificates build-essential pkg-config)
+    for t in "${missing[@]}"; do
+      case "$t" in xz) pkgs+=(xz-utils);; *) pkgs+=("$t");; esac
+    done
+    apt_install "${pkgs[@]}"
+  fi
+}
+
+ensure_rustup() {
+  export PATH="$HOME/.cargo/bin:$PATH"
+  if ! command -v rustup >/dev/null; then
+    curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable >/dev/null
+    export PATH="$HOME/.cargo/bin:$PATH"
+  fi
+  command -v cc >/dev/null || [ "$(os)" != linux ] || apt_install build-essential pkg-config
+}
+
+ensure_protoc() {
+  local v="$1" asset dir="$HOME/.build-farm/protoc-$1"
+  case "$(os)" in
+    linux) asset=linux-x86_64;;
+    macos) asset=osx-aarch_64;;
+    windows) asset=win64;;
+  esac
+  if [ ! -d "$dir" ]; then
+    curl -sSLo /tmp/protoc.zip "https://github.com/protocolbuffers/protobuf/releases/download/v$v/protoc-$v-$asset.zip"
+    mkdir -p "$dir" && unzip -q -o /tmp/protoc.zip -d "$dir"
+  fi
+  export PROTOC="$dir/bin/protoc"
+  [ "$(os)" = windows ] && PROTOC="$PROTOC.exe"
+  "$PROTOC" --version
+}
+
+ensure_bun() {
+  export PATH="$HOME/.bun/bin:$PATH"
+  command -v bun >/dev/null && return 0
+  if [ "$(os)" = windows ]; then
+    powershell -NoProfile -Command "irm bun.sh/install.ps1 | iex" >/dev/null
+  else
+    curl -fsSL https://bun.sh/install | bash >/dev/null
+  fi
+  bun --version
+}
+
+# Normalize /etc/resolv.conf so Zig's resolver does not fail when a container omits the trailing newline.
+ensure_resolv_conf() {
+  local f=/etc/resolv.conf new=/tmp/.bf-resolv.new
+  [ -r "$f" ] || return 0
+  grep -E '^[[:space:]]*nameserver[[:space:]]+[0-9A-Fa-f:.]+' "$f" \
+    | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//' > "$new" 2>/dev/null || true
+  [ -s "$new" ] || { rm -f "$new"; return 0; }
+  printf '\n' >> "$new"
+  cmp -s "$new" "$f" && { rm -f "$new"; return 0; }
+  if cat "$new" > "$f" 2>/dev/null; then
+    echo "resolv.conf: normalized for zig resolver" >&2
+  else
+    echo "resolv.conf: write skipped, continuing" >&2
+  fi
+  rm -f "$new"
+}
+
+ensure_zig() {
+  local v="$1" key dir="$HOME/.build-farm/zig-$1"
+  ensure_resolv_conf
+  case "$(os)" in
+    linux) key=x86_64-linux;;
+    macos) key=aarch64-macos;;
+    windows) key=x86_64-windows;;
+  esac
+  if [ ! -x "$dir/zig" ] && [ ! -x "$dir/zig.exe" ]; then
+    mkdir -p "$dir"
+    if [ "$(os)" = windows ]; then
+      curl -sSLo /tmp/zig.zip "https://ziglang.org/download/$v/zig-$key-$v.zip"
+      unzip -q -o /tmp/zig.zip -d /tmp/zig-x && mv /tmp/zig-x/*/* "$dir/"
+    else
+      curl -sSL "https://ziglang.org/download/$v/zig-$key-$v.tar.xz" | tar -xJ -C "$dir" --strip-components=1
+    fi
+  fi
+  export PATH="$dir:$PATH"
+  zig version
+}
+
+ensure_tauri_linux_deps() {
+  [ "$(os)" = linux ] || return 0
+  apt_install libwebkit2gtk-4.1-dev build-essential file libxdo-dev libssl-dev \
+    libayatana-appindicator3-dev librsvg2-dev patchelf libasound2-dev pkg-config cmake
+}
+
+# Extra native deps ferryx needs beyond the Tauri baseline: libspa-sys (pipewire),
+# bindgen (libclang), and ffmpeg-sys-next. Symlink multiarch headers into /usr/include.
+ensure_ferryx_linux_deps() {
+  [ "$(os)" = linux ] || return 0
+  apt_install libpipewire-0.3-dev libspa-0.2-dev libclang-dev clang \
+    libavutil-dev libavcodec-dev libavformat-dev libavfilter-dev \
+    libswscale-dev libswresample-dev libavdevice-dev
+  local d b
+  for d in /usr/include/*-linux-gnu*/libav* /usr/include/*-linux-gnu*/libsw*; do
+    [ -e "$d" ] || continue
+    b=$(basename "$d")
+    [ -e "/usr/include/$b" ] || as_root ln -s "$d" "/usr/include/$b"
+  done
+}
+
+# Shared S3 compilation cache. Activates only when SCCACHE_ENDPOINT and AWS credentials are set.
+# Pins sccache 0.21.0 for basedirs (cross-checkout/cross-host keys) and incremental caching,
+# and sets SCCACHE_IDLE_TIMEOUT=0 so long single-crate compiles do not expire the server.
+ensure_sccache() {
+  [ -n "${SCCACHE_ENDPOINT:-}" ] && [ -n "${AWS_ACCESS_KEY_ID:-}" ] && [ -n "${AWS_SECRET_ACCESS_KEY:-}" ] || return 0
+  local v="${SCCACHE_VERSION:-0.21.0}" triple bin
+  case "$(os)-$(uname -m)" in
+    linux-x86_64) triple=x86_64-unknown-linux-musl;;
+    linux-aarch64) triple=aarch64-unknown-linux-musl;;
+    macos-arm64) triple=aarch64-apple-darwin;;
+    macos-x86_64) triple=x86_64-apple-darwin;;
+    *) triple=;;
+  esac
+  local dir="$HOME/.build-farm/sccache-$v"
+  if [ -n "$triple" ] && [ ! -x "$dir/sccache" ]; then
+    mkdir -p "$dir"
+    curl -sSL "https://github.com/mozilla/sccache/releases/download/v$v/sccache-v$v-$triple.tar.gz" \
+      | tar -xz -C "$dir" --strip-components=1 "sccache-v$v-$triple/sccache" \
+      || echo "sccache: download of $v failed" >&2
+    chmod +x "$dir/sccache" 2>/dev/null || true
+  fi
+  if [ -x "$dir/sccache" ]; then bin="$dir/sccache"; else bin=$(command -v sccache || true); fi
+  [ -n "$bin" ] || { echo "sccache: unavailable, continuing uncached" >&2; return 0; }
+  export RUSTC_WRAPPER="$bin"
+  unset SCCACHE_REDIS SCCACHE_REDIS_ENDPOINT SCCACHE_DIR SCCACHE_GHA_ENABLED AWS_PROFILE
+  export SCCACHE_IDLE_TIMEOUT="${SCCACHE_IDLE_TIMEOUT:-0}"
+  export SCCACHE_BUCKET="${SCCACHE_BUCKET:-sccache}"
+  export SCCACHE_REGION="${SCCACHE_REGION:-garage}"
+  export SCCACHE_S3_KEY_PREFIX="${SCCACHE_S3_KEY_PREFIX:-shared}"
+  export SCCACHE_S3_USE_SSL="${SCCACHE_S3_USE_SSL:-false}"
+  export SCCACHE_ALLOW_INCREMENTAL="${SCCACHE_ALLOW_INCREMENTAL:-cache}"
+  export SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS="${SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS:-CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH}"
+  local root; root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+  export SCCACHE_BASEDIRS="${SCCACHE_BASEDIRS:-$root:${CARGO_HOME:-$HOME/.cargo}:$HOME}"
+  "$bin" --stop-server >/dev/null 2>&1 || true
+  "$bin" --start-server >/dev/null 2>&1 || true
+  "$bin" --show-stats 2>/dev/null | grep -iE 'cache location|base directories|version' || true
+}
+
+cpu_quota() {
+  local q p
+  if [ -r /sys/fs/cgroup/cpu.max ]; then
+    read -r q p < /sys/fs/cgroup/cpu.max
+    if [ "$q" != "max" ] && [ -n "$p" ] && [ "$p" -gt 0 ] 2>/dev/null && [ "$q" -gt 0 ] 2>/dev/null; then
+      echo $(( (q + p - 1) / p ))
+      return
+    fi
+  fi
+  if [ -r /sys/fs/cgroup/cpu/cpu.cfs_quota_us ] && [ -r /sys/fs/cgroup/cpu/cpu.cfs_period_us ]; then
+    q=$(cat /sys/fs/cgroup/cpu/cpu.cfs_quota_us)
+    p=$(cat /sys/fs/cgroup/cpu/cpu.cfs_period_us)
+    if [ "$q" -gt 0 ] 2>/dev/null && [ "$p" -gt 0 ] 2>/dev/null; then
+      echo $(( (q + p - 1) / p ))
+      return
+    fi
+  fi
+  getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 2
+}
+
+build_jobs() {
+  local cpus mem_gb
+  if [ -n "${BUILD_JOBS:-}" ]; then echo "$BUILD_JOBS"; return; fi
+  cpus=$(cpu_quota)
+  if [ -r /proc/meminfo ]; then
+    mem_gb=$(( $(awk '/MemTotal/{print $2}' /proc/meminfo) / 1048576 ))
+    [ "$mem_gb" -lt 1 ] && mem_gb=1
+    local by_mem=$(( (mem_gb + 2) / 3 ))
+    [ "$by_mem" -lt "$cpus" ] && cpus=$by_mem
+  fi
+  [ "$cpus" -lt 1 ] && cpus=1
+  echo "$cpus"
+}
+
+echo "== farm-test recipe on $(os) $(uname -m), cpus=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc), jobs=$(build_jobs)"

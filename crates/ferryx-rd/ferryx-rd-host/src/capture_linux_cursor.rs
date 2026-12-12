@@ -159,6 +159,7 @@ impl CursorCapture {
             let file = anonymous_mem_file()?;
             let size = width * height * 4;
             file.set_len(u64::from(size))?;
+            let map = ShmMap::new(&file, size as usize)?;
             let pool = shm.create_pool(file.as_fd(), size as i32, qh, ());
             let buffer = pool.create_buffer(
                 0,
@@ -170,7 +171,8 @@ impl CursorCapture {
                 (),
             );
             self.buffer = Some(CachedBuffer {
-                file,
+                _file: file,
+                map,
                 _pool: pool,
                 buffer,
                 description: BufferDescription {
@@ -312,9 +314,7 @@ impl Dispatch<frame::ExtImageCopyCaptureFrameV1, ()> for CaptureState {
                     }
                     if let Some(b) = &mut c.buffer {
                         let d = b.description;
-                        let mut pixels = vec![0; (d.stride * d.height) as usize];
-                        b.file.seek(SeekFrom::Start(0))?;
-                        b.file.read_exact(&mut pixels)?;
+                        let pixels = &b.map.bytes()[..(d.stride * d.height) as usize];
                         let shape = crate::cursor::linux_shape(
                             d.width,
                             d.height,
@@ -328,7 +328,7 @@ impl Dispatch<frame::ExtImageCopyCaptureFrameV1, ()> for CaptureState {
                                 d.format,
                                 wl_shm::Format::Xrgb8888 | wl_shm::Format::Xbgr8888
                             ),
-                            &pixels,
+                            pixels,
                         );
                         if shape.is_some() {
                             c.shape = shape;

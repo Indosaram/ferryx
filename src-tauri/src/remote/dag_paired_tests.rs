@@ -357,8 +357,25 @@ async fn create_owned_worktree(
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn paired_dag_streams_from_authenticated_remote_host() {
+/// Both tests serve the desktop daemon's request loop (`handle_client`) in process, whose
+/// unoptimized poll frame alone is ~1.3 MB. The daemon runs it on
+/// [`crate::cli::DAEMON_WORKER_STACK_BYTES`] workers, so the fixture uses the same stack instead
+/// of tokio's 2 MiB default, which the loop plus the paired DAG path overflowed on macOS.
+fn daemon_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .thread_stack_size(crate::cli::DAEMON_WORKER_STACK_BYTES)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn paired_dag_streams_from_authenticated_remote_host() {
+    daemon_runtime().block_on(streams_from_authenticated_remote_host());
+}
+
+async fn streams_from_authenticated_remote_host() {
     let root = tempfile::tempdir().unwrap();
     let host_root = root.path().join("remote-workspace");
     std::fs::create_dir_all(&host_root).unwrap();
@@ -558,8 +575,12 @@ async fn paired_dag_streams_from_authenticated_remote_host() {
     outcome.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn paired_dag_scans_and_watches_workspace_worktree_runs() {
+#[test]
+fn paired_dag_scans_and_watches_workspace_worktree_runs() {
+    daemon_runtime().block_on(scans_and_watches_workspace_worktree_runs());
+}
+
+async fn scans_and_watches_workspace_worktree_runs() {
     let root = tempfile::tempdir().unwrap();
     let host_root = root.path().join("remote-workspace-with-worktree");
     std::fs::create_dir_all(&host_root).unwrap();

@@ -1,0 +1,17 @@
+#!/bin/sh
+# Ferryx sccache wrapper (cargo rustc-wrapper). Loads the shared S3 cache settings,
+# isolates them from any older ~/.config/sccache/config, and sets SCCACHE_BASEDIRS to this
+# checkout's root, CARGO_HOME and $HOME so worktrees and hosts share cache keys.
+set -a
+. "$HOME/.config/sccache/s3.env"
+set +a
+export SCCACHE_CONF="$HOME/.config/sccache/s3.toml"
+unset SCCACHE_REDIS SCCACHE_REDIS_ENDPOINT SCCACHE_DIR SCCACHE_GHA_ENABLED AWS_PROFILE
+d=$PWD root=
+while [ -n "$d" ] && [ "$d" != / ]; do
+  if [ -e "$d/.git" ]; then root=$d; break; fi
+  d=${d%/*}
+done
+ch=${CARGO_HOME:-$HOME/.cargo}
+export SCCACHE_BASEDIRS="${root:+$root:}$ch:$HOME"
+exec "$HOME/.local/share/sccache/0.21.0/sccache" "$@"

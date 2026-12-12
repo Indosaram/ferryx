@@ -78,7 +78,7 @@ fn daemon_json_vs_raw_framing_relative_speedup() {
     let json_msg = DaemonStreamMessage::Output {
         session_id: Cow::Borrowed("throughput-test-session"),
         sequence: 42,
-        data: Cow::Borrowed(&chunk),
+        data: bytes::Bytes::copy_from_slice(&chunk),
         metrics_read_unix_micros: None,
     };
 

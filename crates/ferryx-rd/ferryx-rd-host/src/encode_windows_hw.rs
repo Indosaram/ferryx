@@ -161,6 +161,8 @@ pub struct HwMftEncoder {
     parameter_sets: Vec<Vec<u8>>,
     pub scheduler: MftScheduler,
     force_keyframe: bool,
+    /// Fixed until the output type changes; cleared on `MF_E_TRANSFORM_STREAM_CHANGE`.
+    output_stream_info: Option<windows::Win32::Media::MediaFoundation::MFT_OUTPUT_STREAM_INFO>,
     _runtime: MediaFoundationRuntime,
 }
 
@@ -345,6 +347,7 @@ impl HwMftEncoder {
             parameter_sets,
             scheduler: MftScheduler::new(duration_hns),
             force_keyframe: true,
+            output_stream_info: None,
             _runtime: runtime,
         })
     }
@@ -408,8 +411,15 @@ impl HwMftEncoder {
     pub fn take_output(
         &mut self,
     ) -> Result<Option<crate::encode_windows::EncodedFrame>, EncodeError> {
-        // SAFETY: GetOutputStreamInfo queries whether the MFT provides output samples.
-        let stream_info = unsafe { self.transform.GetOutputStreamInfo(0)? };
+        let stream_info = match self.output_stream_info {
+            Some(info) => info,
+            None => {
+                // SAFETY: GetOutputStreamInfo queries whether the MFT provides output samples.
+                let info = unsafe { self.transform.GetOutputStreamInfo(0)? };
+                self.output_stream_info = Some(info);
+                info
+            }
+        };
         let provides_sample = stream_info.dwFlags
             & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32
                 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32)
@@ -448,6 +458,7 @@ impl HwMftEncoder {
             Ok(()) => {}
             Err(error) => {
                 if error.code() == MF_E_TRANSFORM_STREAM_CHANGE {
+                    self.output_stream_info = None;
                     // SAFETY: Re-query output type on dynamic stream format change.
                     let available_type = unsafe { self.transform.GetOutputAvailableType(0, 0)? };
                     unsafe {

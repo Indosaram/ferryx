@@ -2634,6 +2634,45 @@ async fn ssh_bridge_supervised_stdio_direction_round_trip() {
     assert_eq!(&chunk, b"supervised-stdio\n");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn ssh_bridge_supervised_mux_preserves_exit_code_127() {
+    let pool = std::sync::Arc::new(crate::ssh::transport_unix::MuxSupervisorPool::new(
+        true,
+        None,
+        Some(300),
+    ));
+    let args = vec![
+        "-c".to_string(),
+        "printf 'ferryx-ssh-helper: not found\\n' >&2; exit 127".to_string(),
+    ];
+    let handle = tokio::task::spawn_blocking(move || {
+        pool.spawn_transport("/bin/sh", &args, &[], None)
+    })
+    .await
+    .expect("spawn_blocking mux")
+    .expect("mux spawn_transport");
+    let owner = crate::ssh::transport_unix::Owner::from_mux(handle).expect("owner from mux");
+    let mut connection =
+        BridgeConnection::from_supervised_mux(owner).expect("connection from supervised mux");
+
+    let result = connection
+        .request("ping", serde_json::json!({}), Duration::from_secs(5))
+        .await;
+    let _ = connection.close().await;
+
+    match result {
+        Err(BridgeError::ProcessExited { code, stderr }) => {
+            assert_eq!(code, Some(127), "mux supervision must preserve exit code 127");
+            assert!(
+                stderr.contains("not found"),
+                "expected stderr from exited helper, got {stderr:?}"
+            );
+        }
+        other => panic!("expected BridgeError::ProcessExited with code 127, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn ssh_bridge_handshake_mismatch_returns_connection_closed() {
     let fixture1 = TestFixture::new("handshake-mismatch-1");

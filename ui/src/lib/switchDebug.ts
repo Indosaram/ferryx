@@ -56,7 +56,9 @@ export function isReleasePersistedInputEvent(event: string): boolean {
     // Worktree selection and workspace swaps/restores: rare, user-driven, and the only record of
     // which project's state a sidebar row or "New Terminal" acted on. Renders stay debug-only.
     || event.startsWith("worktree.")
-    || (event.startsWith("workspace.") && event !== "workspace.render");
+    || (event.startsWith("workspace.") && event !== "workspace.render")
+    // Periodic perf summaries (`perfCounters`): at most one record every 30 s.
+    || event.startsWith("app.perf.");
 }
 
 type SwitchDebugLoggerOptions = {

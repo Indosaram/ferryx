@@ -69,6 +69,15 @@ export function observeRequestedNativeSnapshot(request: NativeSnapshotRequest): 
   return null;
 }
 
+/**
+ * QA-only: activates the workspace tab the runner names through `activate-tab.request.json`
+ * (product side: `spawn_activate_tab_watcher`). Inert unless the private QA channel is on.
+ */
+export async function listenForNativeQaTabActivation(activateTab: (tabId: string) => void): Promise<() => void> {
+  if (!await nativeQaEnabled()) return () => {};
+  return listen<{ tabId: string }>("native_qa_activate_tab_request", event => activateTab(event.payload.tabId));
+}
+
 let snapshotObserver: Promise<() => void> | undefined;
 let snapshotObserverUsers = 0;
 

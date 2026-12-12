@@ -1655,7 +1655,7 @@ async fn ssh_reconnect_to_exited_target_publishes_its_final_output() {
         .await
         .expect("final output published before expiry")
         .unwrap();
-    assert_eq!(published, b"record-7;".to_vec());
+    assert_eq!(&published.bytes[..], b"record-7;");
 }
 
 #[tokio::test]

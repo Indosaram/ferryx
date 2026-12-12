@@ -768,7 +768,7 @@ export function NativeTerminalPane({
     let release: (() => void) | null = null;
     let cancelled = false;
     void nativeQaEnabled().then((enabled) => {
-      if (enabled && !cancelled) release = terminalEventBus.subscribeOutput(targetSessionId, () => undefined, false);
+      if (enabled && !cancelled) release = terminalEventBus.subscribeOutput(targetSessionId, () => undefined);
     }, () => undefined);
     return () => {
       cancelled = true;

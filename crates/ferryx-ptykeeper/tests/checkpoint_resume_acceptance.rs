@@ -23,7 +23,7 @@
 //!
 //! | Id | Contract | Covered here | Where the rest lives |
 //! |---|---|---|---|
-//! | F1 | reset the parser at the gap *before* later bytes; a split escape / split UTF-8 tail is never partially retained | yes, byte-exact (two cases) | daemon-side `gap_sink` ordering is `KeeperRuntime` (seam, see below) |
+//! | F1 | a reader behind the overwritten ring gets a gap carrying no bytes, then every later byte exactly once | yes, byte-exact | daemon-side `gap_sink` ordering is `KeeperRuntime` (seam, see below) |
 //! | F2 | the checkpoint's serialized state covers exactly its offset, and replay continues strictly above it - no byte double-covered, none missing | yes, byte-exact | the producer half is `CheckpointSource` (seam) |
 //! | F3 | an idle session checkpoints on its own within 60 s | **no** - seam | `keeper_session.rs::CheckpointClock::interval_elapsed` + the replay pump's idle-poll arm |
 //! | F4 | an aborted upload returns its charge | **no** - seam | `checkpoint.rs` in-crate test + `server.rs::OpenUploads::drop` |
@@ -63,7 +63,7 @@ use std::time::{Duration, Instant};
 
 use ferryx_ptykeeper::protocol::{self, Frame, Kind};
 use ferryx_ptykeeper::server::base64_encode;
-use ferryx_ptykeeper::{REPLAY_SESSION_BYTES};
+use ferryx_ptykeeper::rawlog::SHM_CAPACITY;
 use serde_json::{json, Value};
 
 /// The binary `cargo` built for this package. Cargo sets this for integration tests of the same
@@ -446,23 +446,18 @@ impl Harness {
         }
     }
 
-    /// Fills the replay log to exactly its cap, then returns the head (== the cap).
-    ///
-    /// Exactly full is the interesting state: the *next* push is the one that must reset, which is
-    /// what lets a case place the reset boundary on a chosen byte instead of wherever a bulk loop
-    /// happened to cross the cap.
-    fn fill_replay_to_cap(&mut self, session_id: &str, epoch: u64) -> u64 {
-        let cap = REPLAY_SESSION_BYTES as u64;
+    /// Writes a quarter more than the output ring holds, so its oldest records are overwritten, and
+    /// returns the head.
+    fn overflow_ring(&mut self, session_id: &str, epoch: u64) -> u64 {
+        let target = (SHM_CAPACITY + SHM_CAPACITY / 4) as u64;
         let filler = vec![b'x'; WRITE_CHUNK];
         let mut expected = 0u64;
-        while expected < cap {
-            let remaining = (cap - expected) as usize;
-            let take = remaining.min(filler.len());
+        while expected < target {
+            let take = ((target - expected) as usize).min(filler.len());
             expected += take as u64;
             self.write_and_await_head(session_id, epoch, &filler[..take], expected);
         }
-        assert_eq!(expected, cap);
-        cap
+        expected
     }
 }
 
@@ -575,155 +570,60 @@ fn the_transport_round_trips_opaque_bytes_before_it_is_relied_on() {
     }
 }
 
-/// **F1 (a).** The reset boundary lands inside a split escape sequence, and the run that caused it
-/// is discarded whole.
+/// **F1.** A reader whose bytes the ring already overwrote gets one gap, then resumes exactly once.
 ///
-/// Rev 5 requires the keeper to be byte-oriented: it must not claim to resume at a terminal-language
-/// boundary, and it must never feed a partially retained suffix to a parser. So the assertion is
-/// *not* "boundary-aligned state survived" - it is:
+/// The output log is a ring: once a session has produced more than its capacity, the oldest records
+/// are overwritten. A reader still behind them must never be handed a shortened answer it could take
+/// for a complete history:
 ///
-/// 1. the gap is reported with the resume offset at the keeper's own head;
-/// 2. the retained suffix is empty at the moment of the reset, i.e. nothing of the old window was
-///    kept;
-/// 3. the discarded run is exactly the escape-fragment this case wrote, so no part of that fragment
-///    is ever replayed;
-/// 4. the retained bytes after the resume offset are exactly the later bytes, so the consumer that
-///    resumes there sees a consistent stream.
+/// 1. the attach reports a gap naming the offset it asked from and the oldest byte still retained;
+/// 2. it carries no bytes, so nothing after the gap can reach a parser before the reset;
+/// 3. a replay from the reported offset is inside the window and returns every byte from there to the
+///    head exactly once, ending with the marker written after the overflow.
 #[test]
-fn f1_a_reset_lands_inside_a_split_escape_and_discards_that_run_whole() {
+fn f1_a_reader_behind_the_overwritten_window_gets_a_gap_then_every_later_byte_once() {
     let mut harness = Harness::start();
-    let session_id = "f1a-split-escape";
+    let session_id = "f1-ring-overwrite";
     let epoch = 1;
     harness.spawn_echo(session_id, epoch);
-    let cap = harness.fill_replay_to_cap(session_id, epoch);
-    assert_eq!(harness.head(session_id), cap, "the replay log should be exactly full");
+    let filled = harness.overflow_ring(session_id, epoch);
 
-    // The trigger run: an incomplete CSI. It cannot be retained - the log is full and never trims
-    // from the front - so its three bytes become the gap's lost range and the resume offset moves
-    // to the head, which is *inside* the sequence.
-    let trigger = b"\x1b[3";
-    harness.write_and_await_head(session_id, epoch, trigger, cap + trigger.len() as u64);
+    let marker = b"\x1b[31m\xe4\xb8\xadMARK";
+    harness.write_and_await_head(session_id, epoch, marker, filled + marker.len() as u64);
+    let head = filled + marker.len() as u64;
 
-    // Asked from `cap`: the consumer holds every byte up to there, so the gap's `requested` offset is
-    // the first byte it could not retain - which is what this case is about. Asking from 0 would
-    // make the same field read 0 (the caller's own offset, by contract) and the assertion below
-    // would be measuring the test's argument instead of the keeper's loss.
-    let after_reset = attach(&mut harness, session_id, epoch + 1, cap);
-    let gap = after_reset.gap.expect("an overflow must report a replay gap");
-    assert_eq!(
-        gap.requested, cap,
-        "the gap must name the offset the consumer asked from and did not get"
-    );
-    assert_eq!(
-        gap.available,
-        cap + trigger.len() as u64,
-        "the gap must resume at the keeper's head"
-    );
+    let behind = attach(&mut harness, session_id, epoch + 1, 0);
+    let gap = behind.gap.expect("a reader behind the overwritten window must get a gap");
+    assert_eq!(gap.requested, 0, "the gap must name the offset the consumer asked from");
     assert!(
-        gap.retained > gap.requested,
-        "the retained bound {} must be above the offset the gap declared lost ({}), or the log \
-         would be claiming bytes it just said were gone",
-        gap.retained,
-        gap.requested
+        gap.available > 0 && gap.available < head,
+        "the reader resumes at the oldest retained byte, {} of {head}",
+        gap.available
     );
-    let resumed = gap.available;
-    assert_eq!(
-        after_reset.sequence_offset, resumed,
-        "the ack's offset must be the resume offset, or a consumer would resume past bytes it has"
-    );
+    assert_eq!(gap.retained, gap.available, "the retained bound is where the reader resumes");
     assert!(
-        after_reset.data.is_empty(),
-        "the retained suffix must be discarded whole, but {} bytes came back",
-        after_reset.data.len()
+        behind.data.is_empty(),
+        "a gap carries no bytes, so none can reach a parser before its reset: {} came back",
+        behind.data.len()
     );
 
-    // Later bytes, including a UTF-8 character the reset did not see the start of. They are retained
-    // normally: the reset happened before them, and a consumer resuming at `resumed` sees them all.
-    let later = b"1m\xe4\xb8\xadOK";
-    harness.write_and_await_head(session_id, epoch + 1, later, resumed + later.len() as u64);
-
-    let replay = harness.replay_from(session_id, epoch + 1, resumed);
-    assert!(
-        replay.gap.is_none(),
-        "a replay from the resume offset is inside the retained window and must not report a gap: \
-         {:?}",
-        replay.gap
-    );
+    let mut resumed = Vec::new();
+    let mut from = gap.available;
+    loop {
+        let page = harness.replay_from(session_id, epoch + 1, from);
+        assert!(page.gap.is_none(), "a replay from the reported offset is inside the window: {:?}", page.gap);
+        from += page.data.len() as u64;
+        assert_eq!(page.offset, from, "REPLAY_END names the offset the page ended at");
+        resumed.extend(page.data);
+        if !page.more {
+            break;
+        }
+    }
+    assert_eq!(from, head, "the replay must cover every byte up to the head");
+    assert_eq!(resumed.len() as u64, head - gap.available);
+    assert!(resumed.ends_with(marker), "the bytes written after the overflow arrive last");
     assert_eq!(
-        replay.data,
-        later.to_vec(),
-        "the bytes above the resume offset must be exactly the bytes written after the reset"
-    );
-    assert_eq!(
-        replay.offset,
-        resumed + later.len() as u64,
-        "the run must end at the head, so it covers every byte above the resume offset exactly once"
-    );
-    assert!(!replay.more, "the whole retained suffix must arrive in one run at this size");
-}
-
-/// **F1 (b).** A UTF-8 character split across the reset boundary is never partially retained.
-///
-/// The conversion of "reset before later bytes" into an observable: a consumer resuming at the
-/// reported offset can rebuild the stream, while the byte sequence the reset cut is not spliced into
-/// it. Feeding the resume tail to a fresh parser must therefore be able to complete the character -
-/// the leading bytes are in the tail, not stranded in a dropped suffix the consumer was never told
-/// about.
-#[test]
-fn f1_b_bytes_after_a_gap_resume_exactly_once_from_the_reported_offset() {
-    let mut harness = Harness::start();
-    let session_id = "f1b-split-utf8";
-    let epoch = 1;
-    harness.spawn_echo(session_id, epoch);
-    let cap = harness.fill_replay_to_cap(session_id, epoch);
-
-    // The reset trigger is a *single* byte, so the cut lands one byte into the multi-byte sequence
-    // this case writes across two frames. `\xe4` alone is an incomplete UTF-8 lead byte.
-    harness.write_and_await_head(session_id, epoch, b"\xe4", cap + 1);
-    let head = cap + 1;
-
-    // Asked from `cap`, the offset a consumer that has everything up to the full window holds: the
-    // gap then names the lead byte itself as the first byte it could not retain, instead of naming
-    // whatever offset this test happened to pass in.
-    let after_reset = attach(&mut harness, session_id, epoch + 1, cap);
-    let gap = after_reset.gap.expect("an overflow must report a replay gap");
-    assert_eq!(gap.requested, cap, "the gap must name the offset the consumer asked from");
-    assert_eq!(gap.available, head, "the resume offset must be the head at the reset");
-    assert_eq!(
-        gap.available - gap.requested,
-        1,
-        "exactly the one lead byte at the reset boundary is lost, and not the later bytes"
-    );
-    assert_eq!(
-        gap.retained, head,
-        "the discarded suffix is gone whole, so nothing is claimed as retained at the reset"
-    );
-    let resumed = gap.available;
-    assert!(
-        after_reset.data.is_empty(),
-        "the partial UTF-8 lead byte must not be retained: {} bytes came back",
-        after_reset.data.len()
-    );
-
-    // The remaining bytes of the same character, then a marker. Delivery is exactly once: one write
-    // is one appearance, so a duplicated byte at the seam is visible as a count of two.
-    let rest = b"\xb8\xadMARK";
-    harness.write_and_await_head(session_id, epoch + 1, rest, resumed + rest.len() as u64);
-
-    let replay = harness.replay_from(session_id, epoch + 1, resumed);
-    assert!(
-        replay.gap.is_none(),
-        "a replay from the reported resume offset must be inside the retained window: {:?}",
-        replay.gap
-    );
-    let data = replay.data;
-    assert_eq!(
-        data,
-        rest.to_vec(),
-        "the stream above the resume offset must be exactly the post-reset writes"
-    );
-    assert_eq!(
-        data.windows(4).filter(|window| *window == b"MARK").count(),
+        resumed.windows(4).filter(|window| *window == b"MARK").count(),
         1,
         "the marker must appear exactly once, so the seam neither duplicated nor dropped a byte"
     );

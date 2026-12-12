@@ -1,5 +1,4 @@
 use ferryx_lib::terminal::output_hub::{TerminalOutputHub, machine_output::*};
-use std::sync::Arc;
 use tokio::time::{timeout, Duration};
 
 #[tokio::test]
@@ -67,13 +66,13 @@ async fn payload_is_released_when_subscription_is_dropped() {
     hub.register_session("held");
     let held = hub.subscribe_machine("held", None).unwrap().unwrap();
     let chunk = hub.publish("held", vec![1; 4096]).unwrap();
-    let weak = Arc::downgrade(&chunk.bytes);
+    let payload = chunk.bytes.clone();
     drop(chunk);
-    assert!(weak.upgrade().is_some());
+    assert!(!payload.is_unique(), "the queued frame still shares the payload");
     // When the subscription is dropped without another publish.
     drop(held);
     // Then the queued payload is released immediately.
-    assert!(weak.upgrade().is_none());
+    assert!(payload.is_unique());
 }
 
 #[tokio::test]
@@ -99,12 +98,12 @@ async fn snapshot_precedes_live_output_when_replay_has_a_gap() {
     let MachineAttachment { snapshot, mut receiver, .. } = hub.subscribe_machine("held", Some(0)).unwrap().unwrap();
     // When a publisher emits after the atomic attachment.
     let chunk = hub.publish("held", b"live".to_vec()).unwrap();
-    // Then replay ends immediately before live output and Arc payload identity survives.
+    // Then replay ends immediately before live output and payload identity survives.
     assert_eq!(snapshot.value.history, b"new!");
     assert_eq!(snapshot.value.gap.unwrap().available_from_sequence, 2);
     let received = receiver.recv().await.unwrap();
     assert_eq!(received.value.sequence, snapshot.value.history_end_sequence.unwrap() + 1);
-    assert!(Arc::ptr_eq(&chunk.bytes, &received.value.bytes));
+    assert_eq!(chunk.bytes.as_ptr(), received.value.bytes.as_ptr());
 }
 
 #[test]

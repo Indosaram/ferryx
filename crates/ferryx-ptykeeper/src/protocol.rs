@@ -167,6 +167,18 @@ pub enum Kind {
     // -- keeper administration ------------------------------------------------------------------
     /// `{sessionId, epoch}` -- releases the attachment but keeps the session and its PTY.
     Detach = 0x0090,
+
+    // -- PTY fd handoff (`fd-handoff-v1`) -------------------------------------------------------
+    /// `{sessionId, epoch}` -> `ACQUIRE_PTY_ACK` carrying two descriptors, `[pty_master,
+    /// output_log]`. The keeper parks its own reader first, then hands the writer role of the
+    /// session's shared output log to the caller, which from then on reads the PTY itself. Refused
+    /// while another connection holds the PTY. The role returns to the keeper on `RELEASE_PTY` or
+    /// when the acquiring connection closes, never earlier.
+    AcquirePty = 0x00a0,
+    /// `{sessionId, epoch, rawlogCapacity, writeOffset, nextSeq, writerEpoch}`.
+    AcquirePtyAck = 0x00a1,
+    /// `{sessionId}` -- the caller stopped reading; the keeper resumes. Echoed on success.
+    ReleasePty = 0x00a2,
     /// `{code, message, offset?}`.
     Error = 0x00f0,
     /// The keeper is about to exit; the peer should reconnect after it is replaced.
@@ -205,6 +217,9 @@ impl Kind {
             0x0086 => CheckpointFetchChunk,
             0x0087 => CheckpointFetchEnd,
             0x0090 => Detach,
+            0x00a0 => AcquirePty,
+            0x00a1 => AcquirePtyAck,
+            0x00a2 => ReleasePty,
             0x00f0 => Error,
             0x00f1 => Shutdown,
             _ => return None,

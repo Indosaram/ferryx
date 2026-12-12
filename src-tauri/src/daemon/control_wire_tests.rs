@@ -139,7 +139,7 @@ async fn rejected_commit_after_reader_pause_keeps_the_session_on_the_predecessor
     let (session_id, mut output) = manager
         .spawn(portable_pty::CommandBuilder::new("/bin/sh"), 80, 24)
         .expect("spawn a local session");
-    let export = manager.export_session(&session_id).expect("export parks the reader");
+    let export = manager.export_session_off_runtime(&session_id).await.expect("export parks the reader");
     server.handover_manager.note_transferred_local(&session_id);
     server
         .handover_manager
@@ -245,7 +245,7 @@ async fn expired_handover_with_an_exported_session_rolls_back_and_resumes_the_re
         .spawn(portable_pty::CommandBuilder::new("/bin/sh"), 80, 24)
         .expect("spawn a local session");
     // The candidate exported the session (its reader is parked) and then died before committing.
-    let export = manager.export_session(&session_id).expect("export parks the reader");
+    let export = manager.export_session_off_runtime(&session_id).await.expect("export parks the reader");
     server.handover_manager.note_transferred_local(&session_id);
     assert_eq!(
         server.handover_manager.status(),
@@ -1307,7 +1307,7 @@ async fn windows_loopback_peers_are_told_apart_by_their_owning_process() {
             tokio::select! {
                 accepted = listener.accept() => break accepted.unwrap().0,
                 chunk = output.recv(), if open => match chunk {
-                    Ok(chunk) if chunk.windows(4).any(|w| w == b"\x1b[6n") => {
+                    Ok(chunk) if chunk.bytes.windows(4).any(|w| w == b"\x1b[6n") => {
                         server.terminal_service.write_input(&pane_id, b"\x1b[1;1R").unwrap();
                     }
                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}

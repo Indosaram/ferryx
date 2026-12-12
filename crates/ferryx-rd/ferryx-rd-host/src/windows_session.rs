@@ -13,6 +13,11 @@ use std::time::Duration;
 /// everywhere.
 pub const SUBCOMMAND: &str = "rd-host";
 
+/// Marker written by the service supervisor for every spawned session worker.
+/// Includes both the subcommand and flag so `is_reapable_worker` matches it on
+/// SCM restart.
+pub const WORKER_RECORD_COMMAND: &str = "rd-host --session-worker";
+
 /// A desktop of `WinSta0`. `Winlogon` is the secure desktop: a worker bound to
 /// `Default` loses DXGI access the moment Windows switches to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,6 +178,62 @@ pub fn service_store_security_descriptor() -> &'static str {
     "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
 }
 
+/// Directory holding per-session loopback control endpoints for service-owned
+/// session workers: `%ProgramData%\FerryxRdControl`.
+///
+/// Kept as a sibling of `%ProgramData%\MahoRD` so the pairing store directory
+/// retains its strict SYSTEM/Administrators-only DACL without granting any
+/// traverse right to non-admin users.
+pub fn worker_control_dir(program_data: &str) -> PathBuf {
+    PathBuf::from(program_data).join("FerryxRdControl")
+}
+
+/// Per-session worker control discovery file:
+/// `%ProgramData%\FerryxRdControl\session-<id>.json`.
+pub fn worker_control_path(program_data: &str, session_id: u32) -> PathBuf {
+    worker_control_dir(program_data).join(format!("session-{session_id}.json"))
+}
+
+/// SDDL for `%ProgramData%\FerryxRdControl`.
+///
+/// `P` cuts `%ProgramData%` inheritance. SYSTEM and Administrators get full
+/// control; Authenticated Users get only `FILE_TRAVERSE` (`0x20`) on the
+/// directory itself (non-inherited) so an unprivileged session daemon can open
+/// its own known `session-<id>.json` path without listing the directory or
+/// reading/writing any file inside it.
+pub fn worker_control_dir_sddl() -> &'static str {
+    "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x20;;;AU)"
+}
+
+/// Validates a Windows string SID (`S-1-<authority>-<subauth>...`) before
+/// interpolating it into an SDDL ACE so malformed input can never inject ACEs.
+pub fn is_valid_windows_sid(sid: &str) -> bool {
+    let mut parts = sid.split('-');
+    if parts.next() != Some("S") || parts.next() != Some("1") {
+        return false;
+    }
+    let rest: Vec<&str> = parts.collect();
+    if rest.len() < 2 || rest.len() > 16 {
+        return false;
+    }
+    rest.iter().all(|part| {
+        !part.is_empty() && part.len() <= 15 && part.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+/// SDDL for one `session-<id>.json` worker control file.
+///
+/// Grants read-only (`FR`) access to the specific console user SID logged into
+/// that session, alongside full control for SYSTEM and Administrators. When no
+/// user is logged in (pre-logon screen) or the SID is invalid, falls back to
+/// SYSTEM and Administrators only.
+pub fn worker_control_file_sddl(user_sid: Option<&str>) -> String {
+    match user_sid.filter(|sid| is_valid_windows_sid(sid)) {
+        Some(sid) => format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;{sid})"),
+        None => "D:P(A;;FA;;;SY)(A;;FA;;;BA)".to_owned(),
+    }
+}
+
 /// Whether a running process is a session worker left by a previous service
 /// instance, and so safe to terminate at startup.
 ///
@@ -184,7 +245,10 @@ pub fn service_store_security_descriptor() -> &'static str {
 /// all `ferryx.exe`, so the image name alone would match the user's GUI and the
 /// daemon. Both the subcommand and the flag must be present.
 pub fn is_reapable_worker(image_name: &str, command_line: &str) -> bool {
-    if !image_name.eq_ignore_ascii_case("ferryx.exe") {
+    if !image_name.eq_ignore_ascii_case("ferryx.exe")
+        && !image_name.eq_ignore_ascii_case("ferryx-cli.exe")
+        && !image_name.eq_ignore_ascii_case("ferryx-daemon.exe")
+    {
         return false;
     }
     let mut has_subcommand = false;
@@ -253,16 +317,31 @@ const OTHER_FAILURE_ABORT_THRESHOLD: u32 = 30;
 const REACQUIRE_FLOOR_MILLIS: u64 = 33;
 const REACQUIRE_CAP_MILLIS: u64 = 1000;
 
-/// Polling interval while a session worker waits for a capturable output.
+/// Longest pause between two output probes while waiting for a capturable output.
 pub const WORKER_OUTPUT_POLL: Duration = Duration::from_millis(500);
 
-/// Whether a worker that cannot yet describe an output should keep waiting.
+const OUTPUT_WAIT_FLOOR_MILLIS: u64 = 50;
+
+/// Pause before output probe `attempt + 1`: doubling from 50 ms, capped at
+/// [`WORKER_OUTPUT_POLL`], so a display that appears a moment later is found
+/// quickly and a missing one is not probed more than twice a second.
+pub fn output_wait_backoff(attempt: u32) -> Duration {
+    let cap = WORKER_OUTPUT_POLL.as_millis() as u64;
+    let millis = OUTPUT_WAIT_FLOOR_MILLIS
+        .checked_shl(attempt)
+        .unwrap_or(cap)
+        .min(cap);
+    Duration::from_millis(millis)
+}
+
+/// Whether a caller that cannot yet describe an output should keep waiting.
 ///
 /// A worker spawned onto the secure desktop starts before DXGI can enumerate an
 /// output. Exiting there makes the supervisor respawn it in a tight loop, so the
-/// worker waits instead, bounded so a genuinely displayless host still gives up.
-pub fn keep_waiting_for_output(elapsed: Duration) -> bool {
-    elapsed < WORKER_OUTPUT_STARTUP_LIMIT
+/// worker waits instead, bounded by `limit` so a genuinely displayless host
+/// still gives up.
+pub fn keep_waiting_for_output(elapsed: Duration, limit: Duration) -> bool {
+    elapsed < limit
 }
 
 /// How long a session worker waits for an output before giving up.
@@ -523,12 +602,22 @@ mod tests {
             ),
             "matching is case- and spacing-insensitive"
         );
+        assert!(
+            is_reapable_worker("ferryx-cli.exe", WORKER_RECORD_COMMAND),
+            "a session worker spawned from ferryx-cli.exe must also be reaped"
+        );
+        assert!(
+            is_reapable_worker("ferryx-daemon.exe", WORKER_RECORD_COMMAND),
+            "a session worker spawned from ferryx-daemon.exe must also be reaped"
+        );
 
         // Then: everything else is left alone.
         for (name, command) in [
             ("ferryx.exe", "rd-host --service-run"),
             ("ferryx.exe", ""),
             ("ferryx.exe", "--daemon"),
+            ("ferryx-cli.exe", "--daemon"),
+            ("ferryx-daemon.exe", "--daemon"),
             ("ferryx.exe", "rd-host --pin generate"),
             ("ferryx.exe", "--session-worker"),
             ("ferryx-rd-client.exe", "--session-worker"),
@@ -636,7 +725,7 @@ mod tests {
         ] {
             // Then: it keeps waiting rather than exiting into a respawn loop.
             assert!(
-                keep_waiting_for_output(elapsed),
+                keep_waiting_for_output(elapsed, WORKER_OUTPUT_STARTUP_LIMIT),
                 "gave up after {elapsed:?}"
             );
         }
@@ -647,11 +736,20 @@ mod tests {
         ] {
             // Then: a genuinely displayless host still terminates.
             assert!(
-                !keep_waiting_for_output(elapsed),
+                !keep_waiting_for_output(elapsed, WORKER_OUTPUT_STARTUP_LIMIT),
                 "waited forever at {elapsed:?}"
             );
         }
         assert!(WORKER_OUTPUT_POLL < WORKER_OUTPUT_STARTUP_LIMIT);
+    }
+
+    #[test]
+    fn output_probes_back_off_to_the_poll_cap() {
+        let waits: Vec<u64> = (0..6)
+            .map(|attempt| output_wait_backoff(attempt).as_millis() as u64)
+            .collect();
+        assert_eq!(waits, [50, 100, 200, 400, 500, 500]);
+        assert_eq!(output_wait_backoff(u32::MAX), WORKER_OUTPUT_POLL);
     }
 
     #[test]
@@ -737,5 +835,50 @@ mod tests {
             Duration::from_secs(5),
             Duration::from_secs(30)
         ));
+    }
+
+    #[test]
+    fn worker_control_paths_and_sddl_isolate_each_console_session() {
+        let path = worker_control_path("C:\\ProgramData", 2);
+        assert_eq!(
+            path,
+            PathBuf::from("C:\\ProgramData")
+                .join("FerryxRdControl")
+                .join("session-2.json")
+        );
+
+        let dir_sddl = worker_control_dir_sddl();
+        assert!(dir_sddl.starts_with("D:P"));
+        assert!(dir_sddl.contains("(A;;FA;;;SY)"));
+        assert!(dir_sddl.contains("(A;;FA;;;BA)"));
+        assert!(dir_sddl.contains("(A;;0x20;;;AU)"));
+        assert!(!dir_sddl.contains("OICI"), "AU traverse must not inherit to files");
+
+        let sid = "S-1-5-21-3623811015-3361044348-30300820-1013";
+        assert!(is_valid_windows_sid(sid));
+        assert_eq!(
+            worker_control_file_sddl(Some(sid)),
+            format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;{sid})")
+        );
+        assert_eq!(
+            worker_control_file_sddl(None),
+            "D:P(A;;FA;;;SY)(A;;FA;;;BA)"
+        );
+
+        for bad in [
+            "",
+            "S-1-5-21-100)(A;;FA;;;WD",
+            "S-2-5-21-100",
+            "S-1-5",
+            "S-1-5-abc",
+            "WD",
+        ] {
+            assert!(!is_valid_windows_sid(bad), "should reject {bad:?}");
+            assert_eq!(
+                worker_control_file_sddl(Some(bad)),
+                "D:P(A;;FA;;;SY)(A;;FA;;;BA)",
+                "malformed SID {bad:?} must fall back to SY/BA only"
+            );
+        }
     }
 }

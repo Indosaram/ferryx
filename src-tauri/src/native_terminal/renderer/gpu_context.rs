@@ -1,8 +1,10 @@
 //! WGPU device, queue, and GPU context management for terminal rendering.
 
 use parking_lot::{Mutex, ReentrantMutex};
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock, Weak};
 
+use super::atlas::{GlyphAtlasKey, SharedGlyphAtlas};
 use super::pipeline::RenderPipelines;
 use crate::native_terminal::error::NativeTerminalError;
 
@@ -159,6 +161,8 @@ pub struct GpuContext {
     pub instance: wgpu::Instance,
     pub adapter: wgpu::Adapter,
     pipelines: Arc<OnceLock<Arc<RenderPipelines>>>,
+    // Weak: an atlas lives exactly as long as some renderer holds it.
+    glyph_atlases: Arc<Mutex<HashMap<GlyphAtlasKey, Weak<Mutex<SharedGlyphAtlas>>>>>,
     pub device: Arc<wgpu::Device>,
     pub queue: Arc<wgpu::Queue>,
     pub adapter_info: wgpu::AdapterInfo,
@@ -309,6 +313,7 @@ impl GpuContext {
             instance,
             adapter,
             pipelines: Arc::new(OnceLock::new()),
+            glyph_atlases: Arc::new(Mutex::new(HashMap::new())),
             device: Arc::new(device),
             queue: Arc::new(queue),
             adapter_info,
@@ -323,6 +328,23 @@ impl GpuContext {
             self.pipelines
                 .get_or_init(|| Arc::new(RenderPipelines::new(&self.device))),
         )
+    }
+
+    /// Returns the glyph atlas every renderer on this device with `key` shares, creating it
+    /// when no live renderer holds one.
+    pub(crate) fn shared_glyph_atlas(&self, key: GlyphAtlasKey) -> Arc<Mutex<SharedGlyphAtlas>> {
+        let mut atlases = self.glyph_atlases.lock();
+        atlases.retain(|_, atlas| atlas.strong_count() > 0);
+        if let Some(atlas) = atlases.get(&key).and_then(Weak::upgrade) {
+            return atlas;
+        }
+        let pipelines = self.render_pipelines();
+        let atlas = Arc::new(Mutex::new(SharedGlyphAtlas::new(
+            &self.device,
+            &pipelines.atlas_layout,
+        )));
+        atlases.insert(key, Arc::downgrade(&atlas));
+        atlas
     }
 
     /// Creates a native window render surface using the same WGPU instance.

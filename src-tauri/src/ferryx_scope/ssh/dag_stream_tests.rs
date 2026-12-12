@@ -636,7 +636,10 @@ fn dag_stream_projects_large_raw_checkpoint_with_padding_definition() {
     assert_eq!(nodes.len(), 2);
     assert_eq!(nodes[0]["prompt"], "Analyze repository and produce plan");
     assert_eq!(nodes[0]["runStats"]["totalTokens"], 15000);
-    assert_eq!(nodes[1]["prompt"], "Execute verification and regression tests");
+    assert_eq!(
+        nodes[1]["prompt"],
+        "Execute verification and regression tests"
+    );
 
     // Frame serialized size must be compact (<300KiB) and well within 512KiB frame budget
     let frame_bytes = serde_json::to_vec(&frame).unwrap().len();
@@ -887,4 +890,161 @@ fn dag_stream_defers_dropped_record_when_addition_overflows_frame() {
         json!({ "subscriptionId": sub_id }),
     )
     .expect("unsubscribe");
+}
+
+fn subscribe(runtime: &Runtime, token: &str, project: &str) -> String {
+    let frame = call(
+        runtime,
+        token,
+        "dag.subscribe",
+        json!({ "projectId": project }),
+    )
+    .expect("subscribe");
+    frame["subscriptionId"].as_str().expect("id").to_string()
+}
+
+#[test]
+fn dag_subscriptions_on_one_runs_dir_share_one_watcher() {
+    let (runtime, _runtime_dir, project_dir) = runtime_with_project("tok-shared");
+    runs_dir(project_dir.path());
+    let ids: Vec<String> = (0..8)
+        .map(|_| subscribe(&runtime, "tok-shared", "project"))
+        .collect();
+    assert_eq!(runtime.dag_streams().subscription_count(), 8);
+    assert_eq!(runtime.dag_streams().watcher_count(), 1);
+
+    // A second project's directory gets a watcher of its own.
+    let other = tempfile::tempdir().expect("other project");
+    runs_dir(other.path());
+    call(
+        &runtime,
+        "tok-shared",
+        "project.register",
+        json!({ "id": "other", "path": other.path().to_string_lossy() }),
+    )
+    .expect("register other");
+    let other_id = subscribe(&runtime, "tok-shared", "other");
+    assert_eq!(runtime.dag_streams().watcher_count(), 2);
+
+    for id in ids.iter().chain(std::iter::once(&other_id)) {
+        call(
+            &runtime,
+            "tok-shared",
+            "dag.unsubscribe",
+            json!({ "subscriptionId": id }),
+        )
+        .expect("unsubscribe");
+    }
+    assert_eq!(runtime.dag_streams().subscription_count(), 0);
+    assert_eq!(runtime.dag_streams().watcher_count(), 0);
+}
+
+#[test]
+fn dag_checkpoint_write_reaches_every_subscriber_within_300ms() {
+    let (runtime, _runtime_dir, project_dir) = runtime_with_project("tok-latency");
+    let runtime = Arc::new(runtime);
+    let dir = runs_dir(project_dir.path());
+    let ids: Vec<String> = (0..2)
+        .map(|_| subscribe(&runtime, "tok-latency", "project"))
+        .collect();
+    assert!(
+        runtime.dag_streams().notifications_active(&ids[0]),
+        "the runs dir must be watched by change notifications, not polled"
+    );
+    let pending: Vec<_> = ids
+        .iter()
+        .map(|id| park_next(&runtime, "tok-latency", id, 5_000))
+        .collect();
+
+    let written = std::time::Instant::now();
+    write_checkpoint(
+        &dir,
+        "run.json",
+        &canonical_checkpoint("fast-run", "running"),
+    );
+    for receiver in pending {
+        let frame = receiver
+            .recv_timeout(BOUND)
+            .expect("update frame")
+            .expect("ok");
+        assert_eq!(run_ids(&frame), vec!["fast-run".to_string()]);
+    }
+    let elapsed = written.elapsed();
+    assert!(
+        elapsed <= Duration::from_millis(300),
+        "checkpoint took {elapsed:?} to reach its subscribers"
+    );
+
+    for id in ids {
+        call(
+            &runtime,
+            "tok-latency",
+            "dag.unsubscribe",
+            json!({ "subscriptionId": id }),
+        )
+        .expect("unsubscribe");
+    }
+}
+
+#[test]
+fn dag_recreated_runs_dir_resyncs_subscribers_and_keeps_streaming() {
+    let (runtime, _runtime_dir, project_dir) = runtime_with_project("tok-recreate");
+    let runtime = Arc::new(runtime);
+    let dir = runs_dir(project_dir.path());
+    let snapshot = canonical_checkpoint("kept-run", "running");
+    write_checkpoint(&dir, "run.json", &snapshot);
+    let ids: Vec<String> = (0..2)
+        .map(|_| subscribe(&runtime, "tok-recreate", "project"))
+        .collect();
+
+    let pending: Vec<_> = ids
+        .iter()
+        .map(|id| park_next(&runtime, "tok-recreate", id, 10_000))
+        .collect();
+    std::fs::remove_dir_all(&dir).expect("delete runs dir");
+    // The new directory appears complete (staged, then renamed into place), so its
+    // resync frame always carries the checkpoint. Byte-identical content: only a
+    // resync can report it again.
+    let staged = dir.with_file_name("runs.staged");
+    std::fs::create_dir_all(&staged).expect("stage runs dir");
+    write_checkpoint(&staged, "run.json", &snapshot);
+    std::fs::rename(&staged, &dir).expect("recreate runs dir");
+    for receiver in pending {
+        let frame = receiver
+            .recv_timeout(BOUND)
+            .expect("resync frame")
+            .expect("ok");
+        assert_eq!(frame["resync"], true, "recreated dir must resync: {frame}");
+        assert_eq!(run_ids(&frame), vec!["kept-run".to_string()]);
+    }
+
+    // The subscriptions keep streaming from the new directory.
+    let pending: Vec<_> = ids
+        .iter()
+        .map(|id| park_next(&runtime, "tok-recreate", id, 10_000))
+        .collect();
+    write_checkpoint(
+        &dir,
+        "next.json",
+        &canonical_checkpoint("next-run", "running"),
+    );
+    for receiver in pending {
+        let frame = receiver
+            .recv_timeout(BOUND)
+            .expect("update frame")
+            .expect("ok");
+        assert_eq!(frame["resync"], false);
+        assert_eq!(run_ids(&frame), vec!["next-run".to_string()]);
+    }
+    assert_eq!(runtime.dag_streams().watcher_count(), 1);
+
+    for id in ids {
+        call(
+            &runtime,
+            "tok-recreate",
+            "dag.unsubscribe",
+            json!({ "subscriptionId": id }),
+        )
+        .expect("unsubscribe");
+    }
 }

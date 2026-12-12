@@ -377,7 +377,7 @@ async fn attached_scrollbar_boundary_tracks_native_viewport_position() {
     tx.send(DaemonStreamMessage::Output {
         session_id: Cow::Borrowed(session_id),
         sequence: 1,
-        data: Cow::Owned(history.into_bytes()),
+        data: bytes::Bytes::from(history.into_bytes()),
         metrics_read_unix_micros: None,
     })
     .await
@@ -464,7 +464,7 @@ async fn selection_and_search_boundaries_reject_detached_and_unattached_sessions
     tx.send(DaemonStreamMessage::Output {
         session_id: Cow::Borrowed(session_id),
         sequence: 1,
-        data: Cow::Borrowed(b"alpha selection-needle-xyz omega\r\nsecond line\r\n"),
+        data: bytes::Bytes::from_static(b"alpha selection-needle-xyz omega\r\nsecond line\r\n"),
         metrics_read_unix_micros: None,
     })
     .await

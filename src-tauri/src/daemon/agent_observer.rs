@@ -273,7 +273,7 @@ async fn observe_session(
     let Some(service) = terminals.upgrade() else {
         return;
     };
-    // The raw output stream is only a wake signal: the history is dropped and every chunk's
+    // The output stream is only a wake signal: the history is dropped and every chunk's
     // bytes are ignored, since the hub's screen mirror has already parsed them.
     let Some((_history, mut output)) = service.output_hub().subscribe(&session_id) else {
         return;
@@ -1060,5 +1060,177 @@ mod tests {
         let screen = rows.unwrap().into_screen();
         assert_eq!((screen.cols, screen.rows), (300, 100));
         assert!(screen.text.contains("line 02499"));
+    }
+
+    macro_rules! agent_screen {
+        ($agent:literal, $name:literal) => {
+            (
+                concat!($agent, "/", $name),
+                include_str!(concat!("../agent_detect/fixtures/screens/", $agent, "/", $name, ".screen")),
+            )
+        };
+    }
+
+    /// Captured agent screens (tmux capture-pane) in every state the observer reports:
+    /// Claude, Codex and omo (the `omp` manifest) working, blocked on an approval or question,
+    /// and idle at the prompt, plus the reference-chat approval card.
+    const AGENT_SCREENS: &[(&str, &str)] = &[
+        agent_screen!("claude", "working"),
+        agent_screen!("claude", "lc-working"),
+        agent_screen!("claude", "local1-working"),
+        agent_screen!("claude", "approval"),
+        agent_screen!("claude", "trust"),
+        agent_screen!("claude", "idle"),
+        agent_screen!("claude", "after-turn-idle"),
+        agent_screen!("claude", "done"),
+        agent_screen!("codex", "working"),
+        agent_screen!("codex", "lc-working"),
+        agent_screen!("codex", "local1-working"),
+        agent_screen!("codex", "approval"),
+        agent_screen!("codex", "idle"),
+        agent_screen!("codex", "after-turn-idle"),
+        agent_screen!("codex", "done"),
+        agent_screen!("omp", "working"),
+        agent_screen!("omp", "working-2"),
+        agent_screen!("omp", "approval"),
+        agent_screen!("omp", "question-single"),
+        agent_screen!("omp", "question-multi"),
+        agent_screen!("omp", "idle"),
+        agent_screen!("omp", "idle-after-turn"),
+        agent_screen!("omp", "idle-after-interrupt"),
+        (
+            "reference-chat/claude-approval-command",
+            include_str!("../remote/reference_chat/fixtures/claude/prompt/approval-command.screen"),
+        ),
+    ];
+
+    /// The bytes a program writes to draw `screen` under `title`: set the title, clear, home,
+    /// then the rows.
+    fn draw(title: &str, screen: &str) -> Vec<u8> {
+        let mut bytes = format!("\x1b]2;{title}\x07\x1b[2J\x1b[H").into_bytes();
+        bytes.extend_from_slice(screen.trim_end_matches('\n').replace('\n', "\r\n").as_bytes());
+        bytes
+    }
+
+    /// Todo 26 detection parity: for every captured agent screen, under no title and the Claude
+    /// working/idle titles, the observer's verdict from the shared mirror equals the verdict from
+    /// the private engine it used to own. Checked at the session geometry the capture fits and at
+    /// 300x100 behind 2,500 lines of scrollback (the large-screen fixture).
+    #[test]
+    fn agent_screen_verdicts_match_the_old_private_engine() {
+        let mut states = std::collections::BTreeMap::<String, usize>::new();
+        let mut compared = 0;
+        for (name, text) in AGENT_SCREENS {
+            let width = text.lines().map(|line| line.chars().count()).max().unwrap_or(0);
+            let cols = u16::try_from(width.max(80)).unwrap();
+            let rows = u16::try_from(text.lines().count().max(24)).unwrap();
+            let mut prelude = Vec::new();
+            for line in 0..2_500 {
+                prelude.extend_from_slice(format!("line {line:05} {}\r\n", "y".repeat(280)).as_bytes());
+            }
+            for (geometry, (cols, rows), history) in [
+                ("session", (cols, rows), &[][..]),
+                ("300x100", (300, 100), prelude.as_slice()),
+            ] {
+                for title in ["", "⠋ Claude Code", "✳ Claude Code"] {
+                    let session = format!("parity-{name}-{geometry}-{title}");
+                    let hub = mirrored(cols, rows, &session);
+                    let mut old = OldEngine::new(cols, rows);
+                    if !history.is_empty() {
+                        hub.publish(&session, history.to_vec());
+                        old.feed(history);
+                    }
+                    let bytes = draw(title, text);
+                    hub.publish(&session, bytes.clone());
+                    old.feed(&bytes);
+                    let screen = hub.visible_screen_text(&session).unwrap();
+                    assert_eq!((screen.cols, screen.rows), (cols, rows), "{name} {geometry}");
+                    assert_same_classification(&screen, &old.screen());
+                    let verdict = classify_screen(None, screen.cols, screen.rows, &screen.text, &screen.title, false);
+                    eprintln!(
+                        "L26_PARITY fixture={name} geometry={geometry}({cols}x{rows}) title={title:?} state={:?} source={:?} prompt={} identical=true",
+                        verdict.state,
+                        verdict.state_source,
+                        verdict.prompt_id.is_some(),
+                    );
+                    *states.entry(format!("{:?}", verdict.state)).or_default() += 1;
+                    compared += 1;
+                }
+            }
+        }
+        eprintln!("L26_PARITY_SUMMARY compared={compared} states={states:?}");
+        for state in ["Working", "Blocked", "Idle"] {
+            assert!(states.contains_key(state), "the fixture set reaches {state}: {states:?}");
+        }
+    }
+
+    /// Todo 26 QA: a scripted fake agent on a real PTY draws a working screen, then an approval
+    /// card; the observer, reading only the daemon mirror, reports Working and then Blocked.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_scripted_agent_on_a_real_pty_goes_working_then_blocked() {
+        const APPROVAL_SCREEN: &str =
+            include_str!("../remote/reference_chat/fixtures/claude/prompt/approval-command.screen");
+        let (directory, script) = crate::ipc::run_blocking(|| {
+            let directory = tempfile::tempdir().unwrap();
+            let script = directory.path().join("fake-agent");
+            std::fs::write(
+                &script,
+                format!(
+                    concat!(
+                        "printf '\\033]2;⠋ Claude Code\\007\\033[2J\\033[HWorking on task...\\r\\n'\n",
+                        "read step\n",
+                        "printf '\\033]2;Claude Code\\007\\033[2J\\033[H'\n",
+                        "cat <<'__FERRYX_APPROVAL__'\n{approval}\n__FERRYX_APPROVAL__\n",
+                        "read answer\n",
+                    ),
+                    approval = APPROVAL_SCREEN.trim_end(),
+                ),
+            )
+            .unwrap();
+            Ok((directory, script))
+        })
+        .await
+        .unwrap();
+        let (terminals, bus, observers) = hub();
+        let mut command = portable_pty::CommandBuilder::new("/bin/bash");
+        command.args(["--noprofile", "--norc", "-i"]);
+        let (id, _lifecycle) = terminals
+            .spawn_resolved_with_id(
+                uuid::Uuid::new_v4().to_string(),
+                command,
+                120,
+                40,
+                crate::terminal::pty::ResolvedSpawnContext {
+                    root: directory.path().to_owned(),
+                    cwd: directory.path().to_owned(),
+                    managed_workspace_id: None,
+                },
+            )
+            .unwrap();
+        let mut readings = bus.subscribe();
+        assert!(observers.watch(&id));
+        let started = Instant::now();
+        terminals
+            .write_input(&id, format!("/bin/sh '{}'\n", script.display()).as_bytes())
+            .unwrap();
+        let working = next_reading(&mut readings, &id, AgentControlState::Working).await;
+        let working_at = started.elapsed();
+        let answered = Instant::now();
+        terminals.write_input(&id, b"\n").unwrap();
+        let blocked = next_reading(&mut readings, &id, AgentControlState::Blocked).await;
+        eprintln!(
+            "L26_AGENT working_after_ms={} blocked_after_step_ms={} working_seq={} blocked_seq={} blocked_prompt={:?} source={:?}",
+            working_at.as_millis(),
+            answered.elapsed().as_millis(),
+            working.sequence,
+            blocked.sequence,
+            blocked.prompt_id.is_some(),
+            blocked.state_source,
+        );
+        assert!(blocked.sequence > working.sequence);
+        observers.unwatch(&id);
+        terminals.close_session(&id).await.unwrap();
+        drop(directory);
     }
 }

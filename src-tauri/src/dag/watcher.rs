@@ -73,11 +73,25 @@ fn create_watcher(
         return None;
     }
     let tx_clone = notify_tx.clone();
+    // Noise is judged below the watch target only. Judging the whole path let an ancestor named
+    // like a noisy directory (a project under `~/.cache`, `dist` or `target`) silence every event
+    // the armed watch delivered, and an armed watch never falls back to polling.
+    let target = watch_target.to_path_buf();
+    let canonical_target = std::fs::canonicalize(watch_target).ok();
     let mut watcher = RecommendedWatcher::new(
         move |res: Result<notify::Event, notify::Error>| {
             if let Ok(event) = res {
                 let is_noisy = event.paths.iter().any(|p| {
-                    p.components().any(|c| {
+                    let below = p
+                        .strip_prefix(&target)
+                        .ok()
+                        .or_else(|| {
+                            canonical_target
+                                .as_deref()
+                                .and_then(|canonical| p.strip_prefix(canonical).ok())
+                        })
+                        .unwrap_or(p);
+                    below.components().any(|c| {
                         let s = c.as_os_str();
                         s == "node_modules"
                             || s == "target"
@@ -644,6 +658,41 @@ mod tests {
             tagged_project,
             temp_dir.path().to_string_lossy().to_string()
         );
+        assert_eq!(snapshot.status, DagRunStatus::Running);
+    }
+
+    #[tokio::test]
+    async fn test_dag_watcher_reports_changes_under_a_noise_named_ancestor() {
+        // A project inside `~/.cache` (or `dist`, `target`, ...) is still watched natively.
+        let temp = tempfile::tempdir().expect("owned root");
+        let root = temp.path().join(".cache").join("project");
+        let runs = root.join(".omo/senpi-task/dag/runs");
+        std::fs::create_dir_all(&runs).expect("create runs dir");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(10);
+        let (events_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(run_watcher_loop_observed(
+            root.to_string_lossy().into_owned(),
+            root,
+            tx,
+            WatcherHooks {
+                events: Some(events_tx),
+                scan: None,
+            },
+            None,
+        ));
+        // Armed means no polling fallback: only a delivered native event can produce the run.
+        next_event(&mut events, "armed").await;
+        next_event(&mut events, "scanned").await;
+        std::fs::write(
+            runs.join("dag_f107f318-ac78-46a2-b8c6-584b4e10eaa7.json"),
+            FIXTURE_F107_JSON.replace("\"status\":\"cancelled\"", "\"status\":\"running\""),
+        )
+        .expect("write journal");
+        let received = tokio::time::timeout(Duration::from_secs(20), rx.recv()).await;
+        task.abort();
+        let (_, snapshot) = received
+            .expect("a journal write below a noise-named ancestor must reach the sink")
+            .expect("snapshot sink open");
         assert_eq!(snapshot.status, DagRunStatus::Running);
     }
 

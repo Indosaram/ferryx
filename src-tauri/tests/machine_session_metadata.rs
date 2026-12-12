@@ -133,7 +133,7 @@ async fn publishes_owner_metadata_when_inactive_shell_changes_title_and_cwd() {
         tokio::time::timeout(Duration::from_secs(5), async {
             let mut bytes = Vec::new();
             loop {
-                bytes.extend(output.recv().await.expect("PTY output"));
+                bytes.extend_from_slice(&output.recv().await.expect("PTY output").bytes);
                 if bytes.windows(b"\x1b]2;A12-owner-title\x07".len()).any(|part| part == b"\x1b]2;A12-owner-title\x07") { break; }
             }
         }).await.expect("real PTY emitted complete title control");

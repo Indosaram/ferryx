@@ -2,7 +2,7 @@
 //!
 //! This bounds *retained scrollback* only. Live screens, graphics, replay logs, queues,
 //! snapshots and allocator overhead are bounded independently (the keeper replay cap in Phase 3,
-//! and the output hub's broadcast/raw capacities), so a moved allocation cannot hide in here.
+//! and the output hub's broadcast capacity), so a moved allocation cannot hide in here.
 //!
 //! The budget decides *what* to trim and in which order; the output hub performs each trim on the
 //! session's retained history and reports the result back. One algorithm, one place.
@@ -13,7 +13,9 @@
 
 use std::collections::HashMap;
 
-use super::preferences::{DEFAULT_SCROLLBACK_BUDGET_BYTES, MIN_SESSION_HISTORY_BYTES};
+use super::preferences::{
+    DEFAULT_SCROLLBACK_BUDGET_BYTES, MAX_SESSION_HISTORY_BYTES, MIN_SESSION_HISTORY_BYTES,
+};
 use super::PtyError;
 
 /// Admission limit for `budget_bytes`: a deployment that shrinks the budget gets a
@@ -22,25 +24,33 @@ pub fn max_concurrent_sessions(budget_bytes: usize) -> usize {
     (budget_bytes / MIN_SESSION_HISTORY_BYTES).max(1)
 }
 
-/// Largest retained history one session may hold while `live_sessions` sessions are admitted.
+/// Largest retained history one session may hold while `live_sessions` sessions are admitted:
+/// its share of the budget, capped at `max_session_bytes`.
 ///
-/// Floored at `min_session_bytes` and kept strictly above libghostty-vt's own ~10 KiB default,
-/// which is what motivated replacing that byte cap: a ceiling at or below that value would silently
-/// restore the premature pruning the change removed.
-pub fn session_ceiling_bytes_with_floor(
+/// Floored at `min_session_bytes` (the floor wins over the cap) and kept strictly above
+/// libghostty-vt's own ~10 KiB default, which is what motivated replacing that byte cap: a ceiling
+/// at or below that value would silently restore the premature pruning the change removed.
+pub fn session_ceiling_bytes_within(
     budget_bytes: usize,
     live_sessions: usize,
     min_session_bytes: usize,
+    max_session_bytes: usize,
 ) -> usize {
     let share = budget_bytes / live_sessions.max(1);
     share
+        .min(max_session_bytes)
         .max(min_session_bytes)
         .max(super::native_scrollback_floor_bytes())
 }
 
-/// [`session_ceiling_bytes_with_floor`] at the production floor.
+/// [`session_ceiling_bytes_within`] at the production floor and cap.
 pub fn session_ceiling_bytes(budget_bytes: usize, live_sessions: usize) -> usize {
-    session_ceiling_bytes_with_floor(budget_bytes, live_sessions, MIN_SESSION_HISTORY_BYTES)
+    session_ceiling_bytes_within(
+        budget_bytes,
+        live_sessions,
+        MIN_SESSION_HISTORY_BYTES,
+        MAX_SESSION_HISTORY_BYTES,
+    )
 }
 
 /// One session's share of the daemon-wide budget.
@@ -75,9 +85,13 @@ pub struct Eviction {
 pub struct ScrollbackBudget {
     budget_bytes: usize,
     min_session_bytes: usize,
+    max_session_bytes: usize,
     focused: Option<String>,
     tick: u64,
     sessions: HashMap<String, SessionAllotment>,
+    /// Sum of every allotment's `retained_bytes`, kept current by each mutation so recording a
+    /// publish and checking for overshoot stay O(1).
+    total_retained: usize,
     evictions: u64,
     evicted_bytes: u64,
 }
@@ -93,16 +107,28 @@ impl ScrollbackBudget {
         Self::new_with_floor(budget_bytes, MIN_SESSION_HISTORY_BYTES)
     }
 
-    /// The same accounting with an explicit floor. Production uses
-    /// [`MIN_SESSION_HISTORY_BYTES`]; tests and deliberately tiny configurations may pick a
-    /// smaller one. The per-session ceiling is still never allowed to reach libghostty's default.
+    /// The same accounting with an explicit floor and the production per-session cap
+    /// ([`MAX_SESSION_HISTORY_BYTES`]). Production uses [`MIN_SESSION_HISTORY_BYTES`]; tests and
+    /// deliberately tiny configurations may pick a smaller floor. The per-session ceiling is still
+    /// never allowed to reach libghostty's default.
     pub fn new_with_floor(budget_bytes: usize, min_session_bytes: usize) -> Self {
+        Self::new_with_bounds(budget_bytes, min_session_bytes, MAX_SESSION_HISTORY_BYTES)
+    }
+
+    /// The accounting with an explicit floor and per-session cap.
+    pub fn new_with_bounds(
+        budget_bytes: usize,
+        min_session_bytes: usize,
+        max_session_bytes: usize,
+    ) -> Self {
         Self {
             budget_bytes,
             min_session_bytes,
+            max_session_bytes,
             focused: None,
             tick: 0,
             sessions: HashMap::new(),
+            total_retained: 0,
             evictions: 0,
             evicted_bytes: 0,
         }
@@ -114,6 +140,10 @@ impl ScrollbackBudget {
 
     pub fn min_session_bytes(&self) -> usize {
         self.min_session_bytes
+    }
+
+    pub fn max_session_bytes(&self) -> usize {
+        self.max_session_bytes
     }
 
     pub fn live_sessions(&self) -> usize {
@@ -131,7 +161,7 @@ impl ScrollbackBudget {
     }
 
     pub fn total_retained_bytes(&self) -> usize {
-        self.sessions.values().map(|s| s.retained_bytes).sum()
+        self.total_retained
     }
 
     pub fn retained_bytes(&self, session_id: &str) -> usize {
@@ -156,12 +186,14 @@ impl ScrollbackBudget {
         }
     }
 
-    /// Every session's hard retained-history bound right now: `budget / live_sessions`, floored.
+    /// Every session's hard retained-history bound right now: `budget / live_sessions`, capped at
+    /// the per-session maximum and floored.
     pub fn ceiling_bytes(&self) -> usize {
-        session_ceiling_bytes_with_floor(
+        session_ceiling_bytes_within(
             self.budget_bytes,
             self.sessions.len(),
             self.min_session_bytes,
+            self.max_session_bytes,
         )
     }
 
@@ -208,7 +240,9 @@ impl ScrollbackBudget {
     }
 
     pub fn release(&mut self, session_id: &str) {
-        self.sessions.remove(session_id);
+        if let Some(allotment) = self.sessions.remove(session_id) {
+            self.total_retained -= allotment.retained_bytes;
+        }
         if self.focused.as_deref() == Some(session_id) {
             self.focused = None;
         }
@@ -237,18 +271,25 @@ impl ScrollbackBudget {
         }
     }
 
-    /// Records what the session's retained history currently holds.
-    pub fn note_retained(&mut self, session_id: &str, retained_bytes: usize) {
+    /// Records what the session's retained history currently holds, and returns how far the
+    /// accounting is now past a bound: the larger of this session's excess over its ceiling and
+    /// the daemon total's excess over the budget. Zero means no trim is needed for this record.
+    pub fn note_retained(&mut self, session_id: &str, retained_bytes: usize) -> usize {
         // The steady-state path: a session already tracked only updates its byte count, with one
         // map lookup and no id clone.
         if let Some(allotment) = self.sessions.get_mut(session_id) {
+            self.total_retained = self.total_retained - allotment.retained_bytes + retained_bytes;
             allotment.retained_bytes = retained_bytes;
-            return;
+        } else {
+            self.track(session_id);
+            if let Some(allotment) = self.sessions.get_mut(session_id) {
+                allotment.retained_bytes = retained_bytes;
+                self.total_retained += retained_bytes;
+            }
         }
-        self.track(session_id);
-        if let Some(allotment) = self.sessions.get_mut(session_id) {
-            allotment.retained_bytes = retained_bytes;
-        }
+        retained_bytes
+            .saturating_sub(self.ceiling_bytes())
+            .max(self.total_retained.saturating_sub(self.budget_bytes))
     }
 
     /// Eviction order: least-recently-focused inactive first, then least-recently-focused active,
@@ -353,7 +394,9 @@ impl ScrollbackBudget {
                 };
             };
             let released = allotment.retained_bytes.saturating_sub(retained_after);
-            allotment.retained_bytes = retained_after.min(allotment.retained_bytes);
+            let kept = retained_after.min(allotment.retained_bytes);
+            self.total_retained = self.total_retained - allotment.retained_bytes + kept;
+            allotment.retained_bytes = kept;
             released
         };
         if released > 0 {
@@ -404,14 +447,6 @@ mod tests {
     // `terminal::scrollback_budget_tests`, so the two files cannot silently drift apart on the
     // expectations each is responsible for.
 
-    fn budget_with(sessions: &[&str]) -> ScrollbackBudget {
-        let mut budget = ScrollbackBudget::new(DEFAULT_SCROLLBACK_BUDGET_BYTES);
-        for session in sessions {
-            budget.admit(session).expect("admit");
-        }
-        budget
-    }
-
     #[test]
     fn admission_limit_follows_the_budget_and_session_193_is_refused_by_name() {
         let mut budget = ScrollbackBudget::new(DEFAULT_SCROLLBACK_BUDGET_BYTES);
@@ -441,23 +476,35 @@ mod tests {
     }
 
     #[test]
-    fn ceiling_divides_the_budget_and_never_drops_to_the_libghostty_default() {
+    fn ceiling_divides_the_budget_caps_each_share_and_never_drops_to_the_libghostty_default() {
         let budget = ScrollbackBudget::new(DEFAULT_SCROLLBACK_BUDGET_BYTES);
-        assert_eq!(budget.ceiling_bytes(), DEFAULT_SCROLLBACK_BUDGET_BYTES);
+        // A lone session's share is the whole budget, held to the per-session cap.
+        assert_eq!(budget.ceiling_bytes(), MAX_SESSION_HISTORY_BYTES);
         assert_eq!(
             session_ceiling_bytes(DEFAULT_SCROLLBACK_BUDGET_BYTES, 192),
             MIN_SESSION_HISTORY_BYTES
         );
         assert_eq!(
             session_ceiling_bytes(DEFAULT_SCROLLBACK_BUDGET_BYTES, 2),
-            768 * 1024 * 1024
+            MAX_SESSION_HISTORY_BYTES
         );
+        // Below the cap the share is the budget divided by the live sessions.
+        assert_eq!(
+            session_ceiling_bytes(DEFAULT_SCROLLBACK_BUDGET_BYTES, 48),
+            DEFAULT_SCROLLBACK_BUDGET_BYTES / 48
+        );
+        assert!(DEFAULT_SCROLLBACK_BUDGET_BYTES / 48 < MAX_SESSION_HISTORY_BYTES);
         // Below the floor the ceiling is the floor, and it always clears libghostty's default.
         assert_eq!(session_ceiling_bytes(1024, 4), MIN_SESSION_HISTORY_BYTES);
         assert!(session_ceiling_bytes(1024, 4) > super::super::native_scrollback_floor_bytes());
         assert_eq!(
-            session_ceiling_bytes_with_floor(1024, 4, 512 * 1024),
+            session_ceiling_bytes_within(1024, 4, 512 * 1024, MAX_SESSION_HISTORY_BYTES),
             512 * 1024
+        );
+        // A floor configured above the cap wins: no session is held below its minimum.
+        assert_eq!(
+            session_ceiling_bytes_within(1 << 30, 1, 2 * 1024 * 1024, 1024 * 1024),
+            2 * 1024 * 1024
         );
     }
 
@@ -480,7 +527,14 @@ mod tests {
 
     #[test]
     fn releasing_a_session_raises_the_remaining_ceilings_again() {
-        let mut budget = budget_with(&["a", "b"]);
+        // Uncapped, so the shares themselves are visible.
+        let mut budget = ScrollbackBudget::new_with_bounds(
+            DEFAULT_SCROLLBACK_BUDGET_BYTES,
+            MIN_SESSION_HISTORY_BYTES,
+            usize::MAX,
+        );
+        budget.admit("a").expect("admit a");
+        budget.admit("b").expect("admit b");
         assert_eq!(budget.ceiling_bytes(), DEFAULT_SCROLLBACK_BUDGET_BYTES / 2);
         budget.release("b");
         assert_eq!(budget.ceiling_bytes(), DEFAULT_SCROLLBACK_BUDGET_BYTES);
@@ -488,6 +542,25 @@ mod tests {
         // Re-admitting the same id is idempotent: a retried spawn must not double-count.
         budget.admit("a").expect("idempotent");
         assert_eq!(budget.live_sessions(), 1);
+    }
+
+    #[test]
+    fn note_retained_reports_the_overshoot_a_trim_would_fix() {
+        let mut budget = ScrollbackBudget::new_with_floor(4 * 1024 * 1024, 1024 * 1024);
+        budget.admit("a").expect("admit a");
+        budget.admit("b").expect("admit b");
+        // 2 MiB ceilings: within both bounds there is nothing to fix.
+        assert_eq!(budget.note_retained("a", 2 * 1024 * 1024), 0);
+        // Past its own ceiling by 10 bytes.
+        assert_eq!(budget.note_retained("a", 2 * 1024 * 1024 + 10), 10);
+        // The daemon total past the budget dominates when it is larger.
+        assert_eq!(budget.note_retained("b", 2 * 1024 * 1024 + 20), 30);
+        assert_eq!(budget.total_retained_bytes(), 4 * 1024 * 1024 + 30);
+        // A trim and a release keep the cached total exact.
+        budget.record_trim("a", 2 * 1024 * 1024, 1024 * 1024);
+        assert_eq!(budget.total_retained_bytes(), 3 * 1024 * 1024 + 20);
+        budget.release("b");
+        assert_eq!(budget.total_retained_bytes(), 1024 * 1024);
     }
 
     #[test]

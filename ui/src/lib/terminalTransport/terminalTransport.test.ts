@@ -167,9 +167,8 @@ describe("TerminalTransport abstractions", () => {
     let outputHandler: ((data: TerminalOutputChunk) => void) | null = null;
     const unlistenFn = vi.fn();
     vi.spyOn(terminalEventBus, "ensureStarted").mockResolvedValue();
-    const subscribeSpy = vi.spyOn(terminalEventBus, "subscribeOutput").mockImplementation((sessionId, handler, replay) => {
+    const subscribeSpy = vi.spyOn(terminalEventBus, "subscribeOutput").mockImplementation((sessionId, handler) => {
       expect(sessionId).toBe("sess-match");
-      expect(replay).toBe(false);
       outputHandler = handler;
       return unlistenFn;
     });

@@ -364,3 +364,16 @@ async fn http_route_lists_repositories_and_capability_needs_machine_control() {
     }
 }
 
+/// A reftable repository's HEAD file is a stub (`refs/heads/.invalid`); discovery reports the
+/// branch git names instead. Needs a git that can create reftable repositories (2.45+).
+#[test]
+fn a_reftable_repository_reports_its_real_branch() {
+    let root = tempfile::tempdir().unwrap();
+    let init = ["init", "--quiet", "--ref-format=reftable", "-b", "feat/reftable"];
+    if let Err(error) = crate::worktree::git::run_git(root.path(), &init) {
+        println!("skipped: this git cannot create a reftable repository: {error:?}");
+        return;
+    }
+    let repo = inspect(root.path()).expect("a repository");
+    assert_eq!(repo.branch.as_deref(), Some("feat/reftable"));
+}

@@ -2257,17 +2257,27 @@ impl DaemonSessionService {
 
         let canonical_cwd = std::fs::canonicalize(&meta.cwd).map_err(|_| "INVALID_PATH")?;
         let canonical_root = std::fs::canonicalize(&root_dir).map_err(|_| "INVALID_PATH")?;
-        if !canonical_cwd.starts_with(&canonical_root) {
-            return Err("SESSION_OWNERSHIP_CHANGED".into());
-        }
-        let relative_cwd = canonical_cwd
-            .strip_prefix(&canonical_root)
-            .map(|path| path.to_string_lossy().replace('\\', "/"))
-            .map_err(|_| "INVALID_PATH")?;
-        let cwd = if relative_cwd.is_empty() {
-            ".".to_string()
+        let cwd = if canonical_cwd.starts_with(&canonical_root) {
+            let relative_cwd = canonical_cwd
+                .strip_prefix(&canonical_root)
+                .map(|path| path.to_string_lossy().replace('\\', "/"))
+                .map_err(|_| "INVALID_PATH")?;
+            if relative_cwd.is_empty() {
+                ".".to_string()
+            } else {
+                relative_cwd
+            }
+        } else if meta.worktree.is_none()
+            && self
+                .workspace_service
+                .worktree_manager(&meta.workspace_id, false)
+                .ok()
+                .and_then(|mgr| mgr.resolve_registered_worktree_ancestor(&canonical_cwd))
+                .is_some()
+        {
+            canonical_cwd.to_string_lossy().into_owned()
         } else {
-            relative_cwd
+            return Err("SESSION_OWNERSHIP_CHANGED".into());
         };
 
         // A keeper-routed session has no `PtySession` on this daemon, so the direct lookup below
@@ -3028,6 +3038,16 @@ impl DaemonSessionService {
         let _recovery = self.session_router.recovery_lock.lock().await;
         self.ensure_agent_sink();
         self.migrate_legacy_remote_persistence(&path).await?;
+        if let Some(dir) = path.parent().map(Path::to_path_buf) {
+            // Off the restore path: a large backlog of markers must not delay session recovery.
+            tokio::spawn(crate::ipc::run_blocking(move || {
+                let removed = sweep_stale_remote_requests(&dir, REMOTE_REQUEST_TTL, SystemTime::now());
+                if removed > 0 {
+                    tracing::info!(removed, "swept stale remote spawn request markers");
+                }
+                Ok(())
+            }));
+        }
         let paired_path = path.with_file_name("paired_descriptors.json");
         self.terminal_service.paired().set_store_path(paired_path);
         let read_path = path.clone();
@@ -3244,6 +3264,7 @@ impl DaemonSessionService {
         #[cfg(test)]
         let barrier = SETTLEMENT_TEST_BARRIER.try_with(Arc::clone).ok();
         let mut record_removable = false;
+        let mut released_locally = false;
         let mut last_checkpointed: Option<DurableRemoteSession> =
             initial_checkpointed.map(|durable| durable.checkpoint_key());
         tokio::spawn(async move {
@@ -3276,12 +3297,17 @@ impl DaemonSessionService {
                             if runtime.contains(&cleanup_session_id) {
                                 drop(_settlement);
                                 if rx.changed().await.is_err() {
-                                    record_removable = !runtime.contains(&cleanup_session_id);
+                                    released_locally =
+                                        runtime.take_released_local(cleanup_session_id.as_str());
+                                    record_removable = !released_locally
+                                        && !runtime.contains(&cleanup_session_id);
                                     break;
                                 }
                                 continue;
                             }
-                            record_removable = true;
+                            released_locally =
+                                runtime.take_released_local(cleanup_session_id.as_str());
+                            record_removable = !released_locally;
                             break;
                         }
                         loop {
@@ -3338,7 +3364,10 @@ impl DaemonSessionService {
                         }
                         break;
                     }
-                    record_removable = true;
+                    released_locally = runtime
+                        .upgrade()
+                        .is_some_and(|rt| rt.take_released_local(cleanup_session_id.as_str()));
+                    record_removable = !released_locally;
                     break;
                 }
                 // Checkpoints share the same additive merge implementation as
@@ -3379,13 +3408,15 @@ impl DaemonSessionService {
                     if let Some(barrier) = &barrier { barrier.checkpoint("disconnected_checked").await; }
                 }
                 if rx.changed().await.is_err() {
-                    // The entry's sender dropped: either the session was closed out
-                    // of a live runtime (remove its record), or the whole runtime is
-                    // being torn down (keep records for restart).
-                    record_removable = runtime
-                        .upgrade()
-                        .map(|runtime| runtime.details(cleanup_session_id.as_str()).is_none())
-                        .unwrap_or(false);
+                    // The entry's sender dropped: either the session was cooperatively
+                    // released during handover drain (keep durable record, check retirement),
+                    // closed out of a live runtime (remove its record), or the whole runtime
+                    // is being torn down (keep records for restart).
+                    if let Some(runtime) = runtime.upgrade() {
+                        released_locally = runtime.take_released_local(cleanup_session_id.as_str());
+                        record_removable = !released_locally
+                            && runtime.details(cleanup_session_id.as_str()).is_none();
+                    }
                     break;
                 }
             }
@@ -3401,6 +3432,10 @@ impl DaemonSessionService {
                 {
                     tracing::error!(%error, "Remote session record removal failed");
                 }
+                if let (Some(manager), Some(terminals)) = (handover.upgrade(), terminals.upgrade()) {
+                    manager.check_retirement_if_empty(&terminals);
+                }
+            } else if released_locally {
                 if let (Some(manager), Some(terminals)) = (handover.upgrade(), terminals.upgrade()) {
                     manager.check_retirement_if_empty(&terminals);
                 }
@@ -4190,7 +4225,7 @@ impl DaemonSessionService {
                     (machine.check)()?;
                 }
                 // Machine roots stay out of the shared mirror registry.
-                let (mgr, default_cwd) = if machine.is_some() {
+                let (mgr, mut default_cwd) = if machine.is_some() {
                     let manager = workspace_service.worktree_manager(&workspace_id_owned, false)?;
                     let private_registry = crate::worktree::WorkspaceRegistry::new();
                     private_registry.publish(workspace_id_owned.clone(), manager);
@@ -4239,6 +4274,17 @@ impl DaemonSessionService {
                         SpawnError::Other(e.to_string())
                     }
                 })?;
+                let mut external_worktree_verified = false;
+                if let Some(machine) = &machine {
+                    if let Some(ref wt_path) = machine.request.worktree_path {
+                        default_cwd = mgr
+                            .resolve_registered_worktree_path(Path::new(wt_path))
+                            .map_err(|_| SpawnError::Other("WORKTREE_NOT_FOUND".into()))?;
+                        let canonical_repo_root = fs::canonicalize(mgr.repo_root())
+                            .unwrap_or_else(|_| mgr.repo_root().to_path_buf());
+                        external_worktree_verified = !default_cwd.starts_with(&canonical_repo_root);
+                    }
+                }
                 // A local spawn needs the catalog stable only while it resolves its target; the
                 // worktree gate still excludes this workspace's own mutations until the PTY is
                 // published. Machine spawns keep it for their journal order.
@@ -4400,11 +4446,15 @@ impl DaemonSessionService {
                     let canonical = fs::canonicalize(&custom_path).map_err(|e| {
                         SpawnError::Other(format!("Cannot canonicalize CWD {custom_cwd_str}: {e}"))
                     })?;
-                    let allowed = mgr.canonical_allowed_path(&canonical).map_err(|e| {
-                        SpawnError::Other(format!(
-                            "CWD '{custom_cwd_str}' is outside workspace: {e}"
-                        ))
-                    })?;
+                    let allowed = if external_worktree_verified {
+                        canonical
+                    } else {
+                        mgr.canonical_allowed_path(&canonical).map_err(|e| {
+                            SpawnError::Other(format!(
+                                "CWD '{custom_cwd_str}' is outside workspace: {e}"
+                            ))
+                        })?
+                    };
                     if allowed != default_cwd && !allowed.starts_with(&default_cwd) {
                         return Err(SpawnError::Other(format!(
                     "CWD '{custom_cwd_str}' is outside the resolved workspace/worktree root '{}'",
@@ -5913,24 +5963,36 @@ mod tests {
     }
 
     // Spawns into different workspaces fork in parallel; spawns into one workspace stay ordered.
-    // The hook stands in for a 200 ms fork, so 20 spawns over 4 workspaces take ~1 s instead of
-    // the ~4 s the global spawn lock used to impose.
+    // Proven by state, not wall-clock time: every fork waits until all four workspaces have a
+    // fork in flight, which only per-workspace admission can satisfy (the old global spawn lock
+    // admits one fork at a time, so the rendezvous times out), and no workspace ever has two.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn spawns_across_workspaces_are_admitted_per_workspace() {
-        let in_fork = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let max_in_fork = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (current, peak) = (Arc::clone(&in_fork), Arc::clone(&max_in_fork));
-        let hook: LocalSpawnHook = Arc::new(move |_: &str| {
-            use std::sync::atomic::Ordering;
-            let now = current.fetch_add(1, Ordering::SeqCst) + 1;
-            peak.fetch_max(now, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(200));
-            current.fetch_sub(1, Ordering::SeqCst);
+        #[derive(Default)]
+        struct Forks {
+            in_flight: [usize; 4],
+            entered: std::collections::HashSet<usize>,
+            overlapped_in_workspace: bool,
+            rendezvous_timed_out: bool,
+        }
+        let forks = Arc::new((parking_lot::Mutex::new(Forks::default()), parking_lot::Condvar::new()));
+        let observed = Arc::clone(&forks);
+        let hook: LocalSpawnHook = Arc::new(move |request: &str| {
+            let index: usize = request.trim_start_matches("admission-request-").parse().unwrap();
+            let workspace = index % 4;
+            let (state, entered_all) = &*observed;
+            let mut forks = state.lock();
+            forks.in_flight[workspace] += 1;
+            forks.overlapped_in_workspace |= forks.in_flight[workspace] > 1;
+            forks.entered.insert(workspace);
+            entered_all.notify_all();
+            let waited = entered_all.wait_while_for(&mut forks, |forks| forks.entered.len() < 4, Duration::from_secs(10));
+            forks.rendezvous_timed_out |= waited.timed_out();
+            forks.in_flight[workspace] -= 1;
             Ok(())
         });
         let (server, _repos) = spawn_admission_server(4, hook).await;
-        let started = Instant::now();
         let spawns: Vec<_> = (0..20)
             .map(|index| {
                 let server = Arc::clone(&server);
@@ -5951,15 +6013,12 @@ mod tests {
         for spawn in spawns {
             sessions.push(spawn.await.unwrap().expect("spawn succeeds"));
         }
-        let elapsed = started.elapsed();
         let distinct: std::collections::HashSet<_> = sessions.iter().collect();
         assert_eq!(distinct.len(), 20, "every request gets its own session");
         assert_eq!(server.spawn_claims.in_flight(), 0, "every claim is released");
-        assert!(
-            max_in_fork.load(std::sync::atomic::Ordering::SeqCst) <= 4,
-            "one fork in flight per workspace at most"
-        );
-        assert!(elapsed < Duration::from_millis(1500), "20 spawns over 4 workspaces took {elapsed:?}");
+        let forks = forks.0.lock();
+        assert!(!forks.rendezvous_timed_out, "forks in different workspaces never ran at the same time");
+        assert!(!forks.overlapped_in_workspace, "one fork in flight per workspace at most");
         close_all(&server, &sessions).await;
     }
 
@@ -6214,5 +6273,124 @@ mod tests {
         table.remove("b");
         assert!(table.sessions_for_request("r1").is_empty());
         assert_eq!(table.len(), 1);
+    }
+}
+
+/// How long a remote spawn's request marker (`remote-request-<sha256>.json`) is kept. The marker
+/// only refuses a retry of the same client request id while that spawn's outcome is uncertain;
+/// nothing else reads it, and it is never removed on success, so without a sweep they accumulate
+/// (one file plus one `.json.lock` per remote spawn, ever).
+const REMOTE_REQUEST_TTL: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Removes request markers in `dir` (and their lock files) whose last write is older than `ttl`,
+/// plus lock files older than `ttl` whose marker is already gone. A marker whose lock someone
+/// holds right now is skipped. Blocking: call through `crate::ipc::run_blocking`. Returns how many
+/// files were removed.
+fn sweep_stale_remote_requests(dir: &Path, ttl: std::time::Duration, now: SystemTime) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !name.starts_with("remote-request-") {
+            continue;
+        }
+        // `DirEntry::metadata` does not follow symlinks; only regular files are swept.
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let old_enough = meta
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= ttl);
+        if !meta.is_file() || !old_enough {
+            continue;
+        }
+        let path = entry.path();
+        let (marker, lock_path) = if let Some(stem) = name.strip_suffix(".json.lock") {
+            let marker = dir.join(format!("{stem}.json"));
+            if std::fs::symlink_metadata(&marker).is_ok() {
+                // The marker decides for both files.
+                continue;
+            }
+            (None, path)
+        } else if name.ends_with(".json") {
+            let lock_path = path.with_extension("json.lock");
+            (Some(path), lock_path)
+        } else {
+            continue;
+        };
+        let lock = std::fs::OpenOptions::new().read(true).write(true).open(&lock_path).ok();
+        if let Some(lock) = &lock {
+            if lock.try_lock().is_err() {
+                continue;
+            }
+        }
+        if let Some(marker) = &marker {
+            if std::fs::remove_file(marker).is_err() {
+                continue;
+            }
+            removed += 1;
+        }
+        // Unlock before unlinking: Windows cannot delete a file that is still open.
+        let held = lock.is_some();
+        drop(lock);
+        if held && std::fs::remove_file(&lock_path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+#[cfg(test)]
+mod remote_request_sweep_tests {
+    use super::*;
+
+    const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+    fn touch(path: &Path, modified: SystemTime) {
+        let file = std::fs::File::create(path).unwrap();
+        file.set_modified(modified).unwrap();
+    }
+
+    #[test]
+    fn old_markers_and_orphan_locks_go_while_young_and_held_ones_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = SystemTime::now();
+        let old = now - 8 * DAY;
+        let young = now - DAY;
+        let at = |name: &str| dir.path().join(name);
+        touch(&at("remote-request-old.json"), old);
+        touch(&at("remote-request-old.json.lock"), old);
+        touch(&at("remote-request-young.json"), young);
+        touch(&at("remote-request-young.json.lock"), young);
+        touch(&at("remote-request-held.json"), old);
+        touch(&at("remote-request-held.json.lock"), old);
+        touch(&at("remote-request-orphan.json.lock"), old);
+        touch(&at("remote-sessions.json"), old);
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(at("remote-request-held.json.lock"))
+            .unwrap();
+        holder.lock().unwrap();
+
+        let removed = sweep_stale_remote_requests(dir.path(), REMOTE_REQUEST_TTL, now);
+
+        assert_eq!(removed, 3);
+        assert!(!at("remote-request-old.json").exists());
+        assert!(!at("remote-request-old.json.lock").exists());
+        assert!(!at("remote-request-orphan.json.lock").exists());
+        assert!(at("remote-request-young.json").exists());
+        assert!(at("remote-request-young.json.lock").exists());
+        assert!(at("remote-request-held.json").exists(), "a held lock protects its marker");
+        assert!(at("remote-request-held.json.lock").exists());
+        assert!(at("remote-sessions.json").exists(), "other files are never touched");
+        drop(holder);
     }
 }

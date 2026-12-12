@@ -102,7 +102,7 @@ async fn run() {
     server.terminal_service().write_input_operation(&sid,generation,b"printf 'DAEMON_%s_OK\\n' PASSWORD\n".to_vec()).unwrap().await.unwrap();
     tokio::time::timeout(Duration::from_secs(15),async {
         let mut history=Vec::new();
-        while !String::from_utf8_lossy(&history).contains("DAEMON_PASSWORD_OK") { history.extend(events.recv().await.unwrap()); }
+        while !String::from_utf8_lossy(&history).contains("DAEMON_PASSWORD_OK") { history.extend_from_slice(&events.recv().await.unwrap().bytes); }
     }).await.unwrap();
     // Watch is already subscribed before the fixture drops all SSH transports.
     let plan=ssh::direct::ssh_plan(&host,"FERRYX_FIXTURE_DISCONNECT".into(),false).unwrap();
@@ -120,7 +120,7 @@ async fn run() {
     server.terminal_service().write_input_operation(&sid,restored.generation,b"printf 'RETRIED_%s_OK\\n' PASSWORD\n".to_vec()).unwrap().await.unwrap();
     tokio::time::timeout(Duration::from_secs(15),async {
         let mut history=Vec::new();
-        while !String::from_utf8_lossy(&history).contains("RETRIED_PASSWORD_OK") { history.extend(events.recv().await.unwrap()); }
+        while !String::from_utf8_lossy(&history).contains("RETRIED_PASSWORD_OK") { history.extend_from_slice(&events.recv().await.unwrap().bytes); }
     }).await.unwrap();
     println!("daemon forced-disconnect automatic retry preserved session and accepted input");
     write.write_all(format!("{}\n",serde_json::to_string(&DaemonRequest::Close { session_id:sid }).unwrap()).as_bytes()).await.unwrap();
@@ -134,7 +134,7 @@ async fn run() {
     service.write_input(&sid, b"printf 'PASSWORD_%s_OK\\n' TERMINAL; exit\n").unwrap();
     let bytes = tokio::time::timeout(Duration::from_secs(15), async {
         let mut all=initial;
-        while let Ok(bytes)=output.recv().await { all.extend(bytes); }
+        while let Ok(chunk)=output.recv().await { all.extend_from_slice(&chunk.bytes); }
         all
     }).await.unwrap();
     assert!(String::from_utf8_lossy(&bytes).contains("PASSWORD_TERMINAL_OK"));

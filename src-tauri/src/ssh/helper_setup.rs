@@ -402,6 +402,39 @@ pub(crate) fn map_ensure_started_error(err: IpcError, location: &HelperLocation)
     }
 }
 
+/// Bound on `start`: a live older helper of this host is upgraded in place (or retired on
+/// Windows) instead of being left beside the new one, and that waits up to 30s for its
+/// connections to go idle.
+const START_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The remote `start` invocation. `--upgrade-older` makes the helper replace any live helper of
+/// an older version for this host: re-executed in place as the new binary on Unix, so its
+/// sessions keep running, or retired on Windows. Older helpers ignore the flag.
+fn start_script(host: &SshHost, env: &RemoteEnvironment, location: &HelperLocation) -> String {
+    match env.platform {
+        RemotePlatform::Posix => format!(
+            "exe={}; root={}; host_id={}; \
+             if [ ! -f \"$exe\" ]; then printf 'FERRYX_ERR_HELPER_MISSING\\n'; printf 'FERRYX_ERR_HELPER_MISSING\\n' >&2; exit 127; fi; \
+             if [ ! -x \"$exe\" ]; then printf 'FERRYX_ERR_HELPER_NOT_EXECUTABLE\\n'; printf 'FERRYX_ERR_HELPER_NOT_EXECUTABLE\\n' >&2; exit 126; fi; \
+             exec \"$exe\" start --root \"$root\" --host-id \"$host_id\" --upgrade-older",
+            direct::quote_posix(&location.executable),
+            direct::quote_posix(&location.root),
+            direct::quote_posix(&host.id)
+        ),
+        RemotePlatform::Windows => format!(
+            "$exe = {}; $root = {}; $hostId = {}; \
+             if (-not [System.IO.File]::Exists($exe)) {{ [Console]::Out.WriteLine('FERRYX_ERR_HELPER_MISSING'); [Console]::Error.WriteLine('FERRYX_ERR_HELPER_MISSING'); exit 127; }}; \
+             & $exe start --root $root --host-id $hostId --upgrade-older 2>&1 | ForEach-Object {{ \
+                 if ($_ -is [System.Management.Automation.ErrorRecord]) {{ [Console]::Error.WriteLine($_.ToString()) }} \
+                 else {{ [Console]::Out.WriteLine($_.ToString()) }} \
+             }}; exit $LASTEXITCODE",
+            runtime::powershell_data(&location.executable),
+            runtime::powershell_data(&location.root),
+            runtime::powershell_data(&host.id)
+        ),
+    }
+}
+
 pub async fn ensure_started(
     host: &SshHost,
     env: &RemoteEnvironment,
@@ -410,31 +443,10 @@ pub async fn ensure_started(
     env.platform.validate_path(&location.executable)?;
     env.platform.validate_path(&location.root)?;
 
-    let script = match env.platform {
-        RemotePlatform::Posix => format!(
-            "exe={}; root={}; host_id={}; \
-             if [ ! -f \"$exe\" ]; then printf 'FERRYX_ERR_HELPER_MISSING\\n'; printf 'FERRYX_ERR_HELPER_MISSING\\n' >&2; exit 127; fi; \
-             if [ ! -x \"$exe\" ]; then printf 'FERRYX_ERR_HELPER_NOT_EXECUTABLE\\n'; printf 'FERRYX_ERR_HELPER_NOT_EXECUTABLE\\n' >&2; exit 126; fi; \
-             exec \"$exe\" start --root \"$root\" --host-id \"$host_id\"",
-            direct::quote_posix(&location.executable),
-            direct::quote_posix(&location.root),
-            direct::quote_posix(&host.id)
-        ),
-        RemotePlatform::Windows => format!(
-            "$exe = {}; $root = {}; $hostId = {}; \
-             if (-not [System.IO.File]::Exists($exe)) {{ [Console]::Out.WriteLine('FERRYX_ERR_HELPER_MISSING'); [Console]::Error.WriteLine('FERRYX_ERR_HELPER_MISSING'); exit 127; }}; \
-             & $exe start --root $root --host-id $hostId 2>&1 | ForEach-Object {{ \
-                 if ($_ -is [System.Management.Automation.ErrorRecord]) {{ [Console]::Error.WriteLine($_.ToString()) }} \
-                 else {{ [Console]::Out.WriteLine($_.ToString()) }} \
-             }}; exit $LASTEXITCODE",
-            runtime::powershell_data(&location.executable),
-            runtime::powershell_data(&location.root),
-            runtime::powershell_data(&host.id)
-        ),
-    };
+    let script = start_script(host, env, location);
 
     let plan = direct::ssh_plan(host, env.executor.command(&script), false)?;
-    let output = direct::bounded_output(&plan, Duration::from_secs(15))
+    let output = direct::bounded_output(&plan, START_TIMEOUT)
         .await
         .map_err(|mut err| {
             let details = err.details.get_or_insert_with(|| serde_json::json!({}));

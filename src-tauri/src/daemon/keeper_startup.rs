@@ -679,23 +679,6 @@ pub fn start_production(
     runtime.set_checkpoint_source(std::sync::Arc::new(move |session_id: &str| {
         paired_checkpoint_snapshot(&service_for_checkpoints, session_id)
     }));
-    // The gap sink is wired here, before the runtime is wrapped in an `Arc` and handed to the
-    // terminal service, because `set_gap_sink` needs `&mut` and `install_keeper` takes an `Arc`.
-    // Without this the pump's `REPLAY_GAP` arm calls the default no-op and the receiver keeps
-    // parsing a stream with a hole in it: bytes after the seam would be applied to pre-gap parser
-    // state, which is the discontinuous feed the recovery contract forbids. `mark_replay_gap`
-    // publishes the `ReplayGap` seam on the hub's own sequence axis, and the pump only forwards
-    // post-gap bytes after it returns, so the reset is always observed first.
-    let service_for_gaps = std::sync::Arc::clone(&terminal_service);
-    runtime.set_gap_sink(std::sync::Arc::new(move |session_id: &str| {
-        if !service_for_gaps.mark_replay_gap(session_id) {
-            // A session the hub never saw has no parser to reset and nothing to publish to.
-            tracing::warn!(
-                session_id,
-                "keeper reported a replay gap for a session this hub does not hold"
-            );
-        }
-    }));
     runtime.set_ring_capacity_bytes(terminal_service.output_hub().session_ring_capacity());
     let service_for_bytes = std::sync::Arc::clone(&terminal_service);
     runtime.set_hub_published(std::sync::Arc::new(move |session_id: &str| {
@@ -1026,10 +1009,10 @@ fn apply_policy(
     }
 }
 
-/// Serialized terminal state paired with the output offset that state covers.
+/// Serialized terminal state paired with the keeper log offset that state covers.
 ///
 /// The pair must be one observation, and it now is one: `TerminalService::checkpoint_snapshot`
-/// serializes and reads the published-byte counter inside a single `SessionHub` read lock. The
+/// serializes and reads the hub's recorded log offset inside a single `SessionHub` read lock. The
 /// previous implementation read the counter on both sides of a serialization and retried up to four
 /// times, which is correct but can *never* succeed for a session that publishes continuously -- and
 /// a session producing output is precisely the one whose checkpoint matters. Missing the pair meant
@@ -1042,9 +1025,9 @@ fn paired_checkpoint_snapshot(
     service
         .checkpoint_snapshot(session_id)
         .map(
-            |(bytes, applied_offset)| crate::daemon::keeper_session::CheckpointSnapshot {
+            |(bytes, log_offset)| crate::daemon::keeper_session::CheckpointSnapshot {
                 bytes,
-                applied_offset,
+                log_offset,
             },
         )
 }

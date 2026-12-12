@@ -9,10 +9,19 @@ import type { SupervisorSnapshot } from "../lib/supervisorModel";
 import { summarizeActivities, type ActivitySummary, type TerminalActivity } from "../lib/activity";
 import { attentionBySessionIdOf, type AttentionBySessionId } from "../lib/attentionGroup";
 import type { FleetSession } from "../lib/supervisorPanel/contract";
-import type { RemoteSessionInventory } from "./remoteSessionInventory";
+import {
+  entryMatchesWorktreeScope,
+  isPathWithinWorktree,
+  normalizeRemotePath,
+  type RemoteSessionInventory,
+} from "./remoteSessionInventory";
 
 /** The worktree the remote is attached to, as the inventory names it. */
-export type RemoteSidebarSelection = { readonly workspaceId: string; readonly worktreeSlug: string | null };
+export type RemoteSidebarSelection = {
+  readonly workspaceId: string;
+  readonly worktreeSlug: string | null;
+  readonly worktreePath?: string | null;
+};
 
 /** A machine's hub supervisor snapshot and the clock that expires its acting window. */
 export type RemoteSidebarSupervisor = { readonly snapshot: SupervisorSnapshot; readonly now: number };
@@ -48,16 +57,39 @@ export function remoteSidebarSignals(
   let activeWorkspaceId: string | undefined;
   let activePath: string | undefined;
   for (const project of model.projects) {
+    const rootNode = project.worktrees.find(
+      (w) => w.workspaceId === project.primaryWorkspaceId && w.worktreeSlug === null,
+    );
+    const projectRepoRoot = rootNode?.path ?? null;
     for (const node of project.worktrees) {
-      if (selection && node.workspaceId === selection.workspaceId && node.worktreeSlug === selection.worktreeSlug) {
+      const nodePath = normalizeRemotePath(node.path);
+      const isNonRootNullSlug =
+        node.worktreeSlug === null &&
+        nodePath !== null &&
+        projectRepoRoot !== null &&
+        nodePath !== normalizeRemotePath(projectRepoRoot);
+      const selectionMatchesNode =
+        selection !== null &&
+        node.workspaceId === selection.workspaceId &&
+        node.worktreeSlug === selection.worktreeSlug &&
+        (node.worktreeSlug !== null ||
+          (selection.worktreePath
+            ? isPathWithinWorktree(selection.worktreePath, node.path)
+            : !isNonRootNullSlug));
+      if (selectionMatchesNode) {
         activeWorkspaceId = node.workspaceId;
         activePath = node.path;
       }
       const key = worktreeActivityKey(node.workspaceId, node.path);
       const pairedMissingPublished = node.workspaceId.startsWith("daemon:") && publishedByKey?.[key] === undefined;
       if (published && !pairedMissingPublished) continue;
+      const scope = isNonRootNullSlug
+        ? { worktreePath: node.path }
+        : projectRepoRoot
+          ? { repoRoot: projectRepoRoot }
+          : undefined;
       const activities: TerminalActivity[] = (inventory?.entries ?? []).flatMap((entry) =>
-        entry.activityState && entry.workspaceId === node.workspaceId && entry.worktreeSlug === node.worktreeSlug
+        entry.activityState && entryMatchesWorktreeScope(entry, node.workspaceId, node.worktreeSlug, scope)
           ? [{
               state: entry.activityState,
               title: entry.title ?? "",

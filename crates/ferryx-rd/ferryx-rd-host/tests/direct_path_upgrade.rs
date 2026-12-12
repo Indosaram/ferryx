@@ -7,8 +7,10 @@ mod support;
 
 #[test]
 fn tunneled_session_moves_media_to_a_direct_udp_path() {
-    if ferryx_rd_net::direct_path::local_ipv4_candidates().is_empty() {
-        eprintln!("skipped: no non-loopback IPv4 interface");
+    if ferryx_rd_host::session::self_deliverable_ipv4_candidates().is_empty() {
+        eprintln!(
+            "skipped: no interface address delivers this process its own datagrams (host firewall)"
+        );
         return;
     }
     // Interface addresses only: this binary's process never contacts a public STUN server.

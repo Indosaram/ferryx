@@ -803,6 +803,16 @@ impl BridgeChildGuard {
         }
     }
 
+    #[cfg(unix)]
+    pub fn supervised_mux(owner: transport_unix::Owner, transport_pid: Option<u32>) -> Self {
+        Self {
+            pid: transport_pid,
+            child: None,
+            owner: Some(owner),
+            detached: false,
+        }
+    }
+
     /// Guard for a connection rebuilt from transferred state.
     ///
     /// The successor process does not own the child: the recorded pid is retained for
@@ -837,7 +847,14 @@ impl BridgeChildGuard {
     /// Returns the observed exit code, or `None` when the child has not exited yet or when no
     /// local handle is held (imported connection). Liveness is never guessed by probing a pid.
     pub fn try_wait_code(&mut self) -> Option<i32> {
-        self.child.as_mut().and_then(|child| child.try_wait_code())
+        if let Some(code) = self.child.as_mut().and_then(|child| child.try_wait_code()) {
+            return Some(code);
+        }
+        #[cfg(unix)]
+        if let Some(owner) = self.owner.as_ref() {
+            return owner.try_wait_code();
+        }
+        None
     }
 
     /// Relinquishes the local child handle without ending the transport.
@@ -1085,6 +1102,18 @@ impl BridgeConnection {
         self.check_stderr()
     }
 
+    /// Exit status is observable only through a locally owned handle; an imported connection
+    /// reports `None` (unknown) rather than probing its recorded pid. Retries once after a brief
+    /// yield in case pipe EOF arrived microseconds ahead of the kernel's zombie state transition.
+    async fn observe_child_exit_code(&mut self) -> Option<i32> {
+        let mut exit_code = self.child_guard.as_mut().and_then(|g| g.try_wait_code());
+        if exit_code.is_none() && self.child_guard.is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            exit_code = self.child_guard.as_mut().and_then(|g| g.try_wait_code());
+        }
+        exit_code
+    }
+
     pub(crate) async fn spawn_plan(plan: &ShellCommandPlan) -> Result<Self, BridgeError> {
         #[cfg(unix)]
         {
@@ -1105,30 +1134,24 @@ impl BridgeConnection {
 
     #[cfg(unix)]
     async fn spawn_supervised(plan: &ShellCommandPlan) -> Result<Self, BridgeError> {
-        let mut command = tokio::process::Command::new(&plan.program);
-        command.args(&plan.args).envs(
+        let envs: Vec<(std::ffi::OsString, Option<std::ffi::OsString>)> =
             crate::ssh::password::environment(&plan.args)
-                .map_err(|e| BridgeError::ProcessSpawn(e.message))?,
-        );
-        let owner = transport_unix::Owner::prepare(&mut command).map_err(|e| {
-            BridgeError::ProcessSpawn(format!("Failed to prepare transport supervision: {e}"))
+                .map_err(|e| BridgeError::ProcessSpawn(e.message))?
+                .into_iter()
+                .map(|(k, v)| (std::ffi::OsString::from(k), Some(std::ffi::OsString::from(v))))
+                .collect();
+        let program = plan.program.clone();
+        let args = plan.args.clone();
+        let handle = tokio::task::spawn_blocking(move || {
+            transport_unix::default_mux_pool().spawn_transport(&program, &args, &envs, None)
+        })
+        .await
+        .map_err(|e| BridgeError::ProcessSpawn(format!("SSH mux supervisor task failed: {e}")))?
+        .map_err(|e| BridgeError::ProcessSpawn(format!("Failed to start supervised SSH transport: {e}")))?;
+        let owner = transport_unix::Owner::from_mux(handle).map_err(|e| {
+            BridgeError::ProcessSpawn(format!("Failed to wrap mux supervisor handle: {e}"))
         })?;
-        let child = command.spawn().map_err(|e| {
-            BridgeError::ProcessSpawn(format!("Failed to start SSH supervisor: {e}"))
-        })?;
-        let owner = match owner.attach(&child).await {
-            Ok(owner) => owner,
-            Err(error) => {
-                // `attach` consumed the owner, so its drop already closed the lease and the
-                // supervisor ends any transport it started. Dropping the child handle last hands
-                // the supervisor to the runtime's orphan reaper, which reaps it once it exits.
-                drop(child);
-                return Err(BridgeError::ProcessSpawn(format!(
-                    "Failed to start transport supervision: {error}"
-                )));
-            }
-        };
-        Self::from_supervised_child(child, owner)
+        Self::from_supervised_mux(owner)
     }
 
     #[cfg(windows)]
@@ -1238,6 +1261,27 @@ impl BridgeConnection {
         })?;
         Self::assemble(stdin, stdout, stderr, move || {
             BridgeChildGuard::supervised(child, owner, transport_pid)
+        })
+    }
+
+    /// Creates a framed bridge connection backed by the shared multiplexed supervisor process.
+    #[cfg(unix)]
+    pub fn from_supervised_mux(mut owner: transport_unix::Owner) -> Result<Self, BridgeError> {
+        let transport_pid = owner.transport_pid();
+        let (stdin, stdout, stderr) = owner.take_stdio().ok_or_else(|| {
+            BridgeError::ProcessSpawn("Transport mux supervisor stdio already consumed".into())
+        })?;
+        let stdin = tokio::process::ChildStdin::from_std(stdin.into()).map_err(|e| {
+            BridgeError::ProcessSpawn(format!("Failed to adopt supervised stdin: {e}"))
+        })?;
+        let stdout = tokio::process::ChildStdout::from_std(stdout.into()).map_err(|e| {
+            BridgeError::ProcessSpawn(format!("Failed to adopt supervised stdout: {e}"))
+        })?;
+        let stderr = tokio::process::ChildStderr::from_std(stderr.into()).map_err(|e| {
+            BridgeError::ProcessSpawn(format!("Failed to adopt supervised stderr: {e}"))
+        })?;
+        Self::assemble(stdin, stdout, stderr, move || {
+            BridgeChildGuard::supervised_mux(owner, transport_pid)
         })
     }
 
@@ -1356,11 +1400,24 @@ impl BridgeConnection {
         });
 
         if let Err(e) = write_frame_async(writer, &request, timeout_dur).await {
+            if matches!(e, BridgeError::Io(_)) {
+                if let Some(task) = self.stderr_task.take() {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+                }
+            }
             let stderr = self.check_stderr();
+            let exit_code = if matches!(e, BridgeError::Io(_)) {
+                self.observe_child_exit_code().await
+            } else {
+                self.child_guard.as_mut().and_then(|g| g.try_wait_code())
+            };
             let _ = self.close().await;
             return Err(match e {
-                BridgeError::Io(_) if !stderr.is_empty() => {
-                    BridgeError::ProcessExited { code: None, stderr }
+                BridgeError::Io(_) if !stderr.is_empty() || exit_code.is_some() => {
+                    BridgeError::ProcessExited {
+                        code: exit_code,
+                        stderr,
+                    }
                 }
                 other => other,
             });
@@ -1385,13 +1442,7 @@ impl BridgeConnection {
                     let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
                 }
                 let stderr = self.check_stderr();
-                // Exit status is observable only through a locally owned handle; an imported
-                // connection reports `None` (unknown) rather than probing its recorded pid.
-                let exit_code = if let Some(guard) = self.child_guard.as_mut() {
-                    guard.try_wait_code()
-                } else {
-                    None
-                };
+                let exit_code = self.observe_child_exit_code().await;
                 let _ = self.close().await;
                 return Err(BridgeError::ProcessExited {
                     code: exit_code,
@@ -1399,8 +1450,15 @@ impl BridgeConnection {
                 });
             }
             Err(e) => {
+                if matches!(e, BridgeError::Io(_)) {
+                    if let Some(task) = self.stderr_task.take() {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+                    }
+                }
                 let stderr = self.check_stderr();
-                let exit_code = if let Some(guard) = self.child_guard.as_mut() {
+                let exit_code = if matches!(e, BridgeError::Io(_)) {
+                    self.observe_child_exit_code().await
+                } else if let Some(guard) = self.child_guard.as_mut() {
                     guard.try_wait_code()
                 } else {
                     None
@@ -1408,7 +1466,7 @@ impl BridgeConnection {
                 let pid = self.child_id();
                 let _ = self.close().await;
                 return Err(match e {
-                    BridgeError::Io(_) if !stderr.is_empty() => {
+                    BridgeError::Io(_) if !stderr.is_empty() || exit_code.is_some() => {
                         BridgeError::ProcessExited { code: exit_code, stderr }
                     }
                     BridgeError::Timeout(msg) => {
