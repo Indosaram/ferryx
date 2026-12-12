@@ -1520,9 +1520,18 @@ mod paste_cancel_tests {
         let session = service.get_session(&id).unwrap();
         let hub = service.output_hub();
         let (_history, mut chunks) = hub.subscribe(&id).expect("hub session");
-        chunks.recv().await.expect("the pump publishes output");
+        // A lag also proves output was published: `yes` can fill the channel before this recv.
+        let first = chunks.recv().await;
+        assert!(
+            !matches!(first, Err(broadcast::error::RecvError::Closed)),
+            "the pump publishes output"
+        );
 
-        let export = service.pty_manager().export_session_off_runtime(&id).await.expect("export");
+        let export = service
+            .pty_manager()
+            .export_session_off_runtime(&id)
+            .await
+            .expect("export");
         let snapshot = export.hub_snapshot.as_ref().expect("hub snapshot");
         assert!(
             session.await_output_published(std::time::Duration::ZERO),
@@ -1557,10 +1566,14 @@ mod paste_cancel_tests {
             let (id, rx) = service.pty_manager().spawn(cmd, 80, 24).unwrap();
             let (_id, lifecycle) = service.register_output(id.clone(), rx, 80, 24);
             let (_history, mut chunks) = service.output_hub().subscribe(&id).expect("hub session");
-            tokio::time::timeout(BOUND, chunks.recv())
+            // A lag also proves output was published: `yes` can fill the channel before this recv.
+            let first = tokio::time::timeout(BOUND, chunks.recv())
                 .await
-                .expect("the pump publishes output in time")
-                .expect("the pump publishes output");
+                .expect("the pump publishes output in time");
+            assert!(
+                !matches!(first, Err(broadcast::error::RecvError::Closed)),
+                "the pump publishes output"
+            );
             held.push((lifecycle, chunks));
             ids.push(id);
         }
