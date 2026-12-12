@@ -328,16 +328,25 @@ fn process_is_zombie(pid: libc::pid_t) -> bool {
         .unwrap_or(false)
 }
 
+/// `proc_pidinfo` answers nothing for a zombie (measured: `PROC_PIDTBSDINFO` and
+/// `PROC_PIDT_SHORTBSDINFO` both return 0 for one), so the state comes from `sysctl(KERN_PROC_PID)`, the
+/// row `ps` reads. libc binds no `struct kinfo_proc` for Apple targets; its size and the `p_stat`
+/// offset are the same on arm64 and x86_64 (see `src-tauri/src/terminal/foreground/macos.rs`).
 #[cfg(target_os = "macos")]
 fn process_is_zombie(pid: libc::pid_t) -> bool {
+    const KINFO_PROC_SIZE: usize = 648;
+    /// `kp_proc.p_stat`, one byte after the leading union, two pointers and `p_flag`.
+    const P_STAT: usize = 36;
     /// `SZOMB` in `<sys/proc.h>`.
-    const SZOMB: u32 = 5;
-    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
-    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-    // SAFETY: `info` is a writable buffer of exactly `size` bytes.
-    let written = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, info.as_mut_ptr().cast(), size) };
-    // SAFETY: a full-size answer initialised the struct.
-    written == size && unsafe { info.assume_init() }.pbi_status == SZOMB
+    const SZOMB: u8 = 5;
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+    let mut record = [0u8; KINFO_PROC_SIZE];
+    let mut len: libc::size_t = KINFO_PROC_SIZE;
+    // SAFETY: `record` holds one kinfo_proc; the kernel writes at most `len` bytes.
+    let read = unsafe {
+        libc::sysctl(mib.as_mut_ptr(), 4, record.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0)
+    };
+    read == 0 && len == KINFO_PROC_SIZE && record[P_STAT] == SZOMB
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
