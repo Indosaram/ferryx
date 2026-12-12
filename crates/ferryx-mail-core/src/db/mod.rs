@@ -266,17 +266,20 @@ fn open_setup_connection(db_path: &Path) -> Result<Connection, AppError> {
 
 /// Opens the one connection the caller will use for the whole database's life.
 ///
-/// The mail database is a plain SQLite file inside the profile directory, the
-/// same shape Chromium gives its own History and Cookies stores. Nothing about
-/// reopening it depends on a key: secrets are encrypted per field, by the
-/// credential store, with a key the helper is given at startup. A database the
-/// previous run wrote is therefore always readable by the next one.
+/// This opens the database as plain SQLite: tooling, tests and transfer imports use it. The
+/// daemon's mail store goes through [`init_encrypted_database_pool`]. Secrets inside either
+/// are additionally encrypted per field by the credential store.
 pub fn init_database_pool(db_path: &Path) -> Result<SqlitePool, AppError> {
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
 
     let conn = open_setup_connection(db_path)?;
+    finish_pool_setup(conn, db_path)
+}
+
+/// Journal mode, connection pragmas and migrations on the one setup connection.
+fn finish_pool_setup(conn: Connection, db_path: &Path) -> Result<SqlitePool, AppError> {
     ensure_wal_journal(&conn, db_path)?;
     conn.execute_batch(
         "PRAGMA foreign_keys=ON;\
@@ -296,6 +299,235 @@ pub fn init_database_pool(db_path: &Path) -> Result<SqlitePool, AppError> {
     let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |_| Ok(()));
 
     Ok(DbPool::new(conn))
+}
+
+/// The store [`init_encrypted_database_pool`] opened.
+pub struct EncryptedPool {
+    pub pool: SqlitePool,
+    /// `false` only when an existing plaintext store could not be converted this time: the
+    /// store then stays plaintext for this run (nothing is lost) and the conversion is
+    /// retried on the next open.
+    pub encrypted: bool,
+}
+
+/// The first 16 bytes of every plaintext SQLite database file.
+const PLAINTEXT_HEADER: &[u8; 16] = b"SQLite format 3\0";
+
+/// Whether the SQLite in this process is SQLCipher (the `key` pragma is otherwise ignored).
+fn sqlcipher_available(conn: &Connection) -> bool {
+    conn.query_row("PRAGMA cipher_version;", [], |row| row.get::<_, String>(0))
+        .map(|version| !version.is_empty())
+        .unwrap_or(false)
+}
+
+/// Sets the SQLCipher passphrase on a fresh connection, before its first page read.
+fn apply_key(conn: &Connection, key: &str, db_path: &Path) -> Result<(), AppError> {
+    conn.pragma_update(None, "key", key)
+        .map_err(|e| db_step_error("key", db_path, &e))
+}
+
+fn open_keyed_database(db_path: &Path, key: &str) -> Result<Connection, AppError> {
+    let conn = open_mail_database(db_path)?;
+    apply_key(&conn, key, db_path)?;
+    Ok(conn)
+}
+
+/// Whether `db_path` is a plaintext SQLite database (its header says so and it reads).
+fn is_plaintext_database(db_path: &Path) -> bool {
+    use std::io::Read;
+    let mut header = [0u8; 16];
+    let read = std::fs::File::open(db_path).and_then(|mut file| file.read_exact(&mut header));
+    let header_ok = read.is_ok() && &header == PLAINTEXT_HEADER;
+    header_ok
+        && open_mail_database(db_path)
+            .map(|conn| probe_readable(&conn).is_ok())
+            .unwrap_or(false)
+}
+
+/// `<db_path><suffix>`, beside the store.
+fn sibling(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut name = db_path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Removes `path` and its `-wal`/`-shm`/`-journal` sidecars, ignoring the ones that are absent.
+fn remove_database_files(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let _ = std::fs::remove_file(sibling(path, suffix));
+    }
+}
+
+/// Renames `from` and whichever of its sidecars exist to `to` (and `to`'s sidecars).
+fn rename_database_files(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::rename(from, to)?;
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = sibling(from, suffix);
+        if sidecar.exists() {
+            std::fs::rename(&sidecar, sibling(to, suffix))?;
+        }
+    }
+    Ok(())
+}
+
+/// Row count of every ordinary table, to prove a copy carried every row.
+fn table_counts(conn: &Connection) -> Result<Vec<(String, i64)>, rusqlite::Error> {
+    let names: Vec<String> = conn
+        .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' \
+             AND sql NOT LIKE 'CREATE VIRTUAL TABLE%' ORDER BY name",
+        )?
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    names
+        .into_iter()
+        .map(|name| {
+            let quoted = name.replace('"', "\"\"");
+            let count = conn.query_row(&format!("SELECT count(*) FROM \"{quoted}\""), [], |row| row.get(0))?;
+            Ok((name, count))
+        })
+        .collect()
+}
+
+/// Opens `path` with `key` and proves it holds `expected` (header, integrity, every row).
+fn verify_encrypted_copy(path: &Path, key: &str, expected: &[(String, i64)]) -> Result<(), AppError> {
+    let conn = open_keyed_database(path, key)?;
+    probe_readable(&conn).map_err(|e| db_step_error("encrypted copy read", path, &e))?;
+    let check: String = conn
+        .query_row("PRAGMA quick_check;", [], |row| row.get(0))
+        .map_err(|e| db_step_error("encrypted copy check", path, &e))?;
+    if check != "ok" {
+        return Err(AppError::Internal(format!("encrypted copy failed its integrity check: {check}")));
+    }
+    let counts = table_counts(&conn).map_err(|e| db_step_error("encrypted copy count", path, &e))?;
+    if counts != expected {
+        return Err(AppError::Internal("encrypted copy does not hold every row of the plaintext store".into()));
+    }
+    Ok(())
+}
+
+/// Converts the plaintext store at `db_path` to a SQLCipher store keyed with `key`, in place.
+///
+/// The plaintext file is exported into a fresh encrypted sibling (`sqlcipher_export`), the copy
+/// is verified row for row, and only then are the files swapped. The plaintext original is
+/// kept as `<db>.plaintext-backup` until the swapped-in store has opened and verified again,
+/// then removed. Any failure before that point leaves the plaintext store where it was.
+///
+/// Removing the plaintext file does not scrub its blocks: a copy can survive on disk (SSD
+/// wear-levelling, snapshots, backups) until overwritten.
+pub fn encrypt_plaintext_database(db_path: &Path, key: &str) -> Result<(), AppError> {
+    let encrypting = sibling(db_path, ".encrypting");
+    let backup = sibling(db_path, ".plaintext-backup");
+    remove_database_files(&encrypting);
+    let expected = {
+        let plain = open_mail_database(db_path)?;
+        if !sqlcipher_available(&plain) {
+            return Err(AppError::Internal("this build's SQLite has no SQLCipher".into()));
+        }
+        // Fold the WAL in so the file on disk is the whole store before it is swapped away.
+        let _ = plain.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |_| Ok(()));
+        let expected = table_counts(&plain).map_err(|e| db_step_error("plaintext count", db_path, &e))?;
+        let export = (|| -> Result<(), rusqlite::Error> {
+            plain.execute(
+                "ATTACH DATABASE ?1 AS ferryx_encrypted KEY ?2",
+                rusqlite::params![encrypting.to_string_lossy().into_owned(), key],
+            )?;
+            plain.query_row("SELECT sqlcipher_export('ferryx_encrypted');", [], |_| Ok(()))?;
+            plain.execute_batch("DETACH DATABASE ferryx_encrypted;")
+        })();
+        if let Err(err) = export {
+            drop(plain);
+            remove_database_files(&encrypting);
+            return Err(db_step_error("sqlcipher_export", db_path, &err));
+        }
+        expected
+    };
+    if let Err(err) = verify_encrypted_copy(&encrypting, key, &expected) {
+        remove_database_files(&encrypting);
+        return Err(err);
+    }
+    // Swap. A leftover backup from an interrupted earlier run is replaced: the live store
+    // is the newer plaintext.
+    remove_database_files(&backup);
+    rename_database_files(db_path, &backup)?;
+    if let Err(err) = rename_database_files(&encrypting, db_path) {
+        let _ = rename_database_files(&backup, db_path);
+        remove_database_files(&encrypting);
+        return Err(AppError::Io(err));
+    }
+    if let Err(err) = verify_encrypted_copy(db_path, key, &expected) {
+        remove_database_files(db_path);
+        let _ = rename_database_files(&backup, db_path);
+        return Err(err);
+    }
+    remove_database_files(&backup);
+    Ok(())
+}
+
+/// Opens the store at `db_path` encrypted with SQLCipher under the passphrase `key`.
+///
+/// A missing store is created encrypted. An existing plaintext store (written before the store
+/// was encrypted, or by a Maho import) is converted in place by
+/// [`encrypt_plaintext_database`]; if that conversion fails the plaintext store is opened as is
+/// for this run ([`EncryptedPool::encrypted`] is `false`) and nothing is lost. A file that
+/// opens neither with the key nor as plaintext (damage, or a different key) is quarantined
+/// beside the store, like [`init_database_pool`] does, and a fresh encrypted store replaces it.
+pub fn init_encrypted_database_pool(db_path: &Path, key: &str) -> Result<EncryptedPool, AppError> {
+    if key.is_empty() {
+        return Err(AppError::Validation("the mail store key is empty".into()));
+    }
+    if let Some(parent) = db_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // A crash between the two renames of a conversion leaves only the backup.
+    let backup = sibling(db_path, ".plaintext-backup");
+    if !db_path.exists() && backup.exists() {
+        rename_database_files(&backup, db_path)?;
+    }
+
+    let conn = open_keyed_database(db_path, key)?;
+    if !sqlcipher_available(&conn) {
+        return Err(AppError::Internal("this build's SQLite has no SQLCipher; the mail store stays closed".into()));
+    }
+    match probe_readable(&conn) {
+        Ok(()) => {
+            // A finished conversion whose backup removal was interrupted.
+            remove_database_files(&backup);
+            return Ok(EncryptedPool { pool: finish_pool_setup(conn, db_path)?, encrypted: true });
+        }
+        Err(err) if is_not_a_database(&err) => drop(conn),
+        Err(err) => return Err(db_step_error("header read", db_path, &err)),
+    }
+
+    if is_plaintext_database(db_path) {
+        return match encrypt_plaintext_database(db_path, key) {
+            Ok(()) => {
+                log::info!("mail store {} is now encrypted", db_path.display());
+                let conn = open_keyed_database(db_path, key)?;
+                probe_readable(&conn).map_err(|e| db_step_error("header read", db_path, &e))?;
+                Ok(EncryptedPool { pool: finish_pool_setup(conn, db_path)?, encrypted: true })
+            }
+            Err(err) => {
+                log::error!(
+                    "mail store {} could not be encrypted, keeping it plaintext for this run: {err}",
+                    db_path.display()
+                );
+                let conn = open_setup_connection(db_path)?;
+                Ok(EncryptedPool { pool: finish_pool_setup(conn, db_path)?, encrypted: false })
+            }
+        };
+    }
+
+    let quarantined = quarantine_unreadable_database(db_path)?;
+    log::error!(
+        "file {} opens neither with the mail store key nor as plaintext; moved to {} and recreating",
+        db_path.display(),
+        quarantined.display()
+    );
+    let conn = open_keyed_database(db_path, key)?;
+    probe_readable(&conn).map_err(|e| db_step_error("header read", db_path, &e))?;
+    Ok(EncryptedPool { pool: finish_pool_setup(conn, db_path)?, encrypted: true })
 }
 
 #[cfg(test)]

@@ -19,6 +19,8 @@
 
 use std::{
     collections::HashSet,
+    env,
+    ffi::OsStr,
     io,
     process::{Command, Stdio},
     sync::{
@@ -391,8 +393,9 @@ impl LinuxInputInjector {
     }
 
     pub fn flush_idle_text(&mut self, now: Instant) {
-        if let Self::Uinput(u) = self {
-            u.flush_idle_text(now);
+        match self {
+            Self::Uinput(u) => u.flush_idle_text(now),
+            Self::X11(x) => x.flush_idle_text(now),
         }
     }
 
@@ -491,7 +494,7 @@ impl UinputInputInjector {
             modifiers: ModifierKeys::default(),
             held_keys: HashSet::new(),
             pending_surrogate: None,
-            unicode_worker: UnicodeWorker::spawn(inject_wayland_unicode),
+            unicode_worker: UnicodeWorker::spawn(inject_session_unicode),
             unicode_batch: UnicodeBatch::default(),
             vertical_wheel: WheelAccumulator::default(),
             horizontal_wheel: WheelAccumulator::default(),
@@ -728,6 +731,9 @@ impl UinputInputInjector {
             }
             InputEventType::UnicodeChar => {
                 if let Some(ch) = decode_utf16_unit(&mut self.pending_surrogate, event.key_code)? {
+                    if ch == '\0' {
+                        return Ok(());
+                    }
                     match text_input_route(ch) {
                         TextInputRoute::Evdev(key, needs_shift) => {
                             self.flush_pending_text();
@@ -772,12 +778,12 @@ impl UinputInputInjector {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum TextInputRoute {
+pub(crate) enum TextInputRoute {
     Evdev(KeyCode, bool),
     Unicode,
 }
 
-fn text_input_route(ch: char) -> TextInputRoute {
+pub(crate) fn text_input_route(ch: char) -> TextInputRoute {
     match ascii_to_evdev(ch) {
         Some((key, shift)) => TextInputRoute::Evdev(key, shift),
         None => TextInputRoute::Unicode,
@@ -786,18 +792,18 @@ fn text_input_route(ch: char) -> TextInputRoute {
 
 /// Idle gap after which queued non-ASCII text is typed.
 const UNICODE_BATCH_IDLE: Duration = Duration::from_millis(8);
-/// Upper bound per `wtype` invocation so one spawn stays inside its 100 ms bound.
+/// Upper bound per subprocess invocation so one spawn stays inside its timeout.
 const UNICODE_BATCH_MAX_CHARS: usize = 32;
 
 /// Every event except `UnicodeChar` flushes queued text first; ASCII
-/// `UnicodeChar` flushes on its own route before reaching uinput.
-fn flushes_pending_text(event_type: InputEventType) -> bool {
+/// `UnicodeChar` flushes on its own route before reaching key injection.
+pub(crate) fn flushes_pending_text(event_type: InputEventType) -> bool {
     event_type != InputEventType::UnicodeChar
 }
 
-/// Coalesces consecutive non-ASCII characters into one `wtype` invocation.
+/// Coalesces consecutive non-ASCII characters into one Unicode helper invocation.
 #[derive(Default)]
-struct UnicodeBatch {
+pub(crate) struct UnicodeBatch {
     text: String,
     chars: usize,
     last: Option<Instant>,
@@ -805,19 +811,19 @@ struct UnicodeBatch {
 
 impl UnicodeBatch {
     /// Queue `ch`; returns the batch when it reached its size cap.
-    fn push(&mut self, ch: char, now: Instant) -> Option<String> {
+    pub(crate) fn push(&mut self, ch: char, now: Instant) -> Option<String> {
         self.text.push(ch);
         self.chars += 1;
         self.last = Some(now);
         (self.chars >= UNICODE_BATCH_MAX_CHARS).then(|| self.take())
     }
 
-    fn take_if_idle(&mut self, now: Instant) -> Option<String> {
+    pub(crate) fn take_if_idle(&mut self, now: Instant) -> Option<String> {
         let last = self.last?;
         (now.saturating_duration_since(last) >= UNICODE_BATCH_IDLE).then(|| self.take())
     }
 
-    fn take_pending(&mut self) -> Option<String> {
+    pub(crate) fn take_pending(&mut self) -> Option<String> {
         (!self.text.is_empty()).then(|| self.take())
     }
 
@@ -828,13 +834,13 @@ impl UnicodeBatch {
     }
 }
 
-/// Queue depth for text waiting on `wtype`; beyond it text is dropped so a
-/// wedged compositor cannot grow memory without bound.
+/// Queue depth for text waiting on the Unicode helper; beyond it text is dropped
+/// so a wedged display server cannot grow memory without bound.
 const UNICODE_QUEUE_DEPTH: usize = 64;
 
 /// Runs blocking Unicode insertions on one FIFO thread so batches keep their
 /// order while the input loop stays free.
-struct UnicodeWorker {
+pub(crate) struct UnicodeWorker {
     sender: Option<SyncSender<String>>,
     in_flight: Arc<(Mutex<usize>, Condvar)>,
     warned: bool,
@@ -842,7 +848,7 @@ struct UnicodeWorker {
 }
 
 impl UnicodeWorker {
-    fn spawn<F>(backend: F) -> Self
+    pub(crate) fn spawn<F>(backend: F) -> Self
     where
         F: Fn(&str) -> io::Result<()> + Send + 'static,
     {
@@ -856,7 +862,7 @@ impl UnicodeWorker {
                 while let Ok(text) = receiver.recv() {
                     if let Err(error) = backend(&text) {
                         if !warned {
-                            tracing::warn!(%error, "Wayland Unicode backend unavailable; dropping text");
+                            tracing::warn!(%error, "Linux Unicode input backend unavailable; dropping text");
                             warned = true;
                         }
                     }
@@ -877,7 +883,7 @@ impl UnicodeWorker {
         }
     }
 
-    fn submit(&mut self, text: String) {
+    pub(crate) fn submit(&mut self, text: String) {
         let Some(sender) = &self.sender else {
             self.warn_once("Unicode worker unavailable; dropping text");
             return;
@@ -909,8 +915,8 @@ impl UnicodeWorker {
         }
     }
 
-    /// Blocks until every queued insertion finished (each bounded to 100 ms).
-    fn wait_idle(&self) {
+    /// Blocks until every queued insertion finished.
+    pub(crate) fn wait_idle(&self) {
         let (count, idle) = &*self.in_flight;
         let mut count = count.lock().unwrap_or_else(|e| e.into_inner());
         while *count > 0 {
@@ -928,47 +934,136 @@ impl Drop for UnicodeWorker {
     }
 }
 
-fn inject_wayland_unicode(text: &str) -> io::Result<()> {
-    // Bound each insertion to 100 ms. Consecutive non-ASCII characters are
-    // coalesced by `UnicodeBatch`, so an IME burst costs one spawn, not one
-    // per character. Kill and reap on timeout; ASCII never starts a subprocess.
-    let deadline = Instant::now() + Duration::from_millis(100);
-    let mut command = Command::new("wtype");
+/// External helper selected for non-ASCII Unicode input on Linux.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinuxUnicodeBackend {
+    WaylandWtype,
+    X11Xdotool,
+}
+
+fn has_non_blank_os_str(value: &OsStr) -> bool {
+    value
+        .to_str()
+        .map_or(!value.is_empty(), |text| !text.trim().is_empty())
+}
+
+/// Selects the Linux Unicode helper from display environment variables,
+/// preferring Wayland over X11 when both are set and non-blank.
+pub(crate) fn select_unicode_backend(
+    wayland_display: Option<&OsStr>,
+    x11_display: Option<&OsStr>,
+) -> Option<LinuxUnicodeBackend> {
+    if wayland_display.is_some_and(has_non_blank_os_str) {
+        Some(LinuxUnicodeBackend::WaylandWtype)
+    } else if x11_display.is_some_and(has_non_blank_os_str) {
+        Some(LinuxUnicodeBackend::X11Xdotool)
+    } else {
+        None
+    }
+}
+
+const WAYLAND_UNICODE_TIMEOUT: Duration = Duration::from_millis(100);
+const X11_UNICODE_TIMEOUT: Duration = Duration::from_millis(250);
+
+fn run_unicode_command(
+    program: &str,
+    args: &[&str],
+    env_vars: &[&str],
+    env_overrides: &[(&str, &OsStr)],
+    timeout: Duration,
+) -> io::Result<()> {
+    // Consecutive non-ASCII characters are coalesced by `UnicodeBatch`, so an
+    // IME burst costs one spawn, not one per character. Kill and reap on
+    // timeout or wait failure; ASCII never starts a subprocess.
+    let deadline = Instant::now() + timeout;
+    let mut command = Command::new(program);
     command
         .env("LC_ALL", "C.UTF-8")
-        .args(["--", text])
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    for name in ["WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"] {
-        if let Some(value) = std::env::var_os(name) {
+    for name in env_vars {
+        if let Some(value) = env::var_os(name) {
             command.env(name, value);
         }
     }
-    let mut child = command.spawn()?;
+    for (name, value) in env_overrides {
+        command.env(name, value);
+    }
+    let mut child = command.spawn().map_err(|error| {
+        io::Error::new(error.kind(), format!("{program} spawn failed: {error}"))
+    })?;
     let result = loop {
         match child.try_wait() {
             Ok(Some(status)) => {
                 return if status.success() {
                     Ok(())
                 } else {
-                    Err(io::Error::other(format!("wtype failed: {status}")))
+                    Err(io::Error::other(format!("{program} failed: {status}")))
                 };
             }
             Ok(None) => {}
-            Err(error) => break Err(error),
+            Err(error) => {
+                break Err(io::Error::new(
+                    error.kind(),
+                    format!("{program} wait failed: {error}"),
+                ));
+            }
         }
         if Instant::now() >= deadline {
             break Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "wtype exceeded 100 ms",
+                format!("{program} exceeded {} ms", timeout.as_millis()),
             ));
         }
         thread::sleep(Duration::from_millis(1));
     };
-    child.kill()?;
-    child.wait()?;
+    let _ = child.kill();
+    let _ = child.wait();
     result
+}
+
+fn inject_wayland_unicode(text: &str) -> io::Result<()> {
+    run_unicode_command(
+        "wtype",
+        &["--", text],
+        &["WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"],
+        &[],
+        WAYLAND_UNICODE_TIMEOUT,
+    )
+}
+
+pub(crate) fn inject_x11_unicode_for_display(
+    display: Option<&OsStr>,
+    text: &str,
+) -> io::Result<()> {
+    let overrides: Vec<(&str, &OsStr)> = display
+        .filter(|value| has_non_blank_os_str(value))
+        .map(|value| ("DISPLAY", value))
+        .into_iter()
+        .collect();
+    run_unicode_command(
+        "xdotool",
+        &["type", "--clearmodifiers", "--delay", "0", "--", text],
+        &["DISPLAY", "XAUTHORITY"],
+        &overrides,
+        X11_UNICODE_TIMEOUT,
+    )
+}
+
+fn inject_session_unicode(text: &str) -> io::Result<()> {
+    match select_unicode_backend(
+        env::var_os("WAYLAND_DISPLAY").as_deref(),
+        env::var_os("DISPLAY").as_deref(),
+    ) {
+        Some(LinuxUnicodeBackend::WaylandWtype) => inject_wayland_unicode(text),
+        Some(LinuxUnicodeBackend::X11Xdotool) => inject_x11_unicode_for_display(None, text),
+        None => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no WAYLAND_DISPLAY or DISPLAY set for Linux Unicode input",
+        )),
+    }
 }
 
 /// Decode the wire's UTF-16 units without losing supplementary characters.
@@ -1163,6 +1258,33 @@ mod tests {
         for ch in ['é', '한', '🚀'] {
             assert_eq!(text_input_route(ch), TextInputRoute::Unicode);
         }
+    }
+
+    #[test]
+    fn select_unicode_backend_prefers_wayland_then_x11() {
+        assert_eq!(
+            select_unicode_backend(Some(OsStr::new("wayland-1")), Some(OsStr::new(":0"))),
+            Some(LinuxUnicodeBackend::WaylandWtype)
+        );
+        assert_eq!(
+            select_unicode_backend(Some(OsStr::new("wayland-1")), None),
+            Some(LinuxUnicodeBackend::WaylandWtype)
+        );
+        assert_eq!(
+            select_unicode_backend(None, Some(OsStr::new(":0"))),
+            Some(LinuxUnicodeBackend::X11Xdotool)
+        );
+        assert_eq!(
+            select_unicode_backend(Some(OsStr::new("")), Some(OsStr::new(":0"))),
+            Some(LinuxUnicodeBackend::X11Xdotool)
+        );
+        assert_eq!(select_unicode_backend(None, None), None);
+        assert_eq!(
+            select_unicode_backend(Some(OsStr::new("")), Some(OsStr::new(""))),
+            None
+        );
+        assert_eq!(select_unicode_backend(Some(OsStr::new("")), None), None);
+        assert_eq!(select_unicode_backend(None, Some(OsStr::new(""))), None);
     }
 
     #[test]

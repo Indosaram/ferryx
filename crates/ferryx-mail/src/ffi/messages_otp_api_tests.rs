@@ -138,6 +138,25 @@ fn messages_page_origin_requires_trusted_binding() {
 }
 
 #[test]
+fn messages_look_back_is_capped() {
+    let now = Utc::now();
+    let path = fixture_db(
+        "capped",
+        &[(
+            Some("Your verification code is 777777"),
+            None,
+            apple_ns(now - chrono::Duration::seconds(super::super::otp_api::MAX_OTP_AGE_SECONDS + 600)),
+            0,
+        )],
+    );
+    // Asking for a day still only scans the capped window.
+    let value = messages_otp_json(&path, 86_400, None, now);
+    std::fs::remove_file(&path).ok();
+    assert_eq!(value, json!([]));
+    assert!(!MahoMessagesExtractOtp(-1, std::ptr::null(), Some(capture), std::ptr::null_mut()));
+}
+
+#[test]
 fn messages_missing_db_is_empty() {
     let path = temp_db_path("missing");
     assert_eq!(messages_otp_json(&path, 600, None, Utc::now()), json!([]));

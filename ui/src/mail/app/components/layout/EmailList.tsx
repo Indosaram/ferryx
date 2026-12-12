@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { getMailItem, MAIL_SEARCH_HISTORY_STORAGE_KEY } from "@/lib/storageKeys";
 import { measureElement, useVirtualizer } from "@tanstack/react-virtual";
 import {
   Archive,
@@ -39,8 +40,11 @@ import { EmailListSkeleton } from "../ui/Skeleton";
 import { Select } from "../ui/Select";
 import { formatRelativeDate } from "../ui/utils";
 import { useTranslation } from "react-i18next";
+import i18n from "i18next";
 import { useIsMobile } from "../../utils/platform";
 import { cn, getErrorMessage } from "../../lib/utils";
+import { isMailAuthError } from "../../mail_errors";
+import { deleteOrConfirmPermanent } from "../../delete_flow";
 import { usePullToRefresh } from "../../hooks/usePullToRefresh";
 import { useLongPress } from "../../hooks/useLongPress";
 import { useVirtualKeyboard } from "../../hooks/useVirtualKeyboard";
@@ -48,7 +52,7 @@ import { emitMailUpdated } from "../../hooks/usePopoutWindow";
 
 type SearchScope = "current" | "folder" | "all";
 
-const SEARCH_HISTORY_STORAGE_KEY = "maho-search-history";
+const SEARCH_HISTORY_STORAGE_KEY = MAIL_SEARCH_HISTORY_STORAGE_KEY;
 const SEARCH_HISTORY_LIMIT = 8;
 
 interface SearchScopeOption {
@@ -72,8 +76,7 @@ interface SearchTip {
 const HIGHLIGHT_CLASS_NAME = "rounded-sm bg-primary/15 px-0.5 text-foreground";
 
 function isAuthRelatedError(error: unknown) {
-  const message = getErrorMessage(error, "");
-  return message.includes("Auth error") || message.includes("OAuth2") || message.includes("access token");
+  return isMailAuthError(error);
 }
 
 export type EmailStatePatch = Partial<Pick<EmailSummary, "is_read" | "is_starred">>;
@@ -149,7 +152,7 @@ function highlightText(text: string, query: string) {
 }
 
 function formatSearchCount(totalCount: number) {
-  return `${totalCount.toLocaleString()} result${totalCount === 1 ? "" : "s"}`;
+  return i18n.t("search.resultCount", { count: totalCount });
 }
 
 function removeEmailsFromSearchResult(current: SearchResult | null, emailIds: Iterable<string>) {
@@ -169,14 +172,14 @@ function removeEmailsFromSearchResult(current: SearchResult | null, emailIds: It
 }
 
 function getSearchScopeOptions(accountId?: string, folderId?: string): SearchScopeOption[] {
-  const options: SearchScopeOption[] = [{ value: "current", label: "Current view" }];
+  const options: SearchScopeOption[] = [{ value: "current", label: i18n.t("search.scopeCurrentView") }];
 
   if (folderId) {
-    options.push({ value: "folder", label: "This folder" });
+    options.push({ value: "folder", label: i18n.t("search.scopeThisFolder") });
   }
 
   if (accountId || folderId) {
-    options.push({ value: "all", label: "All mail" });
+    options.push({ value: "all", label: i18n.t("search.scopeAllMail") });
   }
 
   return options;
@@ -185,12 +188,12 @@ function getSearchScopeOptions(accountId?: string, folderId?: string): SearchSco
 function getSearchScopeLabel(scope: SearchScope, accountId?: string, folderId?: string) {
   switch (scope) {
     case "folder":
-      return folderId ? "This folder" : "Current view";
+      return i18n.t(folderId ? "search.scopeThisFolder" : "search.scopeCurrentView");
     case "all":
-      return accountId || folderId ? "All mail" : "Current view";
+      return i18n.t(accountId || folderId ? "search.scopeAllMail" : "search.scopeCurrentView");
     case "current":
     default:
-      return folderId ? "Current folder" : accountId ? "Current account" : "Current view";
+      return i18n.t(folderId ? "search.scopeCurrentFolder" : accountId ? "search.scopeCurrentAccount" : "search.scopeCurrentView");
   }
 }
 
@@ -267,7 +270,7 @@ function isRecentSearchEntry(value: unknown): value is RecentSearchEntry {
 
 function loadRecentSearches(): RecentSearchEntry[] {
   try {
-    const rawValue = localStorage.getItem(SEARCH_HISTORY_STORAGE_KEY);
+    const rawValue = getMailItem(SEARCH_HISTORY_STORAGE_KEY);
     if (!rawValue) {
       return [];
     }
@@ -305,25 +308,25 @@ function formatFilterSummary(filters: SearchFilters) {
   const parts: string[] = [];
 
   if (filters.from) {
-    parts.push(`From: ${filters.from}`);
+    parts.push(i18n.t("search.filterFrom", { value: filters.from }));
   }
   if (filters.to) {
-    parts.push(`To: ${filters.to}`);
+    parts.push(i18n.t("search.filterTo", { value: filters.to }));
   }
   if (filters.hasAttachment) {
-    parts.push("Attachment");
+    parts.push(i18n.t("search.filterAttachment"));
   }
   if (filters.isUnread) {
-    parts.push("Unread");
+    parts.push(i18n.t("search.filterUnread"));
   }
   if (filters.isStarred) {
-    parts.push("Starred");
+    parts.push(i18n.t("search.filterStarred"));
   }
   if (filters.dateFrom) {
-    parts.push(`After ${filters.dateFrom}`);
+    parts.push(i18n.t("search.filterAfter", { value: filters.dateFrom }));
   }
   if (filters.dateTo) {
-    parts.push(`Before ${filters.dateTo}`);
+    parts.push(i18n.t("search.filterBefore", { value: filters.dateTo }));
   }
 
   return parts;
@@ -370,38 +373,38 @@ function detectActiveOperators(query: string): string[] {
 const SEARCH_TIPS: SearchTip[] = [
   {
     id: "from",
-    label: "From",
-    description: "Prefill the sender filter with an address you can replace.",
+    get label() { return i18n.t("search.tips.from.label"); },
+    get description() { return i18n.t("search.tips.from.description"); },
     filters: { from: "alice@example.com" },
   },
   {
     id: "to",
-    label: "To",
-    description: "Use the recipient filter when you know who the message was sent to.",
+    get label() { return i18n.t("search.tips.to.label"); },
+    get description() { return i18n.t("search.tips.to.description"); },
     filters: { to: "team@example.com" },
   },
   {
     id: "attachment",
-    label: "Attachment",
-    description: "Show only messages that include files.",
+    get label() { return i18n.t("search.tips.attachment.label"); },
+    get description() { return i18n.t("search.tips.attachment.description"); },
     filters: { hasAttachment: true },
   },
   {
     id: "unread",
-    label: "Unread",
-    description: "Surface messages that still need attention.",
+    get label() { return i18n.t("search.tips.unread.label"); },
+    get description() { return i18n.t("search.tips.unread.description"); },
     filters: { isUnread: true },
   },
   {
     id: "phrase",
-    label: "Exact phrase",
-    description: "Wrap a phrase in quotes to keep the words together.",
+    get label() { return i18n.t("search.tips.phrase.label"); },
+    get description() { return i18n.t("search.tips.phrase.description"); },
     query: '"quarterly review"',
   },
   {
     id: "date",
-    label: "Date filters",
-    description: "Try a recent date range with the existing advanced filters.",
+    get label() { return i18n.t("search.tips.date.label"); },
+    get description() { return i18n.t("search.tips.date.description"); },
     filters: { dateFrom: getRelativeDateIso(7) },
   },
 ];
@@ -411,6 +414,15 @@ interface EmailListProps {
   /** Each account's Spam folder; blocking a sender files its mail there. */
   spamFolders?: {id: string; account_id: string; name: string}[];
   onEmailsRemoved?: (ids: string[]) => void;
+  /**
+   * Archive / move to Trash for one row, with Undo. The app owns the undo window and its list
+   * state; `restoreInList` puts the row back into this list's search results on Undo or failure.
+   * Without them the list acts at once itself.
+   */
+  onArchiveEmail?: (email: EmailSummary, restoreInList: () => void) => void;
+  onDeleteEmail?: (email: EmailSummary, restoreInList: () => void) => void;
+  /** The selection's Delete, with Undo like `onDeleteEmail`. */
+  onDeleteEmails?: (emails: EmailSummary[], restoreInList: () => void) => void;
   /** Applies server-confirmed read/star changes to the parent's list state. */
   onEmailsUpdated?: (ids: string[], patch: EmailStatePatch) => void;
   /** IDs of emails pinned on the server; seeds the row pin state. */
@@ -473,12 +485,34 @@ interface EmailRowProps {
   account?: { color: string; label: string };
   /** A phone row opens its action menu from a button instead of a right-click. */
   onOpenMenu?: (at: { x: number; y: number }) => void;
+  /** The list's one Tab stop (roving tabindex); every other row is reached with the arrow keys. */
+  isTabStop?: boolean;
+  /** Arrow/Home/End/PageUp/PageDown on a row: the list moves focus to the row the key names. */
+  onRowNavigate?: (emailId: string, key: RowNavigationKey) => void;
+  onRowFocus?: (emailId: string) => void;
+}
+
+export type RowNavigationKey = "ArrowDown" | "ArrowUp" | "Home" | "End" | "PageDown" | "PageUp";
+const ROW_NAVIGATION_KEYS = new Set<string>(["ArrowDown", "ArrowUp", "Home", "End", "PageDown", "PageUp"]);
+
+/** The row index a navigation key moves to, clamped to the list. */
+export function rowNavigationTarget(index: number, count: number, key: RowNavigationKey, page = 10): number {
+  if (count <= 0) return -1;
+  const next = key === "ArrowDown" ? index + 1
+    : key === "ArrowUp" ? index - 1
+      : key === "Home" ? 0
+        : key === "End" ? count - 1
+          : key === "PageDown" ? index + page
+            : index - page;
+  return Math.min(Math.max(next, 0), count - 1);
 }
 
 function handleRowKeyDown(
   event: React.KeyboardEvent<HTMLDivElement>,
   emailId: string,
   activate: (id: string) => void,
+  navigate?: (id: string, key: RowNavigationKey) => void,
+  openMenu?: (at: { x: number; y: number }) => void,
 ) {
   // Keys pressed on nested controls (checkbox, star, pin...) belong to them.
   if (event.target !== event.currentTarget) {
@@ -487,6 +521,18 @@ function handleRowKeyDown(
   if (event.key === "Enter" || event.key === " ") {
     event.preventDefault();
     activate(emailId);
+    return;
+  }
+  if (navigate && ROW_NAVIGATION_KEYS.has(event.key) && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+    event.preventDefault();
+    navigate(emailId, event.key as RowNavigationKey);
+    return;
+  }
+  // The menu key or Shift+F10 opens the row's actions beside the row, not at the window corner.
+  if (openMenu && (event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey))) {
+    event.preventDefault();
+    const rect = event.currentTarget.getBoundingClientRect();
+    openMenu({ x: rect.left + Math.min(48, rect.width / 2), y: rect.top + Math.min(rect.height, 32) });
   }
 }
 
@@ -514,6 +560,9 @@ const EmailRow = React.memo(function EmailRow({
   enterSelectionMode,
   density = 'comfortable',
   account,
+  isTabStop = false,
+  onRowNavigate,
+  onRowFocus,
 }: EmailRowProps) {
   const [menuAt, setMenuAt] = useState<{ x: number; y: number } | null>(null);
   const onOpenMenu = isMobile ? setMenuAt : undefined;
@@ -572,11 +621,26 @@ const EmailRow = React.memo(function EmailRow({
         >
           <div
             role="row"
-            tabIndex={0}
+            // Roving tabindex: the list is one Tab stop; arrow keys move between rows and the
+            // row's actions are its keys, its menu (menu key / Shift+F10) and the More button.
+            tabIndex={isTabStop ? 0 : -1}
+            data-email-row-id={email.id}
             aria-selected={selectedEmailId === email.id}
-            aria-label={`${senderText}, ${email.subject}, ${formatRelativeDate(email.date)}`}
+            aria-label={[
+              email.is_read ? null : t("email.row.unread"),
+              senderText,
+              account?.label ?? null,
+              email.subject,
+              formatRelativeDate(email.date),
+              email.is_starred ? t("email.row.starred") : null,
+              isPinned ? t("email.row.pinned") : null,
+              email.has_attachments ? t("email.row.hasAttachment") : null,
+              email.is_draft ? t("email.row.draft") : null,
+              batchMode && isSelected ? t("email.row.checked") : null,
+            ].filter(Boolean).join(", ")}
+            onFocus={(event) => { if (event.target === event.currentTarget) onRowFocus?.(email.id); }}
             onClick={() => (batchMode ? toggleSelection(email.id) : onSelectEmail(email.id))}
-            onKeyDown={(event) => handleRowKeyDown(event, email.id, batchMode ? toggleSelection : onSelectEmail)}
+            onKeyDown={(event) => handleRowKeyDown(event, email.id, batchMode ? toggleSelection : onSelectEmail, onRowNavigate, setMenuAt)}
             {...rowInteractionHandlers}
             className={`mail-row group relative flex w-full cursor-default items-start border-b border-border/40 pl-3 text-left ${rowSpacingClassName} ${
               isSelected || selectedEmailId === email.id
@@ -595,6 +659,7 @@ const EmailRow = React.memo(function EmailRow({
             <button
               type="button"
               role="checkbox"
+              tabIndex={-1}
               aria-checked={isSelected}
               aria-label={t("email.selectEmailFrom", { sender: senderText })}
               onClick={(e) => {
@@ -655,16 +720,17 @@ const EmailRow = React.memo(function EmailRow({
                       <Archive size={13} className="shrink-0 text-muted-foreground" aria-label={t("email.row.archived")} />
                     )}
                     {email.has_attachments && (
-                      <Paperclip size={13} className="shrink-0 text-muted-foreground" />
+                      <Paperclip size={13} className="shrink-0 text-muted-foreground" role="img" aria-label={t("email.row.hasAttachment")} />
                     )}
                   </div>
                 </div>
                 <div className={cn("ml-1 shrink-0 text-xs text-muted-foreground", isMobile ? "flex min-h-11 items-start" : "flex h-6 items-start")}>
                   <div className={cn("relative items-start justify-end", isMobile ? "flex min-h-11" : "flex h-6")}>
                     {isMobile && (
-                      <div role="gridcell">
+                      <div>
                         <button
                           type="button"
+                          tabIndex={-1}
                           aria-label={t("email.row.moreActions")}
                           aria-haspopup="menu"
                           title={t("email.row.moreActions")}
@@ -679,7 +745,7 @@ const EmailRow = React.memo(function EmailRow({
                         </button>
                       </div>
                     )}
-                    <div role="gridcell" className={cn(
+                    <div className={cn(
                       "mail-row-actions absolute right-0 items-start justify-end",
                       isMobile ? "hidden" : "flex",
                       isMobile ? "inset-y-0 opacity-100" : "-top-1 pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100",
@@ -690,6 +756,7 @@ const EmailRow = React.memo(function EmailRow({
                       )}>
                     <button
                       type="button"
+                      tabIndex={-1}
                       onClick={(e) => {
                         e.stopPropagation();
                         void onToggleStar(email.id);
@@ -710,6 +777,7 @@ const EmailRow = React.memo(function EmailRow({
                     {onPin && (
                       <button
                         type="button"
+                        tabIndex={-1}
                         onClick={(e) => {
                           e.stopPropagation();
                           void onPin(email.id, !isPinned);
@@ -728,6 +796,7 @@ const EmailRow = React.memo(function EmailRow({
                     {onSnooze && (
                       <button
                         type="button"
+                        tabIndex={-1}
                         onClick={(e) => {
                           e.stopPropagation();
                           onSnooze(email.id);
@@ -742,6 +811,7 @@ const EmailRow = React.memo(function EmailRow({
                     {archiveFolderId && (
                       <button
                         type="button"
+                        tabIndex={-1}
                         onClick={(e) => {
                           e.stopPropagation();
                           void onArchive(email.id);
@@ -755,6 +825,7 @@ const EmailRow = React.memo(function EmailRow({
                     )}
                     <button
                       type="button"
+                      tabIndex={-1}
                       onClick={(e) => {
                         e.stopPropagation();
                         void onToggleRead(email);
@@ -767,6 +838,7 @@ const EmailRow = React.memo(function EmailRow({
                     </button>
                     <button
                       type="button"
+                      tabIndex={-1}
                       onClick={(e) => {
                         e.stopPropagation();
                         void onDelete(email.id);
@@ -777,6 +849,24 @@ const EmailRow = React.memo(function EmailRow({
                     >
                       <Trash2 size={14} />
                     </button>
+                    {!isMobile && (
+                      // Every row action in one menu, for pointer users who do not right-click.
+                      <button
+                        type="button"
+                        tabIndex={-1}
+                        aria-label={t("email.row.moreActions")}
+                        aria-haspopup="menu"
+                        title={t("email.row.moreActions")}
+                        className={cn(actionButtonClassName, "hover:bg-surface-hover hover:text-foreground")}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          const r = event.currentTarget.getBoundingClientRect();
+                          setMenuAt({ x: Math.max(8, r.right - 180), y: r.bottom + 4 });
+                        }}
+                      >
+                        <MoreHorizontal size={14} />
+                      </button>
+                    )}
                       </div>
                     </div>
                     <span className={cn(
@@ -836,7 +926,12 @@ const EmailRow = React.memo(function EmailRow({
     prevProps.onArchive === nextProps.onArchive &&
     prevProps.onDelete === nextProps.onDelete &&
     prevProps.onToggleRead === nextProps.onToggleRead &&
-    prevProps.toggleSelection === nextProps.toggleSelection
+    prevProps.toggleSelection === nextProps.toggleSelection &&
+    prevProps.isTabStop === nextProps.isTabStop &&
+    prevProps.onRowNavigate === nextProps.onRowNavigate &&
+    prevProps.onRowFocus === nextProps.onRowFocus &&
+    prevProps.account?.label === nextProps.account?.label &&
+    prevProps.account?.color === nextProps.account?.color
   );
 });
 
@@ -844,6 +939,9 @@ export function EmailList({
   archiveFolders,
   spamFolders,
   onEmailsRemoved,
+  onArchiveEmail,
+  onDeleteEmail,
+  onDeleteEmails,
   onEmailsUpdated,
   pinnedIds,
   searchRequest,
@@ -887,6 +985,17 @@ export function EmailList({
   const confirm = useConfirm();
   const { t } = useTranslation();
   const isMobile = useIsMobile();
+  // No Trash folder on the account: the delete would be permanent, so ask first (B10).
+  const confirmNoTrashDelete = useCallback(
+    (count: number) =>
+      confirm({
+        title: t("app.deleteEmailTitle"),
+        message: t("app.noTrashDeleteConfirm", { count }),
+        confirmLabel: t("app.deletePermanently"),
+        danger: true,
+      }),
+    [confirm, t],
+  );
   const { keyboardVisible, keyboardHeight } = useVirtualKeyboard();
   const [searchQuery, setSearchQuery] = useState("");
   const [searchScope, setSearchScope] = useState<SearchScope>("current");
@@ -983,7 +1092,7 @@ export function EmailList({
       setSaveSearchName("");
       window.dispatchEvent(new CustomEvent("maho-saved-searches-changed"));
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : "Failed to save search");
+      toast("error", err instanceof Error ? err.message : t("search.saveFailed"));
     }
   }, [saveSearchName, searchQuery, sanitizedSearchFilters, effectiveSearchScope, accountId, folderId, toast, t]);
 
@@ -1063,29 +1172,55 @@ export function EmailList({
       if (!offset) setSearchResults(null);
       toast(
         "error",
-        err instanceof Error ? err.message : "Failed to search emails",
+        err instanceof Error ? err.message : t("search.searchFailed"),
       );
     } finally {
       if (generation === searchGeneration.current) setSearchLoading(false);
     }
   }
 
+  /**
+   * Takes a row out of the current search results and returns how to put it back (same place),
+   * unless a newer search has replaced those results by then.
+   */
+  const takeFromSearchResults = useCallback((emailId: string) => {
+    const index = searchResults ? searchResults.emails.findIndex((email) => email.id === emailId) : -1;
+    const removed = index >= 0 ? searchResults?.emails[index] : undefined;
+    const generation = searchGeneration.current;
+    setSearchResults((current) => removeEmailsFromSearchResult(current, [emailId]));
+    return () => {
+      if (!removed || generation !== searchGeneration.current) return;
+      setSearchResults((current) => {
+        if (!current || current.emails.some((email) => email.id === removed.id)) return current;
+        const next = [...current.emails];
+        next.splice(Math.min(index, next.length), 0, removed);
+        return { ...current, emails: next, total_count: current.total_count + 1 };
+      });
+    };
+  }, [searchResults]);
+
   const handleDelete = useCallback(async (emailId: string) => {
+    const listed = emailById.get(emailId);
+    if (onDeleteEmail && listed) {
+      // Moving to Trash is undoable, so it does not ask; the app asks only for a permanent delete.
+      onDeleteEmail(listed, takeFromSearchResults(emailId));
+      return;
+    }
     try {
       const ok = await confirm({
-        title: "Delete Email",
-        message: "This email moves to Trash. Deleting it from Trash removes it permanently.",
-        confirmLabel: "Delete",
+        title: t("email.list.deleteTitle"),
+        message: t("email.list.deleteMessage"),
+        confirmLabel: t("common.delete"),
         danger: true,
       });
 
       if (!ok) return;
 
-      await api.deleteEmail(emailId);
+      await deleteOrConfirmPermanent(api, [emailId], confirmNoTrashDelete);
       onEmailsRemoved?.([emailId]);
       void emitMailUpdated(emailId, "delete");
       setSearchResults((current) => removeEmailsFromSearchResult(current, [emailId]));
-      toast("success", "Email deleted");
+      toast("success", t("email.list.deleted"));
     } catch (err) {
       const retryAccountId = emailById.get(emailId)?.account_id ?? accountId;
       if (retryAccountId && enqueueRetry && isAuthRelatedError(err)) {
@@ -1093,20 +1228,25 @@ export function EmailList({
         return;
       }
 
-      toast("error", err instanceof Error ? err.message : "Failed to delete email");
+      toast("error", err instanceof Error ? err.message : t("email.list.deleteFailed"));
     }
-  }, [accountId, confirm, emailById, enqueueRetry, t, toast, onEmailsRemoved]);
+  }, [accountId, confirm, confirmNoTrashDelete, emailById, enqueueRetry, t, toast, onEmailsRemoved, onDeleteEmail, takeFromSearchResults]);
 
   const handleArchive = useCallback(async (emailId: string) => {
     const targetFolderId = archiveFolders?.find(folder => folder.account_id === emailById.get(emailId)?.account_id)?.id ?? archiveFolderId;
     if (!targetFolderId) return;
+    const listed = emailById.get(emailId);
+    if (onArchiveEmail && listed) {
+      onArchiveEmail(listed, takeFromSearchResults(emailId));
+      return;
+    }
 
     try {
       await api.moveEmail(emailId, targetFolderId);
       onEmailsRemoved?.([emailId]);
       void emitMailUpdated(emailId, "move");
       setSearchResults((current) => removeEmailsFromSearchResult(current, [emailId]));
-      toast("success", "Archived");
+      toast("success", t("email.list.archived"));
     } catch (err) {
       console.error("[archive] moveEmail failed:", err, { emailId, archiveFolderId });
       const retryAccountId = emailById.get(emailId)?.account_id ?? accountId;
@@ -1123,9 +1263,9 @@ export function EmailList({
             : (err && typeof err === "object" && "message" in err && typeof err.message === "string")
               ? err.message
               : JSON.stringify(err);
-      toast("error", `Failed to archive: ${msg}`);
+      toast("error", t("email.list.archiveFailed", { message: msg }));
     }
-  }, [accountId, archiveFolderId, archiveFolders, emailById, enqueueRetry, t, toast, onEmailsRemoved]);
+  }, [accountId, archiveFolderId, archiveFolders, emailById, enqueueRetry, t, toast, onEmailsRemoved, onArchiveEmail, takeFromSearchResults]);
 
   const handleBlockSender = useCallback(async (emailId: string) => {
     const email = emailById.get(emailId);
@@ -1133,9 +1273,9 @@ export function EmailList({
     if (!email || !spam) return;
     const sender = email.from_address.trim().toLowerCase();
     const ok = await confirm({
-      title: `Block ${sender}?`,
-      message: "Mail from this sender goes to Spam from now on. Remove the rule in Mail rules to unblock.",
-      confirmLabel: "Block",
+      title: t("email.list.blockTitle", { sender }),
+      message: t("email.list.blockMessage"),
+      confirmLabel: t("email.list.blockConfirm"),
       danger: true,
     });
     if (!ok) return;
@@ -1147,7 +1287,7 @@ export function EmailList({
       if (!blocked) {
         await api.createMailRule({
           account_id: email.account_id,
-          name: `Block ${sender}`,
+          name: t("email.list.blockRuleName", { sender }),
           conditions: [{ field: "from", operator: "equals", value: sender }],
           actions: [{ type: "move_to_folder", value: spam.name }],
           stop_processing: true,
@@ -1159,11 +1299,11 @@ export function EmailList({
       onEmailsRemoved?.(moved);
       moved.forEach((id) => void emitMailUpdated(id, "move"));
       setSearchResults((current) => removeEmailsFromSearchResult(current, moved));
-      toast("success", `Blocked ${sender}`);
+      toast("success", t("email.list.blocked", { sender }));
     } catch (err) {
-      toast("error", getErrorMessage(err, `Failed to block ${sender}`));
+      toast("error", getErrorMessage(err, t("email.list.blockFailed", { sender })));
     }
-  }, [confirm, emailById, emails, onEmailsRemoved, spamFolders, toast]);
+  }, [confirm, emailById, emails, onEmailsRemoved, spamFolders, t, toast]);
 
   const applyEmailPatch = useCallback((ids: string[], patch: EmailStatePatch, action: "markRead" | "markUnread" | "toggleStar") => {
     setSearchResults((current) => patchEmailsInSearchResult(current, ids, patch));
@@ -1181,7 +1321,7 @@ export function EmailList({
         await api.markRead(email.id);
       }
       applyEmailPatch([email.id], { is_read: !email.is_read }, email.is_read ? "markUnread" : "markRead");
-      toast("success", email.is_read ? "Marked unread" : "Marked read");
+      toast("success", email.is_read ? t("email.list.markedUnread") : t("email.list.markedRead"));
     } catch (err) {
       const retryLabel = email.is_read ? t("app.markUnread") : t("app.markRead");
       if (enqueueRetry && isAuthRelatedError(err)) {
@@ -1193,7 +1333,7 @@ export function EmailList({
         return;
       }
 
-      toast("error", err instanceof Error ? err.message : "Failed to update");
+      toast("error", err instanceof Error ? err.message : t("email.list.updateFailed"));
     }
   }, [applyEmailPatch, enqueueRetry, t, toast]);
 
@@ -1266,7 +1406,7 @@ export function EmailList({
       toast("success", t("email.batchMarkedRead", { count: selectedIds.size }));
       clearSelection();
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : "Batch action failed");
+      toast("error", err instanceof Error ? err.message : t("email.list.batchFailed"));
     }
   }
 
@@ -1278,11 +1418,21 @@ export function EmailList({
       toast("success", t("email.batchMarkedUnread", { count: selectedIds.size }));
       clearSelection();
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : "Batch action failed");
+      toast("error", err instanceof Error ? err.message : t("email.list.batchFailed"));
     }
   }
 
   async function handleBatchDelete() {
+    const ids = Array.from(selectedIds);
+    const listed = ids.map((id) => emailById.get(id)).filter((email): email is EmailSummary => email !== undefined);
+    if (onDeleteEmails && listed.length === ids.length) {
+      // Like a single delete: moving to Trash is undoable, so it does not ask; the app asks only
+      // when the delete would be permanent (Trash itself, or an account without one).
+      const restores = ids.map((id) => takeFromSearchResults(id));
+      clearSelection();
+      onDeleteEmails(listed, () => { for (const restore of restores) restore(); });
+      return;
+    }
     const ok = await confirm({
       title: t("email.batchDeleteTitle"),
       message: t("email.batchDeleteConfirm"),
@@ -1292,7 +1442,7 @@ export function EmailList({
     if (!ok) return;
     try {
       const ids = Array.from(selectedIds);
-      await api.batchDelete({ email_ids: ids });
+      await deleteOrConfirmPermanent(api, ids, confirmNoTrashDelete);
       setSearchResults((prev) => removeEmailsFromSearchResult(prev, ids));
       onEmailsRemoved?.(ids);
       for (const id of ids) {
@@ -1483,6 +1633,33 @@ export function EmailList({
   });
   const virtualRows = virtualizer.getVirtualItems();
 
+  // Roving tabindex: one row is the list's Tab stop (the last focused, else the open message,
+  // else the first); arrow keys move it and scroll the virtual list to the row.
+  const [focusedRowId, setFocusedRowId] = useState<string | null>(null);
+  const tabStopId = (focusedRowId && displayEmails.some((email) => email.id === focusedRowId))
+    ? focusedRowId
+    : (selectedEmailId && displayEmails.some((email) => email.id === selectedEmailId))
+      ? selectedEmailId
+      : displayEmails[0]?.id ?? null;
+  const displayEmailsRef = useRef(displayEmails);
+  displayEmailsRef.current = displayEmails;
+  const handleRowNavigate = useCallback((emailId: string, key: RowNavigationKey) => {
+    const emails = displayEmailsRef.current;
+    const index = emails.findIndex((email) => email.id === emailId);
+    const target = rowNavigationTarget(index, emails.length, key);
+    const targetId = emails[target]?.id;
+    if (!targetId || target === index) return;
+    setFocusedRowId(targetId);
+    virtualizer.scrollToIndex(target, { align: "auto" });
+    const focusRow = (attempt: number) => {
+      const rows = parentRef.current?.querySelectorAll<HTMLElement>("[data-email-row-id]") ?? [];
+      const row = Array.from(rows).find((candidate) => candidate.dataset.emailRowId === targetId);
+      if (row) row.focus();
+      else if (attempt < 5) requestAnimationFrame(() => focusRow(attempt + 1));
+    };
+    focusRow(0);
+  }, [virtualizer]);
+
   return (
     <div className="flex h-full w-full flex-col bg-card/55">
       <div className="relative border-b border-border/60 bg-card/75 px-4 pb-3 pt-4 backdrop-blur-xl">
@@ -1493,7 +1670,7 @@ export function EmailList({
               <p className="text-xs text-muted-foreground">
                 {isSearchActive && searchResults
                   ? formatSearchCount(searchResults.total_count)
-                  : `${displayEmails.length.toLocaleString()} message${displayEmails.length === 1 ? "" : "s"}`}
+                  : t("email.list.messageCount", { count: displayEmails.length })}
               </p>
             </div>
             <div className="flex shrink-0 items-center gap-1.5" role="toolbar" aria-label={t("a11y.globalActions")}>
@@ -1529,7 +1706,7 @@ export function EmailList({
               <Search size={16} className="text-muted-foreground" />
               <input
                 type="text"
-                placeholder="Search emails..."
+                placeholder={t("search.placeholder")}
                 value={searchQuery}
                 onChange={(e) => { setSearchQuery(e.target.value); setShowAutocomplete(true); }}
                 onFocus={() => { setIsSearchFocused(true); setShowAutocomplete(true); }}
@@ -1579,7 +1756,7 @@ export function EmailList({
           )}
           <div className="flex items-center justify-between gap-3 px-1">
             <div className="flex min-w-0 items-center gap-2">
-              <span className="sr-only">Scope</span>
+              <span className="sr-only">{t("search.scope")}</span>
               <Select
                 value={effectiveSearchScope}
                 onChange={(value) => setSearchScope(value as SearchScope)}
@@ -1590,7 +1767,7 @@ export function EmailList({
             {isSearchActive && searchResults && (
               <div className="text-right text-xs text-muted-foreground">
                 <span className="font-medium text-foreground">{formatSearchCount(searchResults.total_count)}</span>
-                <span className="ml-1.5">in {searchScopeLabel}</span>
+                <span className="ml-1.5">{t("search.inScope", { scope: searchScopeLabel })}</span>
               </div>
             )}
           </div>
@@ -1600,10 +1777,10 @@ export function EmailList({
               <div className="flex flex-col gap-4">
                 <div className="flex items-start justify-between gap-3">
                   <div>
-                    <p className="text-sm font-medium text-foreground">Search your mail</p>
+                    <p className="text-sm font-medium text-foreground">{t("search.idleTitle")}</p>
                     <p className="mt-1 text-xs text-muted-foreground">
-                      Start with a keyword, use <span className="font-medium text-foreground">?</span> for natural language,
-                      or tap a shortcut below to fill the current search controls.
+                      {t("search.idleBodyStart")} <span className="font-medium text-foreground">?</span>{" "}
+                      {t("search.idleBodyEnd")}
                     </p>
                   </div>
                   <span className="rounded-full border border-border bg-background px-2 py-1 text-[11px] font-medium uppercase tracking-[0.16em] text-muted-foreground">
@@ -1615,9 +1792,9 @@ export function EmailList({
                   <section className="flex flex-col gap-2">
                     <div className="flex items-center justify-between gap-2">
                       <p className="text-xs font-medium uppercase tracking-[0.16em] text-muted-foreground">
-                        Recent searches
+                        {t("search.recentSearches")}
                       </p>
-                      <span className="text-[11px] text-muted-foreground">Saved on successful runs</span>
+                      <span className="text-[11px] text-muted-foreground">{t("search.recentSavedHint")}</span>
                     </div>
                     <div className="flex flex-wrap gap-2">
                       {recentSearches.map((entry) => (
@@ -1663,7 +1840,7 @@ export function EmailList({
 
                 <section className="flex flex-col gap-2">
                   <p className="text-xs font-medium uppercase tracking-[0.16em] text-muted-foreground">
-                    Tips
+                    {t("search.tipsTitle")}
                   </p>
                   <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
                     {SEARCH_TIPS.map((tip) => (
@@ -1697,18 +1874,18 @@ export function EmailList({
           <div className="flex items-center justify-between gap-3">
             <div className="min-w-0">
               <p className="text-sm font-medium text-foreground">
-                Search results
+                {t("search.resultsTitle")}
               </p>
               <p className="text-xs text-muted-foreground">
-                {formatSearchCount(searchResults.total_count)} in {searchScopeLabel}
+                {formatSearchCount(searchResults.total_count)} {t("search.inScope", { scope: searchScopeLabel })}
                 {naturalLanguage ? (
                   <>
-                    {" for "}
-                    <span className="font-medium text-foreground">natural language search</span>
+                    {` ${t("search.forQuery")} `}
+                    <span className="font-medium text-foreground">{t("search.naturalLanguageSearch")}</span>
                   </>
                 ) : normalized ? (
                   <>
-                    {" for "}
+                    {` ${t("search.forQuery")} `}
                     <span className="font-medium text-foreground">"{normalized}"</span>
                   </>
                 ) : null}
@@ -1771,13 +1948,13 @@ export function EmailList({
               key={cat}
               type="button"
               onClick={() => onSmartCategoryChange(cat)}
-              className={`rounded-lg px-3 py-1.5 text-xs font-medium capitalize transition-colors pointer-coarse:min-h-11 ${
+              className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors pointer-coarse:min-h-11 ${
                 smartCategory === cat
                   ? "bg-primary/15 text-primary ring-1 ring-inset ring-primary/20"
                   : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
               }`}
             >
-              {cat}
+              {t(`email.list.categories.${cat}`)}
             </button>
           ))}
         </div>
@@ -1989,6 +2166,9 @@ export function EmailList({
                        toggleSelection={toggleSelection}
                         enterSelectionMode={enterSelectionMode}
                         account={rowAccounts?.get(email.account_id)}
+                        isTabStop={email.id === tabStopId}
+                        onRowNavigate={handleRowNavigate}
+                        onRowFocus={setFocusedRowId}
                      />
                    </div>
                  );
@@ -1996,7 +2176,7 @@ export function EmailList({
             </div>
             {searchResults && !naturalLanguage && searchResults.emails.length < searchResults.total_count && (
               <button type="button" disabled={searchLoading} onClick={() => void runSearch(searchQuery, searchResults.emails.length)} className="w-full p-3 text-sm text-primary disabled:opacity-50">
-                Load more search results
+                {t("email.list.loadMoreResults")}
               </button>
             )}
             {!searchResults && hasMore && onLoadMore && (

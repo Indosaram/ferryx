@@ -14,7 +14,10 @@ vi.mock("../../../api", () => ({
 }));
 
 vi.mock("react-i18next", () => ({
-  useTranslation: () => ({ t: (key: string) => key }),
+  useTranslation: () => ({
+    t: (key: string) =>
+      ({ "calendar.duplicate": "Duplicate", "calendar.grid.exportIcs": "Export .ics" } as Record<string, string>)[key] ?? key,
+  }),
 }));
 const mockEvent = {
   id: "evt-1",

@@ -108,6 +108,7 @@ describe("useEmailSecurity", () => {
     expect(result.current.smimeVerifyResult).toEqual({
       valid: false,
       trusted: false,
+      signer_matches_from: false,
       signer_email: null,
       signer_subject: "verification failed",
     });

@@ -4,6 +4,7 @@
 
 import { blockExternalResources } from './trackerBlocker';
 import { isHomographDomain } from './languageDetect';
+import { sanitizeEmailDocumentHtml } from './sanitizeHtml';
 
 export { stripTrackers, type TrackerBlockResult } from './trackerBlocker';
 
@@ -217,7 +218,7 @@ export function processLinksForSafety(html: string): string {
 
 /**
  * The URL a remote http(s) image loads from once the reader allows remote images: the image
- * itself, inside the reader iframe's own CSP (`img-src https: http:`). Non-http(s) URLs
+ * itself, inside the reader iframe's own CSP (`img-src https:`). Non-http(s) URLs
  * (data:, cid:, blob:) are left to the caller.
  */
 export function toSanitizedImageUrl(url: string | null | undefined): string | null {
@@ -281,8 +282,11 @@ export function prepareIframeHtml(
     readonly fontSize?: number;
   }
 ): { html: string; blockedCount: number; trackersBlocked: number; trackerDomains: string[] } {
+  // 0. Sanitize first: the sandbox and CSP below are one layer, DOMPurify is the second (F0).
+  const sanitized = sanitizeEmailDocumentHtml(html);
+
   // 1. Block external resources / trackers
-  const trackerResult = blockExternalResources(html, {
+  const trackerResult = blockExternalResources(sanitized, {
     blockImages: options.blockImages,
     blockTrackers: options.blockTrackers,
   });
@@ -310,7 +314,8 @@ export function prepareIframeHtml(
 
   const cspMeta = doc.createElement("meta");
   cspMeta.setAttribute("http-equiv", "Content-Security-Policy");
-  const imgCSP = options.blockImages ? "data: blob: cid:" : "https: http: data: blob: cid:";
+  // Remote images load over https only: plain http (and so http://127.0.0.1 or LAN hosts) is refused.
+  const imgCSP = options.blockImages ? "data: blob: cid:" : "https: data: blob: cid:";
   cspMeta.setAttribute(
     "content",
     `default-src 'none'; img-src ${imgCSP}; style-src 'unsafe-inline'; script-src 'none'; form-action 'none'; base-uri 'none'; frame-src 'none';`
@@ -326,17 +331,24 @@ export function prepareIframeHtml(
   const style = doc.createElement("style");
   style.textContent = `
     /*
-     * Render the message body as a readable light island regardless of the
-     * app theme (the behavior Gmail / Apple Mail use in dark mode). Emails are
-     * authored assuming a light background, and a forced dark background here
-     * canNOT recolor the message's own element-level text colors (emails very
-     * commonly hardcode color:#000 on spans/divs/font tags). The old
-     * html.dark body background:#18181b override therefore left dark-authored
-     * text invisible on a dark surface. color-scheme:light keeps UA defaults
-     * (form controls, canvas) light even when the OS/app is dark. Do not
-     * reintroduce a dark background for untrusted email HTML.
+     * The body is laid out as a light page (emails are authored for one, and
+     * very commonly hardcode color:#000 on spans/divs/font tags). A forced
+     * dark background cannot recolor those, which once left dark-authored text
+     * invisible, so do not reintroduce one. Dark rendering instead inverts the
+     * whole rendered page (html.dark below): every color the email set flips
+     * together, so its own contrast is kept, and hue-rotate keeps hues
+     * recognizable. Pictures are inverted back so photos and logos stay true.
+     * color-scheme:light keeps UA defaults (form controls, canvas) light so
+     * the inversion turns them dark consistently.
      */
     html { color-scheme: light; background: #ffffff; }
+    /* #e7e7e4 inverts to about #18181b, the app's dark surface. */
+    html.dark { filter: invert(1) hue-rotate(180deg); background: #e7e7e4; }
+    html.dark body { background: #e7e7e4; }
+    html.dark img, html.dark picture, html.dark video, html.dark svg image,
+    html.dark [style*="background-image"], html.dark [background] {
+      filter: invert(1) hue-rotate(180deg);
+    }
     body {
       font-family: ${fontFamily};
       font-size: ${fontSize}px;

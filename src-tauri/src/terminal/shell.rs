@@ -106,11 +106,43 @@ pub fn validate_transcript_path(path: Option<&str>) -> Result<Option<String>, Ag
     Ok(Some(trimmed.to_string()))
 }
 
+/// Reconciles a stale persisted `agent_type` against an authoritative transcript directory so
+/// session recovery cannot wedge with `InvalidLauncher` or invoke the wrong CLI after a pane
+/// switches between Claude and native `mhc` (`.omo/agent/sessions`). Mismatches without matching
+/// transcript provenance are left untouched and continue to fail validation.
+fn reconcile_resume_agent(
+    norm_agent: &str,
+    provider_session: &AgentProviderSession,
+    validated_transcript: Option<&str>,
+) -> String {
+    let Some(transcript) = validated_transcript else {
+        return norm_agent.to_string();
+    };
+    let normalized_path = transcript.replace('\\', "/");
+    if provider_session.launcher == Some(crate::daemon::protocol::AgentLauncher::Mhc)
+        && normalized_path.contains("/.omo/agent/sessions/")
+    {
+        return "omo".to_string();
+    }
+    if provider_session.launcher.is_none()
+        && matches!(norm_agent, "omo" | "maho")
+        && normalized_path.contains("/.claude/projects/")
+    {
+        return "claude".to_string();
+    }
+    norm_agent.to_string()
+}
+
 pub fn resolve_agent_resume_plan(
     agent_type: &str,
     provider_session: &AgentProviderSession,
 ) -> Result<ShellCommandPlan, AgentResumeError> {
-    let norm_agent = agent_type.trim().to_ascii_lowercase();
+    let raw_agent = agent_type.trim().to_ascii_lowercase();
+    let validated_id = validate_agent_session_id(&provider_session.id)?;
+    let validated_transcript =
+        validate_transcript_path(provider_session.transcript_path.as_deref())?;
+    let norm_agent =
+        reconcile_resume_agent(&raw_agent, provider_session, validated_transcript.as_deref());
     // A launcher is the wire name of the binary that owns the conversation, so only an agent whose
     // registry entry lists it may carry one (omo and maho for `mhc`).
     let launcher_binary = match provider_session.launcher {
@@ -125,9 +157,6 @@ pub fn resolve_agent_resume_plan(
             )
         }
     };
-    let validated_id = validate_agent_session_id(&provider_session.id)?;
-    let validated_transcript =
-        validate_transcript_path(provider_session.transcript_path.as_deref())?;
 
     let ensure_key = |expected: AgentProviderSessionKey| -> Result<(), AgentResumeError> {
         if provider_session.key != expected {
@@ -1564,6 +1593,50 @@ mod tests {
         assert!(serde_json::from_str::<AgentProviderSession>(
             r#"{"key":"session_id","id":"native-session","launcher":"other"}"#
         ).is_err());
+    }
+
+    #[test]
+    fn test_resolve_agent_resume_reconciles_stale_agent_from_transcript_path() {
+        let stale_claude_for_mhc = AgentProviderSession {
+            launcher: Some(crate::daemon::protocol::AgentLauncher::Mhc),
+            key: AgentProviderSessionKey::SessionId,
+            id: "01a25e60-4761-78c3-98b7-35d60cfd41af".to_string(),
+            transcript_path: Some(
+                "/Users/indo/.omo/agent/sessions/--repo--/2026-12-10_01a25e60.jsonl".to_string(),
+            ),
+        };
+        let plan = resolve_agent_resume_plan("claude", &stale_claude_for_mhc)
+            .expect("omo transcript with mhc launcher must resume mhc");
+        assert_eq!(plan.program, "mhc");
+        assert_eq!(plan.args, ["--session", "01a25e60-4761-78c3-98b7-35d60cfd41af"]);
+
+        let stale_maho_for_claude = AgentProviderSession {
+            launcher: None,
+            key: AgentProviderSessionKey::SessionId,
+            id: "1002c025-78e7-4873-9106-bc75c65196de".to_string(),
+            transcript_path: Some(
+                "/Users/indo/.claude/projects/-repo/1002c025-78e7-4873-9106-bc75c65196de.jsonl"
+                    .to_string(),
+            ),
+        };
+        let plan = resolve_agent_resume_plan("maho", &stale_maho_for_claude)
+            .expect("claude transcript without mhc launcher must resume claude");
+        assert_eq!(plan.program, "claude");
+        assert_eq!(plan.args, ["--resume", "1002c025-78e7-4873-9106-bc75c65196de"]);
+
+        let bogus_mhc_on_claude_store = AgentProviderSession {
+            launcher: Some(crate::daemon::protocol::AgentLauncher::Mhc),
+            key: AgentProviderSessionKey::SessionId,
+            id: "1002c025-78e7-4873-9106-bc75c65196de".to_string(),
+            transcript_path: Some(
+                "/Users/indo/.claude/projects/-repo/1002c025-78e7-4873-9106-bc75c65196de.jsonl"
+                    .to_string(),
+            ),
+        };
+        assert!(matches!(
+            resolve_agent_resume_plan("claude", &bogus_mhc_on_claude_store),
+            Err(AgentResumeError::InvalidLauncher)
+        ));
     }
 
     #[test]

@@ -256,6 +256,27 @@ export function extractAgentProviderSession(
   return null;
 }
 
+/// Reconciles a stale persisted `agent` against an authoritative transcript directory (mirrors
+/// `reconcile_resume_agent` in `src-tauri/src/terminal/shell.rs`) so panes whose agent switched
+/// between Claude and native `mhc` still resume cleanly without weakening launcher checks when
+/// transcript provenance is absent or points elsewhere.
+export function reconcileResumeAgentType(
+  agent: string,
+  providerSession?: AgentProviderSession | null,
+): string {
+  const normAgent = normalizeAgentType(agent);
+  const rawTranscript = providerSession?.transcriptPath;
+  if (!rawTranscript) return normAgent;
+  const normalizedPath = rawTranscript.replaceAll("\\", "/");
+  if (providerSession.launcher === "mhc" && normalizedPath.includes("/.omo/agent/sessions/")) {
+    return "omo";
+  }
+  if (!providerSession.launcher && (normAgent === "omo" || normAgent === "maho") && normalizedPath.includes("/.claude/projects/")) {
+    return "claude";
+  }
+  return normAgent;
+}
+
 export function getAgentResumeArgv(
   agent: string,
   providerSession: AgentProviderSession,
@@ -263,7 +284,7 @@ export function getAgentResumeArgv(
 ): string[] | null {
   const normSession = normalizeAgentProviderSession(providerSession);
   if (!normSession) return null;
-  const normAgent = normalizeAgentType(agent);
+  const normAgent = reconcileResumeAgentType(agent, normSession);
   const builder = RESUME_BUILDERS[normAgent];
   if (!builder || builder.key !== normSession.key) return null;
   if (normSession.launcher && !(LAUNCHER_PAIRS[normAgent] ?? []).includes(normSession.launcher)) return null;

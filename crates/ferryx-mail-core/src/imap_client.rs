@@ -546,6 +546,28 @@ impl ImapClient {
         Ok((envelopes, uid_validity))
     }
 
+    /// The newest page (at most 500 messages) of `folder`, with the mailbox's
+    /// UIDVALIDITY and its EXISTS count from the same SELECT. A page only
+    /// covers the whole mailbox when `exists` says so; its length alone cannot
+    /// tell (B7).
+    pub fn fetch_recent_envelopes(
+        &mut self,
+        folder: &str,
+    ) -> Result<(Vec<ImapEnvelope>, u32, u32), AppError> {
+        let mailbox = self
+            .session()
+            .select(folder)
+            .map_err(|e| AppError::Network(format!("Failed to select folder: {}", e)))?;
+        self.selected_folder = Some(folder.to_string());
+        let uid_validity = mailbox.uid_validity.unwrap_or(0);
+        let exists = mailbox.exists;
+        if exists == 0 {
+            return Ok((vec![], uid_validity, 0));
+        }
+        let envelopes = self.fetch_envelopes_from_selected(exists, 0, 500)?;
+        Ok((envelopes, uid_validity, exists))
+    }
+
     pub fn fetch_envelopes_before_uid(
         &mut self,
         folder: &str,
@@ -903,6 +925,14 @@ impl ImapClient {
             body_html,
             mdn_requested,
         }))
+    }
+
+    /// APPEND one complete RFC 5322 message to `folder`, marked `\Seen` (a
+    /// copy of mail the user sent).
+    pub fn append_seen(&mut self, folder: &str, content: &[u8]) -> Result<(), AppError> {
+        self.session()
+            .append_with_flags(folder, content, &[imap::types::Flag::Seen])
+            .map_err(|e| AppError::Network(format!("APPEND failed: {e}")))
     }
 
     pub fn create_folder(&mut self, folder_name: &str) -> Result<(), AppError> {

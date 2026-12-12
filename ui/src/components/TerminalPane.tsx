@@ -11,6 +11,7 @@ import { isPairedWorkspaceId, isRemoteWorkspaceId } from "../lib/remoteProject";
 import { canReplaceShellSession } from "../lib/shellReplacement";
 import { formatOutageDuration, recoveryReasonCode, recoveryReasonCopy } from "../lib/recoveryReasonCopy";
 import { pairedHostInventory } from "../lib/pairedHostInventory";
+import { usePageHidden } from "../lib/pageVisibility";
 import { openSettingsSection } from "../lib/browserExtensions";
 import {
   isSessionAutoResumeHeld,
@@ -444,12 +445,14 @@ export function TerminalPane({
   }, [isExited]);
   // An outage counts from its first observation so the bar can say how long the pane has been down.
   const outageStartedAt = isRecoverableOutage || isRecoveryBlocked ? exitedAt : null;
+  // The elapsed-outage clock only matters while someone can read it.
+  const pageHidden = usePageHidden();
   useEffect(() => {
-    if (outageStartedAt === null || statusBarHidden) return;
+    if (outageStartedAt === null || statusBarHidden || pageHidden) return;
     setNow(Date.now());
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
-  }, [outageStartedAt, statusBarHidden]);
+  }, [outageStartedAt, statusBarHidden, pageHidden]);
   const outageElapsed = outageStartedAt === null ? null : formatOutageDuration(now - outageStartedAt);
   // The setup command of a new worktree was typed into this shell; nothing reports when it ends,
   // so the note stays until the user dismisses it or another state takes the bar.

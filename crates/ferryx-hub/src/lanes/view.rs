@@ -72,13 +72,22 @@ pub struct LaneView {
     pub supervisor_dispatch: Option<LaneDispatchView>,
 }
 
+/// The lane statuses that end a lane, as an SQL list: the one SQL form of [`LaneView::ended`]
+/// for a reader that filters open or ended work in a query (`l.status NOT IN {ENDED_SQL}`).
+pub const ENDED_SQL: &str = "('verified_done','closed','failed')";
+
+/// Whether `status` ends a lane: the single answer to "is this work over".
+pub fn status_ended(status: LaneStatus) -> bool {
+    matches!(
+        status,
+        LaneStatus::VerifiedDone | LaneStatus::Closed | LaneStatus::Failed
+    )
+}
+
 impl LaneView {
     /// True only when the lane itself has ended. A goal's state never answers this.
     pub fn ended(&self) -> bool {
-        matches!(
-            self.status,
-            LaneStatus::VerifiedDone | LaneStatus::Closed | LaneStatus::Failed
-        )
+        status_ended(self.status)
     }
 
     /// The goal's run state, for a reader that needs the scheduling sub-state.
@@ -268,6 +277,18 @@ async fn load_lane(pool: &SqlitePool, key: &str) -> Result<Option<LaneView>> {
     }))
 }
 
+/// Whether the lane has ended, by its own status (the lifecycle authority). A lane that does not
+/// exist has no open work either, so it reads as ended.
+pub async fn lane_ended(pool: &SqlitePool, lane_key: &str) -> sqlx::Result<bool> {
+    let status: Option<String> = sqlx::query_scalar("SELECT status FROM lanes WHERE key = ?")
+        .bind(lane_key)
+        .fetch_optional(pool)
+        .await?;
+    Ok(status
+        .and_then(|status| status.parse::<LaneStatus>().ok())
+        .is_none_or(status_ended))
+}
+
 /// The authoritative lifecycle read by lane key. `None` when no such lane exists.
 pub async fn view(pool: &SqlitePool, lane_key: &str) -> Result<Option<LaneView>> {
     load_lane(pool, lane_key).await
@@ -285,6 +306,17 @@ pub async fn view_by_goal(pool: &SqlitePool, goal_id: &str) -> Result<Option<Lan
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sql_ended_list_is_the_ended_predicate() {
+        for status in LaneStatus::ALL {
+            assert_eq!(
+                ENDED_SQL.contains(&format!("'{}'", status.as_str())),
+                status_ended(status),
+                "{status:?}"
+            );
+        }
+    }
     use crate::goals::contract::RequirementSpec;
     use crate::goals::types::GoalMode;
     use crate::supervisor::{

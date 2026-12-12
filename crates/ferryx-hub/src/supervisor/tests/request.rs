@@ -1719,8 +1719,8 @@ async fn only_the_goal_owner_resolves_an_uncertain_delivery() {
     );
 }
 
-/// Plan todos 12 and 15: the owner's correction of a goal its worker held with a `BLOCKED:`
-/// question answers it, so the goal is `ready` at the corrected revision and the answer is the
+/// Plan todos 12 and 15: the owner's correction of a goal its worker held with a typed
+/// `lane_ask` question answers it, so the goal is `ready` at the corrected revision and the answer is the
 /// next dispatch. A correction of any other owner hold leaves the hold to the owner.
 #[tokio::test]
 async fn a_correction_answering_a_blocked_worker_resumes_the_goal_and_other_holds_stay() {

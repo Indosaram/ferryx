@@ -125,7 +125,7 @@ describe("useToolbarConfig hook equality integration (DEFECT-03)", () => {
       overflow: ["forward"],
       shortcuts: { reply: "r" } as Record<ActionId, string | null>,
     };
-    localStorage.setItem("maho-toolbar-config-cache", JSON.stringify(initialConfig));
+    localStorage.setItem("ferryx.mail.toolbarConfigCache", JSON.stringify(initialConfig));
 
     const remoteConfig: ToolbarConfig = {
       primary: ["reply"],
@@ -147,7 +147,7 @@ describe("useToolbarConfig hook equality integration (DEFECT-03)", () => {
       overflow: [],
       shortcuts: { reply: "r" } as Record<ActionId, string | null>,
     };
-    localStorage.setItem("maho-toolbar-config-cache", JSON.stringify(initialConfig));
+    localStorage.setItem("ferryx.mail.toolbarConfigCache", JSON.stringify(initialConfig));
     vi.mocked(api.getAppSetting).mockResolvedValue(null);
 
     const { result } = renderHook(() => useToolbarConfig());
@@ -159,7 +159,7 @@ describe("useToolbarConfig hook equality integration (DEFECT-03)", () => {
       overflow: ["forward"],
       shortcuts: { reply: "r", forward: "f" } as Record<ActionId, string | null>,
     };
-    localStorage.setItem("maho-toolbar-config-cache", JSON.stringify(updatedConfig));
+    localStorage.setItem("ferryx.mail.toolbarConfigCache", JSON.stringify(updatedConfig));
 
     act(() => {
       window.dispatchEvent(new Event("maho-toolbar-config-changed"));

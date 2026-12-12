@@ -82,9 +82,16 @@ async function darwinLister(pid) {
   };
 }
 
-/** Windows: one Toolhelp32 snapshot per scan, shared by every watched pid. */
+/**
+ * Windows: one Toolhelp32 snapshot per scan, shared by every watched pid. `timerResolution`
+ * raises this process's timer resolution to 1 ms for the watch and gives it back afterwards.
+ */
 async function windowsSnapshot() {
   const { dlopen } = await import('bun:ffi');
+  const winmm = dlopen('winmm.dll', {
+    timeBeginPeriod: { args: ['u32'], returns: 'u32' },
+    timeEndPeriod: { args: ['u32'], returns: 'u32' },
+  }).symbols;
   const { symbols } = dlopen('kernel32.dll', {
     CreateToolhelp32Snapshot: { args: ['u32', 'u32'], returns: 'ptr' },
     Process32FirstW: { args: ['ptr', 'ptr'], returns: 'i32' },
@@ -97,7 +104,12 @@ async function windowsSnapshot() {
   const entry = new Uint8Array(SIZE);
   const view = new DataView(entry.buffer);
   const TH32CS_SNAPPROCESS = 0x2;
-  return (wanted) => {
+  const timerResolution = {
+    // TIMERR_NOERROR is 0; anything else leaves the default tick, which the scan gaps then show.
+    raise: () => winmm.timeBeginPeriod(1) === 0,
+    restore: () => winmm.timeEndPeriod(1),
+  };
+  const snapshot = (wanted) => {
     const handle = symbols.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (!handle || handle === -1 || handle >= 2 ** 63) return null;
     const byParent = new Map([...wanted].map((pid) => [pid, []]));
@@ -116,6 +128,7 @@ async function windowsSnapshot() {
     }
     return byParent;
   };
+  return { snapshot, timerResolution };
 }
 
 self.onmessage = async ({ data }) => {
@@ -124,9 +137,12 @@ self.onmessage = async ({ data }) => {
     const roles = pids.map((pid) => ({ pid, tracker: createForkTracker(), scans: 0, lastScanAt: null, maxGapMs: 0, method: null, error: null }));
     let scanAll;
     let interval = () => intervalMs;
+    let release = () => {};
     if (platform === 'win32') {
-      const snapshot = await windowsSnapshot();
-      for (const role of roles) role.method = 'toolhelp32-snapshot';
+      const { snapshot, timerResolution } = await windowsSnapshot();
+      const raised = timerResolution.raise();
+      if (raised) release = timerResolution.restore;
+      for (const role of roles) role.method = raised ? 'toolhelp32-snapshot-1ms' : 'toolhelp32-snapshot';
       const wanted = new Set(pids);
       scanAll = (now, acceptBirths) => {
         const byParent = snapshot(wanted);
@@ -151,17 +167,21 @@ self.onmessage = async ({ data }) => {
       };
       interval = () => Math.max(intervalMs, ...[...listers.values()].map((lister) => lister.minIntervalMs ?? 0));
     }
-    scanAll(Date.now(), true);
-    self.postMessage({ type: 'ready' });
     let stopAt = null;
-    for (;;) {
-      // Sleeps one interval, or returns at once when stop() flips the control word.
-      if (stopAt === null) Atomics.wait(control, 0, 0, interval());
-      else Bun.sleepSync(interval());
-      const now = Date.now();
-      if (stopAt === null && Atomics.load(control, 0) !== 0) stopAt = now;
-      if (stopAt !== null && now - stopAt >= graceMs) break;
-      scanAll(now, stopAt === null);
+    try {
+      scanAll(Date.now(), true);
+      self.postMessage({ type: 'ready' });
+      for (;;) {
+        // Sleeps one interval, or returns at once when stop() flips the control word.
+        if (stopAt === null) Atomics.wait(control, 0, 0, interval());
+        else Bun.sleepSync(interval());
+        const now = Date.now();
+        if (stopAt === null && Atomics.load(control, 0) !== 0) stopAt = now;
+        if (stopAt !== null && now - stopAt >= graceMs) break;
+        scanAll(now, stopAt === null);
+      }
+    } finally {
+      release();
     }
     self.postMessage({
       type: 'done',

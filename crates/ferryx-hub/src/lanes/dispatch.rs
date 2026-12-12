@@ -131,8 +131,9 @@ pub async fn report_from_worker(
     let bound: Option<(String, String)> = sqlx::query_as(
         "SELECT g.goal_id, g.lane_key FROM supervisor_execution_bindings b
            JOIN supervisor_goals g ON g.goal_id = b.goal_id
+           JOIN lanes l ON l.key = g.lane_key
           WHERE b.host_id = ? AND b.provider_session_id = ?
-            AND g.run_state NOT IN ('completed','cancelled')
+            AND l.status NOT IN ('verified_done','closed','failed')
           LIMIT 1",
     )
     .bind(host_id)

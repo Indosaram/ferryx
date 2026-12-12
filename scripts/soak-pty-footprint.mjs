@@ -73,6 +73,7 @@ import {
   connectKeeper,
   controlInventory,
   daemonArgv,
+  daemonEndpoint,
   ensureLayout,
   identityMatches,
   isInside,
@@ -88,6 +89,7 @@ import {
   processIdentity,
   productionRuntimeDir,
   requestKeeperShutdown,
+  settlePanes,
   sleep,
   sleepUntil,
   spawnSession,
@@ -1171,6 +1173,8 @@ async function main(argv = process.argv.slice(2), env = process.env, deps = {}) 
   // produced nothing must not pass on an empty - trivially flat - ring.
   let producedBytes = 0;
   let ticksWritten = 0;
+  // Cursor position queries answered while settling the panes (settlePanes).
+  let cursorReports = 0;
   let lastOffsets = new Map();
   // Declared here, not at first use, because `finish` closes over them and can run before the keeper is
   // even spawned ("keeper-spawn-failed"); a `let` below would be a temporal-dead-zone throw in teardown.
@@ -1286,6 +1290,7 @@ async function main(argv = process.argv.slice(2), env = process.env, deps = {}) 
         inputCommand: outputCommand(options.bytesPerTick),
         ticksWritten,
         producedBytes,
+        cursorReports,
       },
       // The bound the run gave the daemon, so the evidence states the reduced ceiling the trend was
       // judged under instead of leaving a reader to assume the 1536 MiB default. `retainedFillMs` is
@@ -1609,6 +1614,11 @@ async function main(argv = process.argv.slice(2), env = process.env, deps = {}) 
         label: `${index + 1}/${options.sessions}`,
       }));
     }
+    // Nothing reads these panes between ticks, so a pane whose shell waits for its cursor position
+    // query to be answered (a Windows ConPTY pane) would never print the workload's output.
+    cursorReports = await settlePanes({
+      endpoint: daemonEndpoint(layout, 'data', process.platform), pid: daemonPid, data, sessionIds: spawnedIds,
+    });
     routing = await readRouting({ control, data, keeperConnection, spawnedIds, sessions: options.sessions });
     if (!routing.reconciliation.ok) throw routingError(routing.reconciliation, options.sessions);
     // The produced-output baseline, taken after every pane exists and before the first tick. Without

@@ -1,5 +1,6 @@
 import { useRef, useState, type ReactNode } from "react";
 import { Archive, Mail, MailOpen, Trash2 } from "lucide-react";
+import { useTranslation } from "react-i18next";
 
 import { cn } from "../../lib/utils";
 
@@ -21,12 +22,15 @@ export function SwipeableRow({
   children,
   onSwipeLeft,
   onSwipeRight,
-  leftLabel = "Archive",
-  rightLabel = "Mark read",
+  leftLabel: leftLabelProp,
+  rightLabel: rightLabelProp,
   leftIcon = "archive",
   rightIcon = "read",
   disabled,
 }: SwipeableRowProps) {
+  const { t } = useTranslation();
+  const leftLabel = leftLabelProp ?? t("app.archive");
+  const rightLabel = rightLabelProp ?? t("app.markRead");
   const containerRef = useRef<HTMLDivElement>(null);
   const startX = useRef(0);
   const currentX = useRef(0);

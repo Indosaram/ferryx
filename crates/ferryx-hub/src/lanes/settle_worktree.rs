@@ -203,3 +203,86 @@ pub(crate) async fn worktree_reasons(
     }
     Ok(reasons)
 }
+
+/// [`worktree_reasons`] for a lane whose worktree `cwd` is on paired host `host`: git runs on
+/// that host (no shell), and an answer it cannot give is unsent work, never a clean tree.
+pub(crate) async fn remote_worktree_reasons(host: &str, cwd: &str) -> Vec<String> {
+    let paired = crate::paired_lane::current();
+    let git = |args: &[&str]| {
+        let argv: Vec<String> = std::iter::once("git")
+            .chain(args.iter().copied())
+            .map(str::to_owned)
+            .collect();
+        let paired = std::sync::Arc::clone(&paired);
+        async move {
+            paired
+                .run_command(host, cwd, &argv, std::time::Duration::from_secs(30))
+                .await
+                .map_err(|refusal| refusal.to_string())
+        }
+    };
+    let unreadable = |error: String| vec![format!("git state unreadable for {cwd} on host {host}: {error}")];
+    let status = match git(&["status", "--porcelain", "--untracked-files=no"]).await {
+        Ok(run) if run.exit_code == Some(0) => run.stdout,
+        Ok(run) => return unreadable(format!("git status exit {:?}", run.exit_code)),
+        Err(error) => return unreadable(error),
+    };
+    let mut reasons = Vec::new();
+    if !status.trim().is_empty() {
+        reasons.push(format!("uncommitted {cwd} on host {host}"));
+    }
+    match git(&["rev-parse", "--verify", "-q", "HEAD"]).await {
+        // No commit yet: nothing to push.
+        Ok(run) if run.exit_code == Some(1) => return reasons,
+        Ok(run) if run.exit_code == Some(0) => {}
+        Ok(run) => return [reasons, unreadable(format!("git rev-parse exit {:?}", run.exit_code))].concat(),
+        Err(error) => return [reasons, unreadable(error)].concat(),
+    }
+    match git(&["rev-list", "--count", "HEAD", "--not", "--remotes"]).await {
+        Ok(run) if run.exit_code == Some(0) => match run.stdout.trim().parse::<u64>() {
+            Ok(0) => {}
+            Ok(count) => reasons.push(format!("unpushed {cwd} on host {host} ({count} commit(s))")),
+            Err(_) => reasons.extend(unreadable(format!("rev-list count {:?}", run.stdout))),
+        },
+        Ok(run) => reasons.extend(unreadable(format!("git rev-list exit {:?}", run.exit_code))),
+        Err(error) => reasons.extend(unreadable(error)),
+    }
+    reasons
+}
+
+#[cfg(test)]
+mod remote_tests {
+    use std::sync::Arc;
+
+    use super::remote_worktree_reasons;
+    use crate::paired_lane::{fake::FakeHost, scoped};
+
+    const TREE: &str = "/srv/app/.ferryx-worktrees/ws/lane-1";
+
+    #[tokio::test]
+    async fn a_paired_lanes_worktree_is_checked_with_git_on_its_host() {
+        let host = Arc::new(FakeHost::default());
+        host.answer("git status --porcelain --untracked-files=no", 0, "");
+        host.answer("git rev-parse --verify -q HEAD", 0, "abc\n");
+        host.answer("git rev-list --count HEAD --not --remotes", 0, "0\n");
+        assert!(scoped(host.clone(), remote_worktree_reasons("far", TREE)).await.is_empty());
+        assert!(host.calls().iter().all(|call| call.starts_with(&format!("run far {TREE} git "))));
+
+        host.answer("git status --porcelain --untracked-files=no", 0, " M src/lib.rs\n");
+        host.answer("git rev-list --count HEAD --not --remotes", 0, "2\n");
+        let reasons = scoped(host.clone(), remote_worktree_reasons("far", TREE)).await;
+        assert_eq!(
+            reasons,
+            vec![
+                format!("uncommitted {TREE} on host far"),
+                format!("unpushed {TREE} on host far (2 commit(s))"),
+            ]
+        );
+
+        // An offline host, or a hub with no transport, is never a clean tree.
+        host.set_offline("far", Some("relay down"));
+        let offline = scoped(host, remote_worktree_reasons("far", TREE)).await;
+        assert!(offline[0].starts_with("git state unreadable"), "{offline:?}");
+        assert!(remote_worktree_reasons("far", TREE).await[0].starts_with("git state unreadable"));
+    }
+}

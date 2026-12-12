@@ -544,30 +544,33 @@ async fn text_that_is_not_a_rule_change_or_addresses_sessions_goes_to_the_engine
     assert!(rules.list().await.unwrap().is_empty());
 }
 
-/// Owner memory as the app chat reaches it: records every ingest and notifies once per one.
+/// Owner memory as the app chat reaches it: records every direct ingest, so a test can prove
+/// an owner message made none.
 #[derive(Default)]
 struct FakeOwnerMemory {
     ingests: Mutex<Vec<(String, String)>>,
-    ingested: Notify,
 }
 
 impl FakeOwnerMemory {
     fn ingests(&self) -> Vec<(String, String)> {
         self.ingests.lock().unwrap().clone()
     }
+}
 
-    /// Waits until `count` ingests arrived, without waiting on time to pass.
-    async fn wait_for(&self, count: usize) -> Vec<(String, String)> {
+/// Waits until `count` owner messages are on the owner-message log (queued in their own task),
+/// without waiting on time to pass.
+async fn wait_queued(pool: &SqlitePool, count: usize) -> Vec<(String, String)> {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
-            let notified = self.ingested.notified();
-            if self.ingests().len() >= count {
-                return self.ingests();
+            let queued = crate::supervisor::memory::queued_owner_text(pool).await.unwrap();
+            if queued.len() >= count {
+                return queued;
             }
-            tokio::time::timeout(std::time::Duration::from_secs(10), notified)
-                .await
-                .expect("the ingest never arrived");
+            tokio::task::yield_now().await;
         }
-    }
+    })
+    .await
+    .expect("the owner message never reached the owner-message log")
 }
 
 #[async_trait]
@@ -588,7 +591,6 @@ impl OwnerMemory for FakeOwnerMemory {
             .lock()
             .unwrap()
             .push((source_message_id.to_owned(), text.to_owned()));
-        self.ingested.notify_one();
         Ok(IngestOutcome::Learned {
             reply: "noted".into(),
         })
@@ -632,9 +634,9 @@ async fn a_fresh_owner_app_turn_is_learned_once_and_a_replay_learns_nothing() {
 
     let done = converse(&context, &input("앞으로 커밋 메시지는 영어로", "req-1")).await.unwrap();
 
-    let ingests = memory.wait_for(1).await;
+    let queued = wait_queued(&pool, 1).await;
     assert_eq!(
-        ingests,
+        queued,
         vec![(
             "desktop:req-1".to_owned(),
             "앞으로 커밋 메시지는 영어로".to_owned()
@@ -647,7 +649,8 @@ async fn a_fresh_owner_app_turn_is_learned_once_and_a_replay_learns_nothing() {
     let again = converse(&context, &input("앞으로 커밋 메시지는 영어로", "req-1")).await.unwrap();
     assert_eq!(again["replayed"], true);
     assert!(again.get("learning").is_none());
-    assert_eq!(memory.ingests().len(), 1);
+    assert_eq!(wait_queued(&pool, 1).await.len(), 1);
+    assert!(memory.ingests().is_empty(), "no engine turn per owner message");
 }
 
 #[tokio::test]
@@ -663,8 +666,9 @@ async fn a_phone_app_turn_is_learned_as_the_phone_surface() {
 
     converse(&context, &input("prefers small commits", "req-1")).await.unwrap();
 
-    let ingests = memory.wait_for(1).await;
-    assert_eq!(ingests, vec![("phone:req-1".to_owned(), "prefers small commits".to_owned())]);
+    let queued = wait_queued(&pool, 1).await;
+    assert_eq!(queued, vec![("phone:req-1".to_owned(), "prefers small commits".to_owned())]);
+    assert!(memory.ingests().is_empty());
 }
 
 #[tokio::test]
@@ -691,8 +695,9 @@ async fn mention_instruction_and_rule_change_turns_teach_nothing() {
 
     // A plain turn on the same context does, and it is the only thing learned.
     converse(&context, &input("prefers squash merges", "req-plain")).await.unwrap();
-    let ingests = memory.wait_for(1).await;
-    assert_eq!(ingests, vec![("desktop:req-plain".to_owned(), "prefers squash merges".to_owned())]);
+    let queued = wait_queued(&pool, 1).await;
+    assert_eq!(queued, vec![("desktop:req-plain".to_owned(), "prefers squash merges".to_owned())]);
+    assert!(memory.ingests().is_empty());
 }
 
 #[tokio::test]

@@ -19,13 +19,29 @@ describe('Mail settings state contract', () => {
 
   it('classifies service availability separately from bounded request errors', () => {
     expect(classifyMailSettingsFailure(
-        'Mail service unavailable', 'Could not load mail settings')).toEqual({
+        {code: 'MAIL_UNAVAILABLE', message: 'Mail service unavailable'},
+        'Could not load mail settings')).toEqual({
       status: 'unavailable',
       message: 'Mail service unavailable',
     });
-    expect(classifyMailSettingsFailure('', 'Could not load mail settings')).toEqual({
+    expect(classifyMailSettingsFailure(
+        {unavailable: true, message: 'Mail service unavailable'},
+        'Could not load mail settings')).toEqual({
+      status: 'unavailable',
+      message: 'Mail service unavailable',
+    });
+    expect(classifyMailSettingsFailure(null, 'Could not load mail settings')).toEqual({
       status: 'error',
       message: 'Could not load mail settings',
+    });
+  });
+
+  it('never classifies by message text', () => {
+    expect(classifyMailSettingsFailure(
+        {code: 'MAIL_FAILED', message: 'service unavailable upstream'},
+        'Could not load mail settings')).toEqual({
+      status: 'error',
+      message: 'service unavailable upstream',
     });
   });
 });

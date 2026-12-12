@@ -2,6 +2,7 @@ import * as React from "react"
 import { type DialogProps } from "@radix-ui/react-dialog"
 import { Command as CommandPrimitive } from "cmdk"
 import { Search } from "lucide-react"
+import { useTranslation } from "react-i18next"
 
 import { cn } from "../../lib/utils"
 import { Dialog, DialogContent, DialogTitle } from "./dialog"
@@ -38,10 +39,11 @@ const CommandDialog = ({
   label,
   ...dialogProps
 }: CommandDialogProps) => {
+  const { t } = useTranslation()
   return (
     <Dialog {...dialogProps}>
       <DialogContent hideDefaultClose className="overflow-hidden p-0 shadow-lg" aria-describedby={undefined}>
-        <DialogTitle className="sr-only">{label ?? "Command menu"}</DialogTitle>
+        <DialogTitle className="sr-only">{label ?? t("app.commandPalette.menuLabel")}</DialogTitle>
         <Command
           shouldFilter={shouldFilter}
           value={value}

@@ -37,6 +37,9 @@ rand = "0.8"
 [target.'cfg(not(windows))'.dependencies]
 # S/MIME. Same pin and vendoring as src-tauri.
 openssl = { version = "=0.10.81", features = ["vendored"] }
+# The OS trust roots for S/MIME verification: vendored OpenSSL's default paths point at its
+# build prefix, not the system store (macOS keychain trust settings, Linux CA bundles).
+rustls-native-certs = "0.8"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

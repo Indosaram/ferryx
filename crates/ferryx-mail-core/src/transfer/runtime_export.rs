@@ -115,7 +115,12 @@ fn collect_encrypted_credentials(
     })?;
     for row in rows {
         let (account_id, credential_type, encrypted_value, nonce) = row?;
-        let value = decrypt_credential(credential_key, &encrypted_value, &nonce)?;
+        let value = decrypt_credential(
+            credential_key,
+            &credential_aad(&account_id, &credential_type),
+            &encrypted_value,
+            &nonce,
+        )?;
         insert_credential(credentials, account_id, credential_type, value);
     }
     Ok(())
@@ -153,11 +158,37 @@ fn insert_credential(
     );
 }
 
-fn decrypt_credential(key: &[u8; 32], ciphertext: &[u8], nonce: &[u8]) -> Result<String, AppError> {
+/// Associated data that binds a stored credential to its row: a value encrypted for one
+/// `(account_id, credential_type)` does not decrypt as another's. Rows written before the
+/// binding existed carry no associated data and are still read (see `decrypt_credential`).
+pub fn credential_aad(account_id: &str, credential_type: &str) -> Vec<u8> {
+    const DOMAIN: &[u8] = b"ferryx-mail-credential/v1";
+    let mut aad = Vec::with_capacity(DOMAIN.len() + 8 + account_id.len() + credential_type.len());
+    aad.extend_from_slice(DOMAIN);
+    for part in [account_id.as_bytes(), credential_type.as_bytes()] {
+        aad.extend_from_slice(&(part.len() as u32).to_be_bytes());
+        aad.extend_from_slice(part);
+    }
+    aad
+}
+
+fn decrypt_credential(
+    key: &[u8; 32],
+    aad: &[u8],
+    ciphertext: &[u8],
+    nonce: &[u8],
+) -> Result<String, AppError> {
+    use aes_gcm::aead::Payload;
+    if nonce.len() != 12 {
+        return Err(AppError::Keyring("Credential nonce has the wrong length".to_string()));
+    }
     let cipher = Aes256Gcm::new_from_slice(key)
         .map_err(|e| AppError::Keyring(format!("Failed to create credential cipher: {e}")))?;
+    let nonce = Nonce::from_slice(nonce);
+    // Bound rows first; a legacy row (no associated data) is the fallback.
     let plaintext = cipher
-        .decrypt(Nonce::from_slice(nonce), ciphertext)
+        .decrypt(nonce, Payload { msg: ciphertext, aad })
+        .or_else(|_| cipher.decrypt(nonce, ciphertext))
         .map_err(|e| AppError::Keyring(format!("Credential decryption failed: {e}")))?;
     String::from_utf8(plaintext)
         .map_err(|e| AppError::Keyring(format!("Credential plaintext is not UTF-8: {e}")))

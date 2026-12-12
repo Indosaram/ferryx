@@ -15,14 +15,27 @@ pub struct Row {
     pub snapshot: Snapshot,
 }
 
-type RawRow = (i64, String, i64, i64, i64, i64, i64, i64, i64, Option<i64>, Option<i64>, Option<i64>, Option<i64>);
+type RawRow = (
+    (i64, String, i64, i64, i64, i64, i64, i64, i64),
+    (Option<i64>, Option<i64>, Option<i64>, Option<i64>, i64, Option<i64>),
+);
 
 const ROW_SQL: &str = "SELECT run, backend, ended, run_started_at_ms, last_progress_at_ms, reminders_sent,
     stall_alerted, ceiling_reported, waiting_on_owner, deadline_at_ms, wall_ceiling_min, token_ceiling,
-    cost_ceiling_micros FROM lane_oversight WHERE lane_key = ?";
+    cost_ceiling_micros, stuck_alerted, fingerprint_at_ms FROM lane_oversight WHERE lane_key = ?";
+
+type FlatRow = (
+    i64, String, i64, i64, i64, i64, i64, i64, i64,
+    Option<i64>, Option<i64>, Option<i64>, Option<i64>, i64, Option<i64>,
+);
+
+fn split(flat: FlatRow) -> RawRow {
+    let (a, b, c, d, e, f, g, h, i, j, k, l, m, n, o) = flat;
+    ((a, b, c, d, e, f, g, h, i), (j, k, l, m, n, o))
+}
 
 fn row_of(raw: RawRow) -> Row {
-    let (run, backend, ended, started, progress, reminders, stall, ceiling, waiting, deadline_at, wall, tokens, cost) = raw;
+    let ((run, backend, ended, started, progress, reminders, stall, ceiling, waiting), (deadline_at, wall, tokens, cost, stuck, fingerprint_at)) = raw;
     Row {
         run,
         backend: Backend::parse(&backend),
@@ -36,18 +49,20 @@ fn row_of(raw: RawRow) -> Row {
             ceiling_reported: ceiling != 0,
             waiting_on_owner: waiting != 0,
             ceilings: Ceilings { wall_minutes: wall, tokens, cost_micros: cost },
+            stuck_alerted: stuck != 0,
+            fingerprint_at_ms: fingerprint_at,
         },
     }
 }
 
 pub(super) async fn load(pool: &SqlitePool, lane: &str) -> sqlx::Result<Option<Row>> {
-    let raw: Option<RawRow> = sqlx::query_as(ROW_SQL).bind(lane).fetch_optional(pool).await?;
-    Ok(raw.map(row_of))
+    let raw: Option<FlatRow> = sqlx::query_as(ROW_SQL).bind(lane).fetch_optional(pool).await?;
+    Ok(raw.map(split).map(row_of))
 }
 
 pub(super) async fn load_in(conn: &mut SqliteConnection, lane: &str) -> sqlx::Result<Option<Row>> {
-    let raw: Option<RawRow> = sqlx::query_as(ROW_SQL).bind(lane).fetch_optional(&mut *conn).await?;
-    Ok(raw.map(row_of))
+    let raw: Option<FlatRow> = sqlx::query_as(ROW_SQL).bind(lane).fetch_optional(&mut *conn).await?;
+    Ok(raw.map(split).map(row_of))
 }
 
 /// The current run of `lane`, creating run 1 with the default ceilings on first sight.
@@ -71,6 +86,7 @@ pub async fn start_run(pool: &SqlitePool, lane: &str, ceilings: Ceilings, now_ms
          ON CONFLICT(lane_key) DO UPDATE SET run = run + 1, run_started_at_ms = excluded.run_started_at_ms,
              last_progress_at_ms = excluded.last_progress_at_ms, reminders_sent = 0, stall_alerted = 0,
              ceiling_reported = 0, waiting_on_owner = 0, ended = 0, deadline_at_ms = NULL,
+             stuck_alerted = 0, fingerprint = NULL, fingerprint_at_ms = NULL,
              wall_ceiling_min = excluded.wall_ceiling_min, token_ceiling = excluded.token_ceiling,
              cost_ceiling_micros = excluded.cost_ceiling_micros
          RETURNING run",
@@ -100,7 +116,8 @@ pub async fn note_report_in(
     let ended = matches!(kind, ReportKind::Stopped | ReportKind::Finished);
     if progress {
         sqlx::query(
-            "UPDATE lane_oversight SET last_progress_at_ms = ?, reminders_sent = 0, stall_alerted = 0 WHERE lane_key = ?",
+            "UPDATE lane_oversight SET last_progress_at_ms = ?, reminders_sent = 0, stall_alerted = 0, stuck_alerted = 0
+              WHERE lane_key = ?",
         )
         .bind(now_ms).bind(lane)
         .execute(&mut *conn)
@@ -152,6 +169,64 @@ pub async fn record_usage(pool: &SqlitePool, lane: &str, tokens: Option<i64>, co
         .await?;
     tx.commit().await?;
     super::poke();
+    Ok(())
+}
+
+/// Records a typed cumulative usage reading of `source` (an agent transcript's own usage records,
+/// an mhc RPC usage event) for the lane's current run, replacing that source's earlier reading.
+/// `None` is an unknown figure: the run's total becomes unknown, never under a ceiling.
+pub async fn record_usage_total(
+    pool: &SqlitePool,
+    lane: &str,
+    source: &str,
+    tokens: Option<i64>,
+    cost_micros: Option<i64>,
+    now_ms: i64,
+) -> Result<()> {
+    let mut tx = pool.begin_write().await?;
+    let run = ensure_run_in(&mut tx, lane, now_ms).await?;
+    let changed = sqlx::query(
+        "INSERT INTO lane_usage(lane_key, run, tokens, cost_micros, recorded_at_ms, source) VALUES(?,?,?,?,?,?)
+         ON CONFLICT(lane_key, run, source) WHERE source IS NOT NULL DO UPDATE SET
+             tokens = excluded.tokens, cost_micros = excluded.cost_micros, recorded_at_ms = excluded.recorded_at_ms
+          WHERE lane_usage.tokens IS NOT excluded.tokens OR lane_usage.cost_micros IS NOT excluded.cost_micros",
+    )
+    .bind(lane).bind(run).bind(tokens).bind(cost_micros).bind(now_ms).bind(source)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    tx.commit().await?;
+    if changed > 0 {
+        super::poke();
+    }
+    Ok(())
+}
+
+/// Stores the worktree fingerprint read this pass. A changed (or first) fingerprint restarts the
+/// stuck rule's fingerprint window; `None` (unreadable) makes it unknown, which is never stuck.
+pub(super) async fn note_fingerprint(pool: &SqlitePool, lane: &str, run: i64, fingerprint: Option<&str>, now_ms: i64) -> Result<()> {
+    let mut tx = pool.begin_write().await?;
+    match fingerprint {
+        Some(fingerprint) => {
+            sqlx::query(
+                "UPDATE lane_oversight SET fingerprint = ?, fingerprint_at_ms = ?
+                  WHERE lane_key = ? AND run = ? AND (fingerprint IS NOT ? OR fingerprint_at_ms IS NULL)",
+            )
+            .bind(fingerprint).bind(now_ms).bind(lane).bind(run).bind(fingerprint)
+            .execute(&mut *tx)
+            .await?;
+        }
+        None => {
+            sqlx::query(
+                "UPDATE lane_oversight SET fingerprint = NULL, fingerprint_at_ms = NULL
+                  WHERE lane_key = ? AND run = ? AND (fingerprint IS NOT NULL OR fingerprint_at_ms IS NOT NULL)",
+            )
+                .bind(lane).bind(run)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    tx.commit().await?;
     Ok(())
 }
 

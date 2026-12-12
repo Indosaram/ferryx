@@ -1,11 +1,20 @@
 // Copyright 2026 Maho Browser. All rights reserved.
 
-//! Opt-in undo window for agent-sent mail (`agent.mail_send_delay_seconds`).
+//! Mandatory undo window for agent-sent mail (`agent.mail_send_delay_seconds`).
 //!
-//! Default 0 sends immediately (the 2026-10-21 no-wait directive). With 10, 20
-//! or 30 seconds the agent send is persisted to `agent_send_queue`, the call
-//! returns `{"status":"queued"}` at once, and delivery happens at the deadline
-//! unless the user cancels it (toast or Agent activity journal) first.
+//! Every agent send is delayed: the default is [`DEFAULT_DELAY_SECONDS`] (30 s)
+//! and the floor is [`MIN_DELAY_SECONDS`] (10 s); the setting may pick another
+//! value from [`ALLOWED_DELAYS`], and a caller-supplied override may only make
+//! the window longer, never shorter or zero. The send is persisted to
+//! `agent_send_queue`, the call returns `{"status":"queued"}` at once, and
+//! delivery happens at the deadline unless the user cancels it first
+//! (`CancelAgentSend`, listed by `ListAgentSendQueue`).
+//!
+//! Every transition is reported through the backend event callback as
+//! `emit_event("scheduler", account_id, <event>, <reason json>)` where
+//! `<event>` is one of `agentSendQueued`, `agentSendSent`, `agentSendCancelled`,
+//! `agentSendFailed` and `<reason json>` is
+//! `{"itemId":..,"emailId":null,"error":..|null}` (contract C1).
 //!
 //! Durability: the queue is a SQLite table, so a crash or quit before the
 //! deadline does not drop the message. On the next start
@@ -37,7 +46,37 @@ use crate::error::{MailFfiError, Result};
 use crate::state::AppCtx;
 
 pub(crate) const DELAY_SETTING_KEY: &str = "agent.mail_send_delay_seconds";
-pub(crate) const ALLOWED_DELAYS: [u64; 4] = [0, 10, 20, 30];
+/// Delays an agent send may use. 0 is deliberately absent: an agent can never
+/// send without an undo window.
+pub(crate) const ALLOWED_DELAYS: [u64; 4] = [10, 20, 30, 60];
+/// Used when the setting is missing or not one of [`ALLOWED_DELAYS`].
+pub(crate) const DEFAULT_DELAY_SECONDS: u64 = 30;
+/// Floor for agent sends; a stored smaller value (e.g. a legacy `0`) is raised to it.
+pub(crate) const MIN_DELAY_SECONDS: u64 = 10;
+
+pub(crate) const EVENT_QUEUED: &str = "agentSendQueued";
+pub(crate) const EVENT_SENT: &str = "agentSendSent";
+pub(crate) const EVENT_CANCELLED: &str = "agentSendCancelled";
+pub(crate) const EVENT_FAILED: &str = "agentSendFailed";
+
+/// Reports a queue transition through the backend's event callback (C1), with the one
+/// scheduler encoding `organize_api` owns.
+fn emit_scheduler_event(event: &str, account_id: &str, item_id: &str, error: Option<&str>) {
+    super::organize_api::emit_scheduler_event(event, item_id, Some(account_id), None, error);
+}
+
+/// Runs one database step on the blocking pool so no async task ever holds the
+/// connection mutex (or does SQLite I/O) on a runtime worker thread.
+async fn db<T, F>(ctx: &Arc<AppCtx>, work: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&rusqlite::Connection) -> Result<T> + Send + 'static,
+{
+    let ctx = Arc::clone(ctx);
+    tokio::task::spawn_blocking(move || ctx.with_db(work))
+        .await
+        .map_err(|e| MailFfiError::Internal(format!("agent send queue join error: {e}")))?
+}
 
 fn ensure_table(conn: &rusqlite::Connection) -> Result<()> {
     conn.execute_batch(
@@ -58,8 +97,9 @@ fn ensure_table(conn: &rusqlite::Connection) -> Result<()> {
     Ok(())
 }
 
-/// Reads the opt-in delay. Missing, malformed or non-option values mean 0, so
-/// a bad setting can only ever fall back to the immediate-send default.
+/// Reads the configured delay. Missing, malformed or non-option values mean
+/// [`DEFAULT_DELAY_SECONDS`]; a value below [`MIN_DELAY_SECONDS`] (including a
+/// legacy `0`) is raised to the floor, so no setting yields an immediate send.
 pub(crate) fn configured_delay_seconds(conn: &rusqlite::Connection) -> u64 {
     let raw: Option<String> = conn
         .query_row(
@@ -70,9 +110,21 @@ pub(crate) fn configured_delay_seconds(conn: &rusqlite::Connection) -> u64 {
         .optional()
         .ok()
         .flatten();
-    raw.and_then(|v| v.trim().trim_matches('"').parse::<u64>().ok())
-        .filter(|v| ALLOWED_DELAYS.contains(v))
-        .unwrap_or(0)
+    match raw.and_then(|v| v.trim().trim_matches('"').parse::<u64>().ok()) {
+        Some(v) if v < MIN_DELAY_SECONDS => MIN_DELAY_SECONDS,
+        Some(v) if ALLOWED_DELAYS.contains(&v) => v,
+        _ => DEFAULT_DELAY_SECONDS,
+    }
+}
+
+/// Effective delay: the configured window, lengthened (never shortened) by a
+/// caller override that is itself one of [`ALLOWED_DELAYS`].
+pub(crate) fn effective_delay_seconds(configured: u64, delay_override: Option<u64>) -> u64 {
+    let configured = configured.max(MIN_DELAY_SECONDS);
+    match delay_override {
+        Some(v) if ALLOWED_DELAYS.contains(&v) && v > configured => v,
+        _ => configured,
+    }
 }
 
 fn now_ms() -> i64 {
@@ -83,6 +135,9 @@ fn now_ms() -> i64 {
 pub struct QueuedAgentSend {
     pub status: String,
     pub id: String,
+    /// Not part of the wire result (it echoes the request); kept for events.
+    #[serde(skip)]
+    pub account_id: String,
     pub send_at_ms: i64,
     pub delay_seconds: u64,
 }
@@ -103,6 +158,7 @@ pub(crate) fn enqueue(
     Ok(QueuedAgentSend {
         status: "queued".to_string(),
         id,
+        account_id: request.account_id.clone(),
         send_at_ms,
         delay_seconds,
     })
@@ -112,12 +168,22 @@ pub(crate) fn enqueue(
 /// (sent, sending, or cancelled) - the window is over and nothing changed.
 pub(crate) fn cancel(conn: &rusqlite::Connection, id: &str) -> Result<bool> {
     ensure_table(conn)?;
-    let changed = conn.execute(
-        "UPDATE agent_send_queue SET status = 'cancelled', updated_at = datetime('now')
-         WHERE id = ?1 AND status = 'pending'",
-        [id],
-    )?;
-    Ok(changed == 1)
+    let account_id: Option<String> = conn
+        .query_row(
+            "UPDATE agent_send_queue SET status = 'cancelled', updated_at = datetime('now')
+             WHERE id = ?1 AND status = 'pending'
+             RETURNING account_id",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match account_id {
+        Some(account_id) => {
+            emit_scheduler_event(EVENT_CANCELLED, &account_id, id, None);
+            Ok(true)
+        }
+        None => Ok(false),
+    }
 }
 
 /// Atomically takes ownership of a due pending row. At most one caller (timer,
@@ -149,6 +215,7 @@ fn due_ids(conn: &rusqlite::Connection, now_ms: i64) -> Result<Vec<String>> {
 }
 
 fn record_outcome(conn: &rusqlite::Connection, id: &str, outcome: &Result<String>) -> Result<()> {
+    let error_text = outcome.as_ref().err().map(|e| e.to_string());
     let (status, result, error) = match outcome {
         // send_now returns Ok for an outbox fallback or uncertain delivery too;
         // mirror its status so the journal never claims "sent" falsely.
@@ -163,13 +230,30 @@ fn record_outcome(conn: &rusqlite::Connection, id: &str, outcome: &Result<String
             };
             (status, Some(json.as_str()), None)
         }
-        Err(e) => ("failed", None, Some(e.to_string())),
+        Err(_) => ("failed", None, error_text.clone()),
     };
-    conn.execute(
-        "UPDATE agent_send_queue SET status = ?2, result_json = ?3, last_error = ?4,
-         updated_at = datetime('now') WHERE id = ?1 AND status = 'sending'",
-        params![id, status, result, error],
-    )?;
+    let account_id: Option<String> = conn
+        .query_row(
+            "UPDATE agent_send_queue SET status = ?2, result_json = ?3, last_error = ?4,
+             updated_at = datetime('now') WHERE id = ?1 AND status = 'sending'
+             RETURNING account_id",
+            params![id, status, result, error],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(account_id) = account_id {
+        match status {
+            // The outbox owns an outboxed message from here; it reports its own retries.
+            "sent" | "outboxed" => emit_scheduler_event(EVENT_SENT, &account_id, id, None),
+            "uncertain" => emit_scheduler_event(
+                EVENT_FAILED,
+                &account_id,
+                id,
+                Some("Delivery uncertain; check Sent before resending"),
+            ),
+            _ => emit_scheduler_event(EVENT_FAILED, &account_id, id, error_text.as_deref()),
+        }
+    }
     Ok(())
 }
 
@@ -185,10 +269,12 @@ where
     F: FnOnce(Arc<AppCtx>, ComposeEmailRequest) -> Fut,
     Fut: Future<Output = Result<String>>,
 {
-    let Some(request) = ctx.with_db(|conn| {
+    let claim_id = id.to_string();
+    let Some(request) = db(ctx, move |conn| {
         ensure_table(conn)?;
-        claim(conn, id, now_ms)
-    })?
+        claim(conn, &claim_id, now_ms)
+    })
+    .await?
     else {
         return Ok(false);
     };
@@ -196,7 +282,8 @@ where
     if let Err(e) = &outcome {
         log::warn!("agent delayed send {id} failed: {e}");
     }
-    ctx.with_db(|conn| record_outcome(conn, id, &outcome))?;
+    let record_id = id.to_string();
+    db(ctx, move |conn| record_outcome(conn, &record_id, &outcome)).await?;
     Ok(true)
 }
 
@@ -206,7 +293,7 @@ where
     F: Fn(Arc<AppCtx>, ComposeEmailRequest) -> Fut,
     Fut: Future<Output = Result<String>>,
 {
-    let ids = ctx.with_db(|conn| due_ids(conn, now_ms))?;
+    let ids = db(ctx, move |conn| due_ids(conn, now_ms)).await?;
     let mut delivered = 0;
     for id in ids {
         if deliver_if_due(ctx, &id, now_ms, &send).await? {
@@ -251,12 +338,26 @@ pub(crate) fn resume_pending(ctx: &Arc<AppCtx>) -> Result<usize> {
 /// `uncertain`; returns the `pending` rows that must be re-armed.
 fn recover_rows(conn: &rusqlite::Connection) -> Result<Vec<(String, i64)>> {
     ensure_table(conn)?;
-    conn.execute(
-        "UPDATE agent_send_queue SET status = 'uncertain',
-         last_error = 'Delivery interrupted; check Sent before resending',
-         updated_at = datetime('now') WHERE status = 'sending'",
-        [],
-    )?;
+    let interrupted = {
+        let mut stmt = conn.prepare(
+            "UPDATE agent_send_queue SET status = 'uncertain',
+             last_error = 'Delivery interrupted; check Sent before resending',
+             updated_at = datetime('now') WHERE status = 'sending'
+             RETURNING id, account_id",
+        )?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    for (id, account_id) in &interrupted {
+        emit_scheduler_event(
+            EVENT_FAILED,
+            account_id,
+            id,
+            Some("Delivery interrupted; check Sent before resending"),
+        );
+    }
     let mut stmt = conn.prepare(
         "SELECT id, send_at_ms FROM agent_send_queue WHERE status = 'pending' ORDER BY send_at_ms, id",
     )?;
@@ -266,34 +367,24 @@ fn recover_rows(conn: &rusqlite::Connection) -> Result<Vec<(String, i64)>> {
     Ok(rows)
 }
 
-/// Entry for agent-originated sends: immediate when the delay is 0, otherwise
-/// durable enqueue + armed timer, returning `{"status":"queued",...}`.
-/// `delay_override` is the browser profile pref (Settings > AI) forwarded by
-/// the helper; when absent the mail database setting is used. Either source
-/// only ever yields one of [`ALLOWED_DELAYS`], else 0.
+/// Entry for agent-originated sends: always a durable enqueue + armed timer,
+/// returning `{"status":"queued",...}`. The window is the configured
+/// `agent.mail_send_delay_seconds` (default 30 s, floor 10 s);
+/// `delay_override` (request field `agent_send_delay_seconds`) can only make
+/// it longer. There is no immediate path for agents.
 pub(crate) async fn agent_send(
     ctx: Arc<AppCtx>,
     request: ComposeEmailRequest,
     delay_override: Option<u64>,
 ) -> Result<String> {
-    let queued = ctx.with_db(|conn| {
-        let delay = match delay_override {
-            Some(v) if ALLOWED_DELAYS.contains(&v) => v,
-            Some(_) => 0,
-            None => configured_delay_seconds(conn),
-        };
-        if delay == 0 {
-            return Ok(None);
-        }
-        enqueue(conn, &request, delay, now_ms()).map(Some)
-    })?;
-    match queued {
-        None => send_now(ctx, request).await,
-        Some(queued) => {
-            arm_timer(ctx, queued.id.clone(), queued.send_at_ms);
-            Ok(serde_json::to_string(&queued)?)
-        }
-    }
+    let queued = db(&ctx, move |conn| {
+        let delay = effective_delay_seconds(configured_delay_seconds(conn), delay_override);
+        enqueue(conn, &request, delay, now_ms())
+    })
+    .await?;
+    emit_scheduler_event(EVENT_QUEUED, &queued.account_id, &queued.id, None);
+    arm_timer(ctx, queued.id.clone(), queued.send_at_ms);
+    Ok(serde_json::to_string(&queued)?)
 }
 
 #[derive(Debug, Serialize)]
@@ -373,7 +464,8 @@ pub extern "C" fn MahoMailListAgentSendQueue(
     })
 }
 
-/// Optional `agent_send_delay_seconds` field the browser adds to the request.
+/// Optional `agent_send_delay_seconds` field a caller adds to the request. It can
+/// only lengthen the configured window (see [`effective_delay_seconds`]).
 fn delay_override_from_json(raw: &str) -> Option<u64> {
     serde_json::from_str::<serde_json::Value>(raw)
         .ok()?
@@ -382,7 +474,7 @@ fn delay_override_from_json(raw: &str) -> Option<u64> {
 }
 
 /// Agent-originated send honoring `agent.mail_send_delay_seconds` (request
-/// field `agent_send_delay_seconds` from the profile pref wins when present).
+/// field `agent_send_delay_seconds` may lengthen it, never shorten it).
 #[no_mangle]
 pub extern "C" fn MahoMailAgentSendEmail(
     request_json: *const c_char,

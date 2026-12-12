@@ -821,6 +821,8 @@ mod parity_screens {
             ("claude", fixture!("claude", "idle")),
             ("claude", fixture!("claude", "working")),
             ("claude", fixture!("claude", "approval")),
+            ("claude", fixture!("claude", "trust")),
+            ("claude", fixture!("claude", "trust-legacy")),
             ("codex", fixture!("codex", "done")),
             ("codex", fixture!("codex", "idle")),
             ("codex", fixture!("codex", "working")),
@@ -1087,7 +1089,44 @@ mod parity_screens {
                 (fixture!("claude", "local1-working"), Working),
                 (fixture!("claude", "lc-working"), Working),
                 (fixture!("claude", "approval"), Blocked),
+                (fixture!("claude", "trust"), Blocked),
+                (fixture!("claude", "trust-legacy"), Blocked),
             ],
+        );
+    }
+
+    // A lane pane in a folder Claude Code was never told to trust opens on the trust dialog.
+    // No hook runs before it is answered, so only this rule keeps the quiet timer from calling
+    // the pane idle and a supervisor from typing its brief into the menu (5 of 5 production
+    // dispatches were refused CONTROL_CONFLICT on it). Both generations are the claude rule;
+    // copilot's own "Do you trust the files in this folder?" stays copilot's.
+    #[test]
+    fn claude_trust_dialog_is_blocked_on_its_own_rule() {
+        for (name, text) in [fixture!("claude", "trust"), fixture!("claude", "trust-legacy")] {
+            assert_eq!(
+                default_engine()
+                    .detect(&screen(text, ""), Some(AgentActivity::Idle))
+                    .map(|d| (d.manifest_id, d.state, d.rule_id)),
+                Some((
+                    "claude".to_string(),
+                    AgentActivity::Blocked,
+                    "trust_folder_blocked".to_string()
+                )),
+                "{name}"
+            );
+        }
+        let copilot = "Do you trust the files in this folder?\n❯ 1. Yes\n  2. No\nConfirm with number keys or ↑↓ keys and Enter, Cancel with Esc";
+        assert_ne!(
+            default_engine()
+                .detect(&screen(copilot, "copilot"), None)
+                .map(|d| d.rule_id),
+            Some("trust_folder_blocked".to_string())
+        );
+        // Answered: the dialog is gone and the welcome screen is the claude idle composer.
+        let (_, idle) = fixture!("claude", "idle");
+        assert_ne!(
+            default_engine().detect(&screen(idle, ""), None).map(|d| d.rule_id),
+            Some("trust_folder_blocked".to_string())
         );
     }
 
@@ -1242,7 +1281,10 @@ mod parity_screens {
     #[test]
     fn parity_rules_do_not_match_other_agents_captures() {
         let added: [(&str, Option<&[&str]>); 15] = [
-            ("claude", Some(&["mode_footer_working", "mode_footer_idle"])),
+            (
+                "claude",
+                Some(&["mode_footer_working", "mode_footer_idle", "trust_folder_blocked"]),
+            ),
             ("codex", Some(&["composer_working"])),
             (
                 "cursor",

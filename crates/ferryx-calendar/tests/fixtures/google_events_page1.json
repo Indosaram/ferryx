@@ -1,0 +1,15 @@
+{
+  "kind": "calendar#events",
+  "summary": "owner@example.com",
+  "timeZone": "Asia/Seoul",
+  "nextPageToken": "p2",
+  "items": [
+    {"kind": "calendar#event", "id": "hol1", "status": "confirmed", "summary": "Holiday",
+     "start": {"date": "2026-12-10"}, "end": {"date": "2026-12-11"}},
+    {"kind": "calendar#event", "id": "rev1", "status": "confirmed", "summary": "Design review",
+     "location": "Room 3",
+     "start": {"dateTime": "2026-12-10T10:00:00+09:00", "timeZone": "Asia/Seoul"},
+     "end": {"dateTime": "2026-12-10T11:00:00+09:00", "timeZone": "Asia/Seoul"}},
+    {"kind": "calendar#event", "id": "gone1", "status": "cancelled"}
+  ]
+}

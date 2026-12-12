@@ -4,6 +4,7 @@ import {
   checkIncarnationConflict,
   createRecoveryScheduler,
   formatRecoveryKey,
+  HIDDEN_RECOVERY_MIN_DELAY_MS,
   isAuthorityCorrection,
   type AuthorityCorrectionReceipt,
   type RecoveryAttemptResult,
@@ -12,6 +13,7 @@ import {
   type RecoveryOutcome,
   type RecoveryScheduler,
 } from "./sessionRecovery";
+import type { PageVisibility } from "./pageVisibility";
 
 function waitForRetryableToken(
   scheduler: RecoveryScheduler,
@@ -1225,5 +1227,86 @@ describe("sessionRecovery - contract and single-flight scheduler", () => {
       credentialRefreshed: true, // control_conflict requires clearedConflict = true
     };
     expect(isAuthorityCorrection(legacyNullSsh, revalNullSsh, "control_conflict", wrongControlFlag)).toBe(false);
+  });
+});
+
+describe("sessionRecovery - hidden page", () => {
+  const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+  function fakeVisibility(hidden: boolean): PageVisibility & { setHidden(next: boolean): void; readonly listeners: number } {
+    const listeners = new Set<() => void>();
+    return {
+      isHidden: () => hidden,
+      subscribe: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      setHidden(next: boolean) {
+        hidden = next;
+        for (const listener of [...listeners]) listener();
+      },
+      get listeners() {
+        return listeners.size;
+      },
+    };
+  }
+  const identity: RecoveryIdentity = { kind: "local", frontendSessionId: "f-hidden", backendSessionId: "b-hidden", expectedIncarnation: "i" };
+  function retryForever(clock: RecoveryClock, visibility: PageVisibility, counter: { attempts: number }) {
+    return createRecoveryScheduler({
+      identity, clock, visibility, initialDelayMs: 250, maxDelayMs: 4000,
+      attemptAction: async () => {
+        counter.attempts++;
+        return { kind: "retryable", reason: "transport" };
+      },
+    });
+  }
+
+  it("stretches retry backoff while hidden and retries at once when the page is shown", async () => {
+    const clock = createDeterministicClock(0);
+    const visibility = fakeVisibility(true);
+    const counter = { attempts: 0 };
+    const scheduler = retryForever(clock, visibility, counter);
+    scheduler.start(true);
+    await flush();
+    expect(counter.attempts).toBe(1);
+    expect(visibility.listeners).toBe(1);
+
+    await clock.tick(4000);
+    await flush();
+    expect(counter.attempts).toBe(1);
+
+    await clock.tick(HIDDEN_RECOVERY_MIN_DELAY_MS - 4000);
+    await flush();
+    expect(counter.attempts).toBe(2);
+
+    visibility.setHidden(false);
+    expect(counter.attempts).toBe(3);
+    await flush();
+    expect(visibility.listeners).toBe(0);
+    await clock.tick(1000);
+    await flush();
+    expect(counter.attempts).toBe(4);
+    scheduler.dispose();
+  });
+
+  it("keeps visible backoff unchanged and drops the visibility listener on dispose", async () => {
+    const clock = createDeterministicClock(0);
+    const visibility = fakeVisibility(false);
+    const counter = { attempts: 0 };
+    const scheduler = retryForever(clock, visibility, counter);
+    scheduler.start(true);
+    await flush();
+    await clock.tick(250);
+    await flush();
+    expect(counter.attempts).toBe(2);
+    expect(visibility.listeners).toBe(0);
+
+    visibility.setHidden(true);
+    await clock.tick(500);
+    await flush();
+    expect(counter.attempts).toBe(3);
+    expect(visibility.listeners).toBe(1);
+    scheduler.dispose();
+    expect(visibility.listeners).toBe(0);
+    expect(clock.pendingTimers).toBe(0);
   });
 });

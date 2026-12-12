@@ -1,9 +1,21 @@
 import { afterAll, describe, expect, test } from 'bun:test';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { GuardError } from '../lib/perf-fixture.mjs';
+import net from 'node:net';
+
+import {
+  CURSOR_POSITION_QUERY,
+  CURSOR_POSITION_REPORT,
+  GuardError,
+  connectJsonLines,
+  cursorQueryScanner,
+  daemonEndpoint,
+  makeLayout,
+  settlePanes,
+  stageSoakDaemon,
+} from '../lib/perf-fixture.mjs';
 import {
   defaultBin,
   guiPanesHeld,
@@ -20,24 +32,26 @@ import {
   workloadShortfall,
 } from './perf-gate.mjs';
 
+const EXE = process.platform === 'win32' ? '.exe' : '';
+
 function fakeBins() {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'perf-gate-test-'));
   for (const name of ['ferryx', 'ferryx-ptykeeper', 'ferryx-remote-helper']) {
-    writeFileSync(path.join(dir, name), '#!/bin/sh\n');
-    chmodSync(path.join(dir, name), 0o755);
+    writeFileSync(path.join(dir, name + EXE), '#!/bin/sh\n');
+    chmodSync(path.join(dir, name + EXE), 0o755);
   }
   return dir;
 }
 
 describe('parseGateArgs', () => {
   const dir = fakeBins();
-  const daemon = path.join(dir, 'ferryx');
+  const daemon = path.join(dir, `ferryx${EXE}`);
 
   test('defaults per scenario and sibling binaries of --daemon-bin', () => {
     const idle = parseGateArgs(['idle', '--daemon-bin', daemon, '--out', '/tmp/o'], {}, 'linux');
     expect(idle).toMatchObject({ scenario: 'idle', sessions: 20, minutes: 10, bytesPerTick: 0, keeper: 'off', maxRegress: 5, gates: 'none', settleS: 10 });
-    expect(idle.keeperBin).toBe(path.join(dir, 'ferryx-ptykeeper'));
-    expect(idle.helperBin).toBe(path.join(dir, 'ferryx-remote-helper'));
+    expect(idle.keeperBin).toBe(path.join(dir, `ferryx-ptykeeper${EXE}`));
+    expect(idle.helperBin).toBe(path.join(dir, `ferryx-remote-helper${EXE}`));
     expect(idle.guiBin).toBe(daemon);
     const busy = parseGateArgs(['busy', '--daemon-bin', daemon, '--out', '/tmp/o', '--sessions', '50'], {}, 'linux');
     expect(busy.bytesPerTick).toBe(12288);
@@ -65,6 +79,15 @@ describe('parseGateArgs', () => {
     expect(() => parseGateArgs([...base, '--bin-git-sha', 'HEAD'], {}, 'linux')).toThrow(GuardError);
   });
 
+  test('the binaries\' source tree comes from --bin-source-dir or FERRYX_PERF_BIN_SOURCE_DIR', () => {
+    const base = ['idle', '--daemon-bin', daemon, '--out', '/tmp/o'];
+    const repoRoot = path.resolve(import.meta.dir, '..', '..');
+    expect(parseGateArgs(base, {}, 'linux').binSourceDir).toBe(repoRoot);
+    expect(parseGateArgs([...base, '--bin-source-dir', repoRoot + '/'], {}, 'linux').binSourceDir).toBe(repoRoot);
+    expect(parseGateArgs(base, { FERRYX_PERF_BIN_SOURCE_DIR: repoRoot }, 'linux').binSourceDir).toBe(repoRoot);
+    expect(() => parseGateArgs([...base, '--bin-source-dir', dir], {}, 'linux')).toThrow(/src-tauri\/Cargo.toml/);
+  });
+
   test('refuses what cannot be measured honestly', () => {
     const base = ['--daemon-bin', daemon, '--out', '/tmp/o'];
     expect(() => parseGateArgs(['nope', ...base], {}, 'linux')).toThrow(GuardError);
@@ -79,7 +102,7 @@ describe('parseGateArgs', () => {
   });
 
   test('without --daemon-bin the cargo debug dir is used, never PATH', () => {
-    expect(defaultBin('ferryx', { env: { CARGO_TARGET_DIR: '/x/target' } })).toBe(path.join('/x/target', 'debug', `ferryx${process.platform === 'win32' ? '.exe' : ''}`));
+    expect(defaultBin('ferryx', { env: { CARGO_TARGET_DIR: '/x/target' } })).toBe(path.join(path.resolve('/x/target'), 'debug', `ferryx${EXE}`));
   });
 
   test('an incomparable --compare baseline is refused before anything is spawned, exit 2 from the CLI', async () => {
@@ -197,5 +220,146 @@ describe('end-of-window workload check', () => {
     expect(workloadShortfall(expected, { liveSessions: 4, keeperOwned: 4, guiPanes: 4 })).toEqual([]);
     expect(workloadShortfall(expected, { liveSessions: 3, keeperOwned: 4 })).toEqual(['liveSessions 3/4', 'guiPanes unknown/4']);
     expect(workloadShortfall({ helperPtys: 4 }, { helperPtys: 0 })).toEqual(['helperPtys 0/4']);
+  });
+});
+
+describe('stageSoakDaemon', () => {
+  // maho-mac, base 229fbc47a binaries driven by a newer harness checkout: the keeper generation must
+  // be the version the measured daemon was built with, not this checkout's, or --keeper on is refused.
+  test('names the keeper generation after the source tree the binaries were built from', () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'perf-gate-stage-'));
+    try {
+      const src = path.join(root, 'src');
+      mkdirSync(path.join(src, 'src-tauri'), { recursive: true });
+      mkdirSync(path.join(src, 'crates', 'ferryx-ptykeeper', 'src'), { recursive: true });
+      writeFileSync(path.join(src, 'src-tauri', 'Cargo.toml'), '[package]\nname = "ferryx"\nversion = "2026.1208.1"\n');
+      writeFileSync(path.join(src, 'crates', 'ferryx-ptykeeper', 'Cargo.toml'), '[package]\nname = "ferryx-ptykeeper"\nversion = "0.1.0"\n');
+      writeFileSync(path.join(src, 'crates', 'ferryx-ptykeeper', 'src', 'lib.rs'), 'pub const PROTOCOL_MAJOR: u16 = 3;\npub const PROTOCOL_MINOR: u16 = 1;\n');
+      const bins = fakeBins();
+      const layout = makeLayout(path.join(root, 'run'));
+      const staged = stageSoakDaemon(layout, path.join(bins, `ferryx${EXE}`), path.join(bins, `ferryx-ptykeeper${EXE}`), 'darwin', src);
+      expect(staged).toBe(path.join(layout.root, 'Ferryx.app', 'Contents', 'MacOS', 'ferryx'));
+      const manifest = JSON.parse(readFileSync(path.join(layout.root, 'Ferryx.app', 'Contents', 'Resources', 'keeper', 'keeper.json'), 'utf8'));
+      expect(manifest).toMatchObject({ version: '2026.1208.1', crateVersion: '0.1.0', protocolMajor: 3, protocolMinor: 1 });
+      expect(stageSoakDaemon(layout, path.join(bins, `ferryx${EXE}`), path.join(bins, `ferryx-ptykeeper${EXE}`), 'linux', src)).toBe(path.join(bins, `ferryx${EXE}`));
+      rmSync(bins, { recursive: true, force: true });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('daemon endpoints', () => {
+  test('unix uses the sockets; Windows reads the published loopback ports and per-boot tokens', () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'perf-gate-endpoint-'));
+    try {
+      const layout = makeLayout(root);
+      expect(daemonEndpoint(layout, 'data', 'linux')).toEqual({ path: layout.daemonSocket });
+      expect(daemonEndpoint(layout, 'control', 'darwin')).toEqual({ path: layout.controlSocket });
+      mkdirSync(layout.runtime, { recursive: true });
+      expect(daemonEndpoint(layout, 'data', 'win32')).toBeNull();
+      writeFileSync(path.join(layout.runtime, 'daemon.port'), '51234');
+      writeFileSync(path.join(layout.runtime, 'daemon.token'), 'data-token\n');
+      writeFileSync(path.join(layout.runtime, 'control.port'), '51235\n');
+      expect(daemonEndpoint(layout, 'control', 'win32')).toBeNull();
+      writeFileSync(path.join(layout.runtime, 'control.token'), 'control-token');
+      expect(daemonEndpoint(layout, 'data', 'win32')).toEqual({ host: '127.0.0.1', port: 51234, token: 'data-token' });
+      expect(daemonEndpoint(layout, 'control', 'win32')).toEqual({ host: '127.0.0.1', port: 51235, token: 'control-token' });
+      writeFileSync(path.join(layout.runtime, 'daemon.port'), 'not a port');
+      expect(daemonEndpoint(layout, 'data', 'win32')).toBeNull();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('a token endpoint sends its token on the first frame only', async () => {
+    const lines = [];
+    const server = net.createServer((socket) => {
+      let buffer = '';
+      socket.on('data', (chunk) => {
+        buffer += chunk.toString('utf8');
+        let index;
+        while ((index = buffer.indexOf('\n')) !== -1) {
+          lines.push(JSON.parse(buffer.slice(0, index)));
+          buffer = buffer.slice(index + 1);
+          socket.write('{"type":"ok"}\n');
+        }
+      });
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const connection = await connectJsonLines({ host: '127.0.0.1', port: server.address().port, token: 'boot-token' });
+      await connection.call({ type: 'handshake', version: 6 });
+      await connection.call({ type: 'listSessions' });
+      connection.close();
+      expect(lines).toEqual([{ type: 'handshake', version: 6, token: 'boot-token' }, { type: 'listSessions' }]);
+    } finally {
+      server.close();
+    }
+  });
+});
+
+describe('cursor position queries', () => {
+  test('a query is counted once, also when it is split across chunks', () => {
+    const scan = cursorQueryScanner();
+    // The only bytes a maho-win ConPTY pane produced before it was answered.
+    expect(scan(Buffer.from('G1s2bg==', 'base64'))).toBe(1);
+    expect(scan(Buffer.from('prompt> \x1b['))).toBe(0);
+    expect(scan(Buffer.from('6nxx'))).toBe(1);
+    expect(scan(Buffer.from(`${CURSOR_POSITION_QUERY}a${CURSOR_POSITION_QUERY}`))).toBe(2);
+    expect(scan(Buffer.from('x'.repeat(4096)))).toBe(0);
+  });
+
+  // A fake daemon whose one pane has sent only a query (the maho-win ConPTY case) and prints its
+  // prompt once `printsAfterAnswer` and the answer arrives.
+  async function settleAgainstFakePane({ printsAfterAnswer, timeoutMs }) {
+    let subscriber = null;
+    const server = net.createServer((socket) => {
+      subscriber = socket;
+      let buffer = '';
+      socket.on('data', (chunk) => {
+        buffer += chunk.toString('utf8');
+        let index;
+        while ((index = buffer.indexOf('\n')) !== -1) {
+          const frame = JSON.parse(buffer.slice(0, index));
+          buffer = buffer.slice(index + 1);
+          if (frame.type === 'handshake') socket.write('{"type":"handshakeOk","pid":4242}\n');
+          if (frame.type === 'attach') {
+            socket.write(`${JSON.stringify({ type: 'attachOk', history: Buffer.from(CURSOR_POSITION_QUERY).toString('base64') })}\n`);
+          }
+        }
+      });
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const writes = [];
+    const data = {
+      call: async (request) => {
+        writes.push(request);
+        if (printsAfterAnswer) {
+          subscriber.write(`${JSON.stringify({ type: 'output', sessionId: 's1', data: Buffer.from('PS C:\\> ').toString('base64') })}\n`);
+        }
+        return { type: 'writeOk' };
+      },
+    };
+    try {
+      const answered = await settlePanes({
+        endpoint: { host: '127.0.0.1', port: server.address().port }, pid: 4242, data, sessionIds: ['s1'], timeoutMs,
+      }).catch((error) => error);
+      return { answered, writes };
+    } finally {
+      server.close();
+    }
+  }
+
+  test('settlePanes answers a pane\'s query and returns once it prints its prompt', async () => {
+    const { answered, writes } = await settleAgainstFakePane({ printsAfterAnswer: true, timeoutMs: 10_000 });
+    expect(answered).toBe(1);
+    expect(writes).toEqual([{ type: 'write', sessionId: 's1', data: Buffer.from(CURSOR_POSITION_REPORT).toString('base64') }]);
+  });
+
+  test('settlePanes fails a pane that prints nothing besides its query', async () => {
+    const { answered, writes } = await settleAgainstFakePane({ printsAfterAnswer: false, timeoutMs: 300 });
+    expect(answered.code).toBe('PANE_SILENT');
+    expect(writes.length).toBe(1);
   });
 });

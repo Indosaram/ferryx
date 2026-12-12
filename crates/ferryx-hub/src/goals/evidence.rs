@@ -1,6 +1,7 @@
 //! Evidence the goal evaluators may use, each item tagged by where it came from. Ferryx
-//! attests the observer state, the screen, the done-signal checks and git; an agent's own
-//! claim is carried for context but can never satisfy a requirement alone.
+//! attests the observer state, the done-signal checks and git. A screen excerpt and an agent's
+//! own claim are carried as unattested context: screen text is never evidence, so neither can
+//! satisfy a requirement.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::SqlitePool;
@@ -24,9 +25,10 @@ const SCRIPT_INTERPRETERS: &[&str] = &[
     "sh", "bash", "zsh", "dash", "python", "python3", "node", "bun", "ruby", "perl",
 ];
 
-const ATTESTED_PREFIXES: [&str; 4] = ["sig:", "git:", "screen:", "observer:"];
+const ATTESTED_PREFIXES: [&str; 3] = ["sig:", "git:", "observer:"];
 
-/// True for a ref id Ferryx produced itself. Agent claims and unknown prefixes are not.
+/// True for a ref id Ferryx produced itself and attests. Agent claims, screen excerpts
+/// (`screen:<rev>`, worker-controlled text) and unknown prefixes are not.
 pub fn is_attested_ref(reference: &str) -> bool {
     ATTESTED_PREFIXES
         .iter()
@@ -59,11 +61,11 @@ impl EvidenceBundle {
             .collect()
     }
 
-    /// Every ref Ferryx attests; `agent_claim` items are excluded.
+    /// Every ref Ferryx attests; `agent_claim` items and screen excerpts are excluded.
     pub fn attested_refs(&self) -> Vec<String> {
         self.items
             .iter()
-            .filter(|item| item.source != EvidenceSource::AgentClaim)
+            .filter(|item| item.source != EvidenceSource::AgentClaim && is_attested_ref(&item.reference))
             .map(|item| item.reference.clone())
             .collect()
     }
@@ -229,6 +231,31 @@ async fn git_item(pool: &SqlitePool, lane_key: &str, cwd: &str) -> EvidenceItem 
     }
 }
 
+/// [`git_item`] of a lane worktree on paired host `host`, read with git on that host.
+async fn remote_git_item(host: &str, cwd: &str) -> EvidenceItem {
+    let reasons = crate::lanes::settle_worktree::remote_worktree_reasons(host, cwd).await;
+    match reasons.first() {
+        None => EvidenceItem {
+            reference: "git:clean".into(),
+            source: EvidenceSource::FerryxGit,
+            passed: Some(true),
+            detail: format!("no uncommitted tracked files or unpushed commits on host {host}"),
+        },
+        Some(first) if first.starts_with("git state unreadable") => EvidenceItem {
+            reference: "git:unknown".into(),
+            source: EvidenceSource::FerryxGit,
+            passed: None,
+            detail: reasons.join("; "),
+        },
+        Some(_) => EvidenceItem {
+            reference: "git:dirty".into(),
+            source: EvidenceSource::FerryxGit,
+            passed: Some(false),
+            detail: reasons.join("; "),
+        },
+    }
+}
+
 /// [`git_item`] of a cron goal's live checkout: what the worker changed there.
 async fn cron_git_item(cwd: &str) -> EvidenceItem {
     match crate::lanes::settle_worktree::changed_paths(cwd).await {
@@ -262,22 +289,36 @@ pub fn requirement_check_ref(req_id: &str) -> String {
 }
 
 /// The check Ferryx itself can run for a requirement's verifier, when it names one:
-/// - a done-signal `command [...]` or `file <path> [sha256=...]`;
+/// - a typed check as admission stores it (a JSON object, [`crate::lanes::checks::canonical`]),
+///   including `owner_confirms`, which the completion path holds for the owner;
+/// - a done-signal `command [...]` or `file <path> sha256=...`;
 /// - the shorthand `<script>.sh exits 0` (one relative path, no spaces), run as `sh <script>`.
 ///
+/// A bare `file <path>` is not a check: the worker can create the file itself. The one exception
+/// is the hub's own cron staging marker ([`crate::cron_remediate`]'s `.omo/cron-fix/<goal>.ready`),
+/// which never proves anything alone: the owner's approved rerun completes that goal.
 /// Anything else (prose, a remote check, a network signal) is not a Ferryx-run check, so the
 /// requirement can only be proven by an explicit owner waiver.
 pub fn verifier_signal(verifier: &str) -> Option<DoneSignal> {
+    if let Some(signal) = crate::lanes::checks::stored_check(verifier) {
+        return match &signal {
+            DoneSignal::File { sha256: None, path } if !is_cron_staging_marker(path) => None,
+            DoneSignal::Closed { .. } | DoneSignal::Published { .. } => None,
+            _ => Some(signal),
+        };
+    }
     if let Ok(mut signals) = parse_signals(verifier) {
-        if signals.len() == 1
-            && matches!(
-                signals[0],
-                DoneSignal::Command { .. } | DoneSignal::File { .. }
-            )
-        {
-            return signals.pop();
+        if signals.len() != 1 {
+            return None;
         }
-        return None;
+        return match &signals[0] {
+            DoneSignal::Command { .. } => signals.pop(),
+            DoneSignal::File { sha256: Some(_), .. } => signals.pop(),
+            DoneSignal::File { path, sha256: None } if is_cron_staging_marker(path) => {
+                signals.pop()
+            }
+            _ => None,
+        };
     }
     let script = verifier.trim().strip_suffix("exits 0")?.trim();
     let plain = !script.is_empty()
@@ -286,10 +327,14 @@ pub fn verifier_signal(verifier: &str) -> Option<DoneSignal> {
         && !script.starts_with('/')
         && !script.contains(char::is_whitespace)
         && !script.split('/').any(|part| part == "..");
-    plain.then(|| DoneSignal::Command {
-        argv: vec!["sh".to_owned(), script.to_owned()],
-        stdout_regex: None,
-    })
+    plain.then(|| DoneSignal::command(vec!["sh".to_owned(), script.to_owned()]))
+}
+
+/// The cron remediation's staged-fix marker, `.omo/cron-fix/<goal>.ready`: written by the hub's
+/// own contract and followed by the owner's approved rerun, never a proof by itself.
+fn is_cron_staging_marker(path: &std::path::Path) -> bool {
+    let text = path.to_string_lossy();
+    text.starts_with(".omo/cron-fix/") && text.ends_with(".ready") && !text.contains("..")
 }
 
 /// Index of the argv element naming the verifier's script: a relative path run directly
@@ -336,12 +381,25 @@ async fn pin_signal(
     admitted: Option<&str>,
     signal: DoneSignal,
 ) -> Result<(DoneSignal, Option<PinnedScript>), String> {
-    let (mut argv, stdout_regex) = match signal {
-        DoneSignal::Command { argv, stdout_regex } => (argv, stdout_regex),
+    let (mut argv, stdout_regex, subdir, timeout_secs) = match signal {
+        DoneSignal::Command {
+            argv,
+            stdout_regex,
+            cwd,
+            timeout_secs,
+        } => (argv, stdout_regex, cwd, timeout_secs),
         other => return Ok((other, None)),
     };
     let Some(index) = script_index(&argv) else {
-        return Ok((DoneSignal::Command { argv, stdout_regex }, None));
+        return Ok((
+            DoneSignal::Command {
+                argv,
+                stdout_regex,
+                cwd: subdir,
+                timeout_secs,
+            },
+            None,
+        ));
     };
     let script = argv[index].trim_start_matches("./").to_owned();
     if script.is_empty() || script.split('/').any(|part| part == "..") {
@@ -389,14 +447,98 @@ async fn pin_signal(
     written
         .map_err(|error| format!("{VERIFIER_UNPINNED}: {script} was not materialized: {error}"))?;
     argv[index] = path.to_string_lossy().into_owned();
-    Ok((DoneSignal::Command { argv, stdout_regex }, Some(pinned)))
+    Ok((
+        DoneSignal::Command {
+            argv,
+            stdout_regex,
+            cwd: subdir,
+            timeout_secs,
+        },
+        Some(pinned),
+    ))
+}
+
+/// [`pin_signal`] for a run on `host`: on a paired host the script cannot be copied out of the
+/// admitted revision there, so it runs in place only when that host's git shows it is exactly
+/// the admitted blob (present at `admitted`, no difference from it in the worktree); otherwise
+/// it is unpinned. Checked immediately before the run, on the host that runs it.
+async fn pin_for(
+    host: Option<&str>,
+    cwd: &str,
+    admitted: Option<&str>,
+    signal: DoneSignal,
+) -> Result<(DoneSignal, Option<PinnedScript>), String> {
+    let Some(host) = host else {
+        return pin_signal(cwd, admitted, signal).await;
+    };
+    let DoneSignal::Command { argv, .. } = &signal else {
+        return Ok((signal, None));
+    };
+    let Some(index) = script_index(argv) else {
+        return Ok((signal, None));
+    };
+    let script = argv[index].trim_start_matches("./").to_owned();
+    if script.is_empty() || script.split('/').any(|part| part == "..") {
+        return Err(format!(
+            "{VERIFIER_UNPINNED}: {script} is not a path inside the worktree"
+        ));
+    }
+    let Some(admitted) = admitted else {
+        return Err(format!(
+            "{VERIFIER_UNPINNED}: the lane has no admitted source revision to run {script} from"
+        ));
+    };
+    let paired = crate::paired_lane::current();
+    let git = |args: Vec<String>| {
+        let paired = std::sync::Arc::clone(&paired);
+        async move {
+            let argv: Vec<String> = ["git".to_owned(), "--no-replace-objects".to_owned()]
+                .into_iter()
+                .chain(args)
+                .collect();
+            paired
+                .run_command(host, cwd, &argv, std::time::Duration::from_secs(30))
+                .await
+                .map(|run| run.exit_code == Some(0))
+                .map_err(|refusal| format!("{VERIFIER_UNPINNED}: host {host}: {refusal}"))
+        }
+    };
+    let present = git(vec![
+        "cat-file".into(),
+        "-e".into(),
+        format!("{admitted}:./{script}"),
+    ])
+    .await?;
+    if !present {
+        return Err(format!(
+            "{VERIFIER_UNPINNED}: {script} is not in the admitted source revision {admitted}"
+        ));
+    }
+    let unchanged = git(vec![
+        "diff".into(),
+        "--quiet".into(),
+        "--no-ext-diff".into(),
+        "--no-textconv".into(),
+        admitted.to_owned(),
+        "--".into(),
+        script.clone(),
+    ])
+    .await?;
+    if !unchanged {
+        return Err(format!(
+            "{VERIFIER_UNPINNED}: {script} on host {host} differs from the admitted source revision {admitted}"
+        ));
+    }
+    Ok((signal, None))
 }
 
 /// The [`VERIFIER_UNPINNED`] details of the lane's non-waived requirements whose verifier
-/// script cannot be run as admitted. Empty when every script check can be pinned.
+/// script cannot be run as admitted, on the run's host (`None` is this machine). Empty when
+/// every script check can be pinned.
 pub async fn unpinned_verifiers(
     pool: &SqlitePool,
     lane_key: &str,
+    host_id: Option<&str>,
     requirements: &[super::contract::Requirement],
 ) -> Result<Vec<String>, GoalError> {
     let cwd: Option<String> = sqlx::query_scalar("SELECT cwd FROM lanes WHERE key = ?")
@@ -415,7 +557,7 @@ pub async fn unpinned_verifiers(
         let Some(signal) = verifier_signal(&requirement.verifier) else {
             continue;
         };
-        if let Err(detail) = pin_signal(&cwd, admitted.as_deref(), signal).await {
+        if let Err(detail) = pin_for(host_id, &cwd, admitted.as_deref(), signal).await {
             unpinned.push(format!("{} ({})", detail, requirement.id));
         }
     }
@@ -423,11 +565,11 @@ pub async fn unpinned_verifiers(
 }
 
 /// A fresh evidence bundle for one supervisor run: the bound worker session read on its host
-/// (never `lanes.omo_thread_id`) and the latest claim; and, only when the run is on this
-/// machine (`host_id` is `None`), the lane's git state and one Ferryx-run check per
-/// requirement whose verifier names one ([`verifier_signal`], ref [`requirement_check_ref`]).
-/// A run on another host gets no local git and no local checks: this hub's checkout at the
-/// same path is not that host's. Waived requirements are not checked.
+/// (never `lanes.omo_thread_id`), the latest claim, the lane's git state and one Ferryx-run
+/// check per requirement whose verifier names one ([`verifier_signal`], ref
+/// [`requirement_check_ref`]). A run on paired host `host_id` has its git state and checks
+/// read on that host ([`crate::paired_lane`]), never from this hub's checkout at the same path.
+/// Waived requirements are not checked.
 /// A verifier script runs as it was at the lane's admitted source revision ([`pin_signal`]);
 /// one that cannot be pinned is a failed check.
 pub async fn collect_for_run<C: AgentControl + ?Sized>(
@@ -466,8 +608,11 @@ pub async fn collect_for_run<C: AgentControl + ?Sized>(
             detail: "the lane has no pane".into(),
         }),
     }
-    if host_id.is_none() {
-        items.push(git_item(pool, lane_key, &cwd).await);
+    {
+        items.push(match host_id {
+            None => git_item(pool, lane_key, &cwd).await,
+            Some(host) => remote_git_item(host, &cwd).await,
+        });
         let admitted = admitted_revision(pool, lane_key).await?;
         for requirement in requirements {
             if requirement.status == super::types::RequirementStatus::Waived {
@@ -476,13 +621,16 @@ pub async fn collect_for_run<C: AgentControl + ?Sized>(
             let Some(signal) = verifier_signal(&requirement.verifier) else {
                 continue;
             };
-            let (passed, detail) = match pin_signal(&cwd, admitted.as_deref(), signal).await {
+            let (passed, detail) = match pin_for(host_id, &cwd, admitted.as_deref(), signal).await {
                 Err(detail) => (false, detail),
                 Ok((signal, pinned)) => {
-                    let check =
-                        check_signals(std::slice::from_ref(&signal), std::path::Path::new(&cwd))
-                            .await
-                            .pop();
+                    let check = crate::lanes::signals::check_signals_for_host(
+                        std::slice::from_ref(&signal),
+                        std::path::Path::new(&cwd),
+                        host_id,
+                    )
+                    .await
+                    .pop();
                     drop(pinned);
                     match check {
                         Some(check) => {
@@ -582,7 +730,7 @@ mod tests {
     fn only_ferryx_refs_are_attested() {
         assert!(is_attested_ref("sig:0"));
         assert!(is_attested_ref("git:clean"));
-        assert!(is_attested_ref("screen:r7"));
+        assert!(!is_attested_ref("screen:r7"), "screen text is never evidence");
         assert!(is_attested_ref("observer:state"));
         assert!(!is_attested_ref(CLAIM_REF));
         assert!(!is_attested_ref("sig:"));
@@ -617,6 +765,7 @@ mod tests {
         assert!(attested.contains(&"sig:0".to_owned()));
         assert!(attested.contains(&"git:clean".to_owned()));
         assert!(!attested.contains(&CLAIM_REF.to_owned()));
+        assert!(!attested.contains(&"screen:r7".to_owned()), "screen text is never evidence");
         assert!(matches!(
             control.ops().as_slice(),
             [(None, AgentOp::Read { session_id })] if session_id == "pane-1"
@@ -691,20 +840,36 @@ mod tests {
     }
 
     #[test]
-    fn only_a_command_file_or_script_verifier_is_a_ferryx_check() {
+    fn only_a_command_hashed_file_or_script_verifier_is_a_ferryx_check() {
         assert_eq!(
             verifier_signal("verify.sh exits 0"),
-            Some(DoneSignal::Command {
-                argv: vec!["sh".into(), "verify.sh".into()],
-                stdout_regex: None,
-            })
+            Some(DoneSignal::command(vec!["sh".into(), "verify.sh".into()]))
         );
+        // A bare file existence is something the worker can create itself.
+        assert_eq!(verifier_signal("file ok.txt"), None);
+        assert_eq!(verifier_signal(r#"{"kind":"file","path":"ok.txt"}"#), None);
+        let hashed = format!("file ok.txt sha256={}", "c".repeat(64));
         assert!(matches!(
-            verifier_signal("file ok.txt"),
+            verifier_signal(&hashed),
+            Some(DoneSignal::File { sha256: Some(_), .. })
+        ));
+        // The hub's own cron staging marker is the one bare file it reads.
+        assert!(matches!(
+            verifier_signal("file \".omo/cron-fix/g1.ready\""),
             Some(DoneSignal::File { .. })
+        ));
+        // Typed checks as admission stores them.
+        assert!(matches!(
+            verifier_signal(r#"{"kind":"merged","owner_repo":"acme/app","pr_number":3}"#),
+            Some(DoneSignal::Merged { .. })
+        ));
+        assert!(matches!(
+            verifier_signal(r#"{"kind":"owner_confirms","question":"Looks right?"}"#),
+            Some(DoneSignal::OwnerConfirms { .. })
         ));
         for prose in [
             "the output looks right",
+            "independent verification that: the output looks right",
             "/etc/verify.sh exits 0",
             "../verify.sh exits 0",
             "my verify.sh exits 0",

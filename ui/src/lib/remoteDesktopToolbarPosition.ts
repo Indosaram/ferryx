@@ -74,3 +74,22 @@ export function isToolbarDragHandle(target: EventTarget | null): boolean {
   const control = target.closest("button, a, input, select, textarea, label, [role='menu'], [role='menuitem'], [role='slider'], [role='switch'], [contenteditable='true'], [data-rd-no-drag]");
   return control === null || control.hasAttribute("data-rd-drag-handle");
 }
+
+/** Opening direction for a toolbar popover/menu relative to its trigger within the pane. */
+export type RdToolbarMenuPlacement = { vertical: "down" | "up"; horizontal: "left" | "right" };
+
+/** Computes vertical and horizontal menu placement from the trigger midpoint inside the pane. */
+export function computeToolbarMenuPlacement(
+  triggerRect: { left: number; top: number; right: number; bottom: number },
+  paneRect: { left: number; top: number; width: number; height: number },
+): RdToolbarMenuPlacement {
+  if (paneRect.width <= 0 || paneRect.height <= 0) {
+    return { vertical: "down", horizontal: "right" };
+  }
+  const centerY = (triggerRect.top + triggerRect.bottom) / 2 - paneRect.top;
+  const centerX = (triggerRect.left + triggerRect.right) / 2 - paneRect.left;
+  return {
+    vertical: centerY > paneRect.height / 2 ? "up" : "down",
+    horizontal: centerX < paneRect.width / 2 ? "left" : "right",
+  };
+}

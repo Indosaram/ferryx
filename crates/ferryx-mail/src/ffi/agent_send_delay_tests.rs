@@ -79,10 +79,22 @@ fn block_on<T>(f: impl Future<Output = T>) -> T {
 }
 
 #[test]
-fn agent_send_delay_defaults_to_zero_and_rejects_non_options() {
+fn agent_send_delay_defaults_to_thirty_and_never_below_the_floor() {
     let ctx = fixture();
-    assert_eq!(ctx.with_db(|c| Ok(configured_delay_seconds(c))).unwrap(), 0);
-    for (raw, expected) in [("10", 10), ("20", 20), ("\"30\"", 30), ("0", 0), ("15", 0), ("-5", 0), ("abc", 0), ("600", 0)] {
+    assert_eq!(ctx.with_db(|c| Ok(configured_delay_seconds(c))).unwrap(), DEFAULT_DELAY_SECONDS);
+    for (raw, expected) in [
+        ("10", 10),
+        ("20", 20),
+        ("\"30\"", 30),
+        ("60", 60),
+        // A legacy "send immediately" setting is raised to the floor.
+        ("0", MIN_DELAY_SECONDS),
+        ("5", MIN_DELAY_SECONDS),
+        ("15", DEFAULT_DELAY_SECONDS),
+        ("-5", DEFAULT_DELAY_SECONDS),
+        ("abc", DEFAULT_DELAY_SECONDS),
+        ("600", DEFAULT_DELAY_SECONDS),
+    ] {
         set_delay(&ctx, raw);
         assert_eq!(ctx.with_db(|c| Ok(configured_delay_seconds(c))).unwrap(), expected, "{raw}");
     }
@@ -206,15 +218,40 @@ fn agent_send_delay_enabled_returns_queued_and_toast_cancel_stops_it() {
 }
 
 #[test]
-fn agent_send_delay_pref_override_wins_and_is_validated() {
+fn agent_send_delay_override_can_only_lengthen() {
     assert_eq!(delay_override_from_json(r#"{"agent_send_delay_seconds":30}"#), Some(30));
     assert_eq!(delay_override_from_json(r#"{"to":[]}"#), None);
+    assert_eq!(effective_delay_seconds(30, Some(0)), 30, "zero override ignored");
+    assert_eq!(effective_delay_seconds(30, Some(10)), 30, "shorter override ignored");
+    assert_eq!(effective_delay_seconds(30, Some(45)), 30, "non-option override ignored");
+    assert_eq!(effective_delay_seconds(10, Some(60)), 60, "longer override wins");
+    assert_eq!(effective_delay_seconds(0, None), MIN_DELAY_SECONDS, "floor holds");
+
     let ctx = fixture();
-    // DB says 0, browser pref says 20 => queued for 20s.
+    // Setting missing => 30 s default; a 20 s override cannot shorten it.
     let json = block_on(agent_send(ctx.clone(), request("pref"), Some(20))).unwrap();
     let value: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(value["status"], "queued");
-    assert_eq!(value["delay_seconds"], 20);
+    assert_eq!(value["delay_seconds"], 30);
+    assert!(value.get("account_id").is_none(), "wire result shape unchanged");
+    assert!(ctx.with_db(|c| cancel(c, value["id"].as_str().unwrap())).unwrap());
+
+    // A 0 override (the old "send now") still queues.
+    let json = block_on(agent_send(ctx.clone(), request("zero"), Some(0))).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(value["status"], "queued");
+    assert_eq!(value["delay_seconds"], 30);
+    assert!(ctx.with_db(|c| cancel(c, value["id"].as_str().unwrap())).unwrap());
+}
+
+#[test]
+fn agent_send_delay_legacy_zero_setting_still_queues() {
+    let ctx = fixture();
+    set_delay(&ctx, "0");
+    let json = block_on(agent_send(ctx.clone(), request("legacy zero"), None)).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(value["status"], "queued");
+    assert_eq!(value["delay_seconds"], MIN_DELAY_SECONDS);
     assert!(ctx.with_db(|c| cancel(c, value["id"].as_str().unwrap())).unwrap());
 }
 

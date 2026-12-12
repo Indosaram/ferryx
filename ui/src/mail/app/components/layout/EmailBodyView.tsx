@@ -2,6 +2,7 @@ import { useMemo, useRef, useEffect, useState } from "react";
 import { Paperclip, ExternalLink, Download } from "lucide-react";
 import type { EmailDetail } from "../../types";
 import { useSettings } from "../../hooks/useSettings";
+import { useAppDarkTheme } from "../../hooks/useAppDarkTheme";
 import { prepareIframeHtml } from "../../utils/emailHtmlProcessing";
 import { isDangerousAttachment } from "../../utils/attachmentSafety";
 import { MAHO_SINK_MARKER } from "../../utils/sanitizeHtml";
@@ -13,6 +14,17 @@ import { useToast } from "../ui/Toast";
 import * as api from "../../api";
 import { formatFileSize } from "../ui/utils";
 import { openExternalUrl } from "../../utils/openExternal";
+import { MAIL_ERROR_CODES, mailErrorCode, mailErrorMessage } from "../../mail_errors";
+
+/** The first address of a `mailto:` URL, or null. */
+export function mailtoRecipient(url: URL): string | null {
+  try {
+    const first = decodeURIComponent(url.pathname).split(",")[0]?.trim() ?? "";
+    return first.includes("@") ? first : null;
+  } catch {
+    return null;
+  }
+}
 
 interface EmailBodyViewProps {
   emailDetail: EmailDetail;
@@ -45,7 +57,12 @@ export function EmailBodyView({
     emailBodyFontSize,
   } = useSettings();
   const [imagesBlocked, setImagesBlocked] = useState(true);
-  const [htmlDarkMode, setHtmlDarkMode] = useState(true);
+  // HTML bodies follow the app theme (dark rendering in a dark Ferryx); the view menu's switch
+  // overrides it for this reader, e.g. to see the original colors.
+  const appDark = useAppDarkTheme();
+  const [htmlDarkOverride, setHtmlDarkOverride] = useState<boolean | null>(null);
+  const htmlDarkMode = htmlDarkOverride ?? appDark;
+  const setHtmlDarkMode = (next: boolean) => setHtmlDarkOverride(next === appDark ? null : next);
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const [iframeHeight, setIframeHeight] = useState(400);
 
@@ -147,9 +164,15 @@ export function EmailBodyView({
           const href = anchor.getAttribute("href") ?? anchor.getAttribute("xlink:href");
           if (!href || !URL.canParse(href)) return;
           const url = new URL(href);
-          if (["http:", "https:", "mailto:"].includes(url.protocol)) {
-            openExternalUrl(url.href);
+          if (url.protocol === "mailto:") {
+            // Compose in Ferryx mail rather than handing the address to another mail app.
+            const recipient = mailtoRecipient(url);
+            if (recipient && onEmailAddressClick) onEmailAddressClick(recipient);
+            else openExternalUrl(url.href);
+            return;
           }
+          // https only (shared Ferryx policy, lib/externalLinks): plain http is refused.
+          if (url.protocol === "https:") openExternalUrl(url.href);
         };
         iframe.contentDocument.addEventListener("click", clickHandler);
         iframe.contentDocument.addEventListener("auxclick", clickHandler);
@@ -203,7 +226,7 @@ export function EmailBodyView({
               <iframe
                 ref={iframeRef}
                 srcDoc={`${wrappedHtml}${MAHO_SINK_MARKER}`}
-                title="Email body"
+                title={t("email.bodyFrameTitle")}
                 className="w-full border-0"
                 sandbox="allow-same-origin"
                 style={{ height: `${iframeHeight}px`, borderRadius: "8px" }}
@@ -237,7 +260,7 @@ export function EmailBodyView({
               <iframe
                 ref={iframeRef}
                 srcDoc={`${wrappedHtml}${MAHO_SINK_MARKER}`}
-                title="Email body"
+                title={t("email.bodyFrameTitle")}
                 className="w-full border-0"
                 sandbox="allow-same-origin"
                 style={{ height: `${iframeHeight}px`, borderRadius: "8px" }}
@@ -300,9 +323,21 @@ export function EmailBodyView({
                           att.part_id,
                           att.filename ?? "attachment",
                         );
-                        await api.openAttachment(capabilityToken);
+                        try {
+                          await api.openAttachment(capabilityToken);
+                        } catch (openError) {
+                          // The opener refuses code-launching types (MAIL_ATTACHMENT_BLOCKED);
+                          // offer saving the file to Downloads instead.
+                          if (mailErrorCode(openError) !== MAIL_ERROR_CODES.attachmentBlocked) throw openError;
+                          const save = await confirm({
+                            title: t("email.attachmentBlockedTitle"),
+                            message: t("email.attachmentBlockedMessage", { filename }),
+                            confirmLabel: t("email.saveInstead"),
+                          });
+                          if (save) await api.saveAttachment(capabilityToken);
+                        }
                       } catch (err) {
-                        toast("error", err instanceof Error ? err.message : "Failed to open attachment");
+                        toast("error", mailErrorMessage(err, t("email.openAttachmentFailed")));
                       }
                     }}
                     className="flex h-9 pointer-coarse:h-11 flex-1 items-center justify-center gap-1.5 text-xs text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring border-r border-border"

@@ -111,6 +111,13 @@ export function ContextMenu({
     e.preventDefault();
     const row = (e.target as HTMLElement).closest<HTMLElement>('[role="row"]');
     returnFocusRef.current = row ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+    // The menu key / Shift+F10 fire a contextmenu with no pointer (0,0): open beside the row.
+    if (e.clientX === 0 && e.clientY === 0) {
+      const anchor = row ?? (e.currentTarget as HTMLElement);
+      const rect = anchor.getBoundingClientRect();
+      setPosition({ x: rect.left + Math.min(48, rect.width / 2), y: rect.top + Math.min(rect.height, 32) });
+      return;
+    }
     setPosition({ x: e.clientX, y: e.clientY });
   }, []);
 

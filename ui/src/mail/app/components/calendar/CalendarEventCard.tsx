@@ -4,6 +4,7 @@ import { Button } from "../ui/Button";
 import { Badge } from "../ui/Badge";
 import type { CalendarEvent } from "../../types";
 import { parseAllDayDate } from "../../utils/calendarDate";
+import { mailIntlLocale } from "../ui/utils";
 
 interface CalendarEventCardProps {
   event: CalendarEvent;
@@ -15,19 +16,19 @@ interface CalendarEventCardProps {
 function formatEventTime(event: CalendarEvent): string {
   const start = parseAllDayDate(event.dtstart);
   if (event.all_day) {
-    return start.toLocaleDateString();
+    return start.toLocaleDateString(mailIntlLocale());
   }
-  const startStr = start.toLocaleDateString(undefined, {
+  const startStr = start.toLocaleDateString(mailIntlLocale(), {
     weekday: "short",
     month: "short",
     day: "numeric",
-  }) + " " + start.toLocaleTimeString(undefined, {
+  }) + " " + start.toLocaleTimeString(mailIntlLocale(), {
     hour: "2-digit",
     minute: "2-digit",
   });
   if (event.dtend) {
     const end = new Date(event.dtend);
-    const endStr = end.toLocaleTimeString(undefined, {
+    const endStr = end.toLocaleTimeString(mailIntlLocale(), {
       hour: "2-digit",
       minute: "2-digit",
     });

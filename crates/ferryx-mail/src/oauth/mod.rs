@@ -320,13 +320,41 @@ pub fn start_oauth_with_options(
     })
 }
 
-struct OAuthCompletion<'a> {
-    conn: &'a mut Connection,
+/// Where the completion gets its database connection for the final write.
+///
+/// The token exchange and userinfo fetch are network round trips (up to 30 s each); the
+/// shared connection must not be held across them, or every other mail call stalls. A
+/// [`PoolConn`] takes the connection only for the persisting step.
+trait ConnSource {
+    fn with_conn<T>(&mut self, work: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T>;
+}
+
+impl ConnSource for &mut Connection {
+    fn with_conn<T>(&mut self, work: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+        work(&mut **self)
+    }
+}
+
+/// Takes the shared connection from the pool only when the account is written.
+pub(crate) struct PoolConn<'a>(pub(crate) &'a ferryx_mail_core::db::SqlitePool);
+
+impl ConnSource for PoolConn<'_> {
+    fn with_conn<T>(&mut self, work: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+        let mut conn = self
+            .0
+            .get()
+            .map_err(|e| MailFfiError::Pool(e.to_string()))?;
+        work(&mut conn)
+    }
+}
+
+struct OAuthCompletion<'a, C: ConnSource> {
+    conn: C,
     credential_key: &'a [u8; 32],
     transport: &'a dyn OAuthTransport,
 }
 
-impl OAuthCompletion<'_> {
+impl<C: ConnSource> OAuthCompletion<'_, C> {
     #[cfg(test)]
     fn complete(&mut self, state_token: &str, code: &str) -> Result<AccountResponse> {
         self.complete_with_options(state_token, code, CompleteOAuthOptions::default())
@@ -400,14 +428,18 @@ impl OAuthCompletion<'_> {
             oauth2_refresh_token: token.refresh_token,
             oauth2_expires_at: token.expires_at,
         };
-        completion.commit(|| match entry.reauthorize_account_id {
-            Some(account_id) => account::replace_oauth_credentials(
-                self.conn,
-                self.credential_key,
-                &account_id,
-                request,
-            ),
-            None => account::create_account(self.conn, self.credential_key, request),
+        let credential_key = self.credential_key;
+        let conn = &mut self.conn;
+        completion.commit(|| {
+            conn.with_conn(|conn| match entry.reauthorize_account_id {
+                Some(account_id) => account::replace_oauth_credentials(
+                    conn,
+                    credential_key,
+                    &account_id,
+                    request,
+                ),
+                None => account::create_account(conn, credential_key, request),
+            })
         })
     }
 }
@@ -439,6 +471,24 @@ pub fn complete_oauth_with_options(
 ) -> Result<AccountResponse> {
     OAuthCompletion {
         conn,
+        credential_key,
+        transport: &ReqwestTransport,
+    }
+    .complete_with_options(state_token, code, options)
+}
+
+/// [`complete_oauth_with_options`] for callers holding the pool rather than a connection: the
+/// network exchange runs with no connection held, which is taken only to store the account.
+/// Blocking; call it from a blocking thread.
+pub(crate) fn complete_oauth_from_pool(
+    pool: &ferryx_mail_core::db::SqlitePool,
+    credential_key: &[u8; 32],
+    state_token: &str,
+    code: &str,
+    options: CompleteOAuthOptions,
+) -> Result<AccountResponse> {
+    OAuthCompletion {
+        conn: PoolConn(pool),
         credential_key,
         transport: &ReqwestTransport,
     }

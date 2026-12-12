@@ -1,7 +1,9 @@
 import * as React from "react";
 import * as DialogPrimitive from "@radix-ui/react-dialog";
+import { useTranslation } from "react-i18next";
 import { X } from "../icons/lucide";
 import { cn } from "../../app/lib/utils";
+import { useMailPortalContainer } from "../../app/pane_scope";
 
 const Dialog = DialogPrimitive.Root;
 const DialogTrigger = DialogPrimitive.Trigger;
@@ -27,7 +29,10 @@ const DialogContent = React.forwardRef<
   React.ElementRef<typeof DialogPrimitive.Content>,
   React.ComponentPropsWithoutRef<typeof DialogPrimitive.Content>
 >(({ className, children, ...props }, ref) => {
-  const container = document.getElementById("app") || undefined;
+  const { t } = useTranslation();
+  // Inside a mail pane the dialog covers that pane only (see app/pane_scope.ts).
+  const paneContainer = useMailPortalContainer();
+  const container = paneContainer ?? document.getElementById("app") ?? undefined;
   return (
     <DialogPrimitive.Portal container={container}>
       <DialogOverlay />
@@ -42,7 +47,7 @@ const DialogContent = React.forwardRef<
         {children}
         <DialogPrimitive.Close className="absolute right-4 top-4 rounded-sm opacity-70 ring-offset-background transition-opacity hover:opacity-100 focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2 disabled:pointer-events-none data-[state=open]:bg-accent data-[state=open]:text-muted-foreground">
           <X className="h-4 w-4" />
-          <span className="sr-only">Close</span>
+          <span className="sr-only">{t("common.close")}</span>
         </DialogPrimitive.Close>
       </DialogPrimitive.Content>
     </DialogPrimitive.Portal>

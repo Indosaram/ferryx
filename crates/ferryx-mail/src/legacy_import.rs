@@ -101,7 +101,14 @@ fn rewrite(
     // Secrets of no account (Maho's AI provider keys) do not come over.
     tx.execute("DELETE FROM encrypted_credentials", [])?;
     for (account_id, credential_type, ciphertext, nonce) in &secrets {
-        let plaintext = crate::credentials::decrypt(legacy_key, ciphertext, nonce)?;
+        // Maho rows carry no associated data; a row bound to its account (B14) reads too.
+        let (plaintext, _) = crate::credentials::decrypt_stored(
+            legacy_key,
+            account_id,
+            credential_type,
+            ciphertext,
+            nonce,
+        )?;
         crate::credentials::store_encrypted_credential(
             &tx,
             credential_key,

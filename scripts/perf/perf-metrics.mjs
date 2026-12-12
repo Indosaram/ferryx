@@ -244,8 +244,10 @@ export function descendantsOf(rows, roots) {
 /**
  * One `Get-Counter` sample (CounterSamples as `[{ Path, InstanceName, CookedValue }]`) holding both
  * `\Thread(<name>*)\Context Switches/sec` and `\Thread(<name>*)\ID Process`. Thread instances are
- * named `<process>/<thread index>` and several processes can share a name (the daemon and the GUI
- * are both `ferryx`), so the rate is summed only over instances whose ID Process is `pid`.
+ * `<process>/<thread index>[#n]` and several processes can share a name (the daemon and the GUI
+ * are both `ferryx`), so the rate is summed only over instances whose ID Process is `pid`. The
+ * instance is read from the Path: InstanceName is only the thread index (captured on maho-win, both
+ * `thread(bun/0)` and `thread(bun/0#1)` report InstanceName "0"), so keying on it mixes processes.
  */
 export function sumThreadContextSwitches(samples, pid) {
   const list = Array.isArray(samples) ? samples : samples ? [samples] : [];
@@ -253,7 +255,10 @@ export function sumThreadContextSwitches(samples, pid) {
   const rate = new Map();
   for (const sample of list) {
     const path = String(sample?.Path ?? '').toLowerCase();
-    const instance = String(sample?.InstanceName ?? '');
+    const open = path.indexOf('\\thread(');
+    const close = path.lastIndexOf(')\\');
+    if (open === -1 || close <= open) continue;
+    const instance = path.slice(open + '\\thread('.length, close);
     if (path.endsWith('\\id process')) owner.set(instance, sample.CookedValue);
     else if (path.endsWith('\\context switches/sec')) rate.set(instance, sample.CookedValue);
   }

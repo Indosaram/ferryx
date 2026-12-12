@@ -1,5 +1,5 @@
 import { useMemo, useState, useSyncExternalStore } from "react";
-import { LayoutGrid, Monitor, PanelRight, PlugZap, ScreenShare, Search, X } from "lucide-react";
+import { LayoutGrid, Maximize2, Monitor, PanelRight, PlugZap, ScreenShare, Search, X } from "lucide-react";
 
 import { cn } from "../../lib/cn";
 import {
@@ -471,6 +471,19 @@ export function GlobalRemoteDesktopCanvas({
                   <PanelRight aria-hidden="true" className="size-3" />
                 </button>
               ) : null}
+              <button
+                type="button"
+                aria-label={`Open ${name} in fullscreen`}
+                title={`Open ${name} in fullscreen`}
+                data-testid={`rd-tab-fullscreen-${session.hostId}`}
+                onClick={() => {
+                  remoteDesktopStore.requestFullscreen(session.hostId);
+                  onSelectHost(session.hostId);
+                }}
+                className="inline-flex size-6 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-background/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              >
+                <Maximize2 aria-hidden="true" className="size-3" />
+              </button>
               <button
                 type="button"
                 aria-label={`Disconnect ${name}`}

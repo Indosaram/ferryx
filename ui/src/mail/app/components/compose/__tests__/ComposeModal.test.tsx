@@ -586,7 +586,7 @@ describe("ComposeModal", () => {
       const btn = await screen.findByRole("button", { name: /^Fullscreen$/i });
 
       const panelBefore = btn.closest("[role=dialog]")?.firstElementChild as HTMLElement | null;
-      expect(panelBefore?.className).toMatch(/h-\[90vh\]/);
+      expect(panelBefore?.className).toMatch(/h-\[90cqh\]/);
       expect(panelBefore?.className).toMatch(/max-w-4xl/);
 
       fireEvent.click(btn);
@@ -601,7 +601,7 @@ describe("ComposeModal", () => {
       fireEvent.click(exitBtn);
       const restoredBtn = await screen.findByRole("button", { name: /^Fullscreen$/i });
       const panelRestored = restoredBtn.closest("[role=dialog]")?.firstElementChild as HTMLElement | null;
-      expect(panelRestored?.className).toMatch(/h-\[90vh\]/);
+      expect(panelRestored?.className).toMatch(/h-\[90cqh\]/);
       expect(panelRestored?.className).toMatch(/max-w-4xl/);
     });
   });

@@ -24,16 +24,18 @@ function loadBody(html: string, onEmailAddressClick = vi.fn()) {
 
 afterEach(() => vi.restoreAllMocks());
 
+// The body is sanitized (F0) with SANITIZE_DOM, which drops ids that clobber document/form
+// properties (`target`, `action`, ...), so the fixtures use an id no DOM property shadows.
 describe("EmailBodyView link navigation", () => {
   it.each([
-    ['<a href="https://example.test/path"><span id="target">Visit</span></a>', "click"],
-    ['<a href="https://example.test/path"><span id="target">Visit</span></a>', "auxclick"],
-    ['<svg><a href="https://example.test/path"><text id="target">Visit</text></a></svg>', "click"],
-    ['<svg><a xlink:href="https://example.test/path"><text id="target">Visit</text></a></svg>', "click"],
+    ['<a href="https://example.test/path"><span id="link-under-test">Visit</span></a>', "click"],
+    ['<a href="https://example.test/path"><span id="link-under-test">Visit</span></a>', "auxclick"],
+    ['<svg><a href="https://example.test/path"><text id="link-under-test">Visit</text></a></svg>', "click"],
+    ['<svg><a xlink:href="https://example.test/path"><text id="link-under-test">Visit</text></a></svg>', "click"],
   ])("opens external link outside the body frame: %s (%s)", (html, eventType) => {
     const open = vi.spyOn(window, "open").mockReturnValue(null);
     const doc = loadBody(html);
-    const target = doc.getElementById("target");
+    const target = doc.getElementById("link-under-test");
     if (!target) throw new Error("Link target is missing");
     const event = new MouseEvent(eventType, {
       bubbles: true, cancelable: true, button: eventType === "auxclick" ? 1 : 0,
@@ -50,8 +52,8 @@ describe("EmailBodyView link navigation", () => {
   it.each(["javascript:alert(1)", "file:///tmp/message", "chrome://settings/"])(
     "blocks a privileged or executable destination: %s", (href) => {
       const open = vi.spyOn(window, "open").mockReturnValue(null);
-      const doc = loadBody('<a id="target">Visit</a>');
-      const target = doc.getElementById("target");
+      const doc = loadBody('<a id="link-under-test">Visit</a>');
+      const target = doc.getElementById("link-under-test");
       if (!target) throw new Error("Link target is missing");
       target.setAttribute("href", href);
       const event = new MouseEvent("click", { bubbles: true, cancelable: true });

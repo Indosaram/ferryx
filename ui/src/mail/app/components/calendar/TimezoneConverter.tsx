@@ -1,7 +1,9 @@
 import { useMemo, useState, useEffect, useRef } from "react";
 import { X, Plus, Clock } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import * as api from "../../api";
 import { Command, CommandInput, CommandList, CommandEmpty, CommandGroup, CommandItem } from "../ui/command";
+import { mailIntlLocale } from "../ui/utils";
 
 interface TimezoneConverterProps {
   dtstart: string;
@@ -62,7 +64,7 @@ function getZoneOffsetMs(utcMs: number, timeZone: string): number {
 }
 
 function formatInZone(date: Date, timeZone: string): string {
-  return new Intl.DateTimeFormat(undefined, {
+  return new Intl.DateTimeFormat(mailIntlLocale(), {
     timeZone,
     weekday: "short",
     month: "short",
@@ -74,6 +76,7 @@ function formatInZone(date: Date, timeZone: string): string {
 }
 
 export function TimezoneConverter({ dtstart, dtend, sourceTimeZone }: TimezoneConverterProps) {
+  const { t } = useTranslation();
   const [expanded, setExpanded] = useState(false);
   const [zones, setZones] = useState<string[]>([]);
   const [picking, setPicking] = useState(false);
@@ -155,7 +158,7 @@ export function TimezoneConverter({ dtstart, dtend, sourceTimeZone }: TimezoneCo
         className="flex items-center gap-1.5 self-start text-xs text-muted-foreground hover:text-foreground transition-colors"
       >
         <Clock size={12} />
-        See in other zones
+        {t("calendar.timezones.open")}
       </button>
     );
   }
@@ -163,19 +166,19 @@ export function TimezoneConverter({ dtstart, dtend, sourceTimeZone }: TimezoneCo
   return (
     <div className="rounded-md border border-border/60 bg-muted/30 p-3 space-y-2">
       <div className="flex items-center justify-between">
-        <span className="text-xs font-medium text-foreground">Preview in other zones</span>
+        <span className="text-xs font-medium text-foreground">{t("calendar.timezones.title")}</span>
         <button
           type="button"
           onClick={() => setExpanded(false)}
           className="text-xs text-muted-foreground hover:text-foreground"
         >
-          Hide
+          {t("calendar.timezones.hide")}
         </button>
       </div>
 
       {zones.length === 0 && (
         <p className="text-xs text-muted-foreground">
-          Add up to 3 additional time zones to preview the event time.
+          {t("calendar.timezones.empty")}
         </p>
       )}
 
@@ -187,14 +190,14 @@ export function TimezoneConverter({ dtstart, dtend, sourceTimeZone }: TimezoneCo
               <p className="text-[11px] text-muted-foreground">
                 {formatInZone(startDate, z)}
                 {` – ${formatInZone(endDate, z)}`}
-                {!dtend && <span className="opacity-75 italic ml-1">(1h default)</span>}
+                {!dtend && <span className="opacity-75 italic ml-1">{t("calendar.timezones.defaultDuration")}</span>}
               </p>
             </div>
             <button
               type="button"
               onClick={() => removeZone(z)}
               className="text-muted-foreground hover:text-destructive"
-              aria-label={`Remove ${z}`}
+              aria-label={t("calendar.timezones.remove", { zone: z })}
             >
               <X size={12} />
             </button>
@@ -208,13 +211,13 @@ export function TimezoneConverter({ dtstart, dtend, sourceTimeZone }: TimezoneCo
             <div className="border border-border rounded bg-background shadow-sm z-50">
               <Command className="p-0">
                 <CommandInput
-                  placeholder="Search time zones..."
+                  placeholder={t("calendar.timezones.searchPlaceholder")}
                   value={searchTerm}
                   onValueChange={setSearchTerm}
                   className="h-8 py-1.5 text-xs focus:outline-none focus:ring-0 border-0"
                 />
                 <CommandList className="max-h-32">
-                  <CommandEmpty className="text-[10px] py-2 text-muted-foreground text-center">No matching time zones</CommandEmpty>
+                  <CommandEmpty className="text-[10px] py-2 text-muted-foreground text-center">{t("calendar.timezones.noMatch")}</CommandEmpty>
                   <CommandGroup>
                     {filteredZones.map((z: string) => (
                       <CommandItem
@@ -236,7 +239,7 @@ export function TimezoneConverter({ dtstart, dtend, sourceTimeZone }: TimezoneCo
               onClick={() => setPicking(true)}
               className="flex items-center gap-1 text-xs text-primary hover:underline"
             >
-              <Plus size={12} /> Add zone
+              <Plus size={12} /> {t("calendar.timezones.add")}
             </button>
           )}
         </div>

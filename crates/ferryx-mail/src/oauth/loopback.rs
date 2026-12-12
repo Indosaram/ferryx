@@ -25,16 +25,22 @@ use std::time::Duration;
 
 use crate::error::{MailFfiError, Result};
 use crate::oauth::{
-    complete_oauth, start_oauth_with_options, StartOAuthOptions, StartOAuthResponse,
+    complete_oauth_from_pool, start_oauth_with_options, CompleteOAuthOptions, StartOAuthOptions,
+    StartOAuthResponse,
 };
 use crate::state;
 
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const CONNECTION_READ_TIMEOUT: Duration = Duration::from_secs(5);
-#[cfg(target_os = "linux")]
-const LOOPBACK_LISTENER_FD_ENV: &str = "MAHO_MAIL_OAUTH_LOOPBACK_FD";
+/// A pre-bound loopback listener descriptor handed down by a sandboxing parent (Linux only).
+/// Ferryx itself never sets it; without it every sign-in binds its own `127.0.0.1:0`.
+#[cfg(any(target_os = "linux", test))]
+const LOOPBACK_LISTENER_FD_ENV: &str = "FERRYX_MAIL_OAUTH_LOOPBACK_FD";
+/// The pre-rename name of [`LOOPBACK_LISTENER_FD_ENV`], still honoured.
+#[cfg(any(target_os = "linux", test))]
+const LEGACY_LOOPBACK_LISTENER_FD_ENV: &str = "MAHO_MAIL_OAUTH_LOOPBACK_FD";
 
-const SUCCESS_RESPONSE: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<html><head><meta charset=\"utf-8\"></head><body><h2>Signed in</h2><p>Returning to Maho\u{2026}</p><script>window.close()</script></body></html>";
+const SUCCESS_RESPONSE: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<html><head><meta charset=\"utf-8\"></head><body><h2>Signed in</h2><p>Returning to Ferryx\u{2026}</p><script>window.close()</script></body></html>";
 
 /// Bind an ephemeral loopback listener, mint the PKCE authorization URL bound to
 /// `http://127.0.0.1:{port}`, and spawn the background thread that catches the
@@ -52,7 +58,7 @@ pub fn sign_in_with_oauth_loopback_with_options(
     let expected_state = started.state.clone();
     let provider_owned = provider.to_string();
     let spawned = std::thread::Builder::new()
-        .name("maho-mail-oauth".to_string())
+        .name("ferryx-mail-oauth".to_string())
         .spawn(move || run_callback_listener(listener, provider_owned, expected_state));
 
     if let Err(e) = spawned {
@@ -68,11 +74,25 @@ pub fn sign_in_with_oauth_loopback_with_options(
 #[cfg(target_os = "linux")]
 static LOOPBACK_LISTENER: OnceLock<TcpListener> = OnceLock::new();
 
-#[cfg(target_os = "linux")]
-type LoopbackListenerHandle = &'static TcpListener;
+/// The listener one sign-in waits on: its own ephemeral `127.0.0.1:0` socket on every OS, or
+/// on Linux the process-wide inherited one, shared by concurrent sign-ins.
+pub(crate) enum LoopbackListenerHandle {
+    Owned(TcpListener),
+    #[cfg(target_os = "linux")]
+    Shared(&'static TcpListener),
+}
 
-#[cfg(not(target_os = "linux"))]
-type LoopbackListenerHandle = TcpListener;
+impl std::ops::Deref for LoopbackListenerHandle {
+    type Target = TcpListener;
+
+    fn deref(&self) -> &TcpListener {
+        match self {
+            Self::Owned(listener) => listener,
+            #[cfg(target_os = "linux")]
+            Self::Shared(listener) => listener,
+        }
+    }
+}
 
 fn prepare_loopback_oauth(
     provider: &str,
@@ -90,39 +110,63 @@ fn prepare_loopback_oauth(
     Ok((listener, started))
 }
 
-#[cfg(target_os = "linux")]
 fn oauth_loopback_listener() -> Result<LoopbackListenerHandle> {
+    #[cfg(target_os = "linux")]
+    if let Some(listener) = inherited_loopback_listener() {
+        return Ok(LoopbackListenerHandle::Shared(listener));
+    }
+    TcpListener::bind("127.0.0.1:0")
+        .map(LoopbackListenerHandle::Owned)
+        .map_err(|e| MailFfiError::OAuth(format!("loopback bind failed: {e}")))
+}
+
+/// The descriptor named by the environment, the new name first. `None` when neither is set;
+/// an unparsable value is reported and ignored.
+#[cfg(any(target_os = "linux", test))]
+fn loopback_fd_from_env(var: impl Fn(&str) -> Option<String>) -> Option<i32> {
+    for name in [LOOPBACK_LISTENER_FD_ENV, LEGACY_LOOPBACK_LISTENER_FD_ENV] {
+        if let Some(value) = var(name) {
+            match value.trim().parse::<i32>() {
+                Ok(fd) if fd >= 0 => return Some(fd),
+                _ => log::warn!("[mail-ffi] {name}={value:?} is not a descriptor; ignoring it"),
+            }
+        }
+    }
+    None
+}
+
+/// The listener a sandboxing parent pre-bound for this process, if any and if usable.
+#[cfg(target_os = "linux")]
+fn inherited_loopback_listener() -> Option<&'static TcpListener> {
     if let Some(listener) = LOOPBACK_LISTENER.get() {
-        return Ok(listener);
+        return Some(listener);
     }
     static INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = INIT_LOCK.lock().unwrap();
+    let _guard = INIT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(listener) = LOOPBACK_LISTENER.get() {
-        return Ok(listener);
+        return Some(listener);
     }
-    let raw_fd = std::env::var(LOOPBACK_LISTENER_FD_ENV)
-        .map_err(|_| MailFfiError::OAuth("sandboxed loopback listener is unavailable".to_string()))?
-        .parse::<i32>()
-        .map_err(|_| {
-            MailFfiError::OAuth("sandboxed loopback listener fd is invalid".to_string())
-        })?;
-    // SAFETY: the browser helper creates and retains this descriptor for the
-    // process lifetime before entering seccomp. FromRawFd consumes raw_fd into
-    // the process-global OnceLock which lives for the process lifetime and is
-    // never dropped, retaining the original descriptor number required by seccomp.
+    let raw_fd = loopback_fd_from_env(|name| std::env::var(name).ok())?;
+    // SAFETY: the parent creates this descriptor and keeps it open for the process lifetime.
+    // It is checked to be a loopback TCP listener below; if it is not, it is forgotten (never
+    // closed) so a descriptor this process does not own is left untouched.
     let listener = unsafe { TcpListener::from_raw_fd(raw_fd) };
+    match listener.local_addr() {
+        Ok(addr) if addr.is_ipv4() && addr.ip().is_loopback() => {}
+        other => {
+            log::warn!(
+                "[mail-ffi] inherited OAuth loopback descriptor {raw_fd} is unusable ({other:?}); binding 127.0.0.1:0 instead"
+            );
+            std::mem::forget(listener);
+            return None;
+        }
+    }
     if let Err(listener) = LOOPBACK_LISTENER.set(listener) {
         std::mem::forget(listener);
     }
-    LOOPBACK_LISTENER.get().ok_or_else(|| {
-        MailFfiError::OAuth("failed to retrieve process-global loopback listener".to_string())
-    })
-}
-
-#[cfg(not(target_os = "linux"))]
-fn oauth_loopback_listener() -> Result<LoopbackListenerHandle> {
-    TcpListener::bind("127.0.0.1:0")
-        .map_err(|e| MailFfiError::OAuth(format!("loopback bind failed: {e}")))
+    LOOPBACK_LISTENER.get()
 }
 
 fn run_callback_listener(
@@ -130,10 +174,11 @@ fn run_callback_listener(
     provider: String,
     expected_state: String,
 ) {
-    // `LoopbackListenerHandle` is `&TcpListener` on Linux but an owned
-    // `TcpListener` elsewhere, so the borrow is only redundant on Linux.
-    #[cfg_attr(target_os = "linux", allow(clippy::needless_borrow))]
-    let result = accept_and_complete(&listener, &expected_state);
+    let result = match &listener {
+        LoopbackListenerHandle::Owned(listener) => accept_and_complete_owned(listener, &expected_state),
+        #[cfg(target_os = "linux")]
+        LoopbackListenerHandle::Shared(listener) => accept_and_complete(listener, &expected_state),
+    };
     state::cancellation_store().remove(&expected_state);
     state::pending_pkce().take(&expected_state);
     match result {
@@ -272,8 +317,14 @@ fn accept_and_complete(listener: &TcpListener, expected_state: &str) -> Result<S
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+/// Off Linux the tests' accept loop is the owned one.
+#[cfg(all(not(target_os = "linux"), test))]
 fn accept_and_complete(listener: &TcpListener, expected_state: &str) -> Result<String> {
+    accept_and_complete_owned(listener, expected_state)
+}
+
+/// Accept loop for a listener this sign-in owns alone: every other connection is refused.
+fn accept_and_complete_owned(listener: &TcpListener, expected_state: &str) -> Result<String> {
     listener
         .set_nonblocking(true)
         .map_err(|e| MailFfiError::OAuth(format!("set_nonblocking failed: {e}")))?;
@@ -348,12 +399,15 @@ fn finish_oauth_request(
     }
 
     let ctx = state::ctx()?;
-    let mut conn = ctx
-        .pool
-        .get()
-        .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-
-    match complete_oauth(&mut conn, &ctx.credential_key, callback_state, &code) {
+    // The token exchange is a network round trip: the shared connection is taken only to
+    // store the account, never held across the exchange.
+    match complete_oauth_from_pool(
+        &ctx.pool,
+        &ctx.credential_key,
+        callback_state,
+        &code,
+        CompleteOAuthOptions::default(),
+    ) {
         Ok(account) => {
             write_success_response(&mut stream);
             Ok(account.email)

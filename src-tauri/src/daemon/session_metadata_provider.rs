@@ -505,6 +505,7 @@ mod tests {
             files: None,
             last_action: None,
             degraded_policy_reason: None,
+            model: None,
         };
         let stripped = super::strip_path_for_legacy_peer(report);
         let provider = stripped.provider_session.expect("the provider survives");
@@ -530,6 +531,7 @@ mod tests {
             files: None,
             last_action: None,
             degraded_policy_reason: None,
+            model: None,
         };
         assert!(super::strip_path_for_legacy_peer(report)
             .provider_session
@@ -575,6 +577,7 @@ mod tests {
             files,
             last_action,
             degraded_policy_reason,
+            model: None,
         }
     }
 

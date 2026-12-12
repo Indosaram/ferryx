@@ -16,6 +16,7 @@ import {
   normalizeAgentProviderSession,
   normalizeSessionId,
   PROVIDER_SESSION_ID_MAX_LENGTH,
+  reconcileResumeAgentType,
   RESUMABLE_TUI_AGENTS,
   verifiedContinuationModes,
   type AgentSessionRef,
@@ -627,6 +628,39 @@ describe("agentResume adapter module", () => {
       expect(isIdentityCorrection("maho", "maho", mhc)).toBe(false);
       expect(isIdentityCorrection(null, "maho", mhc)).toBe(false);
       expect(isIdentityCorrection("omo", null, mhc)).toBe(false);
+    });
+  });
+
+  describe("reconcileResumeAgentType", () => {
+    it("reconciles stale claude agent to omo/mhc when transcript lives under .omo/agent/sessions", () => {
+      const ref: AgentProviderSession = {
+        key: "session_id",
+        id: "01a25e60-4761-78c3-98b7-35d60cfd41af",
+        launcher: "mhc",
+        transcriptPath: "/Users/indo/.omo/agent/sessions/--repo--/2026-12-10_01a25e60.jsonl",
+      };
+      expect(reconcileResumeAgentType("claude", ref)).toBe("omo");
+      expect(getAgentResumeArgv("claude", ref)).toEqual(["mhc", "--session", "01a25e60-4761-78c3-98b7-35d60cfd41af"]);
+    });
+
+    it("reconciles stale maho agent without mhc launcher to claude when transcript lives under .claude/projects", () => {
+      const ref: AgentProviderSession = {
+        key: "session_id",
+        id: "1002c025-78e7-4873-9106-bc75c65196de",
+        transcriptPath: "/Users/indo/.claude/projects/-repo/1002c025-78e7-4873-9106-bc75c65196de.jsonl",
+      };
+      expect(reconcileResumeAgentType("maho", ref)).toBe("claude");
+      expect(getAgentResumeArgv("maho", ref)).toEqual(["claude", "--resume", "1002c025-78e7-4873-9106-bc75c65196de"]);
+    });
+
+    it("still refuses claude + mhc launcher when transcript provenance is absent or points to .claude/projects", () => {
+      expect(getAgentResumeArgv("claude", { key: "session_id", id: "conv-1", launcher: "mhc" })).toBeNull();
+      expect(getAgentResumeArgv("claude", {
+        key: "session_id",
+        id: "conv-1",
+        launcher: "mhc",
+        transcriptPath: "/Users/indo/.claude/projects/-repo/conv-1.jsonl",
+      })).toBeNull();
     });
   });
 });

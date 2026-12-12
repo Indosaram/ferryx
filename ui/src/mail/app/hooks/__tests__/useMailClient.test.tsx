@@ -1,6 +1,7 @@
 import { renderHook, waitFor, act } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { useMailClient } from "../useMailClient";
+import { MailCallError } from "../../mail_errors";
 
 vi.mock("../../api", () => ({
   listAccounts: vi.fn(),
@@ -387,7 +388,11 @@ describe("useMailClient", () => {
   it("exposes an authentication recovery state instead of only reporting a toast", async () => {
     vi.mocked(api.listAccounts).mockResolvedValue([]);
     vi.mocked(api.getEmail).mockRejectedValue(
-      new Error("core error: Auth error: [AUTHENTICATIONFAILED] Invalid credentials"),
+      new MailCallError({
+        code: "MAIL_AUTH_REQUIRED",
+        message: "core error: Auth error: [AUTHENTICATIONFAILED] Invalid credentials",
+        details: {},
+      }),
     );
     const onError = vi.fn();
 

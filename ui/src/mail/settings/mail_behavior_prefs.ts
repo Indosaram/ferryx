@@ -19,6 +19,8 @@ export interface BehaviorPrefs {
   sync_interval: number;
   email_body_font_family: string;
   email_body_font_size: number;
+  /** 'en' or 'ko' is an explicit mail language; 'system' (or absent) follows the app language. */
+  language: string;
 }
 
 export const DEFAULT_BEHAVIOR_PREFS: BehaviorPrefs = {
@@ -38,13 +40,14 @@ export const DEFAULT_BEHAVIOR_PREFS: BehaviorPrefs = {
   sync_interval: 15,
   email_body_font_family: 'system-ui',
   email_body_font_size: 14,
+  language: 'system',
 };
 
 export const SYNC_INTERVAL_OPTIONS = [
-  {value: 5, label: 'Every 5 minutes'},
-  {value: 15, label: 'Every 15 minutes'},
-  {value: 30, label: 'Every 30 minutes'},
-  {value: 60, label: 'Hourly'},
+  {value: 5, label: 'Every 5 minutes', labelKey: 'mailSettings.syncInterval.every5'},
+  {value: 15, label: 'Every 15 minutes', labelKey: 'mailSettings.syncInterval.every15'},
+  {value: 30, label: 'Every 30 minutes', labelKey: 'mailSettings.syncInterval.every30'},
+  {value: 60, label: 'Hourly', labelKey: 'mailSettings.syncInterval.hourly'},
 ] as const;
 
 export type BehaviorSnapshot = BehaviorPrefs;
@@ -94,6 +97,7 @@ export function parseBehaviorPrefs(raw: string): BehaviorPrefs | null {
           typeof record.email_body_font_family === 'string' ?
           record.email_body_font_family : DEFAULT_BEHAVIOR_PREFS.email_body_font_family,
       email_body_font_size: Number(record.email_body_font_size ?? DEFAULT_BEHAVIOR_PREFS.email_body_font_size),
+      language: record.language === 'en' || record.language === 'ko' ? record.language : 'system',
     };
   } catch (error) {
     if (error instanceof SyntaxError) return null;

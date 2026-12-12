@@ -2244,6 +2244,18 @@ async fn an_uncommitted_cron_fix_completes_its_goal(remote: bool) {
     assert_eq!(lane_cwd, cwd.to_string_lossy(), "the worker runs in the live checkout");
 
     std::fs::write(cwd.join("run.sh"), "exit 0\n").unwrap();
+    // The worker files its typed final report, then its run settles.
+    let reporter = crate::lanes::evidence::Reporter { host_id: LOCAL_HOST_ID.into(), session_id: "pane-cron".into() };
+    let report = crate::lanes::evidence::ReportInput {
+        lane_key: &lane_key,
+        kind: crate::lanes::evidence::ReportKind::Finished,
+        text: "Result: run.sh exits 0\nChanges: jobs/run.sh\nChecks run: sh run.sh (exit 0)\nChecks not run: none\nHandoff: the fix stays uncommitted in the live checkout",
+        files: &[],
+        receipts: &[],
+    };
+    crate::lanes::evidence::report(&pool, &reporter, &crate::lanes::evidence::GitRemote, &report, chrono::Utc::now().timestamp_millis())
+        .await
+        .unwrap();
     let settled = crate::supervisor::receipts::record_pty_settle(&pool, LOCAL_HOST_ID, "pane-cron", RecordingControl::EPOCH, 1_000)
         .await
         .unwrap();
@@ -2273,6 +2285,18 @@ async fn an_uncommitted_cron_fix_completes_its_goal(remote: bool) {
         .await
         .unwrap();
     assert_eq!(tick.delivered.len(), 1, "{tick:?}");
+    // The converged grading is a done claim; its window closes on the job's verified run.
+    assert_eq!(the_goal(&pool).await.2, "verifying");
+    let after = chrono::Utc::now()
+        + chrono::Duration::seconds(crate::lanes::settle::OBJECTION_WINDOW_SECS + 1);
+    let settled = crate::lanes::settle::settle_claim(
+        &pool,
+        crate::lanes::settle::SettleTarget { key: &lane_key, cwd: &lane_cwd },
+        after,
+    )
+    .await
+    .unwrap();
+    assert!(settled.passed(), "{settled:?}");
     let (_, _, state, detail) = the_goal(&pool).await;
     assert_eq!(state, "completed", "{detail:?}");
     follow_goals(&pool).await.unwrap();

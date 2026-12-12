@@ -169,6 +169,20 @@ describe("isDangerousAttachment", () => {
     });
   });
 
+  describe("formats that launch code or open a URL on double-click", () => {
+    it.each([
+      "launcher.desktop", "help.chm", "addin.xll", "notes.one", "deploy.application",
+      "app.appref-ms", "lib.library-ms", "x.settingcontent-ms", "image.svg", "page.xhtml",
+      "archive.mht", "link.webloc", "link.inetloc", "file.fileloc", "disk.vhdx",
+    ])("flags %s", (filename) => {
+      expect(isDangerousAttachment({ filename })).toBe(true);
+    });
+
+    it("flags an SVG by MIME type alone", () => {
+      expect(isDangerousAttachment({ filename: "logo", mimeType: "image/svg+xml" })).toBe(true);
+    });
+  });
+
   describe("edge cases", () => {
     it("safe when filename and mime are empty", () => {
       expect(isDangerousAttachment({ filename: "" })).toBe(false);

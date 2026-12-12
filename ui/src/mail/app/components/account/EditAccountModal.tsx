@@ -6,6 +6,7 @@ import type { Encryption, CreateAccountRequest, AccountResponse, UpdateAccountRe
 import { Button, Input, Select, Skeleton } from '../ui';
 import type { SelectOption } from '../ui';
 import { useToast } from '../ui/Toast';
+import { MAIL_ERROR_CODES, mailErrorCode, mailErrorMessage } from '../../mail_errors';
 
 const ENCRYPTION_OPTIONS: SelectOption[] = [
   { value: 'Tls', label: 'TLS' },
@@ -183,7 +184,10 @@ export function EditAccountModal({ accountId, isOpen, onClose, onAccountUpdated 
       onAccountUpdated();
       onClose();
     } catch (err) {
-      const message = err instanceof Error ? err.message : t('account.updateFailed');
+      // A changed IMAP/SMTP server must not reuse the stored secret (B14): ask for the password.
+      const message = mailErrorCode(err) === MAIL_ERROR_CODES.credentialsRequired
+        ? t('account.passwordRequiredForServerChange')
+        : mailErrorMessage(err, t('account.updateFailed'));
       setError(message);
       toast('error', message);
     } finally {
@@ -224,7 +228,7 @@ export function EditAccountModal({ accountId, isOpen, onClose, onAccountUpdated 
       <div
         ref={modalRef}
         onClick={(e) => e.stopPropagation()}
-        className="h-full w-full rounded-none bg-background shadow-2xl md:h-auto md:max-h-[90vh] md:max-w-lg md:rounded-xl animate-scale-in"
+        className="h-full w-full rounded-none bg-background shadow-2xl md:h-auto md:max-h-[90cqh] md:max-w-lg md:rounded-xl animate-scale-in"
       >
         <div className="flex items-center justify-between border-b border-border px-6 py-4">
           <h2 id="edit-account-title" className="text-lg font-semibold text-foreground">
@@ -239,7 +243,7 @@ export function EditAccountModal({ accountId, isOpen, onClose, onAccountUpdated 
           </button>
         </div>
 
-        <div className="max-h-[70vh] overflow-y-auto p-6">
+        <div className="max-h-[70cqh] overflow-y-auto p-6">
           {loading ? (
             <div className="space-y-4">
               <Skeleton className="h-9 w-full" />
@@ -321,7 +325,7 @@ export function EditAccountModal({ accountId, isOpen, onClose, onAccountUpdated 
                       label={t('account.encryption')}
                       value={imapEncryption}
                       onChange={(v) => setImapEncryption(v as Encryption)}
-                      options={ENCRYPTION_OPTIONS}
+                      options={ENCRYPTION_OPTIONS.map((option) => option.value === "None" ? { ...option, label: t("account.encryptionNone") } : option)}
                       disabled={isDisabled}
                     />
                   </div>
@@ -355,7 +359,7 @@ export function EditAccountModal({ accountId, isOpen, onClose, onAccountUpdated 
                       label={t('account.encryption')}
                       value={smtpEncryption}
                       onChange={(v) => setSmtpEncryption(v as Encryption)}
-                      options={ENCRYPTION_OPTIONS}
+                      options={ENCRYPTION_OPTIONS.map((option) => option.value === "None" ? { ...option, label: t("account.encryptionNone") } : option)}
                       disabled={isDisabled}
                     />
                   </div>

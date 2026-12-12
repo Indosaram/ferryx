@@ -6,7 +6,9 @@ vi.mock("@tauri-apps/api/event", () => ({ emit: vi.fn(() => Promise.resolve()), 
 import type { UnifiedInboxItem } from "./attentionProjection";
 import {
   SessionClaimTracker,
+  WINDOW_ATTENTION_HIDDEN_STALE_MS,
   WINDOW_ATTENTION_STALE_MS,
+  isAttentionRecordStale,
   WINDOW_ATTENTION_STORAGE_PREFIX,
   WindowFocusTracker,
   getPeerWindowAttentionVersion,
@@ -275,5 +277,15 @@ describe("multi-window attention union", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("hidden publisher staleness", () => {
+  it("tolerates a throttled heartbeat from a hidden window but still expires it", () => {
+    const record = { windowId: "ws-hidden", updatedAtMs: 0, items: [] };
+    expect(isAttentionRecordStale(record, WINDOW_ATTENTION_STALE_MS + 1)).toBe(true);
+    const hidden = { ...record, hidden: true };
+    expect(isAttentionRecordStale(hidden, 61_000)).toBe(false);
+    expect(isAttentionRecordStale(hidden, WINDOW_ATTENTION_HIDDEN_STALE_MS + 1)).toBe(true);
   });
 });

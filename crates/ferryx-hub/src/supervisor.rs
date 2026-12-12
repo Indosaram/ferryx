@@ -66,8 +66,18 @@ pub const SETUP_CONFLICT: &str = "SETUP_CONFLICT";
 /// Code of [`SupervisorError::SessionAlreadyBound`]: a 409-class refusal.
 pub const SESSION_ALREADY_BOUND: &str = "SESSION_ALREADY_BOUND";
 
-/// `lanes.done_signals` of an admitted lane: completion is the goal contract, not a marker.
-const LANE_DONE_SIGNALS: &str = "goal contract";
+/// `lanes.done_signals` of an admitted lane: the typed checks of its contract's requirements,
+/// as a JSON array of [`crate::lanes::signals::DoneSignal`]. The settlement re-reads the live
+/// contract (an owner correction can change it); this column shows what was admitted. A
+/// requirement whose verifier is not a typed check (an older or owner-typed prose verifier)
+/// contributes nothing: there is nothing Ferryx can run for it.
+fn lane_done_signals(requirements: &[RequirementSpec]) -> String {
+    let checks: Vec<crate::lanes::signals::DoneSignal> = requirements
+        .iter()
+        .filter_map(|requirement| crate::goals::evidence::verifier_signal(&requirement.verifier))
+        .collect();
+    serde_json::to_string(&checks).unwrap_or_else(|_| "[]".to_owned())
+}
 
 /// Longest source message id, event id, run id or event key.
 const MAX_ID_CHARS: usize = 512;
@@ -2174,7 +2184,7 @@ pub async fn admit_request_bound(
     .bind(&lead)
     .bind(&request.cwd)
     .bind(&lead)
-    .bind(LANE_DONE_SIGNALS)
+    .bind(lane_done_signals(&request.requirements))
     .bind(&now)
     .execute(&mut *tx)
     .await?;
@@ -2268,7 +2278,8 @@ pub async fn admit_request_bound(
     }
     if terms.observed {
         // A handed-over session already runs: the goal is running and nothing is ever typed
-        // into its pane.
+        // into its pane. Its lane is working in the same transaction, so lane oversight (the
+        // reminders, stall and stuck alerts and ceilings) covers it like a dispatched lane.
         sqlx::query(
             "UPDATE supervisor_goals SET run_state = ?, revision = 2, updated_at = ?
              WHERE goal_id = ?",
@@ -2278,6 +2289,9 @@ pub async fn admit_request_bound(
         .bind(&goal_id)
         .execute(&mut *tx)
         .await?;
+        crate::lanes::state::project_working_in(&mut tx, &lane_key, "handed over")
+            .await
+            .map_err(|error| SupervisorError::Invalid(error.to_string()))?;
         sqlx::query(
             "UPDATE supervisor_dispatches SET state = 'superseded', updated_at = ?
              WHERE goal_id = ? AND state = 'ready'",
@@ -2930,8 +2944,41 @@ pub async fn requeue_after_launch_failure(
             why,
         });
     }
+    let stamp = now.to_rfc3339();
+    let dispatch = requeue_degraded_in(&mut tx, goal_id, expected_revision, &stamp).await?;
+    let record = RetryRecord {
+        count: record.count + 1,
+        last_at: Some(stamp),
+    };
+    let value = serde_json::to_string(&record)
+        .map_err(|error| SupervisorError::Storage(error.to_string()))?;
+    sqlx::query(
+        "INSERT INTO hub_meta(key, value) VALUES(?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(auto_retry_key(goal_id))
+    .bind(value)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    changes::announce(goal_id);
+    wakes::poke();
+    dispatcher::poke();
+    Ok(dispatch)
+}
+
+/// Moves a `degraded` goal back to `ready` with a new intent carrying the instruction of its
+/// latest dispatch at the binding's current generation, inside the caller's transaction. Refused
+/// while an intent already waits ([`SupervisorError::DispatchPending`]); a goal with a dispatch in
+/// flight is refused by [`transition_goal_in`], so nothing that may have been sent is re-sent.
+async fn requeue_degraded_in(
+    tx: &mut SqliteConnection,
+    goal_id: &str,
+    expected_revision: i64,
+    stamp: &str,
+) -> Result<Dispatch, SupervisorError> {
     let goal = transition_goal_in(
-        &mut tx,
+        tx,
         goal_id,
         expected_revision,
         RunState::Degraded,
@@ -2960,24 +3007,36 @@ pub async fn requeue_after_launch_failure(
             goal_id: goal_id.to_owned(),
         });
     }
-    let generation = require_binding(&mut tx, goal_id).await?.generation;
-    let stamp = now.to_rfc3339();
+    let generation = require_binding(&mut *tx, goal_id).await?.generation;
+    insert_dispatch(&mut *tx, goal_id, goal.revision, generation, &instruction, stamp).await
+}
+
+/// A goal held `degraded` because its paired host was unreachable before anything was sent to
+/// it ([`crate::paired_lane::PAIRED_HOST_UNREACHABLE`], no started run) goes back to `ready` with
+/// a new intent once the host answers again, with no retry limit: an offline host is not the
+/// work's fault. A goal whose run did start is never requeued here; the dispatcher watches that
+/// run again instead.
+pub async fn requeue_after_host_return(
+    pool: &SqlitePool,
+    goal_id: &str,
+    expected_revision: i64,
+) -> Result<Dispatch, SupervisorError> {
+    let mut tx = pool.begin_write().await?;
+    let goal = require_goal(&mut tx, goal_id).await?;
+    check_revision(&goal, expected_revision)?;
+    let held_for_host = goal.run_state == RunState::Degraded
+        && goal
+            .state_detail
+            .as_deref()
+            .is_some_and(|detail| detail.starts_with(crate::paired_lane::PAIRED_HOST_UNREACHABLE));
+    if !held_for_host {
+        return Err(SupervisorError::RetryNotDue {
+            goal_id: goal_id.to_owned(),
+            why: "the goal is not held for an unreachable paired host".into(),
+        });
+    }
     let dispatch =
-        insert_dispatch(&mut tx, goal_id, goal.revision, generation, &instruction, &stamp).await?;
-    let record = RetryRecord {
-        count: record.count + 1,
-        last_at: Some(stamp),
-    };
-    let value = serde_json::to_string(&record)
-        .map_err(|error| SupervisorError::Storage(error.to_string()))?;
-    sqlx::query(
-        "INSERT INTO hub_meta(key, value) VALUES(?, ?)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-    )
-    .bind(auto_retry_key(goal_id))
-    .bind(value)
-    .execute(&mut *tx)
-    .await?;
+        requeue_degraded_in(&mut tx, goal_id, expected_revision, &Utc::now().to_rfc3339()).await?;
     tx.commit().await?;
     changes::announce(goal_id);
     wakes::poke();
@@ -3671,6 +3730,11 @@ pub async fn record_start(
         )
         .await?;
     }
+    // The causal start and the lane's move to working commit together: a started run's lane is
+    // never left `queued`, out of lane oversight's sight.
+    crate::lanes::state::project_working_in(&mut tx, &goal.lane_key, "supervisor dispatch")
+        .await
+        .map_err(|error| SupervisorError::Invalid(error.to_string()))?;
     tx.commit().await?;
     changes::announce(&dispatch.goal_id);
     wakes::poke();
@@ -4106,6 +4170,8 @@ pub mod dispatcher;
 pub mod fence_gate;
 pub mod handover;
 pub mod hold;
+pub mod lane_admission;
+pub mod lane_launch;
 pub mod ownership;
 pub mod goal_report;
 pub mod health;
@@ -4114,6 +4180,8 @@ pub mod measurements;
 pub mod memory;
 pub mod obligations;
 pub mod memory_import;
+pub mod owner_memory;
+pub mod role_health;
 pub mod project_memory;
 pub mod prompt_judge;
 pub mod questions;
@@ -4124,6 +4192,7 @@ pub mod request;
 pub mod rules;
 pub mod session_control;
 pub mod settings;
+pub mod settlement;
 pub mod setup;
 pub mod system_work;
 pub mod worker_screen;

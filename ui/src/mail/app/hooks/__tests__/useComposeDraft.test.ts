@@ -273,3 +273,48 @@ describe("useComposeDraft", () => {
     expect(mockToast).toHaveBeenCalledWith("error", "Auto-save failed: Database write locked");
   });
 });
+
+describe("useComposeDraft security and in-flight saves", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    saveDraftMock.mockResolvedValue("draft-new-1");
+    updateDraftMock.mockResolvedValue(undefined);
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("never writes a server draft while the message is to be encrypted (F4)", async () => {
+    const { result } = renderHook(() => useComposeDraft({ ...defaultProps(), encrypting: true }));
+    act(() => {
+      result.current.isDirtyRef.current = true;
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(30_000);
+      await result.current.saveDraft();
+    });
+    expect(saveDraftMock).not.toHaveBeenCalled();
+    expect(updateDraftMock).not.toHaveBeenCalled();
+  });
+
+  it("whenSaved settles only after the draft id of an in-flight save is known (F10)", async () => {
+    let finish: (id: string) => void = () => undefined;
+    saveDraftMock.mockImplementationOnce(() => new Promise<string>((resolve) => { finish = resolve; }));
+    const { result } = renderHook(() => useComposeDraft(defaultProps()));
+    let settled = false;
+    await act(async () => {
+      void result.current.saveDraft();
+      void result.current.whenSaved().then(() => { settled = true; });
+      await Promise.resolve();
+    });
+    expect(settled).toBe(false);
+    await act(async () => {
+      finish("draft-late");
+      await result.current.whenSaved();
+    });
+    expect(settled).toBe(true);
+    expect(result.current.draftIdRef.current).toBe("draft-late");
+  });
+});

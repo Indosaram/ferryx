@@ -875,6 +875,18 @@ async fn admit_scoped(
         Ok(None) => {}
         Err(error) => tracing::warn!(%error, "lessons were not injected"),
     }
+    // The owner's standing preferences and facts that bear on this work (advisory, fenced).
+    if let Some(block) = super::owner_memory::context_block(
+        pool,
+        &[&work.title, &work.instruction, source.body],
+        Some(scope.project_id.as_str()),
+        super::owner_memory::CONTEXT_LINES,
+    )
+    .await
+    {
+        instruction.push_str("\n\n");
+        instruction.push_str(&block);
+    }
     let request = AdmitRequest {
         supervisor_id: identity.supervisor_id.clone(),
         owner_principal: identity.owner_principal.clone(),
@@ -1312,7 +1324,25 @@ fn worker_instruction(
     text
 }
 
+/// The final report every worker run ends with, filed as its typed `lane_report` of kind
+/// `finished`; its five labels are [`super::completion::REPORT_LABELS`], and a run whose
+/// instruction carried it is graded only once that report has all five
+/// ([`super::completion::report_gaps`]). A corrective instruction carries it too.
+macro_rules! report_contract {
+    () => {
+        "When you finish, end with a final report of five lines labelled Result, Changes, Checks run, Checks not run and Handoff, each label at the start of its own line and followed by a colon: what the work achieved, what you changed, the exact checks you ran with their results, the checks you did not run and why, and what the next person needs to know. File that report as the text of the hub tool lane_report with your lane key and kind finished; a report only written in your reply is not seen. Leave no uncommitted work behind: Ferryx re-runs every done check and checks the worktree before it accepts the work."
+    };
+}
+
+/// The report part of [`WORKER_CONTRACT`]: its presence in a run's instruction is what makes the
+/// report required for that run.
+pub const REPORT_CONTRACT: &str = report_contract!();
+
 /// How a worker finishes and how it asks, appended to every first instruction after the
-/// `Done when:` list. A final reply that ends with a [`super::completion::BLOCKED_LINE`] line
-/// holds the goal for the owner instead of grading the run.
-pub const WORKER_CONTRACT: &str = "When you finish, end with a summary of at most three sentences naming what changed and the exact commands you ran with their results. If you need the owner, write one line starting with `BLOCKED:` followed by the question, then stop. After you finish, stay idle: do not poll or start other work.";
+/// `Done when:` list: the final report ([`REPORT_CONTRACT`]) and the typed `lane_ask` question. A
+/// question asked through `lane_ask` holds the goal for the owner instead of grading the run; a
+/// question written on the screen is never read.
+pub const WORKER_CONTRACT: &str = concat!(
+    report_contract!(),
+    " If you need the owner, call the hub tool lane_ask with your lane key and the question, then stop; a question only written in your reply is not seen. After you finish, stay idle: do not poll or start other work."
+);

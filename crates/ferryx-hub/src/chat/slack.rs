@@ -352,7 +352,27 @@ pub(crate) async fn apply_frame_routed(
         }
     }
     if let SlackFrame::Inbound(inbound) = &frame {
-        super::router::route_inbound(inbound, profiles, meta_session_id, control).await?;
+        // The owner's message a profile addresses to a lane pane keeps that routing, and the
+        // owner still gets an answer and an obligation once the unified intake is open.
+        #[cfg(feature = "hub-slack")]
+        let lane = match pool {
+            Some(pool) if turns.is_some() => {
+                let pane = super::router::inbound_pane(inbound, profiles, meta_session_id);
+                if pane != meta_session_id {
+                    super::slack_supervisor::begin_lane_message(pool, &frame_value, inbound, &pane).await
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let routed = super::router::route_inbound(inbound, profiles, meta_session_id, control).await;
+        #[cfg(feature = "hub-slack")]
+        if let (Some(lane), Some(pool)) = (&lane, pool) {
+            let error = routed.as_ref().err().map(ToString::to_string);
+            super::slack_supervisor::finish_lane_message(pool, lane, error.as_deref()).await;
+        }
+        routed?;
         if let Some(pool) = pool {
             if let Err(error) =
                 super::router::remember_inbound_origin(pool, inbound, profiles, meta_session_id)

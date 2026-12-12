@@ -7,7 +7,9 @@ pub use artifact::{
     ExportedCredential,
 };
 pub use copy::{copy_sqlcipher_db_atomically, DbCopyReport};
-pub use runtime_export::{build_runtime_transfer_payload, export_runtime_transfer_artifact};
+pub use runtime_export::{
+    build_runtime_transfer_payload, credential_aad, export_runtime_transfer_artifact,
+};
 
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]

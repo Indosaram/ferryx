@@ -8,6 +8,8 @@ use ferryx_mail_core::models::folder::Folder;
 use ferryx_mail_core::models::search::SearchResult;
 use serde::{Deserialize, Serialize};
 
+use rusqlite::OptionalExtension;
+
 use crate::account::{connect_imap, resolve_account_auth, safe_logout};
 use crate::error::{MailFfiError, Result};
 use crate::state::AppCtx;
@@ -58,11 +60,134 @@ pub struct InboxMessage {
     pub is_starred: bool,
     pub has_attachments: bool,
     pub smart_category: Option<String>,
+    /// Local, monotonically increasing insert order of the stored row (SQLite rowid). The hub
+    /// collector's cursor; unlike the sender's `Date` header it cannot be forged or late.
+    #[serde(default)]
+    pub seq: i64,
+    /// When this store inserted the row (RFC 3339, UTC). A `date` later than this is a
+    /// future-dated header; readers clamp to it.
+    #[serde(default)]
+    pub inserted_at: String,
 }
 
 /// The `app_settings` key holding a JSON array of account ids the owner keeps away from the
-/// assistant: the hub inbox, its briefs and agents never see their mail.
+/// assistant: the hub inbox, its briefs, AI features, OTP lookup and agents never see their
+/// mail.
 pub const AI_EXCLUDED_KEY: &str = "mail.ai_excluded_accounts";
+
+/// Error text prefix of a read refused because the account is kept from the assistant.
+pub const ASSISTANT_EXCLUDED: &str = "ASSISTANT_EXCLUDED";
+
+/// The account ids kept from the assistant. A missing or empty setting excludes nothing; a
+/// malformed one is an error, so every caller fails closed instead of reading everything.
+pub fn ai_excluded_accounts_conn(conn: &rusqlite::Connection) -> Result<Vec<String>> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM app_settings WHERE key = ?1",
+            [AI_EXCLUDED_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match raw.as_deref().map(str::trim) {
+        None | Some("") => Ok(Vec::new()),
+        Some(raw) => serde_json::from_str::<Vec<String>>(raw).map_err(|e| {
+            MailFfiError::InvalidRequest(format!(
+                "{ASSISTANT_EXCLUDED}: {AI_EXCLUDED_KEY} is not a JSON array of account ids: {e}"
+            ))
+        }),
+    }
+}
+
+/// [`ai_excluded_accounts_conn`] on the shared connection.
+pub fn ai_excluded_accounts(ctx: &AppCtx) -> Result<Vec<String>> {
+    ctx.with_db(ai_excluded_accounts_conn)
+}
+
+/// Whether the assistant (AI features, agents, the hub, OTP lookup) may read `account_id`.
+pub fn assistant_may_read_conn(conn: &rusqlite::Connection, account_id: &str) -> Result<bool> {
+    Ok(!ai_excluded_accounts_conn(conn)?.iter().any(|excluded| excluded == account_id))
+}
+
+/// [`assistant_may_read_conn`] on the shared connection.
+pub fn assistant_may_read(ctx: &AppCtx, account_id: &str) -> Result<bool> {
+    ctx.with_db(|conn| assistant_may_read_conn(conn, account_id))
+}
+
+/// `Ok(())` when the assistant may read `account_id`, else an `ASSISTANT_EXCLUDED` error.
+pub fn require_assistant_may_read(conn: &rusqlite::Connection, account_id: &str) -> Result<()> {
+    if assistant_may_read_conn(conn, account_id)? {
+        Ok(())
+    } else {
+        Err(MailFfiError::InvalidRequest(format!(
+            "{ASSISTANT_EXCLUDED}: account {account_id} is kept from the assistant"
+        )))
+    }
+}
+
+/// How far back (by the message's own date) the hub collector looks: late mail a few days old
+/// is still collected, a backfill of years-old mail is not.
+pub const HUB_RECENT_DAYS: i64 = 14;
+
+const INBOX_COLUMNS: &str = "e.id, e.account_id, a.email, e.folder_id, e.uid, e.message_id, e.subject,
+                    e.from_address, e.from_name, e.date, e.snippet, e.is_read, e.is_starred,
+                    e.has_attachments, e.smart_category, e.rowid,
+                    strftime('%Y-%m-%dT%H:%M:%SZ', e.created_at)";
+
+fn inbox_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<InboxMessage> {
+    Ok(InboxMessage {
+        id: row.get(0)?,
+        account_id: row.get(1)?,
+        account_email: row.get(2)?,
+        folder_id: row.get(3)?,
+        uid: row.get(4)?,
+        message_id: row.get(5)?,
+        subject: row.get(6)?,
+        from_address: row.get(7)?,
+        from_name: row.get(8)?,
+        date: row.get(9)?,
+        snippet: row.get(10)?,
+        is_read: row.get(11)?,
+        is_starred: row.get(12)?,
+        has_attachments: row.get(13)?,
+        smart_category: row.get(14)?,
+        seq: row.get(15)?,
+        inserted_at: row.get::<_, Option<String>>(16)?.unwrap_or_default(),
+    })
+}
+
+/// Inbox messages the assistant may read that this store inserted after `after_seq` (see
+/// [`InboxMessage::seq`]), in insert order, at most `limit`. Only messages dated within
+/// [`HUB_RECENT_DAYS`] are returned, so a backfill of old mail does not flood the hub; a
+/// message is never skipped for a same-second tie or for arriving late, because the cursor is
+/// the local insert order rather than the sender's `Date` header. `not_before` (RFC 3339) also
+/// drops messages dated at or before it: a migration aid for a cursor stored as a date.
+pub fn inbox_after_seq(
+    ctx: &AppCtx,
+    after_seq: i64,
+    not_before: Option<&str>,
+    limit: i64,
+) -> Result<Vec<InboxMessage>> {
+    ctx.with_db(|conn| {
+        let sql = format!(
+            "SELECT {INBOX_COLUMNS}
+             FROM emails e
+             JOIN folders f ON f.id = e.folder_id
+             JOIN accounts a ON a.id = e.account_id
+             WHERE f.folder_type = 'inbox' AND e.is_draft = 0
+               AND e.rowid > ?1
+               AND e.account_id NOT IN (SELECT value FROM json_each(COALESCE(
+                   (SELECT value FROM app_settings WHERE key = '{AI_EXCLUDED_KEY}'), '[]')))
+               AND (e.snoozed_until IS NULL OR julianday(e.snoozed_until) <= julianday('now'))
+               AND julianday(e.date) >= julianday('now', '-{HUB_RECENT_DAYS} days')
+               AND (?2 IS NULL OR julianday(e.date) > julianday(?2))
+             ORDER BY e.rowid ASC
+             LIMIT ?3"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params![after_seq, not_before, limit], inbox_row)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    })
+}
 
 /// Inbox messages of every account the assistant may read (see [`AI_EXCLUDED_KEY`]), newest
 /// first. `after` (RFC 3339) keeps only messages dated later; `oldest_first` reverses the
@@ -77,9 +202,7 @@ pub fn list_all_inboxes(
     ctx.with_db(|conn| {
         let order = if oldest_first { "ASC" } else { "DESC" };
         let sql = format!(
-            "SELECT e.id, e.account_id, a.email, e.folder_id, e.uid, e.message_id, e.subject,
-                    e.from_address, e.from_name, e.date, e.snippet, e.is_read, e.is_starred,
-                    e.has_attachments, e.smart_category
+            "SELECT {INBOX_COLUMNS}
              FROM emails e
              JOIN folders f ON f.id = e.folder_id
              JOIN accounts a ON a.id = e.account_id
@@ -92,25 +215,7 @@ pub fn list_all_inboxes(
              LIMIT ?2 OFFSET ?3"
         );
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params![after, limit, offset], |row| {
-            Ok(InboxMessage {
-                id: row.get(0)?,
-                account_id: row.get(1)?,
-                account_email: row.get(2)?,
-                folder_id: row.get(3)?,
-                uid: row.get(4)?,
-                message_id: row.get(5)?,
-                subject: row.get(6)?,
-                from_address: row.get(7)?,
-                from_name: row.get(8)?,
-                date: row.get(9)?,
-                snippet: row.get(10)?,
-                is_read: row.get(11)?,
-                is_starred: row.get(12)?,
-                has_attachments: row.get(13)?,
-                smart_category: row.get(14)?,
-            })
-        })?;
+        let rows = stmt.query_map(rusqlite::params![after, limit, offset], inbox_row)?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     })
 }
@@ -198,6 +303,100 @@ pub fn search_emails(ctx: &AppCtx, params: &SearchParams) -> Result<SearchResult
     query.date_from = params.date_from.clone().or(query.date_from);
     query.date_to = params.date_to.clone().or(query.date_to);
     ferryx_mail_core::services::search::search_emails(&conn, &query).map_err(Into::into)
+}
+
+/// [`search_emails`] for an agent or the assistant: an explicit `account_id` the owner kept
+/// from the assistant is refused, and without one every excluded account's mail is dropped
+/// from the result.
+pub fn search_emails_for_assistant(ctx: &AppCtx, params: &SearchParams) -> Result<SearchResult> {
+    let excluded = ai_excluded_accounts(ctx)?;
+    if let Some(account_id) = params.account_id.as_deref() {
+        if excluded.iter().any(|e| e == account_id) {
+            return Err(MailFfiError::InvalidRequest(format!(
+                "{ASSISTANT_EXCLUDED}: account {account_id} is kept from the assistant"
+            )));
+        }
+    }
+    let mut result = search_emails(ctx, params)?;
+    retain_assistant_readable(&mut result, &excluded);
+    Ok(result)
+}
+
+/// Drops excluded accounts' messages from a search result, keeping `total_count` honest.
+pub fn retain_assistant_readable(result: &mut SearchResult, excluded: &[String]) {
+    if excluded.is_empty() {
+        return;
+    }
+    let before = result.emails.len();
+    result.emails.retain(|email| !excluded.iter().any(|e| e == &email.account_id));
+    let dropped = (before - result.emails.len()) as i64;
+    if dropped > 0 {
+        result.total_count = (result.total_count - dropped).max(result.emails.len() as i64);
+    }
+}
+
+/// [`get_email`] for an agent or the assistant: refused for an account kept from it.
+pub async fn get_email_for_assistant(ctx: Arc<AppCtx>, email_id: &str) -> Result<EmailDetailResponse> {
+    let id = email_id.to_string();
+    let check_ctx = Arc::clone(&ctx);
+    tokio::task::spawn_blocking(move || {
+        check_ctx.with_db(|conn| {
+            let account_id: Option<String> = conn
+                .query_row("SELECT account_id FROM emails WHERE id = ?1", [&id], |row| row.get(0))
+                .optional()?;
+            let Some(account_id) = account_id else {
+                return Err(MailFfiError::Core(ferryx_mail_core::error::AppError::NotFound(
+                    format!("Email {id} not found"),
+                )));
+            };
+            require_assistant_may_read(conn, &account_id)
+        })
+    })
+    .await
+    .map_err(|e| MailFfiError::Internal(format!("read join error: {e}")))??;
+    get_email(ctx, email_id).await
+}
+
+/// Inbox messages of every account the assistant may read, newest first, without bodies: the
+/// agent-facing `AgentListInbox` method.
+pub fn list_inbox_for_assistant(ctx: &AppCtx, limit: i64, offset: i64) -> Result<Vec<InboxMessage>> {
+    list_all_inboxes(ctx, None, false, limit.clamp(1, 200), offset.max(0))
+}
+
+/// Agent-facing reads (`ferryx-cli mail list/search/read`). Each one honors the per-account
+/// "assistant can read" switch; the owner's own mail UI keeps using the unfiltered methods.
+pub mod assistant {
+    use super::*;
+
+    async fn blocking<T, F>(work: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<AppCtx>) -> Result<T> + Send + 'static,
+    {
+        let ctx = crate::state::ctx()?;
+        tokio::task::spawn_blocking(move || work(ctx))
+            .await
+            .map_err(|e| MailFfiError::Internal(format!("read join error: {e}")))?
+    }
+
+    /// `AgentListInbox(limit, offset)`.
+    pub async fn list_inbox(limit: i64, offset: i64) -> Result<serde_json::Value> {
+        let rows = blocking(move |ctx| list_inbox_for_assistant(&ctx, limit, offset)).await?;
+        Ok(serde_json::to_value(rows)?)
+    }
+
+    /// `AgentSearchEmails(query_json)`: the same JSON as `SearchEmails`.
+    pub async fn search(query_json: String) -> Result<serde_json::Value> {
+        let params: SearchParams = serde_json::from_str(&query_json)?;
+        let result = blocking(move |ctx| search_emails_for_assistant(&ctx, &params)).await?;
+        Ok(serde_json::to_value(result)?)
+    }
+
+    /// `AgentGetEmail(email_id)`.
+    pub async fn get(email_id: String) -> Result<serde_json::Value> {
+        let ctx = crate::state::ctx()?;
+        Ok(serde_json::to_value(get_email_for_assistant(ctx, &email_id).await?)?)
+    }
 }
 
 pub async fn get_email(ctx: Arc<AppCtx>, email_id: &str) -> Result<EmailDetailResponse> {

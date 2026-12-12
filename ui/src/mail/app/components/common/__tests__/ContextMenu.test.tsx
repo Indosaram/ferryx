@@ -4,6 +4,27 @@ import { ContextMenu } from "../ContextMenu";
 import { createMockEmail } from "../../../test/mocks";
 
 describe("ContextMenu", () => {
+  it("opens beside the row when the menu key sends no pointer position", () => {
+    const email = createMockEmail();
+
+    render(
+      <ContextMenu email={email} onArchive={vi.fn()}>
+        <div role="row" data-testid="row">mail row</div>
+      </ContextMenu>,
+    );
+    const row = screen.getByTestId("row");
+    vi.spyOn(row, "getBoundingClientRect").mockReturnValue({
+      x: 100, y: 200, left: 100, top: 200, width: 300, height: 40, right: 400, bottom: 240, toJSON: () => ({}),
+    } as DOMRect);
+
+    // The menu key / Shift+F10 fire contextmenu at (0,0).
+    fireEvent.contextMenu(screen.getByText("mail row"), { clientX: 0, clientY: 0 });
+
+    const menu = screen.getByRole("menu");
+    expect(menu.style.left).toBe("148px");
+    expect(menu.style.top).toBe("232px");
+  });
+
   it("opens on right click and shows matching actions", () => {
     const email = createMockEmail({ is_read: false, is_starred: false });
 

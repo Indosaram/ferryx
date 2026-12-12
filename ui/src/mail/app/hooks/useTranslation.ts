@@ -1,5 +1,8 @@
 import { useState, useCallback, useRef } from "react";
+import { getMailItem, MAIL_TRANSLATION_CONFIG_STORAGE_KEY } from "@/lib/storageKeys";
 import * as api from "../api";
+import { mailErrorCode } from "../mail_errors";
+import i18next from "i18next";
 import type { TranslationConfig, TranslationProvider } from "../types";
 
 export const SUPPORTED_LANGUAGES = [
@@ -21,7 +24,7 @@ export const SUPPORTED_LANGUAGE_CODES = SUPPORTED_LANGUAGES.map((l) => l.code);
 
 export type LanguageCode = (typeof SUPPORTED_LANGUAGES)[number]["code"];
 
-const STORAGE_KEY = "maho-translation-config";
+const STORAGE_KEY = MAIL_TRANSLATION_CONFIG_STORAGE_KEY;
 
 function isSupportedLanguage(code: string | undefined): code is LanguageCode {
   return !!code && (SUPPORTED_LANGUAGE_CODES as readonly string[]).includes(code);
@@ -44,7 +47,7 @@ const DEFAULT_CONFIG: TranslationConfig = {
 
 function loadConfig(): TranslationConfig {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = getMailItem(STORAGE_KEY);
     if (raw) return JSON.parse(raw) as TranslationConfig;
   } catch {
     // Fall through
@@ -72,6 +75,8 @@ interface TranslationState {
   translatedHtml: string | null;
   isTranslating: boolean;
   error: string | null;
+  /** Wire code of `error` when it came from the mail backend (see mail_errors.ts). */
+  errorCode: string | null;
   fromLang: LanguageCode;
   toLang: LanguageCode;
   isModelLoading: boolean;
@@ -84,6 +89,7 @@ export function useTranslation() {
     translatedHtml: null,
     isTranslating: false,
     error: null,
+    errorCode: null,
     fromLang: "en",
     toLang: getTranslationTargetLang(),
     isModelLoading: false,
@@ -101,17 +107,17 @@ export function useTranslation() {
     if (!text.trim()) return;
 
     if (fromLang === toLang) {
-      setState((s) => ({ ...s, error: "Source and target languages must differ" }));
+      setState((s) => ({ ...s, error: i18next.t("translation.sameLanguage"), errorCode: null }));
       return;
     }
 
     if (config.provider === "skip") {
-      setState((s) => ({ ...s, error: "Translation is disabled in Settings." }));
+      setState((s) => ({ ...s, error: i18next.t("email.translationDisabled"), errorCode: null }));
       return;
     }
 
     const requestId = ++requestIdRef.current;
-    setState((s) => ({ ...s, isTranslating: true, error: null, fromLang, toLang }));
+    setState((s) => ({ ...s, isTranslating: true, error: null, errorCode: null, fromLang, toLang }));
 
     try {
       let result: string;
@@ -125,7 +131,7 @@ export function useTranslation() {
     } catch (err) {
       if (requestId !== requestIdRef.current) return;
       const message = err instanceof Error ? err.message : String(err);
-      setState((s) => ({ ...s, error: message, isTranslating: false }));
+      setState((s) => ({ ...s, error: message, errorCode: mailErrorCode(err), isTranslating: false }));
     }
   }, [state.fromLang, state.toLang]);
 
@@ -143,7 +149,7 @@ export function useTranslation() {
 
   const clearTranslation = useCallback(() => {
     requestIdRef.current += 1;
-    setState((s) => ({ ...s, translatedText: null, translatedHtml: null, error: null, isTranslating: false }));
+    setState((s) => ({ ...s, translatedText: null, translatedHtml: null, error: null, errorCode: null, isTranslating: false }));
   }, []);
 
   const cleanup = useCallback(() => {

@@ -62,6 +62,28 @@ describe("TerminalPane docked status bar", () => {
     expect(screen.getByTestId("terminal-native-viewport")).toHaveStyle({ top: "0px", bottom: "0px" });
   });
 
+  it("stops the outage clock while the page is hidden and catches up when it is shown", () => {
+    const setVisibility = (state: DocumentVisibilityState) => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => state });
+      document.dispatchEvent(new Event("visibilitychange"));
+    };
+    try {
+      render(<TerminalPane session={sshSession({ remoteConnectionState: "disconnected" })} active />);
+      const elapsed = screen.getByTestId("terminal-pane-outage-elapsed");
+      act(() => { vi.advanceTimersByTime(2000); });
+      expect(elapsed).toHaveTextContent("for 2s");
+
+      act(() => setVisibility("hidden"));
+      act(() => { vi.advanceTimersByTime(5000); });
+      expect(elapsed).toHaveTextContent("for 2s");
+
+      act(() => setVisibility("visible"));
+      expect(elapsed).toHaveTextContent("for 7s");
+    } finally {
+      setVisibility("visible");
+    }
+  });
+
   it("docks a recoverable disconnect at the top immediately and runs its primary action on Enter", () => {
     const onReconnect = vi.fn();
     render(<TerminalPane session={sshSession({ remoteConnectionState: "disconnected" })} active onReconnect={onReconnect} />);

@@ -38,6 +38,35 @@ export const RD_FRAME_KIND_CLIPBOARD_IMAGE = 0x08;
 export const RD_VIDEO_HEADER_BYTES = 17;
 /** kind(1) + sampleRate(4) + channels(2). */
 export const RD_AUDIO_HEADER_BYTES = 7;
+/** Maximum UTF-8 byte length for remote desktop clipboard text transfers. */
+export const RD_MAX_CLIPBOARD_TEXT_BYTES = 4096;
+/** Maximum UTF-16 code units per remote desktop Unicode text chunk. */
+export const RD_UNICODE_CHUNK_UNITS = 64;
+/** Maximum total UTF-16 code units accepted for a single Unicode text send. */
+export const RD_MAX_UNICODE_TEXT_UNITS = 4096;
+
+/**
+ * Slices `text` into non-empty chunks of at most `maxUnits` UTF-16 code units without splitting
+ * UTF-16 surrogate pairs. Returns `[]` for empty `text` or non-positive `maxUnits`.
+ */
+export function splitUnicodeTextChunks(text: string, maxUnits = RD_UNICODE_CHUNK_UNITS): string[] {
+  const limit = Math.floor(maxUnits);
+  if (!text || !(limit > 0)) return [];
+  const chunks: string[] = [];
+  let start = 0;
+  while (start < text.length) {
+    let end = Math.min(text.length, start + limit);
+    if (end < text.length) {
+      const code = text.charCodeAt(end - 1);
+      if (code >= 0xd800 && code <= 0xdbff && end - 1 > start) {
+        end -= 1;
+      }
+    }
+    chunks.push(text.slice(start, end));
+    start = end;
+  }
+  return chunks;
+}
 
 export type RdConnectionState = "connecting" | "connected" | "reconnecting" | "ended";
 
@@ -109,6 +138,8 @@ export type RdSpecialKeyAction =
   | "cmdTab"
   | "meta"
   | "cmdW"
+  | "cmdT"
+  | "cmdN"
   | "ctrlW"
   | "altF4"
   | "escape"

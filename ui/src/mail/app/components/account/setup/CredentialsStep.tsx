@@ -189,7 +189,7 @@ export function CredentialsStep({ providerHint, onSuccess, onBack }: Credentials
       try {
         await api.syncFolders(account.id);
       } catch (syncErr) {
-        toast('error', syncErr instanceof Error ? syncErr.message : 'Account created, but folder sync failed');
+        toast('error', syncErr instanceof Error ? syncErr.message : t("account.folderSyncFailedAfterCreate"));
       }
       onSuccess(account.id);
     } catch (err) {
@@ -266,7 +266,7 @@ export function CredentialsStep({ providerHint, onSuccess, onBack }: Credentials
                     label={t('account.encryption')}
                     value={imapEncryption}
                     onChange={(v) => { setImapEncryption(v as Encryption); setServerTouched(true); setTestResult(null); }}
-                    options={ENCRYPTION_OPTIONS}
+                    options={ENCRYPTION_OPTIONS.map((option) => option.value === "None" ? { ...option, label: t("account.encryptionNone") } : option)}
                   />
                 </div>
               </div>
@@ -291,7 +291,7 @@ export function CredentialsStep({ providerHint, onSuccess, onBack }: Credentials
                     label={t('account.encryption')}
                     value={smtpEncryption}
                     onChange={(v) => { setSmtpEncryption(v as Encryption); setServerTouched(true); setTestResult(null); }}
-                    options={ENCRYPTION_OPTIONS}
+                    options={ENCRYPTION_OPTIONS.map((option) => option.value === "None" ? { ...option, label: t("account.encryptionNone") } : option)}
                   />
                 </div>
               </div>

@@ -7,6 +7,7 @@ import {
   Languages,
   Loader2,
 } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { Popover, PopoverContent, PopoverTrigger } from "../ui/popover";
 
 export interface AIActionsMenuProps {
@@ -45,29 +46,30 @@ export function AIActionsMenu(props: AIActionsMenuProps) {
     aiError,
   } = props;
 
+  const { t } = useTranslation();
   const [open, setOpen] = useState(false);
 
   const translateLoading = Boolean(isTranslating || isModelLoading);
-  const translateLabel = isModelLoading ? "Loading Model…" : "Translate";
+  const translateLabel = isModelLoading ? t("email.aiMenu.loadingModel") : t("email.aiMenu.translate");
 
   const items: MenuItemSpec[] = [
     {
       key: "summarize",
-      label: "Summarize",
+      label: t("email.aiMenu.summarize"),
       icon: <Sparkles size={14} />,
       loading: summaryLoading,
       onSelect: onSummarize,
     },
     {
       key: "draft-reply",
-      label: "Draft Reply",
+      label: t("email.aiMenu.draftReply"),
       icon: <ReplyIcon size={14} />,
       loading: draftLoading,
       onSelect: onDraftReply,
     },
     {
       key: "classify",
-      label: "Classify",
+      label: t("email.aiMenu.classify"),
       icon: <Tag size={14} />,
       loading: classifyLoading,
       onSelect: onClassify,
@@ -92,7 +94,7 @@ export function AIActionsMenu(props: AIActionsMenuProps) {
       <PopoverTrigger asChild>
         <button
           type="button"
-          aria-label="AI actions"
+          aria-label={t("email.aiMenu.label")}
           aria-haspopup="menu"
           aria-expanded={open}
           className="flex items-center gap-1.5 mail-pressable flex h-8 pointer-coarse:h-11 rounded-lg border border-border bg-background/70 px-2.5 text-xs font-medium text-muted-foreground hover:border-foreground/20 hover:bg-surface-hover hover:text-foreground"
@@ -103,7 +105,7 @@ export function AIActionsMenu(props: AIActionsMenuProps) {
         </button>
       </PopoverTrigger>
       <PopoverContent align="end" sideOffset={4} className="w-56 p-1">
-        <div role="menu" aria-label="AI actions">
+        <div role="menu" aria-label={t("email.aiMenu.label")}>
           {items.map((item) => (
             <button
               key={item.key}

@@ -6,7 +6,11 @@
 //   linux   /proc/<pid>/task/<tid>/children of every thread, every 2 ms (falls back to scanning
 //           /proc/<n>/stat ppid every 20 ms where the kernel lacks CONFIG_PROC_CHILDREN)
 //   darwin  libproc proc_listchildpids through bun:ffi, every 2 ms
-//   win32   kernel32 Toolhelp32 process snapshot (th32ParentProcessID) through bun:ffi, every 5 ms
+//   win32   kernel32 Toolhelp32 process snapshot (th32ParentProcessID) through bun:ffi, every 2 ms;
+//           the worker raises this process's timer resolution to 1 ms (winmm timeBeginPeriod),
+//           because at the default 15.6 ms tick a 2 ms wait sleeps ~16 ms and a 5 ms child is
+//           seen about 40% of the time (maho-win: 5 of 12). Since Windows 10 2004 the raised
+//           resolution is this process's own, so the measured roles' wakeups are unchanged.
 // The watcher runs in perf-gate's own process, so its CPU is never attributed to a measured role.
 // The tracker below is the pure half: it turns successive child lists into births and exits.
 
@@ -67,7 +71,7 @@ export function forkSummary(tracker) {
  * that exist before it are never counted). `stop()` ends the window, keeps polling `graceMs` for
  * exits only, and resolves with `Map<pid, { tracker, scans, maxGapMs, method, error }>`.
  */
-export function startChildWatch(pids, { platform = process.platform, intervalMs = platform === 'win32' ? 5 : 2, graceMs = 1000 } = {}) {
+export function startChildWatch(pids, { platform = process.platform, intervalMs = 2, graceMs = 1000 } = {}) {
   const control = new Int32Array(new SharedArrayBuffer(4));
   const worker = new Worker(new URL('./child-watch-worker.mjs', import.meta.url).href, { type: 'module' });
   const settle = {};

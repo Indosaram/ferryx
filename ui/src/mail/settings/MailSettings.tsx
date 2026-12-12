@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { ArrowLeft } from "lucide-react";
+import { useTranslation } from "react-i18next";
 
 import { cn } from "../common/lib/utils";
 import { MailAccountsPane } from "./mail_accounts";
@@ -12,6 +13,24 @@ import { MailSignaturesPane } from "./mail_signatures";
 import type { PaneDefinition, SettingValue } from "./models";
 import { mailSettingsStore } from "./store";
 import { ConfirmProvider } from "../app/components/ui/ConfirmDialog";
+import { useFocusTrap } from "../app/hooks/useFocusTrap";
+import { useMailPaneWidth } from "../app/pane_width";
+
+/** Below this pane width the sections stack above the content (the pane's width, not the window's). */
+const SETTINGS_SIDEBAR_MIN_WIDTH = 768;
+
+function useViewportAtLeast(px: number): boolean {
+  const query = `(min-width: ${px}px)`;
+  const [matches, setMatches] = useState(() => typeof window !== "undefined" && window.matchMedia?.(query).matches === true);
+  useEffect(() => {
+    const list = window.matchMedia?.(query);
+    if (!list) return;
+    const update = () => setMatches(list.matches);
+    list.addEventListener("change", update);
+    return () => list.removeEventListener("change", update);
+  }, [query]);
+  return matches;
+}
 
 /** The Mail settings panes, in Maho's order and with its titles. */
 export const MAIL_SETTINGS_PANES: readonly PaneDefinition[] = [
@@ -39,25 +58,59 @@ export function MailSettings({ initialPane, onClose }: { initialPane: string; on
     };
   }, [current]);
 
-  const pane = MAIL_SETTINGS_PANES.find((candidate) => candidate.key === current) ?? MAIL_SETTINGS_PANES[1];
+  const { t } = useTranslation();
+  // Titles are translated at render; the English in MAIL_SETTINGS_PANES is the fallback.
+  const panes = MAIL_SETTINGS_PANES.map((candidate) => ({
+    ...candidate,
+    navTitle: t(`mailSettings.panes.${candidate.key}.navTitle`, { defaultValue: candidate.navTitle }),
+    title: t(`mailSettings.panes.${candidate.key}.title`, { defaultValue: candidate.title }),
+  }));
+  const pane = panes.find((candidate) => candidate.key === current) ?? panes[1];
   const store = mailSettingsStore;
+
+  // A modal over the mail pane: focus moves in, stays in (Tab wraps) and returns on close;
+  // Escape closes it unless a dialog inside it (a confirm) took the key.
+  const overlayRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(overlayRef, true);
+  const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== "Escape" || event.defaultPrevented) return;
+    if (!(event.target instanceof Node) || !overlayRef.current?.contains(event.target)) return;
+    event.preventDefault();
+    onClose();
+  };
+
+  // Layout follows the mail pane's width (one split among others), the window only outside a pane.
+  const paneWidth = useMailPaneWidth();
+  const viewportWide = useViewportAtLeast(SETTINGS_SIDEBAR_MIN_WIDTH);
+  const wide = paneWidth === null ? viewportWide : paneWidth >= SETTINGS_SIDEBAR_MIN_WIDTH;
   return (
     <ConfirmProvider>
-    <div className="absolute inset-0 z-50 flex flex-col bg-background md:flex-row" data-testid="mail-settings" role="dialog" aria-label="Mail settings">
-      {/* A phone stacks the sections as one scrolling row above the pane; wider panes keep a sidebar. */}
+    <div
+      ref={overlayRef}
+      className={cn("absolute inset-0 z-50 flex bg-background", wide ? "flex-row" : "flex-col")}
+      data-testid="mail-settings"
+      role="dialog"
+      aria-modal="true"
+      aria-label={t("mailSettings.dialogLabel")}
+      onKeyDown={handleKeyDown}
+    >
+      {/* A narrow pane stacks the sections as one scrolling row above the content; wider panes keep a sidebar. */}
       <nav
-        className="flex shrink-0 gap-0.5 overflow-x-auto border-b border-border p-2 md:w-52 md:flex-col md:overflow-visible md:border-b-0 md:border-r md:p-3"
-        aria-label="Mail settings sections"
+        className={cn(
+          "flex shrink-0 gap-0.5",
+          wide ? "w-52 flex-col overflow-visible border-r border-border p-3" : "overflow-x-auto border-b border-border p-2",
+        )}
+        aria-label={t("mailSettings.sectionsLabel")}
       >
         <button
           type="button"
           onClick={onClose}
-          className="flex shrink-0 items-center gap-2 rounded-md px-2 py-1.5 text-sm text-muted-foreground hover:bg-surface-hover hover:text-foreground pointer-coarse:min-h-11 md:mb-2"
+          className={cn("flex shrink-0 items-center gap-2 rounded-md px-2 py-1.5 text-sm text-muted-foreground hover:bg-surface-hover hover:text-foreground pointer-coarse:min-h-11", wide && "mb-2")}
         >
           <ArrowLeft className="size-4" aria-hidden="true" />
-          Back to mail
+          {t("mailSettings.backToMail")}
         </button>
-        {MAIL_SETTINGS_PANES.map((candidate) => (
+        {panes.map((candidate) => (
           <button
             key={candidate.key}
             type="button"

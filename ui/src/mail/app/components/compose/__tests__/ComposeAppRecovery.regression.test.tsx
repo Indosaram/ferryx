@@ -8,8 +8,17 @@ import type { ComposeEmailRequest, SendRequestedOptions } from '../../../types';
 let lastModalProps: Record<string, any> = {};
 
 // The Toast module exports no `toast`; the mocked `useToast` hands this one to every caller.
-const { toast } = vi.hoisted(() => ({ toast: vi.fn<(kind: string, message: string) => void>() }));
-vi.mock('../../ui/Toast', () => ({ useToast: () => ({ toast }), ToastContainer: () => null }));
+const { toast, settingsState } = vi.hoisted(() => ({
+  toast: vi.fn<(kind: string, message: string) => void>(),
+  settingsState: { undoSendDelay: 5 },
+}));
+// The real module stays (errorToastMessage builds the structured error toast, U14); only the
+// toast sink is replaced.
+vi.mock('../../ui/Toast', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../ui/Toast')>()),
+  useToast: () => ({ toast }),
+  Toaster: () => null,
+}));
 
 vi.mock('../../../i18n', () => ({}));
 vi.mock('../../../mojo_client', () => ({
@@ -40,10 +49,10 @@ vi.mock('../../../api', () => ({
   listPinnedEmails: vi.fn(),
   md5Hash: vi.fn(),
   getAppSetting: vi.fn(),
-  startAutoSync: vi.fn(),
-  stopAutoSync: vi.fn(),
-  startScheduler: vi.fn(),
-  stopScheduler: vi.fn(),
+  startAutoSync: vi.fn(async () => undefined),
+  stopAutoSync: vi.fn(async () => undefined),
+  startScheduler: vi.fn(async () => undefined),
+  stopScheduler: vi.fn(async () => undefined),
   listCalendarEvents: vi.fn(),
   listAccountCalendars: vi.fn(),
   listCalendarCategories: vi.fn(),
@@ -51,6 +60,11 @@ vi.mock('../../../api', () => ({
   markRead: vi.fn(),
   getReplyContext: vi.fn(),
   sendEmail: vi.fn(),
+  scheduleSend: vi.fn(),
+  cancelScheduledSend: vi.fn(),
+  listScheduledSends: vi.fn(),
+  listAgentSendQueue: vi.fn(),
+  permanentDeleteEmail: vi.fn(),
   saveDraft: vi.fn(),
   updateDraft: vi.fn(),
   getForwardedAttachments: vi.fn(),
@@ -67,7 +81,7 @@ vi.mock('../../../hooks/useDeepLink', () => ({ useDeepLink: () => {} }));
 vi.mock('../../../hooks/useNetworkStatus', () => ({ useNetworkStatus: () => ({ isOnline: true, pendingMutationCount: 0 }) }));
 vi.mock('../../../hooks/useNotificationSound', () => ({ useNotificationSound: () => ({ playSound: vi.fn() }) }));
 vi.mock('../../../hooks/useNotifications', () => ({ useNotifications: () => ({ notify: vi.fn() }) }));
-vi.mock('../../../hooks/useSettings', () => ({ useSettings: () => ({ syncInterval: 0, sidebarWidth: 240, emailListWidth: 350, undoSendDelay: 5 }) }));
+vi.mock('../../../hooks/useSettings', () => ({ useSettings: () => ({ syncInterval: 0, sidebarWidth: 240, emailListWidth: 350, undoSendDelay: settingsState.undoSendDelay }) }));
 vi.mock('../../../components/account/AddAccountModal', () => ({ AddAccountModal: () => null }));
 vi.mock('../../../components/common/OnboardingTour', () => ({ OnboardingTour: () => null }));
 vi.mock('../../../components/calendar/CreateEventDialog', () => ({ CreateEventDialog: () => null }));
@@ -119,6 +133,15 @@ vi.mock('../ComposeModal', () => ({
   },
 }));
 
+/**
+ * Clicks Undo and waits for the cancel the app sent: Undo is async now (it cancels the
+ * backend ScheduleSend row before restoring the composition), so the click alone settles nothing.
+ */
+async function clickUndo(button: HTMLElement = screen.getByRole('button', { name: 'Undo' })) {
+  fireEvent.click(button);
+  await vi.mocked(api.cancelScheduledSend).mock.results.at(-1)?.value;
+}
+
 describe("App compose recovery & draft integration", () => {
   const folders = [createMockFolder({ folder_type: "Inbox" }), createMockFolder({ folder_type: "Drafts", id: "drafts-1" })];
 
@@ -138,6 +161,13 @@ describe("App compose recovery & draft integration", () => {
     vi.mocked(api.listPinnedEmails).mockResolvedValue([]);
     vi.mocked(api.searchEmails).mockResolvedValue({ emails: [], total_count: 0, query: "" });
     vi.mocked(api.sendEmail).mockResolvedValue({ status: 'sent' });
+    settingsState.undoSendDelay = 5;
+    // Undo send is a backend ScheduleSend row (contract C5); each call answers a new row id.
+    let nextRow = 0;
+    vi.mocked(api.scheduleSend).mockImplementation(async () => ({ id: `row-${++nextRow}` }) as never);
+    vi.mocked(api.cancelScheduledSend).mockResolvedValue({ changed: true, cancelled: true, status: 'cancelled' } as never);
+    vi.mocked(api.listScheduledSends).mockResolvedValue([]);
+    vi.mocked(api.listAgentSendQueue).mockResolvedValue([]);
     vi.mocked(api.saveDraft).mockResolvedValue('saved-pending');
     vi.mocked(api.updateDraft).mockResolvedValue(undefined);
     vi.mocked(api.deleteEmail).mockResolvedValue(undefined);
@@ -159,7 +189,8 @@ describe("App compose recovery & draft integration", () => {
     await act(async () => { render(<App />, { wrapper: TestProviders }); });
     await act(async () => { fireEvent.click(screen.getByText('Broken draft')); });
     expect(lastModalProps.isOpen).toBe(false);
-    expect(toast).toHaveBeenCalledWith('error', 'hydration failed');
+    // U14: a localized summary up front, the backend's own message behind "details".
+    expect(toast).toHaveBeenCalledWith('error', { summary: expect.any(String), detail: 'hydration failed' });
     expect(api.saveDraft).not.toHaveBeenCalled();
     expect(api.sendEmail).not.toHaveBeenCalled();
   });
@@ -170,26 +201,34 @@ describe("App compose recovery & draft integration", () => {
       await lastModalProps.onSendRequested({ account_id: 'acc-1', to: ['a@example.com'], subject: 'A', body_text: 'ciphertext' },
         { composition: { accountId: 'acc-1', body: 'secret', pgpEncrypt: true, smimeSign: false, smimeEncrypt: false } });
     });
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Undo' })); });
+    await act(async () => { await clickUndo(); });
     expect(lastModalProps.initialBody).toBe('secret');
     expect(lastModalProps.initialPgpEncrypt).toBe(true);
   });
 
-  it('persists pending plaintext and guards navigation before delivery', async () => {
+  it('hands the delayed send to the backend scheduler at now + the undo delay', async () => {
     await act(async () => { render(<App />, { wrapper: TestProviders }); });
+    const queuedAt = Date.now();
     await act(async () => {
       await lastModalProps.onSendRequested({ account_id: 'acc-1', to: ['a@example.com'], subject: 'A', body_text: 'ciphertext' },
         { composition: { accountId: 'acc-1', to: 'a@example.com', subject: 'A', body: 'secret', bodyHtml: '<b>secret</b>' } });
     });
-    expect(api.saveDraft).toHaveBeenCalledWith(expect.objectContaining({ body_text: 'secret', body_html: '<b>secret</b>' }));
-    const unload = new Event('beforeunload', { cancelable: true });
-    window.dispatchEvent(unload);
-    expect(unload.defaultPrevented).toBe(true);
+    expect(api.scheduleSend).toHaveBeenCalledTimes(1);
+    const scheduled = vi.mocked(api.scheduleSend).mock.calls[0][0];
+    expect(scheduled).toEqual(expect.objectContaining({ account_id: 'acc-1', to: ['a@example.com'], body_text: 'ciphertext' }));
+    // Timers are faked, so the clock has not moved: the row is due exactly undoSendDelay later.
+    expect(Date.parse(scheduled.scheduled_at)).toBe(queuedAt + 5000);
+    // The scheduled row is the only copy: no plaintext draft (F4) and no direct send.
+    expect(api.saveDraft).not.toHaveBeenCalled();
     expect(api.sendEmail).not.toHaveBeenCalled();
+    // The undo window ending leaves delivery to the daemon.
+    await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
+    expect(api.sendEmail).not.toHaveBeenCalled();
+    expect(api.cancelScheduledSend).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: 'Undo' })).not.toBeInTheDocument();
   });
 
-  it.each(['undo', 'failure'])('defers %s recovery until the active composition closes', async (mode) => {
-    vi.mocked(api.sendEmail).mockRejectedValueOnce(new Error('delivery failed'));
+  it('defers undo recovery until the active composition closes', async () => {
     await act(async () => { render(<App />, { wrapper: TestProviders }); });
     await act(async () => {
       await lastModalProps.onSendRequested({ account_id: 'acc-1', to: ['a@example.com'], subject: 'A', body_text: 'A body' },
@@ -197,10 +236,8 @@ describe("App compose recovery & draft integration", () => {
     });
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Compose' })); });
     const activeProps = lastModalProps;
-    await act(async () => {
-      if (mode === 'undo') fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
-      else await vi.advanceTimersByTimeAsync(5000);
-    });
+    await act(async () => { await clickUndo(); });
+    expect(api.cancelScheduledSend).toHaveBeenCalledWith('row-1');
     expect(lastModalProps.initialBody).toBe(activeProps.initialBody);
     expect(lastModalProps.initialTo).toBe(activeProps.initialTo);
     await act(async () => { lastModalProps.onClose(); });
@@ -233,7 +270,7 @@ describe("App compose recovery & draft integration", () => {
 
     // Simulate send of message 1
     await act(async () => {
-      lastModalProps.onSendRequested(
+      await lastModalProps.onSendRequested(
         { account_id: "acc-1", to: ["m1@example.com"], subject: "Msg 1", body_text: "Text 1" },
         { draftId: "draft-1", composition: { accountId: "acc-1", to: "m1@example.com", subject: "Msg 1", body: "Text 1", draftId: "draft-1" } }
       );
@@ -250,7 +287,7 @@ describe("App compose recovery & draft integration", () => {
 
     // Simulate send of message 2
     await act(async () => {
-      lastModalProps.onSendRequested(
+      await lastModalProps.onSendRequested(
         { account_id: "acc-1", to: ["m2@example.com"], subject: "Msg 2", body_text: "Text 2" },
         { draftId: "draft-2", composition: { accountId: "acc-1", to: "m2@example.com", subject: "Msg 2", body: "Text 2", draftId: "draft-2" } }
       );
@@ -261,7 +298,7 @@ describe("App compose recovery & draft integration", () => {
     expect(screen.getAllByRole("button", { name: "Undo" })).toHaveLength(2);
   });
 
-  it("C02 Undo restores full composition with original account/draft and does not delete draft", async () => {
+  it("C02 Undo cancels the scheduled row and restores the composition without its discarded draft", async () => {
     await act(async () => {
       render(<App />, { wrapper: TestProviders });
     });
@@ -271,31 +308,55 @@ describe("App compose recovery & draft integration", () => {
     });
 
     await act(async () => {
-      lastModalProps.onSendRequested(
+      await lastModalProps.onSendRequested(
         { account_id: "acc-1", to: ["client@example.com"], subject: "Confidential", body_text: "Body text" },
         { draftId: "draft-xyz", composition: { accountId: "acc-1", to: "client@example.com", subject: "Confidential", body: "Body text", draftId: "draft-xyz" } }
       );
       lastModalProps.onClose();
     });
 
+    // The scheduled row replaced the autosaved draft, so the draft is gone already.
+    expect(api.deleteEmail).toHaveBeenCalledWith("draft-xyz");
+
     // Click Undo
     const undoBtn = screen.getByRole("button", { name: "Undo" });
     await act(async () => {
-      fireEvent.click(undoBtn);
+      await clickUndo(undoBtn);
     });
 
-    // ComposeModal should be restored with original draftId, subject, body
+    // Undo cancels the backend row; nothing is sent.
+    expect(api.cancelScheduledSend).toHaveBeenCalledWith("row-1");
+    expect(api.sendEmail).not.toHaveBeenCalled();
+
+    // ComposeModal is restored with subject and body; the next autosave writes a fresh draft.
     expect(lastModalProps.isOpen).toBe(true);
-    expect(lastModalProps.initialDraftId).toBe("draft-xyz");
+    expect(lastModalProps.initialDraftId).toBeUndefined();
     expect(lastModalProps.initialSubject).toBe("Confidential");
     expect(lastModalProps.initialBody).toBe("Body text");
-
-    // Draft was NOT deleted
-    expect(api.deleteEmail).not.toHaveBeenCalled();
   });
 
-  it("C02 send failure restores full composition and does not silently queue mobile duplicate", async () => {
-    vi.mocked(api.sendEmail).mockRejectedValueOnce(new Error("SMTP 550 Relay access denied"));
+  it("C02 Undo after the scheduler picked the row up says it is too late and restores nothing", async () => {
+    vi.mocked(api.cancelScheduledSend).mockResolvedValueOnce({ changed: false, cancelled: false, status: "sending" } as never);
+    await act(async () => {
+      render(<App />, { wrapper: TestProviders });
+    });
+    await act(async () => {
+      await lastModalProps.onSendRequested(
+        { account_id: "acc-1", to: ["late@example.com"], subject: "Late", body_text: "Late body" },
+        { composition: { accountId: "acc-1", to: "late@example.com", subject: "Late", body: "Late body" } },
+      );
+    });
+    toast.mockClear();
+    await act(async () => {
+      await clickUndo();
+    });
+    expect(api.cancelScheduledSend).toHaveBeenCalledWith("row-1");
+    expect(toast.mock.calls.map(([kind]) => kind)).toEqual(["warning"]);
+    expect(lastModalProps.isOpen).toBe(false);
+  });
+
+  it("C02 a refused ScheduleSend keeps the draft and offers no undo", async () => {
+    vi.mocked(api.scheduleSend).mockRejectedValueOnce(new Error("scheduler unavailable"));
 
     await act(async () => {
       render(<App />, { wrapper: TestProviders });
@@ -305,32 +366,29 @@ describe("App compose recovery & draft integration", () => {
       fireEvent.click(screen.getByRole("button", { name: "Compose" }));
     });
 
+    // The rejection reaches the compose form, which keeps the composition open and shows it.
+    let refusal: unknown;
     await act(async () => {
-      lastModalProps.onSendRequested(
-        { account_id: "acc-1", to: ["dest@example.com"], subject: "Failed Send", body_text: "Lost text" },
-        { draftId: "draft-fail", composition: { accountId: "acc-1", to: "dest@example.com", subject: "Failed Send", body: "Lost text", draftId: "draft-fail" } }
-      );
-      lastModalProps.onClose();
+      try {
+        await lastModalProps.onSendRequested(
+          { account_id: "acc-1", to: ["dest@example.com"], subject: "Failed Send", body_text: "Lost text" },
+          { draftId: "draft-fail", composition: { accountId: "acc-1", to: "dest@example.com", subject: "Failed Send", body: "Lost text", draftId: "draft-fail" } }
+        );
+      } catch (error) {
+        refusal = error;
+      }
     });
+    expect(refusal).toEqual(new Error("scheduler unavailable"));
 
-    // Advance timer past delay
-    await act(async () => {
-      vi.advanceTimersByTime(6000);
-    });
-
-    // Must restore composition on failure so work is not lost
-    expect(lastModalProps.isOpen).toBe(true);
-    expect(lastModalProps.initialDraftId).toBe("draft-fail");
-    expect(lastModalProps.initialSubject).toBe("Failed Send");
-    expect(lastModalProps.initialBody).toBe("Lost text");
-
-    // Must NOT delete draft on failure
+    expect(screen.queryByRole("button", { name: "Undo" })).not.toBeInTheDocument();
+    // Must NOT delete the draft when nothing was scheduled
     expect(api.deleteEmail).not.toHaveBeenCalled();
-    // Must NOT call queueEmail (no silent mobile duplicate queue)
+    // Must NOT fall back to a direct send or a silent mobile duplicate queue
+    expect(api.sendEmail).not.toHaveBeenCalled();
     expect(api.queueEmail).not.toHaveBeenCalled();
   });
 
-  it("C02 deletes draft only after actual acknowledged delivery", async () => {
+  it("C02 discards the draft once the backend holds the scheduled row and never sends directly", async () => {
     await act(async () => {
       render(<App />, { wrapper: TestProviders });
     });
@@ -340,42 +398,46 @@ describe("App compose recovery & draft integration", () => {
     });
 
     await act(async () => {
-      lastModalProps.onSendRequested(
+      await lastModalProps.onSendRequested(
         { account_id: "acc-1", to: ["dest@example.com"], subject: "Success", body_text: "Sent" },
         { draftId: "draft-del", composition: { accountId: "acc-1", to: "dest@example.com", subject: "Success", body: "Sent", draftId: "draft-del" } }
       );
       lastModalProps.onClose();
     });
 
-    // Before timer completes, draft is NOT deleted
-    expect(api.deleteEmail).not.toHaveBeenCalled();
+    // The scheduled row is the source of truth: the draft goes right away, not after delivery,
+    // so it cannot be sent a second time from Drafts.
+    expect(api.scheduleSend).toHaveBeenCalledTimes(1);
+    expect(api.deleteEmail).toHaveBeenCalledWith("draft-del");
 
-    // Advance timer past delay
+    // Advance timer past delay: the daemon delivers, the UI does not.
     await act(async () => {
       vi.advanceTimersByTime(6000);
     });
-
-    // Now sendEmail was called and succeeded, so deleteEmail is called for the draft!
-    expect(api.sendEmail).toHaveBeenCalledTimes(1);
-    expect(api.deleteEmail).toHaveBeenCalledWith("draft-del");
+    expect(api.sendEmail).not.toHaveBeenCalled();
+    expect(api.deleteEmail).toHaveBeenCalledTimes(1);
   });
 
   it.each([
     ['sent', 'success'], ['queued', 'info'], ['uncertain', 'warning'],
-  ] as const)('reports shell %s receipt without a second queue', async (status, severity) => {
+  ] as const)('reports shell %s receipt without a second queue when undo send is off', async (status, severity) => {
+    // With no undo delay the shell sends directly; the receipt decides the toast.
+    settingsState.undoSendDelay = 0;
     vi.mocked(api.sendEmail).mockResolvedValueOnce({ status });
     await act(async () => { render(<App />, { wrapper: TestProviders }); });
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Compose' })); });
+    // The direct send is awaited by onSendRequested, so its receipt toast lands inside this act.
+    toast.mockClear();
     await act(async () => {
-      lastModalProps.onSendRequested(
+      await lastModalProps.onSendRequested(
         { account_id: 'acc-1', to: ['dest@example.com'], subject: 'Receipt', body_text: 'Body' },
         { draftId: 'receipt-draft', composition: { accountId: 'acc-1', to: 'dest@example.com', subject: 'Receipt', body: 'Body', draftId: 'receipt-draft' } },
       );
       lastModalProps.onClose();
     });
-    toast.mockClear();
     await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
     expect(api.sendEmail).toHaveBeenCalledOnce();
+    expect(api.scheduleSend).not.toHaveBeenCalled();
     expect(api.queueEmail).not.toHaveBeenCalled();
     expect(api.deleteEmail).toHaveBeenCalledWith('receipt-draft');
     expect(toast.mock.calls.map(([kind]) => kind)).toEqual([severity]);

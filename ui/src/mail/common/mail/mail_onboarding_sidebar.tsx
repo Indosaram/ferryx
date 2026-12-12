@@ -15,10 +15,11 @@ export function MailOnboardingSidebar({ accounts, t = defaultMailOnboardingStrin
       <p className="text-sm text-muted-foreground">{t('onboarding.sidebarBody', 'Connect an account now so Mail is ready when you finish setup.')}</p>
       <p className="text-sm text-muted-foreground">
         {accounts.length > 0
-          ? t('onboarding.sidebarConnectedCount', '{{count}} account{{plural}} connected.', {
-              count: accounts.length,
-              plural: accounts.length === 1 ? '' : 's',
-            })
+          ? t(
+              'onboarding.sidebarConnectedCount',
+              accounts.length === 1 ? '{{count}} account connected.' : '{{count}} accounts connected.',
+              {count: accounts.length},
+            )
           : t('onboarding.sidebarSkipBody', 'You can skip this step and add accounts later.')}
       </p>
     </>

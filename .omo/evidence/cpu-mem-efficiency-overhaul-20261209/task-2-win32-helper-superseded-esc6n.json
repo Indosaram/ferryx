@@ -1,0 +1,82 @@
+{
+  "schemaVersion": 1,
+  "scenario": "helper",
+  "platform": "win32-x64",
+  "gitSha": "229fbc47a391428ced004a1f55359edd3f57aca6",
+  "harnessGitSha": "b7fbbf7b0acd247a8d3abc1ca73187f9b8de3638",
+  "params": {
+    "sessions": 20,
+    "minutes": 10,
+    "bytesPerTick": 0,
+    "keeper": "off",
+    "ptys": 40,
+    "dagSubs": 4,
+    "sampleMs": 1000,
+    "binSourceDir": "C:\\Users\\sook\\ferryx-wt\\cpu-mem-t2-base-20261210",
+    "bins": {
+      "helper": {
+        "path": "C:\\Users\\sook\\ferryx-wt\\.target\\debug\\ferryx-remote-helper.exe",
+        "sha256": "4dd5050484c25b2dd5527913ab0f186cb7b08bb4d901cf7b81814b7af3125c75"
+      }
+    },
+    "helperPtys": 40,
+    "helperDagSubs": 4,
+    "settleS": 10,
+    "workloadAtEnd": {
+      "helperPtys": 40
+    }
+  },
+  "processes": {
+    "helper": {
+      "cpuPctAvg": 1.0538,
+      "cpuSecPerMiBOut": null,
+      "threadsMax": 57,
+      "footprintMiBP50": 5.77,
+      "footprintMiBMax": 5.89,
+      "wakeupsPerSec": 319.136,
+      "childForks": 0,
+      "childSpawnsLongLived": 0,
+      "pid": 12320
+    }
+  },
+  "tunnelSidecarWrites": null,
+  "outBytes": 0,
+  "coverage": {
+    "helper": {
+      "samples": 601,
+      "cpuObservations": 600,
+      "footprintObservations": 600,
+      "wakeupObservations": 587,
+      "forkWatchScans": 38233,
+      "forkWatchMaxGapMs": 47,
+      "samplerTimeouts": 1
+    }
+  },
+  "verdict": "pass",
+  "exitCode": 0,
+  "errors": [],
+  "notes": [
+    "teardown: swept 80 descendant process(es) of the spawned roots"
+  ],
+  "startedAt": "2026-12-10T13:03:20.056Z",
+  "endedAt": "2026-12-10T13:13:33.136Z",
+  "output": {
+    "requestedBytes": 0,
+    "observedBytes": 0,
+    "gaps": 0,
+    "readerErrors": 0
+  },
+  "childWatch": {
+    "helper": {
+      "forks": 0,
+      "longLived": [],
+      "byName": {},
+      "baselineChildren": 80,
+      "scans": 38233,
+      "maxGapMs": 47,
+      "method": "toolhelp32-snapshot"
+    }
+  },
+  "comparison": null,
+  "gates": null
+}

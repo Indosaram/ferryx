@@ -1,4 +1,5 @@
 import '@testing-library/jest-dom/vitest';
+import {isMacShortcutPlatform} from '../../lib/shortcuts';
 
 import {act, fireEvent, render, screen} from '@testing-library/react';
 import {beforeEach, describe, expect, it, vi} from 'vitest';
@@ -157,9 +158,14 @@ describe('rendered Mail lifecycle acceptance', () => {
   it('keeps onboarding commands reachable from the keyboard', async () => {
     mojo.handler.listAccounts.mockResolvedValue(accountsResult([]));
     renderLifecycleApp();
-    await screen.findByText('Choose your email provider');
+    const inside = await screen.findByText('Choose your email provider');
+    const mod = isMacShortcutPlatform() ? {metaKey: true} : {ctrlKey: true};
 
-    fireEvent.keyDown(window, {key: 'k', ctrlKey: true});
+    // Mod+K is the app's command palette; mail never takes it.
+    fireEvent.keyDown(inside, {key: 'k', ...mod});
+    expect(screen.queryByText('Mail commands')).toBeNull();
+    // The mail palette is Mod+Shift+K, from inside the mail client.
+    fireEvent.keyDown(inside, {key: 'K', shiftKey: true, ...mod});
     expect(screen.getByText('Mail commands')).toBeInTheDocument();
   });
 

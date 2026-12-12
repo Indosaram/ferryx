@@ -126,21 +126,51 @@ fn is_drafts_folder(name: &str, path: &str) -> bool {
     false
 }
 
+/// Trash folder names servers use when they do not advertise `\Trash`
+/// (RFC 6154), lowercased. Matched against the whole name or path and against
+/// the last hierarchy segment (`INBOX.Papierkorb`, `INBOX/Corbeille`). A Trash
+/// that is not recognised turns every delete into a refusal (`MAIL_NO_TRASH`),
+/// so the list is deliberately broad.
+pub const LOCALIZED_TRASH_NAMES: &[&str] = &[
+    // English
+    "trash", "deleted", "deleted items", "deleted messages", "deleted mail",
+    // German
+    "papierkorb", "gelöschte elemente", "gelöschte objekte", "gelöschte nachrichten",
+    // French
+    "corbeille", "éléments supprimés", "messages supprimés",
+    // Spanish
+    "papelera", "elementos eliminados", "mensajes eliminados",
+    // Italian
+    "cestino", "posta eliminata", "elementi eliminati",
+    // Portuguese
+    "lixeira", "lixo", "itens excluídos", "itens eliminados", "mensagens excluídas",
+    // Dutch
+    "prullenbak", "verwijderde items", "verwijderde berichten",
+    // Scandinavian
+    "papperskorg", "papperskorgen", "borttagna meddelanden", "borttaget",
+    "papirkurv", "slettede elementer", "slettet post", "roskakori", "poistetut",
+    // Polish, Czech, Hungarian, Turkish, Greek
+    "kosz", "elementy usunięte", "koš", "odstraněná pošta", "kuka", "törölt elemek",
+    "çöp kutusu", "silinmiş öğeler", "κάδος απορριμμάτων", "διαγραμμένα",
+    // Russian, Ukrainian
+    "корзина", "удаленные", "удалённые", "удаленные элементы", "кошик", "видалені",
+    // Japanese
+    "ゴミ箱", "ごみ箱", "削除済みアイテム", "削除済み",
+    // Chinese. Not 垃圾箱: QQ Mail uses it for spam, and a delete must never land there.
+    "已删除", "已删除邮件", "废纸篓", "已刪除", "已刪除郵件", "垃圾桶",
+    // Korean
+    "휴지통", "삭제", "지운편지함", "삭제된 항목",
+];
+
+/// The last hierarchy segment of a folder path or name.
+fn leaf_segment(value: &str) -> &str {
+    value.rsplit(['/', '.']).next().unwrap_or(value).trim()
+}
+
 fn is_trash_folder(name: &str, path: &str) -> bool {
-    let trash_patterns = [
-        "trash",
-        "deleted",
-        "deleted items",
-        "휴지통",
-        "삭제",
-        "deleted messages",
-    ];
-    for pattern in &trash_patterns {
-        if name == *pattern || path == *pattern {
-            return true;
-        }
-    }
-    false
+    [name, path, leaf_segment(name), leaf_segment(path)]
+        .iter()
+        .any(|candidate| LOCALIZED_TRASH_NAMES.contains(candidate))
 }
 
 fn is_spam_folder(name: &str, path: &str) -> bool {
@@ -351,6 +381,49 @@ mod tests {
             delimiter: Some("/".to_string()),
         };
         assert_eq!(classify_folder(&metadata), FolderType::Trash);
+    }
+
+    #[test]
+    fn localized_trash_names_are_recognised_without_special_use() {
+        for (path, display) in [
+            ("Papierkorb", "Papierkorb"),
+            ("INBOX.Papierkorb", "INBOX.Papierkorb"),
+            ("INBOX/Corbeille", "INBOX/Corbeille"),
+            ("Papelera", "Papelera"),
+            ("Cestino", "Cestino"),
+            ("Lixeira", "Lixeira"),
+            ("Prullenbak", "Prullenbak"),
+            ("&MLQw33ux-", "ゴミ箱"),
+            ("&XfJSIJZk-", "已删除"),
+            ("&BBoEPgRABDcEOAQ9BDA-", "Корзина"),
+            ("Kosz", "Kosz"),
+            ("Papperskorg", "Papperskorg"),
+            ("Deleted Items", "Deleted Items"),
+            ("&1zTJwNG1-", "휴지통"),
+        ] {
+            let metadata = FolderMetadata {
+                raw_path: path.to_string(),
+                display_name: display.to_string(),
+                attributes: vec![],
+                is_selectable: true,
+                is_canonical: true,
+                delimiter: Some("/".to_string()),
+            };
+            assert_eq!(classify_folder(&metadata), FolderType::Trash, "{display} must be Trash");
+        }
+    }
+
+    #[test]
+    fn trash_leaf_matching_does_not_swallow_ordinary_folders() {
+        let metadata = FolderMetadata {
+            raw_path: "Projects/Trash Talk".to_string(),
+            display_name: "Projects/Trash Talk".to_string(),
+            attributes: vec![],
+            is_selectable: true,
+            is_canonical: true,
+            delimiter: Some("/".to_string()),
+        };
+        assert_eq!(classify_folder(&metadata), FolderType::Custom);
     }
 
     #[test]

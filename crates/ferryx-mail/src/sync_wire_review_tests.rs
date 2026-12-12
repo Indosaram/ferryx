@@ -22,7 +22,7 @@ async fn tick(ctx: &Arc<AppCtx>, mailbox: Arc<Mutex<tls::Mailbox>>) -> Vec<Strin
 
 async fn tick_with_count(ctx: &Arc<AppCtx>, mailbox: Arc<Mutex<tls::Mailbox>>) -> (Vec<String>, usize) {
     let conn = ctx.pool.get().unwrap();
-    let auth = resolve_account_auth(&conn, &ctx.credential_key, "acc1").unwrap();
+    let auth = crate::account::resolve_account_auth(&conn, &ctx.credential_key, "acc1").unwrap();
     let target = sync_targets(&conn, "acc1").unwrap().into_iter().find(|f| f.id == "fold1").unwrap();
     drop(conn);
     let peer = tls::Peer::new(move |tag, command| mailbox.lock().unwrap().reply(tag, command));
@@ -71,7 +71,7 @@ async fn history_epoch_change_discards_entire_fetched_batch() {
     tick(&ctx, mailbox.clone()).await;
     let before = rows(&ctx);
     let db = ctx.pool.get().unwrap();
-    let auth = resolve_account_auth(&db, &ctx.credential_key, "acc1").unwrap();
+    let auth = crate::account::resolve_account_auth(&db, &ctx.credential_key, "acc1").unwrap();
     let target = sync_targets(&db, "acc1").unwrap().into_iter().find(|f| f.id == "fold1").unwrap();
     drop(db);
     let (peer_tx, peer_rx) = tokio::sync::oneshot::channel();
@@ -110,7 +110,7 @@ async fn incomplete_recent_page_preserves_cached_history() {
     let before = rows(&ctx);
     assert_eq!(before.len(), 1001);
     let db = ctx.pool.get().unwrap();
-    let auth = resolve_account_auth(&db, &ctx.credential_key, "acc1").unwrap();
+    let auth = crate::account::resolve_account_auth(&db, &ctx.credential_key, "acc1").unwrap();
     let target = sync_targets(&db, "acc1").unwrap().into_iter().find(|f| f.id == "fold1").unwrap();
     drop(db);
     let (peer_tx, peer_rx) = tokio::sync::oneshot::channel();

@@ -2,15 +2,16 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Clock, Search } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
+// `description` is an i18n key, translated where the suggestion renders.
 const OPERATORS = [
-  { prefix: "from:", description: "Filter by sender" },
-  { prefix: "to:", description: "Filter by recipient" },
-  { prefix: "has:", description: "Filter by property" },
-  { prefix: "is:", description: "Filter by status" },
-  { prefix: "before:", description: "Before a date" },
-  { prefix: "after:", description: "After a date" },
-  { prefix: "subject:", description: "Filter by subject" },
-  { prefix: "in:", description: "Search in folder" },
+  { prefix: "from:", description: "search.operators.from" },
+  { prefix: "to:", description: "search.operators.to" },
+  { prefix: "has:", description: "search.operators.has" },
+  { prefix: "is:", description: "search.operators.is" },
+  { prefix: "before:", description: "search.operators.before" },
+  { prefix: "after:", description: "search.operators.after" },
+  { prefix: "subject:", description: "search.operators.subject" },
+  { prefix: "in:", description: "search.operators.in" },
 ] as const;
 
 const HAS_VALUES = ["attachment"] as const;
@@ -254,7 +255,7 @@ export function SearchAutocomplete({
           )}
           <span className="min-w-0 flex-1 truncate font-medium">{suggestion.text}</span>
           {suggestion.description && (
-            <span className="shrink-0 text-xs text-muted-foreground">{suggestion.description}</span>
+            <span className="shrink-0 text-xs text-muted-foreground">{t(suggestion.description)}</span>
           )}
         </button>
       ))}

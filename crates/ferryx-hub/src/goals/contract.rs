@@ -27,7 +27,7 @@ pub struct Requirement {
     pub text: String,
     pub verifier: String,
     pub status: RequirementStatus,
-    /// Evidence ref ids, e.g. `sig:0`, `git:clean`, `screen:<rev>`.
+    /// Evidence ref ids, e.g. `sig:0`, `git:clean`, `observer:state`.
     pub evidence: Vec<String>,
     pub updated_at: String,
 }

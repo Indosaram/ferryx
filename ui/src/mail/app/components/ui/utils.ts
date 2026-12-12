@@ -1,3 +1,6 @@
+import i18n from "i18next";
+import { intlLocale } from "../../i18n/language";
+
 export function getInitials(name: string): string {
   return name
     .split(/[\s@]+/)
@@ -14,30 +17,41 @@ export function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export function formatRelativeDate(dateStr: string): string {
+/** The mail UI language, for Intl formatters (see i18n/language.ts). */
+export function mailIntlLocale(language?: string): string {
+  return intlLocale(language ?? i18n.resolvedLanguage ?? i18n.language);
+}
+
+/**
+ * A calendar date in the mail language: "Mar 20" / "3월 20일" this year, with the year added for any
+ * other year ("Mar 20, 2024" / "2024년 3월 20일") so old mail is never ambiguous.
+ */
+export function formatShortDate(date: Date, now: Date = new Date(), language?: string): string {
+  const sameYear = date.getFullYear() === now.getFullYear();
+  return date.toLocaleDateString(mailIntlLocale(language), {
+    month: "short",
+    day: "numeric",
+    ...(sameYear ? {} : { year: "numeric" }),
+  });
+}
+
+/** Relative time ("10m ago" / "10분 전", "yesterday" / "어제") in the mail language. */
+export function formatRelativeDate(dateStr: string, language?: string): string {
   const date = new Date(dateStr);
   if (isNaN(date.getTime())) return "";
 
   const now = new Date();
   const diffMs = now.getTime() - date.getTime();
-  if (diffMs < 0) {
-    return date.toLocaleDateString("en-US", {
-      month: "short",
-      day: "numeric",
-    });
-  }
+  if (diffMs < 0) return formatShortDate(date, now, language);
 
   const diffMins = Math.floor(diffMs / 60000);
   const diffHours = Math.floor(diffMs / 3600000);
   const diffDays = Math.floor(diffMs / 86400000);
 
-  if (diffMins < 1) return "just now";
-  if (diffMins < 60) return `${diffMins}m ago`;
-  if (diffHours < 24) return `${diffHours}h ago`;
-  if (diffDays === 1) return "yesterday";
-  if (diffDays < 7) return `${diffDays}d ago`;
-  return date.toLocaleDateString("en-US", {
-    month: "short",
-    day: "numeric",
-  });
+  if (diffMins < 1) return i18n.t("dates.justNow", { lng: language });
+  const rtf = new Intl.RelativeTimeFormat(mailIntlLocale(language), { numeric: "auto", style: "narrow" });
+  if (diffMins < 60) return rtf.format(-diffMins, "minute");
+  if (diffHours < 24) return rtf.format(-diffHours, "hour");
+  if (diffDays < 7) return rtf.format(-diffDays, "day");
+  return formatShortDate(date, now, language);
 }

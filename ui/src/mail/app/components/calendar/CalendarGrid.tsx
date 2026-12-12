@@ -1,4 +1,5 @@
 import { useMemo, useState, useCallback, useEffect, useRef } from "react";
+import { getMailItem, MAIL_CALENDAR_WEEK_START_STORAGE_KEY } from "@/lib/storageKeys";
 import { Calendar, dateFnsLocalizer, type Event as RbcEvent } from "react-big-calendar";
 import { useMailPaneWidth } from "../../pane_width";
 import { cn } from "../../lib/utils";
@@ -6,6 +7,7 @@ import dragAndDropModule from "react-big-calendar/lib/addons/dragAndDrop";
 import { format, parse, startOfWeek, endOfWeek, getDay, addMonths, subMonths, addWeeks, subWeeks, addDays, subDays } from "date-fns";
 import { enUS, ko } from "date-fns/locale";
 import { useTranslation } from "react-i18next";
+import i18next from "i18next";
 import { resolveDragAndDrop } from "./dragAndDropImport";
 import { RefreshCw, Search, ChevronLeft, ChevronRight, X, Calendar as CalendarIcon, Printer, Lock, Repeat, Video, MapPin, Copy, Download, Globe, Trash2 } from "lucide-react";
 import { Button } from "../ui/Button";
@@ -74,7 +76,7 @@ const localizer = dateFnsLocalizer({
   format,
   parse,
   startOfWeek: (date: Date) => {
-    const ws = localStorage.getItem("maho-calendar.week_start") || "0";
+    const ws = getMailItem(MAIL_CALENDAR_WEEK_START_STORAGE_KEY) || "0";
     const startOn = Number(ws) as 0 | 1 | 6;
     return startOfWeek(date, { weekStartsOn: startOn });
   },
@@ -119,7 +121,7 @@ function toRbcEvent(e: CalendarEvent, timezone: string): RbcCalendarEvent {
   }
 
   return {
-    title: e.summary || "(No title)",
+    title: e.summary || i18next.t("calendar.untitled"),
     start,
     end,
     allDay: e.all_day,
@@ -510,7 +512,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
           travel_time_minutes: resource.travel_time_minutes || undefined,
           event_type: resource.event_type || undefined,
         });
-        toast("success", "Event duplicated via drag!");
+        toast("success", t("calendar.grid.duplicatedByDrag"));
       } else {
         const resolved = await resolveScope(resource, "edit");
         if (!resolved) return;
@@ -588,7 +590,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
         }
       }
       if (parts.length === 0) {
-        toast("warning", "No events found to export");
+        toast("warning", t("calendar.grid.nothingToExport"));
         return;
       }
       const combined = [
@@ -608,7 +610,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
       link.click();
       document.body.removeChild(link);
       URL.revokeObjectURL(url);
-      toast("success", `Exported ${selectedEventIds.length} events as .ics`);
+      toast("success", t("calendar.grid.exported", { count: selectedEventIds.length }));
       setSelectedEventIds([]);
     } catch (err) {
       toast("error", err instanceof Error ? err.message : String(err));
@@ -661,7 +663,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
                       </span>
                       {isReauth && (
                         <span className="text-[10px] bg-status-warning-container text-status-warning-on border border-status-warning-border/30 px-1 rounded font-semibold shrink-0">
-                          Reauth Required
+                          {t("calendar.grid.reauthRequired")}
                         </span>
                       )}
                     </div>
@@ -687,7 +689,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
                             />
                             <span className="truncate flex-1">{cal.summary}</span>
                             {isReadOnly && (
-                              <Lock size={11} className="shrink-0 text-muted-foreground opacity-60" aria-label="Read-only" />
+                              <Lock size={11} className="shrink-0 text-muted-foreground opacity-60" aria-label={t("calendar.grid.readOnly")} />
                             )}
                           </button>
                         );
@@ -702,9 +704,9 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
 
         {/* Legend */}
         <div className="pt-2 border-t border-border/60 text-[10px] text-muted-foreground flex flex-wrap gap-x-2 gap-y-1">
-          <span>○ Meeting</span>
-          <span>⧗ Focus Time</span>
-          <span>◇ Out of Office</span>
+          <span>○ {t("calendar.grid.legendMeeting")}</span>
+          <span>⧗ {t("calendar.grid.legendFocus")}</span>
+          <span>◇ {t("calendar.grid.legendOoo")}</span>
         </div>
 
         {/* Today Panel */}
@@ -758,7 +760,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
                       }}
                       className="w-full text-left px-3 py-2 text-xs rounded-md hover:bg-surface-hover transition-colors flex flex-col gap-0.5"
                     >
-                      <span className="font-semibold text-foreground truncate">{ev.summary || "(No title)"}</span>
+                      <span className="font-semibold text-foreground truncate">{ev.summary || t("calendar.untitled")}</span>
                       <span className="text-[10px] text-muted-foreground">
                         {ev.dtstart.substring(0, 10)}
                         {ev.location ? ` @ ${ev.location}` : ""}
@@ -828,7 +830,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
             {selectedEventIds.length > 0 && (
               <div className="flex items-center gap-2 pr-2 border-r border-border/60">
                 <span className="text-[10px] bg-primary/10 text-primary px-2 py-1 rounded font-semibold">
-                  {selectedEventIds.length} selected
+                  {t("calendar.grid.selected", { count: selectedEventIds.length })}
                 </span>
                  <Button
                   variant="destructive"
@@ -836,7 +838,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
                   onClick={handleDeleteSelectedEvents}
                   className="h-8 px-2 text-[10px]"
                 >
-                  Delete Selected
+                  {t("calendar.grid.deleteSelected")}
                 </Button>
                 {calendars.length > 1 && (
                   <select
@@ -856,7 +858,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
                               });
                             }
                           }));
-                          toast("success", `Moved ${selectedEventIds.length} events successfully!`);
+                          toast("success", t("calendar.grid.movedMany", { count: selectedEventIds.length }));
                           void reloadEvents();
                           setSelectedEventIds([]);
                         } catch (err) {
@@ -867,7 +869,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
                     }}
                     className="h-8 rounded-lg border border-input bg-background/50 px-2 text-[10px] focus:outline-none focus:ring-1 focus:ring-ring"
                   >
-                    <option value="">Move selected to...</option>
+                    <option value="">{t("calendar.grid.moveSelectedTo")}</option>
                     {calendars.map(cal => (
                       <option key={cal.id} value={cal.calendar_id}>
                         {cal.summary}
@@ -881,7 +883,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
                   onClick={() => void handleExportSelectedEvents()}
                   className="h-8 px-2 text-[10px]"
                 >
-                  Export .ics
+                  {t("calendar.grid.exportIcs")}
                 </Button>
                 <Button
                   variant="outline"
@@ -889,7 +891,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
                   onClick={() => setSelectedEventIds([])}
                   className="h-8 px-2 text-[10px]"
                 >
-                  Deselect
+                  {t("calendar.grid.deselect")}
                 </Button>
               </div>
             )}
@@ -900,18 +902,18 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
                   type="text"
                   value={quickAddText}
                   onChange={(e) => setQuickAddText(e.target.value)}
-                  placeholder="Quick add: 'Dinner tomorrow at 7pm'"
+                  placeholder={t("calendar.grid.quickAddPlaceholder")}
                   className="flex h-8 w-full rounded-lg border border-input bg-transparent px-3 py-1 text-xs shadow-sm transition-colors placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-ring"
                 />
                 <Button type="submit" size="sm" className="h-8 px-3 text-xs shrink-0 bg-primary/15 hover:bg-primary/25 border border-primary/35 text-foreground hover:text-foreground">
-                  Add
+                  {t("calendar.grid.quickAdd")}
                 </Button>
               </form>
               {quickAddPreview && (
                 <div className="text-[10px] text-muted-foreground truncate max-w-xs px-1">
-                  Preview: <span className="font-medium text-foreground">{quickAddPreview.summary}</span> · {quickAddPreview.start} · {quickAddPreview.end}
+                  {t("calendar.grid.preview")} <span className="font-medium text-foreground">{quickAddPreview.summary}</span> · {quickAddPreview.start} · {quickAddPreview.end}
                   {quickAddPreview.location && ` · ${quickAddPreview.location}`}
-                  {quickAddPreview.isAssumed && <span className="ml-1 text-status-warning-on font-semibold">(assumed time)</span>}
+                  {quickAddPreview.isAssumed && <span className="ml-1 text-status-warning-on font-semibold">{t("calendar.grid.assumedTime")}</span>}
                 </div>
               )}
             </div>
@@ -922,12 +924,12 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
                 onChange={(e) => setSelectedTimezone(e.target.value)}
                 className="h-8 rounded-lg border border-input bg-background/50 px-2 text-xs focus:outline-none focus:ring-1 focus:ring-ring"
               >
-                <option value={Intl.DateTimeFormat().resolvedOptions().timeZone}>Local ({Intl.DateTimeFormat().resolvedOptions().timeZone.split("/").pop()})</option>
+                <option value={Intl.DateTimeFormat().resolvedOptions().timeZone}>{t("calendar.grid.localZone", { zone: Intl.DateTimeFormat().resolvedOptions().timeZone.split("/").pop() })}</option>
                 <option value="UTC">UTC</option>
-                <option value="America/New_York">New York (EST/EDT)</option>
-                <option value="Europe/London">London (GMT/BST)</option>
-                <option value="Asia/Tokyo">Tokyo (JST)</option>
-                <option value="Asia/Seoul">Seoul (KST)</option>
+                <option value="America/New_York">{t("calendar.tz.newYork")}</option>
+                <option value="Europe/London">{t("calendar.tz.london")}</option>
+                <option value="Asia/Tokyo">{t("calendar.tz.tokyo")}</option>
+                <option value="Asia/Seoul">{t("calendar.tz.seoul")}</option>
               </select>
             </div>
           </div>
@@ -1043,20 +1045,20 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
                                 <TooltipTrigger asChild>
                                   <div className="w-full h-full truncate text-xs font-medium flex items-center justify-between gap-1">
                                     <span className="truncate flex items-center gap-1">
-                                      {isReadOnly && <Lock size={11} className="shrink-0" aria-label="Read-only" />}
+                                      {isReadOnly && <Lock size={11} className="shrink-0" aria-label={t("calendar.grid.readOnly")} />}
                                       {resource.event_type === "outOfOffice" && <span className="text-[9px] font-bold text-status-warning-on bg-status-warning-container px-0.5 rounded shrink-0">OOO</span>}
-                                      {resource.event_type === "focusTime" && <span className="text-[9px] font-bold text-status-working-on bg-status-working-container px-0.5 rounded shrink-0">Focus</span>}
+                                      {resource.event_type === "focusTime" && <span className="text-[9px] font-bold text-status-working-on bg-status-working-container px-0.5 rounded shrink-0">{t("calendar.grid.focusBadge")}</span>}
                                       {event.title}
                                     </span>
                                     <div className="flex items-center gap-1 shrink-0">
                                       {isRecurring && (
-                                        <Repeat size={11} className="opacity-75" aria-label="Recurring event" />
+                                        <Repeat size={11} className="opacity-75" aria-label={t("calendar.grid.recurring")} />
                                       )}
                                       {resource.hangout_link && (
-                                        <Video size={11} className="opacity-75" aria-label="Has Meet Link" />
+                                        <Video size={11} className="opacity-75" aria-label={t("calendar.grid.hasMeetLink")} />
                                       )}
                                       {attSummary && (
-                                        <span className="text-[9px] bg-muted/60 px-1 rounded select-none font-semibold text-muted-foreground" title={`Accepted: ${attSummary.accepted}, Declined: ${attSummary.declined}, Pending: ${attSummary.pending}`}>
+                                        <span className="text-[9px] bg-muted/60 px-1 rounded select-none font-semibold text-muted-foreground" title={t("calendar.grid.attendeeSummary", { accepted: attSummary.accepted, declined: attSummary.declined, pending: attSummary.pending })}>
                                           ✓{attSummary.accepted} ✗{attSummary.declined} ?{attSummary.pending}
                                         </span>
                                       )}
@@ -1064,7 +1066,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
                                   </div>
                                 </TooltipTrigger>
                                 <TooltipContent side="top" className="p-3 max-w-sm space-y-1 bg-popover text-popover-foreground border border-border shadow-md rounded-md z-50">
-                                  <p className="font-semibold text-sm">{resource.summary || "(No title)"}</p>
+                                  <p className="font-semibold text-sm">{resource.summary || t("calendar.untitled")}</p>
                                   <p className="text-xs text-muted-foreground">
                                     {resource.dtstart.substring(0, 10)}
                                     {resource.dtend && ` - ${resource.dtend.substring(0, 10)}`}
@@ -1089,27 +1091,27 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
                           {!isBulk ? (
                             <>
                               <ContextMenuItem onClick={() => onSelectEvent(resource)}>
-                                View Details
+                                {t("calendar.grid.viewDetails")}
                               </ContextMenuItem>
                               <ContextMenuItem onClick={() => editEvent(resource)} disabled={isReadOnly}>
-                                Edit Event
+                                {t("calendar.grid.editEvent")}
                                 <ContextMenuShortcut>E</ContextMenuShortcut>
                               </ContextMenuItem>
                               <ContextMenuItem onClick={() => void handleDuplicateEvent(resource.id)} disabled={isReadOnly}>
-                                <Copy size={14} className="mr-2" aria-hidden="true" />Duplicate
+                                <Copy size={14} className="mr-2" aria-hidden="true" />{t("calendar.duplicate")}
                                 <ContextMenuShortcut>C</ContextMenuShortcut>
                               </ContextMenuItem>
                               <ContextMenuItem onClick={() => void handleExportIcsFile(resource)}>
-                                <Download size={14} className="mr-2" aria-hidden="true" />Export .ics
+                                <Download size={14} className="mr-2" aria-hidden="true" />{t("calendar.grid.exportIcs")}
                               </ContextMenuItem>
                               {resource.uid && (
                                 <ContextMenuItem onClick={() => void handleOpenInGoogleCalendar(resource.uid, resource.google_calendar_id || "")}>
-                                  <Globe size={14} className="mr-2" aria-hidden="true" />Open in Google
+                                  <Globe size={14} className="mr-2" aria-hidden="true" />{t("calendar.grid.openInGoogle")}
                                 </ContextMenuItem>
                               )}
                               <ContextMenuSeparator />
                               <ContextMenuItem onClick={() => void deleteEvent(resource)} disabled={isReadOnly} className="text-destructive focus:bg-destructive/10 focus:text-destructive">
-                                <Trash2 size={14} className="mr-2" aria-hidden="true" />Delete
+                                <Trash2 size={14} className="mr-2" aria-hidden="true" />{t("common.delete")}
                                 <ContextMenuShortcut>D</ContextMenuShortcut>
                               </ContextMenuItem>
 
@@ -1117,7 +1119,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
                                 <>
                                   <ContextMenuSeparator />
                                   <ContextMenuSub>
-                                    <ContextMenuSubTrigger>Change Calendar</ContextMenuSubTrigger>
+                                    <ContextMenuSubTrigger>{t("calendar.grid.changeCalendar")}</ContextMenuSubTrigger>
                                     <ContextMenuSubContent className="w-48 z-[150]">
                                       <ContextMenuRadioGroup
                                         value={resource.google_calendar_id || ""}
@@ -1131,7 +1133,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
                                                 all_day: resource.all_day,
                                                 target_calendar_id: newCalId,
                                               });
-                                              toast("success", "Event moved successfully!");
+                                              toast("success", t("calendar.grid.moved"));
                                               void reloadEvents();
                                             } catch (err) {
                                               toast("error", err instanceof Error ? err.message : String(err));
@@ -1153,10 +1155,10 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
                           ) : (
                             <>
                               <ContextMenuItem onClick={() => void handleExportSelectedEvents()}>
-                                <Download size={14} className="mr-2" aria-hidden="true" />Export {selectedEventIds.length} events
+                                <Download size={14} className="mr-2" aria-hidden="true" />{t("calendar.grid.exportMany", { count: selectedEventIds.length })}
                               </ContextMenuItem>
                               <ContextMenuItem onClick={() => void handleDeleteSelectedEvents()} className="text-destructive focus:bg-destructive/10 focus:text-destructive">
-                                <Trash2 size={14} className="mr-2" aria-hidden="true" />Delete {selectedEventIds.length} events
+                                <Trash2 size={14} className="mr-2" aria-hidden="true" />{t("calendar.grid.deleteMany", { count: selectedEventIds.length })}
                                 <ContextMenuShortcut>D</ContextMenuShortcut>
                               </ContextMenuItem>
 
@@ -1164,7 +1166,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
                                 <>
                                   <ContextMenuSeparator />
                                   <ContextMenuSub>
-                                    <ContextMenuSubTrigger>Change Calendar for {selectedEventIds.length} events</ContextMenuSubTrigger>
+                                    <ContextMenuSubTrigger>{t("calendar.grid.changeCalendarMany", { count: selectedEventIds.length })}</ContextMenuSubTrigger>
                                     <ContextMenuSubContent className="w-48 z-[150]">
                                       <ContextMenuRadioGroup
                                         value=""
@@ -1183,7 +1185,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
                                                   });
                                                 }
                                               }));
-                                              toast("success", `Moved ${selectedEventIds.length} events successfully!`);
+                                              toast("success", t("calendar.grid.movedMany", { count: selectedEventIds.length }));
                                               void reloadEvents();
                                               setSelectedEventIds([]);
                                             } catch (err) {

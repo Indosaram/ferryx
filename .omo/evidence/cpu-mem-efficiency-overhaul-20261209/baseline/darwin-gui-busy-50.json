@@ -1,0 +1,123 @@
+{
+  "schemaVersion": 1,
+  "scenario": "gui",
+  "platform": "darwin-arm64",
+  "gitSha": "229fbc47a391428ced004a1f55359edd3f57aca6",
+  "harnessGitSha": "8113dbff5dc8eb42450427f033baedb4016dcffc",
+  "params": {
+    "sessions": 50,
+    "minutes": 5,
+    "bytesPerTick": 12288,
+    "keeper": "off",
+    "sampleMs": 1000,
+    "binSourceDir": "/Users/I552267/code/ferryx-wt/cpu-mem-t2-base-20261210",
+    "bins": {
+      "daemon": {
+        "path": "/Users/I552267/code/ferryx-wt/.target-cpu-mem-t2/debug/ferryx",
+        "sha256": "a903a4baaacd888a4cba7c90f58a4e81761c2017ad49f94d333b3cc252901d29"
+      },
+      "gui": {
+        "path": "/Users/I552267/code/ferryx-wt/.target-cpu-mem-t2/debug/ferryx",
+        "sha256": "a903a4baaacd888a4cba7c90f58a4e81761c2017ad49f94d333b3cc252901d29"
+      }
+    },
+    "liveSessions": 50,
+    "guiServeDist": "/Users/I552267/code/ferryx-wt/cpu-mem-t2-harness-20261210/ui/dist",
+    "guiPanesRestored": 50,
+    "settleS": 10,
+    "workloadAtEnd": {
+      "liveSessions": 50,
+      "guiPanes": 50
+    }
+  },
+  "processes": {
+    "daemon": {
+      "cpuPctAvg": 18.8433,
+      "cpuSecPerMiBOut": 0.315684,
+      "threadsMax": 101,
+      "footprintMiBP50": 318,
+      "footprintMiBMax": 439,
+      "wakeupsPerSec": 2248.688,
+      "childForks": 660,
+      "childSpawnsLongLived": 0,
+      "idleWakeupsPerSec": 0.272,
+      "pid": 91413
+    },
+    "gui": {
+      "cpuPctAvg": 0.8467,
+      "cpuSecPerMiBOut": 0.014184,
+      "threadsMax": 29,
+      "footprintMiBP50": 59,
+      "footprintMiBMax": 60,
+      "wakeupsPerSec": 249.07,
+      "childForks": 15,
+      "childSpawnsLongLived": 0,
+      "idleWakeupsPerSec": 0.037,
+      "pid": 91870
+    }
+  },
+  "tunnelSidecarWrites": 60,
+  "outBytes": 187770000,
+  "coverage": {
+    "daemon": {
+      "samples": 301,
+      "cpuObservations": 301,
+      "footprintObservations": 301,
+      "wakeupObservations": 252,
+      "forkWatchScans": 22549,
+      "forkWatchMaxGapMs": 31,
+      "samplerTimeouts": 0
+    },
+    "gui": {
+      "samples": 301,
+      "cpuObservations": 301,
+      "footprintObservations": 301,
+      "wakeupObservations": 252,
+      "forkWatchScans": 22549,
+      "forkWatchMaxGapMs": 31,
+      "samplerTimeouts": 0
+    }
+  },
+  "verdict": "pass",
+  "exitCode": 0,
+  "errors": [],
+  "notes": [],
+  "startedAt": "2026-12-10T11:34:53.393Z",
+  "endedAt": "2026-12-10T11:40:08.119Z",
+  "output": {
+    "requestedBytes": 184320000,
+    "observedBytes": 187770000,
+    "gaps": 0,
+    "readerErrors": 0
+  },
+  "childWatch": {
+    "daemon": {
+      "forks": 660,
+      "longLived": [],
+      "byName": {
+        "pid": 610,
+        "ferryx": 50
+      },
+      "baselineChildren": 50,
+      "scans": 22549,
+      "maxGapMs": 31,
+      "method": "libproc-proc_listchildpids"
+    },
+    "gui": {
+      "forks": 15,
+      "longLived": [],
+      "byName": {
+        "tailscale": 1,
+        "ssh": 9,
+        "pid": 2,
+        "ferryx": 3
+      },
+      "baselineChildren": 2,
+      "scans": 22549,
+      "maxGapMs": 31,
+      "method": "libproc-proc_listchildpids"
+    }
+  },
+  "comparison": null,
+  "gates": null
+}

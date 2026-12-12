@@ -58,7 +58,7 @@ export function SchedulePicker({ isOpen, onClose, onSchedule }: SchedulePickerPr
 
   return (
     <Dialog open={isOpen} onOpenChange={(open) => { if (!open) handleClose(); }}>
-      <DialogContent hideDefaultClose className="w-80 max-w-[calc(100vw-2rem)] gap-0 rounded-2xl border border-border bg-background p-4 shadow-xl sm:rounded-2xl">
+      <DialogContent hideDefaultClose className="w-80 max-w-[calc(100%-2rem)] gap-0 rounded-2xl border border-border bg-background p-4 shadow-xl sm:rounded-2xl">
         <DialogDescription className="sr-only">{t("compose.scheduleSendDescription")}</DialogDescription>
         <div className="mb-3 flex items-center justify-between">
           <div className="flex items-center gap-2">

@@ -2,7 +2,7 @@ use chrono::{TimeZone, Utc};
 use sqlx::SqlitePool;
 
 use crate::supervisor::memory_import::{daily_tokens, OMO_MEMORY_CAUSE};
-use crate::supervisor::{ensure_identity, memory_import::{import_sessions_budgeted, ImportBounds, ImportSession, ImportTurn, OMO_MEMORY_PROVIDER}};
+use crate::supervisor::{ensure_identity, memory_import::{import_sessions_budgeted, ImportBounds, ImportSession, ImportTurn}};
 use crate::meta::mhc_fault::SupervisorFault;
 use crate::meta::mhc_supervisor::{IngestOutcome, MemoryRequestError, OwnerMemory};
 use async_trait::async_trait;
@@ -15,44 +15,56 @@ async fn store() -> SqlitePool {
     pool
 }
 
+fn one_session() -> Vec<ImportSession> {
+    vec![ImportSession {
+        provider: "claude".into(),
+        session_id: "c-1".into(),
+        cwd: None,
+        turns: vec![
+            ImportTurn { ordinal: 0, text: "Prefer focused commits".into() },
+            ImportTurn { ordinal: 1, text: "Fix the login bug".into() },
+        ],
+    }]
+}
+
+#[tokio::test]
+async fn an_import_makes_no_engine_call_and_a_digest_learns_it_in_one_turn() {
+    // Given: an owner identity and two owner turns of an earlier session.
+    let pool = store().await;
+    let memory = Arc::new(CountingMemory::default());
+    // When: the turns are imported, twice.
+    let report = import_sessions_budgeted(&pool, "desktop:owner", one_session(), ImportBounds::default(), None).await.unwrap();
+    let again = import_sessions_budgeted(&pool, "desktop:owner", one_session(), ImportBounds::default(), None).await.unwrap();
+    // Then: both turns are queued once, and no engine call was made.
+    assert_eq!((report.turns_ingested, report.failed), (2, 0), "{report:?}");
+    assert_eq!((again.turns_ingested, again.skipped), (0, 1), "{again:?}");
+    assert_eq!(*memory.0.lock().unwrap(), 0);
+    // When: the owner-memory digest runs: one engine turn carries both.
+    let digest = crate::supervisor::owner_memory::digest_if_due(
+        &pool,
+        memory.as_ref(),
+        Utc.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap(),
+        crate::supervisor::owner_memory::DigestPolicy::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!((digest.ran, digest.items), (true, 2), "{digest:?}");
+    assert_eq!(*memory.0.lock().unwrap(), 1);
+}
+
 #[derive(Default)]
-struct RefusingMemory(Mutex<usize>);
+struct CountingMemory(Mutex<usize>);
 
 #[async_trait]
-impl OwnerMemory for RefusingMemory {
+impl OwnerMemory for CountingMemory {
     async fn memory_request(&self, _name: &str, _data: Value) -> Result<Value, MemoryRequestError> {
         Ok(json!({}))
     }
 
     async fn ingest_owner_text(&self, _source: &str, _text: &str) -> Result<IngestOutcome, SupervisorFault> {
         *self.0.lock().unwrap() += 1;
-        Err(SupervisorFault::provider("prompt refused: Cannot submit a prompt while compaction is in progress"))
+        Ok(IngestOutcome::Learned { reply: r#"{"memories": []}"#.into() })
     }
-}
-
-fn one_session() -> Vec<ImportSession> {
-    vec![ImportSession {
-        provider: OMO_MEMORY_PROVIDER.into(),
-        session_id: "compaction-session".into(),
-        cwd: None,
-        turns: vec![ImportTurn { ordinal: 0, text: "Prefer focused commits".into() }],
-    }]
-}
-
-#[tokio::test]
-async fn three_consecutive_refusals_end_the_pass_and_report_health() {
-    // Given: an owner identity and an ingest engine that continually refuses compaction prompts.
-    let pool = store().await;
-    let memory = Arc::new(RefusingMemory::default());
-    // When: a single OMO turn is imported.
-    let report = import_sessions_budgeted(&pool, memory.as_ref(), "desktop:owner", one_session(), ImportBounds::default(), None).await.unwrap();
-    let health = crate::supervisor::memory_import::last_pass(&pool, crate::supervisor::memory_import::OMO_MEMORY_PASS_KEY).await.unwrap().unwrap();
-    // Then: exactly three attempts end the pass and the stop reason is persisted for health.
-    assert_eq!(*memory.0.lock().unwrap(), 3);
-    assert_eq!(report.refusals, 3);
-    assert!(report.stop_reason.as_deref().unwrap().contains("three consecutive refusals"));
-    assert_eq!(health["report"]["refusals"], 3);
-    assert!(health["stopReason"].as_str().unwrap().contains("three consecutive refusals"));
 }
 
 #[tokio::test]

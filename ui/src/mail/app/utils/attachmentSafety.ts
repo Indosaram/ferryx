@@ -86,6 +86,30 @@ const DANGEROUS_EXTENSIONS: ReadonlySet<string> = new Set([
   ".appx",
   ".appxbundle",
   ".diagcab",
+  ".application",
+  ".appref-ms",
+  ".library-ms",
+  ".settingcontent-ms",
+  ".searchconnector-ms",
+  ".chm",
+  ".hlp",
+  ".xll",
+  ".one",
+  ".onepkg",
+  ".vhd",
+  ".vhdx",
+  ".mht",
+  ".mhtml",
+  ".svg",
+  ".xhtml",
+  ".shtml",
+  ".xht",
+  // Linux desktop launchers
+  ".desktop",
+  // macOS internet / file locations (open a URL or app on double-click)
+  ".webloc",
+  ".inetloc",
+  ".fileloc",
 ]);
 
 const DANGEROUS_MIME_TYPES: ReadonlySet<string> = new Set([
@@ -97,6 +121,14 @@ const DANGEROUS_MIME_TYPES: ReadonlySet<string> = new Set([
   "application/x-debian-package",
   "application/java-archive",
   "application/vnd.microsoft.portable-executable",
+  "application/xhtml+xml",
+  "image/svg+xml",
+  "multipart/related",
+  "application/x-mimearchive",
+  "application/vnd.ms-htmlhelp",
+  "application/x-desktop",
+  "application/hta",
+  "application/x-ms-application",
 ]);
 
 export interface AttachmentSafetyInput {

@@ -1161,7 +1161,8 @@ impl WakeScheduler {
         let Some(goal) = goal_of(&self.pool, &event.goal_id).await? else {
             return Ok(());
         };
-        if goal.run_state.is_terminal() {
+        // Whether the work is over is the lane's status, never the goal's run state.
+        if crate::lanes::view::lane_ended(&self.pool, &goal.lane_key).await? {
             return Ok(());
         }
         let Some(binding) = execution_binding_of(&self.pool, &goal.goal_id).await? else {
@@ -1232,7 +1233,7 @@ impl WakeScheduler {
             .into_iter()
             .filter(|wake| !is_owner(wake.cause))
             .collect();
-        if goal.run_state.is_terminal() {
+        if crate::lanes::view::lane_ended(&self.pool, &goal.lane_key).await? {
             let ids: Vec<i64> = rest.iter().map(|wake| wake.id).collect();
             settle_wakes(&self.pool, None, &ids, now).await?;
             super::changes::announce(&goal.goal_id);

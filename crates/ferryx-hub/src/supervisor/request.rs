@@ -52,7 +52,7 @@ pub const OWNER_PAUSED: &str = "OWNER_PAUSED";
 pub const OWNER_CANCELLED: &str = "OWNER_CANCELLED";
 /// `state_detail` prefix of an owner approval releasing a hold.
 pub const OWNER_APPROVED: &str = "OWNER_APPROVED";
-/// `state_detail` prefix of a goal whose worker asked a `BLOCKED:` question and the owner's
+/// `state_detail` prefix of a goal whose worker asked a typed `lane_ask` question and the owner's
 /// correction answered it: the goal is `ready` again and the answer goes to the worker.
 pub const OWNER_ANSWERED: &str = "OWNER_ANSWERED";
 /// `state_detail` prefix of a goal a resume held because nothing could follow without the
@@ -1524,7 +1524,7 @@ struct Corrected {
 /// (ready, superseded by a hold, or released), the corrected instruction carries it, so the
 /// worker gets the task and the correction together. An instruction over the body limit is
 /// refused before any write. A correction of a goal held `awaiting_owner` by its worker's
-/// `BLOCKED:` question answers that question: in the same transaction the goal becomes `ready`
+/// typed `lane_ask` question answers that question: in the same transaction the goal becomes `ready`
 /// ([`OWNER_ANSWERED`]) so the answer is dispatched; every other hold is left as it is.
 async fn correct_goal(
     pool: &SqlitePool,
@@ -1574,7 +1574,7 @@ async fn correct_goal(
     let generation = super::require_binding(&mut tx, goal_id).await?.generation;
     let dispatch =
         super::insert_dispatch(&mut tx, goal_id, revision, generation, &instruction, &now).await?;
-    // A worker that ended with a `BLOCKED:` question waits for exactly this: the owner's
+    // A worker that asked a typed `lane_ask` question waits for exactly this: the owner's
     // answer. The goal leaves that hold for `ready` at the corrected revision, so the answer goes
     // out to the worker. Any other hold stays the owner's to release; a run still in flight or a
     // hub that is not the holder leaves the hold too (the answer stays queued).

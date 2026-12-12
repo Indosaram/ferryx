@@ -21,20 +21,41 @@ pub struct MailMessage {
     pub sender: String,
     pub subject: String,
     pub snippet: String,
+    /// When the message arrived, never later than when the store received it (a future
+    /// `Date` header is clamped by the source).
     pub received_at: DateTime<Utc>,
     /// The backend's own classification (`promotion`, `newsletter`, `notification`, ...).
     pub category: Option<String>,
+    /// The store's local, monotonically increasing insert order: the collection cursor.
+    pub seq: i64,
+}
+
+/// Where the mail collector resumes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MailCursor {
+    /// Nothing collected yet.
+    Start,
+    /// Past this local insert sequence (`seq:<n>`, the current format).
+    Seq(i64),
+    /// A cursor stored by an older collector as a message date (RFC 3339 or unix seconds).
+    /// The source keeps only messages dated after it, in insert order, once; the next
+    /// cursor is a [`MailCursor::Seq`].
+    LegacyDate(DateTime<Utc>),
 }
 
 #[async_trait::async_trait]
 pub trait MailSource: Send + Sync {
-    /// Inbox messages of every account that arrived after `after` (all of them when `None`),
-    /// oldest first, at most `limit`.
-    async fn inbox_since(&self, after: Option<DateTime<Utc>>, limit: usize) -> Result<Vec<MailMessage>>;
+    /// Inbox messages of every account the assistant may read that the store received after
+    /// `after`, in insert order, at most `limit`.
+    async fn inbox_since(&self, after: MailCursor, limit: usize) -> Result<Vec<MailMessage>>;
     /// The plain-text body of one message, for the alert brief.
     async fn body(&self, email_id: &str) -> Result<Option<String>>;
     /// Resolves once when new inbox mail arrives on any account.
     async fn arrival(&self);
+    /// Accounts the owner keeps from the assistant; their collected items are purged.
+    async fn excluded_accounts(&self) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
 }
 
 static SOURCE: OnceLock<Box<dyn MailSource>> = OnceLock::new();
@@ -62,21 +83,25 @@ fn prefilter_categories(category: Option<&str>) -> Vec<String> {
     }
 }
 
-/// Turns new messages into inbox items, and the cursor (RFC 3339 of the newest message) past
-/// them. `source_ref` is `<account id>:<email id>`, unique across accounts.
+/// Turns new messages into inbox items, and the cursor (`seq:<n>`, the highest local insert
+/// sequence among them) past them. `source_ref` is `<account id>:<email id>`, unique across
+/// accounts.
 pub fn items_from(messages: &[MailMessage], cursor: Option<&str>) -> (Vec<SourceItem>, String) {
-    let mut newest = cursor
-        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-        .map(|at| at.with_timezone(&Utc));
+    let mut highest = match mail_cursor(cursor) {
+        MailCursor::Seq(seq) => Some(seq),
+        _ => None,
+    };
+    let now = Utc::now();
     let items = messages
         .iter()
         .map(|message| {
-            newest = Some(newest.map_or(message.received_at, |at| at.max(message.received_at)));
+            highest = Some(highest.map_or(message.seq, |seq| seq.max(message.seq)));
             SourceItem {
                 source: "mail",
                 source_ref: format!("{}:{}", message.account_id, message.email_id),
                 snippet: message.snippet.clone(),
-                received_at: message.received_at,
+                // Defense in depth: a future date never sorts above real new mail.
+                received_at: message.received_at.min(now),
                 thread_ref: Some(message.message_id.clone()),
                 author: Some(message.sender.clone()).filter(|sender| !sender.is_empty()),
                 title: Some(message.subject.clone()).filter(|subject| !subject.is_empty()),
@@ -87,12 +112,71 @@ pub fn items_from(messages: &[MailMessage], cursor: Option<&str>) -> (Vec<Source
         })
         .collect();
     // An empty batch leaves the stored cursor exactly as it was.
-    let next = if messages.is_empty() {
-        cursor.unwrap_or("").to_owned()
-    } else {
-        newest.map(|at| at.to_rfc3339()).unwrap_or_default()
+    let next = match highest {
+        Some(seq) if !messages.is_empty() => format!("{SEQ_PREFIX}{seq}"),
+        _ => cursor.unwrap_or("").to_owned(),
     };
     (items, next)
+}
+
+const SEQ_PREFIX: &str = "seq:";
+
+/// Reads a stored mail cursor: `seq:<n>` is current; RFC 3339 or unix seconds is a legacy
+/// date cursor; missing, empty or unreadable starts over (the store bounds that to recent mail
+/// and the inbox ignores items it already holds).
+pub fn mail_cursor(cursor: Option<&str>) -> MailCursor {
+    let Some(cursor) = cursor.map(str::trim).filter(|c| !c.is_empty()) else {
+        return MailCursor::Start;
+    };
+    if let Some(seq) = cursor.strip_prefix(SEQ_PREFIX) {
+        return seq.parse::<i64>().map(MailCursor::Seq).unwrap_or(MailCursor::Start);
+    }
+    match cursor_instant(Some(cursor)) {
+        Some(at) => MailCursor::LegacyDate(at.min(Utc::now())),
+        None => MailCursor::Start,
+    }
+}
+
+/// Removes every collected mail item (and its triage decision) of `account_ids`, and expires
+/// any still-pending approval proposal raised for them, so an account the owner keeps from the
+/// assistant leaves nothing behind in the hub inbox. Returns how many items were removed.
+pub async fn purge_accounts(pool: &sqlx::SqlitePool, account_ids: &[String]) -> Result<u64> {
+    let mut removed = 0;
+    for account_id in account_ids.iter().filter(|id| !id.is_empty()) {
+        let prefix = format!("{account_id}:");
+        let mut tx = pool.begin().await?;
+        sqlx::query(
+            "UPDATE action_proposals SET state = 'expired', decided_at = ?
+              WHERE origin = 'inbox' AND state = 'pending'
+                AND json_extract(payload_json, '$.item_id') IN (
+                    SELECT id FROM inbox_items
+                     WHERE source = 'mail' AND substr(source_ref, 1, length(?)) = ?)",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(&prefix)
+        .bind(&prefix)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM inbox_decisions WHERE item_id IN (
+                SELECT id FROM inbox_items
+                 WHERE source = 'mail' AND substr(source_ref, 1, length(?)) = ?)",
+        )
+        .bind(&prefix)
+        .bind(&prefix)
+        .execute(&mut *tx)
+        .await?;
+        removed += sqlx::query(
+            "DELETE FROM inbox_items WHERE source = 'mail' AND substr(source_ref, 1, length(?)) = ?",
+        )
+        .bind(&prefix)
+        .bind(&prefix)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+    }
+    Ok(removed)
 }
 
 /// The email id inside an inbox item id (`mail:<account id>:<email id>`).
@@ -126,6 +210,7 @@ mod tests {
             snippet: "body".into(),
             received_at: DateTime::parse_from_rfc3339(at).unwrap().with_timezone(&Utc),
             category: category.map(str::to_owned),
+            seq: email_id.trim_start_matches('e').parse().unwrap_or(0),
         }
     }
 
@@ -138,13 +223,89 @@ mod tests {
         assert_eq!(items[0].source_ref, "acc:e1");
         assert_eq!(items[0].thread_ref.as_deref(), Some("<e1@x>"));
         assert_eq!(items[1].mail_categories, ["promotions"]);
-        assert_eq!(cursor, "2026-12-01T11:00:00+00:00");
+        // A legacy date cursor becomes a sequence cursor.
+        assert_eq!(cursor, "seq:2");
+    }
+
+    #[test]
+    fn the_cursor_is_the_insert_sequence_not_the_date() {
+        // e7 is future-dated and e9 is a late arrival dated before it: neither freezes nor
+        // hides anything, and a later tie at the same second is not lost.
+        let (items, cursor) = items_from(
+            &[message("e7", "2099-01-01T00:00:00Z", None), message("e9", "2026-01-01T00:00:00Z", None)],
+            Some("seq:5"),
+        );
+        assert_eq!(cursor, "seq:9");
+        assert!(items[0].received_at <= Utc::now(), "a future date is clamped");
+        assert_eq!(items_from(&[message("e3", "2026-01-01T00:00:00Z", None)], Some("seq:9")).1, "seq:9");
+    }
+
+    #[test]
+    fn stored_cursors_parse_in_every_format() {
+        assert_eq!(mail_cursor(None), MailCursor::Start);
+        assert_eq!(mail_cursor(Some("")), MailCursor::Start);
+        assert_eq!(mail_cursor(Some("seq:42")), MailCursor::Seq(42));
+        assert_eq!(mail_cursor(Some("seq:x")), MailCursor::Start);
+        assert_eq!(
+            mail_cursor(Some("2026-12-01T11:00:00Z")),
+            MailCursor::LegacyDate(DateTime::parse_from_rfc3339("2026-12-01T11:00:00Z").unwrap().with_timezone(&Utc))
+        );
+        // A legacy cursor frozen in the future (a future-dated message) is pulled back to now.
+        match mail_cursor(Some("2999-01-01T00:00:00Z")) {
+            MailCursor::LegacyDate(at) => assert!(at <= Utc::now()),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
     fn an_empty_batch_keeps_the_cursor() {
         assert_eq!(items_from(&[], Some("2026-11-30T00:00:00Z")).1, "2026-11-30T00:00:00Z");
+        assert_eq!(items_from(&[], Some("seq:4")).1, "seq:4");
         assert_eq!(items_from(&[], None).1, "");
+    }
+
+    #[tokio::test]
+    async fn purging_an_account_removes_its_items_and_decisions_only() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = Utc::now().to_rfc3339();
+        for (id, source, source_ref) in [
+            ("mail:a:1", "mail", "a:1"),
+            ("mail:ab:2", "mail", "ab:2"),
+            ("mail:b:3", "mail", "b:3"),
+            ("kakao:a:4", "kakao", "a:4"),
+        ] {
+            sqlx::query(
+                "INSERT INTO inbox_items(id, source, source_ref, snippet, received_at, raw_hash, collected_at)
+                 VALUES(?, ?, ?, 'x', ?, 'h', ?)",
+            )
+            .bind(id)
+            .bind(source)
+            .bind(source_ref)
+            .bind(&now)
+            .bind(&now)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO inbox_decisions(item_id, class, reason, status, decided_at) VALUES(?, 'fyi', 'r', 'open', ?)",
+            )
+            .bind(id)
+            .bind(&now)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        assert_eq!(purge_accounts(&pool, &["a".to_string()]).await.unwrap(), 1);
+        let left: Vec<String> = sqlx::query_scalar("SELECT id FROM inbox_items ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(left, ["kakao:a:4", "mail:ab:2", "mail:b:3"]);
+        let decisions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM inbox_decisions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(decisions, 3);
     }
 
     #[test]

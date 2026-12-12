@@ -415,6 +415,10 @@ pub enum WorkToolCall {
         project: Option<String>,
         /// The model's hint at the working directory; it only counts inside a project checkout.
         cwd: Option<String>,
+        /// Typed done checks ([`crate::lanes::checks`]), each an object with a `kind` (and an
+        /// optional 1-based `requirement`) or a spec string. Empty when the engine forwards
+        /// only `requirements`; then each requirement states its check inline.
+        checks: Vec<Value>,
     },
     Status {
         goal_id: Option<String>,
@@ -445,6 +449,18 @@ pub enum WorkToolCall {
     StopSession {
         session_ref: SessionRef,
     },
+    /// The model's recommendation for an owner question this conversation asked (a submit that
+    /// needed a project or host choice): `option_index` is the 1-based option as the owner reads
+    /// the list and `reason` one line saying why. The hub validates both; without this call a
+    /// question recommends nothing.
+    RecommendOption {
+        question_id: String,
+        option_index: usize,
+        reason: String,
+    },
+    /// An owner secretary action ([`crate::secretary`]): reminders, watches, scheduled jobs,
+    /// calendar reads and owner-approved calendar writes.
+    Secretary(crate::secretary::SecretaryCall),
 }
 
 /// A work-tool call with the scope the hub resolved for the calling conversation. Actor,
@@ -509,6 +525,9 @@ struct SubmitPayload {
     project: Option<String>,
     #[serde(default)]
     cwd: Option<String>,
+    /// Optional, so an engine that sends only `title`/`requirements`/`worker` still parses.
+    #[serde(default)]
+    checks: Vec<Value>,
 }
 
 #[derive(Deserialize)]
@@ -561,6 +580,14 @@ struct StopPayload {
     session_ref: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RecommendPayload {
+    question_id: String,
+    option_index: usize,
+    reason: String,
+}
+
 pub(crate) fn parse_work_call(data: &Value) -> Result<WorkToolCall, WorkToolRejection> {
     let payload = data.get("payload").cloned().unwrap_or(Value::Null);
     let invalid = |error: serde_json::Error| {
@@ -575,6 +602,7 @@ pub(crate) fn parse_work_call(data: &Value) -> Result<WorkToolCall, WorkToolReje
                 worker: payload.worker.unwrap_or(WorkerPreference::Any),
                 project: payload.project,
                 cwd: payload.cwd,
+                checks: payload.checks,
             })
         }
         Some("status") => {
@@ -625,6 +653,23 @@ pub(crate) fn parse_work_call(data: &Value) -> Result<WorkToolCall, WorkToolReje
             Ok(WorkToolCall::StopSession {
                 session_ref: session_ref(&payload.session_ref)?,
             })
+        }
+        Some("recommend_option") => {
+            let payload: RecommendPayload = serde_json::from_value(payload).map_err(invalid)?;
+            if payload.question_id.trim().is_empty() || payload.option_index == 0 {
+                return Err(WorkToolRejection::new(
+                    "SUPERVISOR_WORK_INVALID",
+                    "recommend_option needs a questionId and a 1-based optionIndex",
+                ));
+            }
+            Ok(WorkToolCall::RecommendOption {
+                question_id: payload.question_id.trim().to_owned(),
+                option_index: payload.option_index,
+                reason: payload.reason,
+            })
+        }
+        Some(action) if crate::secretary::is_action(action) => {
+            crate::secretary::parse(action, payload).map(WorkToolCall::Secretary)
         }
         _ => Err(WorkToolRejection::new(
             "SUPERVISOR_WORK_UNKNOWN_ACTION",
@@ -767,7 +812,9 @@ impl SessionTools {
             }
             WorkToolCall::Submit { .. }
             | WorkToolCall::Status { .. }
-            | WorkToolCall::Correct { .. } => Err(
+            | WorkToolCall::Correct { .. }
+            | WorkToolCall::RecommendOption { .. }
+            | WorkToolCall::Secretary(_) => Err(
                 WorkToolRejection::new("SUPERVISOR_WORK_INVALID", "not a session tool"),
             ),
         }
@@ -2076,6 +2123,8 @@ impl Inner {
                 {
                     tracing::warn!(%error, "the lead recovery summary was not persisted after compaction");
                 }
+                // A lead compaction is the other moment the owner-message log is digested.
+                crate::supervisor::owner_memory::request_digest(&pool).await;
                 self.set_lead_recovery(summary);
             }
             Err(error) => {
@@ -3066,19 +3115,34 @@ impl MhcSupervisor {
         };
         let cancel = self.inner.cancel.subscribe();
         let epoch = *cancel.borrow();
+        let message = self.with_owner_memory(scope, message).await;
         let cause = crate::usage::current_cause()
             .unwrap_or_else(|| crate::usage::CallCause::new("conversation"));
         crate::usage::with_cause(
             cause,
             self.inner.clone().run(
                 SessionRole::Conversation(scope.clone()),
-                message.to_owned(),
+                message,
                 Lease::Exclusive { _guard: guard },
                 cancel,
                 epoch,
             ),
         )
         .await
+    }
+
+    /// `message` with the hub-side owner memory relevant to it in front
+    /// ([`crate::supervisor::owner_memory::conversation_message`]). The hub's own events (the
+    /// system scope) are not owner messages and carry none; without the hub's pool the message
+    /// is sent as it is.
+    async fn with_owner_memory(&self, scope: &ConversationScope, message: &str) -> String {
+        let pool = self.inner.usage.read().unwrap_or_else(PoisonError::into_inner).clone();
+        match pool {
+            Some(pool) if *scope != crate::supervisor::system_work::system_scope() => {
+                crate::supervisor::owner_memory::conversation_message(&pool, message).await
+            }
+            _ => message.to_owned(),
+        }
     }
 
     /// Sends authenticated owner-authored text to the serialized owner-ingest session, once per

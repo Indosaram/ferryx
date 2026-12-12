@@ -13,6 +13,7 @@
 // them behind the same gate the sidebar uses.
 
 import {useCallback, useEffect, useRef, useState} from 'react';
+import {useTranslation} from 'react-i18next';
 
 import {Button} from '../common/ui/button';
 import {ArrowUpRight, Loader2} from 'lucide-react';
@@ -45,21 +46,29 @@ const NOTIFICATION_PREVIEW_OPTIONS: Array<{
   value: NotificationPreview;
   label: string;
   description: string;
+  labelKey: string;
+  descriptionKey: string;
 }> = [
   {
     value: 'sender_subject',
     label: 'Sender and subject',
     description: 'Show who sent the message and what it is about.',
+    labelKey: 'mailSettings.overview.preview.senderSubject',
+    descriptionKey: 'mailSettings.overview.preview.senderSubjectDescription',
   },
   {
     value: 'sender_only',
     label: 'Sender only',
     description: 'Show the sender and hide the subject line.',
+    labelKey: 'mailSettings.overview.preview.senderOnly',
+    descriptionKey: 'mailSettings.overview.preview.senderOnlyDescription',
   },
   {
     value: 'generic',
     label: 'Generic',
     description: 'Show only that new mail arrived.',
+    labelKey: 'mailSettings.overview.preview.generic',
+    descriptionKey: 'mailSettings.overview.preview.genericDescription',
   },
 ];
 
@@ -79,6 +88,7 @@ export function MailPane(
       /** Shows another Mail settings pane, e.g. `mail-accounts`. */
       onOpenPane?: (key: string) => void;
     }) {
+  const {t} = useTranslation();
   const mailEnabled = settingIsEnabled(settings, 'mail.enabled');
   const mailReadAllowed = settingIsEnabled(settings, 'ai.mail_read_allowed');
   const hasMailReadSetting = settingExists(settings, 'ai.mail_read_allowed');
@@ -87,14 +97,14 @@ export function MailPane(
     <PaneShell pane={pane}>
       <div className="space-y-6" data-mail-pane="overview">
         <SectionCard
-          title="Mail"
-          description="Read and send mail from inside Ferryx. Turning Mail off hides the sidebar entry and stops background syncing.">
+          title={t('mailSettings.overview.mailTitle')}
+          description={t('mailSettings.overview.mailDescription')}>
           <ManagedSettingRow
-            title="Enable Mail"
-            description="Turn on Mail for this profile. You can turn it off at any time.">
+            title={t('mailSettings.overview.enableMail')}
+            description={t('mailSettings.overview.enableMailDescription')}>
             <Toggle
               enabled={mailEnabled}
-              label="Enable Mail"
+              label={t('mailSettings.overview.enableMail')}
               onToggle={async next => {
                 await store.commitSettingValue(
                     'mail.enabled', next ? 'true' : 'false');
@@ -102,22 +112,22 @@ export function MailPane(
             />
           </ManagedSettingRow>
           <ManagedSettingRow
-            title="Mail accounts"
-            description="Connect, reconnect, or remove mail accounts, and manage signatures, rules, calendars, and security keys.">
+            title={t('mailSettings.overview.accountsTitle')}
+            description={t('mailSettings.overview.accountsDescription')}>
             <Button
               disabled={!mailEnabled}
               type="button"
               variant="outline"
               onClick={() => onOpenPane?.('mail-accounts')}>
-              Manage accounts
+              {t('mailSettings.overview.manageAccounts')}
               <ArrowUpRight aria-hidden="true" className="size-4 shrink-0" />
             </Button>
           </ManagedSettingRow>
         </SectionCard>
 
         <SectionCard
-          title="Permissions"
-          description="Control what AI is allowed to do with your mail.">
+          title={t('mailSettings.overview.permissionsTitle')}
+          description={t('mailSettings.overview.permissionsDescription')}>
           {hasMailReadSetting ? (
             <AiMailReadConsentSetting
               allowed={mailReadAllowed}
@@ -126,8 +136,8 @@ export function MailPane(
             />
           ) : (
             <ManagedSettingRow
-              title="Allow AI to read Mail"
-              description="The browser did not provide the ai.mail_read_allowed setting." />
+              title={t('mailSettings.aiRead.title')}
+              description={t('mailSettings.overview.aiReadMissing')} />
           )}
         </SectionCard>
 
@@ -135,11 +145,11 @@ export function MailPane(
           <MailDeliverySection store={store} />
         ) : (
           <SectionCard
-            title="Notifications & sync"
-            description="Available once Mail is enabled.">
+            title={t('mailSettings.overview.notificationsTitle')}
+            description={t('mailSettings.overview.availableOnceEnabled')}>
             <ManagedSettingRow
-              title="Notifications and sync are paused"
-              description="Enable Mail to choose notification previews, the unread badge, and how often mail syncs." />
+              title={t('mailSettings.overview.pausedTitle')}
+              description={t('mailSettings.overview.pausedDescription')} />
           </SectionCard>
         )}
       </div>
@@ -151,6 +161,7 @@ export function MailPane(
 // prefs. Mutations are optimistic with revision-checked reconciliation, matching
 // MailBehaviorPane so the two surfaces cannot disagree.
 function MailDeliverySection({store}: {store: MahoSettingsStore}) {
+  const {t} = useTranslation();
   const handler = store.getHandler();
   const router = store.getCallbackRouter();
   const mountedRef = useRef(true);
@@ -183,14 +194,14 @@ function MailDeliverySection({store}: {store: MahoSettingsStore}) {
       if (!mountedRef.current || sequence !== loadSequenceRef.current) return;
       if (!ok || !snapshot) {
         setModelState(classifyMailSettingsFailure(
-            'Mail service unavailable', 'Failed to load mail delivery settings'));
+            {unavailable: true, message: t('mailSettings.common.serviceUnavailable')}, t('mailSettings.overview.loadFailed')));
         return;
       }
       const parsed =
           parseBehaviorSnapshot(snapshot.valueJson, Number(snapshot.revision));
       if (!parsed) {
         setModelState(
-            {status: 'error', message: 'Failed to load mail delivery settings'});
+            {status: 'error', message: t('mailSettings.overview.loadFailed')});
         return;
       }
       if (pendingKeysRef.current.size > 0 ||
@@ -204,9 +215,9 @@ function MailDeliverySection({store}: {store: MahoSettingsStore}) {
     } catch {
       if (!mountedRef.current || sequence !== loadSequenceRef.current) return;
       setModelState(classifyMailSettingsFailure(
-          '', 'Failed to load mail delivery settings'));
+          null, t('mailSettings.overview.loadFailed')));
     }
-  }, [handler]);
+  }, [handler, t]);
 
   useEffect(() => {
     void loadPrefs();
@@ -236,7 +247,7 @@ function MailDeliverySection({store}: {store: MahoSettingsStore}) {
               prefsRef.current;
           prefsRef.current = rolledBack;
           setPrefs(rolledBack);
-          setError('Failed to update mail delivery preference');
+          setError(t('mailSettings.overview.updateFailed'));
         };
 
         commitChainRef.current = commitChainRef.current.then(async () => {
@@ -251,7 +262,7 @@ function MailDeliverySection({store}: {store: MahoSettingsStore}) {
             setNotificationPermission(result.snapshot.notificationPermission);
             if (result.status === MailBehaviorUpdateStatus.kConflict) {
               const message =
-                  'Mail settings changed in another tab. Review the latest values and try again.';
+                  t('mailSettings.common.conflict');
               setError(message);
               if (parsed) {
                 prefsRef.current = parsed;
@@ -280,15 +291,15 @@ function MailDeliverySection({store}: {store: MahoSettingsStore}) {
           }
         });
       },
-      [handler]);
+      [handler, t]);
 
   if (modelState.status === 'loading') {
     return (
-      <SectionCard title="Notifications & sync">
+      <SectionCard title={t('mailSettings.overview.notificationsTitle')}>
         <div data-mail-settings-state={modelState.status}>
           <ManagedSettingRow
-            title="Loading mail delivery settings"
-            description="Reading notification and sync preferences from the mail service.">
+            title={t('mailSettings.overview.loadingTitle')}
+            description={t('mailSettings.overview.loadingDescription')}>
             <Loader2 aria-hidden="true" className="size-4 animate-spin text-muted-foreground" />
           </ManagedSettingRow>
         </div>
@@ -298,17 +309,17 @@ function MailDeliverySection({store}: {store: MahoSettingsStore}) {
 
   if (modelState.status === 'unavailable' || modelState.status === 'error') {
     return (
-      <SectionCard title="Notifications & sync">
+      <SectionCard title={t('mailSettings.overview.notificationsTitle')}>
         <div data-mail-settings-state={modelState.status}>
           <ManagedSettingRow
-            title="Mail delivery settings are unavailable"
+            title={t('mailSettings.overview.unavailableTitle')}
             description={modelState.message}>
             <Button
               size="sm"
               type="button"
               variant="outline"
               onClick={() => { void loadPrefs(); }}>
-              Retry
+              {t('mailSettings.common.retry')}
             </Button>
           </ManagedSettingRow>
         </div>
@@ -318,19 +329,19 @@ function MailDeliverySection({store}: {store: MahoSettingsStore}) {
 
   const permissionCopy =
       notificationPermission === MailNotificationPermission.kDenied ?
-      'Denied by the operating system. Enable notifications in system settings.' :
+      t('mailSettings.overview.permission.denied') :
       notificationPermission === MailNotificationPermission.kUnsupported ?
-      'System notification permission is not supported on this platform.' :
+      t('mailSettings.overview.permission.unsupported') :
       notificationPermission === MailNotificationPermission.kGranted ?
-      'Allowed by the operating system.' :
+      t('mailSettings.overview.permission.granted') :
       notificationPermission === MailNotificationPermission.kPromptPending ?
-      'Waiting for the operating system permission prompt.' :
-      'The operating system has not asked for notification permission yet.';
+      t('mailSettings.overview.permission.pending') :
+      t('mailSettings.overview.permission.notDetermined');
 
   return (
     <SectionCard
-      title="Notifications & sync"
-      description="Choose how Mail interrupts you and how often it checks for new messages.">
+      title={t('mailSettings.overview.notificationsTitle')}
+      description={t('mailSettings.overview.notificationsDescription')}>
       <div data-mail-settings-state={modelState.status}>
         {error ? (
           <p
@@ -341,52 +352,56 @@ function MailDeliverySection({store}: {store: MahoSettingsStore}) {
         ) : null}
 
         <ManagedSettingRow
-          title="Desktop notifications"
-          description="Receive system notifications for incoming mail.">
+          title={t('mailSettings.overview.desktopNotifications')}
+          description={t('mailSettings.overview.desktopNotificationsDescription')}>
           <Toggle
             disabled={pendingKeysRef.current.has('desktop_notifications')}
             enabled={prefs.desktop_notifications}
-            label="Desktop notifications"
+            label={t('mailSettings.overview.desktopNotifications')}
             onToggle={next => updatePref('desktop_notifications', next)}
           />
         </ManagedSettingRow>
 
         <ManagedSettingRow
-          title="Notification preview"
-          description="Choose how much message information appears in system notifications.">
+          title={t('mailSettings.overview.notificationPreview')}
+          description={t('mailSettings.overview.notificationPreviewDescription')}>
           <SelectShell<NotificationPreview>
-            ariaLabel="Notification preview"
-            options={NOTIFICATION_PREVIEW_OPTIONS}
+            ariaLabel={t('mailSettings.overview.notificationPreview')}
+            options={NOTIFICATION_PREVIEW_OPTIONS.map(option => ({
+              value: option.value,
+              label: t(option.labelKey),
+              description: t(option.descriptionKey),
+            }))}
             value={prefs.notification_preview}
             onChange={value => updatePref('notification_preview', value)}
           />
         </ManagedSettingRow>
 
         <ManagedSettingRow
-          title="Unread badge"
-          description="Show the unread count on the sidebar Mail icon and the app icon.">
+          title={t('mailSettings.overview.unreadBadge')}
+          description={t('mailSettings.overview.unreadBadgeDescription')}>
           <Toggle
             disabled={pendingKeysRef.current.has('unread_badge_enabled')}
             enabled={prefs.unread_badge_enabled}
-            label="Unread badge"
+            label={t('mailSettings.overview.unreadBadge')}
             onToggle={next => updatePref('unread_badge_enabled', next)}
           />
         </ManagedSettingRow>
 
         <ManagedSettingRow
-          title="Sync interval"
-          description="How often Mail polls your accounts for new messages.">
+          title={t('mailSettings.overview.syncInterval')}
+          description={t('mailSettings.overview.syncIntervalDescription')}>
           <SelectShell<string>
-            ariaLabel="Sync interval"
+            ariaLabel={t('mailSettings.overview.syncInterval')}
             options={SYNC_INTERVAL_OPTIONS.map(
-                option => ({label: option.label, value: String(option.value)}))}
+                option => ({label: t(option.labelKey), value: String(option.value)}))}
             value={String(prefs.sync_interval)}
             onChange={value => updatePref('sync_interval', Number(value))}
           />
         </ManagedSettingRow>
 
         <ManagedSettingRow
-          title="System permission"
+          title={t('mailSettings.overview.systemPermission')}
           description={<span role="status">{permissionCopy}</span>}>
           {notificationPermission === MailNotificationPermission.kNotDetermined ? (
             <Button
@@ -398,7 +413,7 @@ function MailDeliverySection({store}: {store: MahoSettingsStore}) {
                     await handler.mailRequestNotificationPermission();
                 if (mountedRef.current) setNotificationPermission(permission);
               }}>
-              Allow notifications
+              {t('mailSettings.overview.allowNotifications')}
             </Button>
           ) : null}
         </ManagedSettingRow>

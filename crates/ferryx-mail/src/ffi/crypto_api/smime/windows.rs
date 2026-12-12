@@ -793,13 +793,27 @@ fn signer_identity(cert: *const CERT_CONTEXT) -> (Option<String>, Option<String>
     )
 }
 
+/// How long chain building may spend fetching intermediates and revocation data.
+const CHAIN_URL_TIMEOUT_MS: u32 = 10_000;
+
+/// Whether `cert` chains to a trusted root for e-mail protection.
+///
+/// The message's own certificates (the store the signer context came from) are offered as
+/// intermediates, since S/MIME senders usually ship their chain in the message rather than
+/// relying on the recipient's store. Revocation is checked for the end certificate, but an
+/// unreachable revocation server ("offline"/"unknown") is a soft failure; a certificate that
+/// is actually revoked still fails.
 fn certificate_trusted(cert: *const CERT_CONTEXT) -> bool {
     if cert.is_null() {
         return false;
     }
+    // SAFETY: `cert` is a live context returned by the verify call; its store is the message's
+    // certificate store, kept alive by the context's reference.
+    let message_store = unsafe { (*cert).hCertStore };
     let mut usage_identifier = szOID_PKIX_KP_EMAIL_PROTECTION as *mut u8;
     let mut chain_para = CERT_CHAIN_PARA::default();
     chain_para.cbSize = size_of::<CERT_CHAIN_PARA>() as u32;
+    chain_para.dwUrlRetrievalTimeout = CHAIN_URL_TIMEOUT_MS;
     chain_para.RequestedUsage = CERT_USAGE_MATCH {
         dwType: USAGE_MATCH_TYPE_AND,
         Usage: CTL_USAGE {
@@ -813,9 +827,9 @@ fn certificate_trusted(cert: *const CERT_CONTEXT) -> bool {
             null_mut(),
             cert,
             null(),
-            null_mut(),
+            message_store,
             &chain_para,
-            CERT_CHAIN_REVOCATION_CHECK_END_CERT,
+            CERT_CHAIN_REVOCATION_CHECK_END_CERT | CERT_CHAIN_REVOCATION_ACCUMULATIVE_TIMEOUT,
             null(),
             &mut chain,
         )
@@ -825,6 +839,8 @@ fn certificate_trusted(cert: *const CERT_CONTEXT) -> bool {
     }
     let mut policy = CERT_CHAIN_POLICY_PARA::default();
     policy.cbSize = size_of::<CERT_CHAIN_POLICY_PARA>() as u32;
+    // Offline / unknown revocation status is a soft failure; CRYPT_E_REVOKED still fails.
+    policy.dwFlags = CERT_CHAIN_POLICY_IGNORE_ALL_REV_UNKNOWN_FLAGS;
     let mut status = CERT_CHAIN_POLICY_STATUS::default();
     status.cbSize = size_of::<CERT_CHAIN_POLICY_STATUS>() as u32;
     let ok = unsafe {
@@ -1265,6 +1281,7 @@ impl SmimeBackend for WindowsBackend {
                 trusted: false,
                 signer_email: None,
                 signer_subject: Some("Failed to parse or verify S/MIME data".to_string()),
+                ..Default::default()
             };
         }
         let signer = Cert(signer);
@@ -1276,8 +1293,10 @@ impl SmimeBackend for WindowsBackend {
         SmimeVerifyResult {
             valid: true,
             trusted,
+            signer_addresses: email.iter().cloned().collect(),
             signer_email: email,
             signer_subject: subject,
+            signer_matches_from: false,
         }
     }
 }

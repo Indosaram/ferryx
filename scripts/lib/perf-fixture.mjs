@@ -8,11 +8,14 @@
 
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { keeperPayloadDirFor, stageAppBundle } from './keeper-bundle.mjs';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 export const KEEPER_SOCKET_NAME = 'keeper.sock';
 export const DAEMON_SOCKET_NAME = 'daemon.sock';
@@ -87,16 +90,22 @@ export function isInside(child, parent) {
  * outcome this run used to report. Staging the real bytes into the shipped layout is what lets the
  * soak measure a keeper-owned footprint at all.
  *
+ * `sourceDir` is the source tree the daemon and keeper were built from: the keeper generation is
+ * named after its `src-tauri` version (what the daemon's CARGO_PKG_VERSION installs under) and the
+ * protocol is read from its keeper library. Binaries built from another commit than this checkout
+ * must name their own tree, or the staged generation disagrees with the daemon under test.
+ *
  * Linux has no keeper to install (`daemon/mod.rs` gates the module to macOS), so the daemon is run as
  * given there; the argv and environment the soak passes are unchanged on both platforms.
  */
-export function stageSoakDaemon(layout, daemonBin, keeperBin, platform = process.platform) {
+export function stageSoakDaemon(layout, daemonBin, keeperBin, platform = process.platform, sourceDir = REPO_ROOT) {
   if (platform !== 'darwin') return daemonBin;
   if (keeperPayloadDirFor(daemonBin) !== null) return daemonBin;
   const staged = stageAppBundle({
     appPath: path.join(layout.root, 'Ferryx.app'),
     daemonBinary: daemonBin,
     keeperBinary: keeperBin,
+    sourceDir,
     triples: [],
   });
   return staged.daemon;
@@ -338,12 +347,43 @@ export function identityMatches(recorded, current) {
 const PUSH_TYPES = new Set(['output', 'replayChunk', 'replayGap', 'gap', 'agentState', 'event', 'exit']);
 
 /**
- * A JSON-lines client for the daemon data/control sockets. Pushed frames (PUSH_TYPES) go to
- * `onPush` (when given) and never resolve a call; every other frame answers the oldest call.
+ * Where the daemon's data or control endpoint is reached. Unix: its socket in the run dir. Windows
+ * has no unix sockets: the daemon binds 127.0.0.1:0 and publishes the port (`daemon.port`,
+ * `control.port`, as found in a maho-win run dir) next to a per-boot token (`daemon.token`,
+ * `control.token`) that the first frame of every connection must carry
+ * (src-tauri/src/daemon/server.rs publish_transport_rendezvous, daemon/control.rs connect).
+ * Returns `{ path }` or `{ host, port, token }`, or null while the Windows files are not all there.
  */
-export function connectJsonLines(socketPath, timeoutMs = 15_000, callTimeoutMs = 30_000, onPush = null) {
+export function daemonEndpoint(layout, which, platform = process.platform) {
+  if (which !== 'data' && which !== 'control') throw new Error(`unknown daemon endpoint ${which}`);
+  if (platform !== 'win32') return { path: which === 'data' ? layout.daemonSocket : layout.controlSocket };
+  const dir = path.dirname(layout.daemonSocket);
+  const [portFile, tokenFile] = which === 'data'
+    ? [path.join(dir, 'daemon.port'), path.join(dir, 'daemon.token')]
+    : [path.join(dir, 'control.port'), path.join(dir, 'control.token')];
+  let port;
+  let token;
+  try {
+    port = Number(readFileSync(portFile, 'utf8').trim());
+    token = readFileSync(tokenFile, 'utf8').trim();
+  } catch {
+    return null;
+  }
+  if (!Number.isInteger(port) || port <= 0 || port > 65_535 || token.length === 0) return null;
+  return { host: '127.0.0.1', port, token };
+}
+
+/**
+ * A JSON-lines client for the daemon data/control endpoints (`daemonEndpoint`, or a bare unix
+ * socket path). Pushed frames (PUSH_TYPES) go to `onPush` (when given) and never resolve a call;
+ * every other frame answers the oldest call. A Windows endpoint's token rides on the first frame.
+ */
+export function connectJsonLines(endpoint, timeoutMs = 15_000, callTimeoutMs = 30_000, onPush = null) {
+  const target = typeof endpoint === 'string' ? { path: endpoint } : endpoint;
+  const socketPath = target.path ?? `127.0.0.1:${target.port}`;
+  let token = target.token ?? null;
   return new Promise((resolve, reject) => {
-    const socket = net.connect({ path: socketPath });
+    const socket = net.connect(target.path ? { path: target.path } : { host: target.host, port: target.port });
     let buffer = '';
     let settled = false;
     const pending = [];
@@ -415,7 +455,9 @@ export function connectJsonLines(socketPath, timeoutMs = 15_000, callTimeoutMs =
             rejectCall(new Error(`no reply to ${request?.type} within ${callTimeoutMs} ms`));
           }, callTimeoutMs);
           pending.push({ resolve: resolveCall, reject: rejectCall, watchdog });
-          socket.write(`${JSON.stringify(request)}\n`);
+          const frame = token === null ? request : { ...request, token };
+          token = null;
+          socket.write(`${JSON.stringify(frame)}\n`);
         }),
         close: () => socket.destroy(),
       });
@@ -765,9 +807,107 @@ export function outputCommand(bytes, platform = process.platform) {
   return `head -c ${count} /dev/zero | tr '\\000' x`;
 }
 
+/**
+ * A pane's cursor position query (DSR 6, `ESC [ 6 n`) and the report a terminal answers it with.
+ * On Windows portable-pty starts `conhost --headless --inheritcursor`, which sends the query once
+ * and prints nothing more until it is answered - a GUI pane's terminal answers, a harness that only
+ * counts bytes never did. maho-win probe (base 229fbc47a, pwsh.exe panes from both the daemon and the
+ * remote helper): the only bytes a pane produced in 19 s and three typed commands were `ESC[6n`.
+ */
+export const CURSOR_POSITION_QUERY = '\x1b[6n';
+export const CURSOR_POSITION_REPORT = '\x1b[1;1R';
+
+/**
+ * Counts cursor position queries in one pane's output stream, chunk by chunk; a query split across
+ * two chunks is counted once, when it completes.
+ */
+export function cursorQueryScanner() {
+  let tail = '';
+  return (bytes) => {
+    const text = tail + Buffer.from(bytes).toString('latin1');
+    let count = 0;
+    for (let at = text.indexOf(CURSOR_POSITION_QUERY); at !== -1; at = text.indexOf(CURSOR_POSITION_QUERY, at + CURSOR_POSITION_QUERY.length)) count += 1;
+    tail = text.slice(-(CURSOR_POSITION_QUERY.length - 1));
+    return count;
+  };
+}
+
+/**
+ * Brings every daemon pane to its first prompt before a window that keeps no subscriber on it (idle,
+ * the soak). Each session is attached once on its own connection; every cursor position query in its
+ * output is answered through `data`, and the connection is dropped once the pane has printed anything
+ * besides queries. Without it a Windows ConPTY pane stays blocked on its query for the whole window,
+ * and the run measures a shell that never started. Where no shell asks, this only waits for the
+ * prompt. Resolves the number of queries answered; a pane that prints nothing else within
+ * `timeoutMs` is PANE_SILENT.
+ */
+export async function settlePanes({ endpoint, pid, data, sessionIds, timeoutMs = 30_000 }) {
+  const report = Buffer.from(CURSOR_POSITION_REPORT, 'utf8').toString('base64');
+  const settleOne = async (sessionId) => {
+    const scan = cursorQueryScanner();
+    let bytes = 0;
+    let queries = 0;
+    let failure = null;
+    let answered = Promise.resolve();
+    let markPrinted;
+    const printed = new Promise((resolve) => { markPrinted = resolve; });
+    const take = (chunk) => {
+      bytes += chunk.length;
+      const found = scan(chunk);
+      queries += found;
+      for (let query = 0; query < found; query += 1) {
+        answered = answered
+          .then(() => data.call({ type: 'write', sessionId, data: report }))
+          .then((reply) => { if (reply?.type !== 'writeOk') failure ??= `write ${JSON.stringify(reply).slice(0, 200)}`; })
+          .catch((error) => { failure ??= String(error?.message ?? error); });
+      }
+      if (bytes > queries * CURSOR_POSITION_QUERY.length) markPrinted();
+    };
+    const subscriber = await connectJsonLines(endpoint, 15_000, 30_000, (frame) => {
+      if (frame.type === 'output' && (frame.sessionId === undefined || frame.sessionId === sessionId)) {
+        take(Buffer.from(frame.data ?? '', 'base64'));
+      }
+    });
+    let timer = null;
+    try {
+      await handshakeWith(subscriber, pid);
+      const attached = await subscriber.call({ type: 'attach', sessionId, afterSequence: 0 });
+      if (attached?.type !== 'attachOk') {
+        throw new UnverifiedError('PANE_SETTLE_FAILED', `attach ${sessionId}: ${JSON.stringify(attached).slice(0, 300)}`);
+      }
+      // A query or prompt the pane printed before this attach is in the replayed history.
+      take(Buffer.from(attached.history ?? '', 'base64'));
+      const settled = await Promise.race([
+        printed.then(() => true),
+        new Promise((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); }),
+      ]);
+      await answered;
+      if (failure) throw new UnverifiedError('PANE_SETTLE_FAILED', `answering ${sessionId}'s cursor query: ${failure}`);
+      if (!settled) {
+        throw new UnverifiedError(
+          'PANE_SILENT',
+          `session ${sessionId} printed ${bytes} B (${queries} cursor queries) and nothing else within ${timeoutMs} ms`,
+        );
+      }
+      return queries;
+    } finally {
+      clearTimeout(timer);
+      subscriber.close();
+    }
+  };
+  const answers = await Promise.all(sessionIds.map(settleOne));
+  return answers.reduce((sum, count) => sum + count, 0);
+}
+
 // ---------------------------------------------------------------------------------------------
 // daemon startup and workload helpers shared by the harnesses
 // ---------------------------------------------------------------------------------------------
+
+/** True once the daemon's data and control endpoints are on disk (see daemonEndpoint). */
+function daemonEndpointsPublished(layout, platform) {
+  if (platform !== 'win32') return existsSync(layout.daemonSocket);
+  return daemonEndpoint(layout, 'data', platform) !== null && daemonEndpoint(layout, 'control', platform) !== null;
+}
 
 /**
  * Waits for the daemon this run spawned to announce readiness, then proves both of its sockets are
@@ -776,14 +916,14 @@ export function outputCommand(bytes, platform = process.platform) {
  * connection opened here is closed before the error propagates, so the caller owns nothing partial.
  * Throws ProcessGoneError (the daemon exited) or UnverifiedError (not ready / not ours).
  */
-export async function connectDaemon({ layout, pid, readStdout, isGone, readyTimeoutMs = 30_000 }) {
+export async function connectDaemon({ layout, pid, readStdout, isGone, readyTimeoutMs = 30_000, platform = process.platform }) {
   let control = null;
   let data = null;
   try {
     const readyDeadline = Date.now() + readyTimeoutMs;
     while (Date.now() < readyDeadline) {
       if (isGone()) throw new ProcessGoneError('the daemon exited before announcing readiness');
-      if (readStdout().includes(DAEMON_READY_MARKER) && existsSync(layout.daemonSocket)) break;
+      if (readStdout().includes(DAEMON_READY_MARKER) && daemonEndpointsPublished(layout, platform)) break;
       await sleep(100);
     }
     if (!readStdout().includes(DAEMON_READY_MARKER)) {
@@ -792,9 +932,12 @@ export async function connectDaemon({ layout, pid, readStdout, isGone, readyTime
         `no ${DAEMON_READY_MARKER} on stdout within ${Math.round(readyTimeoutMs / 1000)} s (tail: ${readStdout().slice(-800).trim()})`,
       );
     }
-    control = await connectJsonLines(layout.controlSocket);
+    if (!daemonEndpointsPublished(layout, platform)) {
+      throw new UnverifiedError('DAEMON_NOT_READY', `the daemon announced readiness but did not publish its data and control endpoints in ${path.dirname(layout.daemonSocket)}`);
+    }
+    control = await connectJsonLines(daemonEndpoint(layout, 'control', platform));
     await controlHello(control, pid);
-    data = await connectJsonLines(layout.daemonSocket);
+    data = await connectJsonLines(daemonEndpoint(layout, 'data', platform));
     const handshake = await handshakeWith(data, pid);
     return { control, data, handshake };
   } catch (error) {

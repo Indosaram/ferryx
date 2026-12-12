@@ -1,7 +1,10 @@
 import { useState } from "react";
 import { Search, Loader2, TriangleAlert } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import * as api from "../../api";
+import { isMailRateLimited } from "../../mail_errors";
 import { useToast } from "../ui/Toast";
+import { mailIntlLocale } from "../ui/utils";
 
 interface SchedulingAssistantProps {
   accountId: string;
@@ -32,7 +35,7 @@ function overlapsBusy(startMs: number, endMs: number, busy: FreeBusyItem[]): boo
 }
 
 function formatSlotLabel(ms: number): string {
-  return new Intl.DateTimeFormat(undefined, {
+  return new Intl.DateTimeFormat(mailIntlLocale(), {
     weekday: "short",
     month: "short",
     day: "numeric",
@@ -48,6 +51,7 @@ function toIso(ms: number): string {
 
 export function SchedulingAssistant({ accountId, attendees, onPickSlot, durationMinutes }: SchedulingAssistantProps) {
   const { toast } = useToast();
+  const { t } = useTranslation();
   const [expanded, setExpanded] = useState(false);
   const [querying, setQuerying] = useState(false);
   const [suggestions, setSuggestions] = useState<Array<{ startMs: number; endMs: number }>>([]);
@@ -62,10 +66,8 @@ export function SchedulingAssistant({ accountId, attendees, onPickSlot, duration
     try {
       return await fn();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const isRateLimit = msg.includes("429") || msg.includes("403") || msg.toLowerCase().includes("rate limit");
-      if (isRateLimit && retries > 0) {
-        toast("warning", `Rate limit hit, retrying in ${(delay / 1000).toFixed(1)}s...`);
+      if (isMailRateLimited(err) && retries > 0) {
+        toast("warning", t("calendar.scheduling.rateLimited", { seconds: (delay / 1000).toFixed(1) }));
         await new Promise((resolve) => setTimeout(resolve, delay));
         return fetchWithRetry(fn, retries - 1, delay * 2);
       }
@@ -75,7 +77,7 @@ export function SchedulingAssistant({ accountId, attendees, onPickSlot, duration
 
   const runQuery = async () => {
     if (attendees.length === 0) {
-      toast("warning", "Add at least one attendee to find a time");
+      toast("warning", t("calendar.scheduling.needAttendee"));
       return;
     }
 
@@ -192,10 +194,10 @@ export function SchedulingAssistant({ accountId, attendees, onPickSlot, duration
 
       setSuggestions(found);
       if (found.length === 0) {
-        toast("warning", "No free slot found in next 7 working days");
+        toast("warning", t("calendar.scheduling.noSlot"));
       }
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : "Free/busy query failed");
+      toast("error", err instanceof Error ? err.message : t("calendar.scheduling.queryFailed"));
     } finally {
       setQuerying(false);
     }
@@ -209,7 +211,7 @@ export function SchedulingAssistant({ accountId, attendees, onPickSlot, duration
         className="flex items-center gap-1.5 self-start text-xs text-muted-foreground hover:text-foreground transition-colors"
       >
         <Search size={12} />
-        Find a time (Scheduling Assistant)
+        {t("calendar.scheduling.open")}
       </button>
     );
   }
@@ -217,25 +219,25 @@ export function SchedulingAssistant({ accountId, attendees, onPickSlot, duration
   return (
     <div className="rounded-md border border-border/60 bg-muted/30 p-3 space-y-2">
       <div className="flex items-center justify-between">
-        <span className="text-xs font-medium text-foreground">Find a time</span>
+        <span className="text-xs font-medium text-foreground">{t("calendar.scheduling.title")}</span>
         <button
           type="button"
           onClick={() => setExpanded(false)}
           className="text-xs text-muted-foreground hover:text-foreground"
         >
-          Hide
+          {t("calendar.scheduling.hide")}
         </button>
       </div>
 
       {warnings.length > 0 && (
         <p className="flex items-start gap-1.5 text-[11px] text-status-warning-on font-medium bg-status-warning-container rounded-lg px-2.5 py-2 border border-status-warning-border/30">
-          <TriangleAlert size={12} className="mt-px shrink-0" aria-hidden="true" /> Cannot check availability for: {warnings.join(", ")}
+          <TriangleAlert size={12} className="mt-px shrink-0" aria-hidden="true" /> {t("calendar.scheduling.cannotCheck", { addresses: warnings.join(", ") })}
         </p>
       )}
 
       <div className="flex items-center justify-between gap-2">
         <p className="text-[11px] text-muted-foreground">
-          Suggests available {durationMinutes}-min slots in the next 7 working days ({attendees.length} attendee{attendees.length !== 1 ? "s" : ""}).
+          {t("calendar.scheduling.hint", { count: attendees.length, minutes: durationMinutes })}
         </p>
         <button
           type="button"
@@ -244,7 +246,7 @@ export function SchedulingAssistant({ accountId, attendees, onPickSlot, duration
           className="flex items-center gap-1 rounded bg-primary px-2 py-1 text-[11px] font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
         >
           {querying ? <Loader2 size={10} className="animate-spin" /> : <Search size={10} />}
-          Search
+          {t("common.search")}
         </button>
       </div>
 

@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef, useCallback, type MutableRefObject } from "react";
 import type { ComposeAttachment } from "../types";
+import i18next from "i18next";
 
 export const MAX_FILE_SIZE = 25 * 1024 * 1024;
 export const MAX_TOTAL_SIZE = 50 * 1024 * 1024;
@@ -68,19 +69,19 @@ function readFileAsBase64(file: File): Promise<string> {
 
     reader.onload = () => {
       if (typeof reader.result !== "string") {
-        reject(new Error(`Failed to read "${file.name}"`));
+        reject(new Error(i18next.t("compose.attachmentReadFailed", { name: file.name })));
         return;
       }
       const encoded = reader.result.split(",")[1];
       if (encoded === undefined) {
-        reject(new Error(`Failed to encode "${file.name}"`));
+        reject(new Error(i18next.t("compose.attachmentEncodeFailed", { name: file.name })));
         return;
       }
       resolve(encoded);
     };
 
     reader.onerror = () => {
-      reject(new Error(`Failed to read "${file.name}"`));
+      reject(new Error(i18next.t("compose.attachmentReadFailed", { name: file.name })));
     };
 
     reader.readAsDataURL(file);

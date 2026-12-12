@@ -149,7 +149,7 @@ async function realListen<T>(eventName: string, handler: EventCallback<T>): Prom
     };
   }
 
-  if (eventName === 'mutations-flushed' || eventName === 'mutation-queued') {
+  if (eventName === 'mutations-flushed' || eventName === 'mutation-queued' || eventName === 'mutation-failed') {
     const listenerId = callbackRouter.onMutation.addListener((_accountId: string, payload: string) => {
       const p = safeParseJsonObject(payload);
       if (p.event === eventName) {
@@ -177,7 +177,12 @@ async function realListen<T>(eventName: string, handler: EventCallback<T>): Prom
     eventName === 'snooze-triggered' ||
     eventName === 'reminder-triggered' ||
     eventName === 'send-later-sent' ||
-    eventName === 'send-later-failed'
+    eventName === 'send-later-failed' ||
+    eventName === 'send-later-uncertain' ||
+    eventName === 'agent-send-queued' ||
+    eventName === 'agent-send-sent' ||
+    eventName === 'agent-send-cancelled' ||
+    eventName === 'agent-send-failed'
   ) {
     const listenerId = callbackRouter.onScheduler.addListener((_accountId: string, payload: string) => {
       const p = safeParseJsonObject(payload);

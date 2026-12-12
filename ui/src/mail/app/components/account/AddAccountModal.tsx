@@ -65,7 +65,7 @@ export function AddAccountModal({ isOpen, onClose, onAccountAdded, fullscreen = 
         onClick={(e) => e.stopPropagation()}
         className={cn(
           "flex h-full w-full flex-col bg-background",
-          fullscreen ? "rounded-none" : "shadow-2xl animate-scale-in md:h-auto md:max-h-[90vh] md:max-w-lg md:rounded-xl",
+          fullscreen ? "rounded-none" : "shadow-2xl animate-scale-in md:h-auto md:max-h-[90cqh] md:max-w-lg md:rounded-xl",
         )}
       >
         <div
@@ -89,7 +89,7 @@ export function AddAccountModal({ isOpen, onClose, onAccountAdded, fullscreen = 
         <div
           className={cn(
             "overflow-y-auto",
-            fullscreen ? "flex-1 px-4 py-4" : "max-h-[70vh] p-6",
+            fullscreen ? "flex-1 px-4 py-4" : "max-h-[70cqh] p-6",
           )}
           style={fullscreen ? { paddingBottom: "env(safe-area-inset-bottom)" } : undefined}
         >

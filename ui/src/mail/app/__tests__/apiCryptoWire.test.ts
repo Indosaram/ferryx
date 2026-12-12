@@ -73,6 +73,13 @@ describe('crypto FFI wire boundary', () => {
     const result = { valid, trusted, signer_email: null, signer_subject: null };
     handler.verifyEmailSmime.mockResolvedValue(reply(result));
     expect(await api.verifyEmailSmime(text)).toEqual(result);
-    expect(handler.verifyEmailSmime).toHaveBeenCalledExactlyOnceWith(text);
+    expect(handler.verifyEmailSmime).toHaveBeenCalledExactlyOnceWith(text, '');
+  });
+
+  it('passes the From address so the backend can match it to the signer', async () => {
+    const result = { valid: true, trusted: true, signer_email: 'a@example.test', signer_subject: null, signer_matches_from: true };
+    handler.verifyEmailSmime.mockResolvedValue(reply(result));
+    expect(await api.verifyEmailSmime(text, 'A <a@example.test>')).toEqual(result);
+    expect(handler.verifyEmailSmime).toHaveBeenCalledExactlyOnceWith(text, 'A <a@example.test>');
   });
 });

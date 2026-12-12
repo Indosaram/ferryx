@@ -1,14 +1,11 @@
-//! Adopt an existing pane and drive it until it prints `[CLAIM_DONE]`.
-//! History lines win when a ferryx transcript parser supplied them. Otherwise the
-//! new screen text since the last revision is what gets scanned.
+//! Adopt an existing pane as a working lane, and read pane snapshots.
+//! Screen text is never evidence: nothing read off an adopted pane claims its lane. Its worker
+//! claims done through a typed hub tool like any other lane worker.
 use sqlx::SqlitePool;
 
 use super::watch::compact;
-use crate::agent_control::{AgentControl, AgentOp};
 use crate::error::{HubError, Result};
-use crate::lanes::runner::claim_from_text;
 use crate::lanes::state::{self, set_pane, transition, LaneStatus};
-use crate::storage::now_rfc3339;
 
 #[derive(Debug, Clone, Default)]
 pub struct PaneSnapshot {
@@ -78,53 +75,6 @@ pub async fn adopt(pool: &SqlitePool, request: AdoptRequest<'_>) -> Result<()> {
     Ok(())
 }
 
-pub async fn drive<C: AgentControl + ?Sized>(
-    pool: &SqlitePool,
-    control: &C,
-    key: &str,
-) -> Result<Option<String>> {
-    let row: Option<(String, String, String)> = sqlx::query_as(
-        "SELECT lanes.omo_thread_id, external_sessions.cursor_revision, external_sessions.cursor_text
-         FROM lanes JOIN external_sessions ON external_sessions.lane_key = lanes.key WHERE lanes.key = ?",
-    )
-    .bind(key)
-    .fetch_optional(pool)
-    .await?;
-    let Some((session_id, previous_revision, previous_text)) = row else {
-        return Err(HubError::message(format!(
-            "external lane {key} is not adopted"
-        )));
-    };
-    let value = control
-        .execute(
-            None,
-            AgentOp::Read {
-                session_id: session_id.clone(),
-            },
-        )
-        .await?;
-    let snapshot = snapshot_from_read(&value);
-    let fresh = if snapshot.history.is_empty() {
-        if snapshot.revision == previous_revision {
-            String::new()
-        } else {
-            screen_diff(&previous_text, &snapshot.screen)
-        }
-    } else {
-        snapshot.history.join("\n")
-    };
-    sqlx::query(
-        "UPDATE external_sessions SET cursor_revision = ?, cursor_text = ? WHERE lane_key = ?",
-    )
-    .bind(&snapshot.revision)
-    .bind(&snapshot.screen)
-    .bind(key)
-    .execute(pool)
-    .await?;
-    let _ = now_rfc3339();
-    Ok(claim_from_text(key, &fresh))
-}
-
 pub fn snapshot_from_read(value: &serde_json::Value) -> PaneSnapshot {
     PaneSnapshot {
         revision: value
@@ -153,9 +103,7 @@ pub fn snapshot_from_read(value: &serde_json::Value) -> PaneSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent_control::RecordingControl;
     use crate::chat::session::SessionKey;
-    use serde_json::json;
 
     #[test]
     fn an_unchanged_revision_adds_no_screen_text_and_a_suffix_is_the_diff() {
@@ -164,7 +112,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn adopt_ignores_history_and_drive_reads_a_new_claim() {
+    async fn adopting_a_pane_with_a_claim_line_on_screen_claims_nothing() {
         let pool = crate::storage::memory().await.unwrap();
         let lead =
             SessionKey::new("slack", None::<String>, "C1", None::<String>, "U1").storage_key();
@@ -187,16 +135,11 @@ mod tests {
         )
         .await
         .unwrap();
-        let control = RecordingControl::default();
-        *control.result.lock().unwrap() = json!({
-            "session": {
-                "screen": {"revision": "2", "text": "old [CLAIM_DONE] ext-1 | historical\n[CLAIM_DONE] ext-1 | fresh"},
-                "history": []
-            }
-        });
-        let claim = drive(&pool, &control, "ext-1").await.unwrap();
-        assert_eq!(claim.as_deref(), Some("fresh"));
-        let ops = control.ops();
-        assert!(matches!(ops[0].1, AgentOp::Read { .. }));
+        let stored: (String, Option<String>) =
+            sqlx::query_as("SELECT status, claim_evidence FROM lanes WHERE key = 'ext-1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored, ("working".to_owned(), None));
     }
 }

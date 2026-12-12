@@ -1,6 +1,7 @@
 // Copyright 2026 Maho Browser. All rights reserved.
 
 import {useCallback, useEffect, useRef, useState} from 'react';
+import {useTranslation} from 'react-i18next';
 import {Loader2} from 'lucide-react';
 import {Button} from '../common/ui/button';
 import {Switch} from '../common/ui/switch';
@@ -73,6 +74,7 @@ export function normalizeCalendarPrefs(prefsJson: string): CalendarPrefs {
 }
 
 export function MailCalendarPane({pane, store}: {pane: PaneDefinition; store: MahoSettingsStore}) {
+  const {t} = useTranslation();
   const handler = store.getHandler();
   const router = store.getCallbackRouter();
   const mountedRef = useRef(true);
@@ -97,10 +99,10 @@ export function MailCalendarPane({pane, store}: {pane: PaneDefinition; store: Ma
     if (!hasLoadedRef.current) setModelState({status: 'loading'});
     setError('');
     try {
-      const {ok: okPrefs, resultJson: prefsJson} = await handler.mailGetCalendarPrefs();
+      const {ok: okPrefs, resultJson: prefsJson, error: prefsError} = await handler.mailGetCalendarPrefs();
       if (!mountedRef.current) return;
       if (!okPrefs) {
-        setModelState(classifyMailSettingsFailure(prefsJson, 'Failed to load calendar settings'));
+        setModelState(classifyMailSettingsFailure(prefsError ?? {message: prefsJson}, t('mailSettings.calendar.loadFailed')));
         return;
       }
       const nextPrefs = normalizeCalendarPrefs(prefsJson);
@@ -111,16 +113,16 @@ export function MailCalendarPane({pane, store}: {pane: PaneDefinition; store: Ma
         if (okCal && calJson) {
           setCalendars(JSON.parse(calJson) as AccountCalendar[]);
         } else {
-          setError('Failed to load account calendars');
+          setError(t('mailSettings.calendar.calendarsLoadFailed'));
         }
         setModelState({status: 'ready', data: nextPrefs});
         hasLoadedRef.current = true;
       }
     } catch {
       if (!mountedRef.current) return;
-      setModelState({status: 'error', message: 'Failed to load calendar settings'});
+      setModelState({status: 'error', message: t('mailSettings.calendar.loadFailed')});
     }
-  }, [handler]);
+  }, [handler, t]);
 
   useEffect(() => {
     void loadCalendarData();
@@ -143,12 +145,12 @@ export function MailCalendarPane({pane, store}: {pane: PaneDefinition; store: Ma
       const {ok} = await handler.mailSetCalendarPrefs(JSON.stringify(newPrefs));
       if (!ok) {
         setPrefs(previous);
-        setError('Failed to update calendar preferences');
+        setError(t('mailSettings.calendar.updateFailed'));
       }
     } catch {
       if (mountedRef.current) {
         setPrefs(previous);
-        setError('Failed to update calendar preferences');
+        setError(t('mailSettings.calendar.updateFailed'));
       }
     }
   };
@@ -158,7 +160,7 @@ export function MailCalendarPane({pane, store}: {pane: PaneDefinition; store: Ma
     if (ok) {
       void loadCalendarData();
     } else {
-      setError('Failed to toggle calendar visibility');
+      setError(t('mailSettings.calendar.visibilityFailed'));
     }
   };
 
@@ -166,72 +168,72 @@ export function MailCalendarPane({pane, store}: {pane: PaneDefinition; store: Ma
     <PaneShell pane={pane}>
       <div data-mail-settings-state={modelState.status}>
       {modelState.status === 'loading' ? (
-        <p className="py-4 text-center text-sm text-muted-foreground"><Loader2 className="mr-2 inline size-4 animate-spin" />Loading calendar settings...</p>
+        <p className="py-4 text-center text-sm text-muted-foreground"><Loader2 className="mr-2 inline size-4 animate-spin" />{t('mailSettings.calendar.loading')}</p>
       ) : modelState.status === 'unavailable' || modelState.status === 'error' ? (
-        <div className="flex flex-wrap items-center justify-between gap-3 p-4 text-sm text-muted-foreground"><span>{modelState.message}</span><Button type="button" size="sm" variant="outline" onClick={() => { void loadCalendarData(); }}>Retry</Button></div>
+        <div className="flex flex-wrap items-center justify-between gap-3 p-4 text-sm text-muted-foreground"><span>{modelState.message}</span><Button type="button" size="sm" variant="outline" onClick={() => { void loadCalendarData(); }}>{t('mailSettings.common.retry')}</Button></div>
       ) : (
         <div className="space-y-6">
-          <SectionCard title="Calendar Preferences">
+          <SectionCard title={t('mailSettings.calendar.preferences')}>
             {error && <p className="p-4 text-sm text-destructive">{error}</p>}
 
             <div className="divide-y divide-border">
               <div className="flex items-center justify-between p-4">
                 <div>
-                  <h4 className="font-semibold text-sm">Hide Weekends</h4>
-                  <p className="text-xs text-muted-foreground">Do not show weekends in calendar views.</p>
+                  <h4 className="font-semibold text-sm">{t('mailSettings.calendar.hideWeekends')}</h4>
+                  <p className="text-xs text-muted-foreground">{t('mailSettings.calendar.hideWeekendsDescription')}</p>
                 </div>
-                <Switch checked={prefs.hide_weekends} onCheckedChange={(checked) => updatePrefs({...prefs, hide_weekends: checked})} />
+                <Switch aria-label={t('mailSettings.calendar.hideWeekends')} checked={prefs.hide_weekends} onCheckedChange={(checked) => updatePrefs({...prefs, hide_weekends: checked})} />
               </div>
 
               <div className="flex items-center justify-between p-4">
                 <div>
-                  <h4 className="font-semibold text-sm">Week Start</h4>
-                  <p className="text-xs text-muted-foreground">Select the day that starts the week.</p>
+                  <h4 className="font-semibold text-sm">{t('mailSettings.calendar.weekStart')}</h4>
+                  <p className="text-xs text-muted-foreground">{t('mailSettings.calendar.weekStartDescription')}</p>
                 </div>
                 <Select value={String(prefs.week_start)} onValueChange={(val) => updatePrefs({...prefs, week_start: Number(val)})}>
-                  <SelectTrigger className="w-[180px]">
+                  <SelectTrigger className="w-[180px]" aria-label={t('mailSettings.calendar.weekStart')}>
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="0">Sunday</SelectItem>
-                    <SelectItem value="1">Monday</SelectItem>
+                    <SelectItem value="0">{t('mailSettings.calendar.sunday')}</SelectItem>
+                    <SelectItem value="1">{t('mailSettings.calendar.monday')}</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
 
               <div className="flex items-center justify-between p-4">
                 <div>
-                  <h4 className="font-semibold text-sm">Default Reminder</h4>
-                  <p className="text-xs text-muted-foreground">Default notification reminder offset.</p>
+                  <h4 className="font-semibold text-sm">{t('mailSettings.calendar.defaultReminder')}</h4>
+                  <p className="text-xs text-muted-foreground">{t('mailSettings.calendar.defaultReminderDescription')}</p>
                 </div>
                 <Select value={String(prefs.default_reminder_minutes)} onValueChange={(val) => updatePrefs({...prefs, default_reminder_minutes: Number(val)})}>
-                  <SelectTrigger className="w-[180px]">
+                  <SelectTrigger className="w-[180px]" aria-label={t('mailSettings.calendar.defaultReminder')}>
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="5">5 minutes before</SelectItem>
-                    <SelectItem value="10">10 minutes before</SelectItem>
-                    <SelectItem value="15">15 minutes before</SelectItem>
-                    <SelectItem value="30">30 minutes before</SelectItem>
-                    <SelectItem value="60">1 hour before</SelectItem>
+                    <SelectItem value="5">{t('mailSettings.calendar.minutesBefore', {count: 5})}</SelectItem>
+                    <SelectItem value="10">{t('mailSettings.calendar.minutesBefore', {count: 10})}</SelectItem>
+                    <SelectItem value="15">{t('mailSettings.calendar.minutesBefore', {count: 15})}</SelectItem>
+                    <SelectItem value="30">{t('mailSettings.calendar.minutesBefore', {count: 30})}</SelectItem>
+                    <SelectItem value="60">{t('mailSettings.calendar.hoursBefore', {count: 1})}</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
             </div>
           </SectionCard>
 
-          <SectionCard title="Calendars">
+          <SectionCard title={t('mailSettings.calendar.calendars')}>
             <div className="divide-y divide-border">
               {calendars.map((cal) => (
                 <div key={cal.id} className="flex items-center justify-between p-4">
                   <div>
                     <h4 className="font-semibold text-sm">{cal.name}</h4>
                   </div>
-                  <Switch checked={cal.visible} onCheckedChange={() => toggleCalendarVisibility(cal.id, cal.visible)} />
+                  <Switch aria-label={cal.name} checked={cal.visible} onCheckedChange={() => toggleCalendarVisibility(cal.id, cal.visible)} />
                 </div>
               ))}
               {calendars.length === 0 && (
-                <p className="p-4 text-center text-sm text-muted-foreground">No accounts calendars registered.</p>
+                <p className="p-4 text-center text-sm text-muted-foreground">{t('mailSettings.calendar.empty')}</p>
               )}
             </div>
           </SectionCard>

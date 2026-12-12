@@ -11,6 +11,7 @@ import {
   AlertDialogCancel,
 } from "./alert-dialog";
 import { buttonVariants } from "./Button";
+import { useTranslation } from "react-i18next";
 
 export interface ConfirmOptions {
   title: string;
@@ -26,6 +27,7 @@ interface ConfirmContextValue {
 const ConfirmContext = createContext<ConfirmContextValue | null>(null);
 
 export function ConfirmProvider({ children }: { children: ReactNode }) {
+  const { t } = useTranslation();
   const [options, setOptions] = useState<ConfirmOptions | null>(null);
   const [resolve, setResolve] = useState<((value: boolean) => void) | null>(null);
 
@@ -70,12 +72,12 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
             </div>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel onClick={handleCancel}>Cancel</AlertDialogCancel>
+            <AlertDialogCancel onClick={handleCancel}>{t("common.cancel")}</AlertDialogCancel>
             <AlertDialogAction
               onClick={handleConfirm}
               className={options?.danger ? buttonVariants({ variant: "destructive" }) : undefined}
             >
-              {options?.confirmLabel ?? "Confirm"}
+              {options?.confirmLabel ?? t("common.confirm")}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

@@ -48,7 +48,7 @@ describe("useAutoSync", () => {
     expect(listen).toHaveBeenCalledWith("send-later-sent", expect.any(Function));
     expect(listen).toHaveBeenCalledWith("send-later-failed", expect.any(Function));
     expect(listen).not.toHaveBeenCalledWith("idle:new-mail", expect.any(Function));
-    expect(listen).toHaveBeenCalledTimes(8);
+    expect(listen).toHaveBeenCalledTimes(14);
   });
 
   it("only registers listeners for provided callbacks", async () => {
@@ -67,7 +67,7 @@ describe("useAutoSync", () => {
     });
 
     expect(listen).toHaveBeenCalledWith("new-emails", expect.any(Function));
-    expect(listen).toHaveBeenCalledTimes(5);
+    expect(listen).toHaveBeenCalledTimes(11);
   });
 
   it("calls onNewEmails when event fires", async () => {
@@ -123,6 +123,30 @@ describe("useAutoSync", () => {
       error: "connection failed",
       error_type: "network",
     });
+  });
+
+  it("delivers scheduler, agent-send and dead-lettered mutation events to their handlers", async () => {
+    const onSendLaterUncertain = vi.fn();
+    const onAgentSendEvent = vi.fn();
+    const onMutationFailed = vi.fn();
+    const onSyncStarted = vi.fn();
+
+    renderHook(() => useAutoSync({ onSendLaterUncertain, onAgentSendEvent, onMutationFailed, onSyncStarted }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    act(() => {
+      mockListeners.get("send-later-uncertain")!({ payload: { id: "s1", error: "timeout" } });
+      mockListeners.get("agent-send-queued")!({ payload: { id: "q1", error: "" } });
+      mockListeners.get("mutation-failed")!({ payload: { account_id: "a", email_ids: ["e1"], op: "move", error: "gone" } });
+      mockListeners.get("sync-started")!({ payload: { account_id: "a" } });
+    });
+
+    expect(onSendLaterUncertain).toHaveBeenCalledWith({ id: "s1", error: "timeout" });
+    expect(onAgentSendEvent).toHaveBeenCalledWith("queued", { id: "q1", error: "" });
+    expect(onMutationFailed).toHaveBeenCalledWith({ account_id: "a", email_ids: ["e1"], op: "move", error: "gone" });
+    expect(onSyncStarted).toHaveBeenCalledWith("a");
   });
 
   it("cleanup unlistens all listeners on unmount", async () => {

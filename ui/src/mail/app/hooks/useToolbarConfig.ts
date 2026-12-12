@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { getMailItem, MAIL_TOOLBAR_CONFIG_CACHE_STORAGE_KEY } from "@/lib/storageKeys";
 import * as api from "../api";
 import {
   DEFAULT_TOOLBAR_CONFIG,
@@ -7,13 +8,13 @@ import {
   type ToolbarConfig,
 } from "../types/toolbar";
 
-const STORAGE_KEY = "maho-toolbar-config-cache";
+const STORAGE_KEY = MAIL_TOOLBAR_CONFIG_CACHE_STORAGE_KEY;
 const CHANGE_EVENT = "maho-toolbar-config-changed";
 const BACKEND_KEY = "toolbar_config";
 
 function loadFromCache(): ToolbarConfig {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = getMailItem(STORAGE_KEY);
     if (!raw) return DEFAULT_TOOLBAR_CONFIG;
     return sanitizeConfig(JSON.parse(raw));
   } catch {

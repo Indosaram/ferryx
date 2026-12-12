@@ -218,7 +218,7 @@ export declare class PageHandlerRemote {
   signEmailSmime(request_json: string): Promise<MailHandlerResult>;
   encryptEmailSmime(request_json: string): Promise<MailHandlerResult>;
   decryptEmailSmime(request_json: string): Promise<MailHandlerResult>;
-  verifyEmailSmime(signed_body: string): Promise<MailHandlerResult>;
+  verifyEmailSmime(signed_body: string, from_address?: string): Promise<MailHandlerResult>;
   cleanupSmimeForAccount(account_id: string): Promise<MailHandlerResult>;
   importCalendarEvent(account_id: string, email_id: string, ics_data: string): Promise<MailHandlerResult>;
   listCalendarEvents(account_id: string, from_date: string, to_date: string): Promise<MailHandlerResult>;

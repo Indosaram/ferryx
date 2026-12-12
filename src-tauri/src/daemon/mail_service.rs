@@ -1,17 +1,28 @@
 //! The daemon-owned mail backend (`ferryx-mail`): one store and one sync worker per account
 //! for every client of this daemon.
 //!
-//! The store lives at `<data>/mail/mail.db`. Its credential key (AES-256-GCM over each stored
-//! secret) lives in the OS keystore, in the browser vault's service under the fixed account
-//! [`KEY_ACCOUNT`] (vault keys use UUID accounts), created on first use. Without a keystore
-//! the mail backend stays closed instead of keeping the key in plain text.
+//! The store lives at `<data>/mail/mail.db`, a SQLCipher database. Its key (AES-256-GCM over
+//! each stored secret, and through `ferryx_mail::host::store_passphrase` the whole store) lives
+//! in the OS keystore, in the browser vault's service under the fixed account [`KEY_ACCOUNT`]
+//! (vault keys use UUID accounts), created on first use. Without a keystore the mail backend
+//! stays closed instead of keeping the key in plain text.
 //!
 //! `DaemonRequest::Mail` runs one UI method through [`ferryx_mail::dispatch::dispatch`];
 //! `DaemonRequest::SubscribeMail` streams [`ferryx_mail::host::MailEvent`]s. Both are served
 //! over the local owner socket only: mail is this machine's owner's, never a paired peer's.
+//! Methods that send mail as the owner, export secret keys or change mail settings are further
+//! refused to processes running inside Ferryx panes (`server.rs`, [`owner_only_reason`]); an
+//! agent sends through `AgentSendEmail`, which always waits out an undo window.
+//!
+//! What this is not: a boundary against code that already runs as the same OS user outside a
+//! pane. Such code can read the keystore entry the daemon reads and talk to the socket the GUI
+//! talks to. The pane check and the store encryption narrow what a pane agent and an offline
+//! copy of the disk can do; they do not make same-user shell access safe.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::browser::vault::keystore::{self, KeyStore};
 use crate::ipc::{IpcError, IpcErrorCode};
@@ -22,14 +33,45 @@ const KEY_ACCOUNT: &str = "ferryx-mail-store-key";
 /// Advertised in `GetCapabilities` by a daemon that serves `Mail` and `SubscribeMail`.
 pub const MAIL_CAPABILITY: &str = "mailV1";
 
-static OPENED: OnceLock<Result<ferryx_mail::host::EventSender, IpcError>> = OnceLock::new();
+/// Wire code of a mail method refused to a process inside a Ferryx pane.
+pub const MAIL_OWNER_ONLY: &str = "MAIL_OWNER_ONLY";
+
+/// Set once the backend opened; never set by a failure, so a later call retries.
+static OPENED: OnceLock<ferryx_mail::host::EventSender> = OnceLock::new();
+/// Woken when [`OPENED`] is set, so the hub's arrival watch starts without polling.
+static OPENED_SIGNAL: OnceLock<tokio::sync::Notify> = OnceLock::new();
+/// Serializes opening and the legacy import: two first callers must never each create a store
+/// key (the keystore would keep one, the open store the other) or open the store twice.
+static OPEN_GATE: OnceLock<tokio::sync::Mutex<OpenFailure>> = OnceLock::new();
+
+/// The last failed open, so a burst of calls does not re-prompt the keystore each time.
+#[derive(Default)]
+struct OpenFailure {
+    last: Option<(IpcError, Instant)>,
+    attempts: u32,
+}
+
+/// First retry 2 s after a failure, doubling to at most a minute.
+fn open_backoff(attempts: u32) -> Duration {
+    let shift = attempts.saturating_sub(1).min(5);
+    Duration::from_secs(2u64 << shift).min(Duration::from_secs(60))
+}
+
+fn opened_signal() -> &'static tokio::sync::Notify {
+    OPENED_SIGNAL.get_or_init(tokio::sync::Notify::new)
+}
+
+fn open_gate() -> &'static tokio::sync::Mutex<OpenFailure> {
+    OPEN_GATE.get_or_init(|| tokio::sync::Mutex::new(OpenFailure::default()))
+}
 
 /// `<data>/mail` lives under the Ferryx data directory, like worktree settings.
 fn data_dir() -> Option<PathBuf> {
     crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key))
 }
 
-/// The store key from the OS keystore, created on first use. Blocking.
+/// The store key from the OS keystore, created on first use. Blocking. Callers hold
+/// [`open_gate`], so the create path never runs twice at once.
 fn store_key(keystore: &dyn KeyStore) -> Result<[u8; 32], IpcError> {
     let unavailable = |error: keystore::KeystoreError| {
         IpcError::new(IpcErrorCode::Custom("MAIL_UNAVAILABLE".into()), format!("mail store key: {error}"))
@@ -46,7 +88,14 @@ fn store_key(keystore: &dyn KeyStore) -> Result<[u8; 32], IpcError> {
     rand::RngCore::try_fill_bytes(&mut rand::rngs::OsRng, &mut key)
         .map_err(|error| IpcError::internal(format!("mail store key generation: {error}")))?;
     keystore.store(KEY_ACCOUNT, &key).map_err(unavailable)?;
-    Ok(key)
+    // Read it back: the key the store is opened with must be the key the next start loads.
+    match keystore.load(KEY_ACCOUNT).map_err(unavailable)? {
+        Some(stored) if stored.as_slice() == key.as_slice() => Ok(key),
+        _ => Err(IpcError::new(
+            IpcErrorCode::Custom("MAIL_UNAVAILABLE".into()),
+            "the OS keystore did not keep the new mail store key",
+        )),
+    }
 }
 
 fn open_at(dir: &Path, keystore: &dyn KeyStore) -> Result<ferryx_mail::host::EventSender, IpcError> {
@@ -56,12 +105,32 @@ fn open_at(dir: &Path, keystore: &dyn KeyStore) -> Result<ferryx_mail::host::Eve
     })
 }
 
-/// Opens the backend once per daemon (store, key, sync for every stored account) and returns
-/// its event channel. A failure is remembered: the next call reports it again without retrying
-/// the keystore, which may be prompting the user.
+/// Opens the backend once per daemon (store, key, scheduler, sync for every stored account) and
+/// returns its event channel.
+///
+/// Only a success is kept. A failure (a locked Linux keyring at boot, a keystore prompt the
+/// owner dismissed) is answered again without touching the keystore until its backoff passes
+/// ([`open_backoff`]: 2 s doubling to a minute), then the next call tries again; the error's
+/// details carry `retryAfterMs`.
 pub async fn ensure_open() -> Result<ferryx_mail::host::EventSender, IpcError> {
-    if let Some(opened) = OPENED.get() {
-        return opened.clone();
+    if let Some(events) = OPENED.get() {
+        return Ok(events.clone());
+    }
+    let mut failure = open_gate().lock().await;
+    if let Some(events) = OPENED.get() {
+        return Ok(events.clone());
+    }
+    if let Some((error, at)) = &failure.last {
+        let wait = open_backoff(failure.attempts);
+        let elapsed = at.elapsed();
+        if elapsed < wait {
+            let mut error = error.clone();
+            error.details = Some(serde_json::json!({
+                "retryAfterMs": (wait - elapsed).as_millis() as u64,
+                "attempts": failure.attempts,
+            }));
+            return Err(error);
+        }
     }
     let opened = crate::ipc::run_blocking(|| {
         let dir = data_dir().ok_or_else(|| {
@@ -73,17 +142,70 @@ pub async fn ensure_open() -> Result<ferryx_mail::host::EventSender, IpcError> {
     })
     .await
     .and_then(|opened| opened);
-    OPENED.get_or_init(|| opened).clone()
+    match opened {
+        Ok(events) => {
+            let events = OPENED.get_or_init(|| events).clone();
+            *failure = OpenFailure::default();
+            opened_signal().notify_waiters();
+            Ok(events)
+        }
+        Err(error) => {
+            failure.attempts = failure.attempts.saturating_add(1);
+            failure.last = Some((error.clone(), Instant::now()));
+            tracing::warn!(attempts = failure.attempts, code = %error.code, "mail backend did not open: {}", error.message);
+            Err(error)
+        }
+    }
+}
+
+/// The name the CLI gives the decrypted Maho copy, inside a private `ferryx-maho-import-*`
+/// temporary directory (`cli/mail.rs`).
+const IMPORT_COPY_NAME: &str = "plain.db";
+const IMPORT_DIR_PREFIX: &str = "ferryx-maho-import-";
+
+/// `plain_copy` if it is the CLI's decrypted copy: a regular file named [`IMPORT_COPY_NAME`]
+/// directly inside a real (not linked) `ferryx-maho-import-*` directory. The import deletes the
+/// copy afterwards, so any other path a client names is refused before it is read or removed.
+fn import_copy_path(plain_copy: &Path) -> Result<PathBuf, String> {
+    let refuse = || {
+        format!(
+            "the decrypted copy must be {IMPORT_DIR_PREFIX}*/{IMPORT_COPY_NAME} in a temporary directory, not {}",
+            plain_copy.display()
+        )
+    };
+    if !plain_copy.is_absolute() || plain_copy.file_name().and_then(|name| name.to_str()) != Some(IMPORT_COPY_NAME) {
+        return Err(refuse());
+    }
+    let parent = plain_copy.parent().ok_or_else(refuse)?;
+    let prefixed = parent
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with(IMPORT_DIR_PREFIX) && name.len() > IMPORT_DIR_PREFIX.len());
+    if !prefixed {
+        return Err(refuse());
+    }
+    let parent_meta = std::fs::symlink_metadata(parent).map_err(|_| refuse())?;
+    let file_meta = std::fs::symlink_metadata(plain_copy).map_err(|_| refuse())?;
+    if !parent_meta.is_dir() || !file_meta.file_type().is_file() {
+        return Err(refuse());
+    }
+    Ok(plain_copy.to_path_buf())
 }
 
 /// Imports a Maho Mail store as this machine's mail store. Allowed only before the store has
 /// ever been created here: the import never merges into or replaces live mail.
 ///
 /// `plain_copy` is Maho's `maho_mail.db` already decrypted to plain SQLite (the CLI runs
-/// `sqlcipher_export`); `legacy_key` is Maho's `.encryption_key` (32 bytes). The copy is
-/// removed after the import, success or not.
+/// `sqlcipher_export`) and must be the CLI's `ferryx-maho-import-*/plain.db`
+/// ([`import_copy_path`]); `legacy_key` is Maho's `.encryption_key` (32 bytes). The copy is
+/// removed after the import, success or not. The imported store is plaintext until the next
+/// open encrypts it in place.
 pub async fn import_legacy(plain_copy: PathBuf, legacy_key: Vec<u8>) -> Result<serde_json::Value, IpcError> {
     let failed = |message: String| IpcError::new(IpcErrorCode::Custom("MAIL_IMPORT_FAILED".into()), message);
+    let plain_copy = import_copy_path(&plain_copy)
+        .map_err(|message| IpcError::new(IpcErrorCode::InvalidPath, message))?;
+    // Held for the whole import, so no open can create the store (or the key) meanwhile.
+    let _gate = open_gate().lock().await;
     if OPENED.get().is_some() {
         return Err(failed("the mail store is already open; import into a machine that has no Ferryx mail yet".into()));
     }
@@ -105,10 +227,44 @@ pub async fn import_legacy(plain_copy: PathBuf, legacy_key: Vec<u8>) -> Result<s
     .await
 }
 
+/// Why `method` (with its `args`) is the owner's alone, or `None` for a method any local
+/// client may call. Sending as the owner, exporting secret keys, changing accounts, AI
+/// endpoints, rules or settings, and the legacy import are the owner's.
+pub fn owner_only_reason(method: &str, args: &serde_json::Value) -> Option<&'static str> {
+    ferryx_mail::dispatch::owner_only_reason(method, args)
+}
+
+/// The error a pane process gets for an owner-only mail method.
+pub fn owner_only_refusal(method: &str, reason: &str, peer: String) -> IpcError {
+    IpcError::new(
+        IpcErrorCode::Custom(MAIL_OWNER_ONLY.into()),
+        format!("{method} {reason}, which only the Ferryx app may do: {peer}"),
+    )
+    .with_details(serde_json::json!({ "method": method, "reason": reason }))
+}
+
 /// The hub inbox's view of the mail backend: every account's new inbox mail and stored bodies.
-/// Opening the store is deferred to the first call, so a hub start never prompts the keystore
-/// before the owner uses mail.
+///
+/// The hub opens the store only once mail has been used on this machine (the store file
+/// exists), so a hub start on a machine without mail never creates a keystore entry or prompts
+/// for one. Until then it sees no mail and its arrival watch waits for the owner to open mail.
+/// Once the store exists, the hub's open is what brings sync and scheduled sends back after a
+/// daemon restart; a failed open (a keyring still locked at boot) is retried with
+/// [`ensure_open`]'s backoff.
 pub struct HubMailSource;
+
+/// Whether the store is open for the hub (see [`HubMailSource`]), opening an existing store.
+async fn hub_store_open() -> bool {
+    if OPENED.get().is_some() {
+        return true;
+    }
+    let used = crate::ipc::run_blocking(|| {
+        Ok(data_dir().is_some_and(|dir| ferryx_mail::host::db_path(&dir).exists()))
+    })
+    .await
+    .unwrap_or(false);
+    used && ensure_open().await.is_ok()
+}
 
 fn hub_error(error: impl std::fmt::Display) -> ferryx_hub::error::HubError {
     ferryx_hub::error::HubError::message(format!("mail backend: {error}"))
@@ -118,28 +274,40 @@ fn hub_error(error: impl std::fmt::Display) -> ferryx_hub::error::HubError {
 impl ferryx_hub::inbox_mail::MailSource for HubMailSource {
     async fn inbox_since(
         &self,
-        after: Option<ferryx_hub::inbox_mail::DateTime<ferryx_hub::inbox_mail::Utc>>,
+        after: ferryx_hub::inbox_mail::MailCursor,
         limit: usize,
     ) -> ferryx_hub::error::Result<Vec<ferryx_hub::inbox_mail::MailMessage>> {
-        ensure_open().await.map_err(|error| hub_error(error.message))?;
-        let after = after.map(|at| at.to_rfc3339());
+        use ferryx_hub::inbox_mail::{DateTime, MailCursor, Utc};
+        if !hub_store_open().await {
+            return Ok(Vec::new());
+        }
+        // The cursor is the store's local insert order (A5): a future-dated, late or
+        // same-second message can neither freeze nor slip past it.
+        let (after_seq, not_before) = match after {
+            MailCursor::Start => (0, None),
+            MailCursor::Seq(seq) => (seq, None),
+            MailCursor::LegacyDate(at) => (0, Some(at.to_rfc3339())),
+        };
         let rows = crate::ipc::run_blocking(move || {
             let ctx = ferryx_mail::state::ctx().map_err(|error| IpcError::internal(error.to_string()))?;
-            ferryx_mail::read::list_all_inboxes(&ctx, after.as_deref(), true, limit as i64, 0)
+            ferryx_mail::read::inbox_after_seq(&ctx, after_seq, not_before.as_deref(), limit as i64)
                 .map_err(|error| IpcError::internal(error.to_string()))
         })
         .await
         .map_err(|error| hub_error(error.message))?;
-        // A message whose Date header does not parse is not something the inbox can order.
+        let parse = |value: &str| DateTime::parse_from_rfc3339(value).ok().map(|at| at.with_timezone(&Utc));
         Ok(rows
             .into_iter()
-            .filter_map(|row| {
-                let received_at = ferryx_hub::inbox_mail::DateTime::parse_from_rfc3339(&row.date).ok()?.with_timezone(&ferryx_hub::inbox_mail::Utc);
+            .map(|row| {
+                // Received no later than the store inserted it, so a future `Date` header is
+                // clamped; an unreadable one falls back to the insert time.
+                let inserted = parse(&row.inserted_at).unwrap_or_else(Utc::now);
+                let received_at = parse(&row.date).map_or(inserted, |at| at.min(inserted));
                 let sender = match row.from_name.filter(|name| !name.trim().is_empty()) {
                     Some(name) => format!("{name} <{}>", row.from_address),
                     None => row.from_address,
                 };
-                Some(ferryx_hub::inbox_mail::MailMessage {
+                ferryx_hub::inbox_mail::MailMessage {
                     account_id: row.account_id,
                     account_email: row.account_email,
                     email_id: row.id,
@@ -149,13 +317,29 @@ impl ferryx_hub::inbox_mail::MailSource for HubMailSource {
                     snippet: row.snippet,
                     received_at,
                     category: row.smart_category,
-                })
+                    seq: row.seq,
+                }
             })
             .collect())
     }
 
+    async fn excluded_accounts(&self) -> ferryx_hub::error::Result<Vec<String>> {
+        // Nothing was collected while the store was closed, so there is nothing to purge.
+        if OPENED.get().is_none() {
+            return Ok(Vec::new());
+        }
+        crate::ipc::run_blocking(|| {
+            let ctx = ferryx_mail::state::ctx().map_err(|error| IpcError::internal(error.to_string()))?;
+            ferryx_mail::read::ai_excluded_accounts(&ctx).map_err(|error| IpcError::internal(error.to_string()))
+        })
+        .await
+        .map_err(|error| hub_error(error.message))
+    }
+
     async fn body(&self, email_id: &str) -> ferryx_hub::error::Result<Option<String>> {
-        ensure_open().await.map_err(|error| hub_error(error.message))?;
+        if !hub_store_open().await {
+            return Ok(None);
+        }
         let email_id = email_id.to_owned();
         crate::ipc::run_blocking(move || {
             let ctx = ferryx_mail::state::ctx().map_err(|error| IpcError::internal(error.to_string()))?;
@@ -166,9 +350,15 @@ impl ferryx_hub::inbox_mail::MailSource for HubMailSource {
     }
 
     async fn arrival(&self) {
-        let Ok(events) = ensure_open().await else {
-            // No mail store here (no keystore): nothing will ever arrive.
-            return std::future::pending().await;
+        let events = loop {
+            if hub_store_open().await {
+                if let Some(events) = OPENED.get() {
+                    break events.clone();
+                }
+            }
+            // Woken when the owner opens mail; the timeout retries an existing store whose
+            // open failed (its backoff caps at a minute) and covers a wake that raced the check.
+            let _ = tokio::time::timeout(Duration::from_secs(60), opened_signal().notified()).await;
         };
         let mut events = events.subscribe();
         loop {
@@ -181,12 +371,135 @@ impl ferryx_hub::inbox_mail::MailSource for HubMailSource {
     }
 }
 
-/// Runs one mail UI method. `args` is the method's positional argument array.
+/// How long a delivered send's answer is replayed to an identical retry.
+const SENT_REPLAY_WINDOW: Duration = Duration::from_secs(10 * 60);
+
+/// One send that is running or recently delivered, keyed by [`send_dedupe_key`].
+enum SendSlot {
+    Running(tokio::sync::watch::Receiver<Option<Result<serde_json::Value, IpcError>>>),
+    Delivered(Instant, serde_json::Value),
+}
+
+static SENDS: OnceLock<Mutex<HashMap<[u8; 32], SendSlot>>> = OnceLock::new();
+
+fn sends() -> std::sync::MutexGuard<'static, HashMap<[u8; 32], SendSlot>> {
+    SENDS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The idempotency key of a call that sends mail (`SendEmail`, `CallBackend` `SendEmail` /
+/// `AgentSendEmail`): a digest of the method and its exact arguments. `None` for every other
+/// method.
+///
+/// A client gives a mail method `MAIL_REQUEST_TIMEOUT` (120 s) and reports an ambiguous
+/// delivery when it runs out, while the daemon keeps sending; the user's retry carries the
+/// same arguments, so it joins the running send or gets the delivered send's answer instead
+/// of sending a second copy.
+pub fn send_dedupe_key(method: &str, args: &serde_json::Value) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let sends = match method {
+        "SendEmail" => true,
+        "CallBackend" => matches!(
+            args.get(0).and_then(serde_json::Value::as_str),
+            Some("SendEmail" | "AgentSendEmail")
+        ),
+        _ => false,
+    };
+    if !sends {
+        return None;
+    }
+    let mut digest = Sha256::new();
+    digest.update(method.as_bytes());
+    digest.update([0u8]);
+    digest.update(serde_json::to_vec(args).unwrap_or_default());
+    Some(digest.finalize().into())
+}
+
+/// Runs `send` at most once per key while it runs and for [`SENT_REPLAY_WINDOW`] after it
+/// succeeded. The send runs on its own task, so a client that hangs up cannot cancel it
+/// half-way. A failed send is forgotten: retrying it sends again.
+async fn deduplicated<F>(key: [u8; 32], send: F) -> Result<serde_json::Value, IpcError>
+where
+    F: std::future::Future<Output = Result<serde_json::Value, IpcError>> + Send + 'static,
+{
+    enum Role {
+        Run(tokio::sync::watch::Sender<Option<Result<serde_json::Value, IpcError>>>),
+        Join(tokio::sync::watch::Receiver<Option<Result<serde_json::Value, IpcError>>>),
+        Replay(serde_json::Value),
+    }
+    let role = {
+        let mut slots = sends();
+        slots.retain(|_, slot| !matches!(slot, SendSlot::Delivered(at, _) if at.elapsed() > SENT_REPLAY_WINDOW));
+        match slots.get(&key) {
+            Some(SendSlot::Running(outcome)) => Role::Join(outcome.clone()),
+            Some(SendSlot::Delivered(_, value)) => Role::Replay(value.clone()),
+            None => {
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                slots.insert(key, SendSlot::Running(rx));
+                Role::Run(tx)
+            }
+        }
+    };
+    match role {
+        Role::Replay(value) => {
+            tracing::info!("mail send retry answered from the delivered send");
+            Ok(value)
+        }
+        Role::Join(mut outcome) => loop {
+            let ready = outcome.borrow().clone();
+            if let Some(result) = ready {
+                return result;
+            }
+            if outcome.changed().await.is_err() {
+                return Err(IpcError::new(
+                    IpcErrorCode::OperationOutcomeUnknown,
+                    "the identical send this retry joined ended without an answer; check Sent and the outbox before sending again",
+                ));
+            }
+        },
+        Role::Run(tx) => {
+            let task = tokio::spawn(async move {
+                let result = send.await;
+                {
+                    let mut slots = sends();
+                    match &result {
+                        Ok(value) => {
+                            slots.insert(key, SendSlot::Delivered(Instant::now(), value.clone()));
+                        }
+                        Err(_) => {
+                            slots.remove(&key);
+                        }
+                    }
+                }
+                let _ = tx.send(Some(result.clone()));
+                result
+            });
+            task.await.unwrap_or_else(|error| {
+                sends().remove(&key);
+                Err(IpcError::new(
+                    IpcErrorCode::OperationOutcomeUnknown,
+                    format!("the mail send task ended unexpectedly ({error}); check Sent and the outbox before sending again"),
+                ))
+            })
+        }
+    }
+}
+
+/// Runs one mail UI method. `args` is the method's positional argument array. A send is
+/// deduplicated against an identical running or recently delivered send ([`send_dedupe_key`]).
 pub async fn call(method: &str, args: serde_json::Value) -> Result<serde_json::Value, IpcError> {
     ensure_open().await?;
-    ferryx_mail::dispatch::dispatch(method, args).await.map_err(|error| {
-        IpcError::new(IpcErrorCode::Custom(error.code().into()), error.to_string())
-    })
+    let run = |method: String, args: serde_json::Value| async move {
+        ferryx_mail::dispatch::dispatch(&method, args).await.map_err(|error| {
+            IpcError::new(IpcErrorCode::Custom(error.code().into()), error.to_string())
+        })
+    };
+    match send_dedupe_key(method, &args) {
+        Some(key) => deduplicated(key, run(method.to_owned(), args)).await,
+        None => run(method.to_owned(), args).await,
+    }
 }
 
 #[cfg(test)]
@@ -231,5 +544,100 @@ mod tests {
         let error = store_key(&keystore).unwrap_err();
         assert_eq!(error.code.to_string(), "MAIL_CORRUPTED");
         assert_eq!(keystore.load(KEY_ACCOUNT).unwrap().unwrap(), b"short");
+    }
+
+    #[test]
+    fn open_failures_back_off_from_two_seconds_to_a_minute() {
+        assert_eq!(open_backoff(1), Duration::from_secs(2));
+        assert_eq!(open_backoff(2), Duration::from_secs(4));
+        assert_eq!(open_backoff(5), Duration::from_secs(32));
+        assert_eq!(open_backoff(6), Duration::from_secs(60));
+        assert_eq!(open_backoff(u32::MAX), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn the_import_only_takes_the_clis_private_copy() {
+        let root = std::env::temp_dir().join(format!(
+            "ferryx-mail-import-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let staging = root.join("ferryx-maho-import-abc123");
+        std::fs::create_dir_all(&staging).unwrap();
+        let copy = staging.join("plain.db");
+        std::fs::write(&copy, b"db").unwrap();
+        assert_eq!(import_copy_path(&copy).unwrap(), copy);
+
+        let elsewhere = root.join("notes.db");
+        std::fs::write(&elsewhere, b"x").unwrap();
+        assert!(import_copy_path(&elsewhere).is_err(), "any other file is refused");
+        let wrong_dir = root.join("plain.db");
+        std::fs::write(&wrong_dir, b"x").unwrap();
+        assert!(import_copy_path(&wrong_dir).is_err(), "the private staging directory is required");
+        assert!(import_copy_path(Path::new("ferryx-maho-import-x/plain.db")).is_err(), "relative paths are refused");
+        assert!(import_copy_path(&staging.join("missing").join("plain.db")).is_err());
+        #[cfg(unix)]
+        {
+            let linked = root.join("ferryx-maho-import-link");
+            std::fs::create_dir_all(&linked).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, linked.join("plain.db")).unwrap();
+            assert!(import_copy_path(&linked.join("plain.db")).is_err(), "a link to another file is refused");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_sending_methods_get_an_idempotency_key() {
+        let send = serde_json::json!(["SendEmail", "{\"to\":[\"a@b\"]}"]);
+        assert!(send_dedupe_key("CallBackend", &send).is_some());
+        assert!(send_dedupe_key("CallBackend", &serde_json::json!(["AgentSendEmail", "{}"])).is_some());
+        assert!(send_dedupe_key("SendEmail", &serde_json::json!(["{}"])).is_some());
+        assert!(send_dedupe_key("CallBackend", &serde_json::json!(["ListOutbox", "{}"])).is_none());
+        assert!(send_dedupe_key("ListEmails", &serde_json::json!(["a", "f", 50, 0])).is_none());
+        assert_eq!(send_dedupe_key("CallBackend", &send), send_dedupe_key("CallBackend", &send.clone()));
+        let other = serde_json::json!(["SendEmail", "{\"to\":[\"c@d\"]}"]);
+        assert_ne!(send_dedupe_key("CallBackend", &send), send_dedupe_key("CallBackend", &other));
+    }
+
+    #[tokio::test]
+    async fn an_identical_retry_joins_the_running_send_and_then_replays_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static RUNS: AtomicUsize = AtomicUsize::new(0);
+        let key = [42u8; 32];
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let first = tokio::spawn(deduplicated(key, async move {
+            RUNS.fetch_add(1, Ordering::SeqCst);
+            let _ = released.await;
+            Ok(serde_json::json!({"status": "sent"}))
+        }));
+        tokio::task::yield_now().await;
+        while !matches!(sends().get(&key), Some(SendSlot::Running(_))) {
+            tokio::task::yield_now().await;
+        }
+        let joined = tokio::spawn(deduplicated(key, async {
+            RUNS.fetch_add(1, Ordering::SeqCst);
+            Ok(serde_json::json!({"status": "second"}))
+        }));
+        tokio::task::yield_now().await;
+        release.send(()).unwrap();
+        assert_eq!(first.await.unwrap().unwrap()["status"], "sent");
+        assert_eq!(joined.await.unwrap().unwrap()["status"], "sent");
+        let replayed = deduplicated(key, async {
+            RUNS.fetch_add(1, Ordering::SeqCst);
+            Ok(serde_json::json!({"status": "third"}))
+        })
+        .await
+        .unwrap();
+        assert_eq!(replayed["status"], "sent");
+        assert_eq!(RUNS.load(Ordering::SeqCst), 1, "the message was sent once");
+    }
+
+    #[tokio::test]
+    async fn a_failed_send_is_forgotten_so_a_retry_sends_again() {
+        let key = [7u8; 32];
+        let failed = deduplicated(key, async { Err(IpcError::internal("smtp down")) }).await;
+        assert!(failed.is_err());
+        let retried = deduplicated(key, async { Ok(serde_json::json!({"status": "sent"})) }).await.unwrap();
+        assert_eq!(retried["status"], "sent");
     }
 }

@@ -4,6 +4,7 @@ pub mod claims;
 pub mod commands;
 pub mod debounce;
 pub mod discord;
+pub mod discord_supervisor;
 pub mod fence;
 pub mod mrkdwn;
 pub mod notice_reply;

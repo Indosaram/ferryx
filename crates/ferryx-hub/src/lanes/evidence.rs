@@ -239,6 +239,25 @@ pub async fn report(
     Ok(ReportOutcome { run, new_items, repeated, unverified, last_progress_at_ms })
 }
 
+/// The text of the newest `finished` report the lane's worker filed at or after `since_ms`: its
+/// typed final report for the run that started then. `None` when it filed none.
+pub async fn finished_report(
+    pool: &SqlitePool,
+    lane_key: &str,
+    since_ms: i64,
+) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar(
+        "SELECT text FROM lane_reports
+          WHERE lane_key = ? AND kind = ? AND created_at_ms >= ?
+          ORDER BY created_at_ms DESC, id DESC LIMIT 1",
+    )
+    .bind(lane_key)
+    .bind(ReportKind::Finished.as_str())
+    .bind(since_ms)
+    .fetch_optional(pool)
+    .await
+}
+
 /// The lane's working directory, when `reporter` is the lane's own pane (or the session bound
 /// to the lane's open supervisor goal) on the lane's own host.
 async fn worker_lane_cwd(pool: &SqlitePool, reporter: &Reporter, lane_key: &str) -> Result<String, ReportError> {
@@ -258,8 +277,9 @@ async fn worker_lane_cwd(pool: &SqlitePool, reporter: &Reporter, lane_key: &str)
     let bound: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM supervisor_execution_bindings b
            JOIN supervisor_goals g ON g.goal_id = b.goal_id
+           JOIN lanes l ON l.key = g.lane_key
           WHERE g.lane_key = ? AND b.host_id = ? AND b.provider_session_id = ?
-            AND g.run_state NOT IN ('completed','cancelled'))",
+            AND l.status NOT IN ('verified_done','closed','failed'))",
     )
     .bind(lane_key).bind(&reporter.host_id).bind(&reporter.session_id)
     .fetch_one(pool)

@@ -11,7 +11,7 @@
 //! This mirrors the AES-256-GCM scheme in `ferryx_mail_core::credential_store`, except
 //! the key is supplied by the browser (HC1) instead of the OS keyring.
 
-use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine as _;
 use rand::RngCore;
@@ -85,17 +85,67 @@ pub(crate) fn decrypt(key: &[u8; 32], ciphertext: &[u8], nonce_bytes: &[u8]) -> 
     String::from_utf8(plaintext).map_err(|e| MailFfiError::CredentialDecrypt(format!("utf8: {e}")))
 }
 
-/// Encrypt `plaintext` under `key` with AES-256-GCM, mirroring the layout read
+/// The associated data binding a stored credential to its `(account_id, credential_type)`
+/// row, so a ciphertext copied into another account's or another type's row fails to
+/// decrypt. Shared with the transfer export in `ferryx_mail_core`.
+pub(crate) fn credential_aad(account_id: &str, credential_type: &str) -> Vec<u8> {
+    ferryx_mail_core::transfer::credential_aad(account_id, credential_type)
+}
+
+/// Decrypts a row bound to `aad`.
+fn decrypt_bound(key: &[u8; 32], aad: &[u8], ciphertext: &[u8], nonce_bytes: &[u8]) -> Result<String> {
+    if nonce_bytes.len() != 12 {
+        return Err(MailFfiError::CredentialDecrypt(
+            "invalid nonce length".into(),
+        ));
+    }
+    let cipher = Aes256Gcm::new_from_slice(key)
+        .map_err(|e| MailFfiError::CredentialDecrypt(format!("cipher init: {e}")))?;
+    let plaintext = cipher
+        .decrypt(Nonce::from_slice(nonce_bytes), Payload { msg: ciphertext, aad })
+        .map_err(|e| MailFfiError::CredentialDecrypt(format!("decrypt: {e}")))?;
+    String::from_utf8(plaintext).map_err(|e| MailFfiError::CredentialDecrypt(format!("utf8: {e}")))
+}
+
+/// How a stored row decrypted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CredentialFormat {
+    /// Bound to its account and type.
+    Bound,
+    /// Written before the binding existed (no associated data); re-encrypt it.
+    Legacy,
+}
+
+/// Decrypts a stored row: bound rows first, then the legacy no-AAD layout. A bound row can
+/// never pass the legacy path, so the fallback does not let a new row move between accounts.
+pub(crate) fn decrypt_stored(
+    key: &[u8; 32],
+    account_id: &str,
+    credential_type: &str,
+    ciphertext: &[u8],
+    nonce_bytes: &[u8],
+) -> Result<(String, CredentialFormat)> {
+    let aad = credential_aad(account_id, credential_type);
+    match decrypt_bound(key, &aad, ciphertext, nonce_bytes) {
+        Ok(value) => Ok((value, CredentialFormat::Bound)),
+        Err(bound_error) => match decrypt(key, ciphertext, nonce_bytes) {
+            Ok(value) => Ok((value, CredentialFormat::Legacy)),
+            Err(_) => Err(bound_error),
+        },
+    }
+}
+
+/// Encrypt `plaintext` under `key` with AES-256-GCM, bound to `aad`, mirroring the layout read
 /// by [`get_encrypted_credential`]: a fresh 12-byte nonce plus the AEAD
 /// ciphertext (with the appended GCM tag). Returns `(ciphertext, nonce)`.
-fn encrypt(key: &[u8; 32], plaintext: &str) -> Result<(Vec<u8>, Vec<u8>)> {
+fn encrypt(key: &[u8; 32], plaintext: &str, aad: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
     let mut nonce_bytes = [0u8; 12];
     rand::thread_rng().fill_bytes(&mut nonce_bytes);
     let cipher = Aes256Gcm::new_from_slice(key)
         .map_err(|e| MailFfiError::CredentialEncrypt(format!("cipher init: {e}")))?;
     let nonce = Nonce::from_slice(&nonce_bytes);
     let ciphertext = cipher
-        .encrypt(nonce, plaintext.as_bytes())
+        .encrypt(nonce, Payload { msg: plaintext.as_bytes(), aad })
         .map_err(|e| MailFfiError::CredentialEncrypt(format!("encrypt: {e}")))?;
     Ok((ciphertext, nonce_bytes.to_vec()))
 }
@@ -115,7 +165,8 @@ pub fn store_encrypted_credential(
     credential_type: &str,
     plaintext: &str,
 ) -> Result<()> {
-    let (ciphertext, nonce) = encrypt(credential_key, plaintext)?;
+    let aad = credential_aad(account_id, credential_type);
+    let (ciphertext, nonce) = encrypt(credential_key, plaintext, &aad)?;
     conn.execute(
         "INSERT INTO encrypted_credentials
              (account_id, credential_type, encrypted_value, nonce, updated_at)
@@ -148,10 +199,61 @@ pub fn get_encrypted_credential(
     );
 
     match row {
-        Ok((ciphertext, nonce)) => Ok(Some(decrypt(credential_key, &ciphertext, &nonce)?)),
+        Ok((ciphertext, nonce)) => {
+            let (value, format) =
+                decrypt_stored(credential_key, account_id, credential_type, &ciphertext, &nonce)?;
+            if format == CredentialFormat::Legacy {
+                // Upgrade in place so the row is bound from now on. Best effort: a read must
+                // not fail because the write did (e.g. a read-only moment).
+                if let Err(e) = store_encrypted_credential(
+                    conn,
+                    credential_key,
+                    account_id,
+                    credential_type,
+                    &value,
+                ) {
+                    log::warn!(
+                        "[mail-ffi] could not re-encrypt legacy {credential_type} for {account_id}: {e}"
+                    );
+                }
+            }
+            Ok(Some(value))
+        }
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
         Err(e) => Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e))),
     }
+}
+
+/// Re-encrypts every legacy (unbound) credential row with its account/type binding. Returns
+/// how many rows were upgraded. Rows that decrypt under neither layout are left untouched.
+/// Safe to call on every store open; bound rows are skipped.
+pub fn upgrade_legacy_credentials(conn: &Connection, credential_key: &[u8; 32]) -> Result<usize> {
+    let rows = {
+        let mut statement = conn.prepare(
+            "SELECT account_id, credential_type, encrypted_value, nonce FROM encrypted_credentials",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, Vec<u8>>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    let mut upgraded = 0;
+    for (account_id, credential_type, ciphertext, nonce) in rows {
+        if let Ok((value, CredentialFormat::Legacy)) =
+            decrypt_stored(credential_key, &account_id, &credential_type, &ciphertext, &nonce)
+        {
+            store_encrypted_credential(conn, credential_key, &account_id, &credential_type, &value)?;
+            upgraded += 1;
+        }
+    }
+    Ok(upgraded)
 }
 
 #[cfg(test)]
@@ -252,7 +354,7 @@ mod tests {
         let key = [0u8; 32];
         let mut all_have_uuid_v4_nibble = true;
         for _ in 0..50 {
-            let (_, nonce) = super::encrypt(&key, "test").unwrap();
+            let (_, nonce) = super::encrypt(&key, "test", b"").unwrap();
             // UUIDv4 has version 4 in byte 6: high nibble == 4
             if (nonce[6] >> 4) != 0x4 {
                 all_have_uuid_v4_nibble = false;
@@ -325,5 +427,93 @@ mod tests {
 
         let wrong = [4u8; 32];
         assert!(get_encrypted_credential(&conn, &wrong, "acc1", "password").is_err());
+    }
+
+    #[test]
+    fn a_credential_does_not_decrypt_in_another_accounts_row() {
+        let conn = Connection::open_in_memory().unwrap();
+        creds_table(&conn);
+        let key = [21u8; 32];
+        store_encrypted_credential(&conn, &key, "victim", "password", "victim-secret").unwrap();
+        store_encrypted_credential(&conn, &key, "attacker", "password", "attacker-secret")
+            .unwrap();
+        // Copy the victim's ciphertext into the attacker's row.
+        conn.execute(
+            "UPDATE encrypted_credentials SET
+                encrypted_value = (SELECT encrypted_value FROM encrypted_credentials WHERE account_id='victim'),
+                nonce = (SELECT nonce FROM encrypted_credentials WHERE account_id='victim')
+             WHERE account_id='attacker'",
+            [],
+        )
+        .unwrap();
+        assert!(get_encrypted_credential(&conn, &key, "attacker", "password").is_err());
+        // Nor across credential types of one account.
+        store_encrypted_credential(&conn, &key, "victim", "oauth2_client_secret", "s").unwrap();
+        conn.execute(
+            "UPDATE encrypted_credentials SET
+                encrypted_value = (SELECT encrypted_value FROM encrypted_credentials WHERE account_id='victim' AND credential_type='password'),
+                nonce = (SELECT nonce FROM encrypted_credentials WHERE account_id='victim' AND credential_type='password')
+             WHERE account_id='victim' AND credential_type='oauth2_client_secret'",
+            [],
+        )
+        .unwrap();
+        assert!(get_encrypted_credential(&conn, &key, "victim", "oauth2_client_secret").is_err());
+        assert_eq!(
+            get_encrypted_credential(&conn, &key, "victim", "password").unwrap().as_deref(),
+            Some("victim-secret")
+        );
+    }
+
+    #[test]
+    fn a_legacy_row_still_reads_and_is_rebound_on_read() {
+        let conn = Connection::open_in_memory().unwrap();
+        creds_table(&conn);
+        let key = [31u8; 32];
+        let (ct, nonce) = encrypt(&key, "legacy-secret");
+        conn.execute(
+            "INSERT INTO encrypted_credentials (account_id, credential_type, encrypted_value, nonce)
+             VALUES ('acc1', 'password', ?1, ?2)",
+            rusqlite::params![ct, nonce],
+        )
+        .unwrap();
+        assert_eq!(
+            get_encrypted_credential(&conn, &key, "acc1", "password").unwrap().as_deref(),
+            Some("legacy-secret")
+        );
+        let (stored, stored_nonce): (Vec<u8>, Vec<u8>) = conn
+            .query_row(
+                "SELECT encrypted_value, nonce FROM encrypted_credentials WHERE account_id='acc1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_ne!(stored, ct, "the legacy row must be re-encrypted");
+        assert_eq!(
+            decrypt_stored(&key, "acc1", "password", &stored, &stored_nonce).unwrap(),
+            ("legacy-secret".to_string(), CredentialFormat::Bound)
+        );
+        // The rebound row no longer decrypts without its binding.
+        assert!(decrypt(&key, &stored, &stored_nonce).is_err());
+    }
+
+    #[test]
+    fn upgrade_rebinds_only_legacy_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        creds_table(&conn);
+        let key = [41u8; 32];
+        let (ct, nonce) = encrypt(&key, "old");
+        conn.execute(
+            "INSERT INTO encrypted_credentials (account_id, credential_type, encrypted_value, nonce)
+             VALUES ('acc1', 'password', ?1, ?2)",
+            rusqlite::params![ct, nonce],
+        )
+        .unwrap();
+        store_encrypted_credential(&conn, &key, "acc2", "password", "new").unwrap();
+        assert_eq!(upgrade_legacy_credentials(&conn, &key).unwrap(), 1);
+        assert_eq!(upgrade_legacy_credentials(&conn, &key).unwrap(), 0);
+        assert_eq!(
+            get_encrypted_credential(&conn, &key, "acc1", "password").unwrap().as_deref(),
+            Some("old")
+        );
     }
 }

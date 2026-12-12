@@ -1099,7 +1099,7 @@ impl PtySession {
                 }
             }
             reader_finished_task.store(true, Ordering::Release);
-            reader_finished_notify_task.notify_one();
+            reader_finished_notify_task.notify_waiters();
             reader_phase_task.store(PtyReaderPhase::Finished.as_raw(), Ordering::Release);
             let _ = reader_done_tx.send(());
         };
@@ -2310,7 +2310,9 @@ impl PtySession {
         self.reader_finished.load(Ordering::Acquire)
     }
 
-    /// Woken once after the reader thread has set `reader_finished`.
+    /// Woken, for every waiter registered at that moment, after the reader thread has set
+    /// `reader_finished`. The flag is persistent, so a waiter enables its `Notified` before checking
+    /// the flag and no waiter can consume another's wake.
     pub(crate) fn reader_finished_notify(&self) -> Arc<tokio::sync::Notify> {
         Arc::clone(&self.reader_finished_notify)
     }
@@ -2705,7 +2707,7 @@ impl PtySession {
                 }
             }
             reader_finished_task.store(true, Ordering::Release);
-            reader_finished_notify_task.notify_one();
+            reader_finished_notify_task.notify_waiters();
             reader_phase_task.store(PtyReaderPhase::Finished.as_raw(), Ordering::Release);
             let _ = reader_done_tx.send(());
         };

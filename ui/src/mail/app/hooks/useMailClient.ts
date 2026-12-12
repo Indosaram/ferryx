@@ -1,6 +1,9 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import * as api from "../api";
+import i18next from "i18next";
 import { useOptimisticMutation } from "./useOptimisticMutation";
+import { isMailAuthError, mailErrorMessage } from "../mail_errors";
+import { MAIL_RETIRED_STORAGE_KEYS } from "@/lib/storageKeys";
 import { emitMailUpdated, emitMailRollback } from "./usePopoutWindow";
 import type {
   AccountSummary,
@@ -26,16 +29,11 @@ export interface MailAuthRecoveryError {
   message: string;
 }
 
-function isAuthenticationError(message: string): boolean {
-  return /authenticationfailed|invalid credentials|auth error|invalid_grant|sign-in expired/i.test(message);
-}
 
-// Last landing view (aggregate Inbox), painted on the first render of a fresh
-// Mail tab while the helper round-trips (accounts -> folders -> emails)
-// refresh it. Without it every open showed the boot screen, then a skeleton.
-export const MAIL_LIST_SNAPSHOT_KEY = "maho-mail-list-snapshot-v1";
-const SNAPSHOT_EMAIL_LIMIT = 50;
-
+// The Maho UI painted the last landing view from a localStorage snapshot that held the
+// subjects, senders and snippets of 50 inbox emails in plain text outside the mail store.
+// Mail content is no longer persisted there (F12); a snapshot an older build left behind is
+// deleted on the first open.
 interface MailListSnapshot {
   accounts: AccountSummary[];
   accountFolders: AccountFolders[];
@@ -44,41 +42,48 @@ interface MailListSnapshot {
 
 const LANDING_SELECTION: MailboxSelection = { type: "aggregate", folderType: "Inbox" };
 
-function isLandingSelection(selection: MailboxSelection): boolean {
-  return selection?.type === "aggregate" && selection.folderType === "Inbox";
-}
-
 function readMailListSnapshot(): MailListSnapshot | null {
   try {
-    const raw = localStorage.getItem(MAIL_LIST_SNAPSHOT_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<MailListSnapshot>;
-    if (
-      !Array.isArray(parsed.accounts) || parsed.accounts.length === 0 ||
-      !Array.isArray(parsed.accountFolders) || parsed.accountFolders.length === 0 ||
-      !Array.isArray(parsed.emails)
-    ) {
-      return null;
-    }
-    return parsed as MailListSnapshot;
+    for (const key of MAIL_RETIRED_STORAGE_KEYS) localStorage.removeItem(key);
   } catch {
-    return null;
+    // Storage unavailable: nothing was persisted either.
   }
+  return null;
 }
 
-function writeMailListSnapshot(snapshot: MailListSnapshot | null): void {
-  try {
-    if (snapshot) {
-      localStorage.setItem(MAIL_LIST_SNAPSHOT_KEY, JSON.stringify(snapshot));
-    } else {
-      localStorage.removeItem(MAIL_LIST_SNAPSHOT_KEY);
-    }
-  } catch {
-    // Storage full or unavailable: the next open cold-boots, nothing breaks.
+/**
+ * The per-folder unread change of flipping `ids` to `isRead` (only emails whose state actually
+ * changes count), so folder badges and the tray count follow local read/unread actions instead
+ * of drifting until the next folder reload.
+ */
+export function unreadDeltas(
+  emails: readonly Pick<EmailSummary, "id" | "folder_id" | "is_read">[],
+  ids: readonly string[],
+  isRead: boolean,
+): Map<string, number> {
+  const wanted = new Set(ids);
+  const deltas = new Map<string, number>();
+  for (const email of emails) {
+    if (!wanted.has(email.id) || email.is_read === isRead) continue;
+    wanted.delete(email.id);
+    deltas.set(email.folder_id, (deltas.get(email.folder_id) ?? 0) + (isRead ? -1 : 1));
   }
+  return deltas;
 }
 
-
+export function applyUnreadDeltas(accountFolders: AccountFolders[], deltas: ReadonlyMap<string, number>): AccountFolders[] {
+  if (deltas.size === 0) return accountFolders;
+  return accountFolders.map((entry) => {
+    if (!entry.folders.some((folder) => deltas.has(folder.id))) return entry;
+    return {
+      ...entry,
+      folders: entry.folders.map((folder) => {
+        const delta = deltas.get(folder.id);
+        return delta ? { ...folder, unread_count: Math.max(0, folder.unread_count + delta) } : folder;
+      }),
+    };
+  });
+}
 
 export function useMailClient(onError?: (message: string) => void) {
   const [snapshot] = useState(readMailListSnapshot);
@@ -106,6 +111,7 @@ export function useMailClient(onError?: (message: string) => void) {
   const selectingRef = useRef<string | null>(null);
   const loadedSelectionRef = useRef<MailboxSelection>(null);
   const listGenerationRef = useRef(0);
+  const folderLoadGenerationRef = useRef(0);
   useEffect(() => {
     ++listGenerationRef.current;
     return () => { ++listGenerationRef.current; };
@@ -180,7 +186,6 @@ export function useMailClient(onError?: (message: string) => void) {
       setAccounts(result);
       if (result.length === 0) {
         revalidateFoldersRef.current = false;
-        writeMailListSnapshot(null);
         setSelection(null);
         setAccountFolders([]);
         setEmails([]);
@@ -188,7 +193,7 @@ export function useMailClient(onError?: (message: string) => void) {
         return;
       }
     } catch (err) {
-      reportError("Failed to load accounts", err);
+      reportError(i18next.t("app.errors.loadAccounts"), err);
     } finally {
       setLoading(false);
       if (isBootstrap) {
@@ -199,6 +204,9 @@ export function useMailClient(onError?: (message: string) => void) {
 
   const loadAllFolders = useCallback(async () => {
     if (accounts.length === 0) return;
+    // Overlapping loads (several arrivals, a sync event and a manual refresh) finish in any
+    // order; only the newest one may publish, so an older answer never overwrites a newer one.
+    const generation = ++folderLoadGenerationRef.current;
     try {
       setError(null);
       const results: AccountFolders[] = [];
@@ -209,11 +217,14 @@ export function useMailClient(onError?: (message: string) => void) {
           const folders = Array.isArray(listResult) ? listResult : [];
           results.push({ account, folders });
         } catch (err) {
-          reportError(`Failed to load folders for ${account.email}`, err);
+          if (generation === folderLoadGenerationRef.current) {
+            reportError(i18next.t("app.errors.loadFoldersFor", { email: account.email }), err);
+          }
           results.push({ account, folders: [] });
         }
       }
 
+      if (generation !== folderLoadGenerationRef.current) return;
       setAccountFolders(results);
 
       // Auto-select aggregate Inbox if nothing selected
@@ -222,7 +233,7 @@ export function useMailClient(onError?: (message: string) => void) {
         return { type: "aggregate", folderType: "Inbox" };
       });
     } catch (err) {
-      reportError("Failed to load folders", err);
+      reportError(i18next.t("app.errors.loadFolders"), err);
     }
   }, [accounts, reportError]);
 
@@ -242,14 +253,14 @@ export function useMailClient(onError?: (message: string) => void) {
           const folders = Array.isArray(listResult) ? listResult : [];
           results.push({ account, folders });
         } catch (err) {
-          reportError(`Failed to sync folders for ${account.email}`, err);
+          reportError(i18next.t("app.errors.syncFoldersFor", { email: account.email }), err);
 
           try {
             const listResult = await api.listFolders(account.id);
             const folders = Array.isArray(listResult) ? listResult : [];
             results.push({ account, folders });
           } catch (listErr) {
-            reportError(`Failed to load folders for ${account.email}`, listErr);
+            reportError(i18next.t("app.errors.loadFoldersFor", { email: account.email }), listErr);
             results.push({ account, folders: [] });
           }
         }
@@ -262,7 +273,7 @@ export function useMailClient(onError?: (message: string) => void) {
         return { type: "aggregate", folderType: "Inbox" };
       });
     } catch (err) {
-      reportError("Failed to sync folders", err);
+      reportError(i18next.t("app.errors.syncFolders"), err);
     } finally {
       setLoading(false);
     }
@@ -323,7 +334,7 @@ export function useMailClient(onError?: (message: string) => void) {
             hasMoreResults = true;
           }
         } else if (isCurrent()) {
-          reportError(`Failed to load emails from aggregate`, result.reason);
+          reportError(i18next.t("app.failedToLoadEmails"), result.reason);
         }
       });
 
@@ -409,7 +420,7 @@ export function useMailClient(onError?: (message: string) => void) {
           setHasMore(cached.length === limit);
         }
       } catch (err) {
-        if (!cancelled) reportError("Failed to load emails", err);
+        if (!cancelled) reportError(i18next.t("app.failedToLoadEmails"), err);
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -474,17 +485,21 @@ export function useMailClient(onError?: (message: string) => void) {
           emails.length,
         );
         if (!isCurrent()) return;
-        setEmails((prev) =>
-          [...prev, ...result].sort((a, b) => {
+        // New mail arriving between pages shifts the offset, so a page can repeat rows the
+        // list already shows; keep one row per id.
+        setEmails((prev) => {
+          const existingIds = new Set(prev.map((e) => e.id));
+          const fresh = result.filter((e) => !existingIds.has(e.id));
+          return [...prev, ...fresh].sort((a, b) => {
             const ta = new Date(b.date).getTime() || 0;
             const tb = new Date(a.date).getTime() || 0;
             return ta - tb;
-          }),
-        );
+          });
+        });
         setHasMore(result.length === 50);
       }
     } catch (err) {
-      if (isCurrent()) reportError("Failed to load more emails", err);
+      if (isCurrent()) reportError(i18next.t("app.errors.loadMoreEmails"), err);
     } finally {
       if (isCurrent()) setLoading(false);
     }
@@ -518,6 +533,9 @@ export function useMailClient(onError?: (message: string) => void) {
           markReadTimerRef.current = setTimeout(async () => {
             try {
               await api.markRead(emailId);
+              // The read is server-confirmed whether or not the email is still selected.
+              const deltas = unreadDeltas([detail.email], [emailId], true);
+              setAccountFolders((prev) => applyUnreadDeltas(prev, deltas));
               if (selectingRef.current === emailId) {
                 setEmails((prev) =>
                   prev.map((e) => (e.id === emailId ? { ...e, is_read: true } : e)),
@@ -539,12 +557,12 @@ export function useMailClient(onError?: (message: string) => void) {
         }
       } catch (err) {
         if (selectingRef.current === emailId) {
-          const message = err instanceof Error ? err.message : "Failed to load email";
-          if (isAuthenticationError(message)) {
+          const message = mailErrorMessage(err, i18next.t("app.errors.loadEmail"));
+          if (isMailAuthError(err)) {
             setError(null);
             setAuthRecoveryError({ emailId, message });
           } else {
-            reportError("Failed to load email", err);
+            reportError(i18next.t("app.errors.loadEmail"), err);
           }
         }
       } finally {
@@ -592,7 +610,7 @@ export function useMailClient(onError?: (message: string) => void) {
             syncedOffsets[targets[index].accountId] = result.value.length;
           } else {
             failedAccounts.add(targets[index].accountId);
-            reportError("Failed to sync folder", result.reason);
+            reportError(i18next.t("app.errors.syncFolder"), result.reason);
           }
         });
         if (failedAccounts.size > 0) {
@@ -617,7 +635,7 @@ export function useMailClient(onError?: (message: string) => void) {
         setEmails(result);
       }
     } catch (err) {
-      if (isCurrent()) reportError("Failed to sync folder", err);
+      if (isCurrent()) reportError(i18next.t("app.errors.syncFolder"), err);
     } finally {
       if (isCurrent()) setLoading(false);
     }
@@ -728,6 +746,18 @@ export function useMailClient(onError?: (message: string) => void) {
     setSelectedEmail(prev => prev && ids.includes(prev.email.id) ? null : prev);
   }, []);
 
+  /** Puts back rows taken out by `removeEmails` (an undone archive/delete), at their old places. */
+  const restoreEmails = useCallback((rows: readonly { email: EmailSummary; index: number }[]) => {
+    setEmails(prev => {
+      const next = [...prev];
+      for (const row of [...rows].sort((a, b) => a.index - b.index)) {
+        if (next.some(email => email.id === row.email.id)) continue;
+        next.splice(Math.min(row.index, next.length), 0, row.email);
+      }
+      return next;
+    });
+  }, []);
+
   // Applies a server-confirmed read/star change to the loaded list and the
   // open email. An explicit read-state change supersedes the pending
   // auto-mark-read timer so "mark unread" is not reverted two seconds later.
@@ -735,6 +765,10 @@ export function useMailClient(onError?: (message: string) => void) {
     if (patch.is_read !== undefined && selectingRef.current && ids.includes(selectingRef.current) && markReadTimerRef.current) {
       clearTimeout(markReadTimerRef.current);
       markReadTimerRef.current = null;
+    }
+    if (patch.is_read !== undefined) {
+      const deltas = unreadDeltas(emailsRef.current, ids, patch.is_read);
+      setAccountFolders((prev) => applyUnreadDeltas(prev, deltas));
     }
     setEmails(prev => prev.map(email => ids.includes(email.id) ? { ...email, ...patch } : email));
     setSelectedEmail(prev => prev && ids.includes(prev.email.id) ? { ...prev, email: { ...prev.email, ...patch } } : prev);
@@ -795,17 +829,6 @@ export function useMailClient(onError?: (message: string) => void) {
     void loadAllFolders();
   }, [accounts, loadAllFolders]);
 
-  // Persist the landing view for the next fresh open.
-  useEffect(() => {
-    if (!accountsFetchedRef.current || !isLandingSelection(selection)) return;
-    if (accounts.length === 0 || accountFolders.length === 0) return;
-    writeMailListSnapshot({
-      accounts,
-      accountFolders,
-      emails: emails.slice(0, SNAPSHOT_EMAIL_LIMIT),
-    });
-  }, [accounts, accountFolders, selection, emails]);
-
   return useMemo(() => ({
     // Core state
     accounts,
@@ -829,6 +852,7 @@ export function useMailClient(onError?: (message: string) => void) {
     // Actions
     clearSelectedEmail,
     removeEmails,
+    restoreEmails,
     patchEmails,
     loadAccounts,
     loadAllFolders,
@@ -865,6 +889,7 @@ export function useMailClient(onError?: (message: string) => void) {
     loadAccounts,
     clearSelectedEmail,
     removeEmails,
+    restoreEmails,
     patchEmails,
     loadAllFolders,
     syncAllFolders,

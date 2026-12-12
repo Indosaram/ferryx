@@ -912,28 +912,39 @@ pub fn build_windows_upload_script(location: &HelperLocation, binary_bytes: &[u8
     )
 }
 
+fn is_macos_environment(env: &RemoteEnvironment) -> bool {
+    env.os == Some(crate::remote::machine_protocol::Platform::Macos)
+        || env.version.starts_with("Darwin")
+}
+
 pub fn qualified_location(
     host: &SshHost,
     env: &RemoteEnvironment,
     version_tag: &str,
 ) -> Result<HelperLocation, IpcError> {
     env.platform.validate_path(&env.home)?;
-    // The executable stays under the version-qualified `versions/<tag>` tree; the
-    // runtime root is version-qualified and host-digest scoped but deliberately
-    // compact, because the helper binds `<root>/helper.sock` and that socket path
-    // must stay inside the Unix socket limit (103 bytes on macOS) for typical
-    // remote homes - up to roughly 37 UTF-8 bytes of home path. No length
-    // preflight is enforced here; existing roots are never migrated, because
-    // sessions keep the location persisted in their descriptor.
+    // On Linux and Windows the executable stays under the version-qualified
+    // `versions/<tag>` tree. On macOS, TCC keys bare Mach-O binaries
+    // (`client_type = 1`) by absolute executable path rather than bundle id, so
+    // rotating the path on every release invalidates Full Disk Access and
+    // Removable Volumes grants even with a stable Developer ID signature. Keep
+    // the macOS executable at the stable `~/.ferryx/bin/ferryx-remote-helper`
+    // path (replaced atomically via unlink-and-rename in
+    // `build_posix_upload_script`, leaving already-running helper inodes alive)
+    // while keeping the runtime root version- and host-digest-scoped (`r/<tag>/<digest>`)
+    // so concurrent helper generations stay isolated within the 103-byte Unix
+    // socket limit. Existing sessions keep the location persisted in their descriptor.
     let digest = host_digest(&host.id);
 
     let (executable, root) = match env.platform {
         RemotePlatform::Posix => {
             let home = env.home.trim_end_matches('/');
-            (
-                format!("{home}/.ferryx/versions/{version_tag}/bin/ferryx-remote-helper"),
-                format!("{home}/.ferryx/r/{version_tag}/{digest}"),
-            )
+            let executable = if is_macos_environment(env) {
+                format!("{home}/.ferryx/bin/ferryx-remote-helper")
+            } else {
+                format!("{home}/.ferryx/versions/{version_tag}/bin/ferryx-remote-helper")
+            };
+            (executable, format!("{home}/.ferryx/r/{version_tag}/{digest}"))
         }
         RemotePlatform::Windows => {
             let home = env.home.trim_end_matches(&['\\', '/'][..]);

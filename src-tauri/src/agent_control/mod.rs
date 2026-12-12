@@ -19,6 +19,7 @@ pub mod delivery;
 pub mod events;
 pub mod fence;
 pub mod inbox;
+pub mod model_readback;
 pub mod outcome;
 pub mod parent_watch;
 pub mod pending_input;

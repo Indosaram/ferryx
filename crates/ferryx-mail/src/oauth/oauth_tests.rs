@@ -920,3 +920,63 @@ fn provider_oauth_uses_configured_secret_before_explicit_fallback() {
         }
     );
 }
+
+/// The token exchange is a network round trip; the shared connection must be free during it.
+struct PoolProbeTransport {
+    pool: ferryx_mail_core::db::SqlitePool,
+    inner: FakeTransport,
+}
+
+impl PoolProbeTransport {
+    fn connection_is_free(&self) -> bool {
+        let pool = self.pool.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let free = pool.get().is_ok();
+            let _ = tx.send(free);
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap_or(false)
+    }
+}
+
+impl OAuthTransport for PoolProbeTransport {
+    fn exchange_code(&self, request: &TokenExchangeRequest<'_>) -> super::Result<TokenExchange> {
+        assert!(self.connection_is_free(), "DB connection held across the token exchange");
+        self.inner.exchange_code(request)
+    }
+
+    fn fetch_userinfo(&self, userinfo_url: &str, access_token: &str) -> super::Result<UserInfo> {
+        assert!(self.connection_is_free(), "DB connection held across the userinfo fetch");
+        self.inner.fetch_userinfo(userinfo_url, access_token)
+    }
+}
+
+#[test]
+fn pool_completion_holds_no_connection_during_network_calls() {
+    let pool = crate::test_support::pool_with_seeded_data();
+    let key = [9u8; 32];
+    insert_pending("pool-probe-state", "gmail");
+    let transport = PoolProbeTransport {
+        pool: pool.clone(),
+        inner: FakeTransport::new("probe@gmail.com", Some("rt")),
+    };
+    let response = OAuthCompletion {
+        conn: super::PoolConn(&pool),
+        credential_key: &key,
+        transport: &transport,
+    }
+    .complete("pool-probe-state", "code")
+    .unwrap();
+    assert_eq!(response.email, "probe@gmail.com");
+    let stored: i64 = pool
+        .get()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM accounts WHERE email='probe@gmail.com'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, 1);
+}

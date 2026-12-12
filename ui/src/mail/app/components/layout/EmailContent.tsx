@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { getMailItem, MAIL_HTML_TRANSLATION_HINT_STORAGE_KEY, MAIL_TRANSLATION_CONFIG_STORAGE_KEY } from "@/lib/storageKeys";
 import {
   Reply,
   ReplyAll,
@@ -28,6 +29,7 @@ import { AIActionsMenu } from "../email/AIActionsMenu";
 import { TranslationStatusBar } from "../email/TranslationStatusBar";
 import { EmailActionsToolbar } from "../email/EmailActionsToolbar";
 import * as api from "../../api";
+import { MAIL_ERROR_CODES } from "../../mail_errors";
 import type { EmailDetail, EmailSummary, Label, ComposeEmailRequest, Attachment, Email, SendRequestedOptions } from "../../types";
 import { useToast } from "../ui/Toast";
 import { Avatar } from "../ui/Avatar";
@@ -45,12 +47,14 @@ import { useClipboard } from "../../hooks/useClipboard";
 import { AddressPopover } from "../email/AddressPopover";
 import { parseAddressList } from "../../utils/addresses";
 import { useTranslation as useI18nTranslation } from "react-i18next";
+import i18next from "i18next";
 import { usePopoutWindow } from "../../hooks/usePopoutWindow";
 import { useEmailSecurity } from "../../hooks/useEmailSecurity";
 import { useQuickReply } from "../../hooks/useQuickReply";
 import { detectLanguage, isPotentialIdnHomograph } from "../../utils/languageDetect";
 import { sanitizeEmailHtml } from "../../utils/sanitizeHtml";
 import { blockExternalResources } from "../../utils/trackerBlocker";
+import { mailIntlLocale } from "../ui/utils";
 
 interface AttachmentPreviewProps {
   attachment: Attachment;
@@ -58,6 +62,7 @@ interface AttachmentPreviewProps {
 }
 
 export function AttachmentPreview({ attachment }: AttachmentPreviewProps) {
+  const { t } = useI18nTranslation();
   const isImage = attachment.mime_type.startsWith("image/");
   const isPdf = attachment.mime_type === "application/pdf";
 
@@ -73,17 +78,16 @@ export function AttachmentPreview({ attachment }: AttachmentPreviewProps) {
 
   return (
     <div className="mb-2 flex h-[80px] items-center justify-center rounded-lg bg-muted/30 text-xs text-muted-foreground">
-      Inline preview unavailable
+      {t("email.inlinePreviewUnavailable")}
     </div>
   );
 }
 
-const QWEN_HTML_HINT_KEY = "maho-qwen-html-translation-hint-shown";
-const QWEN_HTML_HINT_MESSAGE = "Local translation model is plain-text only. Switch to a cloud AI provider in Settings to translate HTML emails while preserving formatting.";
+const QWEN_HTML_HINT_KEY = MAIL_HTML_TRANSLATION_HINT_STORAGE_KEY;
 
 function showQwenHtmlHintOnce(toast: (type: "info", message: string) => void): void {
-  if (localStorage.getItem(QWEN_HTML_HINT_KEY) === "true") return;
-  toast("info", QWEN_HTML_HINT_MESSAGE);
+  if (getMailItem(QWEN_HTML_HINT_KEY) === "true") return;
+  toast("info", i18next.t("email.localTranslationHtmlHint"));
   localStorage.setItem(QWEN_HTML_HINT_KEY, "true");
 }
 
@@ -96,7 +100,7 @@ export function generatePrintHtml(email: Email, bodyHtml: string | null): string
       .replace(/"/g, "&quot;")
       .replace(/'/g, "&#39;");
 
-  const dateStr = new Date(email.date).toLocaleString();
+  const dateStr = new Date(email.date).toLocaleString(mailIntlLocale());
   const bodyContent = bodyHtml
     ? blockExternalResources(sanitizeEmailHtml(bodyHtml), {
         blockImages: true,
@@ -139,10 +143,10 @@ export function generatePrintHtml(email: Email, bodyHtml: string | null): string
   <div class="email-header">
     <h1 class="email-subject">${safeHtml(email.subject)}</h1>
     <table class="header-table">
-      <tr><td class="header-label">From</td><td class="header-value">${safeHtml(email.from_name ? `${email.from_name} <${email.from_address}>` : email.from_address)}</td></tr>
-      <tr><td class="header-label">To</td><td class="header-value">${safeHtml(email.to_addresses)}</td></tr>
-      ${email.cc_addresses ? `<tr><td class="header-label">Cc</td><td class="header-value">${safeHtml(email.cc_addresses)}</td></tr>` : ""}
-      <tr><td class="header-label">Date</td><td class="header-value">${safeHtml(dateStr)}</td></tr>
+      <tr><td class="header-label">${safeHtml(i18next.t("email.printFrom"))}</td><td class="header-value">${safeHtml(email.from_name ? `${email.from_name} <${email.from_address}>` : email.from_address)}</td></tr>
+      <tr><td class="header-label">${safeHtml(i18next.t("email.printTo"))}</td><td class="header-value">${safeHtml(email.to_addresses)}</td></tr>
+      ${email.cc_addresses ? `<tr><td class="header-label">${safeHtml(i18next.t("email.printCc"))}</td><td class="header-value">${safeHtml(email.cc_addresses)}</td></tr>` : ""}
+      <tr><td class="header-label">${safeHtml(i18next.t("email.printDate"))}</td><td class="header-value">${safeHtml(dateStr)}</td></tr>
     </table>
   </div>
   <div class="email-body">${bodyContent}</div>
@@ -246,6 +250,7 @@ export function EmailContent({
     isTranslating,
     isModelLoading,
     error: translateError,
+    errorCode: translateErrorCode,
     fromLang,
     toLang,
     translate: doTranslate,
@@ -259,12 +264,11 @@ export function EmailContent({
 
   useEffect(() => {
     if (!translateError) return;
-    if (/^(no ai provider|ai provider not configured|translation provider not yet configured)/i.test(translateError)) {
-      return;
-    }
+    // The status bar shows this one inline with a link to the AI settings.
+    if (translateErrorCode === MAIL_ERROR_CODES.aiNotConfigured) return;
     toast("error", translateError);
     clearTranslation();
-  }, [translateError, toast, clearTranslation]);
+  }, [translateError, translateErrorCode, toast, clearTranslation]);
 
   useEffect(() => {
     let cancelled = false;
@@ -280,7 +284,7 @@ export function EmailContent({
         .catch((err) => {
           if (!cancelled) {
             setThreadEmails([]);
-            toast("error", err instanceof Error ? err.message : "Failed to load thread");
+            toast("error", err instanceof Error ? err.message : t("email.failedToLoadThread"));
           }
         });
     } else {
@@ -316,7 +320,7 @@ export function EmailContent({
 
     if (!detected) return;
 
-    const configRaw = localStorage.getItem("maho-translation-config");
+    const configRaw = getMailItem(MAIL_TRANSLATION_CONFIG_STORAGE_KEY);
     if (!configRaw) return;
     try {
       const config = JSON.parse(configRaw) as { provider?: string; defaultTargetLang?: string; alwaysTranslateFrom?: string[] };
@@ -357,7 +361,7 @@ export function EmailContent({
 
   useEffect(() => {
     if (partialFailureCount > 0) {
-      toast("info", `${partialFailureCount} paragraph${partialFailureCount > 1 ? 's' : ''} could not be translated cleanly and fell back to original text.`);
+      toast("info", t("email.partialTranslationFailure", { count: partialFailureCount }));
     }
   }, [partialFailureCount]);
 
@@ -405,11 +409,11 @@ export function EmailContent({
             <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-status-warning-container text-status-warning-on">
               <LogIn size={22} />
             </div>
-            <h2 className="mt-5 text-lg font-semibold text-foreground">Sign in to continue</h2>
+            <h2 className="mt-5 text-lg font-semibold text-foreground">{t("email.signInToContinue")}</h2>
             <p className="mt-2 text-sm leading-6 text-muted-foreground">
               {authRecoveryError.accountEmail
-                ? `${authRecoveryError.accountEmail} needs to be connected again before Ferryx can load this message.`
-                : "Your email account needs to be connected again before Ferryx can load this message."}
+                ? t("email.reconnectToLoadAccount", { email: authRecoveryError.accountEmail })
+                : t("email.reconnectToLoad")}
             </p>
             <button
               type="button"
@@ -417,7 +421,7 @@ export function EmailContent({
               className="mt-6 inline-flex items-center justify-center gap-2 rounded-xl bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground shadow-sm transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               <LogIn size={16} />
-              Sign in again
+              {t("email.signInAgain")}
             </button>
           </div>
         </div>
@@ -428,13 +432,13 @@ export function EmailContent({
       <div className="flex flex-1 items-center justify-center bg-background/95 px-8 animate-fade-in">
         <div className="max-w-md rounded-3xl border border-border/50 bg-card/35 px-10 py-9 shadow-sm backdrop-blur-xl">
           <EmptyState
-            title="Select an email to read"
-            description="Choose a message from the list. Your reading pane keeps the conversation and actions in one place."
+            title={t("email.selectToReadTitle")}
+            description={t("email.selectToReadBody")}
           />
           <div className="mt-6 flex flex-wrap justify-center gap-2 text-xs text-muted-foreground">
-            <span className="rounded-lg border border-border/60 bg-background/70 px-2.5 py-1.5"><kbd className="font-semibold text-foreground">J/K</kbd> move</span>
-            <span className="rounded-lg border border-border/60 bg-background/70 px-2.5 py-1.5"><kbd className="font-semibold text-foreground">Enter</kbd> open</span>
-            <span className="rounded-lg border border-border/60 bg-background/70 px-2.5 py-1.5"><kbd className="font-semibold text-foreground">C</kbd> compose</span>
+            <span className="rounded-lg border border-border/60 bg-background/70 px-2.5 py-1.5"><kbd className="font-semibold text-foreground">J/K</kbd> {t("email.hintMove")}</span>
+            <span className="rounded-lg border border-border/60 bg-background/70 px-2.5 py-1.5"><kbd className="font-semibold text-foreground">Enter</kbd> {t("email.hintOpen")}</span>
+            <span className="rounded-lg border border-border/60 bg-background/70 px-2.5 py-1.5"><kbd className="font-semibold text-foreground">C</kbd> {t("email.hintCompose")}</span>
           </div>
         </div>
       </div>
@@ -449,9 +453,9 @@ export function EmailContent({
       setMdnSending(true);
       await api.sendMdnReceipt({ emailId: email.id, accountId: email.account_id });
       setMdnDismissed(true);
-      toast("success", "Read receipt sent");
+      toast("success", t("email.readReceiptSent"));
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : "Failed to send read receipt");
+      toast("error", err instanceof Error ? err.message : t("email.readReceiptFailed"));
     } finally {
       setMdnSending(false);
     }
@@ -472,7 +476,7 @@ export function EmailContent({
       setSummaryOpen(true);
     } catch (err) {
       if (!isCurrent()) return;
-      const message = err instanceof Error ? err.message : "Failed to summarize";
+      const message = err instanceof Error ? err.message : t("email.failedToSummarize");
       setAiError(message);
     } finally {
       if (isCurrent()) setSummaryLoading(false);
@@ -495,7 +499,7 @@ export function EmailContent({
       }
     } catch (err) {
       if (!isCurrent()) return;
-      const message = err instanceof Error ? err.message : "Failed to draft reply";
+      const message = err instanceof Error ? err.message : t("email.failedToDraftReply");
       setAiError(message);
     } finally {
       if (isCurrent()) setDraftLoading(false);
@@ -515,7 +519,7 @@ export function EmailContent({
       setCategory(result.category);
     } catch (err) {
       if (!isCurrent()) return;
-      const message = err instanceof Error ? err.message : "Failed to classify email";
+      const message = err instanceof Error ? err.message : t("email.failedToClassify");
       setAiError(message);
     } finally {
       if (isCurrent()) setClassifyLoading(false);
@@ -523,7 +527,7 @@ export function EmailContent({
   }
 
   function handleTranslate(target: LanguageCode = getTranslationTargetLang()) {
-    const configRaw = localStorage.getItem("maho-translation-config");
+    const configRaw = getMailItem(MAIL_TRANSLATION_CONFIG_STORAGE_KEY);
     let provider = "byok";
     try {
       if (configRaw) {
@@ -533,7 +537,7 @@ export function EmailContent({
     } catch { /* ignore */ }
 
     if (provider === "skip") {
-      toast("error", "Translation is disabled in Settings.");
+      toast("error", t("email.translationDisabled"));
       return;
     }
 
@@ -541,7 +545,7 @@ export function EmailContent({
       if (provider === "local") {
         const text = email.body_text ?? email.snippet ?? "";
         if (!text.trim()) {
-          toast("error", "No text content to translate");
+          toast("error", t("email.noTextToTranslate"));
           return;
         }
         setToLang(target);
@@ -555,7 +559,7 @@ export function EmailContent({
     } else {
       const text = email.body_text ?? email.snippet ?? "";
       if (!text.trim()) {
-        toast("error", "No text content to translate");
+        toast("error", t("email.noTextToTranslate"));
         return;
       }
       setToLang(target);
@@ -581,7 +585,7 @@ export function EmailContent({
         if (label) setEmailLabels((prev) => [...prev, label]);
       }
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : "Failed to update label");
+      toast("error", err instanceof Error ? err.message : t("email.failedToUpdateLabel"));
     }
   }
 
@@ -622,7 +626,7 @@ export function EmailContent({
         toast("success", t("mute.muted"));
       }
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : "Failed to toggle mute");
+      toast("error", err instanceof Error ? err.message : t("email.failedToToggleMute"));
     }
   }
 
@@ -686,10 +690,10 @@ export function EmailContent({
                   {isPotentialIdnHomograph(email.from_address) && (
                     <span
                       className="inline-flex items-center gap-1 rounded bg-destructive/10 px-1.5 py-0.5 text-[10px] font-medium text-destructive border border-destructive/20"
-                      title="Warning: Sender domain uses non-standard characters (IDN Homograph attack risk)"
+                      title={t("email.homographWarning")}
                     >
                       <ShieldAlert className="h-3 w-3" />
-                      Homograph Risk
+                      {t("email.homographRisk")}
                     </span>
                   )}
                   <span className="text-xs text-muted-foreground">
@@ -697,7 +701,7 @@ export function EmailContent({
                   </span>
                 </div>
                 <p className="mt-2 flex flex-wrap items-center gap-x-1 gap-y-1 pointer-coarse:gap-y-0 text-sm text-muted-foreground">
-                  <span>To:</span>
+                  <span>{t("email.toLabel")}</span>
                   {parseAddressList(email.to_addresses).map((addr, idx, arr) => (
                     <span key={`to-${addr}`} className="inline-flex items-center">
                       <AddressPopover
@@ -718,7 +722,7 @@ export function EmailContent({
                   {parseAddressList(email.cc_addresses).length > 0 && (
                     <>
                       <span>·</span>
-                      <span>Cc:</span>
+                      <span>{t("email.ccLabel")}</span>
                       {parseAddressList(email.cc_addresses).map((addr, idx, arr) => (
                         <span key={`cc-${addr}`} className="inline-flex items-center">
                           <AddressPopover
@@ -750,6 +754,7 @@ export function EmailContent({
                       setShowOriginalBody(false);
                     }}
                     error={translateError}
+                    errorCode={translateErrorCode}
                     onOpenAiSettings={onOpenAiSettings}
                     languages={SUPPORTED_LANGUAGES}
                     onChangeToLang={handleChangeTranslateTarget}
@@ -781,8 +786,8 @@ export function EmailContent({
               type="button"
               onClick={() => void handleToggleLabel(label.id)}
               className="mail-pressable pointer-coarse:min-h-11 flex h-7 items-center gap-1.5 rounded-full border border-border px-2.5 text-xs text-muted-foreground hover:border-destructive/50 hover:text-destructive"
-              title="Remove label"
-              aria-label={`Remove label ${label.name}`}
+              title={t("email.removeLabel")}
+              aria-label={t("email.removeLabelNamed", { name: label.name })}
             >
               <span className="h-2 w-2 rounded-full" style={{ backgroundColor: label.color }} />
               {label.name}
@@ -799,14 +804,14 @@ export function EmailContent({
               className="mail-pressable pointer-coarse:min-h-11 flex h-7 items-center gap-1 rounded-full border border-dashed border-border px-2.5 text-xs text-muted-foreground hover:border-foreground/30 hover:bg-surface-hover hover:text-foreground"
             >
               <Tag size={10} />
-              Add Label
+              {t("email.addLabel")}
             </button>
             {showLabelPicker && (
               <>
                 <button
                   type="button"
                   className="fixed inset-0 z-40 cursor-default"
-                  aria-label="Close label picker"
+                  aria-label={t("email.closeLabelPicker")}
                   onClick={() => { setShowLabelPicker(false); setLabelSearch(""); }}
                 />
                 <div className="absolute left-0 top-full z-50 mt-1 min-w-[180px] rounded-xl border border-border bg-popover p-1 shadow-xl animate-scale-in">
@@ -815,7 +820,7 @@ export function EmailContent({
                       type="text"
                       value={labelSearch}
                       onChange={(e) => setLabelSearch(e.target.value)}
-                      placeholder="Filter labels..."
+                      placeholder={t("email.filterLabels")}
                       className="w-full rounded border border-border bg-background px-2 py-1 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none"
                     />
                   </div>
@@ -841,7 +846,7 @@ export function EmailContent({
                     .filter((l) => !labelSearch || l.name.toLowerCase().includes(labelSearch.toLowerCase()))
                     .length === 0 && (
                     <p className="px-3 py-1.5 text-xs text-muted-foreground">
-                      {labelSearch ? "No matching labels" : "No more labels"}
+                      {labelSearch ? t("email.noMatchingLabels") : t("email.noMoreLabels")}
                     </p>
                   )}
               </div>
@@ -857,7 +862,7 @@ export function EmailContent({
             <>
               <span className="flex items-center gap-1.5 rounded-full border border-primary/30 bg-primary/5 px-2.5 py-1 text-xs font-medium text-primary">
                 <Lock size={12} />
-                PGP Encrypted
+                {t("email.pgpEncrypted")}
               </span>
               {!pgpDecryptedText && (
                 <button
@@ -873,7 +878,7 @@ export function EmailContent({
               {pgpDecryptedText && (
                 <span className="flex items-center gap-1.5 rounded-full border border-status-success-border/30 bg-status-success-container px-2.5 py-1 text-xs font-medium text-status-success-on dark:text-status-success-on">
                   <ShieldCheck size={12} />
-                  Decrypted
+                  {t("email.decrypted")}
                 </span>
               )}
               {pgpDecryptError && (
@@ -893,17 +898,17 @@ export function EmailContent({
                   className="flex pointer-coarse:min-h-11 items-center gap-1.5 rounded-full border border-status-warning-border/30 bg-status-warning-container px-2.5 py-1 text-xs font-medium text-status-warning-on dark:text-status-warning-on transition-colors hover:bg-status-warning-container"
                 >
                   <Shield size={12} />
-                  Verify Signature
+                  {t("email.verifySignature")}
                 </button>
               ) : pgpVerifyResult.is_valid ? (
                 <span className="flex items-center gap-1.5 rounded-full border border-status-success-border/30 bg-status-success-container px-2.5 py-1 text-xs font-medium text-status-success-on dark:text-status-success-on">
                   <ShieldCheck size={12} />
-                  Signed by {pgpVerifyResult.signer_email}
+                  {t("email.signedBy", { signer: pgpVerifyResult.signer_email })}
                 </span>
               ) : (
                 <span className="flex items-center gap-1.5 rounded-full border border-destructive/30 bg-destructive/5 px-2.5 py-1 text-xs font-medium text-destructive">
                   <ShieldAlert size={12} />
-                  {pgpVerifyResult.error ?? "Invalid signature"}
+                  {pgpVerifyResult.error ?? t("email.invalidSignature")}
                 </span>
               )}
             </>
@@ -917,7 +922,7 @@ export function EmailContent({
             <>
               <span className="flex items-center gap-1.5 rounded-full border border-primary/30 bg-primary/5 px-2.5 py-1 text-xs font-medium text-primary">
                 <Lock size={12} />
-                S/MIME Encrypted
+                {t("email.smimeEncrypted")}
               </span>
               {!smimeDecryptedText && (
                 <button
@@ -933,7 +938,7 @@ export function EmailContent({
               {smimeDecryptedText && (
                 <span className="flex items-center gap-1.5 rounded-full border border-status-success-border/30 bg-status-success-container px-2.5 py-1 text-xs font-medium text-status-success-on dark:text-status-success-on">
                   <ShieldCheck size={12} />
-                  Decrypted
+                  {t("email.decrypted")}
                 </span>
               )}
               {smimeDecryptError && (
@@ -953,22 +958,29 @@ export function EmailContent({
                   className="flex pointer-coarse:min-h-11 items-center gap-1.5 rounded-full border border-status-warning-border/30 bg-status-warning-container px-2.5 py-1 text-xs font-medium text-status-warning-on dark:text-status-warning-on transition-colors hover:bg-status-warning-container"
                 >
                   <Shield size={12} />
-                  Verify S/MIME
+                  {t("email.verifySmime")}
                 </button>
-              ) : smimeVerifyResult.valid && smimeVerifyResult.trusted ? (
+              ) : smimeVerifyResult.valid && smimeVerifyResult.trusted && smimeVerifyResult.signer_matches_from === true ? (
+                // Green only when the trusted signer is the sender (B11): a valid certificate
+                // of someone else must not vouch for this From.
                 <span className="flex items-center gap-1.5 rounded-full border border-status-success-border/30 bg-status-success-container px-2.5 py-1 text-xs font-medium text-status-success-on dark:text-status-success-on">
                   <ShieldCheck size={12} />
-                  S/MIME Signed by {smimeVerifyResult.signer_email ?? smimeVerifyResult.signer_subject}
+                  {t("email.smimeSignedBy", { signer: smimeVerifyResult.signer_email ?? smimeVerifyResult.signer_subject })}
+                </span>
+              ) : smimeVerifyResult.valid && smimeVerifyResult.trusted ? (
+                <span className="flex items-center gap-1.5 rounded-full border border-status-warning-border/30 bg-status-warning-container px-2.5 py-1 text-xs font-medium text-status-warning-on dark:text-status-warning-on">
+                  <ShieldAlert size={12} />
+                  {t("email.smimeSignerMismatch", { signer: smimeVerifyResult.signer_email ?? smimeVerifyResult.signer_subject ?? "" })}
                 </span>
               ) : smimeVerifyResult.valid && !smimeVerifyResult.trusted ? (
                 <span className="flex items-center gap-1.5 rounded-full border border-status-warning-border/30 bg-status-warning-container px-2.5 py-1 text-xs font-medium text-status-warning-on dark:text-status-warning-on">
                   <ShieldAlert size={12} />
-                  Signature Valid (Untrusted Certificate)
+                  {t("email.signatureUntrusted")}
                 </span>
               ) : (
                 <span className="flex items-center gap-1.5 rounded-full border border-destructive/30 bg-destructive/5 px-2.5 py-1 text-xs font-medium text-destructive">
                   <ShieldAlert size={12} />
-                  {smimeVerifyResult.signer_subject ?? "Invalid S/MIME signature"}
+                  {smimeVerifyResult.signer_subject ?? t("email.invalidSmimeSignature")}
                 </span>
               )}
             </>
@@ -980,7 +992,7 @@ export function EmailContent({
         <div className="border-b border-border/60 bg-card/35 px-6 py-3">
           <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border/50 bg-background/65 px-3 py-2.5 shadow-sm">
             <Sparkles size={14} className={aiError ? "text-destructive" : "text-primary"} />
-            <span className="text-xs font-semibold text-foreground">Mail intelligence</span>
+            <span className="text-xs font-semibold text-foreground">{t("email.mailIntelligence")}</span>
             {category && (
           <span
             className={`inline-flex items-center rounded-full border px-2.5 py-1 text-xs font-medium capitalize ${categoryStyles[category] ?? "border-border bg-card text-muted-foreground"}`}
@@ -992,11 +1004,11 @@ export function EmailContent({
             {aiError && <span className="min-w-0 flex-1 text-xs text-destructive">{aiError}</span>}
             {aiError && onOpenAiSettings && (
               <button type="button" onClick={onOpenAiSettings} className="text-xs font-semibold text-primary hover:underline">
-                Open settings
+                {t("email.openSettings")}
               </button>
             )}
             <button type="button" onClick={() => { setAiError(null); setCategory(null); }} className="ml-auto text-xs text-muted-foreground hover:text-foreground">
-              Dismiss
+              {t("app.dismiss")}
             </button>
           </div>
         </div>
@@ -1005,7 +1017,7 @@ export function EmailContent({
       {threadEmails.length > 1 && (
         <div className="flex items-center gap-2 border-b border-border px-6 py-3 text-sm text-muted-foreground">
           <MessageSquare className="h-4 w-4" />
-          <span>{threadEmails.length} messages in thread</span>
+          <span>{t("email.messagesInThread", { count: threadEmails.length })}</span>
         </div>
       )}
 
@@ -1019,7 +1031,7 @@ export function EmailContent({
             className="flex w-full items-center gap-2 px-4 py-3 text-left text-xs font-semibold text-foreground"
           >
             <Sparkles size={12} />
-            AI Summary
+            {t("email.aiSummary")}
             {summaryOpen ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
           </button>
           {summaryOpen && (
@@ -1034,7 +1046,7 @@ export function EmailContent({
       {showMdnBanner && (
         <div className="flex items-center gap-3 border-b border-border bg-primary/10 px-6 py-3">
           <span className="text-sm text-primary">
-            The sender requested a read receipt.
+            {t("email.readReceiptRequested")}
           </span>
           <button
             type="button"
@@ -1042,14 +1054,14 @@ export function EmailContent({
             disabled={mdnSending}
             className="rounded-lg pointer-coarse:min-h-11 border border-primary/40 bg-primary/20 px-3 py-1 text-xs font-medium text-primary transition-colors hover:bg-primary/30 disabled:opacity-50"
           >
-            {mdnSending ? <Loader2 size={12} className="inline animate-spin" /> : "Send Receipt"}
+            {mdnSending ? <Loader2 size={12} className="inline animate-spin" /> : t("email.sendReceipt")}
           </button>
           <button
             type="button"
             onClick={() => setMdnDismissed(true)}
             className="mail-pressable ml-auto flex h-7 w-7 shrink-0 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-md text-xs text-muted-foreground hover:bg-surface-hover hover:text-foreground"
-            aria-label="Dismiss"
-            title="Dismiss"
+            aria-label={t("app.dismiss")}
+            title={t("app.dismiss")}
           >
             ✕
           </button>

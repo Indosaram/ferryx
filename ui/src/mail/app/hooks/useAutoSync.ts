@@ -7,16 +7,37 @@ interface NewEmailsPayload {
   message_ids: string[];
 }
 
+/** A scheduler event about one queued item (`send-later-*`, `agent-send-*`). */
+export interface ScheduledItemEvent {
+  id: string;
+  account_id?: string;
+  email_id?: string | null;
+  error: string;
+}
+
+/** A dead-lettered offline mutation the backend gave up on (contract C1 `mutationFailed`). */
+export interface MutationFailedEvent {
+  account_id: string;
+  email_ids: string[];
+  op: string;
+  error: string;
+}
+
+export type AgentSendEventKind = "queued" | "sent" | "cancelled" | "failed";
+
 interface UseAutoSyncOptions {
   onNewEmails?: (accountId: string, messageIds: string[]) => void;
-  onSyncStarted?: () => void;
-  onSyncCompleted?: () => void;
+  onSyncStarted?: (accountId: string | null) => void;
+  onSyncCompleted?: (accountId: string | null) => void;
   onSyncError?: (event: SyncErrorEvent) => void;
   onConnectionError?: (accountId: string, error: string, errorType: SyncErrorEvent["error_type"] | string) => void;
   onSnoozeTriggered?: (emailIds: string[]) => void;
   onReminderTriggered?: (items: Array<[string, string]>) => void;
   onSendLaterSent?: (id: string) => void;
   onSendLaterFailed?: (data: { id: string; error: string }) => void;
+  onSendLaterUncertain?: (data: ScheduledItemEvent) => void;
+  onAgentSendEvent?: (kind: AgentSendEventKind, data: ScheduledItemEvent) => void;
+  onMutationFailed?: (data: MutationFailedEvent) => void;
 }
 
 type SyncErrorPayload = SyncErrorEvent | string;
@@ -29,6 +50,21 @@ function normalizeSyncErrorPayload(payload: SyncErrorPayload): SyncErrorEvent {
   return payload;
 }
 
+function accountOf(payload: unknown): string | null {
+  if (payload && typeof payload === "object" && "account_id" in payload) {
+    const id = (payload as { account_id?: unknown }).account_id;
+    return typeof id === "string" && id ? id : null;
+  }
+  return null;
+}
+
+const AGENT_SEND_EVENTS: ReadonlyArray<[string, AgentSendEventKind]> = [
+  ["agent-send-queued", "queued"],
+  ["agent-send-sent", "sent"],
+  ["agent-send-cancelled", "cancelled"],
+  ["agent-send-failed", "failed"],
+];
+
 export function useAutoSync(options: UseAutoSyncOptions) {
   const optionsRef = useRef(options);
 
@@ -40,106 +76,40 @@ export function useAutoSync(options: UseAutoSyncOptions) {
     let active = true;
     const unlisteners: Array<() => void> = [];
 
+    /** Subscribes one event; returns false when the hook unmounted while it was subscribing. */
+    const add = async <T,>(name: string, onEvent: (payload: T) => void): Promise<boolean> => {
+      const unlisten = await listen<T>(name, (event) => {
+        if (active) onEvent(event.payload);
+      });
+      if (!active) {
+        unlisten();
+        return false;
+      }
+      unlisteners.push(unlisten);
+      return true;
+    };
+
     const setup = async () => {
-      if (optionsRef.current.onNewEmails) {
-        const unlisten = await listen<NewEmailsPayload>("new-emails", (event) => {
-          if (active) optionsRef.current.onNewEmails?.(event.payload.account_id, event.payload.message_ids);
-        });
-        if (!active) {
-          unlisten();
-          return;
-        }
-        unlisteners.push(unlisten);
+      const o = () => optionsRef.current;
+      if (o().onNewEmails && !(await add<NewEmailsPayload>("new-emails", (p) => o().onNewEmails?.(p.account_id, p.message_ids)))) return;
+      if (o().onSyncStarted && !(await add<unknown>("sync-started", (p) => o().onSyncStarted?.(accountOf(p))))) return;
+      if (o().onSyncCompleted && !(await add<unknown>("sync-completed", (p) => o().onSyncCompleted?.(accountOf(p))))) return;
+      if (o().onSyncError && !(await add<SyncErrorPayload>("sync-error", (p) => o().onSyncError?.(normalizeSyncErrorPayload(p))))) return;
+      if (
+        o().onConnectionError &&
+        !(await add<{ account_id: string; error: string; error_type: string }>("connection-error", (p) =>
+          o().onConnectionError?.(p.account_id, p.error, p.error_type),
+        ))
+      ) return;
+      if (!(await add<string[]>("snooze-triggered", (p) => o().onSnoozeTriggered?.(p)))) return;
+      if (!(await add<Array<[string, string]>>("reminder-triggered", (p) => o().onReminderTriggered?.(p)))) return;
+      if (!(await add<string>("send-later-sent", (p) => o().onSendLaterSent?.(p)))) return;
+      if (!(await add<{ id: string; error: string }>("send-later-failed", (p) => o().onSendLaterFailed?.(p)))) return;
+      if (!(await add<ScheduledItemEvent>("send-later-uncertain", (p) => o().onSendLaterUncertain?.(p)))) return;
+      for (const [name, kind] of AGENT_SEND_EVENTS) {
+        if (!(await add<ScheduledItemEvent>(name, (p) => o().onAgentSendEvent?.(kind, p)))) return;
       }
-
-      if (optionsRef.current.onSyncStarted) {
-        const unlisten = await listen("sync-started", () => {
-          if (active) optionsRef.current.onSyncStarted?.();
-        });
-        if (!active) {
-          unlisten();
-          return;
-        }
-        unlisteners.push(unlisten);
-      }
-
-      if (optionsRef.current.onSyncCompleted) {
-        const unlisten = await listen("sync-completed", () => {
-          if (active) optionsRef.current.onSyncCompleted?.();
-        });
-        if (!active) {
-          unlisten();
-          return;
-        }
-        unlisteners.push(unlisten);
-      }
-
-      if (optionsRef.current.onSyncError) {
-        const unlisten = await listen<SyncErrorPayload>("sync-error", (event) => {
-          if (active) optionsRef.current.onSyncError?.(normalizeSyncErrorPayload(event.payload));
-        });
-        if (!active) {
-          unlisten();
-          return;
-        }
-        unlisteners.push(unlisten);
-      }
-
-      if (optionsRef.current.onConnectionError) {
-        const unlisten = await listen<{ account_id: string; error: string; error_type: string }>("connection-error", (event) => {
-          if (active) optionsRef.current.onConnectionError?.(event.payload.account_id, event.payload.error, event.payload.error_type);
-        });
-        if (!active) {
-          unlisten();
-          return;
-        }
-        unlisteners.push(unlisten);
-      }
-
-      {
-        const unlisten = await listen<string[]>("snooze-triggered", (event) => {
-          if (active) optionsRef.current.onSnoozeTriggered?.(event.payload);
-        });
-        if (!active) {
-          unlisten();
-          return;
-        }
-        unlisteners.push(unlisten);
-      }
-
-      {
-        const unlisten = await listen<Array<[string, string]>>("reminder-triggered", (event) => {
-          if (active) optionsRef.current.onReminderTriggered?.(event.payload);
-        });
-        if (!active) {
-          unlisten();
-          return;
-        }
-        unlisteners.push(unlisten);
-      }
-
-      {
-        const unlisten = await listen<string>("send-later-sent", (event) => {
-          if (active) optionsRef.current.onSendLaterSent?.(event.payload);
-        });
-        if (!active) {
-          unlisten();
-          return;
-        }
-        unlisteners.push(unlisten);
-      }
-
-      {
-        const unlisten = await listen<{ id: string; error: string }>("send-later-failed", (event) => {
-          if (active) optionsRef.current.onSendLaterFailed?.(event.payload);
-        });
-        if (!active) {
-          unlisten();
-          return;
-        }
-        unlisteners.push(unlisten);
-      }
-
+      if (!(await add<MutationFailedEvent>("mutation-failed", (p) => o().onMutationFailed?.(p)))) return;
     };
 
     void setup();

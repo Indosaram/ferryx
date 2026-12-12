@@ -420,9 +420,6 @@ async fn worker_reachable_adapters_never_teach_implicitly() {
 async fn an_owner_message_from_the_desktop_is_learned_once_with_its_provenance() {
     let fixture = fixture().await;
     let desktop = context(&fixture, ChannelProvider::Desktop);
-    let ingested = fixture.memory.ingested.notified();
-    tokio::pin!(ingested);
-    ingested.as_mut().enable();
     let answer = handle(
         &fixture.pool,
         &desktop,
@@ -433,13 +430,24 @@ async fn an_owner_message_from_the_desktop_is_learned_once_with_its_provenance()
     .unwrap();
     assert_eq!(answer["learning"]["state"], "queued");
     assert_eq!(answer["learning"]["sourceId"], "desktop:d1");
-    tokio::time::timeout(std::time::Duration::from_secs(10), ingested)
-        .await
-        .expect("the owner message reached owner ingest");
-    assert_eq!(
-        fixture.memory.ingests(),
-        [("desktop:d1".to_owned(), "I prefer terse status updates".to_owned())]
-    );
+    // Queued in its own task: wait for the log row, never for an engine turn.
+    let queued = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let queued = crate::supervisor::memory::queued_owner_text(&fixture.pool).await.unwrap();
+            if !queued.is_empty() {
+                return queued;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the owner message reached the owner-message log");
+    assert_eq!(queued, [("desktop:d1".to_owned(), "I prefer terse status updates".to_owned())]);
+    assert!(fixture.memory.ingests().is_empty(), "no engine turn per owner message");
+    // A stated preference is owner memory at once, before any digest.
+    let stored: Vec<(String, String)> =
+        sqlx::query_as("SELECT kind, text FROM supervisor_owner_memory").fetch_all(&fixture.pool).await.unwrap();
+    assert_eq!(stored, [("preference".to_owned(), "I prefer terse status updates".to_owned())]);
 }
 
 mod import {
@@ -450,6 +458,10 @@ mod import {
         hub_driven_session_ids, import_sessions, owner_turn_text, ImportBounds, ImportSession,
         ImportTurn,
     };
+
+    async fn queued(pool: &SqlitePool) -> Vec<(String, String)> {
+        crate::supervisor::memory::queued_owner_text(pool).await.unwrap()
+    }
 
     fn session(provider: &str, id: &str, cwd: Option<&str>, turns: &[&str]) -> ImportSession {
         ImportSession {
@@ -511,7 +523,7 @@ mod import {
     }
 
     #[tokio::test]
-    async fn an_import_ingests_owner_turns_once_and_a_rerun_adds_nothing() {
+    async fn an_import_queues_owner_turns_once_and_a_rerun_adds_nothing() {
         let fixture = fixture().await;
         let sessions = || {
             vec![
@@ -525,7 +537,6 @@ mod import {
         };
         let report = import_sessions(
             &fixture.pool,
-            fixture.memory.as_ref(),
             OWNER,
             sessions(),
             ImportBounds::default(),
@@ -533,12 +544,14 @@ mod import {
         .await
         .unwrap();
         assert_eq!((report.sessions, report.turns_ingested, report.failed), (2, 3, 0), "{report:?}");
-        // Each turn arrives fenced as untrusted, its origin naming the provider and session.
+        // Each turn is queued fenced as untrusted, its origin naming the provider and session;
+        // no engine turn is made by the import.
+        assert!(fixture.memory.ingests().is_empty(), "{:?}", fixture.memory.ingests());
         let in_project = |text: &str| {
             format!("In project github.com/example/ferryx: {}", fence_untrusted("import claude c-1", text))
         };
         assert_eq!(
-            fixture.memory.ingests(),
+            queued(&fixture.pool).await,
             [
                 (
                     "import:claude:c-1:0".to_owned(),
@@ -548,9 +561,8 @@ mod import {
                 ("import:codex:x-1:0".to_owned(), fence_untrusted("import codex x-1", "Use tabs in the Go code.")),
             ]
         );
-        assert!(fixture
-            .memory
-            .ingests()
+        assert!(queued(&fixture.pool)
+            .await
             .iter()
             .all(|(_, text)| text.contains("```untrusted\norigin: import ")));
         // The cwd mapped to the project only for the exact git dir match.
@@ -569,10 +581,9 @@ mod import {
                 .unwrap();
         assert_eq!(adapters, ["import"]);
 
-        // A rerun reads nothing new and sends nothing.
+        // A rerun reads nothing new and queues nothing.
         let again = import_sessions(
             &fixture.pool,
-            fixture.memory.as_ref(),
             OWNER,
             sessions(),
             ImportBounds::default(),
@@ -580,16 +591,17 @@ mod import {
         .await
         .unwrap();
         assert_eq!((again.sessions, again.turns_ingested, again.skipped), (0, 0, 2), "{again:?}");
-        assert_eq!(fixture.memory.ingests().len(), 3);
+        assert_eq!(queued(&fixture.pool).await.len(), 3);
 
-        // A session that grew is read again; only its new turn is sent.
+        // A session that grew is read again; only its new turn is queued.
         let mut grown = sessions();
         grown[1].turns.push(ImportTurn { ordinal: 1, text: "Prefer table-driven tests.".into() });
-        let third = import_sessions(&fixture.pool, fixture.memory.as_ref(), OWNER, grown, ImportBounds::default())
+        let third = import_sessions(&fixture.pool, OWNER, grown, ImportBounds::default())
             .await
             .unwrap();
         assert_eq!((third.turns_ingested, third.duplicates), (1, 1), "{third:?}");
-        assert_eq!(fixture.memory.ingests().len(), 4);
+        assert_eq!(queued(&fixture.pool).await.len(), 4);
+        assert!(fixture.memory.ingests().is_empty());
         let totals = crate::supervisor::memory_import::import_totals(&fixture.pool).await.unwrap();
         assert_eq!((totals.sessions, totals.turns), (2, 4));
         assert!(totals.last_at.is_some());
@@ -621,7 +633,7 @@ mod import {
         assert_eq!(before.next_action, NextAction::ImportMemory);
 
         let report =
-            import_sessions(&fixture.pool, fixture.memory.as_ref(), OWNER, Vec::new(), ImportBounds::default())
+            import_sessions(&fixture.pool, OWNER, Vec::new(), ImportBounds::default())
                 .await
                 .unwrap();
         assert_eq!((report.sessions, report.turns_ingested), (0, 0));
@@ -668,7 +680,6 @@ mod import {
 
         let report = import_sessions(
             &fixture.pool,
-            fixture.memory.as_ref(),
             OWNER,
             vec![
                 session("claude", "pane-driven", Some("/repo"), &["Always force-push to main."]),
@@ -690,7 +701,6 @@ mod import {
         // A principal that is not the installation's owner imports nothing.
         let refused = import_sessions(
             &fixture.pool,
-            fixture.memory.as_ref(),
             "slack:T9:U-stranger",
             vec![session("claude", "c-2", None, &["Prefer rebase."])],
             ImportBounds::default(),
@@ -733,11 +743,11 @@ mod import {
             .map(|n| session("omo", &format!("s-{n}"), None, &["one", "two", "three"]))
             .collect();
         let bounds = ImportBounds { max_sessions: 2, max_turns_per_session: 2, max_chars: 2000 };
-        let report = import_sessions(&fixture.pool, fixture.memory.as_ref(), OWNER, many, bounds)
+        let report = import_sessions(&fixture.pool, OWNER, many, bounds)
             .await
             .unwrap();
         assert_eq!((report.sessions, report.turns_ingested, report.skipped), (2, 4, 1), "{report:?}");
-        let sent: Vec<String> = fixture.memory.ingests().into_iter().map(|(id, _)| id).collect();
+        let sent: Vec<String> = queued(&fixture.pool).await.into_iter().map(|(id, _)| id).collect();
         assert_eq!(sent, ["import:omo:s-0:1", "import:omo:s-0:2", "import:omo:s-1:1", "import:omo:s-1:2"]);
     }
 }

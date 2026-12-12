@@ -21,13 +21,14 @@ async fn a_command_check_that_already_passes_at_open_is_refused() {
 }
 
 #[tokio::test]
-async fn a_file_check_next_to_a_command_check_is_accepted() {
+async fn a_file_check_next_to_a_command_check_is_refused() {
     // Given a contract whose command fails before work starts.
     let pool = crate::storage::memory().await.unwrap();
-    // When file evidence accompanies a meaningful command.
+    // When a worker-writable marker accompanies a meaningful command.
     let result = open_lane(&pool, "combined", "Fix it", "Owner request: fix it\nSource: slack:C123:1.2", "/tmp", r#"file done.txt; command ["false"]"#, Some("slack:C123:1.2")).await;
-    // Then the lane is accepted.
-    assert!(result.is_ok(), "combined proof refused: {result:?}");
+    // Then the marker is refused on its own: the worker could create it itself.
+    let error = result.expect_err("a bare file check was admitted next to a command");
+    assert!(error.to_string().contains("only checks that a file exists"), "{error}");
 }
 
 #[tokio::test]

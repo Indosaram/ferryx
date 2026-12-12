@@ -15,6 +15,7 @@ import { useToast } from "../ui/Toast";
 import * as api from "../../api";
 import type { CalendarEvent } from "../../types";
 import { openExternalUrl } from "../../utils/openExternal";
+import { mailIntlLocale } from "../ui/utils";
 
 interface CalendarEventDetailProps {
   event: CalendarEvent;
@@ -41,11 +42,11 @@ function formatDateTime(iso: string, allDay: boolean): string {
   if (allDay) {
     const [y, m, d] = iso.split("-").map(Number);
     const date = new Date(y, m - 1, d);
-    return date.toLocaleDateString(undefined, { weekday: "long", year: "numeric", month: "long", day: "numeric" });
+    return date.toLocaleDateString(mailIntlLocale(), { weekday: "long", year: "numeric", month: "long", day: "numeric" });
   }
   const d = new Date(iso);
-  return d.toLocaleDateString(undefined, { weekday: "long", year: "numeric", month: "long", day: "numeric" }) +
-    " " + d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+  return d.toLocaleDateString(mailIntlLocale(), { weekday: "long", year: "numeric", month: "long", day: "numeric" }) +
+    " " + d.toLocaleTimeString(mailIntlLocale(), { hour: "2-digit", minute: "2-digit" });
 }
 
 export function CalendarEventDetail({
@@ -85,7 +86,7 @@ export function CalendarEventDetail({
   const handleDuplicate = async () => {
     try {
       await api.duplicateCalendarEvent(event.id);
-      toast("success", "Event duplicated (shifted +1 hour)");
+      toast("success", t("calendar.duplicated"));
       window.dispatchEvent(new CustomEvent("calendar-events-changed", { detail: event.account_id }));
       onClose();
     } catch (err) {
@@ -108,7 +109,7 @@ export function CalendarEventDetail({
       document.body.removeChild(link);
       URL.revokeObjectURL(url);
       
-      toast("success", "Event exported as .ics");
+      toast("success", t("calendar.exportedOne"));
     } catch (err) {
       toast("error", err instanceof Error ? err.message : String(err));
     }
@@ -158,7 +159,7 @@ export function CalendarEventDetail({
                 onClick={handleExportIcs}
                 className="text-muted-foreground hover:text-foreground h-6 px-1.5 gap-1 text-[10px]"
               >
-                <Download size={11} /> Export .ics
+                <Download size={11} /> {t("calendar.grid.exportIcs")}
               </Button>
             </div>
           </DialogDescription>
@@ -320,17 +321,17 @@ export function CalendarEventDetail({
 
         <DialogFooter className="flex items-center justify-between sm:justify-between w-full">
           <div className="flex items-center gap-1">
-            <Button variant="outline" size="sm" onClick={() => void handleSnooze(5)} title="Snooze 5 min">
+            <Button variant="outline" size="sm" onClick={() => void handleSnooze(5)} title={t("calendar.snooze5Min")}>
               <BellOff size={13} className="mr-1" /> 5m
             </Button>
-            <Button variant="outline" size="sm" onClick={() => void handleSnooze(60)} title="Snooze 1 hour">
+            <Button variant="outline" size="sm" onClick={() => void handleSnooze(60)} title={t("calendar.snooze1Hour")}>
               <BellOff size={13} className="mr-1" /> 1h
             </Button>
           </div>
           <div className="flex items-center gap-1">
-            <Button variant="outline" size="sm" onClick={handleDuplicate} title="Duplicate event">
+            <Button variant="outline" size="sm" onClick={handleDuplicate} title={t("calendar.duplicateEvent")}>
               <Copy size={13} className="mr-1" />
-              Duplicate
+              {t("calendar.duplicate")}
             </Button>
             <Button variant="outline" size="sm" onClick={() => onEdit(event)}>
               <Pencil size={14} className="mr-1" />

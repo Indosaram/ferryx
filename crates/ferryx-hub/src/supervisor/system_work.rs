@@ -628,7 +628,11 @@ pub(crate) mod tests {
             kind: None,
             title: "Fix cron nightly".into(),
             instruction: "Fix the nightly job.".into(),
-            requirements: vec![crate::supervisor::app_work::requirement_spec(0, "the next run succeeds")],
+            requirements: vec![crate::supervisor::app_work::requirement_spec(
+                0,
+                "the next run succeeds",
+                &crate::lanes::signals::DoneSignal::command(vec!["cargo".into(), "test".into()]),
+            )],
             cwd: None,
             operations: vec![OperationClass::Edit, OperationClass::Push],
             turn_limit: None,
@@ -717,10 +721,11 @@ pub(crate) mod tests {
         let tools = SystemWorkTools::new(pool.clone()).with_fallback(fallback.clone());
         let submit = WorkToolCall::Submit {
             title: "ship it".into(),
-            requirements: vec!["tests pass".into()],
+            requirements: vec!["tests pass | check: command [\"cargo\",\"test\"]".into()],
             worker: WorkerPreference::Any,
             project: None,
             cwd: None,
+            checks: Vec::new(),
         };
         let request = |scope: ConversationScope, turn: Option<u64>| WorkToolRequest {
             engine_corrects: false,

@@ -3,6 +3,7 @@
 // calls on the mail service; each one here is that call through `callMail`.
 
 import { callMail, onMailEvent } from "../app/mojo_client";
+import type { MailErrorInfo } from "../app/mail_errors";
 import {
   MailBehaviorUpdateStatus,
   MailNotificationPermission,
@@ -11,7 +12,7 @@ import {
   type SettingValue,
 } from "./models";
 
-type Result = { ok: boolean; resultJson: string };
+type Result = { ok: boolean; resultJson: string; error?: MailErrorInfo };
 
 async function okOnly(method: string, args: unknown[]): Promise<{ ok: boolean }> {
   return { ok: (await callMail(method, args)).ok };

@@ -326,15 +326,12 @@ impl RecoveryScheduler {
         let (restarts, last) = (inc.restarts, inc.last_restart_ms);
         let threshold = stall_threshold_ms(rules);
         if !matches!(o.kind, HealthKind::Stalled { .. }) {
-            // After a restart the incident stays in confirmation: a changed screen alone is
-            // not recovery (the Stop and Send move it themselves). It closes when the turn
-            // settled (provider left Working) or the screen itself last changed a full stall
+            // After a restart the incident stays in confirmation: a typed event alone is not
+            // recovery (the Stop and Send cause some themselves). It closes when the turn
+            // settled (provider left Working) or the typed stream last moved a full stall
             // threshold after the restart; the same clock the classifier stalls on, so a
-            // freeze after output is Stalled in this incident, not a closed one.
-            let moved_on = o
-                .session
-                .screen_changed_at_ms
-                .is_some_and(|at| at >= last.saturating_add(threshold));
+            // freeze after activity is Stalled in this incident, not a closed one.
+            let moved_on = o.last_event_ms >= last.saturating_add(threshold);
             if restarts == 0 {
                 if !inc.last_row.is_empty() {
                     let summary = format!("{title} recovered from its stall on its own");

@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 import { ComposeForm } from "../ComposeForm";
 import { TestProviders } from "../../../test/mocks";
+import { isMacShortcutPlatform } from "../../../../../lib/shortcuts";
 import * as api from "../../../api";
 import type { SendLaterItem } from "../../../mail_types";
 vi.mock("../../../api", () => ({
@@ -179,7 +180,29 @@ it("C05 receipt-only edits protect unload", async () => {
 it("C09 Escape closes schedule rather than composition", async () => {
  const close = await setup({ initialBody: "", initialBodyHtml: "", initialTo: "" });
  fireEvent.click(screen.getByRole("button", { name: "Schedule" }));
- fireEvent.keyDown(document, { key: "Escape" });
+ fireEvent.keyDown(screen.getByRole("button", { name: "Schedule" }), { key: "Escape" });
  expect(screen.queryByRole("button", { name: "In 1 hour" })).toBeNull();
  expect(close).not.toHaveBeenCalled();
+});
+it("U7 Escape saves an edited draft and closes; it never deletes it", async () => {
+ const close = await setup({ initialDraftId: "draft" });
+ fireEvent.change(screen.getByLabelText("Subj"), { target: { value: "changed" } });
+ await act(async () => { fireEvent.keyDown(screen.getByLabelText("Subj"), { key: "Escape" }); });
+ expect(api.updateDraft).toHaveBeenCalledWith("draft", expect.objectContaining({ subject: "changed" }));
+ expect(api.deleteEmail).not.toHaveBeenCalled();
+ expect(close).toHaveBeenCalled();
+});
+it("U7 Escape from outside the form does nothing", async () => {
+ const close = await setup({ initialBody: "", initialBodyHtml: "", initialTo: "" });
+ const outside = document.createElement("button");
+ document.body.append(outside);
+ fireEvent.keyDown(outside, { key: "Escape" });
+ outside.remove();
+ expect(close).not.toHaveBeenCalled();
+});
+it("U3 Mod+Enter sends from inside the form", async () => {
+ await setup();
+ const mod = isMacShortcutPlatform() ? { metaKey: true } : { ctrlKey: true };
+ await act(async () => { fireEvent.keyDown(screen.getByLabelText("Subj"), { key: "Enter", ...mod }); });
+ expect(api.sendEmail).toHaveBeenCalled();
 });

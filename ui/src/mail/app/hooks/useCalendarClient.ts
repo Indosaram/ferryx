@@ -1,11 +1,14 @@
 import { useState, useCallback, useEffect, useRef } from "react";
+import { MAIL_CALENDAR_WEEK_START_STORAGE_KEY } from "@/lib/storageKeys";
 import { toast as sonnerToast } from "sonner";
 import * as api from "../api";
 import type { CalendarEvent, GoogleCalendarEntry, CalendarCategory, AccountSummary } from "../types";
 import { useToast } from "../components/ui/Toast";
+import { useMailToasterId } from "../pane_scope";
 import { useTranslation } from "react-i18next";
 import * as chrono from "chrono-node";
 import { listen } from "../events";
+import { mailIntlLocale } from "../components/ui/utils";
 
 interface UseCalendarClientProps {
   accountId: string;
@@ -26,6 +29,8 @@ export function useCalendarClient({
 }: UseCalendarClientProps) {
   const { t } = useTranslation();
   const { toast } = useToast();
+  // Calendar toasts belong to this mail pane's toaster, not the app's.
+  const toasterId = useMailToasterId();
 
   const [events, setEvents] = useState<CalendarEvent[]>([]);
   const [calendars, setCalendars] = useState<GoogleCalendarEntry[]>([]);
@@ -134,7 +139,7 @@ export function useCalendarClient({
       
       const ws = await api.getAppSetting("calendar.week_start");
       setWeekStart(ws || "0");
-      localStorage.setItem("maho-calendar.week_start", ws || "0");
+      localStorage.setItem(MAIL_CALENDAR_WEEK_START_STORAGE_KEY, ws || "0");
 
       const whs = await api.getAppSetting("calendar.working_hours_start");
       if (whs) setWorkingHoursStart(whs);
@@ -262,7 +267,7 @@ export function useCalendarClient({
       [eventId]: { event: eventToDelete, timeoutId, scope }
     }));
 
-    sonnerToast.success(t("calendar.eventDeleted"), {
+    sonnerToast.success(t("calendar.eventDeleted"), { toasterId,
       duration: 8000,
       action: {
         label: t("common.undo"),
@@ -338,7 +343,7 @@ export function useCalendarClient({
       return next;
     });
 
-    sonnerToast.success(t("calendar.eventsDeleted", { count: ids.length }), {
+    sonnerToast.success(t("calendar.eventsDeleted", { count: ids.length }), { toasterId,
       duration: 8000,
       action: {
         label: t("common.undo"),
@@ -408,7 +413,7 @@ export function useCalendarClient({
   }, []);
 
   const formatSlotLabel = (ms: number): string => {
-    return new Intl.DateTimeFormat(undefined, {
+    return new Intl.DateTimeFormat(mailIntlLocale(), {
       weekday: "short",
       month: "short",
       day: "numeric",
@@ -531,7 +536,7 @@ export function useCalendarClient({
         ({ payload }) => {
           sonnerToast.error(
             t("calendar.rsvpToast.failedTitle"),
-            {
+            { toasterId,
               description: t("calendar.rsvpToast.failedDescription", {
                 summary: payload.summary,
                 error: payload.error,
@@ -551,7 +556,7 @@ export function useCalendarClient({
         ({ payload }) => {
           sonnerToast.info(
             t("calendar.rsvpToast.queuedTitle"),
-            {
+            { toasterId,
               description: t("calendar.rsvpToast.queuedDescription", { summary: payload.summary }),
             },
           );
@@ -568,7 +573,7 @@ export function useCalendarClient({
         () => {
           sonnerToast.success(
             t("calendar.rsvpToast.drainedTitle"),
-            {
+            { toasterId,
               description: t("calendar.rsvpToast.drainedDescription"),
             },
           );
@@ -588,7 +593,7 @@ export function useCalendarClient({
       if (unlisten2) unlisten2();
       if (unlisten3) unlisten3();
     };
-  }, [t]);
+  }, [t, toasterId]);
 
   return {
     events,

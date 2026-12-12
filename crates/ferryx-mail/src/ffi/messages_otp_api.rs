@@ -43,9 +43,10 @@ pub extern "C" fn MahoMessagesExtractOtp(
         let Some(callback) = callback else {
             return false;
         };
-        if max_age_seconds < 0 {
+        // Same look-back cap as mail OTP: a caller cannot sweep older messages.
+        let Some(max_age_seconds) = super::otp_api::capped_otp_age(max_age_seconds) else {
             return false;
-        }
+        };
         let origin = if page_origin.is_null() {
             None
         } else {
@@ -103,6 +104,7 @@ pub(crate) fn messages_otp_json(
     page_origin: Option<&str>,
     now: DateTime<Utc>,
 ) -> serde_json::Value {
+    let max_age_seconds = max_age_seconds.clamp(0, super::otp_api::MAX_OTP_AGE_SECONDS);
     match best_messages_candidate(db_path, max_age_seconds, page_origin, now) {
         Ok(Some(cand)) => json!([
             {"field": "otp", "name": "one-time-code", "value": cand.code},

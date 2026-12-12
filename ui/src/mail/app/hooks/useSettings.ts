@@ -6,6 +6,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import * as api from "../api";
+import { getMailItem, MAIL_BEHAVIOR_PREFS_CACHE_STORAGE_KEY, MAIL_DENSITY_STORAGE_KEY, MAIL_SIDEBAR_COLLAPSED_STORAGE_KEY } from "@/lib/storageKeys";
 
 export type EmailBodyFontFamily = "system-ui" | "Georgia" | "Courier New";
 export type NotificationPreview = "sender_subject" | "sender_only" | "generic";
@@ -26,7 +27,8 @@ export interface MailBehaviorPrefs {
   readonly auto_save_drafts: boolean;
   readonly sync_interval: number;
   readonly font_size: number;
-  readonly language: "en" | "ko";
+  /** The mail language the user chose explicitly; null follows the app language. */
+  readonly language: "en" | "ko" | null;
   readonly analytics_enabled: boolean;
   readonly email_body_font_family: EmailBodyFontFamily;
   readonly email_body_font_size: number;
@@ -71,7 +73,7 @@ export interface UseSettingsReturn {
 }
 
 const BEHAVIOR_PREFS_KEY = "mail_behavior_prefs";
-const BEHAVIOR_PREFS_CACHE_KEY = "maho-mail-behavior-prefs-cache-v1";
+const BEHAVIOR_PREFS_CACHE_KEY = MAIL_BEHAVIOR_PREFS_CACHE_STORAGE_KEY;
 const EMAIL_LIST_WIDTH_MIN = 280;
 const EMAIL_LIST_WIDTH_MAX = 600;
 const DEFAULT_PREFS: MailBehaviorPrefs = {
@@ -90,7 +92,7 @@ const DEFAULT_PREFS: MailBehaviorPrefs = {
   auto_save_drafts: true,
   sync_interval: 15,
   font_size: 14,
-  language: "en",
+  language: null,
   analytics_enabled: true,
   email_body_font_family: "system-ui",
   email_body_font_size: 14,
@@ -132,7 +134,7 @@ export function parseMailBehaviorPrefs(raw: string | null): MailBehaviorPrefs {
   }
   if (!isRecord(parsed)) return DEFAULT_PREFS;
 
-  const language = parsed.language === "ko" ? "ko" : "en";
+  const language = parsed.language === "ko" || parsed.language === "en" ? parsed.language : null;
   const fontFamily =
     parsed.email_body_font_family === "Georgia" || parsed.email_body_font_family === "Courier New"
       ? parsed.email_body_font_family
@@ -178,7 +180,7 @@ export function parseMailBehaviorPrefs(raw: string | null): MailBehaviorPrefs {
 }
 
 export function getSynchronousPrefs(): MailBehaviorPrefs {
-  return parseMailBehaviorPrefs(localStorage.getItem(BEHAVIOR_PREFS_CACHE_KEY));
+  return parseMailBehaviorPrefs(getMailItem(BEHAVIOR_PREFS_CACHE_KEY));
 }
 
 export async function loadMailBehaviorPrefs(): Promise<MailBehaviorPrefs> {
@@ -196,13 +198,30 @@ export async function loadMailBehaviorPrefs(): Promise<MailBehaviorPrefs> {
   return getSynchronousPrefs();
 }
 
+/**
+ * The mail font size styles mail panes only, never the whole Ferryx document: it is set on each
+ * `.mail-root`. A popout window is all mail and has no pane, so there it goes on the document.
+ */
+export function applyMailFontSize(px: number) {
+  if (typeof document === "undefined") return;
+  const value = `${px}px`;
+  const roots = document.querySelectorAll<HTMLElement>(".mail-root");
+  if (roots.length === 0) {
+    document.documentElement.style.setProperty(MAIL_FONT_SIZE_VAR, value);
+    return;
+  }
+  roots.forEach((root) => root.style.setProperty(MAIL_FONT_SIZE_VAR, value));
+}
+
+export const MAIL_FONT_SIZE_VAR = "--mail-base-font-size";
+
 export function useSettings(): UseSettingsReturn {
   const [prefs, setPrefs] = useState<MailBehaviorPrefs>(() => getSynchronousPrefs());
   const [sidebarCollapsed, setSidebarCollapsedState] = useState(
-    () => localStorage.getItem("maho-sidebar-collapsed") !== "false",
+    () => getMailItem(MAIL_SIDEBAR_COLLAPSED_STORAGE_KEY) !== "false",
   );
   const [density, setDensityState] = useState<'comfortable' | 'compact'>(() => {
-    const saved = localStorage.getItem("maho-density");
+    const saved = getMailItem(MAIL_DENSITY_STORAGE_KEY);
     if (saved === 'compact' || saved === 'comfortable') return saved;
     if (saved !== null) return 'comfortable'; // If present but invalid, fall back directly to comfortable
     const docDensity = document.documentElement.getAttribute('data-density');
@@ -218,7 +237,7 @@ export function useSettings(): UseSettingsReturn {
     void loadMailBehaviorPrefs().then((loaded) => {
       setPrefs(loaded);
       // Synchronize document attributes
-      document.documentElement.style.setProperty("--maho-base-font-size", `${loaded.font_size}px`);
+      applyMailFontSize(loaded.font_size);
       document.documentElement.setAttribute("data-density", density);
       document.documentElement.setAttribute("data-analytics", String(loaded.analytics_enabled));
       document.documentElement.setAttribute("data-telemetry", String(loaded.analytics_enabled));
@@ -234,7 +253,7 @@ export function useSettings(): UseSettingsReturn {
   }, [refreshPrefs]);
 
   useEffect(() => {
-    document.documentElement.style.setProperty("--maho-base-font-size", `${prefs.font_size}px`);
+    applyMailFontSize(prefs.font_size);
     document.documentElement.setAttribute("data-telemetry", String(prefs.analytics_enabled));
     document.documentElement.setAttribute("data-analytics", String(prefs.analytics_enabled));
   }, [prefs.analytics_enabled, prefs.font_size]);
@@ -324,13 +343,13 @@ export function useSettings(): UseSettingsReturn {
 
   const setSidebarCollapsed = useCallback((value: boolean) => {
     setSidebarCollapsedState(value);
-    localStorage.setItem("maho-sidebar-collapsed", String(value));
+    localStorage.setItem(MAIL_SIDEBAR_COLLAPSED_STORAGE_KEY, String(value));
   }, []);
 
   const setDensity = useCallback((value: 'comfortable' | 'compact') => {
     setDensityState(value);
     document.documentElement.setAttribute('data-density', value);
-    localStorage.setItem('maho-density', value);
+    localStorage.setItem(MAIL_DENSITY_STORAGE_KEY, value);
   }, []);
 
   return {

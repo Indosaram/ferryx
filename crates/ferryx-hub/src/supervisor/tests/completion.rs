@@ -34,8 +34,9 @@ use crate::supervisor::answers::{
     PromptSource, WorkerPrompt,
 };
 use crate::supervisor::completion::{
-    CompletionDriver, CompletionHandler, Verification, GRANT_EXCEEDED, JUDGE_UNAVAILABLE,
-    PANE_NOT_IDLE, REMOTE_CHECK_UNAVAILABLE, RETRY_NOT_DUE, REVISION_CONFLICT, SETTLE_REFUSED,
+    CompletionDriver, CompletionHandler, RunEvidence, Verification, GRANT_EXCEEDED,
+    JUDGE_UNAVAILABLE, OWNER_CONFIRMS, PANE_NOT_IDLE, REMOTE_CHECK_UNAVAILABLE,
+    REPORT_INCOMPLETE, RETRY_NOT_DUE, REVISION_CONFLICT, SETTLE_PENDING, SETTLE_REFUSED,
     VERIFIED, VERIFIER_FAILED, VERIFIER_NOT_RUNNABLE, WORKER_BLOCKED,
 };
 use crate::supervisor::delivery::check_before_typing;
@@ -67,7 +68,7 @@ pub(super) const CONVERGED: &str =
 /// The worker's own claim and a check Ferryx never ran.
 const FABRICATED: &str =
     r#"{"requirements":[{"req_id":"r1","met":true,"evidence_refs":["claim:latest","sig:7"]}]}"#;
-/// Only worker-controlled screen text and the observer state: attested prefixes, no check.
+/// Only worker-controlled screen text (never evidence) and the observer state: no check.
 const SCREEN_ONLY: &str = r#"{"requirements":[{"req_id":"r1","met":true,"evidence_refs":["observer:state","screen:r1"]}]}"#;
 
 /// Answers judge turns from a script, recording every prompt. When `gate` is set, the first
@@ -360,8 +361,99 @@ pub(super) fn sends_text(control: &RecordingControl) -> Vec<String> {
         .collect()
 }
 
-/// The hub observer's idle reading of `pane` that ends its live run.
+/// The five-part final report every worker run ends with.
+pub(super) const REPORT_ROWS: [&str; 5] = [
+    "Result: result.txt contains READY",
+    "Changes: result.txt",
+    "Checks run: sh verify.sh (exit 0)",
+    "Checks not run: none",
+    "Handoff: nothing open",
+];
+
+
+/// Closes every open done claim as its objection window would: the settlement re-checks each
+/// claimed lane live, one window after now. Returns the settlements, in lane order.
+pub(super) async fn close_claims(pool: &SqlitePool) -> Vec<crate::lanes::settle::Settlement> {
+    let lanes: Vec<(String, String)> = sqlx::query_as(
+        "SELECT key, cwd FROM lanes WHERE status = 'done_claimed' ORDER BY key",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let after = Utc::now()
+        + chrono::Duration::seconds(crate::lanes::settle::OBJECTION_WINDOW_SECS + 1);
+    let mut settled = Vec::new();
+    for (key, cwd) in lanes {
+        settled.push(
+            crate::lanes::settle::settle_claim(
+                pool,
+                crate::lanes::settle::SettleTarget { key: &key, cwd: &cwd },
+                after,
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    settled
+}
+
+/// The newest instruction queued for `goal`.
+pub(super) async fn latest_instruction(pool: &SqlitePool, goal: &str) -> String {
+    sqlx::query_scalar(
+        "SELECT instruction FROM supervisor_dispatches WHERE goal_id = ? ORDER BY id DESC LIMIT 1",
+    )
+    .bind(goal)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// The worker on `pane` files its typed final report (a `lane_report` of kind `finished` with
+/// [`REPORT_ROWS`]) for every open lane bound to it, then the hub observer's idle reading ends
+/// its live run.
 pub(super) async fn settle(pool: &SqlitePool, pane: &str, sequence: u64) {
+    worker_reports(pool, HOST, pane, &REPORT_ROWS.join("\n")).await;
+    settle_quietly(pool, pane, sequence).await;
+}
+
+/// The worker on `host`/`pane` files `text` as its typed final report for every open lane whose
+/// goal is bound to it.
+pub(super) async fn worker_reports(pool: &SqlitePool, host: &str, pane: &str, text: &str) {
+    let lanes: Vec<String> = sqlx::query_scalar(
+        "SELECT g.lane_key FROM supervisor_execution_bindings b
+           JOIN supervisor_goals g ON g.goal_id = b.goal_id
+           JOIN lanes l ON l.key = g.lane_key
+          WHERE b.host_id = ? AND b.provider_session_id = ?
+            AND l.status NOT IN ('verified_done','closed','failed')",
+    )
+    .bind(host)
+    .bind(pane)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let reporter = crate::lanes::evidence::Reporter { host_id: host.into(), session_id: pane.into() };
+    for lane in lanes {
+        let input = crate::lanes::evidence::ReportInput {
+            lane_key: &lane,
+            kind: crate::lanes::evidence::ReportKind::Finished,
+            text,
+            files: &[],
+            receipts: &[],
+        };
+        crate::lanes::evidence::report(
+            pool,
+            &reporter,
+            &crate::lanes::evidence::GitRemote,
+            &input,
+            chrono::Utc::now().timestamp_millis(),
+        )
+        .await
+        .unwrap();
+    }
+}
+
+/// The hub observer's idle reading of `pane` that ends its live run, with no report filed.
+pub(super) async fn settle_quietly(pool: &SqlitePool, pane: &str, sequence: u64) {
     let settled = record_pty_settle(pool, HOST, pane, EPOCH, sequence)
         .await
         .unwrap();
@@ -573,6 +665,7 @@ async fn a_verifier_missing_from_the_admitted_revision_waits_for_the_owner() {
     let unpinned = crate::goals::evidence::unpinned_verifiers(
         &pool,
         &lane,
+        None,
         &[crate::goals::contract::Requirement {
             verifier: "verify.sh exits 0".into(),
             ..contract_of(&pool, &lane)
@@ -597,6 +690,7 @@ async fn a_verifier_missing_from_the_admitted_revision_waits_for_the_owner() {
     let unpinned = crate::goals::evidence::unpinned_verifiers(
         &pool,
         &lane,
+        None,
         &contract_of(&pool, &lane)
             .await
             .unwrap()
@@ -950,6 +1044,13 @@ async fn a_goal_the_verifier_completes_is_reported_once() {
         .tick(epoch())
         .await
         .unwrap();
+    // Graded converged: a done claim waits out its window; nothing is completed or reported.
+    let (state, detail) = goal_state(&pool, &goal).await;
+    assert_eq!(state, RunState::Verifying, "{detail}");
+    assert!(detail.starts_with(SETTLE_PENDING), "{detail}");
+    assert_eq!(reports_of(&pool, &goal).await, Vec::<String>::new());
+    let settled = close_claims(&pool).await;
+    assert!(settled.iter().all(|settlement| settlement.passed()), "{settled:?}");
     let (state, detail) = goal_state(&pool, &goal).await;
     assert_eq!(state, RunState::Completed, "{detail}");
 
@@ -978,12 +1079,25 @@ async fn an_uncommitted_edit_in_an_ordinary_goals_worktree_is_still_refused() {
         .tick(epoch())
         .await
         .unwrap();
-    let (state, detail) = goal_state(&pool, &goal).await;
-    assert_eq!(state, RunState::AwaitingOwner, "{detail}");
+    assert_eq!(goal_state(&pool, &goal).await.0, RunState::Verifying);
+    let settled = close_claims(&pool).await;
     assert!(
-        detail.starts_with(SETTLE_REFUSED) && detail.contains("uncommitted"),
-        "{detail}"
+        matches!(settled.as_slice(), [crate::lanes::settle::Settlement::Objected { reasons }]
+            if reasons.iter().any(|reason| reason.contains("uncommitted"))),
+        "{settled:?}"
     );
+    // The refused claim goes back to the worker with the reason, not to the owner.
+    let (state, detail) = goal_state(&pool, &goal).await;
+    assert_eq!(state, RunState::Ready, "{detail}");
+    assert!(detail.starts_with(SETTLE_REFUSED), "{detail}");
+    assert!(latest_instruction(&pool, &goal).await.contains("uncommitted"));
+    let posted: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM supervisor_app_transcript WHERE text LIKE 'SETTLE_REFUSED%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(posted, 1, "the refusal is posted to the goal's conversation once");
 }
 
 /// A verify-time hold that commits inside the verifier's transaction is reported once too: the
@@ -1062,7 +1176,8 @@ async fn a_run_that_outlived_a_pause_is_still_graded() {
     .unwrap();
     let driver = CompletionDriver::new(pool.clone(), judge(&pool, model.clone()), control, HOST);
     let graded = driver.verify(&goal).await.unwrap();
-    assert!(matches!(graded, Verification::Completed(_)), "{graded:?}");
+    assert!(matches!(graded, Verification::Claimed { .. }), "{graded:?}");
+    close_claims(&pool).await;
     let (state, detail) = goal_state(&pool, &goal).await;
     assert_eq!(state, RunState::Completed, "{detail}");
     assert_eq!(model.prompts().len(), 2, "graded, not redone");
@@ -1127,12 +1242,15 @@ async fn an_approved_verify_time_hold_grades_the_settled_run() {
         HOST,
     );
     let graded = driver.verify(&goal).await.unwrap();
-    let Verification::Completed(record) = &graded else {
-        panic!("the settled run was not graded: {graded:?}");
-    };
+    assert!(matches!(graded, Verification::Claimed { .. }), "the settled run was not graded: {graded:?}");
+    close_claims(&pool).await;
+    let (state, detail) = goal_state(&pool, &goal).await;
+    assert_eq!(state, RunState::Completed, "{detail}");
+    let record: RunEvidence =
+        serde_json::from_str(detail.strip_prefix(VERIFIED).unwrap().trim_start_matches(": "))
+            .unwrap();
     assert_eq!(record.goal_revision, held.revision);
     assert_eq!(record.request_id, sends(&control)[0]);
-    assert_eq!(goal_state(&pool, &goal).await.0, RunState::Completed);
     assert_eq!(model.prompts().len(), 2, "graded, not redone");
     assert_eq!(sends(&control).len(), 1, "no new run");
     assert_eq!(turns_used(&pool, &lane).await, 0);
@@ -1417,14 +1535,97 @@ async fn a_remote_run_is_never_checked_against_the_local_checkout() {
     )
     .await
     .unwrap();
+    // With no paired-host transport nothing passes: git is unknown and each check fails with
+    // the transport's typed refusal.
     assert!(
         bundle
             .items
             .iter()
-            .all(|item| !item.reference.starts_with("git:") && !item.reference.starts_with("sig:")),
+            .filter(|item| item.reference.starts_with("git:") || item.reference.starts_with("sig:"))
+            .all(|item| item.passed != Some(true)),
         "{:?}",
         bundle.refs()
     );
+    assert!(bundle.refs().contains(&"git:unknown".to_owned()), "{:?}", bundle.refs());
+    assert!(
+        bundle
+            .items
+            .iter()
+            .any(|item| item.reference == "sig:req:r1"
+                && item.passed == Some(false)
+                && item.detail.contains(crate::agent_control::PAIRED_HOST_CAPABILITY_UNAVAILABLE)),
+        "{:?}",
+        bundle.items
+    );
+}
+
+/// A run on a paired host is checked on that host: its git state and the requirement's
+/// verifier, unchanged from the admitted revision there, run through the paired transport,
+/// and the run is graded on those results.
+#[tokio::test]
+async fn a_paired_host_run_is_checked_on_its_host_and_graded() {
+    use crate::paired_lane::{fake::FakeHost, scoped};
+    const TREE: &str = "/srv/ferryx/.ferryx-worktrees/ws/lane-1";
+    let pool = owner_pool().await;
+    let (goal, lane) = admit(&pool, "m-1", None).await;
+    let control = idle_control();
+    dispatcher(&pool, control.clone(), PANE).drain().await;
+    sqlx::query("UPDATE lanes SET cwd = ? WHERE key = ?")
+        .bind(TREE)
+        .bind(&lane)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO lane_owned_worktrees(lane_key, path, state, repo, branch, start_commit, origin_cwd, host_id)
+         VALUES (?, ?, 'registered', '/srv/ferryx', 'ferryx/ws/lane-1', 'abc123', '/srv/ferryx', ?)",
+    )
+    .bind(&lane)
+    .bind(TREE)
+    .bind(HOST)
+    .execute(&pool)
+    .await
+    .unwrap();
+    settle(&pool, PANE, 1_000).await;
+    let running = goal_of(&pool, &goal).await.unwrap().unwrap();
+    transition_goal(&pool, &goal, running.revision, RunState::Running, RunState::Verifying, None)
+        .await
+        .unwrap();
+    let host = Arc::new(FakeHost::default());
+    host.answer("git status --porcelain --untracked-files=no", 0, "");
+    host.answer("git rev-parse --verify -q HEAD", 0, "def456\n");
+    host.answer("git rev-list --count HEAD --not --remotes", 0, "0\n");
+    host.answer("git --no-replace-objects cat-file -e abc123:./verify.sh", 0, "");
+    host.answer(
+        "git --no-replace-objects diff --quiet --no-ext-diff --no-textconv abc123 -- verify.sh",
+        0,
+        "",
+    );
+    host.answer("sh verify.sh", 0, "READY");
+    let model = ScriptedModel::new(&[ASSESS_COMPLETE, CONVERGED]);
+    // This driver is on another machine than the binding's host.
+    let driver = CompletionDriver::new(pool.clone(), judge(&pool, model.clone()), control, "hub-other");
+    let graded = scoped(host.clone(), driver.verify(&goal)).await.unwrap();
+    assert!(matches!(graded, Verification::Claimed { .. }), "{graded:?}");
+    assert_eq!(model.prompts().len(), 2, "graded on the host's checks");
+    let calls = host.calls();
+    assert!(calls.contains(&format!("run {HOST} {TREE} sh verify.sh 120s")), "{calls:?}");
+    assert!(calls.iter().all(|call| call.contains(TREE)), "nothing ran outside the worktree: {calls:?}");
+
+    // A verifier the worker changed on the host is not run as it was left.
+    host.answer(
+        "git --no-replace-objects diff --quiet --no-ext-diff --no-textconv abc123 -- verify.sh",
+        1,
+        "",
+    );
+    let requirements = contract_of(&pool, &lane).await.unwrap().unwrap().requirements;
+    let unpinned = scoped(
+        host,
+        crate::goals::evidence::unpinned_verifiers(&pool, &lane, Some(HOST), &requirements),
+    )
+    .await
+    .unwrap();
+    assert!(unpinned[0].starts_with(VERIFIER_UNPINNED), "{unpinned:?}");
 }
 
 /// A settle whose pane is not idle when it is about to be graded (a quiet-timer idle) is not
@@ -1474,7 +1675,22 @@ pub(super) fn show_screen(control: &RecordingControl, text: &str) {
     });
 }
 
-/// A worker that ends its run with a `BLOCKED:` line asked the owner a question: the run is not
+/// The worker's typed `lane_ask` during its run, as its own bound session.
+pub(super) async fn worker_asks(pool: &SqlitePool, lane: &str, question: &str) {
+    let reporter = crate::lanes::evidence::Reporter { host_id: HOST.into(), session_id: PANE.into() };
+    crate::lanes::ask::ask(
+        pool,
+        &reporter,
+        &crate::lanes::evidence::GitRemote,
+        lane,
+        question,
+        chrono::Utc::now().timestamp_millis() + 1,
+    )
+    .await
+    .unwrap();
+}
+
+/// A worker that asked the owner a question through the typed `lane_ask`: the run is not
 /// graded (the judge is never asked), the goal waits for the owner with the question, and the
 /// question reaches the goal's origin in one report. A retried wake and a repeated settle hook
 /// for the same revision post nothing more.
@@ -1485,11 +1701,8 @@ async fn a_blocked_worker_waits_for_the_owner_and_is_reported_once() {
     let control = idle_control();
     dispatcher(&pool, control.clone(), PANE).drain().await;
     let _repo = use_clean_repo(&pool, &lane, "READY").await;
-    show_screen(
-        &control,
-        "$ sh verify.sh\nverify.sh: needs a staging token\n\n⏺ BLOCKED: Which staging token should the verifier use?\n\n",
-    );
-    settle(&pool, PANE, 1_000).await;
+    worker_asks(&pool, &lane, "Which staging token should the verifier use?").await;
+    settle_quietly(&pool, PANE, 1_000).await;
 
     let model = ScriptedModel::new(&[ASSESS_COMPLETE, CONVERGED]);
     let scheduler = completion_scheduler(&pool, model.clone(), control.clone());
@@ -1625,16 +1838,17 @@ async fn settle_with_screen(screen: &str) -> (SqlitePool, String, RunState, Stri
         .tick(epoch())
         .await
         .unwrap();
+    close_claims(&pool).await;
     drop(repo);
     let (state, detail) = goal_state(&pool, &goal).await;
     let prompts = model.prompts().len();
     (pool, goal, state, detail, prompts)
 }
 
-/// Each real agent screen with a `BLOCKED:` reply above its chrome holds the goal for the owner
-/// with the question and reports it once; the run is never graded.
+/// Screen text is never evidence and never asks: a `BLOCKED:` reply above each real agent
+/// screen's chrome holds nothing. The run is graded and completes like any other.
 #[tokio::test]
-async fn a_blocked_reply_above_each_agents_screen_chrome_waits_for_the_owner() {
+async fn a_blocked_line_on_each_agents_screen_never_holds_the_goal() {
     let question = "Which staging token should the verifier use?";
     for (name, screen, anchor, prefix, _) in AGENT_SCREENS {
         let screen = insert_after(
@@ -1642,15 +1856,36 @@ async fn a_blocked_reply_above_each_agents_screen_chrome_waits_for_the_owner() {
             anchor,
             &[String::new(), format!("{prefix}BLOCKED: {question}")],
         );
-        let (pool, goal, state, detail, prompts) = settle_with_screen(&screen).await;
-        assert_eq!(state, RunState::AwaitingOwner, "{name}: {detail}");
-        assert_eq!(detail, format!("{WORKER_BLOCKED}: {question}"), "{name}");
-        assert_eq!(prompts, 0, "{name}: a blocked run is never graded");
-        let reports = reports_of(&pool, &goal).await;
-        assert_eq!(reports.len(), 1, "{name}: {reports:?}");
-        assert!(reports[0].starts_with("needs owner: Write result.txt\n"), "{name}: {reports:?}");
-        assert!(reports[0].contains(question), "{name}: {reports:?}");
+        let (_, _, state, detail, prompts) = settle_with_screen(&screen).await;
+        assert_eq!(state, RunState::Completed, "{name}: {detail}");
+        assert!(!detail.starts_with(WORKER_BLOCKED), "{name}: {detail}");
+        assert_eq!(prompts, 2, "{name}: graded");
     }
+}
+
+/// A question the worker asked during an earlier run is not this run's question.
+#[tokio::test]
+async fn an_ask_from_before_the_run_does_not_hold_it() {
+    let pool = owner_pool().await;
+    let (goal, lane) = admit(&pool, "m-1", None).await;
+    let control = idle_control();
+    dispatcher(&pool, control.clone(), PANE).drain().await;
+    let _repo = use_clean_repo(&pool, &lane, "READY").await;
+    let reporter = crate::lanes::evidence::Reporter { host_id: HOST.into(), session_id: PANE.into() };
+    crate::lanes::ask::ask(&pool, &reporter, &crate::lanes::evidence::GitRemote, &lane, "An old question?", 1)
+        .await
+        .unwrap();
+    settle(&pool, PANE, 1_000).await;
+    let model = ScriptedModel::new(&[ASSESS_COMPLETE, CONVERGED]);
+    completion_scheduler(&pool, model.clone(), control).tick(epoch()).await.unwrap();
+    // The old question does not hold the grading: it converges on a done claim.
+    let (state, detail) = goal_state(&pool, &goal).await;
+    assert_eq!(state, RunState::Verifying, "{detail}");
+    assert!(detail.starts_with(SETTLE_PENDING), "{detail}");
+    let settled = close_claims(&pool).await;
+    assert!(settled.iter().all(|settlement| settlement.passed()), "{settled:?}");
+    let (state, detail) = goal_state(&pool, &goal).await;
+    assert_eq!(state, RunState::Completed, "{detail}");
 }
 
 /// On the same chrome, a mention (`NOT BLOCKED: fine`), a template answer (`BLOCKED: none`, a bare
@@ -1687,10 +1922,7 @@ async fn a_mention_or_the_echoed_contract_on_agent_chrome_is_graded_normally() {
     let bare = insert_after(
         claude_done,
         "It doesn't affect this ls command.",
-        &[
-            String::new(),
-            "BLOCKED:` followed by the question, then stop. After you finish, stay idle: do not poll or start other work.".to_owned(),
-        ],
+        &["BLOCKED:` followed by the question, then stop. After you finish, stay idle: do not poll or start other work.".to_owned()],
     );
     screens.push(("claude/done + contract row above the chrome".into(), bare));
     for (name, screen) in screens {
@@ -1847,6 +2079,7 @@ async fn independent_goals_complete_independently_with_attached_evidence() {
     let model = ScriptedModel::new(&[ASSESS_COMPLETE, CONVERGED]);
     let scheduler = completion_scheduler(&pool, model, control.clone());
     scheduler.tick(epoch()).await.unwrap();
+    close_claims(&pool).await;
 
     let (state, detail) = goal_state(&pool, &first).await;
     assert_eq!(state, RunState::Completed, "{detail}");
@@ -2278,6 +2511,7 @@ async fn assert_settling_turn_outcome(completed: bool) {
         .tick(epoch() + chrono::Duration::seconds(1))
         .await
         .unwrap();
+    close_claims(&pool).await;
     let expected = if completed { "helped" } else { "hurt" };
     assert_eq!(
         goal_state(&pool, &goal).await.0,
@@ -2377,12 +2611,16 @@ async fn a_converged_goal_with_a_failing_check_is_not_verified_done() {
         .expect("the tick finishes")
         .expect("the tick does not fail")
         .unwrap();
+    // The grading converged on the check it saw pass: a claim, not a completion.
+    assert_eq!(goal_state(&pool, &goal).await.0, RunState::Verifying);
+    close_claims(&pool).await;
     let (state, detail) = goal_state(&pool, &goal).await;
-    assert_eq!(state, RunState::AwaitingOwner, "{detail}");
+    assert_eq!(state, RunState::Ready, "{detail}");
     assert!(detail.starts_with(SETTLE_REFUSED), "{detail}");
+    let instruction = latest_instruction(&pool, &goal).await;
     assert!(
-        detail.contains("done signal failed now"),
-        "the failing live check is named: {detail}"
+        instruction.contains("done signal failed now"),
+        "the failing live check is named to the worker: {instruction}"
     );
     let status: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key = ?")
         .bind(&lane)
@@ -2395,4 +2633,211 @@ async fn a_converged_goal_with_a_failing_check_is_not_verified_done() {
 #[tokio::test]
 async fn turn_limit_hurts_latest_settled_turn_without_double_counting_rollup() {
     assert_settling_turn_outcome(false).await;
+}
+
+
+/// A worker that commits after its grading converged has unsent work when the window closes:
+/// the unpushed commit refuses the close and the goal goes back to its worker.
+#[tokio::test]
+async fn an_unpushed_commit_after_the_claim_blocks_the_close() {
+    let pool = owner_pool().await;
+    let (goal, lane) = admit(&pool, "m-1", None).await;
+    let control = idle_control();
+    dispatcher(&pool, control.clone(), PANE).drain().await;
+    let repo = use_clean_repo(&pool, &lane, "READY").await;
+    settle(&pool, PANE, 1_000).await;
+    let model = ScriptedModel::new(&[ASSESS_COMPLETE, CONVERGED]);
+    completion_scheduler(&pool, model, control)
+        .tick(epoch())
+        .await
+        .unwrap();
+    assert_eq!(goal_state(&pool, &goal).await.0, RunState::Verifying);
+    std::fs::write(repo.0.join("later.txt"), "work").unwrap();
+    git(&repo.0, &["add", "later.txt"]);
+    git(&repo.0, &["commit", "-q", "-m", "unpushed"]);
+
+    let settled = close_claims(&pool).await;
+    assert!(
+        matches!(settled.as_slice(), [crate::lanes::settle::Settlement::Objected { reasons }] if !reasons.is_empty()),
+        "{settled:?}"
+    );
+    let (state, detail) = goal_state(&pool, &goal).await;
+    assert_eq!(state, RunState::Ready, "{detail}");
+    assert!(detail.starts_with(SETTLE_REFUSED), "{detail}");
+    let status: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key = ?")
+        .bind(&lane)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_ne!(status, "verified_done");
+}
+
+/// A crash after a settled claim committed the goal's completion and the close intent, but
+/// before the lane's session and worktree were closed, resumes that close at the next start
+/// without re-running any check.
+#[tokio::test]
+async fn a_crash_after_the_claim_completes_resumes_the_recorded_close() {
+    let pool = owner_pool().await;
+    let (goal, lane) = admit(&pool, "m-1", None).await;
+    let control = idle_control();
+    dispatcher(&pool, control.clone(), PANE).drain().await;
+    let repo = use_clean_repo(&pool, &lane, "READY").await;
+    settle(&pool, PANE, 1_000).await;
+    let model = ScriptedModel::new(&[ASSESS_COMPLETE, CONVERGED]);
+    completion_scheduler(&pool, model, control)
+        .tick(epoch())
+        .await
+        .unwrap();
+
+    // The settlement's commit, then the crash: nothing after it ran.
+    let closed = crate::supervisor::settlement::complete_claim(&pool, &lane, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(closed, crate::supervisor::settlement::ClaimClose::Completed);
+    assert_eq!(goal_state(&pool, &goal).await.0, RunState::Completed);
+    let intent: Option<String> = sqlx::query_scalar("SELECT close_intent_json FROM lanes WHERE key = ?")
+        .bind(&lane)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(intent.is_some(), "the close intent committed with the goal");
+    // A check that would fail now: the resume must not re-run it.
+    std::fs::write(repo.0.join("result.txt"), "BROKEN").unwrap();
+
+    let resumed = crate::lanes::settle_driver::resume_recorded_close_intents(&pool, None)
+        .await
+        .unwrap();
+    assert_eq!(resumed, 1, "the interrupted close is finished from its intent");
+    // Finished, not re-decided: the check that fails now objected to nothing.
+    let status: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key = ?")
+        .bind(&lane)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "verified_done");
+    let objections: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM lane_events WHERE lane_key = ? AND kind = 'settlement_objection'",
+    )
+    .bind(&lane)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(objections, 0);
+    assert_eq!(goal_state(&pool, &goal).await.0, RunState::Completed);
+}
+
+/// A run told to end with the five-part report whose typed `finished` report lacks parts is sent
+/// back for them before any model grades it. The screen is never read for the report: a full
+/// report written only on the screen does not count.
+#[tokio::test]
+async fn a_run_without_the_final_report_is_sent_back_for_it() {
+    let pool = owner_pool().await;
+    let (goal, lane) = admit(&pool, "m-1", None).await;
+    let control = idle_control();
+    show_screen(&control, &format!("$ sh verify.sh\nall checks passed, READY\n{}", REPORT_ROWS.join("\n")));
+    dispatcher(&pool, control.clone(), PANE).drain().await;
+    let _repo = use_clean_repo(&pool, &lane, "READY").await;
+    worker_reports(&pool, HOST, PANE, "Result: done\nChecks run: sh verify.sh (exit 0)").await;
+    settle_quietly(&pool, PANE, 1_000).await;
+    let model = ScriptedModel::new(&[]);
+    completion_scheduler(&pool, model.clone(), control)
+        .tick(epoch())
+        .await
+        .unwrap();
+
+    let (state, detail) = goal_state(&pool, &goal).await;
+    assert!(detail.starts_with(REPORT_INCOMPLETE), "{state:?}: {detail}");
+    assert_eq!(model.prompts().len(), 0, "no model grades a run without its report");
+    let instruction = latest_instruction(&pool, &goal).await;
+    assert!(
+        instruction.contains("missing Changes, Checks not run, Handoff"),
+        "the missing parts are named: {instruction}"
+    );
+    assert!(instruction.contains("lane_report"), "{instruction}");
+}
+
+/// A run whose worker filed no typed final report misses all five parts, whatever its screen says.
+#[tokio::test]
+async fn a_run_with_the_report_only_on_screen_is_sent_back_for_it() {
+    let pool = owner_pool().await;
+    let (goal, lane) = admit(&pool, "m-1", None).await;
+    let control = idle_control();
+    show_screen(&control, &REPORT_ROWS.join("\n"));
+    dispatcher(&pool, control.clone(), PANE).drain().await;
+    let _repo = use_clean_repo(&pool, &lane, "READY").await;
+    settle_quietly(&pool, PANE, 1_000).await;
+    let model = ScriptedModel::new(&[]);
+    completion_scheduler(&pool, model.clone(), control)
+        .tick(epoch())
+        .await
+        .unwrap();
+
+    let (state, detail) = goal_state(&pool, &goal).await;
+    assert!(detail.starts_with(REPORT_INCOMPLETE), "{state:?}: {detail}");
+    assert_eq!(model.prompts().len(), 0);
+    assert!(
+        latest_instruction(&pool, &goal)
+            .await
+            .contains("missing Result, Changes, Checks run, Checks not run, Handoff"),
+    );
+}
+
+/// A typed final report needs all five labelled parts, each starting its own line.
+#[test]
+fn a_typed_final_report_needs_all_five_labelled_parts() {
+    use crate::supervisor::completion::report_gaps;
+    let full = "Result: the build passes\n- **Changes:** src/lib.rs\n  Checks run: cargo test (ok)\n  Checks not run: none\n  Handoff: nothing open";
+    assert!(report_gaps(full).is_empty(), "{:?}", report_gaps(full));
+    let partial = "Result: done\nChecks run: cargo test\nthe Changes: are inline";
+    assert_eq!(report_gaps(partial), vec!["Changes", "Checks not run", "Handoff"]);
+    assert_eq!(report_gaps("").len(), 5);
+}
+
+/// A requirement whose only check is the owner's confirmation is never graded by a model nor
+/// claimed: the goal waits for the owner with the question.
+#[tokio::test]
+async fn an_owner_confirms_requirement_waits_for_the_owner() {
+    let pool = owner_pool().await;
+    let question = crate::supervisor::app_work::owner_confirmation("the README reads well");
+    let work = SubmitWork {
+        project_id: None,
+        host_id: None,
+        kind: None,
+        title: "Polish the README".into(),
+        instruction: "Polish the README.".into(),
+        requirements: vec![crate::supervisor::app_work::requirement_spec(
+            0,
+            "the README reads well",
+            &question,
+        )],
+        cwd: None,
+        operations: OperationClass::BASELINE.to_vec(),
+        turn_limit: None,
+    };
+    let goal = match submit_work(&pool, &actor("m-1"), &work).await.unwrap() {
+        SubmitOutcome::Admitted(admitted) => admitted.receipt.goal_id,
+        other => panic!("expected an admitted goal, got {other:?}"),
+    };
+    let lane = goal_of(&pool, &goal).await.unwrap().unwrap().lane_key;
+    let control = idle_control();
+    dispatcher(&pool, control.clone(), PANE).drain().await;
+    let _repo = use_clean_repo(&pool, &lane, "READY").await;
+    settle(&pool, PANE, 1_000).await;
+    let model = ScriptedModel::new(&[]);
+    completion_scheduler(&pool, model.clone(), control)
+        .tick(epoch())
+        .await
+        .unwrap();
+
+    let (state, detail) = goal_state(&pool, &goal).await;
+    assert_eq!(state, RunState::AwaitingOwner, "{detail}");
+    assert!(detail.starts_with(OWNER_CONFIRMS), "{detail}");
+    assert!(detail.contains("Is this done: the README reads well?"), "{detail}");
+    assert_eq!(model.prompts().len(), 0);
+    let claimed: Option<String> = sqlx::query_scalar("SELECT goal_claim_json FROM lanes WHERE key = ?")
+        .bind(&lane)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(claimed, None, "nothing is claimed for the owner's own check");
 }

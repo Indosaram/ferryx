@@ -765,3 +765,44 @@ fn compat_old_and_new_host_view_wire_shapes_parse_both_ways() {
         crate::ipc::paired_host::PAIRED_HOST_INVENTORY_CHANGED_EVENT
     );
 }
+
+/// Verifier (todo 12): a burst of wakes and direct-route flaps costs at most one pass per
+/// WAKE_PROBE_GAP, and once the burst stops the loop goes quiet instead of feeding itself.
+#[tokio::test]
+async fn verify12_wake_storm_is_coalesced_and_quiesces() {
+    use super::super::direct_route::DirectGuard;
+    let mut f = fixture().await;
+    f.serve(&[]);
+    let cadence = ProbeCadence { watched: NEVER, idle: NEVER };
+    let (wake, routes, alive, probe_loop) = spawn_loop(&f, cadence, false);
+    let started = tokio::time::Instant::now();
+    let mut flap = 0usize;
+    while started.elapsed() < Duration::from_millis(2500) {
+        wake.notify_one();
+        if flap % 5 == 0 {
+            // A fresh host each time: begin_attempt is refused while a host sits in backoff.
+            let host = format!("storm-{flap}");
+            let epoch = routes.begin_attempt(&host, std::time::Instant::now()).unwrap();
+            assert!(routes.publish(&host, epoch, "http://127.0.0.1:9".into(), DirectGuard::default()));
+            routes.mark_disconnected(&host, epoch, std::time::Instant::now());
+        }
+        flap += 1;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Let the trailing coalesced pass (the permit left by the last wake) land.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let after_storm = f.hits.load(Ordering::SeqCst);
+    let elapsed = started.elapsed();
+    assert!(after_storm >= 2, "wakes during a storm still probe: {after_storm}");
+    let bound = (elapsed.as_millis() / WAKE_PROBE_GAP.as_millis()) as usize + 1;
+    assert!(
+        after_storm <= bound,
+        "{after_storm} passes in {elapsed:?} exceed one per {WAKE_PROBE_GAP:?} ({flap} wakes)"
+    );
+    // No self-feedback: a probe pass alone must not wake the loop again.
+    while f.events.try_recv().is_ok() {}
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(f.hits.load(Ordering::SeqCst), after_storm, "the loop probes with nobody waking it");
+    stop_loop(&wake, &alive, probe_loop).await;
+    f.finish().await;
+}

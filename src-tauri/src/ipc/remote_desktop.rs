@@ -41,7 +41,7 @@ pub mod wire {
     pub const BRIDGE_TCP: u8 = 0x01;
     pub const BRIDGE_UDP: u8 = 0x02;
     pub const MAX_TCP_CHUNK: usize = 60_000;
-    pub const MAX_CLIPBOARD_BYTES: usize = 1_048_576;
+    pub const MAX_CLIPBOARD_BYTES: usize = ferryx_rd_proto::MAX_CLIPBOARD_TEXT_BYTES;
 
     pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
     pub const AUDIO_CHANNELS: u16 = 2;
@@ -147,6 +147,8 @@ pub mod wire {
         CmdTab,
         Meta,
         CmdW,
+        CmdT,
+        CmdN,
         CtrlW,
         AltF4,
         Escape,
@@ -186,6 +188,8 @@ pub mod wire {
             RdSpecialKeyAction::CmdTab => chord(&["MetaLeft"], "Tab"),
             RdSpecialKeyAction::Meta => vec![key("MetaLeft", true), key("MetaLeft", false)],
             RdSpecialKeyAction::CmdW => chord(&["MetaLeft"], "KeyW"),
+            RdSpecialKeyAction::CmdT => chord(&["MetaLeft"], "KeyT"),
+            RdSpecialKeyAction::CmdN => chord(&["MetaLeft"], "KeyN"),
             RdSpecialKeyAction::CtrlW => chord(&["ControlLeft"], "KeyW"),
             RdSpecialKeyAction::AltF4 => chord(&["AltLeft"], "F4"),
             RdSpecialKeyAction::Escape => vec![key("Escape", true), key("Escape", false)],
@@ -294,8 +298,36 @@ pub mod wire {
         UnicodeText { text: String },
     }
 
-    /// Maximum UTF-16 code units expanded from one `UnicodeText` event.
+    /// Maximum UTF-16 code units expanded per `UnicodeText` chunk.
     pub const MAX_UNICODE_TEXT_UNITS: usize = 64;
+    /// Maximum UTF-16 code units accepted for Unicode text in a single `cmd_rd_input` call.
+    pub const MAX_UNICODE_TEXT_TOTAL_UNITS: usize = 4096;
+
+    /// Splits `text` along valid UTF-8 character boundaries so each slice encodes to at most
+    /// `max_units` UTF-16 code units without splitting surrogate pairs. Returns empty for
+    /// empty `text` or `max_units == 0`; if `max_units == 1` and a supplementary character
+    /// opens a chunk, that character is yielded as its own slice to ensure forward progress.
+    pub fn split_unicode_text_chunks(text: &str, max_units: usize) -> Vec<&str> {
+        if text.is_empty() || max_units == 0 {
+            return Vec::new();
+        }
+        let mut chunks = Vec::new();
+        let mut start = 0;
+        let mut units = 0;
+        for (idx, ch) in text.char_indices() {
+            let ch_units = ch.len_utf16();
+            if units > 0 && units + ch_units > max_units {
+                chunks.push(&text[start..idx]);
+                start = idx;
+                units = 0;
+            }
+            units += ch_units;
+        }
+        if start < text.len() {
+            chunks.push(&text[start..]);
+        }
+        chunks
+    }
 
     /// DOM `KeyboardEvent.code` to the macOS virtual key code the protocol carries.
     pub fn dom_code_to_key(code: &str) -> Option<u16> {
@@ -571,15 +603,26 @@ pub mod wire {
             }
         }
 
-        /// Maps one renderer event into zero or more protocol events. `UnicodeText` expands to
-        /// one `UnicodeChar` event per UTF-16 code unit (capped at [`MAX_UNICODE_TEXT_UNITS`]).
+        /// Encodes a single text slice into `UnicodeChar` UTF-16 code-unit events at the
+        /// mapper's current pointer position.
+        pub fn map_unicode_chunk(&self, chunk: &str) -> Vec<InputEvent> {
+            chunk
+                .encode_utf16()
+                .map(|unit| InputEvent::unicode_char(unit, self.x, self.y))
+                .collect()
+        }
+
+        /// Maps one renderer event into zero or more protocol events. `UnicodeText` expands the
+        /// first chunk returned by [`split_unicode_text_chunks`] at [`MAX_UNICODE_TEXT_UNITS`]
+        /// so single-call callers never emit an unpaired trailing high surrogate.
         pub fn map_events(&mut self, input: &RdInputEvent) -> Vec<InputEvent> {
             match input {
-                RdInputEvent::UnicodeText { text } => text
-                    .encode_utf16()
-                    .take(MAX_UNICODE_TEXT_UNITS)
-                    .map(|unit| InputEvent::unicode_char(unit, self.x, self.y))
-                    .collect(),
+                RdInputEvent::UnicodeText { text } => {
+                    split_unicode_text_chunks(text, MAX_UNICODE_TEXT_UNITS)
+                        .first()
+                        .map(|chunk| self.map_unicode_chunk(chunk))
+                        .unwrap_or_default()
+                }
                 other => self.map(other).into_iter().collect(),
             }
         }
@@ -898,6 +941,8 @@ pub mod wire {
                 RdSpecialKeyAction::CmdTab,
                 RdSpecialKeyAction::Meta,
                 RdSpecialKeyAction::CmdW,
+                RdSpecialKeyAction::CmdT,
+                RdSpecialKeyAction::CmdN,
                 RdSpecialKeyAction::CtrlW,
                 RdSpecialKeyAction::AltF4,
                 RdSpecialKeyAction::Escape,
@@ -913,6 +958,77 @@ pub mod wire {
                     "modifiers must be clean after {action:?}"
                 );
             }
+            assert_eq!(
+                serde_json::from_str::<RdSpecialKeyAction>("\"cmdT\"").unwrap(),
+                RdSpecialKeyAction::CmdT
+            );
+            assert_eq!(
+                serde_json::from_str::<RdSpecialKeyAction>("\"cmdN\"").unwrap(),
+                RdSpecialKeyAction::CmdN
+            );
+            assert_eq!(
+                special_key_sequence(RdSpecialKeyAction::CmdT).unwrap(),
+                vec![
+                    RdInputEvent::Key { code: "MetaLeft".to_owned(), down: true },
+                    RdInputEvent::Key { code: "KeyT".to_owned(), down: true },
+                    RdInputEvent::Key { code: "KeyT".to_owned(), down: false },
+                    RdInputEvent::Key { code: "MetaLeft".to_owned(), down: false },
+                ]
+            );
+            assert_eq!(
+                special_key_sequence(RdSpecialKeyAction::CmdN).unwrap(),
+                vec![
+                    RdInputEvent::Key { code: "MetaLeft".to_owned(), down: true },
+                    RdInputEvent::Key { code: "KeyN".to_owned(), down: true },
+                    RdInputEvent::Key { code: "KeyN".to_owned(), down: false },
+                    RdInputEvent::Key { code: "MetaLeft".to_owned(), down: false },
+                ]
+            );
+        }
+
+        #[test]
+        fn split_unicode_text_chunks_preserves_char_and_surrogate_boundaries() {
+            assert!(split_unicode_text_chunks("", MAX_UNICODE_TEXT_UNITS).is_empty());
+            assert!(split_unicode_text_chunks("abc", 0).is_empty());
+            assert_eq!(split_unicode_text_chunks("🚀x", 1), vec!["🚀", "x"]);
+
+            let hangul = "한".repeat(MAX_UNICODE_TEXT_UNITS + 5);
+            let hangul_chunks = split_unicode_text_chunks(&hangul, MAX_UNICODE_TEXT_UNITS);
+            assert_eq!(hangul_chunks.len(), 2);
+            assert_eq!(hangul_chunks[0].encode_utf16().count(), MAX_UNICODE_TEXT_UNITS);
+            assert_eq!(hangul_chunks[1].encode_utf16().count(), 5);
+            assert_eq!(hangul_chunks.concat(), hangul);
+
+            let prefix = "a".repeat(MAX_UNICODE_TEXT_UNITS - 1);
+            let straddle = format!("{prefix}🚀z");
+            let chunks = split_unicode_text_chunks(&straddle, MAX_UNICODE_TEXT_UNITS);
+            assert_eq!(chunks, vec![prefix.as_str(), "🚀z"]);
+            assert!(chunks.iter().all(|c| c.encode_utf16().count() <= MAX_UNICODE_TEXT_UNITS));
+            assert_eq!(chunks.concat(), straddle);
+        }
+
+        #[test]
+        fn input_mapper_unicode_text_does_not_split_surrogate_pair_at_chunk_limit() {
+            let mut mapper = InputMapper::default();
+            let straddle = format!("{}🚀z", "a".repeat(MAX_UNICODE_TEXT_UNITS - 1));
+            let mapped = mapper.map_events(&RdInputEvent::UnicodeText { text: straddle });
+            assert_eq!(mapped.len(), MAX_UNICODE_TEXT_UNITS - 1);
+            let units: Vec<u16> = mapped.into_iter().map(|ev| ev.key_code).collect();
+            assert_eq!(String::from_utf16(&units).unwrap(), "a".repeat(MAX_UNICODE_TEXT_UNITS - 1));
+
+            let huge = "a".repeat(MAX_UNICODE_TEXT_UNITS + 20);
+            assert_eq!(
+                mapper
+                    .map_events(&RdInputEvent::UnicodeText { text: huge })
+                    .len(),
+                MAX_UNICODE_TEXT_UNITS
+            );
+        }
+
+        #[test]
+        fn max_clipboard_bytes_matches_protocol_limit() {
+            assert_eq!(MAX_CLIPBOARD_BYTES, ferryx_rd_proto::MAX_CLIPBOARD_TEXT_BYTES);
+            assert_eq!(MAX_CLIPBOARD_BYTES, 4096);
         }
     }
 }
@@ -928,7 +1044,7 @@ pub mod viewer {
     //! waits on the other except through the queue, so a slow decode never stalls receive.
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-    use std::sync::Arc;
+    use std::sync::{mpsc, Arc};
     use std::time::{Duration, Instant};
 
     use ferryx_rd_app::frame_queue::{FrameQueue, FrameQueueConfig, PlayoutMode, QueuedFrame};
@@ -1245,6 +1361,15 @@ pub mod viewer {
         }
     }
 
+    /// Pending native Secure Attention (Ctrl+Alt+Del) response waiter.
+    pub struct SasWaiter {
+        request_id: Option<u32>,
+        /// Holds a response that raced ahead of `bind_sas_request_id` so it is matched strictly
+        /// by id once bound rather than letting a late reply hijack a fresh request.
+        buffered: Option<ferryx_rd_proto::SecureAttentionResponse>,
+        tx: mpsc::Sender<ferryx_rd_proto::SecureAttentionResult>,
+    }
+
     /// State shared by the receive thread, the decode thread and the session's commands.
     #[derive(Clone)]
     pub struct ViewerShared {
@@ -1258,6 +1383,8 @@ pub mod viewer {
         pub session_handle: Arc<Mutex<Option<Arc<ClientSession>>>>,
         /// Built lazily on a std thread; clipboard calls block on OS I/O.
         pub clipboard_bridge: Arc<Mutex<Option<RdClipboardBridge>>>,
+        /// At most one in-flight Secure Attention (Ctrl+Alt+Del) request waiter.
+        pub sas_waiter: Arc<Mutex<Option<SasWaiter>>>,
         /// The viewing window's refresh rate; changes live with the monitor.
         target_fps: Arc<AtomicU32>,
         /// JPEG quality for the canvas path and the optional presentation cap. A cap of
@@ -1292,6 +1419,7 @@ pub mod viewer {
                 ))),
                 session_handle: Arc::new(Mutex::new(None)),
                 clipboard_bridge: Arc::new(Mutex::new(None)),
+                sas_waiter: Arc::new(Mutex::new(None)),
                 target_fps: Arc::new(AtomicU32::new(target_fps)),
                 jpeg_quality: Arc::new(AtomicU32::new(DEFAULT_JPEG_QUALITY)),
                 max_present_fps: Arc::new(AtomicU32::new(DEFAULT_MAX_PRESENT_FPS)),
@@ -1355,6 +1483,74 @@ pub mod viewer {
             };
             drop(previous);
             self.telemetry.lock().set_present_backend("canvas2d");
+        }
+
+        /// Registers a waiter for an outgoing Secure Attention request, rejecting
+        /// concurrent callers while one request is already pending.
+        #[allow(clippy::result_unit_err)]
+        pub fn begin_sas(
+            &self,
+        ) -> Result<mpsc::Receiver<ferryx_rd_proto::SecureAttentionResult>, ()> {
+            let mut slot = self.sas_waiter.lock();
+            if slot.is_some() {
+                return Err(());
+            }
+            let (tx, rx) = mpsc::channel();
+            *slot = Some(SasWaiter {
+                request_id: None,
+                buffered: None,
+                tx,
+            });
+            Ok(rx)
+        }
+
+        /// Binds the protocol request id returned by `request_secure_attention`.
+        /// Delivers a response buffered before binding only if its id matches `id`.
+        pub fn bind_sas_request_id(&self, id: u32) {
+            let matched = {
+                let mut slot = self.sas_waiter.lock();
+                if let Some(waiter) = slot.as_mut() {
+                    waiter.request_id = Some(id);
+                    if let Some(response) = waiter.buffered.take() {
+                        if response.request_id == id {
+                            slot.take().map(|done| (done.tx, response.result))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((tx, result)) = matched {
+                let _ = tx.send(result);
+            }
+        }
+
+        /// Delivers `response.result` when the bound waiter matches `request_id`, or buffers it
+        /// while the waiter is waiting for `bind_sas_request_id`.
+        pub fn resolve_sas(&self, response: ferryx_rd_proto::SecureAttentionResponse) {
+            let waiter = {
+                let mut slot = self.sas_waiter.lock();
+                match slot.as_mut() {
+                    Some(waiter) if waiter.request_id == Some(response.request_id) => slot.take(),
+                    Some(waiter) if waiter.request_id.is_none() => {
+                        waiter.buffered = Some(response);
+                        None
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(waiter) = waiter {
+                let _ = waiter.tx.send(response.result);
+            }
+        }
+
+        /// Clears any pending Secure Attention waiter so its receiver disconnects immediately.
+        pub fn clear_sas(&self) {
+            let _ = self.sas_waiter.lock().take();
         }
     }
 
@@ -1614,12 +1810,72 @@ pub mod viewer {
         let _ = frames.send(Response::new(wire::encode_status_message(state, reason)));
     }
 
-    /// Flags crossing from the receive thread to the decode thread and back.
+    /// Flags crossing between receive, decode and clipboard threads.
     struct PipelineSignals {
         /// Codec, size or host session changed: rebuild the decoder from the next keyframe.
         reset_decoder: AtomicBool,
         /// The frame channel is gone; the receive loop ends the session.
         viewer_closed: AtomicBool,
+        /// Initial handshake completed and the control channel is active.
+        connected: AtomicBool,
+        /// Transport reconnect is currently in flight.
+        reconnecting: AtomicBool,
+        /// Wakes `ferryx-rd-clipboard` immediately when the session shuts down.
+        clipboard_stop: (std::sync::Mutex<bool>, std::sync::Condvar),
+    }
+
+    impl PipelineSignals {
+        fn stop_clipboard(&self) {
+            let (lock, cvar) = &self.clipboard_stop;
+            let mut stopped = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            *stopped = true;
+            cvar.notify_all();
+        }
+    }
+
+    const LOCAL_CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+    /// Polls the viewer's local clipboard off `ferryx-rd-recv` so blocking OS pasteboard calls
+    /// (notably `wl-paste` / `xclip` on Linux) never stall UDP video or audio ingress.
+    fn clipboard_poll_loop(
+        session: Arc<ClientSession>,
+        shared: ViewerShared,
+        signals: Arc<PipelineSignals>,
+        stop: Arc<AtomicBool>,
+    ) {
+        let (lock, cvar) = &signals.clipboard_stop;
+        loop {
+            let stopped = {
+                let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if *guard || stop.load(Ordering::SeqCst) {
+                    true
+                } else {
+                    let (next, _) = cvar
+                        .wait_timeout(guard, LOCAL_CLIPBOARD_POLL_INTERVAL)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    *next || stop.load(Ordering::SeqCst)
+                }
+            };
+            if stopped {
+                break;
+            }
+            if !signals.connected.load(Ordering::SeqCst)
+                || signals.reconnecting.load(Ordering::SeqCst)
+                || !session.clipboard_allowed().unwrap_or(false)
+            {
+                continue;
+            }
+            let local_text = shared
+                .clipboard_bridge
+                .lock()
+                .get_or_insert_with(RdClipboardBridge::new)
+                .poll_local_text(true);
+            if let Some(text) = local_text {
+                if let Err(error) = session.send_clipboard_text(text) {
+                    tracing::debug!(%error, "remote desktop local clipboard push skipped");
+                }
+            }
+        }
     }
 
     /// Runs with the runtime's own shared state (no native surface, default refresh rate).
@@ -1646,7 +1902,20 @@ pub mod viewer {
         let signals = Arc::new(PipelineSignals {
             reset_decoder: AtomicBool::new(false),
             viewer_closed: AtomicBool::new(false),
+            connected: AtomicBool::new(false),
+            reconnecting: AtomicBool::new(false),
+            clipboard_stop: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
         });
+        let clipboard_poller = {
+            let session = Arc::clone(&session);
+            let shared = shared.clone();
+            let signals = Arc::clone(&signals);
+            let stop = Arc::clone(&stop);
+            std::thread::Builder::new()
+                .name("ferryx-rd-clipboard".to_owned())
+                .spawn(move || clipboard_poll_loop(session, shared, signals, stop))
+                .ok()
+        };
         let decode = {
             let context = DecodeContext {
                 session: Arc::clone(&session),
@@ -1681,6 +1950,13 @@ pub mod viewer {
             Err(error) => Some(format!("Remote desktop decoder could not start: {error}")),
         };
         shared.frame_queue.close();
+        signals.stop_clipboard();
+        if let Some(handle) = clipboard_poller {
+            if handle.join().is_err() {
+                tracing::warn!("remote desktop clipboard thread panicked");
+            }
+        }
+        shared.clear_sas();
         shared.session_handle.lock().take();
         let _ = session.disconnect();
         shared.audio.lock().stop();
@@ -1792,6 +2068,7 @@ pub mod viewer {
         send_stream_options(session, shared, true);
         let _ = session.send_control(ControlMessage::RequestKeyFrame);
         status(frames, "connected", None);
+        signals.connected.store(true, Ordering::SeqCst);
         runtime.emit_meta(session);
 
         let mut cursor_encoder = RdCursorEncoder::default();
@@ -1862,6 +2139,11 @@ pub mod viewer {
                         send_stream_options(session, shared, false);
                         meta_dirty = true;
                     }
+                    Ok(SessionEvent::StreamConfig(ControlMessage::SecureAttentionResponse(
+                        response,
+                    ))) => {
+                        shared.resolve_sas(response);
+                    }
                     Ok(SessionEvent::Clipboard(text)) => {
                         apply_remote_clipboard(session, shared, &text);
                         if frames
@@ -1894,7 +2176,9 @@ pub mod viewer {
             );
             if now_reconnecting != reconnecting {
                 reconnecting = now_reconnecting;
+                signals.reconnecting.store(reconnecting, Ordering::SeqCst);
                 if reconnecting {
+                    shared.clear_sas();
                     // A recovered reconnect never reaches the end record, so a loop of them
                     // would otherwise leave no viewer-side trace at all.
                     crate::daemon::logging::append_record(&viewer_event_record(
@@ -1997,6 +2281,7 @@ pub mod viewer {
                 }
             }
         }
+        shared.clear_sas();
         let _ = tcp_runtime.stop();
         ended
     }
@@ -2218,7 +2503,6 @@ pub mod viewer {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use std::sync::mpsc;
 
         #[test]
         fn viewer_event_record_is_one_parseable_line() {
@@ -2494,6 +2778,65 @@ pub mod viewer {
                 ..base
             };
             assert!(should_reset_decoder(Some(&base), &height_changed));
+        }
+
+        #[test]
+        fn sas_waiter_handles_bound_prebind_mismatch_concurrency_and_clear() {
+            let shared = ViewerShared::new("sas-test", 60, PlayoutMode::Immediate);
+
+            let rx = shared.begin_sas().expect("first waiter registers");
+            assert!(shared.begin_sas().is_err(), "concurrent waiter rejected");
+            shared.bind_sas_request_id(7);
+            shared.resolve_sas(ferryx_rd_proto::SecureAttentionResponse {
+                request_id: 99,
+                result: ferryx_rd_proto::SecureAttentionResult::Failed,
+            });
+            assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            shared.resolve_sas(ferryx_rd_proto::SecureAttentionResponse {
+                request_id: 7,
+                result: ferryx_rd_proto::SecureAttentionResult::Accepted,
+            });
+            assert_eq!(
+                rx.try_recv(),
+                Ok(ferryx_rd_proto::SecureAttentionResult::Accepted)
+            );
+
+            // Response arriving before bind_sas_request_id still resolves the pending waiter.
+            let rx = shared.begin_sas().expect("waiter registers after resolve");
+            shared.resolve_sas(ferryx_rd_proto::SecureAttentionResponse {
+                request_id: 8,
+                result: ferryx_rd_proto::SecureAttentionResult::PermissionDenied,
+            });
+            shared.bind_sas_request_id(8);
+            assert_eq!(
+                rx.try_recv(),
+                Ok(ferryx_rd_proto::SecureAttentionResult::PermissionDenied)
+            );
+
+            // Late response for an earlier request arriving before bind must not hijack the new id.
+            let rx = shared.begin_sas().expect("waiter registers for retry");
+            shared.resolve_sas(ferryx_rd_proto::SecureAttentionResponse {
+                request_id: 8,
+                result: ferryx_rd_proto::SecureAttentionResult::Failed,
+            });
+            shared.bind_sas_request_id(9);
+            assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            shared.resolve_sas(ferryx_rd_proto::SecureAttentionResponse {
+                request_id: 9,
+                result: ferryx_rd_proto::SecureAttentionResult::Accepted,
+            });
+            assert_eq!(
+                rx.try_recv(),
+                Ok(ferryx_rd_proto::SecureAttentionResult::Accepted)
+            );
+
+            let rx = shared.begin_sas().expect("waiter registers before clear");
+            shared.clear_sas();
+            assert!(matches!(
+                rx.try_recv(),
+                Err(mpsc::TryRecvError::Disconnected)
+            ));
+            assert!(shared.begin_sas().is_ok());
         }
     }
 }
@@ -3042,28 +3385,68 @@ pub mod commands {
     ) -> Result<(), IpcError> {
         let entry = find_session(&rd_session_id)
             .ok_or_else(|| rd_error(RD_NOT_FOUND, "That remote desktop session has ended"))?;
-        let mapped: Vec<InputEvent> = {
+        let slice = &events[..events.len().min(MAX_EVENTS_PER_CALL)];
+        let mut total_unicode_units: usize = 0;
+        for event in slice {
+            if let RdInputEvent::UnicodeText { text } = event {
+                total_unicode_units =
+                    total_unicode_units.saturating_add(text.encode_utf16().count());
+                if total_unicode_units > wire::MAX_UNICODE_TEXT_TOTAL_UNITS {
+                    return Err(rd_error(
+                        RD_INVALID_OPTIONS,
+                        "Text input exceeds the 4096 UTF-16 code unit limit",
+                    ));
+                }
+            }
+        }
+        let batches: Vec<Vec<InputEvent>> = {
             let mut mapper = entry.mapper.lock();
-            events
-                .iter()
-                .take(MAX_EVENTS_PER_CALL)
-                .flat_map(|event| mapper.map_events(event))
-                .collect()
+            let mut batches = Vec::new();
+            let mut pending = Vec::new();
+            for event in slice {
+                match event {
+                    RdInputEvent::UnicodeText { text } => {
+                        let chunks =
+                            wire::split_unicode_text_chunks(text, wire::MAX_UNICODE_TEXT_UNITS);
+                        if chunks.is_empty() {
+                            continue;
+                        }
+                        if !pending.is_empty() {
+                            batches.push(std::mem::take(&mut pending));
+                        }
+                        for chunk in chunks {
+                            batches.push(mapper.map_unicode_chunk(chunk));
+                        }
+                    }
+                    other => {
+                        if let Some(mapped) = mapper.map(other) {
+                            pending.push(mapped);
+                        }
+                    }
+                }
+            }
+            if !pending.is_empty() {
+                batches.push(pending);
+            }
+            batches
         };
-        if mapped.is_empty() {
+        if batches.is_empty() {
             return Ok(());
         }
         crate::ipc::run_blocking(move || {
-            entry
-                .session
-                .send_inputs(&mapped)
-                .map_err(|error| match error {
-                    ferryx_rd_app::SessionError::PermissionDenied => rd_error(
-                        RD_PERMISSION_REQUIRED,
-                        "The host does not allow input from this session",
-                    ),
-                    other => rd_error(RD_CONNECT_FAILED, other.to_string()),
-                })
+            for batch in batches {
+                entry
+                    .session
+                    .send_inputs(&batch)
+                    .map_err(|error| match error {
+                        ferryx_rd_app::SessionError::PermissionDenied => rd_error(
+                            RD_PERMISSION_REQUIRED,
+                            "The host does not allow input from this session",
+                        ),
+                        other => rd_error(RD_CONNECT_FAILED, other.to_string()),
+                    })?;
+            }
+            Ok(())
         })
         .await
     }
@@ -3231,35 +3614,46 @@ pub mod commands {
         .await
     }
 
-    #[tauri::command]
-    pub async fn cmd_rd_clipboard_send(rd_session_id: String, text: String) -> Result<(), IpcError> {
+    async fn send_clipboard_text_checked(
+        rd_session_id: String,
+        text: String,
+    ) -> Result<(), IpcError> {
         let entry = session_or_not_found(&rd_session_id)?;
-        if text.len() > ferryx_rd_proto::MAX_CLIPBOARD_TEXT_BYTES {
+        if text.len() > wire::MAX_CLIPBOARD_BYTES {
             return Err(rd_error(
                 RD_INVALID_OPTIONS,
-                "The clipboard text is too large for remote desktop",
-            ));
-        }
-        let allowed = entry
-            .session
-            .stream_state()
-            .ok()
-            .and_then(|state| state.policy)
-            .is_some_and(|policy| policy.allow_clipboard);
-        if !allowed {
-            return Err(rd_error(
-                transport::RD_PERMISSION_REQUIRED,
-                "The host does not allow clipboard sharing",
+                "Clipboard text exceeds the 4 KiB remote desktop limit",
             ));
         }
         crate::ipc::run_blocking(move || {
+            if !entry.session.clipboard_allowed().unwrap_or(false) {
+                return Err(rd_error(
+                    RD_PERMISSION_REQUIRED,
+                    "The host does not allow clipboard sharing for this session",
+                ));
+            }
             // Sends ControlMessage::ClipboardSyncUpdate (client to host).
             entry
                 .session
-                .send_clipboard_text(text)
-                .map_err(|error| rd_error(RD_CONNECT_FAILED, error.to_string()))
+                .send_clipboard_text(text.clone())
+                .map_err(|error| match error {
+                    ferryx_rd_app::SessionError::PermissionDenied => rd_error(
+                        RD_PERMISSION_REQUIRED,
+                        "The host does not allow clipboard sharing for this session",
+                    ),
+                    other => rd_error(RD_CONNECT_FAILED, other.to_string()),
+                })?;
+            if let Some(bridge) = entry.shared.clipboard_bridge.lock().as_mut() {
+                bridge.record_local_send(&text);
+            }
+            Ok(())
         })
         .await
+    }
+
+    #[tauri::command]
+    pub async fn cmd_rd_clipboard_send(rd_session_id: String, text: String) -> Result<(), IpcError> {
+        send_clipboard_text_checked(rd_session_id, text).await
     }
 
     #[tauri::command]
@@ -3271,21 +3665,61 @@ pub mod commands {
             .ok_or_else(|| rd_error(RD_NOT_FOUND, "That remote desktop session has ended"))?;
         if action == RdSpecialKeyAction::CtrlAltDel {
             return crate::ipc::run_blocking(move || {
-                entry
-                    .session
-                    .request_secure_attention()
-                    .map(|_| ())
-                    .map_err(|error| match error {
-                        ferryx_rd_app::SessionError::Unsupported => rd_error(
-                            RD_UNSUPPORTED,
-                            "The remote host does not support Secure Attention (Ctrl+Alt+Del)",
-                        ),
-                        ferryx_rd_app::SessionError::PermissionDenied => rd_error(
-                            RD_PERMISSION_REQUIRED,
-                            "The host does not allow input from this session",
-                        ),
-                        other => rd_error(RD_CONNECT_FAILED, other.to_string()),
-                    })
+                let rx = entry.shared.begin_sas().map_err(|()| {
+                    rd_error(
+                        RD_CONNECT_FAILED,
+                        "A Secure Attention (Ctrl+Alt+Del) request is already pending",
+                    )
+                })?;
+                let request_id = match entry.session.request_secure_attention() {
+                    Ok(id) => id,
+                    Err(error) => {
+                        entry.shared.clear_sas();
+                        return Err(match error {
+                            ferryx_rd_app::SessionError::Unsupported => rd_error(
+                                RD_UNSUPPORTED,
+                                "The remote host does not support Secure Attention (Ctrl+Alt+Del)",
+                            ),
+                            ferryx_rd_app::SessionError::PermissionDenied => rd_error(
+                                RD_PERMISSION_REQUIRED,
+                                "The host does not allow Secure Attention (Ctrl+Alt+Del)",
+                            ),
+                            ferryx_rd_app::SessionError::NotReady => rd_error(
+                                RD_CONNECT_FAILED,
+                                "The remote desktop session is not ready for Secure Attention (Ctrl+Alt+Del)",
+                            ),
+                            other => rd_error(RD_CONNECT_FAILED, other.to_string()),
+                        });
+                    }
+                };
+                entry.shared.bind_sas_request_id(request_id);
+                match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                    Ok(ferryx_rd_proto::SecureAttentionResult::Accepted) => Ok(()),
+                    Ok(ferryx_rd_proto::SecureAttentionResult::PermissionDenied) => Err(rd_error(
+                        RD_PERMISSION_REQUIRED,
+                        "The host does not allow Secure Attention (Ctrl+Alt+Del)",
+                    )),
+                    Ok(ferryx_rd_proto::SecureAttentionResult::Unsupported) => Err(rd_error(
+                        RD_UNSUPPORTED,
+                        "The remote host does not support Secure Attention (Ctrl+Alt+Del)",
+                    )),
+                    Ok(ferryx_rd_proto::SecureAttentionResult::Failed) => Err(rd_error(
+                        RD_CONNECT_FAILED,
+                        "The remote host failed to inject Secure Attention (Ctrl+Alt+Del)",
+                    )),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        entry.shared.clear_sas();
+                        entry.session.clear_pending_secure_attention(request_id);
+                        Err(rd_error(
+                            RD_CONNECT_FAILED,
+                            "Timed out waiting for host Secure Attention (Ctrl+Alt+Del) response",
+                        ))
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(rd_error(
+                        RD_CONNECT_FAILED,
+                        "The remote desktop session ended before Secure Attention completed",
+                    )),
+                }
             })
             .await;
         }
@@ -3398,33 +3832,7 @@ pub mod commands {
         rd_session_id: String,
         text: String,
     ) -> Result<(), IpcError> {
-        let entry = session_or_not_found(&rd_session_id)?;
-        if text.len() > wire::MAX_CLIPBOARD_BYTES {
-            return Err(rd_error(
-                RD_CONNECT_FAILED,
-                "Clipboard text exceeds the 1 MiB limit",
-            ));
-        }
-        crate::ipc::run_blocking(move || {
-            let allowed = entry.session.clipboard_allowed().unwrap_or(false);
-            if !allowed {
-                return Err(rd_error(
-                    RD_PERMISSION_REQUIRED,
-                    "The host does not allow clipboard sharing for this session",
-                ));
-            }
-            entry
-                .session
-                .send_clipboard_text(text)
-                .map_err(|error| match error {
-                    ferryx_rd_app::SessionError::PermissionDenied => rd_error(
-                        RD_PERMISSION_REQUIRED,
-                        "The host does not allow clipboard sharing for this session",
-                    ),
-                    other => rd_error(RD_CONNECT_FAILED, other.to_string()),
-                })
-        })
-        .await
+        send_clipboard_text_checked(rd_session_id, text).await
     }
 
     #[tauri::command]

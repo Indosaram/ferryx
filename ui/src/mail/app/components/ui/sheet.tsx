@@ -2,6 +2,7 @@ import * as React from "react"
 import * as SheetPrimitive from "@radix-ui/react-dialog"
 import { cva, type VariantProps } from "class-variance-authority"
 import { X } from "lucide-react"
+import { useTranslation } from "react-i18next"
 
 import { cn } from "../../lib/utils"
 
@@ -10,6 +11,11 @@ const Sheet = SheetPrimitive.Root
 const SheetPortal = SheetPrimitive.Portal
 
 const SheetTrigger = SheetPrimitive.Trigger
+
+function SheetCloseLabel() {
+  const { t } = useTranslation()
+  return <span className="sr-only">{t("common.close")}</span>
+}
 
 const SheetClose = SheetPrimitive.Close
 
@@ -64,7 +70,7 @@ const SheetContent = React.forwardRef<
     >
       <SheetPrimitive.Close className="absolute right-3 top-3 flex h-8 w-8 items-center justify-center rounded-lg opacity-70 hover:bg-surface-hover ring-offset-background transition-opacity hover:opacity-100 focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2 disabled:pointer-events-none data-[state=open]:bg-secondary">
         <X className="h-4 w-4" />
-        <span className="sr-only">Close</span>
+        <SheetCloseLabel />
       </SheetPrimitive.Close>
       {children}
     </SheetPrimitive.Content>

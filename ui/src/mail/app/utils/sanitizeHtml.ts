@@ -120,3 +120,54 @@ export function sanitizeEmailHtml(html: string): string {
     RETURN_DOM_FRAGMENT: false,
   });
 }
+
+/**
+ * Tags that never belong in a rendered email: active content, nested browsing contexts,
+ * document-level redirects, and form controls (credential phishing inside the reader).
+ */
+const EMAIL_DOCUMENT_FORBID_TAGS: string[] = [
+  "script",
+  "noscript",
+  "iframe",
+  "frame",
+  "frameset",
+  "object",
+  "embed",
+  "applet",
+  "portal",
+  "base",
+  "meta",
+  "link",
+  "form",
+  "input",
+  "button",
+  "textarea",
+  "select",
+  "option",
+  "dialog",
+];
+
+/**
+ * Sanitizes a whole email HTML document for the sandboxed reader iframe. The iframe sandbox and
+ * its CSP are the first layer; this is the second (F0): scripts, event handlers, `javascript:`
+ * URLs, nested frames, `<base>`/`<meta>` and forms are removed, while the presentational markup
+ * mail is built from (tables, `<style>`, `<font>`, `bgcolor`, `width` ...) is kept, unlike the
+ * narrow allowlist of `sanitizeEmailHtml` used for quotes and signatures.
+ */
+export function sanitizeEmailDocumentHtml(html: string): string {
+  if (!html) return "";
+  sanitizeDepth++;
+  try {
+    return DOMPurify.sanitize(html, {
+      WHOLE_DOCUMENT: true,
+      FORBID_TAGS: EMAIL_DOCUMENT_FORBID_TAGS,
+      FORBID_ATTR: ["formaction", "action", "srcdoc", "ping"],
+      ADD_DATA_URI_TAGS: ["img"],
+      SANITIZE_DOM: true,
+      RETURN_DOM: false,
+      RETURN_DOM_FRAGMENT: false,
+    });
+  } finally {
+    sanitizeDepth--;
+  }
+}

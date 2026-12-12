@@ -58,7 +58,7 @@ export function ComposeModal({ fullscreen: initialFullscreen, ...props }: Compos
           "flex flex-col border-border bg-background shadow-2xl overflow-hidden dialog-enter",
           fullscreen
             ? "h-full w-full rounded-none border-0"
-            : "h-[90vh] w-full max-w-4xl rounded-2xl border",
+            : "h-[90cqh] w-full max-w-4xl rounded-2xl border",
         )}
       >
         <ComposeForm

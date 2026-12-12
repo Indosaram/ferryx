@@ -4,6 +4,7 @@ import type { ComposeEmailRequest, ComposeAttachment } from "../types";
 import { useTranslation } from "react-i18next";
 import { useToast } from "../components/ui/Toast";
 import { parseRecipientsFn } from "./useComposeRecipients";
+import { mailIntlLocale } from "../components/ui/utils";
 
 export interface DraftSnapshot {
   draftId: string;
@@ -37,6 +38,11 @@ export interface UseComposeDraftParams {
   inReplyTo?: string;
   references?: string;
   isReadingAttachments?: boolean;
+  /**
+   * The message will be PGP/S-MIME encrypted. Its draft is then never written to the server:
+   * a remote draft is plaintext on the IMAP server, which defeats the encryption (F4).
+   */
+  encrypting?: boolean;
   onDraftSaved?: (snapshot: DraftSnapshot) => void;
 }
 
@@ -47,6 +53,8 @@ export interface UseComposeDraftReturn {
   isDirtyRef: MutableRefObject<boolean>;
   draftIdRef: MutableRefObject<string | null>;
   saveDraft: () => Promise<void>;
+  /** Settles once no draft save is in flight, so a send or discard sees the final draft id. */
+  whenSaved: () => Promise<void>;
 }
 
 export function useComposeDraft({
@@ -65,6 +73,7 @@ export function useComposeDraft({
   inReplyTo,
   references,
   isReadingAttachments = false,
+  encrypting = false,
   onDraftSaved,
 }: UseComposeDraftParams): UseComposeDraftReturn {
   const [draftId, setDraftId] = useState<string | null>(initialDraftId ?? null);
@@ -91,6 +100,8 @@ export function useComposeDraft({
   const inReplyToRef = useRef(inReplyTo);
   const referencesRef = useRef(references);
   const isReadingRef = useRef(isReadingAttachments);
+  const encryptingRef = useRef(encrypting);
+  encryptingRef.current = encrypting;
 
   // Keep refs synced with latest prop values and bump version
   useEffect(() => {
@@ -162,9 +173,26 @@ export function useComposeDraft({
     return { request, snapshot };
   }, [effectiveAccountId]);
 
+  // Every save in flight (manual and auto); `whenSaved` waits for all of them (F10).
+  const inFlightRef = useRef<Promise<void> | null>(null);
+  const track = useCallback((work: Promise<void>): Promise<void> => {
+    const previous = inFlightRef.current;
+    const all: Promise<void> = (previous ? Promise.allSettled([previous, work]) : Promise.allSettled([work])).then(() => {
+      if (inFlightRef.current === all) inFlightRef.current = null;
+    });
+    inFlightRef.current = all;
+    return work;
+  }, []);
+
   // Manual save trigger
-  const saveDraft = useCallback(async () => {
-    if (isSavingRef.current || isReadingRef.current) return;
+  const whenSaved = useCallback(async () => {
+    while (inFlightRef.current) {
+      await inFlightRef.current.catch(() => undefined);
+    }
+  }, []);
+
+  const saveDraftNow = useCallback(async () => {
+    if (isSavingRef.current || isReadingRef.current || encryptingRef.current) return;
     const data = buildRequest();
     if (!data) return;
 
@@ -182,7 +210,7 @@ export function useComposeDraft({
         savedId = newId;
         setDraftId(newId);
       }
-      setDraftSavedAt(new Date().toLocaleTimeString());
+      setDraftSavedAt(new Date().toLocaleTimeString(mailIntlLocale()));
 
       if (isDirtyRef.current || versionRef.current !== saveVersion) {
         isDirtyRef.current = true;
@@ -200,13 +228,15 @@ export function useComposeDraft({
       isSavingRef.current = false;
     }
   }, [buildRequest]);
+  const saveDraft = useCallback(() => track(saveDraftNow()), [track, saveDraftNow]);
 
   // Auto-save interval (30s)
   useEffect(() => {
     if (!isOpen || !autoSaveDrafts) return;
 
-    const timer = setInterval(async () => {
-      if (!isDirtyRef.current || !effectiveAccountId || isSavingRef.current || isReadingRef.current) return;
+    const timer = setInterval(() => void track(autoSave()), 30_000);
+    const autoSave = async () => {
+      if (!isDirtyRef.current || !effectiveAccountId || isSavingRef.current || isReadingRef.current || encryptingRef.current) return;
 
       const data = buildRequest();
       if (!data) return;
@@ -225,7 +255,7 @@ export function useComposeDraft({
           savedId = newId;
           setDraftId(newId);
         }
-        setDraftSavedAt(new Date().toLocaleTimeString());
+        setDraftSavedAt(new Date().toLocaleTimeString(mailIntlLocale()));
 
         if (isDirtyRef.current || versionRef.current !== saveVersion) {
           isDirtyRef.current = true;
@@ -240,15 +270,15 @@ export function useComposeDraft({
       } catch (err) {
         // On failure, re-mark dirty so next interval retries
         isDirtyRef.current = true;
-        const message = err instanceof Error ? err.message : "Failed to save draft";
+        const message = err instanceof Error ? err.message : t("compose.saveDraftFailed");
         toast("error", t("compose.autoSaveFailed", { error: message }));
       } finally {
         isSavingRef.current = false;
       }
-    }, 30_000);
+    };
 
     return () => clearInterval(timer);
-  }, [isOpen, autoSaveDrafts, effectiveAccountId, buildRequest, toast, t]);
+  }, [isOpen, autoSaveDrafts, effectiveAccountId, buildRequest, toast, t, track]);
 
   return {
     draftId,
@@ -257,5 +287,6 @@ export function useComposeDraft({
     isDirtyRef,
     draftIdRef,
     saveDraft,
+    whenSaved,
   };
 }

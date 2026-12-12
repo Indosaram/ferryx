@@ -2182,6 +2182,11 @@ pub async fn run_dashboard_turn(
     key: SessionKey,
     text: String,
 ) -> Option<String> {
+    // Once the unified intake is open the supervisor is the owner's only conversational brain:
+    // the dashboard chat is its turn, never the legacy persona's.
+    if let Some(reply) = Box::pin(super::slack_supervisor::try_dashboard(pool, &key, &text)).await {
+        return Some(reply);
+    }
     let slack = key.platform == PLATFORM;
     let turn = SessionTurn {
         reply_channel: slack.then(|| key.channel_id.clone()),
