@@ -1,12 +1,15 @@
 // One machine's sidebar as its desktop draws it: the model the desktop published, or, when the
 // desktop has not published one (or predates the route), the same model rebuilt with the shared
 // builder from the machine's project inventory.
-import { buildSidebarModel, type SidebarModel } from "../components/sidebar/sidebarModel";
+import { buildSidebarModel, type SidebarModel, type SidebarProjectNode, type SidebarWorktreeNode } from "../components/sidebar/sidebarModel";
+import { worktreeLabel } from "../components/sidebar/sidebarLabels";
+import { worktreeSortableId } from "../components/sidebar/sidebarRows";
+import { isLaneLifecycleModel, worktreeLifecycleIdentity } from "../lib/sidebarPersistence";
 import type { RegisteredProject } from "../lib/tauri";
 import type { AgentState, Worktree } from "../lib/types";
 import { AGENT_STATES, PUBLISHED_ATTENTION_ROWS_CAP } from "../components/sidebar/sidebarSessionSignals";
+import { normalizeRemotePath } from "./remoteSessionInventory";
 import type { SupervisorFetch, SupervisorHttpResponse } from "./remoteSupervisor";
-import { isLaneLifecycleModel } from "../lib/sidebarPersistence";
 import { applyLaneLifecycleModel } from "./supervisorPanel/panelModel";
 
 /** Same adapter as the supervisor feed: the device token is already bound, callers pass a path. */
@@ -244,6 +247,135 @@ async function inventoryModel(fetchLike: SidebarFetch): Promise<SidebarModel> {
   });
 }
 
+async function enrichPublishedSidebarModel(model: SidebarModel, fetchLike: SidebarFetch): Promise<SidebarModel> {
+  // Collect ready local workspace IDs from the published model, plus any ready catalog workspaces
+  // added while the desktop GUI was disconnected (`model.signals === undefined`).
+  const publishedWsIds = new Set<string>();
+  const localWsIds: string[] = [];
+  for (const project of model.projects) {
+    for (const member of project.members) {
+      publishedWsIds.add(member.workspaceId);
+      if (member.kind === "local" && !localWsIds.includes(member.workspaceId)) {
+        localWsIds.push(member.workspaceId);
+      }
+    }
+  }
+
+  let extraReadyProjects: RegisteredProject[] = [];
+  if (model.signals === undefined) {
+    try {
+      const catAnswer = await request(fetchLike, "/api/v1/workspace/projects");
+      if (ok(catAnswer)) {
+        const catObj = objectOf(catAnswer.data);
+        const parsed = (Array.isArray(catObj?.projects) ? catObj.projects : []).flatMap((raw) => projectOf(raw) ?? []);
+        extraReadyProjects = parsed
+          .filter((entry) => entry.ready && !publishedWsIds.has(entry.project.workspaceId))
+          .map((entry) => entry.project);
+        for (const extra of extraReadyProjects) {
+          if (!localWsIds.includes(extra.workspaceId)) localWsIds.push(extra.workspaceId);
+        }
+      }
+    } catch {
+      // Best-effort enrichment; keep the published snapshot if catalog probe fails.
+    }
+  }
+
+  if (localWsIds.length === 0) return model;
+
+  const liveWorktreesByWs = new Map<string, Worktree[]>();
+  let nextIdx = 0;
+  const worker = async () => {
+    while (nextIdx < localWsIds.length) {
+      const wsId = localWsIds[nextIdx++];
+      try {
+        const wtAnswer = await request(fetchLike, `/api/v1/workspace/worktrees?workspaceId=${encodeURIComponent(wsId)}`);
+        if (!ok(wtAnswer)) continue;
+        const wtObj = objectOf(wtAnswer.data);
+        if (!Array.isArray(wtObj?.worktrees)) continue;
+        const rows = wtObj.worktrees.flatMap((raw) => worktreeOf(raw) ?? []).filter((wt) => !wt.bare);
+        if (rows.length > 0) liveWorktreesByWs.set(wsId, rows);
+      } catch {
+        // Ignore individual worktree listing failures during additive enrichment.
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, localWsIds.length) }, worker));
+
+  if (liveWorktreesByWs.size === 0 && extraReadyProjects.length === 0) return model;
+
+  let changed = false;
+  const nextProjects: SidebarProjectNode[] = model.projects.map((project) => {
+    const localMembers = project.members.filter((m) => m.kind === "local");
+    if (localMembers.length === 0) return project;
+    const existingPaths = new Set(
+      project.worktrees.map((node) => normalizeRemotePath(node.path)).filter((p): p is string => p !== null),
+    );
+    const additions: SidebarWorktreeNode[] = [];
+    for (const member of localMembers) {
+      const liveRows = liveWorktreesByWs.get(member.workspaceId);
+      if (!liveRows) continue;
+      for (const wt of liveRows) {
+        const normPath = normalizeRemotePath(wt.path);
+        if (!normPath || existingPaths.has(normPath)) continue;
+        existingPaths.add(normPath);
+        const wsId = wt.identity?.wsId ?? member.workspaceId;
+        additions.push({
+          key: worktreeSortableId(project.groupId, wt.path, wsId),
+          workspaceId: wsId,
+          path: wt.path,
+          worktreeSlug: wt.identity?.slug ?? null,
+          lifecycleKey: worktreeLifecycleIdentity(wt, project.groupId).worktreeKey,
+          lifecycle: null,
+          pinnedTabs: [],
+          label: worktreeLabel(wt),
+          hostLabel: project.hostLabel,
+          hostPlatform: null,
+          hostConnectivity: null,
+          stale: false,
+          listingFailure: null,
+        });
+      }
+    }
+    if (additions.length === 0) return project;
+    changed = true;
+    const mergedWorktrees = [...project.worktrees, ...additions];
+    return {
+      ...project,
+      worktrees: mergedWorktrees,
+      worktreesEmptyHint: mergedWorktrees.length === 0 ? project.worktreesEmptyHint : null,
+    };
+  });
+
+  if (extraReadyProjects.length > 0) {
+    const extraRows: Record<string, Worktree[]> = {};
+    for (const extra of extraReadyProjects) {
+      const live = liveWorktreesByWs.get(extra.workspaceId);
+      if (live) extraRows[extra.workspaceId] = live;
+    }
+    const extraModel = buildSidebarModel({
+      source: "inventory",
+      generatedAt: model.generatedAt,
+      projects: extraReadyProjects,
+      activeProjectId: undefined,
+      worktrees: [],
+      inactiveProjectWorktrees: extraRows,
+      hosts: [],
+      remoteState: { hosts: {}, activeHostId: null, discovering: false },
+      reachability: () => ({ supported: false, entry: null }),
+      worktreeOrder: {},
+      collapsedGroupIds: new Set(),
+      advancedFeatures: model.advancedFeatures,
+      listingFailures: {},
+    });
+    if (extraModel.projects.length > 0) {
+      changed = true;
+      nextProjects.push(...extraModel.projects);
+    }
+  }
+
+  return changed ? { ...model, projects: nextProjects, emptyState: nextProjects.length > 0 ? null : model.emptyState } : model;
+}
+
 /** GET /api/v1/workspace/sidebar; `{model:null}`, a 404 or an unknown schema fall back to the inventory. */
 export async function loadRemoteSidebar(fetchLike: SidebarFetch): Promise<RemoteSidebarResult> {
   try {
@@ -253,7 +385,9 @@ export async function loadRemoteSidebar(fetchLike: SidebarFetch): Promise<Remote
     }
     const data = ok(answer) ? objectOf(answer.data) : null;
     const published = data?.model;
-    const model = isSidebarModel(published) ? published : await inventoryModel(fetchLike);
+    const model = isSidebarModel(published)
+      ? await enrichPublishedSidebarModel(published, fetchLike)
+      : await inventoryModel(fetchLike);
     return { kind: "ok", model: isLaneLifecycleModel(data?.lifecycle) ? applyLaneLifecycleModel(model, data.lifecycle) : model };
   } catch (err) {
     if (err instanceof SidebarRequestError) return { kind: "error", code: err.code, message: err.message };

@@ -16,6 +16,7 @@ import { SidebarWorktreeRow, type SidebarDensity } from "../components/sidebar/S
 import { MachinePlatformMark } from "../components/sidebar/MachinePlatformMark";
 import { cn } from "../lib/cn";
 import { openExternalUrl } from "../lib/browserTauri";
+import { normalizeRemotePath } from "./remoteSessionInventory";
 import { userFacingError } from "./userFacingError";
 import type { RemoteSidebarSection } from "./useRemoteSidebarModel";
 
@@ -68,9 +69,10 @@ export type RemoteSidebarTarget = {
 
 /** The worktree being attached; `machineId` null matches the only machine of a direct link. */
 export type RemoteSidebarPending = {
-  readonly machineId: string | null;
+  readonly machineId?: string | null;
   readonly workspaceId: string;
   readonly worktreeSlug: string | null;
+  readonly worktreePath?: string | null;
 };
 
 export type RemoteSidebarProps = {
@@ -89,10 +91,13 @@ export type RemoteSidebarProps = {
 };
 
 function isPendingRow(pending: RemoteSidebarPending | null, machineId: string, node: SidebarWorktreeNode): boolean {
-  return pending !== null &&
-    (pending.machineId === null || pending.machineId === machineId) &&
-    pending.workspaceId === node.workspaceId &&
-    pending.worktreeSlug === node.worktreeSlug;
+  if (!pending) return false;
+  if (pending.machineId !== undefined && pending.machineId !== null && pending.machineId !== machineId) return false;
+  if (pending.workspaceId !== node.workspaceId || pending.worktreeSlug !== node.worktreeSlug) return false;
+  if (node.worktreeSlug === null && pending.worktreePath) {
+    return normalizeRemotePath(pending.worktreePath) === normalizeRemotePath(node.path);
+  }
+  return true;
 }
 
 function SectionState({ section, sidebar }: { readonly section: RemoteSidebarSection; readonly sidebar: RemoteSidebarProps }) {
