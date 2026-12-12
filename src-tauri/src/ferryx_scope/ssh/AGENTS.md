@@ -47,8 +47,9 @@ over `helper.sock` (Unix) or loopback TCP (Windows), published in `endpoint.json
 - While the upgrade waits, requests keep being dispatched and answered; the upgrade waits for
   them. It execs only when, in one event-loop turn, the worker pool is idle, no request is parked
   and every connection has an empty read and write buffer (no partial frame, no queued reply,
-  no busy or half-received mux channel). If that never holds within `waitMs` (default 30 s) it
-  answers `REMOTE_BUSY` and the caller retries later.
+  no busy or half-received mux channel), and no agent-state report connection is still being
+  read (those are not carried; each ends within `TOTAL_DEADLINE`). If that never holds within
+  `waitMs` (default 30 s) it answers `REMOTE_BUSY` and the caller retries later.
 - Every client connection survives the exec: plain connections and mux bridge connections (token
   and open channel ids) are carried by fd and restored as connections in the new image, so no
   client is disconnected; bytes a client sends during the exec wait in its socket. Not carried:
@@ -62,8 +63,14 @@ over `helper.sock` (Unix) or loopback TCP (Windows), published in `endpoint.json
   deleted when a helper next takes the root's lock.
 - `FD_CLOEXEC` is cleared only while `hygiene::FORK_GUARD` is held; anything that forks in the
   helper takes that lock, so no child inherits the handed-over descriptors.
-- If the new image cannot read the state (another format), it re-executes the previous binary
-  once with the same state so the PTYs are kept; a failure after descriptors are adopted exits.
+- The new image does every fallible step (parse, decode, agent listener on a dup, runtime dir,
+  event loop) in `upgrade::resume` before it owns any inherited fd, holding `FORK_GUARD`;
+  `Resumed::commit` then adopts them and cannot fail, and nothing after it exits before
+  serving. If `resume` fails, every inherited fd is still open at its number and the new image
+  re-executes the previous binary once on its own primary root with
+  `FERRYX_HELPER_RESUME_FALLBACK=<reason>`; that image takes every session back, does not bind
+  the new root, and answers the requester `UPGRADE_FAILED: the new helper could not resume`.
+  Only if that re-exec itself fails does the process exit.
 - After exec the helper serves both the old root and the new root (same PID, same sessions); the
   requester gets `{upgraded, pid, generation, helperVersion}` on its original connection.
 - If `execve` fails the old image restores `FD_CLOEXEC`, deletes the state file, answers
@@ -72,5 +79,7 @@ over `helper.sock` (Unix) or loopback TCP (Windows), published in `endpoint.json
   to the new helper.
 
 ## TESTS
-- `lifecycle_tests.rs`: idle exit, retire, exit codes, execve failure, busy timeout, and a real
-  in-place upgrade of a helper process started from the test binary itself (no bundled helper).
+- `lifecycle_tests.rs`: idle exit, retire, exit codes, execve failure, busy timeout, a real
+  in-place upgrade of a helper process started from the test binary itself (no bundled helper),
+  a late resume failure handed back to the previous binary (`RESUME_FAILURE_TEST_ENV`), and an
+  upgrade held by an in-flight agent-state report.
