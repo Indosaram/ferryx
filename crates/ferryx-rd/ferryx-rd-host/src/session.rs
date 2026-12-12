@@ -141,8 +141,26 @@ fn wait_for_connection(listener: &TcpListener, timeout: Duration) -> io::Result<
     Ok(())
 }
 
+/// Blocks until `listener` has a connection to accept or `timeout` has passed.
+#[cfg(target_os = "windows")]
+fn wait_for_connection(listener: &TcpListener, timeout: Duration) -> io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    use windows::Win32::Networking::WinSock::{WSAPoll, POLLRDNORM, SOCKET, WSAPOLLFD};
+    let mut fd = WSAPOLLFD {
+        fd: SOCKET(listener.as_raw_socket() as usize),
+        events: POLLRDNORM,
+        revents: Default::default(),
+    };
+    let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+    // SAFETY: `fd` is one valid WSAPOLLFD that outlives the call.
+    if unsafe { WSAPoll(&mut fd, 1, millis) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Without a readiness wait here the accept loop keeps its short poll.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, target_os = "windows")))]
 fn wait_for_connection(_listener: &TcpListener, _timeout: Duration) -> io::Result<()> {
     thread::sleep(Duration::from_millis(100));
     Ok(())

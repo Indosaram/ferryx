@@ -103,6 +103,7 @@ windows = { version = "0.62.2", features = [
     "Win32_Media",
     "Win32_Media_Audio",
     "Win32_Media_MediaFoundation",
+    "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_System_Environment",
