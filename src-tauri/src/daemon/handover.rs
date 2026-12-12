@@ -1277,6 +1277,10 @@ pub struct HandoverManager {
     transferred_locals: Mutex<std::collections::HashSet<String>>,
     #[cfg(test)]
     committing_hook: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    /// Set by `force_prepared_for_test`: the fixture's commit takes the v5 path whatever
+    /// `FERRYX_HANDOVER_V5` the test process inherited.
+    #[cfg(all(test, unix))]
+    v5_pinned_for_test: AtomicBool,
     /// Test seam: replaces only the OS job start of a RequestUpgrade candidate start.
     #[cfg(all(test, unix))]
     candidate_starter: Mutex<Option<Arc<dyn crate::daemon::handover_request::CandidateStarter + Send + Sync>>>,
@@ -1538,6 +1542,8 @@ impl HandoverManager {
             #[cfg(test)]
             committing_hook: Mutex::new(None),
             #[cfg(all(test, unix))]
+            v5_pinned_for_test: AtomicBool::new(false),
+            #[cfg(all(test, unix))]
             candidate_starter: Mutex::new(None),
             retirement_action: RwLock::new(Arc::new(|| std::process::exit(0))),
             retiring_terminals: Mutex::new(None),
@@ -1719,9 +1725,13 @@ impl HandoverManager {
         legacy.with_file_name("handover_routes.json")
     }
 
-    /// Test fixture: a manager that has prepared a handover on legacy.
+    /// Test fixture: a manager that has prepared a handover on legacy. On Unix its commit is the
+    /// v5 ownership transfer even when the test process inherited `FERRYX_HANDOVER_V5=0`, e.g.
+    /// from a Ferryx pane whose daemon runs with it; v4 tests call `commit_handover_v4` directly.
     #[cfg(test)]
     pub(crate) fn force_prepared_for_test(&self, legacy: PathBuf) {
+        #[cfg(unix)]
+        self.v5_pinned_for_test.store(true, Ordering::SeqCst);
         *self.legacy_socket_path.write() = Some(legacy);
         *self.status.write() = HandoverStatus::Prepared;
     }
@@ -2013,6 +2023,10 @@ impl HandoverManager {
     }
 
     pub fn commit_handover(&self, terminal_service: &Arc<TerminalService>) -> Result<(), String> {
+        #[cfg(all(test, unix))]
+        if self.v5_pinned_for_test.load(Ordering::SeqCst) {
+            return self.commit_handover_v5(terminal_service);
+        }
         if is_v5_ownership_transfer_enabled() {
             return self.commit_handover_v5(terminal_service);
         }
