@@ -69,6 +69,9 @@ writeFileSync(process.argv[2], JSON.stringify(c));
 # Build the desktop app bundle first (single tauri build pass — unsigned prebuilt does not need a
 # separate pre-codesign --no-bundle pass, and running it before ferryx-cli prevents tauri's
 # `cargo build --bins` from overwriting the headless ferryx-cli binary).
+# The bundle overlay empties beforeBuildCommand (FFMPEG_DIR already points at the staged payload),
+# so the frontend that hook would have built is built here.
+bun run --cwd ui build
 rm -rf "$rel/bundle/macos/Ferryx.app"
 bun tauri build --target "$triple" --bundles app -c "$bundle_overlay"
 cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --features remote-desktop --target "$triple" --bin ferryx-cli
