@@ -2117,17 +2117,27 @@ impl DaemonSessionService {
 
         let canonical_cwd = std::fs::canonicalize(&meta.cwd).map_err(|_| "INVALID_PATH")?;
         let canonical_root = std::fs::canonicalize(&root_dir).map_err(|_| "INVALID_PATH")?;
-        if !canonical_cwd.starts_with(&canonical_root) {
-            return Err("SESSION_OWNERSHIP_CHANGED".into());
-        }
-        let relative_cwd = canonical_cwd
-            .strip_prefix(&canonical_root)
-            .map(|path| path.to_string_lossy().replace('\\', "/"))
-            .map_err(|_| "INVALID_PATH")?;
-        let cwd = if relative_cwd.is_empty() {
-            ".".to_string()
+        let cwd = if canonical_cwd.starts_with(&canonical_root) {
+            let relative_cwd = canonical_cwd
+                .strip_prefix(&canonical_root)
+                .map(|path| path.to_string_lossy().replace('\\', "/"))
+                .map_err(|_| "INVALID_PATH")?;
+            if relative_cwd.is_empty() {
+                ".".to_string()
+            } else {
+                relative_cwd
+            }
+        } else if meta.worktree.is_none()
+            && self
+                .workspace_service
+                .worktree_manager(&meta.workspace_id, false)
+                .ok()
+                .and_then(|mgr| mgr.resolve_registered_worktree_ancestor(&canonical_cwd))
+                .is_some()
+        {
+            canonical_cwd.to_string_lossy().into_owned()
         } else {
-            relative_cwd
+            return Err("SESSION_OWNERSHIP_CHANGED".into());
         };
 
         // A keeper-routed session has no `PtySession` on this daemon, so the direct lookup below
@@ -4017,7 +4027,7 @@ impl DaemonSessionService {
                     (machine.check)()?;
                 }
                 // Machine roots stay out of the shared mirror registry.
-                let (mgr, default_cwd) = if machine.is_some() {
+                let (mgr, mut default_cwd) = if machine.is_some() {
                     let manager = workspace_service.worktree_manager(&workspace_id_owned, false)?;
                     let private_registry = crate::worktree::WorkspaceRegistry::new();
                     private_registry.publish(workspace_id_owned.clone(), manager);
@@ -4066,6 +4076,15 @@ impl DaemonSessionService {
                         SpawnError::Other(e.to_string())
                     }
                 })?;
+                let mut external_worktree_verified = false;
+                if let Some(machine) = &machine {
+                    if let Some(ref wt_path) = machine.request.worktree_path {
+                        default_cwd = mgr
+                            .resolve_registered_worktree_path(Path::new(wt_path))
+                            .map_err(|_| SpawnError::Other("WORKTREE_NOT_FOUND".into()))?;
+                        external_worktree_verified = !default_cwd.starts_with(mgr.repo_root());
+                    }
+                }
                 // A local spawn needs the catalog stable only while it resolves its target; the
                 // worktree gate still excludes this workspace's own mutations until the PTY is
                 // published. Machine spawns keep it for their journal order.
@@ -4227,11 +4246,15 @@ impl DaemonSessionService {
                     let canonical = fs::canonicalize(&custom_path).map_err(|e| {
                         SpawnError::Other(format!("Cannot canonicalize CWD {custom_cwd_str}: {e}"))
                     })?;
-                    let allowed = mgr.canonical_allowed_path(&canonical).map_err(|e| {
-                        SpawnError::Other(format!(
-                            "CWD '{custom_cwd_str}' is outside workspace: {e}"
-                        ))
-                    })?;
+                    let allowed = if external_worktree_verified {
+                        canonical
+                    } else {
+                        mgr.canonical_allowed_path(&canonical).map_err(|e| {
+                            SpawnError::Other(format!(
+                                "CWD '{custom_cwd_str}' is outside workspace: {e}"
+                            ))
+                        })?
+                    };
                     if allowed != default_cwd && !allowed.starts_with(&default_cwd) {
                         return Err(SpawnError::Other(format!(
                     "CWD '{custom_cwd_str}' is outside the resolved workspace/worktree root '{}'",

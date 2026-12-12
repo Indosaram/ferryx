@@ -5504,6 +5504,7 @@ fn gateway_capability_names(
         if terminal_ready {
             capabilities.push("terminalCreateV1");
             capabilities.push("terminalStreamV1");
+            capabilities.push(super::machine_protocol::EXTERNAL_WORKTREE_SPAWN_CAPABILITY);
             capabilities.push(crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY);
             capabilities.extend(reference_chat_control_capabilities());
         }
@@ -11100,8 +11101,26 @@ async fn structured_chat_create(
     structured_chat_admit_mutation(&state, &headers)?;
     let body: CreateSessionBody = structured_chat_body(request).await?;
     let store = structured_chat_store().await?;
+    let extra_roots: Vec<std::path::PathBuf> = state
+        .machine_services
+        .as_ref()
+        .and_then(|services| services.workspaces.catalog().ok())
+        .map(|catalog| {
+            catalog
+                .workspaces
+                .values()
+                .filter(|row| {
+                    matches!(
+                        row.availability,
+                        super::machine_protocol::Availability::Ready
+                    )
+                })
+                .map(|row| row.repo_root.clone())
+                .collect()
+        })
+        .unwrap_or_default();
     let summary = store
-        .create_session(&body)
+        .create_session_with_roots(&body, &extra_roots)
         .await
         .map_err(|error| Refusal::from(structured_chat_error(error)))?;
     Ok(structured_chat_ok(

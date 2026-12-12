@@ -360,7 +360,25 @@ pub fn journal_dir() -> Option<PathBuf> {
 /// knows. A bare `/`, `/etc` or `/usr` passes every shape check and must still be refused: a
 /// Control device could otherwise point an agent with full filesystem access at the whole disk.
 fn validate_cwd(raw: &str) -> Result<PathBuf, StructuredChatError> {
-    validate_cwd_in(raw, &allowed_cwd_roots())
+    validate_cwd_with_roots(raw, &[])
+}
+
+fn validate_cwd_with_roots(raw: &str, extra_roots: &[PathBuf]) -> Result<PathBuf, StructuredChatError> {
+    if std::env::var_os(CWD_ROOTS_ENV).is_some() {
+        return validate_cwd_in(raw, &allowed_cwd_roots());
+    }
+    let mut roots = allowed_cwd_roots();
+    for root in extra_roots {
+        if root.parent().is_some() {
+            roots.push(root.clone());
+            if let Ok(canon) = std::fs::canonicalize(root) {
+                if canon.parent().is_some() && !roots.contains(&canon) {
+                    roots.push(canon);
+                }
+            }
+        }
+    }
+    validate_cwd_in(raw, &roots)
 }
 
 /// The directory roots a structured-chat session may run in.
@@ -375,10 +393,30 @@ fn allowed_cwd_roots() -> Vec<PathBuf> {
             .filter(|root| root.parent().is_some())
             .collect();
     }
-    crate::ipc::file_link::home_dir()
+    let mut roots: Vec<PathBuf> = crate::ipc::file_link::home_dir()
         .into_iter()
         .filter(|home| home.parent().is_some())
-        .collect()
+        .collect();
+    if let Ok(identity_dir) = crate::remote::auth::canonical_identity_dir() {
+        let catalog_path = identity_dir.join("machine-workspaces.v1.json");
+        if let Ok(catalog) = crate::remote::workspace_catalog::load(&catalog_path) {
+            for row in catalog.workspaces.values() {
+                if matches!(
+                    row.availability,
+                    crate::remote::machine_protocol::Availability::Ready
+                ) && row.repo_root.parent().is_some()
+                {
+                    roots.push(row.repo_root.clone());
+                    if let Ok(canon) = std::fs::canonicalize(&row.repo_root) {
+                        if canon.parent().is_some() && !roots.contains(&canon) {
+                            roots.push(canon);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    roots
 }
 
 fn validate_cwd_in(raw: &str, roots: &[PathBuf]) -> Result<PathBuf, StructuredChatError> {
@@ -406,10 +444,29 @@ fn validate_cwd_in(raw: &str, roots: &[PathBuf]) -> Result<PathBuf, StructuredCh
             "cwd must not be the filesystem root".into(),
         ));
     }
-    if !roots.iter().any(|root| canonical.starts_with(root)) {
-        return Err(StructuredChatError::InvalidRequest(
-            "cwd must be inside the user's home or a known workspace".into(),
-        ));
+    let canonical_roots: Vec<PathBuf> = roots
+        .iter()
+        .map(|root| std::fs::canonicalize(root).unwrap_or_else(|_| root.clone()))
+        .collect();
+    let directly_inside = roots.iter().any(|root| canonical.starts_with(root))
+        || canonical_roots.iter().any(|root| canonical.starts_with(root));
+    if !directly_inside {
+        // A sibling/external linked Git worktree sits outside `repo_root` on disk, so verify that
+        // its main repository root is trusted AND that the main repository's `git worktree list`
+        // genuinely records this worktree checkout.
+        let linked_ok = crate::worktree::manager::linked_worktree_main_repo_root(&canonical)
+            .filter(|main_repo| {
+                roots.iter().any(|root| main_repo.starts_with(root))
+                    || canonical_roots.iter().any(|root| main_repo.starts_with(root))
+            })
+            .and_then(|main_repo| crate::worktree::WorktreeManager::try_new(main_repo).ok())
+            .and_then(|mgr| mgr.resolve_registered_worktree_ancestor(&canonical))
+            .is_some();
+        if !linked_ok {
+            return Err(StructuredChatError::InvalidRequest(
+                "cwd must be inside the user's home or a known workspace".into(),
+            ));
+        }
     }
     Ok(canonical)
 }
@@ -475,6 +532,16 @@ impl StructuredChatStore {
         &self,
         body: &CreateSessionBody,
     ) -> Result<SessionSummary, StructuredChatError> {
+        self.create_session_with_roots(body, &[]).await
+    }
+
+    /// Creates a session while additionally trusting `extra_roots` (for example the serving
+    /// gateway's registered machine workspace roots and their linked Git worktrees).
+    pub async fn create_session_with_roots(
+        &self,
+        body: &CreateSessionBody,
+        extra_roots: &[PathBuf],
+    ) -> Result<SessionSummary, StructuredChatError> {
         if !is_supported_provider(&body.provider) {
             return Err(StructuredChatError::InvalidRequest(format!(
                 "unknown provider {} (this gateway speaks: codex, claude, maho, omo, antigravity, opencode, cline)",
@@ -482,7 +549,7 @@ impl StructuredChatStore {
             )));
         }
         let provider_id = body.provider.as_str();
-        let cwd = validate_cwd(&body.cwd)?;
+        let cwd = validate_cwd_with_roots(&body.cwd, extra_roots)?;
         let settings = SessionSettings {
             model: body.model.clone(),
             effort: body.effort.clone(),
@@ -2564,5 +2631,50 @@ mod tests {
         }
         assert_eq!(handle.journal.lock().await.flushed_seq, 6);
         let _ = tokio::fs::remove_dir_all(&temp).await;
+    }
+
+    #[test]
+    fn validate_cwd_in_admits_registered_external_git_worktree_and_refuses_forged_gitfile() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repos/ferryx");
+        let ext_wt = temp.path().join("repos/ferryx-wt/feature-ext");
+        let unrelated = temp.path().join("outside/untrusted");
+        let forged = temp.path().join("outside/forged-wt");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(ext_wt.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&unrelated).unwrap();
+        std::fs::create_dir_all(&forged).unwrap();
+
+        crate::worktree::run_git(&repo, &["init"]).unwrap();
+        crate::worktree::run_git(&repo, &["config", "user.email", "test@ferryx.dev"]).unwrap();
+        crate::worktree::run_git(&repo, &["config", "user.name", "Ferryx Test"]).unwrap();
+        std::fs::write(repo.join("README.md"), "init\n").unwrap();
+        crate::worktree::run_git(&repo, &["add", "README.md"]).unwrap();
+        crate::worktree::run_git(&repo, &["commit", "-m", "init"]).unwrap();
+        crate::worktree::run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/ext",
+                ext_wt.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+
+        // Trust only `repo` (not its parent `repos/`), simulating an external volume repo root.
+        let roots = vec![repo.clone()];
+        let admitted = validate_cwd_in(ext_wt.to_str().unwrap(), &roots).unwrap();
+        assert_eq!(admitted, std::fs::canonicalize(&ext_wt).unwrap());
+
+        // Unrelated directory outside trusted roots is rejected.
+        assert!(validate_cwd_in(unrelated.to_str().unwrap(), &roots).is_err());
+
+        // A forged `.git` file pointing at the real worktree admin dir from another checkout path
+        // is rejected because `git worktree list` does not record `forged`.
+        let real_gitfile = std::fs::read_to_string(ext_wt.join(".git")).unwrap();
+        std::fs::write(forged.join(".git"), real_gitfile).unwrap();
+        assert!(validate_cwd_in(forged.to_str().unwrap(), &roots).is_err());
     }
 }

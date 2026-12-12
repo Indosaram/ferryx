@@ -4797,6 +4797,7 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
             request_id: client_request_id.clone(),
             workspace_id: target_workspace_id.clone(),
             worktree: create_worktree.clone(),
+            worktree_path: None,
             cols,
             rows,
             inherit_from_session_id: resolved_inherit.clone(),

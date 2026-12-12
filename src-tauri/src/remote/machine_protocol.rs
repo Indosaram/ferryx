@@ -634,6 +634,10 @@ pub use lifecycle::*;
 /// Capability name a host advertises once it serves the workspace layout document.
 pub const LAYOUT_SYNC_CAPABILITY: &str = "layoutSyncV1";
 
+/// Capability name a host advertises when `POST /api/v1/sessions` accepts `worktreePath`
+/// for verified external/unmanaged Git worktrees of the target workspace.
+pub const EXTERNAL_WORKTREE_SPAWN_CAPABILITY: &str = "externalWorktreeSpawnV1";
+
 /// Longest worktree key a layout document may be bucketed under.
 const MAX_SHARED_WORKTREE_KEY_BYTES: usize = 4 + 128;
 /// Longest workspace-relative path a `file` leaf may carry.

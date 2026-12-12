@@ -218,6 +218,12 @@ pub struct CreateSessionRequest {
     pub workspace_id: String,
     #[serde(deserialize_with = "explicit_null")]
     pub worktree: Option<WorktreeIdentity>,
+    #[serde(
+        default,
+        deserialize_with = "nullable_text",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub worktree_path: Option<String>,
     pub cols: u16,
     pub rows: u16,
     #[serde(deserialize_with = "nullable_text")]
