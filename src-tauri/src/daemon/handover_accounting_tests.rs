@@ -542,3 +542,92 @@ fn keeper_owned_sessions_survive_a_predecessor_death_that_aborts_the_handover() 
         "the vanished record is removed rather than claiming a survival that did not happen"
     );
 }
+
+/// TransferSessions exports from an async request handler, and every export waits for its
+/// session's reader to park and its output pump to publish. Those readers and pumps are tasks on the
+/// daemon runtime, so an export that waits ON a runtime worker can starve exactly the tasks it
+/// waits for. With one worker the handler's own export saturates the runtime: if the wait does not
+/// give the worker up, no reader can park and every session is dropped from the handover.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn transfer_exports_every_session_while_its_exports_hold_every_runtime_worker() {
+    const SESSIONS: usize = 3;
+    let root = tempfile::tempdir().unwrap();
+    let server = Arc::new(DaemonServer::new_with_paths(
+        Some(root.path().join("config")),
+        Some(root.path().join("auth")),
+    ));
+    server.handover_manager.force_prepared_for_test(root.path().join("legacy.sock"));
+    server.handover_manager.set_retirement_action(|| {});
+    let service = &server.terminal_service;
+    let context = crate::terminal::pty::ResolvedSpawnContext {
+        root: root.path().to_path_buf(),
+        cwd: root.path().to_path_buf(),
+        managed_workspace_id: None,
+    };
+    let mut sessions = Vec::new();
+    for index in 0..SESSIONS {
+        let mut command = portable_pty::CommandBuilder::new("/bin/sh");
+        command.args(["-c", &format!("printf 'READY_{index}'; exec cat")]);
+        // Spawned on this runtime, so each reader and output pump runs on its single worker.
+        let (session_id, _lifecycle) = service
+            .spawn_resolved_with_id(uuid::Uuid::new_v4().to_string(), command, 80, 24, context.clone())
+            .expect("spawn a local session");
+        let (_history, mut published) = service.output_hub().subscribe(&session_id).expect("hub session");
+        tokio::time::timeout(Duration::from_secs(10), published.recv())
+            .await
+            .expect("the pump publishes the session's first output")
+            .expect("the hub keeps the session");
+        sessions.push(session_id);
+    }
+
+    let handover_path = root.path().join("handover.sock");
+    let listener = crate::daemon::handover_socket::HandoverSocketListener::bind(&handover_path)
+        .expect("bind the handover socket");
+    let receiving = tokio::task::spawn_blocking(move || {
+        let (stream, _creds) = listener.accept()?;
+        let mut exports = Vec::new();
+        while let Some(export) = crate::daemon::handover_socket::recv_session(&stream)? {
+            exports.push(export);
+        }
+        Ok::<_, crate::daemon::handover_socket::HandoverSocketError>(exports)
+    });
+    let reply = tokio::time::timeout(
+        Duration::from_secs(60),
+        exchange(
+            &server,
+            DaemonRequest::TransferSessions {
+                handover_socket_path: handover_path.to_string_lossy().into_owned(),
+            },
+        ),
+    )
+    .await
+    .expect("the transfer answers");
+    let received = tokio::time::timeout(Duration::from_secs(60), receiving)
+        .await
+        .expect("the successor side finishes receiving")
+        .expect("the receiving task joins");
+    for export in received.iter().flatten() {
+        kill_session_child(export.pid);
+    }
+
+    assert!(
+        matches!(
+            reply,
+            DaemonResponse::TransferSessionsOk { transferred_count: SESSIONS, requested_count: SESSIONS }
+        ),
+        "every session must survive the handover: {reply:?}"
+    );
+    let exports = received.expect("every exported session arrives");
+    assert_eq!(exports.len(), SESSIONS);
+    for export in &exports {
+        let snapshot = export.hub_snapshot.as_ref().expect("the export carries the hub snapshot");
+        assert!(snapshot.next_sequence > 0, "the snapshot holds the output the reader published");
+        assert_eq!(
+            service.output_hub().session_next_sequence(&export.session_id),
+            Some(snapshot.next_sequence),
+            "the predecessor published output the snapshot of {} does not hold",
+            export.session_id
+        );
+    }
+}

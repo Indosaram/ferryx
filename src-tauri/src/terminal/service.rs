@@ -1539,6 +1539,81 @@ mod paste_cancel_tests {
         service.close_session(&id).await.unwrap();
     }
 
+    /// A handover export waits for the reader to park and for the pump to publish, and both run as
+    /// tasks on the runtime that spawned the session. Here an export starts on every worker of that
+    /// runtime at the same moment (each worker is held at a rendezvous until all of them hold one),
+    /// so no worker is left over for the readers and pumps unless the export waits off the workers.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exports_on_every_worker_at_once_still_let_the_readers_publish() {
+        const WORKERS: usize = 2;
+        const BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+        let service = Arc::new(TerminalService::default());
+        let mut ids = Vec::new();
+        let mut held = Vec::new();
+        for _ in 0..WORKERS {
+            let mut cmd = CommandBuilder::new("/bin/sh");
+            cmd.args(["-c", "exec yes"]);
+            let (id, rx) = service.pty_manager().spawn(cmd, 80, 24).unwrap();
+            let (_id, lifecycle) = service.register_output(id.clone(), rx, 80, 24);
+            let (_history, mut chunks) = service.output_hub().subscribe(&id).expect("hub session");
+            tokio::time::timeout(BOUND, chunks.recv())
+                .await
+                .expect("the pump publishes output in time")
+                .expect("the pump publishes output");
+            held.push((lifecycle, chunks));
+            ids.push(id);
+        }
+
+        // A blocking rendezvous: a worker that reaches it stays there until every export task has
+        // a worker of its own, so all workers enter the export together.
+        let arrived = Arc::new((parking_lot::Mutex::new(0usize), parking_lot::Condvar::new()));
+        let exports: Vec<_> = ids
+            .iter()
+            .cloned()
+            .map(|id| {
+                let service = Arc::clone(&service);
+                let arrived = Arc::clone(&arrived);
+                tokio::spawn(async move {
+                    let (count, all_here) = &*arrived;
+                    let mut count = count.lock();
+                    *count += 1;
+                    all_here.notify_all();
+                    let deadline = std::time::Instant::now() + BOUND;
+                    while *count < WORKERS {
+                        assert!(
+                            !all_here.wait_until(&mut count, deadline).timed_out(),
+                            "every export task reaches its own worker"
+                        );
+                    }
+                    drop(count);
+                    service.pty_manager().export_session(&id)
+                })
+            })
+            .collect();
+
+        let hub = service.output_hub();
+        for (id, export) in ids.iter().zip(exports) {
+            let export = tokio::time::timeout(BOUND, export)
+                .await
+                .expect("the export finishes")
+                .expect("the export task completes")
+                .expect("the export parks the reader and publishes its output");
+            let snapshot = export.hub_snapshot.as_ref().expect("hub snapshot");
+            let session = service.get_session(id).unwrap();
+            assert!(
+                session.await_output_published(std::time::Duration::ZERO),
+                "chunks left unpublished after the export"
+            );
+            assert_eq!(hub.session_next_sequence(id), Some(snapshot.next_sequence));
+        }
+
+        service.pty_manager().resume_paused_readers();
+        for id in &ids {
+            service.close_session(id).await.unwrap();
+        }
+    }
+
     /// The exit cleanup drops each session's lifecycle record, so spawn/exit churn leaves none.
     #[tokio::test]
     async fn exited_sessions_leave_no_lifecycle_records() {
