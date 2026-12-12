@@ -311,9 +311,12 @@ mod tests {
         client
             .set_read_timeout(Some(Duration::from_millis(500)))
             .unwrap();
-        let Some(ip) = ferryx_rd_net::direct_path::local_ipv4_candidates().into_iter().next()
+        let Some(ip) = crate::session::self_deliverable_ipv4_candidates()
+            .into_iter()
+            .next()
         else {
-            return; // No non-loopback interface on this machine.
+            eprintln!("skipped: no interface address delivers this process its own datagrams (host firewall)");
+            return;
         };
         let client_address = SocketAddr::new(IpAddr::V4(ip), client.local_addr().unwrap().port());
         let mut direct = DirectPathHost::default();
