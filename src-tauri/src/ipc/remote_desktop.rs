@@ -4652,18 +4652,27 @@ mod transport {
     const POSIX_RD_BRIDGE_CMD: &str =
         "for b in /Applications/Ferryx.app/Contents/MacOS/ferryx-cli \"$HOME/Applications/Ferryx.app/Contents/MacOS/ferryx-cli\" ferryx-cli \"$HOME/.local/bin/ferryx-cli\" /usr/local/bin/ferryx-cli /Applications/Ferryx.app/Contents/MacOS/ferryx; do command -v \"$b\" >/dev/null 2>&1 && exec \"$b\" rd-bridge; [ -x \"$b\" ] && exec \"$b\" rd-bridge; done; printf '%s\\n' '{\"error\":{\"code\":\"RD_HOST_OFFLINE\",\"message\":\"Ferryx is not installed on this SSH host\"}}'; exit 127";
 
+    /// Mirror `POSIX_RD_BRIDGE_CMD`: try the self-updating app install directory ahead of `PATH`
+    /// and standalone `bin` directories so a stale `ferryx-cli.exe` does not hijack `rd-bridge`.
     const WINDOWS_RD_BRIDGE_SCRIPT: &str = concat!(
+        "$installed = @(",
+        "(Join-Path $env:LOCALAPPDATA 'Ferryx\\ferryx-cli.exe'), ",
+        "(Join-Path $env:LOCALAPPDATA 'Ferryx\\ferryx.exe'), ",
+        "(Join-Path $env:ProgramFiles 'Ferryx\\ferryx-cli.exe'), ",
+        "(Join-Path $env:ProgramFiles 'Ferryx\\ferryx.exe')",
+        "); ",
         "$candidates = @(",
         "(Join-Path $env:LOCALAPPDATA 'Ferryx\\bin\\ferryx-cli.exe'), ",
         "(Join-Path $env:USERPROFILE '.local\\bin\\ferryx-cli.exe'), ",
-        "(Join-Path $env:LOCALAPPDATA 'Ferryx\\ferryx.exe'), ",
-        "(Join-Path $env:LOCALAPPDATA 'Microsoft\\WindowsApps\\ferryx.exe'), ",
-        "(Join-Path $env:ProgramFiles 'Ferryx\\ferryx.exe')",
+        "(Join-Path $env:LOCALAPPDATA 'Microsoft\\WindowsApps\\ferryx.exe')",
         "); ",
         "$bin = $null; ",
-        "foreach ($name in @('ferryx-cli.exe', 'ferryx-cli', 'ferryx.exe', 'ferryx')) { ",
-        "  $cmd = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1; ",
-        "  if ($cmd -and $cmd.Source) { $bin = $cmd.Source; break } ",
+        "foreach ($p in $installed) { if ($p -and (Test-Path -LiteralPath $p)) { $bin = $p; break } }; ",
+        "if (-not $bin) { ",
+        "  foreach ($name in @('ferryx-cli.exe', 'ferryx-cli', 'ferryx.exe', 'ferryx')) { ",
+        "    $cmd = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1; ",
+        "    if ($cmd -and $cmd.Source) { $bin = $cmd.Source; break } ",
+        "  } ",
         "}; ",
         "if (-not $bin) { ",
         "  foreach ($p in $candidates) { if ($p -and (Test-Path -LiteralPath $p)) { $bin = $p; break } } ",
@@ -5884,6 +5893,24 @@ mod transport {
             assert!(decoded.contains("ferryx-cli.exe"));
             assert!(decoded.contains("ferryx.exe"));
             assert!(decoded.contains("RD_HOST_OFFLINE"));
+            let win_installed_loop = decoded
+                .find("foreach ($p in $installed)")
+                .expect("installed Windows app candidates are checked");
+            let win_path_loop = decoded
+                .find("Get-Command $name")
+                .expect("PATH lookup remains a fallback");
+            let win_fallback_loop = decoded
+                .find("foreach ($p in $candidates)")
+                .expect("standalone bin directories remain a fallback");
+            assert!(
+                win_installed_loop < win_path_loop && win_path_loop < win_fallback_loop,
+                "installed Windows Ferryx binaries must precede PATH and standalone bin fallbacks"
+            );
+            assert!(
+                decoded.contains("'Ferryx\\ferryx-cli.exe'")
+                    && decoded.contains("'Ferryx\\bin\\ferryx-cli.exe'"),
+                "both installed root CLI and legacy bin fallback must be present"
+            );
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
