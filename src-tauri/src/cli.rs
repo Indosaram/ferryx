@@ -5818,7 +5818,7 @@ pub fn run_rd_bridge_cli() -> i32 {
 /// all, so the daemon died with STATUS_STACK_OVERFLOW and took every PTY with it (survival gate
 /// run 20261210t010626z, three crash dumps with the same chain). The reservation is virtual; only
 /// touched pages are committed.
-const DAEMON_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const DAEMON_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 /// Blocking-pool ceiling of the daemon runtime (tokio's default is 512). Mostly short disk, git
 /// and keeper calls. The cap is shared with `block_in_place`, which hands its worker off through the
