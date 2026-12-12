@@ -634,6 +634,13 @@ impl CheckpointClock {
         self.ready(now)
             && now.saturating_duration_since(self.last_at) >= self.cadence.max_interval
     }
+
+    /// The first instant at which [`Self::interval_elapsed`] holds: the interval after the last
+    /// commit or attempt, or the end of a retry backoff if that is later. `None` when it never does.
+    pub fn interval_deadline(&self) -> Option<Instant> {
+        let due = self.last_at.checked_add(self.cadence.max_interval)?;
+        Some(self.retry_after.map_or(due, |retry_at| retry_at.max(due)))
+    }
 }
 
 /// What one bounded tail read produced.
@@ -1746,6 +1753,24 @@ impl KeeperOwnership {
             .interval_elapsed(now)
     }
 
+    /// When [`Self::checkpoint_interval_elapsed`] next turns true for `session_id`.
+    pub fn checkpoint_interval_deadline(&self, session_id: &str, now: Instant) -> Option<Instant> {
+        let mut clocks = self.clocks.lock();
+        clocks
+            .entry(session_id.to_string())
+            .or_insert_with(|| CheckpointClock::new(self.cadence, now))
+            .interval_deadline()
+    }
+
+    /// How many checkpoint attempts in a row have failed for `session_id`.
+    pub fn checkpoint_failures(&self, session_id: &str) -> u32 {
+        self.clocks
+            .lock()
+            .get(session_id)
+            .map(CheckpointClock::consecutive_failures)
+            .unwrap_or(0)
+    }
+
     /// Seeds a session's clock with the offset the keeper already holds a checkpoint at.
     ///
     /// Call this when a pump starts. A fresh process has no clock, so without the seed its first
@@ -1884,8 +1909,9 @@ pub struct KeeperRuntime {
     pump_epochs: Arc<parking_lot::Mutex<BTreeMap<String, u64>>>,
     /// One nudge per pump, so a keystroke is drained at once instead of at the next idle interval.
     /// A send carries no payload and a full channel is not an error: it means the pump is already
-    /// awake and will read the bytes the nudge was about.
-    wakes: Arc<parking_lot::Mutex<BTreeMap<String, SyncSender<()>>>>,
+    /// awake and will read the bytes the nudge was about. Removing the entry is how a pump learns
+    /// its session closed.
+    wakes: Arc<parking_lot::Mutex<BTreeMap<String, PumpWake>>>,
     /// How many trailing bytes a recovery reads from the keeper's log, when the runtime knows.
     ///
     /// Set from the hub the recovered bytes are published into, so the first chunk a recovery
@@ -1909,8 +1935,13 @@ const KEEPER_OUTPUT_CAPACITY: usize = 1024;
 /// How long direct input waits for a PTY that is not draining, like the keeper's own `WRITE`.
 const DIRECT_INPUT_BUDGET: Duration = Duration::from_secs(2);
 
-/// How long a direct reader waits for output before it looks at the checkpoint clock again.
-const DIRECT_IDLE_WAIT: Duration = Duration::from_secs(1);
+/// What the runtime holds for one pump, dropped together when the session closes: the nudge, and
+/// the write end of a socket pair whose read end the pump polls beside the PTY. Its close is what
+/// wakes an idle direct reader, which otherwise sleeps in `poll` with no timeout.
+struct PumpWake {
+    nudge: SyncSender<()>,
+    _closed: std::os::unix::net::UnixStream,
+}
 
 /// Most bytes one catch-up page copies out of the shared log after an acquire.
 const DIRECT_CATCH_UP_BYTES: usize = 512 * 1024;
@@ -2157,10 +2188,19 @@ struct KeeperPump {
     host: KeeperSessionHost,
     floor: Option<u64>,
     offset: u64,
+    /// Whether the wall-clock half of the checkpoint cadence still has work: output was forwarded
+    /// since the last attempt, or that attempt left something to retry. A direct reader arms a
+    /// timer only while it is set, so a quiet session sleeps without one.
+    checkpoint_armed: bool,
 }
 
 impl KeeperPump {
-    fn run(&mut self, wake_rx: &std::sync::mpsc::Receiver<()>, handoff: &PtyHandoff) {
+    fn run(
+        &mut self,
+        wake_rx: &std::sync::mpsc::Receiver<()>,
+        closed: &std::os::unix::net::UnixStream,
+        handoff: &PtyHandoff,
+    ) {
         // Start responsive: a session that just spawned usually has a prompt to deliver.
         let mut wait = KEEPER_POLL_BUSY;
         // A pooled connection that fails once is replaced by the next poll. A run of them means the
@@ -2174,7 +2214,7 @@ impl KeeperPump {
             if Instant::now() >= acquire_at {
                 match handoff.acquire(&self.session_id, self.epoch) {
                     Some(pty) => {
-                        if matches!(self.read_direct(pty, handoff, wake_rx), DirectEnd::Closed) {
+                        if matches!(self.read_direct(pty, handoff, wake_rx, closed), DirectEnd::Closed) {
                             return;
                         }
                         acquire_backoff = ACQUIRE_RETRY_FIRST;
@@ -2213,13 +2253,19 @@ impl KeeperPump {
     /// Reads the acquired PTY until it has to go back to the keeper. First delivers what the keeper
     /// published before the handoff, from this pump's offset, so nothing between the last page and
     /// the acquire is skipped.
+    ///
+    /// Event-driven: the reader sleeps in `poll` on the master, the handoff's stop channel and the
+    /// session's close, with a timeout only while a checkpoint is pending, so an idle session costs
+    /// no wakeup. A keeper that took the PTY back is noticed at the next readiness, before any read.
     fn read_direct(
         &mut self,
         mut pty: ferryx_ptykeeper::handoff::DirectPty,
         handoff: &PtyHandoff,
         wake_rx: &std::sync::mpsc::Receiver<()>,
+        closed: &std::os::unix::net::UnixStream,
     ) -> DirectEnd {
         use ferryx_ptykeeper::handoff::DirectRead;
+        use std::os::fd::AsRawFd;
         while self.offset < pty.head() {
             let event = match pty.log().read(self.offset, DIRECT_CATCH_UP_BYTES) {
                 Ok(page) if page.data.is_empty() => break,
@@ -2237,26 +2283,34 @@ impl KeeperPump {
                 return DirectEnd::Closed;
             }
         }
-        let stop = handoff.stop_fd();
+        let stops: Vec<std::os::fd::RawFd> = handoff.stop_fd().into_iter().chain([closed.as_raw_fd()]).collect();
         loop {
-            let (fenced, end) = match pty.read_once(stop, DIRECT_IDLE_WAIT) {
+            let (fenced, end) = match pty.read_once(&stops, self.checkpoint_wait()) {
                 Ok(DirectRead::Data { offset, bytes }) => {
                     if self.apply(AttachedEvent::Output { sequence_offset: offset, data: bytes }).is_none() {
                         (false, DirectEnd::Closed)
                     } else {
-                        self.checkpoint_on_interval();
                         continue;
                     }
                 }
+                // The checkpoint timer, or a signal: nothing else ends a wait without readiness.
                 Ok(DirectRead::Idle) => {
-                    if matches!(wake_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)) {
-                        (false, DirectEnd::Closed)
-                    } else {
-                        self.checkpoint_on_interval();
-                        continue;
-                    }
+                    self.checkpoint_on_interval();
+                    continue;
                 }
-                Ok(DirectRead::Stopped | DirectRead::Eof) => (false, DirectEnd::Paged),
+                // The session's close and the handoff's stop share the stop set; a dropped nudge
+                // tells them apart, because it goes with the close.
+                Ok(DirectRead::Stopped) => {
+                    let closed = loop {
+                        match wake_rx.try_recv() {
+                            Ok(()) => continue,
+                            Err(std::sync::mpsc::TryRecvError::Empty) => break false,
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => break true,
+                        }
+                    };
+                    (false, if closed { DirectEnd::Closed } else { DirectEnd::Paged })
+                }
+                Ok(DirectRead::Eof) => (false, DirectEnd::Paged),
                 Ok(DirectRead::Fenced) => (true, DirectEnd::Paged),
                 Err(error) => {
                     tracing::warn!(session_id = %self.session_id, %error, "direct PTY read failed; paging the keeper instead");
@@ -2367,6 +2421,7 @@ impl KeeperPump {
                     status.sequence_offset = self.offset;
                 }
                 let produced = data.len() as u64;
+                self.checkpoint_armed = true;
                 // A dropped receiver means nobody will read this session again.
                 if !self.sink.blocking_bytes(sequence_offset, data) {
                     return None;
@@ -2382,7 +2437,7 @@ impl KeeperPump {
         }
     }
 
-    fn checkpoint_on_interval(&self) {
+    fn checkpoint_on_interval(&mut self) {
         if self
             .ownership
             .checkpoint_interval_elapsed(&self.session_id, Instant::now())
@@ -2391,7 +2446,25 @@ impl KeeperPump {
         }
     }
 
-    fn checkpoint(&self) {
+    /// How long a direct reader may sleep before the wall-clock cadence needs it; `None` (no
+    /// timeout) when nothing is pending.
+    fn checkpoint_wait(&self) -> Option<Duration> {
+        if !self.checkpoint_armed {
+            return None;
+        }
+        let now = Instant::now();
+        self.ownership
+            .checkpoint_interval_deadline(&self.session_id, now)
+            .map(|deadline| deadline.saturating_duration_since(now))
+    }
+
+    /// One attempt. It leaves the cadence armed only when another attempt can still change
+    /// something without new output: a failure the backoff retries, or a commit that advanced but
+    /// did not reach what this pump delivered (the state lagged). A postponement, which nothing but
+    /// new output can change, disarms it.
+    fn checkpoint(&mut self) {
+        let failures = self.ownership.checkpoint_failures(&self.session_id);
+        let committed = self.ownership.committed_offset(&self.session_id);
         run_checkpoint(
             &self.ownership,
             &self.checkpoints,
@@ -2400,6 +2473,11 @@ impl KeeperPump {
             self.epoch,
             self.offset,
         );
+        let failures_now = self.ownership.checkpoint_failures(&self.session_id);
+        let committed_now = self.ownership.committed_offset(&self.session_id);
+        let retry = failures_now > failures && failures_now < CHECKPOINT_FAILURES_BEFORE_QUIET;
+        let lagged = committed_now > committed && committed_now < self.offset;
+        self.checkpoint_armed = retry || lagged;
     }
 }
 
@@ -2816,7 +2894,7 @@ impl KeeperRuntime {
     /// already awake and will read the bytes this nudge was about.
     fn wake(&self, session_id: &str) {
         if let Some(wake) = self.wakes.lock().get(session_id) {
-            let _ = wake.try_send(());
+            let _ = wake.nudge.try_send(());
         }
     }
 
@@ -2932,6 +3010,8 @@ impl KeeperRuntime {
         sink: PumpSink,
     ) -> Result<(RecoveredSession, KeeperSessionStatus), KeeperSessionError> {
         let (wake_tx, wake_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (closed_tx, closed_rx) = std::os::unix::net::UnixStream::pair()
+            .map_err(|error| KeeperSessionError::Incompatible(format!("no close channel for {session_id}: {error}")))?;
         // Everything the reader must see, in the order it must see it, is queued *before* any
         // runtime entry exists. A failure here therefore needs no unwind: nothing was registered.
         //
@@ -2963,7 +3043,13 @@ impl KeeperRuntime {
             )));
         }
         self.pump_epochs.lock().insert(session_id.to_string(), epoch);
-        self.wakes.lock().insert(session_id.to_string(), wake_tx);
+        self.wakes.lock().insert(
+            session_id.to_string(),
+            PumpWake {
+                nudge: wake_tx,
+                _closed: closed_tx,
+            },
+        );
         let gap = recovered.replay_gap;
         // What the keeper already holds a checkpoint at, when that is knowable: the retained suffix
         // begins exactly where the committed state ends, so `delivered - replayed_len` is that
@@ -2987,13 +3073,15 @@ impl KeeperRuntime {
             // resumes at it instead of waiting for a reattach that may never come.
             floor: gap.map(|gap| gap.available_from_sequence),
             offset: delivered,
+            // Whatever was recovered may postdate the keeper's checkpoint: one interval attempt.
+            checkpoint_armed: true,
         };
         let handoff = Arc::clone(&self.handoff);
         std::thread::Builder::new()
             .name(format!("ferryx-keeper-replay-{session_id}"))
             .spawn(move || {
                 let mut pump = pump;
-                pump.run(&wake_rx, &handoff);
+                pump.run(&wake_rx, &closed_rx, &handoff);
                 // This pump is the only publisher for the session, so its end is the seam where the
                 // cadence state can no longer advance: dropping it keeps a later attach from
                 // inheriting a stale backoff or a committed offset belonging to a dead pump.
@@ -3933,6 +4021,34 @@ mod tests {
         assert!(clock.interval_elapsed(at(start, 60)));
     }
 
+    /// A direct reader sleeps exactly until the wall-clock half comes due, so the deadline must be
+    /// the first instant `interval_elapsed` holds, a retry backoff included.
+    #[test]
+    fn the_interval_deadline_is_the_first_instant_the_interval_has_elapsed() {
+        let start = Instant::now();
+        let cadence = CheckpointCadence::default();
+        let mut clock = CheckpointClock::new(cadence, start);
+        let due = clock.interval_deadline().expect("a finite cadence comes due");
+        assert_eq!(due, at(start, 60));
+        assert!(!clock.interval_elapsed(due - Duration::from_millis(1)));
+        assert!(clock.interval_elapsed(due));
+        for _ in 0..CHECKPOINT_FAILURES_BEFORE_QUIET {
+            clock.skipped(start, true);
+        }
+        let backoff_end = clock.interval_deadline().expect("a backoff ends");
+        assert_eq!(backoff_end, start + checkpoint_retry_delay(CHECKPOINT_FAILURES_BEFORE_QUIET, cadence));
+        assert!(!clock.interval_elapsed(backoff_end - Duration::from_millis(1)));
+        assert!(clock.interval_elapsed(backoff_end));
+        let never = CheckpointClock::new(
+            CheckpointCadence {
+                max_interval: Duration::MAX,
+                ..cadence
+            },
+            start,
+        );
+        assert_eq!(never.interval_deadline(), None);
+    }
+
     #[test]
     fn an_anchor_seeds_the_committed_offset_so_the_first_commit_is_not_stale() {
         let start = Instant::now();
@@ -4324,6 +4440,36 @@ mod direct_read_tests {
             std::thread::yield_now();
         }
         runtime.close("direct-1").expect("close");
+    }
+
+    /// F2 M4: an idle direct reader sleeps in `poll` with no timeout, so nothing but an event can
+    /// end its wait. The session's close is one: dropping the runtime's entry for the session (what
+    /// `close` does once the keeper confirmed) wakes it, and it gives the PTY back.
+    #[test]
+    fn an_idle_direct_reader_is_woken_by_its_sessions_close_not_by_a_timer() {
+        let dir = tempfile::tempdir().expect("runtime dir");
+        start_keeper(dir.path());
+        let ownership = Arc::new(KeeperOwnership::new(
+            OwnershipStore::in_runtime_dir(dir.path()),
+            CheckpointCadence::default(),
+        ));
+        let runtime = KeeperRuntime::new(KeeperSessionHost::new(dir.path()), ownership);
+        let spec = KeeperSpawnSpec {
+            session_id: "idle-1".into(),
+            argv: vec!["/bin/sh".into(), "-c".into(), "printf READY; exec cat".into()],
+            env: Vec::new(),
+            cwd: None,
+            cols: 80,
+            rows: 24,
+            request_id: "idle-1-spawn".into(),
+        };
+        let (_record, mut rx) = runtime.spawn(&spec).expect("spawn");
+        let mut seen = Vec::new();
+        await_bytes(&mut rx, &mut seen, b"READY");
+        await_direct_readers(&runtime, 1);
+        runtime.wakes.lock().remove("idle-1");
+        await_direct_readers(&runtime, 0);
+        runtime.close("idle-1").expect("close");
     }
 
     /// A stand-in keeper on `dir`'s socket: it grants the first `grants` `ACQUIRE_PTY`s and answers

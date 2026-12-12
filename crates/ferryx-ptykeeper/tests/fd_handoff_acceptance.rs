@@ -168,7 +168,7 @@ fn read_until(pty: &mut DirectPty, needle: &[u8]) -> Vec<u8> {
     let mut seen = Vec::new();
     while !seen.windows(needle.len()).any(|window| window == needle) {
         assert!(Instant::now() < deadline, "the direct reader never saw {:?}", String::from_utf8_lossy(needle));
-        match pty.read_once(None, Duration::from_millis(200)).expect("read") {
+        match pty.read_once(&[], Some(Duration::from_millis(200))).expect("read") {
             DirectRead::Data { bytes, .. } => seen.extend(bytes),
             DirectRead::Idle => {}
             other => panic!("direct reader ended: {other:?}"),
@@ -245,7 +245,7 @@ fn acquire_release_and_eof_move_the_pty_between_keeper_and_daemon() {
     let deadline = Instant::now() + WAIT;
     loop {
         assert!(Instant::now() < deadline, "the superseded reader was never fenced");
-        match again.read_once(None, Duration::from_millis(200)).expect("read") {
+        match again.read_once(&[], Some(Duration::from_millis(200))).expect("read") {
             DirectRead::Fenced => break,
             DirectRead::Data { bytes, .. } => panic!("a superseded reader published {bytes:?}"),
             DirectRead::Idle => {}
@@ -589,7 +589,7 @@ fn run_reader() -> ! {
         }
     }
     loop {
-        match pty.read_once(stop, Duration::from_millis(500)).unwrap() {
+        match pty.read_once(stop.as_slice(), Some(Duration::from_millis(500))).unwrap() {
             DirectRead::Data { offset, bytes } => {
                 assert_eq!(offset, from, "the direct reader continues the recovered stream");
                 from += bytes.len() as u64;

@@ -213,9 +213,9 @@ impl HandoffClient {
 pub enum DirectRead {
     /// Published at byte `offset` of the session's output.
     Data { offset: u64, bytes: Vec<u8> },
-    /// Nothing within the timeout.
+    /// Nothing within the timeout (or a signal interrupted the wait).
     Idle,
-    /// The stop descriptor became readable.
+    /// One of the stop descriptors became readable.
     Stopped,
     /// The child closed the PTY.
     Eof,
@@ -260,22 +260,25 @@ impl DirectPty {
         &self.log
     }
 
-    /// Waits up to `timeout` for output (or for `stop` to become readable), then reads once,
-    /// straight into the shared log.
-    pub fn read_once(&mut self, stop: Option<RawFd>, timeout: Duration) -> Result<DirectRead, RawLogError> {
-        let mut fds = [
-            libc::pollfd { fd: self.master.as_raw_fd(), events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: stop.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
-        ];
-        let millis = timeout.as_millis().min(i32::MAX as u128) as i32;
+    /// Waits for output, for any of `stops` to become readable, or for `timeout` (`None`: no
+    /// timeout, so an idle PTY costs no wakeup), then reads once, straight into the shared log.
+    pub fn read_once(&mut self, stops: &[RawFd], timeout: Option<Duration>) -> Result<DirectRead, RawLogError> {
+        let mut fds: Vec<libc::pollfd> = std::iter::once(self.master.as_raw_fd())
+            .chain(stops.iter().copied())
+            .map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 })
+            .collect();
+        // Rounded up, so a deadline is never reported as reached a fraction of a millisecond early.
+        let millis = timeout.map_or(-1, |timeout| timeout.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32);
         let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, millis) };
-        if ready > 0 && fds[1].revents != 0 {
-            return Ok(DirectRead::Stopped);
-        }
         // A keeper that took the PTY back also reads it, so this reader may never see the master
-        // readable again: the writer epoch, not a read, is what tells it that it was fenced.
+        // readable again: the writer epoch, not a read, is what tells it that it was fenced. Checked
+        // before the stops, so a fenced reader never answers `Stopped` and gives back a PTY it no
+        // longer holds.
         if self.log.raw().writer_epoch() != self.writer_epoch {
             return Ok(DirectRead::Fenced);
+        }
+        if ready > 0 && fds[1..].iter().any(|fd| fd.revents != 0) {
+            return Ok(DirectRead::Stopped);
         }
         if ready <= 0 || fds[0].revents == 0 {
             return Ok(DirectRead::Idle);
