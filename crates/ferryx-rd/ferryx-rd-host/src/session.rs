@@ -11737,6 +11737,27 @@ mod tests {
         }
     }
 
+    /// The idle accept loop's wake rate is set by this wait, so it must block for its whole
+    /// timeout on an idle listener and return as soon as a connection is pending.
+    #[cfg(any(unix, target_os = "windows"))]
+    #[test]
+    fn an_idle_listener_wait_blocks_until_timeout_and_wakes_on_a_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let started = Instant::now();
+        wait_for_connection(&listener, Duration::from_millis(600)).unwrap();
+        let idle = started.elapsed();
+        assert!(idle >= Duration::from_millis(500), "idle wait returned after {idle:?}");
+
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let started = Instant::now();
+        wait_for_connection(&listener, Duration::from_secs(30)).unwrap();
+        let woken = started.elapsed();
+        assert!(woken < Duration::from_secs(5), "pending connection took {woken:?}");
+        assert!(listener.accept().is_ok());
+    }
+
     #[test]
     fn test_serve_with_stop_exits_when_flag_set() {
         let directory = tempdir().unwrap();
