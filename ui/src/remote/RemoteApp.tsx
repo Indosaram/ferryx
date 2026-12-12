@@ -3861,11 +3861,12 @@ export const RemoteHostConnection: React.FC<{
         workspaceId: model.context.workspaceId,
         worktreeSlug: prevTab.worktreeSlug ?? model.context.worktreeSlug,
         worktreeLabel: prevTab.worktreeLabel ?? model.context.worktreeLabel,
+        worktreePath: prevTab.worktreePath ?? model.context.worktreePath ?? null,
         tabId: prevTab.id,
         sessionId: prevTab.sessionId,
       });
     }
-  }, [currentIndex, model.context.workspaceId, model.context.worktreeLabel, model.context.worktreeSlug, selectContext, swipePanes]);
+  }, [currentIndex, model.context.workspaceId, model.context.worktreeLabel, model.context.worktreePath, model.context.worktreeSlug, selectContext, swipePanes]);
 
   const handleTakeOverTerminal = useCallback((sessionId: string) => {
     // Keep the remount and its authority atomic even when React batches retry updates.
@@ -3881,11 +3882,12 @@ export const RemoteHostConnection: React.FC<{
         workspaceId: model.context.workspaceId,
         worktreeSlug: nextTab.worktreeSlug ?? model.context.worktreeSlug,
         worktreeLabel: nextTab.worktreeLabel ?? model.context.worktreeLabel,
+        worktreePath: nextTab.worktreePath ?? model.context.worktreePath ?? null,
         tabId: nextTab.id,
         sessionId: nextTab.sessionId,
       });
     }
-  }, [currentIndex, model.context.workspaceId, model.context.worktreeLabel, model.context.worktreeSlug, selectContext, swipePanes]);
+  }, [currentIndex, model.context.workspaceId, model.context.worktreeLabel, model.context.worktreePath, model.context.worktreeSlug, selectContext, swipePanes]);
 
   const activeTerminal = model.context.activeTerminal;
   const effectiveSessionId = initialAccountTarget
@@ -7214,6 +7216,7 @@ export const RemoteHostConnection: React.FC<{
           workspaceId: model.context.workspaceId,
           worktreeSlug: model.context.worktreeSlug,
           worktreeLabel: model.context.worktreeLabel,
+          worktreePath: model.context.worktreePath ?? null,
         };
       }
       const candidateSections = machineId
@@ -7230,6 +7233,7 @@ export const RemoteHostConnection: React.FC<{
                 workspaceId: node.workspaceId,
                 worktreeSlug: node.worktreeSlug,
                 worktreeLabel: node.worktreeSlug ?? node.label,
+                worktreePath: node.path ?? null,
               };
             }
           }
@@ -7245,6 +7249,7 @@ export const RemoteHostConnection: React.FC<{
           workspaceId: opt.workspaceId,
           worktreeSlug: opt.worktreeSlug,
           worktreeLabel: opt.worktreeLabel,
+          worktreePath: opt.worktreePath ?? null,
         };
       }
       return null;
@@ -7257,6 +7262,7 @@ export const RemoteHostConnection: React.FC<{
         workspaceId: model.context.workspaceId,
         worktreeSlug: model.context.worktreeSlug,
         worktreeLabel: model.context.worktreeLabel,
+        worktreePath: model.context.worktreePath ?? null,
       };
     }
     return findInMachine(null);
@@ -7319,11 +7325,12 @@ export const RemoteHostConnection: React.FC<{
               workspaceId: phoneWorktreeTarget.workspaceId,
               worktreeSlug: phoneWorktreeTarget.worktreeSlug,
               worktreeLabel: phoneWorktreeTarget.worktreeLabel,
+              worktreePath: phoneWorktreeTarget.worktreePath ?? null,
               sessionId: null,
             }, true);
             return;
           }
-          void selectContext({ workspaceId: phoneWorktreeTarget.workspaceId, worktreeSlug: phoneWorktreeTarget.worktreeSlug, worktreeLabel: phoneWorktreeTarget.worktreeLabel }, true).then((ok) => {
+          void selectContext({ workspaceId: phoneWorktreeTarget.workspaceId, worktreeSlug: phoneWorktreeTarget.worktreeSlug, worktreeLabel: phoneWorktreeTarget.worktreeLabel, worktreePath: phoneWorktreeTarget.worktreePath ?? null }, true).then((ok) => {
             if (ok) phoneNav.openSession();
           });
         }}
@@ -7629,7 +7636,7 @@ export const RemoteHostConnection: React.FC<{
         }}
         onCreateTerminal={() => {
           if (!model.context.workspaceId) return;
-          void selectContext({ workspaceId: model.context.workspaceId, worktreeSlug: model.context.worktreeSlug, worktreeLabel: model.context.worktreeLabel }, true);
+          void selectContext({ workspaceId: model.context.workspaceId, worktreeSlug: model.context.worktreeSlug, worktreeLabel: model.context.worktreeLabel, worktreePath: model.context.worktreePath ?? null }, true);
         }}
         onCreateWorktree={createWorktree}
         // No terminal to mirror: the mirror draws its own empty state with these actions.
@@ -7961,6 +7968,7 @@ export const RemoteHostConnection: React.FC<{
               workspaceId: model.context.workspaceId,
               worktreeSlug: model.context.worktreeSlug,
               worktreeLabel: model.context.worktreeLabel,
+              worktreePath: model.context.worktreePath ?? null,
             },
             true,
           );
@@ -7977,6 +7985,7 @@ export const RemoteHostConnection: React.FC<{
               workspaceId: model.context.workspaceId,
               worktreeSlug: model.context.worktreeSlug,
               worktreeLabel: model.context.worktreeLabel,
+              worktreePath: model.context.worktreePath ?? null,
             },
             true,
           );
