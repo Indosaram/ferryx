@@ -3,6 +3,7 @@ import React, { useEffect, useMemo, useRef, useState, type ReactNode } from "rea
 import type { SidebarViewId } from "../components/sidebar/SidebarViewTabs";
 import { IconButton } from "../components/ui/IconButton";
 import { buildRemoteInventory, declaresOwnProperty, type RemoteInventoryModel } from "./remoteInventoryView";
+import { normalizeRemotePath } from "./remoteSessionInventory";
 import { RemoteSidebar, type RemoteSidebarTarget } from "./RemoteSidebar";
 import { RemoteTerminalTabStrip, stripTabs, type RemoteStripTab } from "./RemoteTerminalTabStrip";
 import type { RemoteSidebarSection } from "./useRemoteSidebarModel";
@@ -17,6 +18,7 @@ export type RemoteTerminalTabInfo = {
   agentType?: string;
   worktreeSlug?: string | null;
   worktreeLabel?: string;
+  worktreePath?: string | null;
   sessionId?: string;
   /** Declared only when the pane knows its workspace; an absent field falls back to the context. */
   workspaceId?: string | null;
@@ -46,6 +48,7 @@ export type RemoteContext = {
   workspaceId: string | null;
   worktreeSlug: string | null;
   worktreeLabel: string | null;
+  worktreePath?: string | null;
   activeTerminal: RemoteTerminalItem | null;
   activeTabId?: string | null;
   terminalTabs?: RemoteTerminalTabInfo[];
@@ -58,6 +61,8 @@ export type RemoteContextOption = {
   workspaceId: string;
   worktreeSlug: string | null;
   worktreeLabel: string | null;
+  /** Filesystem path for an unmanaged/external Git worktree (`worktreeSlug === null` outside the repo root). */
+  worktreePath?: string | null;
   tabId?: string | null;
   sessionId?: string | null;
   sessionLabel?: string;
@@ -585,10 +590,14 @@ export function paneSelectionOption(
   const worktreeLabel = declaredSlug
     ? tab.worktreeLabel ?? worktreeSlug
     : tab.worktreeLabel ?? model.context.worktreeLabel;
+  const worktreePath = declaresOwnProperty(tab, "worktreePath")
+    ? tab.worktreePath ?? null
+    : (!declaredSlug || worktreeSlug === model.context.worktreeSlug ? model.context.worktreePath ?? null : null);
   return {
     workspaceId,
     worktreeSlug,
     worktreeLabel,
+    ...(worktreePath ? { worktreePath } : {}),
     tabId: tab.id,
     sessionId: tab.sessionId,
     ...(tab.daemonEpoch !== null && tab.daemonEpoch !== undefined
@@ -600,21 +609,51 @@ export function paneSelectionOption(
 /** The option a sidebar row selects: the inventory's own option for that worktree when one
  * exists (it carries the account machine), otherwise the row's identity. */
 export function sidebarRowOption(model: RemoteWorkspaceModel, target: RemoteSidebarTarget): RemoteContextOption {
-  const { node } = target;
+  const { node, project } = target;
   const accountMachines =
     model.options.some((option) => option.machineId !== undefined) ||
     (target.machineId !== "" && target.machineId !== "direct");
-  const known = model.options.find((option) =>
+  const pairedOwner = node.workspaceId.startsWith("daemon:")
+    ? project.members.find((m) => m.workspaceId === node.workspaceId && m.kind === "paired")?.machineId ?? null
+    : null;
+  const effectiveMachineId = pairedOwner ?? target.machineId;
+  const nodePath = normalizeRemotePath(node.path);
+  const rootNode = project.worktrees.find(
+    (w) => w.workspaceId === node.workspaceId && w.worktreeSlug === null,
+  );
+  const rootPath = normalizeRemotePath(rootNode?.path);
+  const isNonRootUnmanaged =
+    node.worktreeSlug === null &&
+    nodePath !== null &&
+    rootPath !== null &&
+    nodePath !== rootPath;
+
+  const sameScope = (option: RemoteContextOption) =>
     !option.sessionId &&
     option.workspaceId === node.workspaceId &&
     option.worktreeSlug === node.worktreeSlug &&
-    (!accountMachines || option.machineId === target.machineId));
-  if (known) return known;
+    (!accountMachines || option.machineId === effectiveMachineId);
+
+  if (node.worktreeSlug === null && nodePath) {
+    const exactByPath = model.options.find(
+      (option) => sameScope(option) && option.worktreePath && normalizeRemotePath(option.worktreePath) === nodePath,
+    );
+    if (exactByPath) return exactByPath;
+    if (!isNonRootUnmanaged) {
+      const rootKnown = model.options.find((option) => sameScope(option) && !option.worktreePath);
+      if (rootKnown) return rootKnown;
+    }
+  } else {
+    const known = model.options.find(sameScope);
+    if (known) return known;
+  }
+
   return {
     workspaceId: node.workspaceId,
     worktreeSlug: node.worktreeSlug,
     worktreeLabel: node.worktreeSlug ?? node.label,
-    ...(accountMachines ? { machineId: target.machineId } : {}),
+    ...(isNonRootUnmanaged ? { worktreePath: node.path } : {}),
+    ...(accountMachines ? { machineId: effectiveMachineId } : {}),
   };
 }
 
