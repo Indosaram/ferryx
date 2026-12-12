@@ -2637,7 +2637,7 @@ async fn ssh_bridge_supervised_stdio_direction_round_trip() {
 #[cfg(unix)]
 #[tokio::test]
 async fn ssh_bridge_supervised_mux_preserves_exit_code_127() {
-    let pool = std::sync::Arc::new(crate::ssh::transport_unix_mux::MuxSupervisorPool::new(
+    let pool = std::sync::Arc::new(crate::ssh::transport_unix::MuxSupervisorPool::new(
         true,
         None,
         Some(300),
