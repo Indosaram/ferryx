@@ -370,7 +370,7 @@ mod tests {
                         let output = DaemonStreamMessage::Output {
                             session_id: "s1".into(),
                             sequence: 2,
-                            data: std::borrow::Cow::Borrowed(&b"\r\nLIVE_OUTPUT"[..]),
+                            data: bytes::Bytes::from_static(b"\r\nLIVE_OUTPUT"),
                             metrics_read_unix_micros: None,
                         };
                         encode_daemon_stream_message(&output, false, &mut wire).expect("output frame");

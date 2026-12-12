@@ -17496,7 +17496,7 @@ mod tests {
     /// stream within 500 ms of the program drawing its approval card.
     #[tokio::test]
     async fn attach_stream_carries_the_daemons_screen_readings() {
-        use crate::daemon::protocol::{read_daemon_stream_message, DaemonStreamRead};
+        use crate::daemon::protocol::{DaemonStreamDecoder, DaemonStreamRead};
         const APPROVAL_SCREEN: &str =
             include_str!("../remote/reference_chat/fixtures/claude/prompt/approval-command.screen");
         let (directory, script) = crate::ipc::run_blocking(|| {
@@ -17565,18 +17565,19 @@ mod tests {
                 .await.expect("response within bound").unwrap();
         }
         assert!(line.contains("attachOk"), "{line}");
+        let mut decoder = DaemonStreamDecoder::new(false, session_id.clone());
 
         // Reads frames until `wanted` picks one, returning it with every agent frame before it.
         async fn next_agent_frame<R: tokio::io::AsyncBufRead + Unpin>(
             reader: &mut R,
-            session_id: &str,
-            line: &mut String,
+            decoder: &mut DaemonStreamDecoder,
             wanted: impl Fn(&DaemonStreamMessage<'static>) -> bool,
         ) -> (DaemonStreamMessage<'static>, Vec<DaemonStreamMessage<'static>>) {
             let mut seen = Vec::new();
             tokio::time::timeout(Duration::from_secs(20), async {
                 loop {
-                    match read_daemon_stream_message(reader, false, session_id, line)
+                    match decoder
+                        .read(reader)
                         .await
                         .expect("read stream frame")
                     {
@@ -17586,7 +17587,7 @@ mod tests {
                             | DaemonStreamMessage::AgentState { .. }),
                         ) => seen.push(message),
                         DaemonStreamRead::Message(_) => {}
-                        DaemonStreamRead::Unrecognized => panic!("a frame this build cannot decode: {line}"),
+                        DaemonStreamRead::Unrecognized => panic!("a frame this build cannot decode"),
                         DaemonStreamRead::End => panic!("stream ended"),
                     }
                 }
@@ -17604,7 +17605,7 @@ mod tests {
             .terminal_service()
             .write_input(&session_id, format!("/bin/sh '{}'\n", script.display()).as_bytes())
             .expect("start the fake agent");
-        let (working, _) = next_agent_frame(&mut reader, &session_id, &mut line, screen_state("working")).await;
+        let (working, _) = next_agent_frame(&mut reader, &mut decoder, screen_state("working")).await;
         let screen_agent = match &working {
             DaemonStreamMessage::AgentScreen { agent: Some(agent), .. } => agent.to_string(),
             other => panic!("a working reading names its agent: {other:?}"),
@@ -17621,7 +17622,7 @@ mod tests {
             outcome: None,
             kind: None,
         });
-        let (report, before) = next_agent_frame(&mut reader, &session_id, &mut line, |message| {
+        let (report, before) = next_agent_frame(&mut reader, &mut decoder, |message| {
             matches!(message, DaemonStreamMessage::AgentState { .. })
         })
         .await;
@@ -17642,7 +17643,7 @@ mod tests {
             .terminal_service()
             .write_input(&session_id, b"\n")
             .expect("advance the fake agent");
-        let (blocked, _) = next_agent_frame(&mut reader, &session_id, &mut line, screen_state("blocked")).await;
+        let (blocked, _) = next_agent_frame(&mut reader, &mut decoder, screen_state("blocked")).await;
         let blocked_ms = stepped.elapsed().as_millis();
         eprintln!("L27_DAEMON_BLOCKED_FRAME_MS={blocked_ms} screen_agent={screen_agent} frame={blocked:?}");
         assert!(blocked_ms < 500, "the blocked reading took {blocked_ms} ms");
