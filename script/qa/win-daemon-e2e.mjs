@@ -45,7 +45,12 @@ export function parsePtyOutput(text) {
 }
 
 const deadlines = { setTimeout, clearTimeout };
-const PROTOCOL_VERSION = 3;
+// The revision a normal build speaks: the first DAEMON_PROTOCOL_VERSION arm in protocol.rs
+// (that file keeps the default arm first for this reader).
+const PROTOCOL_VERSION = Number(
+  readFileSync(new URL("../../src-tauri/src/daemon/protocol.rs", import.meta.url), "utf8")
+    .match(/pub const DAEMON_PROTOCOL_VERSION: u32 = (\d+);/)?.[1],
+);
 // DaemonStreamMessage plus the separate DaemonRemoteEvent envelope.
 const streamTypes = new Set(["output", "gap", "replayGap", "agentState", "remoteStatus", "exit"]);
 
@@ -223,8 +228,7 @@ async function closeOwnedSession(controlClient, streamClient, sessionId) {
 // injected, but every byte still traverses a real TCP socket and JSON parser.
 async function runTransportSelfTest() {
   runPureSelfTest();
-  const rust = readFileSync(new URL("../../src-tauri/src/daemon/protocol.rs", import.meta.url), "utf8");
-  const version = Number(rust.match(/pub const DAEMON_PROTOCOL_VERSION: u32 = (\d+);/)?.[1]);
+  const version = PROTOCOL_VERSION;
   assert.ok(version > 0, "Rust protocol constant found");
   const failures = [];
   let cases = 0;
