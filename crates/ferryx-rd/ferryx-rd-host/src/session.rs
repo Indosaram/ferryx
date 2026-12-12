@@ -11748,13 +11748,19 @@ mod tests {
         let started = Instant::now();
         wait_for_connection(&listener, Duration::from_millis(600)).unwrap();
         let idle = started.elapsed();
-        assert!(idle >= Duration::from_millis(500), "idle wait returned after {idle:?}");
+        assert!(
+            idle >= Duration::from_millis(500),
+            "idle wait returned after {idle:?}"
+        );
 
         let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let started = Instant::now();
         wait_for_connection(&listener, Duration::from_secs(30)).unwrap();
         let woken = started.elapsed();
-        assert!(woken < Duration::from_secs(5), "pending connection took {woken:?}");
+        assert!(
+            woken < Duration::from_secs(5),
+            "pending connection took {woken:?}"
+        );
         assert!(listener.accept().is_ok());
     }
 
