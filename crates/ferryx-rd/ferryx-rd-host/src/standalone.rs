@@ -302,10 +302,76 @@ where
         config.bitrate = mbps * 1_000_000;
     }
     if cli.session_worker {
+        // Ferryx bridges session workers over its direct QUIC datagram tunnel;
+        // keep every media packet inside that datagram budget.
+        config.max_udp_payload_bytes = crate::session::QUIC_TUNNEL_MAX_UDP_PAYLOAD_BYTES;
         crate::host_log("worker: display ready; binding server");
     }
 
-    let server = HostServer::bind(config)?;
+    #[cfg(target_os = "windows")]
+    let control_inputs = cli.session_worker.then(|| {
+        (
+            config.pairing_store.clone(),
+            config.host_name.clone(),
+            std::sync::Arc::clone(&config.allow_input),
+            std::sync::Arc::clone(&config.allow_clipboard),
+        )
+    });
+
+    let server = if cli.session_worker && cli.tcp_port.is_none() && cli.udp_port.is_none() {
+        match HostServer::bind(config.clone()) {
+            Ok(server) => server,
+            Err(crate::session::SessionError::Io(error))
+                if error.kind() == io::ErrorKind::AddrInUse =>
+            {
+                crate::host_log(
+                    "worker: default ports in use; binding ephemeral ports for session worker",
+                );
+                let mut fallback = config;
+                fallback.tcp_addr.set_port(0);
+                fallback.udp_addr.set_port(0);
+                HostServer::bind(fallback)?
+            }
+            Err(error) => return Err(error.into()),
+        }
+    } else {
+        HostServer::bind(config)?
+    };
+    #[cfg(target_os = "windows")]
+    let _worker_control = if let Some((
+        control_store,
+        control_host_name,
+        control_allow_input,
+        control_allow_clipboard,
+    )) = control_inputs
+    {
+        let session_id = crate::service_windows::current_process_session_id()
+            .context("resolving session id for worker control server")?;
+        let control_server = crate::worker_control::WorkerControlServer::bind(
+            control_host_name,
+            server.tcp_addr()?.port(),
+            server.udp_addr()?.port(),
+            session_id,
+            control_store,
+            server.guest_registry(),
+            control_allow_input,
+            control_allow_clipboard,
+        )
+        .context("binding session worker control server")?;
+        let endpoint = control_server.endpoint();
+        crate::service_windows::publish_worker_control(&endpoint)
+            .context("publishing session worker control endpoint")?;
+        crate::host_log(&format!(
+            "worker: control server listening on 127.0.0.1:{} (session={session_id} tcp={} udp={})",
+            endpoint.control_port, endpoint.tcp_port, endpoint.udp_port
+        ));
+        Some(WorkerControlGuard {
+            session_id,
+            server: control_server,
+        })
+    } else {
+        None
+    };
     println!("MahoRD bootstrap PIN: {pin}");
     if cli.session_worker {
         // The service worker has no console, so the println above is silently
@@ -387,6 +453,10 @@ where
                 crate::host_log(&format!(
                     "worker: recycling after {accepts} accepts with no completed handshake"
                 ));
+                #[cfg(target_os = "windows")]
+                if let Ok(session_id) = crate::service_windows::current_process_session_id() {
+                    crate::service_windows::remove_worker_control(session_id);
+                }
                 std::process::exit(0);
             }
         });
@@ -427,6 +497,20 @@ where
     #[cfg(feature = "maho-relay")]
     drop(relay_handle);
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+struct WorkerControlGuard {
+    session_id: u32,
+    server: crate::worker_control::WorkerControlServer,
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for WorkerControlGuard {
+    fn drop(&mut self) {
+        self.server.stop();
+        crate::service_windows::remove_worker_control(self.session_id);
+    }
 }
 
 #[cfg(any(not(target_os = "windows"), test))]

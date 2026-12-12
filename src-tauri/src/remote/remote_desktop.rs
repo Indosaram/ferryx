@@ -28,6 +28,9 @@ use axum::{
     Json, Router,
 };
 use ferryx_rd_host::guests::{GuestRegistry, HostEvent};
+use ferryx_rd_host::worker_control::{
+    WorkerControlClient, WorkerControlEndpoint, WorkerControlStatus,
+};
 use ferryx_rd_host::{HostConfig, HostServer, PairingRecord, PairingStore};
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::{Mutex, RwLock};
@@ -59,6 +62,7 @@ const SETTINGS_FILE: &str = "host-settings.json";
 const PAIRINGS_FILE: &str = "host-pairings.json";
 
 pub type RdEventSink = Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>;
+pub type WorkerControlProbe = Arc<dyn Fn() -> Option<WorkerControlEndpoint> + Send + Sync>;
 
 /// A typed failure; `code` reaches the GUI as the IPC error code.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,9 +139,21 @@ pub struct RemoteDesktopHost {
     allow_input: Arc<AtomicBool>,
     allow_clipboard: Arc<AtomicBool>,
     sink: Arc<RwLock<Option<RdEventSink>>>,
+    external_worker_probe: RwLock<WorkerControlProbe>,
     /// Test-only loopback endpoints standing in for a running host (no capture needed).
     #[cfg(test)]
     test_endpoints: Mutex<Option<(SocketAddr, SocketAddr)>>,
+}
+
+fn default_worker_control_probe() -> WorkerControlProbe {
+    #[cfg(target_os = "windows")]
+    {
+        Arc::new(ferryx_rd_host::service_windows::read_session_worker_control)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Arc::new(|| None)
+    }
 }
 
 /// `<Ferryx data dir>/remote-desktop`.
@@ -203,6 +219,7 @@ impl RemoteDesktopHost {
             allow_input: Arc::new(AtomicBool::new(defaults.allow_input)),
             allow_clipboard: Arc::new(AtomicBool::new(defaults.allow_clipboard)),
             sink: Arc::new(RwLock::new(None)),
+            external_worker_probe: RwLock::new(default_worker_control_probe()),
             #[cfg(test)]
             test_endpoints: Mutex::new(None),
         }
@@ -211,6 +228,11 @@ impl RemoteDesktopHost {
     #[cfg(test)]
     pub(crate) fn set_test_endpoints(&self, tcp: SocketAddr, udp: SocketAddr) {
         *self.test_endpoints.lock() = Some((tcp, udp));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_worker_control_probe(&self, probe: WorkerControlProbe) {
+        *self.external_worker_probe.write() = probe;
     }
 
     pub async fn is_capable(&self) -> bool {
@@ -288,10 +310,99 @@ impl RemoteDesktopHost {
         std::fs::rename(&temporary, dir.join(SETTINGS_FILE)).map_err(io)
     }
 
+    fn probe_external_worker(&self) -> Option<(WorkerControlEndpoint, WorkerControlStatus)> {
+        let probe = Arc::clone(&self.external_worker_probe.read());
+        let endpoint = probe()?;
+        match WorkerControlClient::status(&endpoint) {
+            Ok(status) => Some((endpoint, status)),
+            Err(error) => {
+                tracing::debug!(
+                    code = %error.code,
+                    message = %error.message,
+                    "external remote desktop worker unavailable; falling back to in-process host"
+                );
+                None
+            }
+        }
+    }
+
+    fn sync_external_policy(
+        endpoint: &WorkerControlEndpoint,
+        status: WorkerControlStatus,
+        settings: HostSettings,
+    ) -> WorkerControlStatus {
+        if status.allow_input == settings.allow_input
+            && status.allow_clipboard == settings.allow_clipboard
+        {
+            return status;
+        }
+        match WorkerControlClient::set_policy(
+            endpoint,
+            settings.allow_input,
+            settings.allow_clipboard,
+            false,
+        ) {
+            Ok(updated) => updated,
+            Err(error) => {
+                tracing::warn!(
+                    code = %error.code,
+                    message = %error.message,
+                    "syncing policy to external remote desktop worker failed"
+                );
+                status
+            }
+        }
+    }
+
+    fn snapshot_from_worker(settings: HostSettings, status: WorkerControlStatus) -> RdHostState {
+        RdHostState {
+            enabled: settings.enabled,
+            running: settings.enabled,
+            allow_input: settings.allow_input,
+            allow_clipboard: settings.allow_clipboard,
+            sessions: status
+                .sessions
+                .into_iter()
+                .map(|session| RdHostSession {
+                    session_id: session.session_id,
+                    client_name: session.client_name,
+                })
+                .collect(),
+            pending: status
+                .pending
+                .into_iter()
+                .map(|request| RdHostPending {
+                    request_id: request.request_id,
+                    client_name: request.client_name,
+                })
+                .collect(),
+            error: None,
+        }
+    }
+
     /// Starts the host at daemon boot when the owner left it enabled.
     pub fn restore(&self) {
         let mut inner = self.inner.lock();
         self.ensure_loaded(&mut inner);
+        if let Some((endpoint, status)) = self.probe_external_worker() {
+            Self::stop_locked(&mut inner);
+            inner.error = None;
+            if inner.settings.enabled {
+                let _ = Self::sync_external_policy(&endpoint, status, inner.settings);
+            } else if status.allow_input
+                || status.allow_clipboard
+                || !status.sessions.is_empty()
+            {
+                if let Err(error) = WorkerControlClient::set_policy(&endpoint, false, false, true) {
+                    tracing::warn!(
+                        code = %error.code,
+                        message = %error.message,
+                        "disabling external remote desktop worker on restore failed"
+                    );
+                }
+            }
+            return;
+        }
         if inner.settings.enabled && inner.running.is_none() {
             self.start_locked(&mut inner);
         }
@@ -300,6 +411,14 @@ impl RemoteDesktopHost {
     pub fn state(&self) -> RdHostState {
         let mut inner = self.inner.lock();
         self.ensure_loaded(&mut inner);
+        if inner.settings.enabled {
+            if let Some((endpoint, status)) = self.probe_external_worker() {
+                Self::stop_locked(&mut inner);
+                inner.error = None;
+                let status = Self::sync_external_policy(&endpoint, status, inner.settings);
+                return Self::snapshot_from_worker(inner.settings, status);
+            }
+        }
         Self::snapshot(&inner)
     }
 
@@ -356,12 +475,42 @@ impl RemoteDesktopHost {
         self.allow_input.store(allow_input, Ordering::SeqCst);
         self.allow_clipboard.store(allow_clipboard, Ordering::SeqCst);
         if enabled {
+            if let Some((endpoint, status)) = self.probe_external_worker() {
+                Self::stop_locked(&mut inner);
+                inner.error = None;
+                let updated = match WorkerControlClient::set_policy(
+                    &endpoint,
+                    allow_input,
+                    allow_clipboard,
+                    false,
+                ) {
+                    Ok(updated) => updated,
+                    Err(error) => {
+                        tracing::warn!(
+                            code = %error.code,
+                            message = %error.message,
+                            "updating policy on external remote desktop worker failed"
+                        );
+                        status
+                    }
+                };
+                return Ok(Self::snapshot_from_worker(inner.settings, updated));
+            }
             if inner.running.is_none() {
                 self.start_locked(&mut inner);
             }
         } else {
             Self::stop_locked(&mut inner);
             inner.error = None;
+            if let Some((endpoint, _)) = self.probe_external_worker() {
+                if let Err(error) = WorkerControlClient::set_policy(&endpoint, false, false, true) {
+                    tracing::warn!(
+                        code = %error.code,
+                        message = %error.message,
+                        "disabling external remote desktop worker failed"
+                    );
+                }
+            }
         }
         Ok(Self::snapshot(&inner))
     }
@@ -369,6 +518,33 @@ impl RemoteDesktopHost {
     pub fn respond(&self, request_id: &str, approve: bool) -> Result<RdHostState, RdError> {
         let mut inner = self.inner.lock();
         self.ensure_loaded(&mut inner);
+        if inner.settings.enabled {
+            if let Some((endpoint, _)) = self.probe_external_worker() {
+                match WorkerControlClient::respond(&endpoint, request_id, approve) {
+                    Ok((true, status)) => {
+                        Self::stop_locked(&mut inner);
+                        inner.error = None;
+                        return Ok(Self::snapshot_from_worker(inner.settings, status));
+                    }
+                    Ok((false, _)) => {
+                        return Err(RdError::new(
+                            "RD_NOT_FOUND",
+                            "the remote desktop request is no longer pending",
+                        ));
+                    }
+                    Err(error) if matches!(error.code.as_str(), "UNREACHABLE" | "EOF") => {
+                        tracing::warn!(
+                            code = %error.code,
+                            message = %error.message,
+                            "external remote desktop worker unreachable during respond"
+                        );
+                    }
+                    Err(error) => {
+                        return Err(RdError::new("RD_HOST_UNAVAILABLE", error.message));
+                    }
+                }
+            }
+        }
         let answered = inner.running.as_ref().is_some_and(|running| {
             running.registry.respond(
                 request_id,
@@ -391,6 +567,32 @@ impl RemoteDesktopHost {
             self.ensure_loaded(&mut inner);
             if !inner.settings.enabled {
                 return Err(RdError::new("RD_HOST_DISABLED", "remote desktop hosting is off"));
+            }
+            if let Some((endpoint, status)) = self.probe_external_worker() {
+                Self::stop_locked(&mut inner);
+                inner.error = None;
+                let _ = Self::sync_external_policy(&endpoint, status, inner.settings);
+                let pairing_id = pairing_id_for_device(device_id);
+                match WorkerControlClient::ensure_pairing(&endpoint, &pairing_id, device_name) {
+                    Ok(grant) => {
+                        use base64::Engine as _;
+                        return Ok(PairGrant {
+                            pairing_id: grant.pairing_id,
+                            key_b64: base64::engine::general_purpose::STANDARD.encode(grant.key),
+                            host_name: grant.host_name,
+                        });
+                    }
+                    Err(error) if matches!(error.code.as_str(), "UNREACHABLE" | "EOF") => {
+                        tracing::warn!(
+                            code = %error.code,
+                            message = %error.message,
+                            "external remote desktop worker dropped during pair; falling back to in-process host"
+                        );
+                    }
+                    Err(error) => {
+                        return Err(RdError::new("IO_ERROR", error.message));
+                    }
+                }
             }
             if inner.running.is_none() {
                 self.start_locked(&mut inner);
@@ -419,11 +621,46 @@ impl RemoteDesktopHost {
 
     /// Mints a local loopback pairing and returns `(grant, tcp_port, udp_port)` for `rd-bridge`.
     pub fn pair_local(&self, device_name: &str) -> Result<(PairGrant, u16, u16), RdError> {
+        let label = if device_name.trim().is_empty() {
+            "SSH Client"
+        } else {
+            device_name.trim()
+        };
         let (host_name, tcp_port, udp_port) = {
             let mut inner = self.inner.lock();
             self.ensure_loaded(&mut inner);
             if !inner.settings.enabled {
                 return Err(RdError::new("RD_HOST_DISABLED", "remote desktop hosting is off"));
+            }
+            if let Some((endpoint, status)) = self.probe_external_worker() {
+                Self::stop_locked(&mut inner);
+                inner.error = None;
+                let _ = Self::sync_external_policy(&endpoint, status, inner.settings);
+                let pairing_id = pairing_id_for_device("ssh-local");
+                match WorkerControlClient::ensure_pairing(&endpoint, &pairing_id, label) {
+                    Ok(grant) => {
+                        use base64::Engine as _;
+                        return Ok((
+                            PairGrant {
+                                pairing_id: grant.pairing_id,
+                                key_b64: base64::engine::general_purpose::STANDARD.encode(grant.key),
+                                host_name: grant.host_name,
+                            },
+                            grant.tcp_port,
+                            grant.udp_port,
+                        ));
+                    }
+                    Err(error) if matches!(error.code.as_str(), "UNREACHABLE" | "EOF") => {
+                        tracing::warn!(
+                            code = %error.code,
+                            message = %error.message,
+                            "external remote desktop worker dropped during pair_local; falling back to in-process host"
+                        );
+                    }
+                    Err(error) => {
+                        return Err(RdError::new("IO_ERROR", error.message));
+                    }
+                }
             }
             if inner.running.is_none() {
                 self.start_locked(&mut inner);
@@ -441,11 +678,6 @@ impl RemoteDesktopHost {
                 }
             }
         };
-        let label = if device_name.trim().is_empty() {
-            "SSH Client"
-        } else {
-            device_name.trim()
-        };
         let record = pairing_for_device(&self.store()?, "ssh-local", label)?;
         use base64::Engine as _;
         Ok((
@@ -461,10 +693,20 @@ impl RemoteDesktopHost {
 
     /// Drops a revoked device's pairing so its key stops authenticating at once.
     pub fn revoke_device(&self, device_id: &str) {
+        let pairing_id = pairing_id_for_device(device_id);
+        if let Some((endpoint, _)) = self.probe_external_worker() {
+            if let Err(error) = WorkerControlClient::revoke_pairing(&endpoint, &pairing_id) {
+                tracing::warn!(
+                    code = %error.code,
+                    message = %error.message,
+                    "revoking remote desktop pairing on external worker failed"
+                );
+            }
+        }
         let Ok(store) = self.store() else {
             return;
         };
-        if let Err(error) = store.revoke(&pairing_id_for_device(device_id)) {
+        if let Err(error) = store.revoke(&pairing_id) {
             tracing::warn!(%error, "dropping a revoked device's remote desktop pairing failed");
         }
     }
@@ -479,6 +721,15 @@ impl RemoteDesktopHost {
         self.ensure_loaded(&mut inner);
         if !inner.settings.enabled {
             return Err(RdError::new("RD_HOST_DISABLED", "remote desktop hosting is off"));
+        }
+        if let Some((endpoint, status)) = self.probe_external_worker() {
+            Self::stop_locked(&mut inner);
+            inner.error = None;
+            let status = Self::sync_external_policy(&endpoint, status, inner.settings);
+            return Ok((
+                SocketAddr::from((Ipv4Addr::LOCALHOST, status.tcp_port)),
+                SocketAddr::from((Ipv4Addr::LOCALHOST, status.udp_port)),
+            ));
         }
         if inner.running.is_none() {
             self.start_locked(&mut inner);
@@ -1255,6 +1506,108 @@ mod tests {
         let record = pairing_for_device(&store, "device-a", "Laptop").expect("pair");
         host.revoke_device("device-a");
         assert_eq!(store.load(&record.id).expect("load"), None);
+    }
+
+    #[test]
+    fn delegates_lifecycle_pairing_policy_and_revocation_to_external_worker() {
+        use ferryx_rd_host::worker_control::WorkerControlServer;
+
+        let daemon_dir = tempfile::tempdir().expect("daemon tempdir");
+        let worker_dir = tempfile::tempdir().expect("worker tempdir");
+        let worker_store = PairingStore::new(worker_dir.path().join("host-authorizations.json"));
+        let worker_registry = Arc::new(GuestRegistry::default());
+        let worker_allow_input = Arc::new(AtomicBool::new(true));
+        let worker_allow_clipboard = Arc::new(AtomicBool::new(true));
+        let mut server = WorkerControlServer::bind(
+            "WIN-SYSTEM-HOST".into(),
+            19730,
+            19731,
+            1,
+            worker_store.clone(),
+            Arc::clone(&worker_registry),
+            Arc::clone(&worker_allow_input),
+            Arc::clone(&worker_allow_clipboard),
+        )
+        .expect("bind worker control");
+        let endpoint = server.endpoint();
+
+        let host = RemoteDesktopHost::new(Some(daemon_dir.path().to_path_buf()));
+        let ep_for_probe = endpoint.clone();
+        host.set_test_worker_control_probe(Arc::new(move || Some(ep_for_probe.clone())));
+
+        let state = host.state();
+        assert!(state.enabled && state.running);
+        assert!(host.inner.lock().running.is_none());
+
+        let (tcp, udp) = host.endpoints().expect("endpoints");
+        assert_eq!(tcp, SocketAddr::from((Ipv4Addr::LOCALHOST, 19730)));
+        assert_eq!(udp, SocketAddr::from((Ipv4Addr::LOCALHOST, 19731)));
+
+        let grant = host.pair("device-air", "MacBook Air").expect("pair");
+        let grant_again = host.pair("device-air", "Renamed").expect("pair again");
+        assert_eq!(grant, grant_again);
+        assert_eq!(grant.host_name, "WIN-SYSTEM-HOST");
+        assert!(worker_store.load(&grant.pairing_id).expect("worker load").is_some());
+        let daemon_store = PairingStore::new(daemon_dir.path().join(PAIRINGS_FILE));
+        assert!(daemon_store.load(&grant.pairing_id).expect("daemon load").is_none());
+
+        let (local_grant, local_tcp, local_udp) = host.pair_local("SSH Air").expect("pair_local");
+        assert_eq!(local_grant.pairing_id, pairing_id_for_device("ssh-local"));
+        assert_eq!((local_tcp, local_udp), (19730, 19731));
+        assert!(worker_store.load(&local_grant.pairing_id).expect("local load").is_some());
+
+        let updated = host.set(true, false, true).expect("update policy");
+        assert!(updated.enabled && updated.running && !updated.allow_input && updated.allow_clipboard);
+        assert!(!worker_allow_input.load(Ordering::SeqCst));
+        assert!(worker_allow_clipboard.load(Ordering::SeqCst));
+
+        // Also seed daemon local store so revoke_device proves both stores are cleared.
+        let _ = pairing_for_device(&daemon_store, "device-air", "MacBook Air").expect("seed");
+        host.revoke_device("device-air");
+        assert!(worker_store.load(&grant.pairing_id).expect("worker revoked").is_none());
+        assert!(daemon_store.load(&grant.pairing_id).expect("daemon revoked").is_none());
+
+        assert_eq!(host.respond("missing", true).unwrap_err().code, "RD_NOT_FOUND");
+
+        let disabled = host.set(false, false, true).expect("disable");
+        assert!(!disabled.enabled && !disabled.running);
+        assert!(!worker_allow_input.load(Ordering::SeqCst));
+        assert!(!worker_allow_clipboard.load(Ordering::SeqCst));
+        assert_eq!(host.pair("device-air", "Air").unwrap_err().code, "RD_HOST_DISABLED");
+        assert_eq!(host.endpoints().unwrap_err().code, "RD_HOST_DISABLED");
+
+        server.stop();
+    }
+
+    #[test]
+    fn handles_stopped_external_worker_cleanly() {
+        use ferryx_rd_host::worker_control::WorkerControlServer;
+
+        let daemon_dir = tempfile::tempdir().expect("daemon tempdir");
+        let worker_dir = tempfile::tempdir().expect("worker tempdir");
+        let worker_store = PairingStore::new(worker_dir.path().join("host-authorizations.json"));
+        let worker_registry = Arc::new(GuestRegistry::default());
+        let mut server = WorkerControlServer::bind(
+            "WIN-SYSTEM-HOST".into(),
+            19730,
+            19731,
+            1,
+            worker_store,
+            worker_registry,
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(true)),
+        )
+        .expect("bind worker control");
+        let endpoint = server.endpoint();
+
+        let host = RemoteDesktopHost::new(Some(daemon_dir.path().to_path_buf()));
+        host.set_test_worker_control_probe(Arc::new(move || Some(endpoint.clone())));
+        assert!(host.state().running);
+
+        server.stop();
+        assert!(!host.state().running);
+        let disabled = host.set(false, true, true).expect("disable after worker stop");
+        assert!(!disabled.enabled && !disabled.running);
     }
 
     mod datagram_route {
