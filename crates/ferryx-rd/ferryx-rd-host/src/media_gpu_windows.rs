@@ -15,6 +15,35 @@ mod encode_windows_hw;
 use capture_windows_gpu::{GpuCapture, GpuFrame};
 use encode_windows_hw::{HwMftEncoder, SchedulerAction};
 
+/// Holds a 1 ms system timer resolution while alive. Sub-millisecond sleeps and
+/// `recv_timeout` pacing otherwise round up to the default ~15.6 ms tick.
+pub(super) struct TimerResolution {
+    active: bool,
+}
+
+impl TimerResolution {
+    pub(super) fn new() -> Self {
+        // SAFETY: timeBeginPeriod requests a minimum timer resolution of 1 ms
+        // for the lifetime of this guard and has no pointer invariants.
+        let ret = unsafe { windows::Win32::Media::timeBeginPeriod(1) };
+        Self {
+            active: ret == windows::Win32::Media::TIMERR_NOERROR,
+        }
+    }
+}
+
+impl Drop for TimerResolution {
+    fn drop(&mut self) {
+        if self.active {
+            // SAFETY: timeEndPeriod clears the matching 1 ms period requested
+            // in `new` when timeBeginPeriod returned TIMERR_NOERROR.
+            unsafe {
+                windows::Win32::Media::timeEndPeriod(1);
+            }
+        }
+    }
+}
+
 pub(super) fn gpu_source_with_options(
     cpu: WindowsMediaSource,
     target: Option<(u32, u32)>,
@@ -95,30 +124,6 @@ impl MediaSource for WindowsGpuMediaSource {
                 display_power::set_keep_awake(true);
                 let _awake = KeepAwake;
 
-                struct TimerResolution {
-                    active: bool,
-                }
-                impl TimerResolution {
-                    fn new() -> Self {
-                        // SAFETY: timeBeginPeriod requests a minimum timer resolution of 1 ms
-                        // for the duration of the capture loop and has no pointer invariants.
-                        let ret = unsafe { windows::Win32::Media::timeBeginPeriod(1) };
-                        Self {
-                            active: ret == windows::Win32::Media::TIMERR_NOERROR,
-                        }
-                    }
-                }
-                impl Drop for TimerResolution {
-                    fn drop(&mut self) {
-                        if self.active {
-                            // SAFETY: timeEndPeriod clears the matching 1 ms period requested
-                            // during initialization when timeBeginPeriod returned TIMERR_NOERROR.
-                            unsafe {
-                                windows::Win32::Media::timeEndPeriod(1);
-                            }
-                        }
-                    }
-                }
                 let _timer_res = TimerResolution::new();
 
                 // Initialization success releases capture; dropping the sender cancels it.

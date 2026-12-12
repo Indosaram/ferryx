@@ -42,6 +42,7 @@ import { isMacHost } from "../lib/platform";
 import {
   formatRdDisplayMode,
   mapClientPointToFrame,
+  rdMetaRendersSame,
   onRdDisplayRefreshChanged,
   rdDisplayModesEqual,
   rdModeForViewport,
@@ -444,6 +445,10 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
   const [selectedAudioDevice, setSelectedAudioDevice] = useState("");
   const [renderError, setRenderError] = useState<string | null>(null);
   const [fitMode, setFitMode] = useState<RdFitMode>("fit");
+  // Read when a new session id resolves: a reconnect keeps the chosen view mode, so the
+  // new viewer session must be told how to present it (it starts as aspect-fit).
+  const fitModeRef = useRef(fitMode);
+  fitModeRef.current = fitMode;
   const [qualityPreset, setQualityPreset] = useState<RdQualityPresetId>(() => loadRdHostQuality(hostId) ?? "balanced");
   const [captureShortcuts, setCaptureShortcuts] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -630,6 +635,8 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
     void rdSetOptions(rdSessionId, {
       playoutMode: preferences.playoutMode,
       scaleMode: preferences.scaleMode,
+      canvasPresentation: fitModeRef.current === "actual",
+      stretchPresentation: fitModeRef.current === "stretch",
       ...viewport,
     }).catch((error: unknown) => {
       console.warn("Remote desktop initial options failed", error);
@@ -794,7 +801,8 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
     if (message.kind === "meta") {
       const sid = sessionIdRef.current;
       if (sid) lastMetaBySessionId.set(sid, message.meta);
-      setMeta(message.meta);
+      // The periodic refresh usually repeats what is on screen; keep the old object then.
+      setMeta((prev) => (rdMetaRendersSame(prev, message.meta) ? prev : message.meta));
       const refusal = message.meta.displayModeError;
       if (refusal !== displayModeErrorRef.current) {
         displayModeErrorRef.current = refusal;
@@ -2098,7 +2106,8 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
   const changePresentation = (mode: RdFitMode) => {
     const sid = sessionIdRef.current;
     if (!sid) return;
-    void rdSetOptions(sid, { canvasPresentation: mode !== "fit" }).then(() => {
+    // The native surface draws fit and stretch itself; only 1:1 needs DOM-sized JPEG frames.
+    void rdSetOptions(sid, { canvasPresentation: mode === "actual", stretchPresentation: mode === "stretch" }).then(() => {
       setFitMode(mode);
       setOpenMenu(null);
     }, (error: unknown) => showNotice("error", rdErrorMessage(toIpcError(error))));

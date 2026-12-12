@@ -6,7 +6,15 @@ use ferryx_rd_proto::CursorUpdate;
 #[derive(Default)]
 pub(super) struct ShapeCache {
     last: Option<CursorShape>,
+    /// When `mac_shape` last rasterized successfully; the 240 Hz poll reuses
+    /// that result for `MAC_SHAPE_INTERVAL` instead of redrawing every tick.
+    #[cfg(target_os = "macos")]
+    rasterized_at: Option<std::time::Instant>,
 }
+
+/// Below one 60 Hz frame, so a changed cursor still lands within one tick.
+#[cfg(target_os = "macos")]
+const MAC_SHAPE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(15);
 
 impl ShapeCache {
     pub(super) fn update(&mut self, mut shape: CursorShape) -> (u32, Option<CursorShape>) {
@@ -143,7 +151,13 @@ pub(super) fn mac_shape(cache: &mut ShapeCache) -> Option<(u32, Option<CursorSha
         fn CGContextScaleCTM(context: *mut c_void, x: f64, y: f64);
         fn CGContextRelease(context: *mut c_void);
     }
-    objc2::rc::autoreleasepool(|_| unsafe {
+    if let (Some(at), Some(last)) = (cache.rasterized_at, &cache.last) {
+        if at.elapsed() < MAC_SHAPE_INTERVAL {
+            return Some((last.shape_id, None));
+        }
+    }
+    cache.rasterized_at = None;
+    let sampled = objc2::rc::autoreleasepool(|_| unsafe {
         // This getter does not create an event tap and needs no Input Monitoring
         // permission. It is deprecated, but still the only system-wide AppKit getter.
         #[allow(deprecated)]
@@ -208,7 +222,11 @@ pub(super) fn mac_shape(cache: &mut ShapeCache) -> Option<(u32, Option<CursorSha
             hotspot_y: hotspot_y.min(height - 1),
             rgba,
         }))
-    })
+    });
+    if sampled.is_some() {
+        cache.rasterized_at = Some(std::time::Instant::now());
+    }
+    sampled
 }
 
 #[cfg(any(target_os = "windows", test))]

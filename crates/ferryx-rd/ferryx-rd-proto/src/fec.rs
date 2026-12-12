@@ -141,23 +141,24 @@ pub fn recover_chunk<'a>(
     total_chunks: u16,
     mut present: impl FnMut(u16) -> Option<&'a [u8]>,
 ) -> Option<(u16, Vec<u8>)> {
+    // Find the hole count before paying for the clone and stripe XOR: a
+    // complete stripe or one with several holes is the common case.
     let mut missing = None;
-    let mut data = parity.data.clone();
-    let mut length = parity.length_xor;
     for index in parity.covered(total_chunks) {
         match present(index) {
-            Some(chunk) => {
-                if chunk.len() > data.len() {
-                    return None;
-                }
-                xor_into(&mut data, chunk);
-                length ^= chunk.len() as u16;
-            }
+            Some(chunk) if chunk.len() > parity.data.len() => return None,
+            Some(_) => {}
             None if missing.is_some() => return None,
             None => missing = Some(index),
         }
     }
     let index = missing?;
+    let mut data = parity.data.clone();
+    let mut length = parity.length_xor;
+    for chunk in parity.covered(total_chunks).filter_map(&mut present) {
+        xor_into(&mut data, chunk);
+        length ^= chunk.len() as u16;
+    }
     let length = usize::from(length);
     if length == 0 || length > data.len() || data[length..].iter().any(|byte| *byte != 0) {
         return None;

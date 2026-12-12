@@ -292,6 +292,8 @@ export type RdStreamOptionsUpdate = {
   codec?: "auto" | "hevc" | "h264";
   clipboardEnabled?: boolean;
   canvasPresentation?: boolean;
+  /** The native surface fills its bounds instead of aspect-fitting; ignored by older hosts. */
+  stretchPresentation?: boolean;
   retryRenderer?: boolean;
 };
 export type RdLogicalBounds = { x: number; y: number; width: number; height: number; scaleFactor: number };
@@ -556,6 +558,18 @@ export function parseRdFrameMessage(frame: ArrayBuffer | Uint8Array | number[]):
 
 export type FramePoint = { x: number; y: number };
 export type RdFitMode = "fit" | "actual" | "stretch";
+
+/**
+ * True when `next` would render the pane exactly as `prev` does, so the periodic meta refresh can
+ * skip a re-render. RTT is shown rounded and the loss ratio is not shown, so jitter in either is
+ * not a change.
+ */
+export function rdMetaRendersSame(prev: RdSessionMeta | null, next: RdSessionMeta): boolean {
+  if (!prev) return false;
+  const view = (meta: RdSessionMeta) =>
+    JSON.stringify({ ...meta, rttMs: meta.rttMs === null ? null : Math.round(meta.rttMs), packetLossRatio: null });
+  return view(prev) === view(next);
+}
 
 /**
  * Maps a client point to normalized 0..1 coordinates of a frame drawn either aspect-fit
