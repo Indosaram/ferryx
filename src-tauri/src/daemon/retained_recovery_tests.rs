@@ -286,7 +286,8 @@ async fn cooperative_drain_releases_ssh_session_from_draining_predecessor_and_re
         "legacy route must be pruned after cooperative drain"
     );
     let persisted = crate::session::load_session_from_path(&successor.remote_sessions_path)
-        .expect("shared remote_sessions.json must still load");
+        .expect("shared remote_sessions.json must still load")
+        .expect("shared remote_sessions.json must remain present");
     let records = persisted
         .extra
         .get("remoteSessions")
