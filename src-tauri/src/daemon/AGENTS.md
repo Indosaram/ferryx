@@ -50,6 +50,10 @@ Standalone background daemon managing persistent terminal PTY processes, session
   path resets the receiver's parser before any later byte.
 - One keeper connection carries every acquire, and its lifetime is the claim: if the daemon dies,
   the keeper sees EOF and takes every PTY back. A handover releases them first (`RELEASE_PTY`).
+  A live daemon never closes it while a direct reader holds a PTY: a broken or desynchronised
+  connection is poisoned, every reader is stopped, and the last one to give its PTY back closes it.
+- A direct reader waits on readiness only (the master, the handoff stop channel, the session's
+  close); its one timer is a pending checkpoint, so an idle keeper session costs no wakeups.
 - Checkpoints are produced here (the daemon parses; the keeper never does): one per 2 MiB of
   session output or 60 s, whichever comes first (`CheckpointCadence`).
 

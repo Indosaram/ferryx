@@ -44,9 +44,13 @@
 //! mutation of the ring or header (reserving a slot, publishing it, the `read_in_progress` flag,
 //! release, take-over) runs under a lock bit in the header flags and re-checks the epoch inside it.
 //! A take-over bumps the epoch under the same lock, so a stale writer either finished its step
-//! before the bump or sees the bump and touches nothing. The lock is a handful of stores long; a
-//! holder killed inside it is presumed dead after [`WRITER_LOCK_STEAL_AFTER`] and the lock is taken
-//! over.
+//! before the bump or sees the bump and touches nothing. The lock is a handful of stores long and
+//! names its holder: the lock word carries the holder's pid ([`HEADER_WRITER_LOCK_OWNER`]). A
+//! waiter takes the lock over only when that process is gone (no such pid, or a zombie), never
+//! because it waited long: a live holder that is descheduled, stopped or traced inside its step
+//! still finishes it, so the lock is mutual exclusion and a stale writer can never store into a
+//! window its successor published. A lock set by a peer that records no holder (an older build) is
+//! presumed dead after [`WRITER_LOCK_STEAL_AFTER`], as that build itself does.
 //!
 //! What the lock cannot cover is a payload a stale writer is still copying into a slot it reserved
 //! before it was fenced (a PTY `read()` landing in the ring). [`RawLog::take_over_writer`] therefore
@@ -176,34 +180,105 @@ const HEADER_LOST_SINCE_CHECKPOINT: u32 = 1;
 const HEADER_READ_IN_PROGRESS: u32 = 1 << 1;
 /// Held for every writer-side mutation; see the writer protocol.
 const HEADER_WRITER_LOCK: u32 = 1 << 2;
+/// The pid of the lock holder, in the flag bits nothing else uses: its low 21 bits in bits 3..=23
+/// and the next two in bits 30..=31, which covers every pid Linux (at most 2^22) and macOS hand out.
+/// Zero while the lock is free, and for a holder of an older build that does not record itself.
+const HEADER_WRITER_LOCK_OWNER: u32 = LOCK_OWNER_LOW | LOCK_OWNER_HIGH;
+const LOCK_OWNER_LOW: u32 = 0x1f_ffff << 3;
+const LOCK_OWNER_HIGH: u32 = 0b11 << 30;
+
+const fn lock_owner_bits(pid: u32) -> u32 {
+    if pid >> 23 != 0 {
+        // Not representable: recorded as unknown, which a waiter treats like an older build's lock.
+        return 0;
+    }
+    ((pid & 0x1f_ffff) << 3) | ((pid >> 21) << 30)
+}
+
+const fn lock_owner(flags: u32) -> u32 {
+    ((flags & LOCK_OWNER_LOW) >> 3) | (((flags & LOCK_OWNER_HIGH) >> 30) << 21)
+}
 /// `log2` of the ring in use; `0` means the whole capacity (every heap log).
 const RING_SHIFT_POS: u32 = 24;
 pub const RING_SHIFT_MASK: u32 = 0x3f << RING_SHIFT_POS;
 
-/// How long a writer-side step waits for the header lock before it presumes the holder was killed
-/// inside its critical section (a few stores, no syscall) and proceeds.
+/// How long a writer-side step spins on the header lock before it starts asking whether the holder
+/// is still alive, and how long it waits on a lock whose holder recorded no pid (an older build)
+/// before it presumes that holder was killed inside its critical section.
 pub const WRITER_LOCK_STEAL_AFTER: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Longest pause between two liveness checks of a lock holder that outlived the spin phase.
+const WRITER_LOCK_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_millis(16);
 
 /// Largest metadata a record can carry (read timestamp plus replay gap).
 const MAX_META_LEN: usize = 24;
+
+#[cfg(test)]
+thread_local! {
+    /// Runs inside `commit`/`commit_through` right after the epoch check, so a test can stall a
+    /// writer between that check and its first store into the ring.
+    static AFTER_COMMIT_CHECK: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+    /// Runs once when a writer-side step finds the header lock held by a live process and keeps
+    /// waiting instead of taking it.
+    static WAITING_FOR_LIVE_HOLDER: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_test_hook(hook: &'static std::thread::LocalKey<std::cell::RefCell<Option<Box<dyn FnMut()>>>>) {
+    hook.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+}
 
 /// The header lock held by one writer-side step; released on drop.
 struct WriterLock(Arc<Region>);
 
 impl WriterLock {
     fn acquire(region: &Arc<Region>) -> Self {
+        let flags = &region.header().flags;
+        let me = lock_owner_bits(std::process::id());
         let started = std::time::Instant::now();
         let mut spins = 0u32;
-        while region.header().flags.fetch_or(HEADER_WRITER_LOCK, Ordering::Acquire) & HEADER_WRITER_LOCK != 0 {
-            if started.elapsed() >= WRITER_LOCK_STEAL_AFTER {
-                break;
+        let mut backoff = std::time::Duration::from_millis(1);
+        #[cfg(test)]
+        let mut reported = false;
+        let mut current = flags.load(Ordering::Relaxed);
+        loop {
+            let held = current & HEADER_WRITER_LOCK != 0;
+            // Free, or held by a process that is gone: either way the lock is taken by one CAS that
+            // also names this process, so two waiters can never both take over a dead holder.
+            let take = !held
+                || (started.elapsed() >= WRITER_LOCK_STEAL_AFTER && lock_holder_is_gone(lock_owner(current)));
+            if take {
+                let locked = (current & !HEADER_WRITER_LOCK_OWNER) | HEADER_WRITER_LOCK | me;
+                match flags.compare_exchange_weak(current, locked, Ordering::Acquire, Ordering::Relaxed) {
+                    Ok(_) => break,
+                    Err(actual) => {
+                        current = actual;
+                        continue;
+                    }
+                }
             }
-            spins = spins.saturating_add(1);
-            if spins < 64 {
-                std::hint::spin_loop();
+            if started.elapsed() < WRITER_LOCK_STEAL_AFTER {
+                spins = spins.saturating_add(1);
+                if spins < 64 {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
             } else {
-                std::thread::yield_now();
+                // A live holder: stopped, traced or descheduled inside its step. It will finish the
+                // step, so wait for it, without burning a core while it cannot run.
+                #[cfg(test)]
+                if !std::mem::replace(&mut reported, true) {
+                    run_test_hook(&WAITING_FOR_LIVE_HOLDER);
+                }
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(WRITER_LOCK_BACKOFF_MAX);
             }
+            current = flags.load(Ordering::Relaxed);
         }
         Self(Arc::clone(region))
     }
@@ -211,8 +286,78 @@ impl WriterLock {
 
 impl Drop for WriterLock {
     fn drop(&mut self) {
-        self.0.header().flags.fetch_and(!HEADER_WRITER_LOCK, Ordering::Release);
+        self.0
+            .header()
+            .flags
+            .fetch_and(!(HEADER_WRITER_LOCK | HEADER_WRITER_LOCK_OWNER), Ordering::Release);
     }
+}
+
+/// Whether the process that holds the header lock can no longer release it. `0` is a holder that
+/// recorded no pid (an older build), presumed dead once the caller waited [`WRITER_LOCK_STEAL_AFTER`].
+/// This process is never gone: a thread of it inside a step always leaves it, even by unwinding.
+fn lock_holder_is_gone(pid: u32) -> bool {
+    if pid == 0 {
+        return true;
+    }
+    if pid == std::process::id() {
+        return false;
+    }
+    process_is_gone(pid)
+}
+
+#[cfg(unix)]
+fn process_is_gone(pid: u32) -> bool {
+    let Ok(raw) = libc::pid_t::try_from(pid) else {
+        return true;
+    };
+    // SAFETY: signal 0 only checks that the pid exists and may be signalled.
+    if unsafe { libc::kill(raw, 0) } != 0 {
+        // EPERM: a live process of another user; anything else (ESRCH) is no process at all.
+        return std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM);
+    }
+    process_is_zombie(raw)
+}
+
+/// A killed holder its parent has not reaped yet still answers `kill(pid, 0)`, but runs no code.
+#[cfg(target_os = "linux")]
+fn process_is_zombie(pid: libc::pid_t) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| stat.rsplit_once(')').map(|(_, rest)| rest.trim_start().starts_with(['Z', 'X'])))
+        .unwrap_or(false)
+}
+
+/// `proc_pidinfo` answers nothing for a zombie (measured: `PROC_PIDTBSDINFO` and
+/// `PROC_PIDT_SHORTBSDINFO` both return 0 for one), so the state comes from `sysctl(KERN_PROC_PID)`, the
+/// row `ps` reads. libc binds no `struct kinfo_proc` for Apple targets; its size and the `p_stat`
+/// offset are the same on arm64 and x86_64 (see `src-tauri/src/terminal/foreground/macos.rs`).
+#[cfg(target_os = "macos")]
+fn process_is_zombie(pid: libc::pid_t) -> bool {
+    const KINFO_PROC_SIZE: usize = 648;
+    /// `kp_proc.p_stat`, one byte after the leading union, two pointers and `p_flag`.
+    const P_STAT: usize = 36;
+    /// `SZOMB` in `<sys/proc.h>`.
+    const SZOMB: u8 = 5;
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+    let mut record = [0u8; KINFO_PROC_SIZE];
+    let mut len: libc::size_t = KINFO_PROC_SIZE;
+    // SAFETY: `record` holds one kinfo_proc; the kernel writes at most `len` bytes.
+    let read = unsafe {
+        libc::sysctl(mib.as_mut_ptr(), 4, record.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0)
+    };
+    read == 0 && len == KINFO_PROC_SIZE && record[P_STAT] == SZOMB
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn process_is_zombie(_pid: libc::pid_t) -> bool {
+    false
+}
+
+/// Only shared-memory logs cross a process boundary, and they are Unix-only.
+#[cfg(not(unix))]
+fn process_is_gone(_pid: u32) -> bool {
+    true
 }
 
 /// The 64-byte header at the start of every backing. All fields are atomics because a shared
@@ -1384,6 +1529,8 @@ impl RecordSlot<'_> {
         // its successor already published.
         let _lock = log.lock_writer();
         log.check()?;
+        #[cfg(test)]
+        run_test_hook(&AFTER_COMMIT_CHECK);
         let phys = self.phys;
         let header = RawHeader {
             seq: self.seq,
@@ -1434,6 +1581,8 @@ impl RecordSlot<'_> {
         // `write_offset` over its successor's records.
         let _lock = log.lock_writer();
         log.check()?;
+        #[cfg(test)]
+        run_test_hook(&AFTER_COMMIT_CHECK);
         let phys = self.phys;
         let header = RawHeader {
             seq: self.seq,
@@ -2245,8 +2394,8 @@ mod tests {
         assert!(keeper.read(0, usize::MAX).unwrap().records.is_empty());
     }
 
-    /// A writer killed inside its critical section leaves the header lock set; the next writer
-    /// presumes it dead after the steal deadline instead of waiting forever.
+    /// A lock set by a peer that names no holder (an older build) is presumed dead after the steal
+    /// deadline instead of waiting forever, as that build itself does.
     #[cfg(unix)]
     #[test]
     fn rawlog_a_lock_left_by_a_killed_writer_is_taken_over() {
@@ -2259,5 +2408,115 @@ mod tests {
         assert_eq!(log.h().flags.load(Ordering::SeqCst) & HEADER_WRITER_LOCK, 0, "released after the step");
         log.append(&plain(), b"alive").unwrap();
         assert_eq!(log.read(0, usize::MAX).unwrap().records.last().unwrap().bytes, b"alive");
+    }
+
+    /// F2 M3: a writer stalled inside `commit`, after its epoch check and before its first store,
+    /// is alive, so a take-over must wait for it instead of taking the lock and publishing padding
+    /// the stalled writer then overwrites with a stale record header.
+    #[cfg(unix)]
+    #[test]
+    fn rawlog_a_stalled_live_writer_keeps_the_lock_through_a_take_over() {
+        use std::os::fd::AsFd;
+        use std::sync::mpsc;
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+        #[derive(Debug)]
+        enum Event {
+            Checked,
+            TakeOverWaiting,
+            TookOver,
+        }
+        let keeper = RawLog::create_shm(MIN_CAPACITY).unwrap();
+        let share = || keeper.shm_fd().unwrap().as_fd().try_clone_to_owned().unwrap();
+        let (daemon_fd, taker_fd) = (share(), share());
+        let (events_tx, events) = mpsc::channel::<Event>();
+        let (go_tx, go) = mpsc::channel::<()>();
+
+        let checked_tx = events_tx.clone();
+        let daemon = std::thread::spawn(move || {
+            let mut daemon = RawLog::open_shm(daemon_fd).unwrap();
+            daemon.claim_writer(WriterRole::Daemon).unwrap();
+            daemon.append(&plain(), b"daemon").unwrap();
+            AFTER_COMMIT_CHECK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    checked_tx.send(Event::Checked).unwrap();
+                    go.recv().unwrap();
+                }));
+            });
+            let mut slot = daemon.begin_record(&plain(), 4).unwrap();
+            slot.payload_mut().copy_from_slice(b"late");
+            slot.commit(4).map(|appended| appended.seq)
+        });
+        assert!(matches!(events.recv_timeout(WAIT).unwrap(), Event::Checked));
+
+        let waiting_tx = events_tx.clone();
+        let taker = std::thread::spawn(move || {
+            let mut keeper = RawLog::open_shm(taker_fd).unwrap();
+            WAITING_FOR_LIVE_HOLDER.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    let _ = waiting_tx.send(Event::TakeOverWaiting);
+                }));
+            });
+            keeper.take_over_writer(WriterRole::Daemon, WriterRole::Keeper, 4).unwrap();
+            let _ = events_tx.send(Event::TookOver);
+            keeper
+        });
+        // Either the take-over waits for the live holder (the invariant) or it took the lock from
+        // under it; both are what the stalled writer resumes into.
+        let first = events.recv_timeout(WAIT).unwrap();
+        go_tx.send(()).unwrap();
+        let committed = daemon.join().unwrap();
+        let mut keeper = taker.join().unwrap();
+        keeper.append(&plain(), b"after").unwrap();
+
+        let records = keeper.read(0, usize::MAX).expect("the published window parses").records;
+        let bytes: Vec<&[u8]> = records.iter().map(|r| r.bytes.as_slice()).collect();
+        assert!(
+            matches!(first, Event::TakeOverWaiting),
+            "the take-over took the lock from a live writer ({first:?}); records {bytes:?}"
+        );
+        assert_eq!(committed.expect("the stalled commit finished before the take-over"), 2);
+        assert_eq!(bytes, vec![&b"daemon"[..], b"late", b"after"]);
+        assert_eq!(records.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![1, 2, 3]);
+    }
+
+    /// A writer killed inside its critical section leaves the lock naming its pid. Once that
+    /// process is gone, reaped or still a zombie, the next writer takes the lock over.
+    #[cfg(unix)]
+    #[test]
+    fn rawlog_a_lock_held_by_a_dead_writer_is_taken_over() {
+        let mut reaped = std::process::Command::new("true").spawn().unwrap();
+        let reaped_pid = reaped.id();
+        reaped.wait().unwrap();
+        let zombie = std::process::Command::new("true").spawn().unwrap();
+        let zombie_pid = zombie.id();
+        // Waits for the exit but leaves the child unreaped, so it stays a zombie.
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        assert_eq!(
+            unsafe { libc::waitid(libc::P_PID, zombie_pid, info.as_mut_ptr(), libc::WEXITED | libc::WNOWAIT) },
+            0
+        );
+        for dead in [reaped_pid, zombie_pid] {
+            let mut log = RawLog::create_shm(MIN_CAPACITY).unwrap();
+            log.claim_writer(WriterRole::Daemon).unwrap();
+            log.h().flags.fetch_or(HEADER_WRITER_LOCK | lock_owner_bits(dead), Ordering::SeqCst);
+            assert_eq!(lock_owner(log.h().flags.load(Ordering::SeqCst)), dead);
+            log.take_over_writer(WriterRole::Daemon, WriterRole::Keeper, 64).unwrap();
+            let flags = log.h().flags.load(Ordering::SeqCst);
+            assert_eq!(flags & (HEADER_WRITER_LOCK | HEADER_WRITER_LOCK_OWNER), 0, "released after the step");
+            log.append(&plain(), b"alive").unwrap();
+            assert_eq!(log.read(0, usize::MAX).unwrap().records.last().unwrap().bytes, b"alive");
+        }
+        let mut zombie = zombie;
+        zombie.wait().unwrap();
+    }
+
+    #[test]
+    fn rawlog_lock_owner_round_trips_every_pid_linux_and_macos_hand_out() {
+        for pid in [1, 99_999, 0x1f_ffff, 0x20_0000, (1 << 22) - 1, (1 << 23) - 1] {
+            let bits = lock_owner_bits(pid);
+            assert_eq!(bits & !HEADER_WRITER_LOCK_OWNER, 0, "pid {pid} stays inside the owner bits");
+            assert_eq!(lock_owner(bits | HEADER_WRITER_LOCK | RING_SHIFT_MASK | 0b11), pid);
+        }
+        assert_eq!(lock_owner_bits(1 << 23), 0, "an unrepresentable pid is recorded as unknown");
     }
 }
