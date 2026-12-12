@@ -847,7 +847,14 @@ impl BridgeChildGuard {
     /// Returns the observed exit code, or `None` when the child has not exited yet or when no
     /// local handle is held (imported connection). Liveness is never guessed by probing a pid.
     pub fn try_wait_code(&mut self) -> Option<i32> {
-        self.child.as_mut().and_then(|child| child.try_wait_code())
+        if let Some(code) = self.child.as_mut().and_then(|child| child.try_wait_code()) {
+            return Some(code);
+        }
+        #[cfg(unix)]
+        if let Some(owner) = self.owner.as_ref() {
+            return owner.try_wait_code();
+        }
+        None
     }
 
     /// Relinquishes the local child handle without ending the transport.
@@ -1412,11 +1419,17 @@ impl BridgeConnection {
                 let stderr = self.check_stderr();
                 // Exit status is observable only through a locally owned handle; an imported
                 // connection reports `None` (unknown) rather than probing its recorded pid.
-                let exit_code = if let Some(guard) = self.child_guard.as_mut() {
+                let mut exit_code = if let Some(guard) = self.child_guard.as_mut() {
                     guard.try_wait_code()
                 } else {
                     None
                 };
+                if exit_code.is_none() && self.child_guard.is_some() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    if let Some(guard) = self.child_guard.as_mut() {
+                        exit_code = guard.try_wait_code();
+                    }
+                }
                 let _ = self.close().await;
                 return Err(BridgeError::ProcessExited {
                     code: exit_code,

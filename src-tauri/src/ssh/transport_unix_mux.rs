@@ -53,8 +53,14 @@ const DEFAULT_MUX_IDLE_TIMEOUT_MS: i32 = 5_000;
 /// Maximum JSON control frame payload size (1 MiB).
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
-/// Bounded wait for a Spawn/Kill reply over the local Unix control socketpair.
+/// Bounded wait for a Spawn/Kill/TryWait reply over the local Unix control socketpair.
 const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum number of descriptors accepted in one SCM_RIGHTS control header.
+const MAX_PASSED_FDS: usize = 8;
+
+/// Bounded cache of exit codes for children that exited before the owner queried `TryWait` or `Kill`.
+const MAX_REAPED_EXIT_CODES: usize = 512;
 
 static SIGCHLD_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
 
@@ -69,6 +75,9 @@ enum MuxRequest {
         args: Vec<String>,
         envs: Vec<(String, Option<String>)>,
         cwd: Option<String>,
+    },
+    TryWait {
+        child_id: u64,
     },
     Kill {
         child_id: u64,
@@ -86,6 +95,11 @@ enum MuxResponse {
     SpawnFailed {
         request_id: u64,
         error: String,
+    },
+    WaitStatus {
+        child_id: u64,
+        exited: bool,
+        code: Option<i32>,
     },
     Killed {
         child_id: u64,
@@ -150,6 +164,11 @@ impl MuxHandle {
     /// Takes the parent ends of the transport stdio: `(stdin_write, stdout_read, stderr_read)`.
     pub fn take_stdio(&mut self) -> Option<(OwnedFd, OwnedFd, OwnedFd)> {
         self.stdio.take()
+    }
+
+    /// Queries the exit code of this transport child if it has already exited.
+    pub fn try_wait_code(&self) -> Option<i32> {
+        self.pool.try_wait_child(self.child_id)
     }
 
     /// Ends only this transport child; the shared mux supervisor remains alive for other children.
@@ -329,6 +348,36 @@ impl MuxSupervisorPool {
         ))
     }
 
+    fn try_wait_child(&self, child_id: u64) -> Option<i32> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let proc = guard.process.as_mut()?;
+        if proc.reap_dead() {
+            guard.process = None;
+            return None;
+        }
+        let control_fd = proc.control.as_raw_fd();
+        let req = MuxRequest::TryWait { child_id };
+        if send_request(control_fd, &req, &[]).is_err() {
+            self.drop_process_locked(&mut guard);
+            return None;
+        }
+        match recv_response(control_fd, CONTROL_IO_TIMEOUT) {
+            Ok(MuxResponse::WaitStatus {
+                child_id: resp_id,
+                exited: true,
+                code,
+            }) if resp_id == child_id => code,
+            Ok(MuxResponse::WaitStatus { .. }) => None,
+            Ok(_) | Err(_) => {
+                self.drop_process_locked(&mut guard);
+                None
+            }
+        }
+    }
+
     fn kill_child(&self, child_id: u64) {
         let mut guard = self
             .state
@@ -450,8 +499,25 @@ extern "C" fn sigchld_handler(_sig: libc::c_int) {
     }
 }
 
+fn validate_socket_fd(fd: RawFd) -> io::Result<()> {
+    if fd < 0 {
+        return Err(io::Error::other("negative descriptor"));
+    }
+    if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut stat) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (stat.st_mode & libc::S_IFMT) != libc::S_IFSOCK {
+        return Err(io::Error::other("not a socket"));
+    }
+    Ok(())
+}
+
 fn run_mux_supervisor(control_fd: RawFd) -> i32 {
-    if control_fd < 0 || set_cloexec(control_fd).is_err() {
+    if validate_socket_fd(control_fd).is_err() || set_cloexec(control_fd).is_err() {
         return 1;
     }
     let _ = disable_sigpipe(control_fd);
@@ -476,10 +542,11 @@ fn run_mux_supervisor(control_fd: RawFd) -> i32 {
         .unwrap_or(DEFAULT_MUX_IDLE_TIMEOUT_MS);
 
     let mut children: HashMap<u64, StdChild> = HashMap::new();
+    let mut reaped_codes: HashMap<u64, Option<i32>> = HashMap::new();
     let mut next_child_id: u64 = 1;
 
     loop {
-        reap_exited_children(&mut children);
+        reap_exited_children(&mut children, &mut reaped_codes);
 
         let timeout_ms = if children.is_empty() {
             idle_timeout_ms
@@ -509,7 +576,7 @@ fn run_mux_supervisor(control_fd: RawFd) -> i32 {
         }
         if ready == 0 {
             // Idle timeout with zero live children: exit cleanly so no process lingers.
-            reap_exited_children(&mut children);
+            reap_exited_children(&mut children, &mut reaped_codes);
             if children.is_empty() {
                 break;
             }
@@ -518,7 +585,7 @@ fn run_mux_supervisor(control_fd: RawFd) -> i32 {
 
         if (poll_fds[1].revents & libc::POLLIN) != 0 {
             drain_nonblocking_pipe(sig_read.as_raw_fd());
-            reap_exited_children(&mut children);
+            reap_exited_children(&mut children, &mut reaped_codes);
         }
 
         if poll_fds[0].revents != 0 {
@@ -532,6 +599,7 @@ fn run_mux_supervisor(control_fd: RawFd) -> i32 {
                         req,
                         fds,
                         &mut children,
+                        &mut reaped_codes,
                         &mut next_child_id,
                     );
                 }
@@ -557,6 +625,7 @@ fn handle_mux_request(
     req: MuxRequest,
     fds: Vec<OwnedFd>,
     children: &mut HashMap<u64, StdChild>,
+    reaped_codes: &mut HashMap<u64, Option<i32>>,
     next_child_id: &mut u64,
 ) {
     match req {
@@ -613,7 +682,12 @@ fn handle_mux_request(
                 });
             }
 
-            match cmd.spawn() {
+            let spawn_result = cmd.spawn();
+            // `StdCommand` retains its configured stdio descriptors after `spawn()`. Drop it
+            // before replying so only the spawned child holds the pipe ends when the owner reads.
+            drop(cmd);
+
+            match spawn_result {
                 Ok(child) => {
                     let pid = child.id();
                     let child_id = *next_child_id;
@@ -639,7 +713,51 @@ fn handle_mux_request(
                 }
             }
         }
+        MuxRequest::TryWait { child_id } => {
+            if let Some(code) = reaped_codes.get(&child_id).copied() {
+                let _ = send_response(
+                    control_fd,
+                    &MuxResponse::WaitStatus {
+                        child_id,
+                        exited: true,
+                        code,
+                    },
+                );
+                return;
+            }
+            let status = if let Some(child) = children.get_mut(&child_id) {
+                match child.try_wait() {
+                    Ok(Some(exit_status)) => {
+                        let code = exit_status.code();
+                        children.remove(&child_id);
+                        record_reaped_exit_code(reaped_codes, child_id, code);
+                        Some(code)
+                    }
+                    Ok(None) => None,
+                    Err(_) => {
+                        children.remove(&child_id);
+                        record_reaped_exit_code(reaped_codes, child_id, None);
+                        Some(None)
+                    }
+                }
+            } else {
+                Some(None)
+            };
+            let (exited, code) = match status {
+                Some(code) => (true, code),
+                None => (false, None),
+            };
+            let _ = send_response(
+                control_fd,
+                &MuxResponse::WaitStatus {
+                    child_id,
+                    exited,
+                    code,
+                },
+            );
+        }
         MuxRequest::Kill { child_id } => {
+            reaped_codes.remove(&child_id);
             if let Some(mut child) = children.remove(&child_id) {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -649,8 +767,38 @@ fn handle_mux_request(
     }
 }
 
-fn reap_exited_children(children: &mut HashMap<u64, StdChild>) {
-    children.retain(|_, child| matches!(child.try_wait(), Ok(None)));
+fn record_reaped_exit_code(
+    reaped_codes: &mut HashMap<u64, Option<i32>>,
+    child_id: u64,
+    code: Option<i32>,
+) {
+    if reaped_codes.len() >= MAX_REAPED_EXIT_CODES {
+        if let Some(&evict_id) = reaped_codes.keys().next() {
+            reaped_codes.remove(&evict_id);
+        }
+    }
+    reaped_codes.insert(child_id, code);
+}
+
+fn reap_exited_children(
+    children: &mut HashMap<u64, StdChild>,
+    reaped_codes: &mut HashMap<u64, Option<i32>>,
+) {
+    let mut finished: Vec<(u64, Option<i32>)> = Vec::new();
+    children.retain(|&child_id, child| match child.try_wait() {
+        Ok(None) => true,
+        Ok(Some(status)) => {
+            finished.push((child_id, status.code()));
+            false
+        }
+        Err(_) => {
+            finished.push((child_id, None));
+            false
+        }
+    });
+    for (child_id, code) in finished {
+        record_reaped_exit_code(reaped_codes, child_id, code);
+    }
 }
 
 fn install_sigchld_handler() {
@@ -706,6 +854,17 @@ fn disable_sigpipe(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
+fn ensure_above_stdio(fd: OwnedFd) -> io::Result<OwnedFd> {
+    if fd.as_raw_fd() >= 3 {
+        return Ok(fd);
+    }
+    let duped = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+    if duped < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(duped) })
+}
+
 fn unix_socketpair_cloexec() -> io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [0 as RawFd; 2];
     if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) } != 0 {
@@ -715,6 +874,8 @@ fn unix_socketpair_cloexec() -> io::Result<(OwnedFd, OwnedFd)> {
     let b = unsafe { OwnedFd::from_raw_fd(fds[1]) };
     set_cloexec(a.as_raw_fd())?;
     set_cloexec(b.as_raw_fd())?;
+    let a = ensure_above_stdio(a)?;
+    let b = ensure_above_stdio(b)?;
     disable_sigpipe(a.as_raw_fd())?;
     disable_sigpipe(b.as_raw_fd())?;
     Ok((a, b))
@@ -757,8 +918,10 @@ fn send_header_with_fds(fd: RawFd, header: &[u8; 4], fds: &[RawFd]) -> io::Resul
         return write_all_fd(fd, header);
     }
     let fds_bytes = std::mem::size_of_val(fds);
-    let cmsg_space = unsafe { libc::CMSG_SPACE(fds_bytes as u32) as usize };
-    let mut cmsg_buf = vec![0u8; cmsg_space];
+    let cmsg_space = unsafe { libc::CMSG_SPACE(fds_bytes as _) } as usize;
+    let usize_len = cmsg_space.max(1).div_ceil(std::mem::size_of::<usize>());
+    // `usize` backing guarantees `cmsghdr` alignment on both Linux and macOS.
+    let mut cmsg_storage = vec![0usize; usize_len];
 
     let mut iov = libc::iovec {
         iov_base: header.as_ptr() as *mut libc::c_void,
@@ -767,7 +930,7 @@ fn send_header_with_fds(fd: RawFd, header: &[u8; 4], fds: &[RawFd]) -> io::Resul
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1 as _;
-    msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+    msg.msg_control = cmsg_storage.as_mut_ptr().cast();
     msg.msg_controllen = cmsg_space as _;
 
     unsafe {
@@ -777,9 +940,11 @@ fn send_header_with_fds(fd: RawFd, header: &[u8; 4], fds: &[RawFd]) -> io::Resul
         }
         (*cmsg).cmsg_level = libc::SOL_SOCKET;
         (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-        (*cmsg).cmsg_len = libc::CMSG_LEN(fds_bytes as u32) as _;
-        std::ptr::copy_nonoverlapping(fds.as_ptr().cast::<u8>(), libc::CMSG_DATA(cmsg), fds_bytes);
-        msg.msg_controllen = (*cmsg).cmsg_len as _;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(fds_bytes as _) as _;
+        let data = libc::CMSG_DATA(cmsg) as *mut RawFd;
+        for (index, value) in fds.iter().enumerate() {
+            data.add(index).write(*value);
+        }
     }
 
     loop {
@@ -835,7 +1000,7 @@ fn recv_request(fd: RawFd) -> io::Result<Option<(MuxRequest, Vec<OwnedFd>)>> {
         return Err(io::Error::other(format!("invalid mux frame length: {len}")));
     }
     let mut payload = vec![0u8; len];
-    read_exact_fd(fd, &mut payload, None)?;
+    read_exact_fd(fd, &mut payload, Some(CONTROL_IO_TIMEOUT))?;
     let req: MuxRequest = serde_json::from_slice(&payload)
         .map_err(|e| io::Error::other(format!("decode mux request: {e}")))?;
     Ok(Some((req, fds)))
@@ -860,8 +1025,12 @@ fn recv_header_with_fds(fd: RawFd) -> io::Result<Option<([u8; 4], Vec<OwnedFd>)>
     let mut header = [0u8; 4];
     let mut read_total = 0usize;
     let mut received_fds: Vec<OwnedFd> = Vec::new();
-    let cmsg_space = unsafe { libc::CMSG_SPACE((std::mem::size_of::<RawFd>() * 8) as u32) as usize };
-    let mut cmsg_buf = vec![0u8; cmsg_space];
+    let cmsg_space =
+        unsafe { libc::CMSG_SPACE((std::mem::size_of::<RawFd>() * MAX_PASSED_FDS) as _) } as usize;
+    let usize_len = cmsg_space.max(1).div_ceil(std::mem::size_of::<usize>());
+    let mut cmsg_storage = vec![0usize; usize_len];
+    let capacity = cmsg_space.saturating_sub(unsafe { libc::CMSG_LEN(0) } as usize)
+        / std::mem::size_of::<RawFd>();
 
     while read_total < 4 {
         let mut iov = libc::iovec {
@@ -871,7 +1040,7 @@ fn recv_header_with_fds(fd: RawFd) -> io::Result<Option<([u8; 4], Vec<OwnedFd>)>
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1 as _;
-        msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+        msg.msg_control = cmsg_storage.as_mut_ptr().cast();
         msg.msg_controllen = cmsg_space as _;
 
         let flags = {
@@ -903,31 +1072,38 @@ fn recv_header_with_fds(fd: RawFd) -> io::Result<Option<([u8; 4], Vec<OwnedFd>)>
             ));
         }
 
+        let mut raw_fds: Vec<RawFd> = Vec::new();
         unsafe {
             let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
             while !cmsg.is_null() {
                 if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
-                    let data_ptr = libc::CMSG_DATA(cmsg);
+                    let data_start = libc::CMSG_DATA(cmsg) as *const RawFd;
                     let header_len = libc::CMSG_LEN(0) as usize;
-                    let cmsg_len = (*cmsg).cmsg_len as usize;
-                    if cmsg_len > header_len {
-                        let data_len = cmsg_len - header_len;
-                        let count = data_len / std::mem::size_of::<RawFd>();
-                        for i in 0..count {
-                            let mut raw_fd: RawFd = -1;
-                            std::ptr::copy_nonoverlapping(
-                                data_ptr.add(i * std::mem::size_of::<RawFd>()),
-                                (&mut raw_fd as *mut RawFd).cast::<u8>(),
-                                std::mem::size_of::<RawFd>(),
-                            );
-                            if raw_fd >= 0 {
-                                let _ = set_cloexec(raw_fd);
-                                received_fds.push(OwnedFd::from_raw_fd(raw_fd));
-                            }
-                        }
+                    let data_len = ((*cmsg).cmsg_len as usize).saturating_sub(header_len);
+                    let count = (data_len / std::mem::size_of::<RawFd>())
+                        .min(capacity.saturating_sub(raw_fds.len()));
+                    for i in 0..count {
+                        raw_fds.push(data_start.add(i).read());
                     }
                 }
                 cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+            }
+        }
+        if (msg.msg_flags & libc::MSG_CTRUNC) != 0 {
+            for raw_fd in raw_fds {
+                if raw_fd >= 0 {
+                    unsafe {
+                        libc::close(raw_fd);
+                    }
+                }
+            }
+            return Err(io::Error::other("truncated SCM_RIGHTS control message"));
+        }
+        for raw_fd in raw_fds {
+            if raw_fd >= 0 {
+                let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+                set_cloexec(owned.as_raw_fd())?;
+                received_fds.push(owned);
             }
         }
         read_total += n as usize;
@@ -1071,6 +1247,20 @@ mod tests {
         let mux_pid2 = h4.supervisor_pid();
         assert_ne!(mux_pid, mux_pid2);
         assert!(pid_alive(pid4));
+        assert_eq!(h4.try_wait_code(), None, "live child must report no exit code yet");
+
+        // Verify non-zero exit status (e.g. exit 127 helper missing) is preserved via TryWait.
+        let mut h5 = pool
+            .spawn_transport("/bin/sh", &["-c".into(), "exit 127".into()], &[], None)
+            .expect("spawn h5 exit 127");
+        let (_stdin5, stdout5, _stderr5) = h5.take_stdio().expect("h5 stdio");
+        let mut r5 = std::fs::File::from(stdout5);
+        let mut eof_buf = Vec::new();
+        r5.read_to_end(&mut eof_buf).unwrap();
+        assert!(wait_until_gone(h5.transport_pid(), Duration::from_secs(3)));
+        assert_eq!(h5.try_wait_code(), Some(127));
+        h5.shutdown();
+
         h4.shutdown();
         assert!(wait_until_gone(pid4, Duration::from_secs(3)));
     }

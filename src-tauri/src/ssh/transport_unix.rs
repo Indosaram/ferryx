@@ -354,6 +354,12 @@ impl Owner {
         Some((stdio.stdin, stdio.stdout, stdio.stderr))
     }
 
+    /// Queries the exit code of the supervised transport child when managed by the shared mux
+    /// supervisor, or `None` if it is still running or uses legacy per-bridge supervision.
+    pub fn try_wait_code(&self) -> Option<i32> {
+        self.mux.as_ref().and_then(MuxHandle::try_wait_code)
+    }
+
     /// Ends the transport: the supervisor terminates and reaps its child, then exits.
     pub fn shutdown(&mut self) {
         if let Some(mux) = self.mux.as_mut() {
