@@ -1928,6 +1928,12 @@ const RELEASE_ALL_WAIT: Duration = Duration::from_secs(5);
 /// One keeper connection carries every acquire, and its lifetime is the claim: if this daemon dies
 /// the keeper sees the connection close and takes every PTY back. A keeper without the capability
 /// is detected once and never asked again, so its sessions keep the `REPLAY` pump.
+///
+/// Because closing the connection hands every PTY on it back to the keeper, which then reads them
+/// itself, a live daemon never closes it while a direct reader still holds one: a connection that
+/// broke or lost track of its replies is poisoned instead, every reader is told to stop, and the
+/// last one to give its PTY back closes it. Two readers of one PTY can then only happen when the
+/// daemon process is gone.
 struct PtyHandoff {
     socket: PathBuf,
     client: parking_lot::Mutex<HandoffConnection>,
@@ -1946,6 +1952,9 @@ enum HandoffConnection {
     Unknown,
     Unsupported,
     Open(ferryx_ptykeeper::handoff::HandoffClient),
+    /// Broken or desynchronised (a call timed out or failed mid-reply) while direct readers held
+    /// PTYs on it. Nothing more is sent; it is closed when the last of them gives its PTY back.
+    Poisoned(ferryx_ptykeeper::handoff::HandoffClient),
 }
 
 impl PtyHandoff {
@@ -2012,30 +2021,69 @@ impl PtyHandoff {
             Err(error) => {
                 tracing::debug!(session_id, %error, "ACQUIRE_PTY refused; the session stays paged");
                 if error.code().is_none() {
-                    // A broken connection: the keeper took back whatever it carried.
-                    *connection = HandoffConnection::Unknown;
+                    // A broken connection, or one whose replies no longer match its requests.
+                    self.poison(&mut connection);
                 }
                 None
             }
         }
     }
 
+    /// Retires a connection that can no longer be trusted. With no PTY held on it, it is closed at
+    /// once; otherwise every direct reader is told to stop and the last one closes it (`release`),
+    /// so the keeper never takes a PTY back while this daemon may still be reading it.
+    fn poison(&self, connection: &mut HandoffConnection) {
+        use std::io::Write;
+        let client = match std::mem::replace(connection, HandoffConnection::Unknown) {
+            HandoffConnection::Open(client) | HandoffConnection::Poisoned(client) => client,
+            other => {
+                *connection = other;
+                return;
+            }
+        };
+        if *self.active.lock() == 0 {
+            return;
+        }
+        *connection = HandoffConnection::Poisoned(client);
+        if let Some((_, write)) = &self.stop {
+            let _ = (&*write).write(&[1]);
+        }
+    }
+
     /// Gives the PTY back: the writer role first, then `RELEASE_PTY`. A fenced reader has nothing
-    /// to give back, because the keeper already took the PTY.
+    /// to give back, because the keeper already took the PTY. The last reader on a poisoned
+    /// connection closes it.
     fn release(&self, mut pty: ferryx_ptykeeper::handoff::DirectPty, fenced: bool) {
+        use std::io::Read;
         // Input stops going to the master before the keeper can take it back.
         self.inputs.lock().remove(pty.session_id());
         pty.stop_writing();
+        let mut connection = self.client.lock();
         if !fenced {
-            if let HandoffConnection::Open(client) = &mut *self.client.lock() {
+            if let HandoffConnection::Open(client) = &mut *connection {
                 if let Err(error) = client.release(pty.session_id()) {
                     tracing::warn!(session_id = pty.session_id(), %error, "RELEASE_PTY failed");
+                    // Its reply may still arrive and be read as the answer to the next call.
+                    self.poison(&mut connection);
                 }
             }
         }
         drop(pty);
         let mut active = self.active.lock();
         *active = active.saturating_sub(1);
+        if *active == 0 && matches!(*connection, HandoffConnection::Poisoned(_)) {
+            // Every reader stopped: the keeper may take the PTYs back now. The stop request was
+            // this connection's, unless a handover is releasing too, which `resume` drains.
+            *connection = HandoffConnection::Unknown;
+            if self.enabled.load(Ordering::Acquire) {
+                if let Some((read, _)) = &self.stop {
+                    let mut drain = [0u8; 64];
+                    while matches!((&*read).read(&mut drain), Ok(n) if n > 0) {}
+                }
+            }
+        }
+        drop(active);
+        drop(connection);
         self.released.notify_all();
     }
 
@@ -2059,9 +2107,11 @@ impl PtyHandoff {
             }
         }
         drop(active);
-        // Closing the connection frees its keeper slot for the successor, and makes the keeper take
-        // back any PTY a reader that did not stop in time still holds: that reader is fenced.
-        *self.client.lock() = HandoffConnection::Unknown;
+        // Closing the connection frees its keeper slot for the successor. A reader that did not
+        // stop in time keeps it open: closing it would let the keeper read that PTY concurrently.
+        // The straggler closes it when it stops, or the keeper sees EOF when this process exits.
+        let mut connection = self.client.lock();
+        self.poison(&mut connection);
         all_released
     }
 
