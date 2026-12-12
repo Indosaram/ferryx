@@ -12,7 +12,7 @@ default-run = "ferryx"
 
 [lib]
 name = "ferryx_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [[bin]]
 name = "ferryx"

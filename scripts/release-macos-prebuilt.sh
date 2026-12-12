@@ -3,8 +3,8 @@
 #
 # Compiles a release plan's macOS outputs on a Darwin build host so the coordinator only signs,
 # notarizes and packages them. It runs the same commands as the macbook stage of
-# release-local build (version stamp, frozen UI install, verified mhc, LGPL FFmpeg, the tauri
-# --no-bundle pass, the headless binaries, the app bundle and the keeper), unsigned and without any
+# release-local build (version stamp, frozen UI install, LGPL FFmpeg, the app bundle,
+# the headless binaries and the keeper), unsigned and without any
 # signing secret. The executables keep their debug info: the coordinator archives the dSYMs from
 # them and strips what ships.
 #
@@ -58,7 +58,6 @@ export FFMPEG_DIR=$(bun -e 'console.log(JSON.parse(process.argv[1]).ffmpegDir)' 
 overlay=$(bun -e 'console.log(JSON.parse(process.argv[1]).overlay)' "$overlay_json")
 # Without the updater key the bundler cannot sign the updater archive; the coordinator builds and
 # signs that archive itself, so the bundler is told not to make one.
-no_updater='{"bundle":{"createUpdaterArtifacts":false}}'
 bundle_overlay="$CARGO_TARGET_DIR/release-macos-prebuilt.overlay.json"
 bun -e '
 import { readFileSync, writeFileSync } from "node:fs";
@@ -67,21 +66,29 @@ c.bundle = { ...(c.bundle ?? {}), createUpdaterArtifacts: false };
 writeFileSync(process.argv[2], JSON.stringify(c));
 ' "$overlay" "$bundle_overlay"
 
-bun tauri build --target "$triple" --no-bundle -c "$no_updater"
-cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --features remote-desktop --target "$triple" --bin ferryx-cli
-cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --features server --target "$triple" --bin ferryx-account --bin ferryx-relay
-cargo build --manifest-path crates/ferryx-rd/Cargo.toml --release -p ferryx-rd-app --features cli --target "$triple" --bin ferryx-rd-client
+# Build the desktop app bundle first (single tauri build pass — unsigned prebuilt does not need a
+# separate pre-codesign --no-bundle pass, and running it before ferryx-cli prevents tauri's
+# `cargo build --bins` from overwriting the headless ferryx-cli binary).
 rm -rf "$rel/bundle/macos/Ferryx.app"
 bun tauri build --target "$triple" --bundles app -c "$bundle_overlay"
+cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --features remote-desktop --target "$triple" --bin ferryx-cli
+cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --features server --target "$triple" --bin ferryx-account --bin ferryx-relay
+# crates/ferryx-rd resolves openssl-src to a different build-script hash than src-tauri, so keep
+# its target directory separate from CARGO_TARGET_DIR (matching Windows and Linux).
+rd_target_dir="$CARGO_TARGET_DIR/ferryx-rd"
+rd_rel="$rd_target_dir/$triple/release"
+cargo build --manifest-path crates/ferryx-rd/Cargo.toml --release -p ferryx-rd-app --features cli --target "$triple" --target-dir "$rd_target_dir" --bin ferryx-rd-client
 cargo build --manifest-path crates/ferryx-ptykeeper/Cargo.toml --release --target "$triple" --target-dir "$CARGO_TARGET_DIR" --bin ferryx-ptykeeper
 
 # The dSYMs are extracted here: each executable's debug map names object files under this host's
 # CARGO_TARGET_DIR, so dsymutil cannot rebuild them anywhere else.
 mkdir -p "$out/dsyms"
-for bin in ferryx ferryx-cli ferryx-rd-client ferryx-ptykeeper; do
+for bin in ferryx ferryx-cli ferryx-ptykeeper; do
   cp "$rel/$bin" "$out/release/$bin"
   dsymutil "$rel/$bin" -o "$out/dsyms/$bin.dSYM"
 done
+cp "$rd_rel/ferryx-rd-client" "$out/release/ferryx-rd-client"
+dsymutil "$rd_rel/ferryx-rd-client" -o "$out/dsyms/ferryx-rd-client.dSYM"
 cp -R "$rel/bundle/macos/Ferryx.app" "$out/bundle/macos/Ferryx.app"
 grep -q "<string>$version</string>" "$out/bundle/macos/Ferryx.app/Contents/Info.plist"
 cp -R "src-tauri/resources/ffmpeg/payload/$triple" "$out/ffmpeg-payload/$triple"
