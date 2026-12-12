@@ -7999,8 +7999,9 @@ impl DaemonServer {
         self.spawn_paired_host_probe(crate::paired_host::client::PROBE_CADENCE);
         self.spawn_account_reconcile(ACCOUNT_RECONCILE_INTERVAL);
         self.spawn_paired_host_route_forwarder();
-        // Restart the remote desktop host the owner left enabled. Capture setup may block, so it
-        // runs on a blocking worker and never delays readiness.
+        // Reconcile an external remote desktop worker. The in-process host starts on the first
+        // request that needs it, never here. This may block on the worker pipe, so it runs on a
+        // blocking worker and never delays readiness.
         #[cfg(feature = "remote-desktop")]
         {
             let host = Arc::clone(&self.remote_state.remote_desktop);

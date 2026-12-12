@@ -98,6 +98,9 @@ output path. `docs/perf/README.md` has the details and the measurements.
 - **No `ps` forks**: foreground detection lists processes in process (`terminal/foreground/`).
 - **Hub lazy start**: a hub the owner stopped is parked; only `control.sock` runs until
   `hub start` or a supervisor surface needs it.
+- **Remote desktop lazy start**: daemon boot never starts the in-process remote desktop host
+  or probes a display. The first `pair`, `pair_local` or stream request starts it; on Windows
+  that request alone retries the DXGI output probe with backoff for up to 20 s.
 - **Measure, do not guess**: run `scripts/perf/perf-gate.mjs` on the same host and build profile
   for both sides of a comparison.
 

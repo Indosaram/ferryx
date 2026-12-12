@@ -255,7 +255,11 @@ where
             // describe an output, so startup waits instead of exiting: exiting
             // here makes the service respawn it forever.
             if cli.session_worker {
-                crate::windows_default_blocking(Some(pin.clone()), store)?
+                crate::windows_default_blocking(
+                    Some(pin.clone()),
+                    store,
+                    crate::windows_session::WORKER_OUTPUT_STARTUP_LIMIT,
+                )?
             } else {
                 HostConfig::windows_default(Some(pin.clone()), store)?
             }
