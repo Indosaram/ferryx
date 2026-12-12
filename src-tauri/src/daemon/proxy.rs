@@ -73,6 +73,10 @@ impl LegacyPeer {
         self.known_sessions.read().iter().any(|s| s == session_id)
     }
 
+    pub fn session_ids(&self) -> Vec<String> {
+        self.known_sessions.read().clone()
+    }
+
     pub fn remove_session(&self, session_id: &str) {
         self.known_sessions.write().retain(|s| s != session_id);
     }

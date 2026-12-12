@@ -3104,6 +3104,7 @@ impl DaemonSessionService {
         #[cfg(test)]
         let barrier = SETTLEMENT_TEST_BARRIER.try_with(Arc::clone).ok();
         let mut record_removable = false;
+        let mut released_locally = false;
         let mut last_checkpointed: Option<DurableRemoteSession> =
             initial_checkpointed.map(|durable| durable.checkpoint_key());
         tokio::spawn(async move {
@@ -3136,12 +3137,17 @@ impl DaemonSessionService {
                             if runtime.contains(&cleanup_session_id) {
                                 drop(_settlement);
                                 if rx.changed().await.is_err() {
-                                    record_removable = !runtime.contains(&cleanup_session_id);
+                                    released_locally =
+                                        runtime.take_released_local(cleanup_session_id.as_str());
+                                    record_removable = !released_locally
+                                        && !runtime.contains(&cleanup_session_id);
                                     break;
                                 }
                                 continue;
                             }
-                            record_removable = true;
+                            released_locally =
+                                runtime.take_released_local(cleanup_session_id.as_str());
+                            record_removable = !released_locally;
                             break;
                         }
                         loop {
@@ -3198,7 +3204,10 @@ impl DaemonSessionService {
                         }
                         break;
                     }
-                    record_removable = true;
+                    released_locally = runtime
+                        .upgrade()
+                        .is_some_and(|rt| rt.take_released_local(cleanup_session_id.as_str()));
+                    record_removable = !released_locally;
                     break;
                 }
                 // Checkpoints share the same additive merge implementation as
@@ -3239,13 +3248,15 @@ impl DaemonSessionService {
                     if let Some(barrier) = &barrier { barrier.checkpoint("disconnected_checked").await; }
                 }
                 if rx.changed().await.is_err() {
-                    // The entry's sender dropped: either the session was closed out
-                    // of a live runtime (remove its record), or the whole runtime is
-                    // being torn down (keep records for restart).
-                    record_removable = runtime
-                        .upgrade()
-                        .map(|runtime| runtime.details(cleanup_session_id.as_str()).is_none())
-                        .unwrap_or(false);
+                    // The entry's sender dropped: either the session was cooperatively
+                    // released during handover drain (keep durable record, check retirement),
+                    // closed out of a live runtime (remove its record), or the whole runtime
+                    // is being torn down (keep records for restart).
+                    if let Some(runtime) = runtime.upgrade() {
+                        released_locally = runtime.take_released_local(cleanup_session_id.as_str());
+                        record_removable = !released_locally
+                            && runtime.details(cleanup_session_id.as_str()).is_none();
+                    }
                     break;
                 }
             }
@@ -3261,6 +3272,10 @@ impl DaemonSessionService {
                 {
                     tracing::error!(%error, "Remote session record removal failed");
                 }
+                if let (Some(manager), Some(terminals)) = (handover.upgrade(), terminals.upgrade()) {
+                    manager.check_retirement_if_empty(&terminals);
+                }
+            } else if released_locally {
                 if let (Some(manager), Some(terminals)) = (handover.upgrade(), terminals.upgrade()) {
                     manager.check_retirement_if_empty(&terminals);
                 }

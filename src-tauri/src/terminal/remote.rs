@@ -5,7 +5,7 @@ use crate::ssh::{bridge::*, helper_setup::HelperLocation, runtime::RemoteEnviron
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     future::Future,
     pin::Pin,
     sync::{Arc, Weak},
@@ -330,6 +330,7 @@ impl Entry {
 pub struct RemoteRuntime {
     sessions: Mutex<HashMap<String, Arc<Entry>>>,
     settled: Mutex<SettledDetails>,
+    released_local: Mutex<HashSet<String>>,
     hub: Arc<TerminalOutputHub>,
     connector: Arc<dyn Connector>,
     agent_sink: Arc<parking_lot::RwLock<Option<Arc<dyn AgentStateSink>>>>,
@@ -407,6 +408,7 @@ impl RemoteRuntime {
         Self {
             sessions: Mutex::new(HashMap::new()),
             settled: Mutex::new(SettledDetails::default()),
+            released_local: Mutex::new(HashSet::new()),
             hub,
             connector,
             agent_sink: Arc::new(parking_lot::RwLock::new(None)),
@@ -423,6 +425,7 @@ impl RemoteRuntime {
         Self {
             sessions: Mutex::new(HashMap::new()),
             settled: Mutex::new(SettledDetails::default()),
+            released_local: Mutex::new(HashSet::new()),
             hub,
             connector,
             agent_sink: Arc::new(parking_lot::RwLock::new(Some(sink))),
@@ -721,6 +724,7 @@ impl RemoteRuntime {
             Arc::downgrade(&entry),
             self.hub.clone(),
         ));
+        self.released_local.lock().remove(&id);
         map.insert(id, entry.clone());
         self.launch(&entry, transport);
         Ok(())
@@ -1090,11 +1094,13 @@ impl RemoteRuntime {
             // The terminal was closed: whether its target is already gone or only unreachable,
             // forget it locally so it is neither listed nor restored (and redialed) after a
             // daemon restart. An unreachable target is still reported to the caller.
+            self.released_local.lock().remove(id);
             self.sessions.lock().remove(id);
             self.settled.lock().forget(id);
             self.hub.remove_session(id);
             return if target_gone { Ok(()) } else { Err(f) };
         }
+        self.released_local.lock().remove(id);
         self.sessions.lock().remove(id);
         self.settled.lock().forget(id);
         self.hub.remove_session(id);
@@ -1173,6 +1179,43 @@ impl RemoteRuntime {
             bridge.detach_without_kill().await;
         }
         Ok(())
+    }
+
+    /// Releases local ownership of an SSH session without stopping the remote PTY target.
+    ///
+    /// Used when a retiring predecessor daemon cooperatively hands a retained SSH session back
+    /// to the successor: the local SSH bridge is closed cleanly (no orphan `ssh` process), the
+    /// session is removed from this daemon's registry and output hub, and the remote PTY keeps
+    /// running so the successor can immediately reattach via `restore()`.
+    pub async fn release_local(&self, id: &str) -> Result<(), RemoteFailure> {
+        let Ok(e) = self.entry(id) else {
+            self.settled.lock().forget(id);
+            return Ok(());
+        };
+        let _gate = e.control.lock().await;
+        // Record the local-only release before waking the session watcher or removing the entry
+        // so `watch_remote_session_with_baseline` never deletes the shared `remote_sessions.json`
+        // descriptor that the successor daemon relies on.
+        self.released_local.lock().insert(id.to_string());
+        let transport = {
+            let mut s = e.state.lock();
+            if let Some(t) = s.task.take() {
+                t.abort();
+            }
+            s.closing = true;
+            s.transport.take()
+        };
+        drop(transport);
+        self.sessions.lock().remove(id);
+        self.settled.lock().forget(id);
+        self.hub.remove_session(id);
+        Entry::notify(&e.state.lock());
+        Ok(())
+    }
+
+    /// Consumes the local-only release marker for `id` if `release_local` detached it.
+    pub(crate) fn take_released_local(&self, id: &str) -> bool {
+        self.released_local.lock().remove(id)
     }
 
     /// Live-imports a transferred session into this runtime.
@@ -1282,6 +1325,7 @@ impl RemoteRuntime {
             Arc::downgrade(&entry),
             self.hub.clone(),
         ));
+        self.released_local.lock().remove(&id);
         map.insert(id, entry.clone());
         if let Some(client) = transport {
             self.launch_live(&entry, client);

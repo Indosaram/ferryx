@@ -4331,6 +4331,36 @@ fn request_session_id(request: &DaemonRequest) -> Option<&str> {
     }
 }
 
+/// Session ID targeted by a one-shot request that may route to an adopted legacy peer.
+/// Used on the successor to serialize against `drain_retained_session` via `recovery_lock` so no
+/// request observes the brief handover window between predecessor release and local restore.
+fn legacy_routed_request_session_id(request: &DaemonRequest) -> Option<&str> {
+    match request {
+        DaemonRequest::RemoteSessionDetails { session_id }
+        | DaemonRequest::RetryRemoteSession { session_id }
+        | DaemonRequest::RemoteWrite { session_id, .. }
+        | DaemonRequest::RemoteResize { session_id, .. }
+        | DaemonRequest::Write { session_id, .. }
+        | DaemonRequest::PasteWrite { session_id, .. }
+        | DaemonRequest::Resize { session_id, .. }
+        | DaemonRequest::Signal { session_id, .. }
+        | DaemonRequest::Close { session_id }
+        | DaemonRequest::DescribeSession { session_id }
+        | DaemonRequest::DetectManualSsh { session_id }
+        | DaemonRequest::DiscoverAgentSession { session_id, .. }
+        | DaemonRequest::ResetAgentState { session_id }
+        | DaemonRequest::Suspend { session_id, .. }
+        | DaemonRequest::Resume { session_id, .. } => Some(session_id.as_str()),
+        DaemonRequest::RetryPairedSession {
+            backend_session_id, ..
+        }
+        | DaemonRequest::PairedRecoveryOutcome { backend_session_id } => {
+            Some(backend_session_id.as_str())
+        }
+        _ => None,
+    }
+}
+
 /// Decides whether a v5 handover may commit after the successor has drained the transfer socket.
 ///
 /// The predecessor gives up ownership of every session it offers BEFORE the commit. So a delivery
@@ -7385,15 +7415,7 @@ impl DaemonServer {
                         // generation, not the retiring predecessor's. A GUI-free upgrade has no GUI
                         // that would register it, and the candidate job was started without login
                         // autostart. A failure only costs the login registration, never the commit.
-                        match crate::ipc::run_blocking(|| {
-                            crate::daemon::supervisor::register_running_generation_for_login()
-                                .map_err(crate::ipc::IpcError::internal)
-                        })
-                        .await
-                        {
-                            Ok(changed) => tracing::info!(changed, "Registered the committed generation for login"),
-                            Err(error) => tracing::warn!(%error, "Could not register the committed generation for login"),
-                        }
+                        self.register_committed_login_generation().await;
                         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
                         {
                             if let Some(channel) = crate::daemon::qa_producers::channel().await {
@@ -7417,25 +7439,8 @@ impl DaemonServer {
                                 .await;
                             }
                         }
-                        // The predecessor wrote a direct route for every SSH/paired session it
-                        // kept (todo 8). Adopting it first makes the restore below skip them, so
-                        // this daemon creates no controller for a session the predecessor serves.
-                        if let Err(error) = self.session_router.adopt_routes_from_manifest().await {
-                            tracing::error!(%error, "Could not adopt the retained-session routes after commit");
-                        }
-                        if let Some(legacy_manifest) = cross_rename
-                            .then(|| legacy_path.with_file_name("handover_routes.json"))
-                        {
-                            if let Err(error) = self.session_router.adopt_routes_from_manifest_at(legacy_manifest).await {
-                                tracing::error!(%error, "Could not adopt the pre-rename retained-session routes after commit");
-                            }
-                        }
-                        if let Err(error) = self
-                            .restore_remote_sessions_at(self.remote_sessions_path.clone())
-                            .await
-                        {
-                            tracing::error!(%error, "Handover committed, but restoring the predecessor's SSH/remote sessions failed; they will reattach on the next daemon start");
-                        }
+                        self.adopt_and_restore_post_commit_remote_sessions(&legacy_path, cross_rename)
+                            .await;
                     }
                     Err(reason) => {
                         if commit_started {
@@ -7467,6 +7472,12 @@ impl DaemonServer {
                                         &adopted_sessions,
                                     );
                                 }
+                                self.register_committed_login_generation().await;
+                                self.adopt_and_restore_post_commit_remote_sessions(
+                                    &legacy_path,
+                                    cross_rename,
+                                )
+                                .await;
                             } else {
                                 // Not Retired: the predecessor never closed its authority. Closing
                                 // these copies releases nothing it holds.
@@ -7999,6 +8010,31 @@ impl DaemonServer {
             &self.agent_integration,
         );
 
+        // Cooperatively drain retained SSH/paired sessions from adopted legacy peers after all
+        // successor runtime services (agent-state listener, paired-host probes) are running and
+        // before releasing readiness / accepting public connections. Bounded to 3s so a slow or
+        // unresponsive peer never stalls boot; `spawn_post_handover_drain` completes any remainder
+        // and sweeps the retired predecessor's LaunchAgent plist once its PID exits.
+        if let Some(ref legacy) = handover_from {
+            if !self.session_router.legacy_peers().is_empty() {
+                if let Ok(drained) = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    self.session_service
+                        .drain_retained_sessions(&self.paired_hosts),
+                )
+                .await
+                {
+                    if drained > 0 {
+                        tracing::info!(
+                            drained,
+                            "Cooperatively drained retained SSH/paired sessions before opening public accept loop"
+                        );
+                    }
+                }
+            }
+            self.clone().spawn_post_handover_drain(Some(legacy.clone()));
+        }
+
         // The ingress outcome is observed and recorded before readiness is released, so a boot
         // that announces itself ready without a usable ingress is reported rather than inferred.
         self.settle_agent_state_ingress(agent_state_ingress, || {
@@ -8245,7 +8281,10 @@ impl DaemonServer {
                     line.shrink_to(CONNECTION_BUFFER_RETAIN);
                     let should_check_retirement = matches!(
                         req.as_ref(),
-                        Ok(DaemonRequest::Close { .. }) | Ok(DaemonRequest::Hibernate { .. }) | Ok(DaemonRequest::CommitHandover { .. })
+                        Ok(DaemonRequest::Close { .. })
+                            | Ok(DaemonRequest::Hibernate { .. })
+                            | Ok(DaemonRequest::CommitHandover { .. })
+                            | Ok(DaemonRequest::ReleaseRetainedSession { .. })
                     );
                     #[cfg(test)]
                     let is_close = matches!(req.as_ref(), Ok(DaemonRequest::Close { .. }));
@@ -8360,6 +8399,23 @@ impl DaemonServer {
                         None
                     };
 
+                    // Serialize one-shot requests targeting an adopted legacy peer against
+                    // `drain_retained_session` (`recovery_lock`) so no client call can hit the
+                    // retiring predecessor in the brief window after `ReleaseRetainedSession` and
+                    // before `restore_retained_source` completes on this successor.
+                    let legacy_route_guard = match (
+                        holds_retirement_guard && busy_refusal.is_none() && peer_refusal.is_none(),
+                        req.as_ref().ok().and_then(legacy_routed_request_session_id),
+                    ) {
+                        (true, Some(id))
+                            if !self.handover_manager.session_not_owned(id)
+                                && self.session_router.find_legacy_peer_for_session(id).is_some() =>
+                        {
+                            Some(self.session_router.recovery_lock.lock().await)
+                        }
+                        _ => None,
+                    };
+
                     let recovery_id = match req.as_ref() {
                         Ok(DaemonRequest::RetryRemoteSession { session_id }
                             | DaemonRequest::RemoteSessionDetails { session_id }) => Some(session_id.as_str()),
@@ -8374,8 +8430,16 @@ impl DaemonServer {
                         && !recovery_id.is_some_and(|id| self.handover_manager.session_not_owned(id))
                     {
                         if let Some(id) = recovery_id {
-                            self.session_service.recover_retained_session(id, &self.paired_hosts)
-                                .await.err().map(daemon_error)
+                            let res = if legacy_route_guard.is_some() {
+                                self.session_service
+                                    .recover_retained_session_locked(id, &self.paired_hosts)
+                                    .await
+                            } else {
+                                self.session_service
+                                    .recover_retained_session(id, &self.paired_hosts)
+                                    .await
+                            };
+                            res.err().map(daemon_error)
                         } else { None }
                     } else { None };
                     let mut commit_reply_sent: Option<tokio::sync::oneshot::Sender<()>> = None;
@@ -10777,6 +10841,56 @@ impl DaemonServer {
                         Err(e) => handover_failure_response(None, e.to_string()),
                     }
                 }
+                Ok(DaemonRequest::ReleaseRetainedSession { session_id }) => {
+                    if !self.handover_manager.is_draining() {
+                        DaemonResponse::Error {
+                            code: Some("NOT_DRAINING".to_string()),
+                            message: format!(
+                                "Refusing to release retained session '{session_id}': daemon is not draining"
+                            ),
+                            details: None,
+                        }
+                    } else if crate::terminal::paired_runtime::Runtime::owns(&session_id) {
+                        match self.terminal_service.paired().detach(&session_id).await {
+                            Ok(()) => {
+                                self.terminal_service.output_hub().remove_session(&session_id);
+                                self.session_service.unwatch_agent_session(&session_id);
+                                self.session_service.release_session_ownership(&session_id);
+                                self.handover_manager
+                                    .check_retirement_if_empty(&self.terminal_service);
+                                DaemonResponse::ReleaseRetainedSessionOk
+                            }
+                            Err(error) => DaemonResponse::Error {
+                                code: Some("RELEASE_FAILED".to_string()),
+                                message: format!("Failed to detach retained paired session '{session_id}': {error}"),
+                                details: None,
+                            },
+                        }
+                    } else if self.terminal_service.remote().contains(&session_id) {
+                        match self.terminal_service.remote().release_local(&session_id).await {
+                            Ok(()) => {
+                                self.session_service.unwatch_agent_session(&session_id);
+                                self.session_service.release_session_ownership(&session_id);
+                                self.handover_manager
+                                    .check_retirement_if_empty(&self.terminal_service);
+                                DaemonResponse::ReleaseRetainedSessionOk
+                            }
+                            Err(error) => DaemonResponse::Error {
+                                code: Some("RELEASE_FAILED".to_string()),
+                                message: format!("Failed to release retained SSH session '{session_id}': {error}"),
+                                details: None,
+                            },
+                        }
+                    } else {
+                        DaemonResponse::Error {
+                            code: Some("SESSION_NOT_OWNED".to_string()),
+                            message: format!(
+                                "Retained session '{session_id}' is not an SSH or paired session owned by this daemon"
+                            ),
+                            details: None,
+                        }
+                    }
+                }
                 Ok(DaemonRequest::AbortHandover) => {
                     // `abort_handover` writes the decision transaction with create_new + fsync +
                     // rename + parent-directory fsync, so it is offloaded exactly like the commit
@@ -11134,6 +11248,7 @@ impl DaemonServer {
                 }
                 Err(e) => daemon_error(format!("Malformed request: {e}"),),
             };
+            drop(legacy_route_guard);
 
             response_buf.clear();
             serde_json::to_writer(&mut response_buf, &resp).unwrap();
@@ -11693,6 +11808,129 @@ impl DaemonServer {
     fn serves_paired_here(&self, session_id: &str) -> bool {
         crate::terminal::paired_runtime::Runtime::owns(session_id)
             && self.session_router.find_legacy_peer_for_session(session_id).is_none()
+    }
+
+    #[cfg(unix)]
+    async fn register_committed_login_generation(&self) {
+        match crate::ipc::run_blocking(|| {
+            crate::daemon::supervisor::register_running_generation_for_login()
+                .map_err(crate::ipc::IpcError::internal)
+        })
+        .await
+        {
+            Ok(changed) => {
+                tracing::info!(changed, "Registered the committed generation for login")
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Could not register the committed generation for login")
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    async fn adopt_and_restore_post_commit_remote_sessions(
+        &self,
+        legacy_path: &Path,
+        cross_rename: bool,
+    ) {
+        // The predecessor wrote a direct route for every SSH/paired session it kept (todo 8).
+        // Adopting it first makes the restore below skip them, so this daemon creates no
+        // controller for a session the predecessor still serves.
+        if let Err(error) = self.session_router.adopt_routes_from_manifest().await {
+            tracing::error!(%error, "Could not adopt the retained-session routes after commit");
+        }
+        if let Some(legacy_manifest) =
+            cross_rename.then(|| legacy_path.with_file_name("handover_routes.json"))
+        {
+            if let Err(error) = self
+                .session_router
+                .adopt_routes_from_manifest_at(legacy_manifest)
+                .await
+            {
+                tracing::error!(%error, "Could not adopt the pre-rename retained-session routes after commit");
+            }
+        }
+        if let Err(error) = self
+            .restore_remote_sessions_at(self.remote_sessions_path.clone())
+            .await
+        {
+            tracing::error!(%error, "Handover committed, but restoring the predecessor's SSH/remote sessions failed; they will reattach on the next daemon start");
+        }
+    }
+
+    /// Background post-handover cleanup:
+    /// 1. Finishes draining any retained SSH/paired sessions that still remain on adopted legacy
+    ///    peers so a retiring predecessor reaches zero live sessions and exits.
+    /// 2. Waits (up to 15s) for the retiring predecessor (including pure local-PTY predecessors
+    ///    with zero retained routes) to exit, then re-runs login generation registration so
+    ///    `retire_older_generations()` prunes now-idle old LaunchAgent plists.
+    fn spawn_post_handover_drain(self: Arc<Self>, legacy_socket: Option<PathBuf>) {
+        tokio::spawn(async move {
+            let peers = self.session_router.legacy_peers();
+            if peers.iter().any(|peer| !peer.session_ids().is_empty()) {
+                let drained = self
+                    .session_service
+                    .drain_retained_sessions(&self.paired_hosts)
+                    .await;
+                if drained > 0 {
+                    tracing::info!(
+                        drained,
+                        "Cooperatively drained remaining retained SSH/paired sessions from retiring predecessor"
+                    );
+                }
+            }
+            #[cfg(unix)]
+            {
+                let mut watch_peers = peers;
+                if let Some(legacy_path) = legacy_socket {
+                    if !watch_peers
+                        .iter()
+                        .any(|peer| peer.socket_path() == legacy_path.as_path())
+                    {
+                        watch_peers.push(Arc::new(crate::daemon::proxy::LegacyPeer::new(
+                            legacy_path,
+                            Vec::new(),
+                        )));
+                    }
+                }
+                // Wait briefly for the retiring predecessor to exit so `launchctl print` sees
+                // `RegisteredIdle` and `retire_older_generations()` can delete its stale plist.
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+                loop {
+                    let mut all_dead = true;
+                    for peer in &watch_peers {
+                        if !peer.confirmed_dead().await {
+                            all_dead = false;
+                            break;
+                        }
+                    }
+                    if all_dead || tokio::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                match crate::ipc::run_blocking(|| {
+                    crate::daemon::supervisor::register_running_generation_for_login()
+                        .map_err(crate::ipc::IpcError::internal)
+                })
+                .await
+                {
+                    Ok(changed) => {
+                        if changed {
+                            tracing::info!(
+                                "Pruned retired predecessor LaunchAgent plist after handover drain"
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        tracing::debug!(
+                            %error,
+                            "Post-handover LaunchAgent retirement sweep did not update plists"
+                        );
+                    }
+                }
+            }
+        });
     }
 
     /// Publishes owner.json naming this daemon; failures are retried on a 1 s task.

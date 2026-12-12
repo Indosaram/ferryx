@@ -4,7 +4,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renam
 import os from 'node:os';
 import path from 'node:path';
 import { createAgent } from './lib/agent.mjs';
-import { counterTags, mergeRoutedSessions, sshOwnerProbeTarget, installV1QaEnv, nextCounterTag, restartCounters, faultTarget, pairSessions, seedPair, successorDataConn, describeWithRoutes, ownedStagePattern, commitEvidence, stageGeneration } from './scenarios/q07-q09.mjs';
+import { counterTags, mergeRoutedSessions, sshOwnerProbeTarget, settlePostUpgradeDescribe, installV1QaEnv, nextCounterTag, restartCounters, faultTarget, pairSessions, seedPair, successorDataConn, describeWithRoutes, ownedStagePattern, commitEvidence, stageGeneration } from './scenarios/q07-q09.mjs';
 import { createJobs, qaEnvDropIn, QA_UNIT_ENV_KEYS } from './lib/jobs.mjs';
 import { Q11, Q12, closeAllSessions } from './scenarios/q10-q13.mjs';
 import { nonceRoundTrip, LINE_EDITOR_READY } from './scenarios/common.mjs';
@@ -392,4 +392,49 @@ test('run-all-fix all2 Q13: sessions left from earlier scenarios are closed befo
   assert.deepEqual(drained.after.sessions, []);
   assert.deepEqual(drained.foreign.map((f) => f.id), ['fd805ced', '717906d9']);
 });
+
+test('cooperative SSH drain: settlePostUpgradeDescribe waits for reattach remotePid and moves sshOwnerPid unless still routed', async () => {
+  let polls = 0;
+  const ctx = {
+    layout: { runtime: '/r' },
+    agent: { call: async (m) => (m === 'readFile' ? null : null) },
+  };
+  const conn = {
+    describe: async () => {
+      polls += 1;
+      return polls === 1
+        ? { sessions: [{ backendId: 'S', kind: 'ssh', connected: false, remotePid: null }] }
+        : { sessions: [{ backendId: 'S', kind: 'ssh', connected: true, remotePid: 7777 }] };
+    },
+  };
+  const pair = { local: 'L', ssh: 'S', tag: 'Q08', sshOwnerPid: 1001 };
+  const settled = await settlePostUpgradeDescribe(ctx, conn, pair, 2002, { deadlineMs: 1_000, intervalMs: 5 });
+  assert.equal(polls, 2);
+  assert.equal(settled.sessions[0].remotePid, 7777);
+  assert.equal(pair.sshOwnerPid, 2002, 'cooperative drain moves SSH ownership to successor');
+
+  // When an older predecessor declines drain and keeps the route, sshOwnerPid stays on the predecessor.
+  const routedCtx = {
+    layout: { runtime: '/r' },
+    agent: {
+      call: async (m, p) => {
+        if (m === 'readFile') return JSON.stringify({ routes: [{ legacySocketPath: '/r/legacy.sock', sessions: ['S'] }] });
+        if (m === 'dataOpen') return { handle: 1, handshake: { type: 'handshakeOk' } };
+        if (m === 'call') return { sessions: [{ backendId: 'S', kind: 'ssh', connected: true, remotePid: 8888 }] };
+        return null;
+      },
+    },
+  };
+  const routedPair = { local: 'L', ssh: 'S', tag: 'Q08', sshOwnerPid: 1001 };
+  const routedAfter = await settlePostUpgradeDescribe(
+    routedCtx,
+    { describe: async () => ({ sessions: [] }) },
+    routedPair,
+    2002,
+    { deadlineMs: 1_000, intervalMs: 5 },
+  );
+  assert.equal(routedAfter.sessions[0].remotePid, 8888);
+  assert.equal(routedPair.sshOwnerPid, 1001, 'legacy route keeps SSH ownership on predecessor');
+});
+
 

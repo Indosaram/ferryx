@@ -1861,6 +1861,13 @@ pub enum DaemonRequest {
         legacy_socket_path: Option<String>,
     },
     AbortHandover,
+    /// Cooperatively releases local ownership of a retained SSH or paired session on a
+    /// draining predecessor daemon without killing the remote PTY, so the successor can
+    /// reattach it and let the predecessor retire promptly.
+    #[serde(rename_all = "camelCase")]
+    ReleaseRetainedSession {
+        session_id: String,
+    },
     #[serde(rename_all = "camelCase")]
     UploadClipboardImage {
         file_name: String,
@@ -2682,6 +2689,7 @@ pub enum DaemonResponse {
     },
     CommitHandoverOk,
     AbortHandoverOk,
+    ReleaseRetainedSessionOk,
     #[serde(rename_all = "camelCase")]
     HandoverRejected {
         reason: String,
