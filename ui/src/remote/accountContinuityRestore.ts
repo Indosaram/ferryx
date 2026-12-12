@@ -1,4 +1,5 @@
 import type { AccountContinuityPointer, AccountLastSelectedTarget } from "./accountSession";
+import { isPathWithinWorktree } from "./remoteSessionInventory";
 import type { AccountWorktreeOption, UseAccountWorktreesResult } from "./useAccountWorktrees";
 
 export type ContinuityRestoreResult =
@@ -23,9 +24,9 @@ export function resolveAccountContinuity(
   if (status.status === "error") {
     return { kind: status.errorCode && /GRANT|UNAUTHORIZED|FORBIDDEN|ACCESS_REQUIRED/.test(status.errorCode) ? "grant-missing" : "network-error" };
   }
-  const option = discovery.accountOptions.find((row) => row.machineId === pointer.machineId &&
+  const candidates = discovery.accountOptions.filter((row) => row.machineId === pointer.machineId &&
     row.workspaceId === pointer.workspaceId && (row.worktreeSlug ?? null) === pointer.worktreeSlug);
-  if (!option) return { kind: "worktree-gone" };
+  if (candidates.length === 0) return { kind: "worktree-gone" };
   const inventory = discovery.sessionInventories[machine.machineId];
   // A fetch that failed to parse, or a probe that never listed sessions, leaves no inventory.
   // That is a transport answer about the listing, not a statement about the session.
@@ -33,6 +34,10 @@ export function resolveAccountContinuity(
   const entry = inventory.entries.find((row) => row.sessionId === pointer.sessionId && row.machineId === pointer.machineId &&
     row.workspaceId === pointer.workspaceId && row.worktreeSlug === pointer.worktreeSlug && row.running);
   if (entry) {
+    const matchedExternal = pointer.worktreeSlug === null && entry.cwd
+      ? candidates.find((row) => row.worktreePath && isPathWithinWorktree(entry.cwd, row.worktreePath))
+      : undefined;
+    const option = matchedExternal ?? candidates.find((row) => !row.worktreePath) ?? candidates[0];
     return { kind: "session-alive", option: { ...option, sessionId: entry.sessionId, daemonEpoch: entry.daemonEpoch, attachOnly: true } };
   }
   // Only a listing that claims to be complete may say a session is gone: absence in a partial

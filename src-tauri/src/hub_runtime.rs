@@ -626,6 +626,7 @@ impl TaskLauncher for DaemonBridge {
                         request_id: uuid::Uuid::new_v4().to_string(),
                         workspace_id,
                         worktree: Some(worktree),
+                        worktree_path: None,
                         cols: 100,
                         rows: 32,
                         inherit_from_session_id: None,

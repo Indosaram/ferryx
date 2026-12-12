@@ -19,7 +19,9 @@ import { type RemoteContextOption } from "./RemoteSessionList";
 import {
   applySessionActivity,
   acknowledgeSessionOutcome,
+  isPathWithinWorktree,
   mergeSessionInventory,
+  normalizeRemotePath,
   observationsFromContextTabs,
   parseInventoryEvent,
   parseSessionsPayload,
@@ -40,6 +42,8 @@ export interface AccountWorktreeOption extends RemoteContextOption {
   daemonEpoch?: string | null;
   projectLabel?: string | null;
   workspaceLabel?: string | null;
+  /** True when the git worktree is checked out on a detached HEAD. */
+  detached?: boolean;
   /** Null means no source has reported a state for this session yet. */
   inventoryActivityState?: "working" | "waiting" | "done" | null;
 }
@@ -67,6 +71,8 @@ export interface MachineDiscoveryStatus {
   options: AccountWorktreeOption[];
   /** Repository basenames keyed by workspace id; never absolute paths. */
   projectLabels?: Record<string, string>;
+  /** Repository root paths keyed by workspace id when reported by the machine catalog. */
+  projectRepoRoots?: Record<string, string>;
   desktopLocalSnapshotExists?: boolean;
   memberWorkspaceIds?: string[];
 }
@@ -378,7 +384,7 @@ export function useAccountWorktrees(
         }
 
         const projsText = new TextDecoder().decode(projRes.body);
-        let projsData: { desktopLocalSnapshotExists?: boolean; projects?: Array<{ workspaceId: string; availability: string }> };
+        let projsData: { desktopLocalSnapshotExists?: boolean; projects?: Array<{ workspaceId: string; availability: string; repoRoot?: string }> };
         try {
           projsData = JSON.parse(projsText);
         } catch {
@@ -399,6 +405,12 @@ export function useAccountWorktrees(
 
         const machineName = machine.displayName || machine.machineId;
         const projectLabels = Object.fromEntries(workspaceLabelsFromCatalog(projsData));
+        const projectRepoRoots: Record<string, string> = {};
+        for (const project of projsData.projects ?? []) {
+          if (typeof project.workspaceId === "string" && typeof project.repoRoot === "string" && project.repoRoot.trim()) {
+            projectRepoRoots[project.workspaceId] = project.repoRoot.trim();
+          }
+        }
         const machineOpts: AccountWorktreeOption[] = [];
         for (const project of projsData.projects ?? []) {
           if (project.availability === "ready") continue;
@@ -411,7 +423,15 @@ export function useAccountWorktrees(
         }
         const seen = new Set<string>();
 
-        type WorktreeRows = Array<{ workspaceId: string; identity: { wsId: string; slug: string } | null; branch: string | null }>;
+        type WorktreeRows = Array<{
+          workspaceId: string;
+          path?: string | null;
+          head?: string | null;
+          bare?: boolean;
+          detached?: boolean;
+          identity: { wsId: string; slug: string } | null;
+          branch: string | null;
+        }>;
         const fetchWorktrees = async (wsId: string): Promise<WorktreeRows> => {
           const wtRes = await localTunnel!.transport.fetchLike(
             `/api/v1/workspace/worktrees?workspaceId=${encodeURIComponent(wsId)}`,
@@ -470,19 +490,29 @@ export function useAccountWorktrees(
             continue;
           }
           const worktrees = result.rows;
+          const repoRoot = normalizeRemotePath(proj.repoRoot);
 
           for (const wt of worktrees) {
-            if (wt.workspaceId !== wsId) continue;
+            if (wt.workspaceId !== wsId || wt.bare === true) continue;
             const slug = wt.identity?.slug ?? null;
+            const wtPath = normalizeRemotePath(wt.path);
+            const isUnmanagedNonRoot =
+              slug === null &&
+              wtPath !== null &&
+              (repoRoot !== null ? wtPath !== repoRoot : seen.has(`${wsId}\u0000`));
             const branch = wt.branch ? wt.branch.replace(/^refs\/heads\//, "") : null;
-            const label = branch ?? slug ?? "main";
-            const dedupeKey = `${wsId}\u0000${slug ?? ""}`;
+            const folder = isUnmanagedNonRoot ? (wtPath.split("/").filter(Boolean).at(-1) ?? null) : null;
+            const shortHead = typeof wt.head === "string" && wt.head.trim() ? wt.head.trim().slice(0, 7) : null;
+            const label = branch ?? slug ?? folder ?? (wt.detached && shortHead ? `detached@${shortHead}` : "main");
+            const dedupeKey = isUnmanagedNonRoot ? `${wsId}\u0000path:${wtPath}` : `${wsId}\u0000${slug ?? ""}`;
             if (!seen.has(dedupeKey)) {
               seen.add(dedupeKey);
               machineOpts.push({
                 workspaceId: wsId,
                 worktreeSlug: slug,
                 worktreeLabel: label,
+                ...(wt.detached ? { detached: true } : {}),
+                ...(isUnmanagedNonRoot && typeof wt.path === "string" ? { worktreePath: wt.path.trim() } : {}),
                 machineId: machine.machineId,
                 machineDisplayName: machineName,
                 machinePlatform: machine.platform || "remote",
@@ -498,12 +528,17 @@ export function useAccountWorktrees(
             const stateRes = await stateRequest;
             if (stateRes.status >= 200 && stateRes.status < 300) {
               const stateData = JSON.parse(new TextDecoder().decode(stateRes.body)) as {
-                projects?: Array<{ workspaceId?: unknown; hostLabel?: unknown; worktrees?: Array<{ worktreeLabel?: unknown }> }>;
+                projects?: Array<{
+                  workspaceId?: unknown;
+                  hostLabel?: unknown;
+                  worktrees?: Array<{ worktreeSlug?: unknown; worktreeLabel?: unknown }>;
+                }>;
               };
               for (const project of Array.isArray(stateData?.projects) ? stateData.projects : []) {
                 const wsId = project.workspaceId;
                 if (typeof wsId !== "string" || !wsId.startsWith("ssh:") || memberWorkspaceIds.includes(wsId)) continue;
-                const rawLabel = project.worktrees?.[0]?.worktreeLabel;
+                const rawWorktrees = Array.isArray(project.worktrees) ? project.worktrees : [];
+                const rawLabel = rawWorktrees[0]?.worktreeLabel;
                 // Only the final path segment is shown; absolute paths never reach the picker.
                 const folder = (typeof rawLabel === "string" ? rawLabel : "")
                   .split(/[\\/]/).filter(Boolean).at(-1) ?? wsId;
@@ -513,11 +548,30 @@ export function useAccountWorktrees(
                 const projectLabel = hostLabel ? `${folder} (${hostLabel})` : folder;
                 memberWorkspaceIds.push(wsId);
                 projectLabels[wsId] = projectLabel;
-                machineOpts.push({
-                  workspaceId: wsId, worktreeSlug: null, worktreeLabel: folder, projectLabel,
-                  machineId: machine.machineId, machineDisplayName: machineName,
-                  machinePlatform: machine.platform || "remote", machineOnline: machine.online !== false,
-                });
+                if (rawWorktrees.length <= 1) {
+                  machineOpts.push({
+                    workspaceId: wsId, worktreeSlug: null, worktreeLabel: folder, projectLabel,
+                    machineId: machine.machineId, machineDisplayName: machineName,
+                    machinePlatform: machine.platform || "remote", machineOnline: machine.online !== false,
+                  });
+                } else {
+                  const sshSeen = new Set<string>();
+                  for (const sshWt of rawWorktrees) {
+                    const sshSlug = typeof sshWt?.worktreeSlug === "string" && sshWt.worktreeSlug.trim()
+                      ? sshWt.worktreeSlug.trim()
+                      : null;
+                    const wtLabelRaw = typeof sshWt?.worktreeLabel === "string" ? sshWt.worktreeLabel : "";
+                    const wtLabel = wtLabelRaw.split(/[\\/]/).filter(Boolean).at(-1) ?? sshSlug ?? folder;
+                    const sshKey = `${sshSlug ?? ""}\u0000${wtLabel}`;
+                    if (sshSeen.has(sshKey)) continue;
+                    sshSeen.add(sshKey);
+                    machineOpts.push({
+                      workspaceId: wsId, worktreeSlug: sshSlug, worktreeLabel: wtLabel, projectLabel,
+                      machineId: machine.machineId, machineDisplayName: machineName,
+                      machinePlatform: machine.platform || "remote", machineOnline: machine.online !== false,
+                    });
+                  }
+                }
               }
             }
           } catch {
@@ -547,8 +601,15 @@ export function useAccountWorktrees(
         if (isGenerationAlive()) {
           setMachineStatuses((prev) => ({
             ...prev,
-            [machine.machineId]: { machine, status: "ready", options: machineOpts, projectLabels,
-              desktopLocalSnapshotExists, memberWorkspaceIds },
+            [machine.machineId]: {
+              machine,
+              status: "ready",
+              options: machineOpts,
+              projectLabels,
+              ...(Object.keys(projectRepoRoots).length > 0 ? { projectRepoRoots } : {}),
+              desktopLocalSnapshotExists,
+              memberWorkspaceIds,
+            },
           }));
         }
       } catch (err) {
@@ -871,7 +932,12 @@ export function useAccountWorktrees(
     const inventory = sessionInventories[machine.machineId];
     const projectLabels = status.projectLabels ?? {};
     const worktreeLabels = new Map<string, string>();
+    const externalWorktrees: AccountWorktreeOption[] = [];
     for (const opt of status.options) {
+      if (opt.worktreePath) {
+        externalWorktrees.push(opt);
+        continue;
+      }
       const label = opt.worktreeLabel ?? opt.worktreeSlug;
       if (label) worktreeLabels.set(`${opt.workspaceId}\u0000${opt.worktreeSlug ?? ""}`, label);
     }
@@ -886,13 +952,20 @@ export function useAccountWorktrees(
         ? `${entry.title} (${entry.sessionId.slice(0, 8)})`
         : `Session ${entry.sessionId.slice(0, 8)}`;
       const workspaceLabel = projectLabels[entry.workspaceId] ?? null;
-      const worktreeLabel = worktreeLabels.get(`${entry.workspaceId}\u0000${entry.worktreeSlug ?? ""}`)
+      const matchedExternal = entry.worktreeSlug === null && entry.cwd
+        ? externalWorktrees.find(
+            (opt) => opt.workspaceId === entry.workspaceId && isPathWithinWorktree(entry.cwd, opt.worktreePath),
+          ) ?? null
+        : null;
+      const worktreeLabel = matchedExternal?.worktreeLabel
+        ?? worktreeLabels.get(`${entry.workspaceId}\u0000${entry.worktreeSlug ?? ""}`)
         ?? entry.worktreeLabel
         ?? (entry.worktreeSlug === null ? "main" : entry.worktreeSlug);
       const option: RemoteContextOption = {
         workspaceId: entry.workspaceId,
         worktreeSlug: entry.worktreeSlug,
         worktreeLabel,
+        ...(matchedExternal?.worktreePath ? { worktreePath: matchedExternal.worktreePath } : {}),
         sessionId: entry.sessionId,
         sessionLabel: label,
         ...(entry.activityState ? { attention: entry.activityState } : {}),

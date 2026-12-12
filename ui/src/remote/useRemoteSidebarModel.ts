@@ -3,12 +3,13 @@
 // connection is replaced, never on a timer.
 import { useEffect, useMemo, useRef, useState } from "react";
 
-import type { SidebarLiveSignals, SidebarModel } from "../components/sidebar/sidebarModel";
+import type { SidebarLiveSignals, SidebarModel, SidebarProjectNode, SidebarWorktreeNode } from "../components/sidebar/sidebarModel";
+import { worktreeSortableId } from "../components/sidebar/sidebarRows";
 import type { AttentionBySessionId } from "../lib/attentionGroup";
 import type { HostPlatform } from "../lib/platform";
 import { remoteSidebarSignals, type RemoteSidebarSelection, type RemoteSidebarSupervisor } from "./remoteSidebarLive";
 import { loadRemoteSidebar, SIDEBAR_OFFLINE, type RemoteSidebarResult, type SidebarFetch } from "./remoteSidebarSource";
-import type { RemoteSessionInventory } from "./remoteSessionInventory";
+import { normalizeRemotePath, type RemoteSessionInventory } from "./remoteSessionInventory";
 import type { LaneLifecycleModel } from "../lib/sidebarPersistence";
 import { isResyncBoundaryFrame } from "./remoteSupervisor";
 import { applyLaneLifecycleModel, parsePanelFrame } from "./supervisorPanel/panelModel";
@@ -34,6 +35,8 @@ export type RemoteSidebarMachine = {
   readonly unreachable?: boolean;
   /** The list shown while unconnected before any model loaded (built from discovery). */
   readonly fallback?: SidebarModel | null;
+  /** Live worktree inventory already discovered for this machine (used to surface external/unloaded worktrees without extra sidebar fetches). */
+  readonly discovered?: SidebarModel | null;
 };
 
 /** `disconnected`: online but no connection is open; the last or fallback list stays, unworded. */
@@ -99,6 +102,90 @@ function settle(previous: Settled | undefined, result: RemoteSidebarResult): Set
       return unreachable;
     }
   }
+}
+
+/**
+ * Additively merges discovered git worktrees (external/sibling/detached/unloaded worktrees already
+ * fetched by machine discovery) into a desktop-published sidebar snapshot without issuing extra
+ * `/api/v1/workspace/*` HTTP requests during `loadRemoteSidebar`.
+ */
+export function mergeDiscoveredSidebarModel(
+  published: SidebarModel,
+  discovered: SidebarModel | null | undefined,
+): SidebarModel {
+  if (!discovered) return published;
+  const publishedWsIds = new Set<string>();
+  for (const project of published.projects) {
+    for (const member of project.members) publishedWsIds.add(member.workspaceId);
+  }
+
+  let changed = false;
+  const nextProjects: SidebarProjectNode[] = published.projects.map((project) => {
+    const localMemberIds = new Set(
+      project.members.filter((m) => m.kind === "local").map((m) => m.workspaceId),
+    );
+    if (localMemberIds.size === 0) return project;
+
+    const existingPaths = new Set(
+      project.worktrees.map((w) => normalizeRemotePath(w.path)).filter((p): p is string => p !== null),
+    );
+    const existingSlugs = new Set(
+      project.worktrees
+        .filter((w) => w.worktreeSlug !== null)
+        .map((w) => `${w.workspaceId}\u0000${w.worktreeSlug}`),
+    );
+    const existingRootWorkspaces = new Set(
+      project.worktrees.filter((w) => w.worktreeSlug === null).map((w) => w.workspaceId),
+    );
+
+    const additions: SidebarWorktreeNode[] = [];
+    for (const discProject of discovered.projects) {
+      const syntheticRoot = `/${discProject.label.replace(/[\\/]/g, "_")}`;
+      for (const cand of discProject.worktrees) {
+        if (!localMemberIds.has(cand.workspaceId)) continue;
+        const normCand = normalizeRemotePath(cand.path);
+        if (normCand && existingPaths.has(normCand)) continue;
+        if (cand.worktreeSlug !== null) {
+          const slugKey = `${cand.workspaceId}\u0000${cand.worktreeSlug}`;
+          if (existingSlugs.has(slugKey)) continue;
+          existingSlugs.add(slugKey);
+        } else if (cand.path === syntheticRoot && existingRootWorkspaces.has(cand.workspaceId)) {
+          continue;
+        }
+        if (normCand) existingPaths.add(normCand);
+        additions.push({
+          ...cand,
+          key: worktreeSortableId(project.groupId, cand.path, cand.workspaceId),
+          hostLabel: project.hostLabel,
+          hostPlatform: null,
+          hostConnectivity: null,
+        });
+      }
+    }
+
+    if (additions.length === 0) return project;
+    changed = true;
+    const mergedWorktrees = [...project.worktrees, ...additions];
+    return {
+      ...project,
+      worktrees: mergedWorktrees,
+      worktreesEmptyHint: mergedWorktrees.length === 0 ? project.worktreesEmptyHint : null,
+    };
+  });
+
+  if (published.signals === undefined) {
+    for (const discProject of discovered.projects) {
+      if (discProject.members.every((m) => !publishedWsIds.has(m.workspaceId))) {
+        changed = true;
+        for (const member of discProject.members) publishedWsIds.add(member.workspaceId);
+        nextProjects.push(discProject);
+      }
+    }
+  }
+
+  return changed
+    ? { ...published, projects: nextProjects, emptyState: nextProjects.length > 0 ? null : published.emptyState }
+    : published;
 }
 
 export type RemoteSidebarModelInput = {
@@ -193,11 +280,12 @@ export function useRemoteSidebarModel({ machines, supervisors, attention }: Remo
         const entry = m.fetchLike
           ? settled[m.machineId] ?? { state: "loading", model: null, error: null }
           : unconnected(m, settled[m.machineId]);
+        const baseModel = entry.model ? mergeDiscoveredSidebarModel(entry.model, m.discovered) : null;
         // The gateway's OS says nothing about SSH/paired machines behind it. Older
         // snapshots lack per-row metadata; only those downstream rows get unknown.
-        const model = entry.model ? {
-          ...entry.model,
-          projects: entry.model.projects.map((project) => ({
+        const model = baseModel ? {
+          ...baseModel,
+          projects: baseModel.projects.map((project) => ({
             ...project,
             worktrees: project.worktrees.map((node) => {
               const member = project.members.find((member) => member.workspaceId === node.workspaceId);
@@ -215,7 +303,7 @@ export function useRemoteSidebarModel({ machines, supervisors, attention }: Remo
           label: m.label,
           ...entry,
           model,
-          signals: entry.model ? remoteSidebarSignals(entry.model, m.inventory, m.selection, supervisors?.[m.machineId] ?? null, attention?.[m.machineId]) : null,
+          signals: baseModel ? remoteSidebarSignals(baseModel, m.inventory, m.selection, supervisors?.[m.machineId] ?? null, attention?.[m.machineId]) : null,
         };
       }),
     [machines, settled, supervisors, attention],

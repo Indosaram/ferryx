@@ -7196,6 +7196,7 @@ mod tests {
                     request_id: req_id.clone(),
                     workspace_id: "ws-1".into(),
                     worktree: None,
+                    worktree_path: None,
                     cols: 80,
                     rows: 24,
                     inherit_from_session_id: None,

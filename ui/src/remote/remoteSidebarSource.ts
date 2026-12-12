@@ -2,11 +2,11 @@
 // desktop has not published one (or predates the route), the same model rebuilt with the shared
 // builder from the machine's project inventory.
 import { buildSidebarModel, type SidebarModel } from "../components/sidebar/sidebarModel";
+import { isLaneLifecycleModel } from "../lib/sidebarPersistence";
 import type { RegisteredProject } from "../lib/tauri";
 import type { AgentState, Worktree } from "../lib/types";
 import { AGENT_STATES, PUBLISHED_ATTENTION_ROWS_CAP } from "../components/sidebar/sidebarSessionSignals";
 import type { SupervisorFetch, SupervisorHttpResponse } from "./remoteSupervisor";
-import { isLaneLifecycleModel } from "../lib/sidebarPersistence";
 import { applyLaneLifecycleModel } from "./supervisorPanel/panelModel";
 
 /** Same adapter as the supervisor feed: the device token is already bound, callers pass a path. */

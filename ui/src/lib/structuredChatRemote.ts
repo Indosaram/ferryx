@@ -42,8 +42,9 @@ export function remoteStructuredChatTransport(deps: StructuredChatRemoteDeps | n
       body: { error: { code: "UNAUTHORIZED", message: "This host is not connected yet." } },
     }));
   }
+  const fetchFn = deps.fetchImpl ?? ((path: string, init: RequestInit) => remoteFetch(deps.baseUrl, path, init));
   return structuredChatTransportFrom(
-    structuredChatHttpWire(deps, (path, init) => remoteFetch(deps.baseUrl, path, init)),
+    structuredChatHttpWire(deps, fetchFn),
   );
 }
 

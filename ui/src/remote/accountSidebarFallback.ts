@@ -18,19 +18,20 @@ export function discoverySidebarModel(status: MachineDiscoveryStatus | undefined
     if (option.sessionId) continue;
     const workspaceId = option.workspaceId;
     const folder = status.projectLabels?.[workspaceId] ?? option.projectLabel ?? workspaceId;
-    const repoRoot = `/${folder.replace(/[\\/]/g, "_")}`;
+    const repoRoot = status.projectRepoRoots?.[workspaceId] ?? `/${folder.replace(/[\\/]/g, "_")}`;
     if (!projects.has(workspaceId)) projects.set(workspaceId, { workspaceId, repoRoot });
     if (option.worktreeSlug === null && option.worktreeLabel === UNAVAILABLE_LABEL) {
       listingFailures[workspaceId] = "Project unavailable";
       continue;
     }
     const slug = option.worktreeSlug;
+    const detached = option.detached === true || Boolean(option.worktreeLabel?.startsWith("detached@"));
     (rows[workspaceId] ??= []).push({
-      path: slug ? `${repoRoot}/${slug}` : repoRoot,
+      path: option.worktreePath ?? (slug ? `${repoRoot}/${slug}` : repoRoot),
       head: "",
-      branch: option.worktreeLabel ? `refs/heads/${option.worktreeLabel}` : null,
+      branch: detached ? null : (option.worktreeLabel ? `refs/heads/${option.worktreeLabel}` : null),
       bare: false,
-      detached: false,
+      detached,
       locked: null,
       prunable: null,
       identity: slug ? { wsId: workspaceId, slug } : null,

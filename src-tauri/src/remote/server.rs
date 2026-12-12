@@ -1877,6 +1877,7 @@ async fn select_workspace(
             .any(|project| project.workspace_id == payload.workspace_id)
             || payload.worktree.is_some()
             || payload.worktree_slug.is_some()
+            || payload.worktree_path.is_some()
         {
             return Err((StatusCode::BAD_REQUEST, "SSH project is unavailable".into()));
         }
@@ -1901,34 +1902,71 @@ async fn select_workspace(
         }
     }
 
-    let (worktree_identity, worktree_slug, worktree_label) = if let Some(ref wt) = payload.worktree
-    {
-        let (_, resolved_wt) = state
-            .workspace_registry
-            .resolve_worktree(&payload.workspace_id, wt)
+    let (worktree_identity, worktree_slug, worktree_label, worktree_path) =
+        if let Some(ref wt) = payload.worktree {
+            if payload.worktree_path.is_some() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "worktreePath cannot be combined with a managed worktree identity".into(),
+                ));
+            }
+            let (_, resolved_wt) = state
+                .workspace_registry
+                .resolve_worktree(&payload.workspace_id, wt)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            let label = resolved_wt
+                .branch_short_name()
+                .map(str::to_string)
+                .or_else(|| payload.worktree_label.clone());
+            (Some(wt.clone()), Some(wt.slug.clone()), label, None)
+        } else if let Some(ref slug) = payload.worktree_slug {
+            if payload.worktree_path.is_some() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "worktreePath cannot be combined with worktreeSlug".into(),
+                ));
+            }
+            let ident = WorktreeIdentity {
+                ws_id: payload.workspace_id.clone(),
+                slug: slug.clone(),
+            };
+            let (_, resolved_wt) = state
+                .workspace_registry
+                .resolve_worktree(&payload.workspace_id, &ident)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            let label = resolved_wt
+                .branch_short_name()
+                .map(str::to_string)
+                .or_else(|| payload.worktree_label.clone());
+            (Some(ident), Some(slug.clone()), label, None)
+        } else if let Some(ref raw_wt_path) = payload.worktree_path {
+            if raw_wt_path.len() > 4096
+                || raw_wt_path.chars().any(char::is_control)
+                || !std::path::Path::new(raw_wt_path).is_absolute()
+            {
+                return Err((StatusCode::BAD_REQUEST, "Invalid worktreePath".into()));
+            }
+            let mgr = state
+                .workspace_registry
+                .manager(&payload.workspace_id)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            let candidate = std::path::PathBuf::from(raw_wt_path);
+            let verified = crate::ipc::run_blocking(move || {
+                Ok(mgr.resolve_registered_worktree_path(&candidate))
+            })
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
             .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-        let label = resolved_wt
-            .branch_short_name()
-            .map(str::to_string)
-            .or_else(|| payload.worktree_label.clone());
-        (Some(wt.clone()), Some(wt.slug.clone()), label)
-    } else if let Some(ref slug) = payload.worktree_slug {
-        let ident = WorktreeIdentity {
-            ws_id: payload.workspace_id.clone(),
-            slug: slug.clone(),
+            let normalized = crate::daemon::session_service::normalize_process_cwd(&verified);
+            (
+                None,
+                None,
+                payload.worktree_label.clone(),
+                Some(normalized.to_string_lossy().into_owned()),
+            )
+        } else {
+            (None, None, payload.worktree_label.clone(), None)
         };
-        let (_, resolved_wt) = state
-            .workspace_registry
-            .resolve_worktree(&payload.workspace_id, &ident)
-            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-        let label = resolved_wt
-            .branch_short_name()
-            .map(str::to_string)
-            .or_else(|| payload.worktree_label.clone());
-        (Some(ident), Some(slug.clone()), label)
-    } else {
-        (None, None, payload.worktree_label.clone())
-    };
 
     if let Some(tab_id) = payload.tab_id.as_deref() {
         let selection = state.active_selection();
@@ -1961,6 +1999,7 @@ async fn select_workspace(
         worktree: worktree_identity,
         worktree_slug,
         worktree_label,
+        worktree_path,
         session_id: payload.session_id,
         tab_id: payload.tab_id,
     };
@@ -5504,6 +5543,7 @@ fn gateway_capability_names(
         if terminal_ready {
             capabilities.push("terminalCreateV1");
             capabilities.push("terminalStreamV1");
+            capabilities.push(super::machine_protocol::EXTERNAL_WORKTREE_SPAWN_CAPABILITY);
             capabilities.push(crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY);
             capabilities.extend(reference_chat_control_capabilities());
         }
@@ -11100,8 +11140,36 @@ async fn structured_chat_create(
     structured_chat_admit_mutation(&state, &headers)?;
     let body: CreateSessionBody = structured_chat_body(request).await?;
     let store = structured_chat_store().await?;
+    let workspaces = state
+        .machine_services
+        .as_ref()
+        .map(|services| Arc::clone(&services.workspaces));
+    let extra_roots: Vec<std::path::PathBuf> = match workspaces {
+        Some(workspaces) => crate::ipc::run_blocking(move || {
+            Ok(workspaces
+                .catalog()
+                .ok()
+                .map(|catalog| {
+                    catalog
+                        .workspaces
+                        .values()
+                        .filter(|row| {
+                            matches!(
+                                row.availability,
+                                super::machine_protocol::Availability::Ready
+                            )
+                        })
+                        .map(|row| row.repo_root.clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default())
+        })
+        .await
+        .unwrap_or_default(),
+        None => Vec::new(),
+    };
     let summary = store
-        .create_session(&body)
+        .create_session_with_roots(&body, &extra_roots)
         .await
         .map_err(|error| Refusal::from(structured_chat_error(error)))?;
     Ok(structured_chat_ok(

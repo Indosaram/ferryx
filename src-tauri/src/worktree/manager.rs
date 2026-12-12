@@ -21,6 +21,88 @@ thread_local! {
     pub(crate) static PRUNE_PROBE: std::cell::RefCell<Option<PruneProbe>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Strips a Windows verbatim/device prefix (`\\?\UNC\`, `\\?\`, `\\.\`) and resolves a Git-emitted
+/// relative path (which uses `/` separators such as `../..` even on Windows) lexically before handing
+/// the result back to `std::fs::canonicalize` (Win32 disables `..` normalization under `\\?\`).
+pub(crate) fn join_git_relative_path(base: &Path, relative: &str) -> PathBuf {
+    let stripped = crate::daemon::session_service::normalize_process_cwd(base);
+    let mut out = match stripped
+        .to_str()
+        .and_then(|raw| raw.strip_prefix(r"\\.\"))
+    {
+        Some(rest) => PathBuf::from(rest),
+        None => stripped,
+    };
+    let fold_backslash = cfg!(windows)
+        || base
+            .to_str()
+            .is_some_and(|s| s.starts_with(r"\\?\") || s.starts_with(r"\\.\"));
+    let split_iter: Box<dyn Iterator<Item = &str>> = if fold_backslash {
+        Box::new(relative.split(['/', '\\']))
+    } else {
+        Box::new(relative.split('/'))
+    };
+    for seg in split_iter {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                let _ = out.pop();
+            }
+            part => out.push(part),
+        }
+    }
+    out
+}
+
+/// Resolves the canonical main repository root when `dir` sits inside a linked Git worktree
+/// whose `.git` regular file points at `<main_repo>/.git/worktrees/<entry>`.
+pub(crate) fn linked_worktree_main_repo_root(dir: &Path) -> Option<PathBuf> {
+    let mut cursor = Some(dir);
+    while let Some(current) = cursor {
+        let dot_git = current.join(".git");
+        if let Ok(meta) = fs::metadata(&dot_git) {
+            if meta.is_file() {
+                let raw = fs::read_to_string(&dot_git).ok()?;
+                let first_line = raw.lines().next()?.trim();
+                let gitdir_raw = first_line.strip_prefix("gitdir:")?.trim();
+                let gitdir_path = if Path::new(gitdir_raw).is_absolute() {
+                    PathBuf::from(gitdir_raw)
+                } else {
+                    join_git_relative_path(current, gitdir_raw)
+                };
+                let canonical_gitdir = fs::canonicalize(&gitdir_path).ok()?;
+                let worktrees_dir = canonical_gitdir.parent()?;
+                if worktrees_dir.file_name().and_then(|n| n.to_str()) != Some("worktrees") {
+                    return None;
+                }
+                let commondir_file = canonical_gitdir.join("commondir");
+                let common_git_dir = if let Ok(common_raw) = fs::read_to_string(&commondir_file) {
+                    let trimmed = common_raw.lines().next().unwrap_or("").trim();
+                    if trimmed.is_empty() {
+                        worktrees_dir.parent()?.to_path_buf()
+                    } else if Path::new(trimmed).is_absolute() {
+                        PathBuf::from(trimmed)
+                    } else {
+                        join_git_relative_path(&canonical_gitdir, trimmed)
+                    }
+                } else {
+                    worktrees_dir.parent()?.to_path_buf()
+                };
+                let canonical_common = fs::canonicalize(&common_git_dir).ok()?;
+                if canonical_common.file_name().and_then(|n| n.to_str()) == Some(".git") {
+                    return canonical_common.parent().and_then(|p| fs::canonicalize(p).ok());
+                }
+                return None;
+            }
+            if meta.is_dir() {
+                return None;
+            }
+        }
+        cursor = current.parent();
+    }
+    None
+}
+
 /// Formats a worktree session ID scoped to a remote host, e.g. `"host-abc::sess-123"`.
 pub fn format_host_scoped_session_id(host_id: &str, session_id: &str) -> String {
     format!("{host_id}::{session_id}")
@@ -817,6 +899,70 @@ impl WorktreeManager {
         Ok(None)
     }
 
+    /// Resolves any existing non-bare, non-prunable Git worktree recorded for this repository
+    /// (including external/sibling checkouts outside `repo_root`) by exact checkout path.
+    /// Arbitrary directories not present in `git worktree list` are rejected.
+    pub fn resolve_registered_worktree_path(&self, target: &Path) -> Result<PathBuf, WorktreeError> {
+        let canonical = fs::canonicalize(target).map_err(|_| WorktreeError::WorktreeNotFound {
+            path: target.to_path_buf(),
+        })?;
+        if !canonical.is_dir() {
+            return Err(WorktreeError::WorktreeNotFound {
+                path: target.to_path_buf(),
+            });
+        }
+        let canonical_repo_root =
+            fs::canonicalize(&self.repo_root).unwrap_or_else(|_| self.repo_root.clone());
+        if canonical == canonical_repo_root {
+            return Ok(canonical);
+        }
+        if !self.is_git_backed() {
+            return Err(WorktreeError::WorktreeNotFound {
+                path: target.to_path_buf(),
+            });
+        }
+        for wt in git_worktree_list(&self.repo_root)? {
+            if wt.bare || wt.prunable.is_some() {
+                continue;
+            }
+            if let Ok(wt_canonical) = fs::canonicalize(&wt.path) {
+                if wt_canonical == canonical && wt_canonical.is_dir() {
+                    return Ok(canonical);
+                }
+            }
+        }
+        Err(WorktreeError::WorktreeNotFound {
+            path: target.to_path_buf(),
+        })
+    }
+
+    /// Returns the deepest registered non-bare Git worktree root of this repository that contains
+    /// `target_cwd` (including external/sibling checkouts outside `repo_root`).
+    pub fn resolve_registered_worktree_ancestor(&self, target_cwd: &Path) -> Option<PathBuf> {
+        let canonical = fs::canonicalize(target_cwd).ok()?;
+        if !canonical.is_dir() || !self.is_git_backed() {
+            return None;
+        }
+        let mut best: Option<PathBuf> = None;
+        for wt in git_worktree_list(&self.repo_root).ok()? {
+            if wt.bare || wt.prunable.is_some() {
+                continue;
+            }
+            let Ok(wt_canonical) = fs::canonicalize(&wt.path) else {
+                continue;
+            };
+            if wt_canonical.is_dir() && canonical.starts_with(&wt_canonical) {
+                let replace = best
+                    .as_ref()
+                    .is_none_or(|prev| wt_canonical.as_os_str().len() > prev.as_os_str().len());
+                if replace {
+                    best = Some(wt_canonical);
+                }
+            }
+        }
+        best
+    }
+
     pub fn find_worktree_by_slug(
         &self,
         ws_id: &str,
@@ -1395,5 +1541,32 @@ mod git_backing_and_delete_tests {
         assert!(matches!(result, Err(WorktreeError::DirtyWorktree { .. })));
         assert_eq!(status_calls, 1, "the refusal must cost one status probe");
         assert!(path.exists(), "a refused delete leaves the checkout in place");
+    }
+
+    #[test]
+    fn join_git_relative_path_and_symlinked_repo_root_resolve_cleanly() {
+        assert_eq!(
+            join_git_relative_path(Path::new("/repo/.git/worktrees/lane-a"), "../.."),
+            PathBuf::from("/repo/.git")
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            join_git_relative_path(Path::new(r"\\?\C:\repo\.git\worktrees\lane-a"), "../.."),
+            PathBuf::from(r"C:\repo\.git")
+        );
+
+        #[cfg(unix)]
+        {
+            let temp = TempDir::new().expect("temp dir");
+            let real_dir = temp.path().join("real-workspace");
+            let link_dir = temp.path().join("symlink-workspace");
+            fs::create_dir_all(&real_dir).expect("create real workspace");
+            std::os::unix::fs::symlink(&real_dir, &link_dir).expect("create symlink");
+            let manager = WorktreeManager::new(&link_dir);
+            let resolved = manager
+                .resolve_registered_worktree_path(&link_dir)
+                .expect("symlinked repo_root must resolve");
+            assert_eq!(resolved, fs::canonicalize(&real_dir).unwrap());
+        }
     }
 }
