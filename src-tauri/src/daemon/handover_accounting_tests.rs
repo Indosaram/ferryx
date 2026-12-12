@@ -118,7 +118,8 @@ async fn successor_dying_before_the_decision_leaves_the_predecessor_serving_and_
     let export = server
         .terminal_service
         .pty_manager()
-        .export_session(&session_id)
+        .export_session_off_runtime(&session_id)
+        .await
         .expect("the predecessor exports the session for the successor");
     let child = export.pid;
     server.handover_manager.note_transferred_local(&session_id);
@@ -199,7 +200,8 @@ async fn successor_dying_after_the_decision_leaves_the_predecessor_unable_to_res
     let export = server
         .terminal_service
         .pty_manager()
-        .export_session(&session_id)
+        .export_session_off_runtime(&session_id)
+        .await
         .expect("the predecessor exports the session for the successor");
     let child = export.pid;
     server.handover_manager.note_transferred_local(&session_id);
@@ -285,7 +287,8 @@ async fn predecessor_dying_before_the_decision_admits_no_successor_and_hands_ove
     let export = predecessor
         .terminal_service
         .pty_manager()
-        .export_session(&session_id)
+        .export_session_off_runtime(&session_id)
+        .await
         .expect("the predecessor had exported the session before it died");
     let child = export.pid;
     predecessor.handover_manager.note_transferred_local(&session_id);

@@ -139,7 +139,7 @@ async fn rejected_commit_after_reader_pause_keeps_the_session_on_the_predecessor
     let (session_id, mut output) = manager
         .spawn(portable_pty::CommandBuilder::new("/bin/sh"), 80, 24)
         .expect("spawn a local session");
-    let export = manager.export_session(&session_id).expect("export parks the reader");
+    let export = manager.export_session_off_runtime(&session_id).await.expect("export parks the reader");
     server.handover_manager.note_transferred_local(&session_id);
     server
         .handover_manager
@@ -245,7 +245,7 @@ async fn expired_handover_with_an_exported_session_rolls_back_and_resumes_the_re
         .spawn(portable_pty::CommandBuilder::new("/bin/sh"), 80, 24)
         .expect("spawn a local session");
     // The candidate exported the session (its reader is parked) and then died before committing.
-    let export = manager.export_session(&session_id).expect("export parks the reader");
+    let export = manager.export_session_off_runtime(&session_id).await.expect("export parks the reader");
     server.handover_manager.note_transferred_local(&session_id);
     assert_eq!(
         server.handover_manager.status(),

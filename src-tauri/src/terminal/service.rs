@@ -1522,7 +1522,7 @@ mod paste_cancel_tests {
         let (_history, mut chunks) = hub.subscribe(&id).expect("hub session");
         chunks.recv().await.expect("the pump publishes output");
 
-        let export = service.pty_manager().export_session(&id).expect("export");
+        let export = service.pty_manager().export_session_off_runtime(&id).await.expect("export");
         let snapshot = export.hub_snapshot.as_ref().expect("hub snapshot");
         assert!(
             session.await_output_published(std::time::Duration::ZERO),
@@ -1575,19 +1575,20 @@ mod paste_cancel_tests {
                 let service = Arc::clone(&service);
                 let arrived = Arc::clone(&arrived);
                 tokio::spawn(async move {
-                    let (count, all_here) = &*arrived;
-                    let mut count = count.lock();
-                    *count += 1;
-                    all_here.notify_all();
-                    let deadline = std::time::Instant::now() + BOUND;
-                    while *count < WORKERS {
-                        assert!(
-                            !all_here.wait_until(&mut count, deadline).timed_out(),
-                            "every export task reaches its own worker"
-                        );
+                    {
+                        let (count, all_here) = &*arrived;
+                        let mut count = count.lock();
+                        *count += 1;
+                        all_here.notify_all();
+                        let deadline = std::time::Instant::now() + BOUND;
+                        while *count < WORKERS {
+                            assert!(
+                                !all_here.wait_until(&mut count, deadline).timed_out(),
+                                "every export task reaches its own worker"
+                            );
+                        }
                     }
-                    drop(count);
-                    service.pty_manager().export_session(&id)
+                    service.pty_manager().export_session_off_runtime(&id).await
                 })
             })
             .collect();

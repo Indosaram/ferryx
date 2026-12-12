@@ -2200,10 +2200,30 @@ impl PtyManager {
     }
 
     /// Exports the session identified by `session_id` for handover transfer (design doc sections 7.2, 9.2).
+    ///
+    /// Blocks the calling thread until the reader parks and the pump publishes (each bounded by
+    /// `EXPORT_READER_PARK_TIMEOUT`). Async code uses [`Self::export_session_off_runtime`].
     #[cfg(unix)]
     pub fn export_session(&self, session_id: &str) -> Result<PtySessionExport, PtyError> {
         let hub = self.output_hub.read().clone();
         self.export_session_with_hub(session_id, hub.as_deref())
+    }
+
+    /// [`Self::export_session`] for async callers. The reader and the output pump the export waits
+    /// for run as tasks on the runtime that spawned the session, so a wait on one of its workers
+    /// takes that worker from them: with every worker waiting, nothing parks or publishes until the
+    /// waits time out and the sessions are left out of the handover. The wait runs on the blocking
+    /// pool instead.
+    #[cfg(unix)]
+    pub async fn export_session_off_runtime(
+        self: &Arc<Self>,
+        session_id: &str,
+    ) -> Result<PtySessionExport, PtyError> {
+        let manager = Arc::clone(self);
+        let session_id = session_id.to_string();
+        tokio::task::spawn_blocking(move || manager.export_session(&session_id))
+            .await
+            .map_err(|error| PtyError::Other(format!("handover export task failed: {error}")))?
     }
 
     /// Exports the session identified by `session_id` with an explicit `TerminalOutputHub` reference.
