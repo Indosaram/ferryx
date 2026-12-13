@@ -372,6 +372,8 @@ export type TerminalSession = {
   remoteGeneration?: number | null;
   remoteFailure?: RemoteFailure | null;
   remoteReplayGap?: RemoteReplayGap | null;
+  /** Transient: SSH auto recovery stopped after its attempt limit; Reconnect resumes it. Never persisted. */
+  remoteAutoRetryPaused?: boolean;
   /** Monotonic recovery attempt key fencing unavailable dispatches (INV-7). */
   recoveryKey?: string | null;
   /** Monotonic recovery attempt token fencing unavailable dispatches (INV-7). */
