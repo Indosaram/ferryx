@@ -219,6 +219,8 @@ describe("SystemResourcesDialog", () => {
   });
 
   it("opens a CPU and memory history chart from the sparklines", async () => {
+    // The chart is code-split; load it up front so the assertion waits on rendering, not on a cold import.
+    await import("./charts/ResourceHistoryChart");
     fetchSystemResources.mockResolvedValue(snapshot);
     render(<SystemResourcesDialog onClose={() => undefined} />);
     await screen.findAllByTestId("resource-session-row");
