@@ -10,6 +10,7 @@ import {
   type RecoveryAttemptResult,
   type RecoveryOutcome,
 } from "./sessionRecovery";
+import { noteRecovery } from "./recoveryPerf";
 
 /** Subscribe first; status snapshots may never overwrite a newer stream observation. */
 export function startSshRecovery(options: {
@@ -67,12 +68,15 @@ export function startSshRecovery(options: {
     result.details
       ? { sessionId, state: result.details.state, generation: result.details.generation, failure: result.details.failure, replayGap: result.details.replayGap }
       : { sessionId, state: result.legacyDirectSsh ? "legacyLost" : "missing", generation: 0, failure: null, replayGap: null };
+  const noteProbe = (sessionId: string, result: RemoteSessionStatusResponse) =>
+    noteRecovery(sessionId, "probe", { state: toStatus(sessionId, result).state, failureKind: result.details?.failure?.kind });
 
   const rearms = options.rearms ?? new Map<string, number>();
   const pendingMutationGenerations = new Map<string, number>();
 
   const rearm = async (sessionId: string, generation?: number): Promise<{ ok: boolean; blockedReason?: "auth_revoked" | "protocol_error" | "identity_conflict" }> => {
     if (stopped || terminalFences.has(sessionId)) return { ok: false };
+    noteRecovery(sessionId, "rearm");
     const used = rearms.get(sessionId) ?? 0;
     rearms.set(sessionId, used + 1);
     if (generation !== undefined) {
@@ -154,6 +158,7 @@ export function startSshRecovery(options: {
       backoffFactor: options.backoffFactor ?? 2,
       attemptDeadlineMs: options.attemptDeadlineMs ?? 5000,
       attemptAction: async (attemptSignal): Promise<RecoveryAttemptResult<RemoteSessionStatusResponse>> => {
+        noteRecovery(backendId, "attempt");
         const identityKey = scheduler.getIdentityKey();
         try {
           if (stopped || attemptSignal.isCancelled()) {
@@ -189,6 +194,7 @@ export function startSshRecovery(options: {
 
           // Initial PROBE first: query actual daemon state
           let result = await probe(backendId);
+          noteProbe(backendId, result);
           if (stopped || attemptSignal.isCancelled() || terminalFences.has(backendId)) {
             return { kind: "cancelled" };
           }
@@ -261,6 +267,7 @@ export function startSshRecovery(options: {
             }
 
             result = await probe(backendId);
+            noteProbe(backendId, result);
             if (stopped || attemptSignal.isCancelled() || terminalFences.has(backendId)) {
               return { kind: "cancelled" };
             }

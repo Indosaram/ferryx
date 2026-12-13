@@ -427,6 +427,23 @@ pub fn is_allowlisted_detail_key(k: &str) -> bool {
             | "longTaskTotalMs"
             | "longTaskMaxMs"
             | "truncated"
+            | "otherEmitCount"
+            | "otherInvokeCount"
+            // `app.perf.recovery`: SSH recovery and agent-ack counts per backend session.
+            | "sessions"
+            | "acks"
+            | "attempt"
+            | "rearm"
+            | "probe"
+            | "paused"
+            | "resumed"
+            | "lastState"
+            | "lastFailureKind"
+            | "sent"
+            | "skipped"
+            | "ok"
+            | "error"
+            | "codes"
     )
 }
 
@@ -469,7 +486,7 @@ pub fn sanitize_switch_debug_details(_event: &str, details: &Value) -> Value {
                         } else {
                             sanitized.insert(format!("{k}Present"), Value::from(!val.is_null()));
                         }
-                    } else if k == "error" {
+                    } else if k == "error" && !val.is_number() {
                         let code = match val {
                             Value::Object(err_obj) => err_obj
                                 .get("code")
@@ -566,7 +583,7 @@ pub const WEBVIEW_TRAFFIC_EVENT: &str = "app.perf.webview_traffic";
 const TRAFFIC_SUMMARY_INTERVAL_MS: u64 = 30_000;
 /// Names listed per kind; the rest are only in the totals, which keeps a record under
 /// [`MAX_ENTRY_BYTES`].
-const TRAFFIC_SUMMARY_TOP: usize = 12;
+const TRAFFIC_SUMMARY_TOP: usize = 32;
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 struct Traffic {
@@ -630,10 +647,13 @@ fn traffic_summary(
     if emits.is_empty() && invokes.is_empty() {
         return None;
     }
-    fn top(map: &HashMap<String, Traffic>, with_bytes: bool) -> Vec<Value> {
+    /// The top rows by count, and the summed count of the rows beyond them.
+    fn top(map: &HashMap<String, Traffic>, with_bytes: bool) -> (Vec<Value>, u64) {
         let mut rows: Vec<(&String, &Traffic)> = map.iter().collect();
         rows.sort_by(|a, b| b.1.count.cmp(&a.1.count).then_with(|| a.0.cmp(b.0)));
-        rows.into_iter()
+        let other = rows.iter().skip(TRAFFIC_SUMMARY_TOP).map(|(_, traffic)| traffic.count).sum();
+        let listed = rows
+            .into_iter()
             .take(TRAFFIC_SUMMARY_TOP)
             .map(|(name, traffic)| {
                 if with_bytes {
@@ -642,8 +662,11 @@ fn traffic_summary(
                     serde_json::json!({ "name": name, "count": traffic.count })
                 }
             })
-            .collect()
+            .collect();
+        (listed, other)
     }
+    let (top_emits, other_emit_count) = top(emits, true);
+    let (top_invokes, other_invoke_count) = top(invokes, false);
     Some(serde_json::json!({
         "event": WEBVIEW_TRAFFIC_EVENT,
         "details": {
@@ -651,8 +674,10 @@ fn traffic_summary(
             "emitCount": emits.values().map(|t| t.count).sum::<u64>(),
             "emitBytes": emits.values().map(|t| t.bytes).sum::<u64>(),
             "invokeCount": invokes.values().map(|t| t.count).sum::<u64>(),
-            "emits": top(emits, true),
-            "invokes": top(invokes, false),
+            "emits": top_emits,
+            "invokes": top_invokes,
+            "otherEmitCount": other_emit_count,
+            "otherInvokeCount": other_invoke_count,
             "truncated": emits.len() > TRAFFIC_SUMMARY_TOP || invokes.len() > TRAFFIC_SUMMARY_TOP,
         },
     }))
@@ -1068,6 +1093,8 @@ mod tests {
                         { "name": "terminal_remote_status", "count": 1, "bytes": 10 },
                     ],
                     "invokes": [{ "name": "cmd_supervisor_panel", "count": 2 }],
+                    "otherEmitCount": 0,
+                    "otherInvokeCount": 0,
                     "truncated": false,
                 },
             })
@@ -1087,10 +1114,35 @@ mod tests {
         assert_eq!(details, summary["details"], "every summary key is allowlisted");
         assert_eq!(details["emits"].as_array().map(Vec::len), Some(TRAFFIC_SUMMARY_TOP));
         assert_eq!(details["emits"][0]["name"], "event_with_a_fairly_long_name_39");
+        assert_eq!(details["otherEmitCount"], (0..40 - TRAFFIC_SUMMARY_TOP as u64).sum::<u64>());
+        assert_eq!(details["otherInvokeCount"], 0);
         assert_eq!(details["truncated"], true);
         assert!(serde_json::to_string(&summary).unwrap().len() < MAX_ENTRY_BYTES);
         assert!(should_persist_to_disk_entry(false, WEBVIEW_TRAFFIC_EVENT));
         assert!(should_persist_to_disk_entry(false, "app.perf.frontend"));
+    }
+
+    #[test]
+    fn recovery_summary_survives_sanitization_and_persists_in_release() {
+        let details = serde_json::json!({
+            "intervalMs": 30_000,
+            "sessions": [{
+                "backendSessionId": "sess-a", "attempt": 2, "rearm": 1, "probe": 2, "paused": 0,
+                "resumed": 0, "lastState": "disconnected", "lastFailureKind": "transport",
+            }],
+            "acks": [{
+                "backendSessionId": "sess-b", "sent": 1, "skipped": 0, "ok": 0, "error": 2,
+                "codes": [{ "code": "TIMEOUT", "count": 2 }],
+            }],
+        });
+        assert_eq!(sanitize_switch_debug_details("app.perf.recovery", &details), details);
+        assert!(should_persist_to_disk_entry(false, "app.perf.recovery"));
+        let error_object = serde_json::json!({ "error": { "code": "timeout", "message": "secret" } });
+        assert_eq!(
+            sanitize_switch_debug_details("x", &error_object),
+            serde_json::json!({ "errorCode": "TIMEOUT" }),
+            "a non-numeric error is still reduced to its code"
+        );
     }
 
     #[test]
