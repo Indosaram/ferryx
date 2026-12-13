@@ -44,7 +44,7 @@ function setHub(hub: SupervisorHubState) {
   act(() => setSupervisorSnapshotForTest({ ...EMPTY_SNAPSHOT, hub }));
 }
 
-function actionsMock(): PanelActions {
+function actionsMock(overrides: Partial<PanelActions> = {}): PanelActions {
   return {
     answer: vi.fn(async () => ({ ok: true }) as const),
     setPaused: vi.fn(async () => ({ ok: true }) as const),
@@ -54,11 +54,12 @@ function actionsMock(): PanelActions {
     undo: vi.fn(async () => ({ ok: true }) as const),
     turnOn: vi.fn(async () => ({ ok: true }) as const),
     openSession: vi.fn(),
+    ...overrides,
   };
 }
 
-function renderHost(layout: Layout, extra: Partial<SupervisorPanelHostProps> = {}) {
-  const actions = actionsMock();
+function renderHost(layout: Layout, extra: Partial<SupervisorPanelHostProps> = {}, overrides: Partial<PanelActions> = {}) {
+  const actions = actionsMock(overrides);
   const onFocusSession = vi.fn();
   const load = vi.fn(() => Promise.resolve(HOLDER_PANEL));
   const refreshHub = vi.fn(async () => undefined);
@@ -135,8 +136,8 @@ describe("SupervisorPanelHost on a standby paired to the holder", () => {
     await waitFor(() => expect(screen.getAllByTestId("session-row").length).toBeGreaterThan(0));
     expect(banner().dataset.state).toBe("offline");
     expect(banner().dataset.code).toBe("SUPERVISOR_UNAVAILABLE");
-    expect(screen.getByTestId("supervisor-panel-body")).toBeDisabled();
     expect(composer()).toBeDisabled();
+    expect(screen.getAllByRole("button", { name: "Allow" })[0]).toBeDisabled();
     await act(async () => fireEvent.click(screen.getByTestId("supervisor-holder-retry")));
     expect(refreshHub).toHaveBeenCalledTimes(1);
     expect(load).toHaveBeenCalledTimes(2);
@@ -151,8 +152,54 @@ describe("SupervisorPanelHost on a standby paired to the holder", () => {
     renderHost("sidebar", { load });
     await waitFor(() => expect(banner().dataset.state).toBe("offline"));
     expect(screen.getAllByTestId("decision-card")).toHaveLength(2);
-    expect(screen.getByTestId("supervisor-panel-body")).toBeDisabled();
+    expect(composer()).toBeDisabled();
     expect(screen.queryByTestId("supervisor-read-error")).toBeNull();
+  });
+
+  it("opens this computer's sessions from the sidebar while the view is read-only", async () => {
+    setHub(standbyHub({ holderView: { reachedAtMs: NOW - 300_000, error: { code: "SUPERVISOR_UNAVAILABLE", message: "" } } }));
+    const { onFocusSession } = renderHost("sidebar");
+    const sessions = await screen.findByRole("region", { name: "Sessions" });
+    expect(composer()).toBeDisabled();
+    fireEvent.click(within(sessions).getByText("Release notes for 11.2"));
+    expect(onFocusSession).toHaveBeenCalledWith("omarchy:notes");
+  });
+
+  it("drops the previous holder's view when the lease moves to another holder", async () => {
+    setHub(standbyHub());
+    const load = vi.fn(() => Promise.resolve(HOLDER_PANEL));
+    renderHost("sidebar", { load });
+    expect(await screen.findAllByTestId("decision-card")).toHaveLength(2);
+    load.mockImplementation(() => Promise.reject({ code: "SUPERVISOR_UNAVAILABLE", message: "the holder did not answer" }));
+    setHub(standbyHub({ holderMachineId: "mini", holderLabel: "Mac mini", holderView: { reachedAtMs: null, error: { code: "SUPERVISOR_UNAVAILABLE", message: "" } } }));
+    await waitFor(() => expect(load).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(banner()).toHaveTextContent("Mac mini"));
+    expect(banner().dataset.state).toBe("offline");
+    expect(screen.queryAllByTestId("decision-card")).toHaveLength(0);
+    expect(screen.queryByText("Release notes for 11.2")).toBeNull();
+    expect(banner().textContent).not.toContain("Showing what it reported");
+  });
+
+  it("turns read-only and reads the hub again when a write is refused because the holder is unreachable", async () => {
+    setHub(standbyHub());
+    const setPaused = vi.fn(async () => ({ ok: false, stale: false, message: "unreachable", code: "SUPERVISOR_UNAVAILABLE" }) as const);
+    const { refreshHub } = renderHost("workspace", {}, { setPaused });
+    await screen.findAllByTestId("work-row");
+    expect(banner().dataset.state).toBe("live");
+    fireEvent.click(screen.getByRole("button", { name: "More supervisor actions" }));
+    await act(async () => fireEvent.click(screen.getByRole("menuitem", { name: "Pause supervisor" })));
+    expect(setPaused).toHaveBeenCalledWith(true);
+    expect(banner().dataset.state).toBe("offline");
+    expect(refreshHub).toHaveBeenCalledTimes(1);
+    expect(composer()).toBeDisabled();
+  });
+
+  it("dates the workspace header by the holder's last answer while it is unreachable", async () => {
+    setHub(standbyHub({ holderView: { reachedAtMs: NOW - 300_000, error: { code: "SUPERVISOR_UNAVAILABLE", message: "" } } }));
+    renderHost("workspace");
+    await screen.findAllByTestId("work-row");
+    const header = screen.getByTestId("supervisor-connection");
+    expect(header.textContent).not.toContain("just now");
   });
 
   it("asks to re-pair when the holder refuses with SUPERVISOR_HOLDER_REPAIR_REQUIRED", async () => {

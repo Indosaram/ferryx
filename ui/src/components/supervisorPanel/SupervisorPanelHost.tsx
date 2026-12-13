@@ -1,7 +1,7 @@
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { SidebarSupervisorVisibilityContext } from '../sidebar/SidebarView';
 
-import type { PanelActions } from '../../lib/supervisorPanel/actions';
+import type { HandOffTarget, PanelActionResult, PanelActions } from '../../lib/supervisorPanel/actions';
 import type { PanelEvent, PanelSnapshot, SessionRef } from '../../lib/supervisorPanel/contract';
 import { desktopPanelActions } from '../../lib/supervisorPanel/desktopActions';
 import { emptyPanelSnapshot } from '../../lib/supervisorPanel/emptySnapshot';
@@ -63,6 +63,28 @@ export type SupervisorPanelHostProps = {
 };
 
 const READ_ERROR = "Couldn't read the supervisor.";
+
+/** `actions` with every refused write that names an out-of-reach holder reported to `onFailure`. */
+function watchHolderFailures(actions: PanelActions, onFailure: (failure: HolderFailure) => void): PanelActions {
+  const watch = async (call: Promise<PanelActionResult>): Promise<PanelActionResult> => {
+    const result = await call;
+    const failure = result.ok ? null : holderFailureOf(result);
+    if (failure) onFailure(failure);
+    return result;
+  };
+  const { handOffPr } = actions;
+  return {
+    ...actions,
+    answer: (decision, optionIndex) => watch(actions.answer(decision, optionIndex)),
+    setPaused: (paused) => watch(actions.setPaused(paused)),
+    setLanePaused: (laneKey, paused) => watch(actions.setLanePaused(laneKey, paused)),
+    converse: (text, mentions) => watch(actions.converse(text, mentions)),
+    stop: (sessionRef) => watch(actions.stop(sessionRef)),
+    undo: (actionId) => watch(actions.undo(actionId)),
+    turnOn: () => watch(actions.turnOn()),
+    ...(handOffPr ? { handOffPr: (target: HandOffTarget) => watch(handOffPr(target)) } : {}),
+  };
+}
 
 async function adoptResult(call: Promise<SupervisorCallResult>): Promise<LeaseAdoptResult> {
   const result = await call;
@@ -257,12 +279,16 @@ export function SupervisorPanelHost({
     refreshPrs();
   }, [refreshPrs]);
 
-  useEffect(() => {
-    if (fromRead && snapshot) rememberPanelSnapshot(snapshot);
-  }, [fromRead, snapshot]);
 
+  // A write the holder of a standby refused because it is out of reach turns the view read-only
+  // and reads the hub again, the same as a refused read.
+  const refreshHubRef = useRef(refreshHub);
+  refreshHubRef.current = refreshHub;
   const actions = useMemo(
-    () => actionsFor({ openSession: onFocusSession, onChanged: reload }),
+    () => watchHolderFailures(actionsFor({ openSession: onFocusSession, onChanged: reload }), (failure) => {
+      setReadFailure(failure);
+      void refreshHubRef.current();
+    }),
     [actionsFor, onFocusSession, reload],
   );
   const [voicePort] = useState(() => desktopVoicePort());
@@ -275,6 +301,24 @@ export function SupervisorPanelHost({
   // Legacy lanes are a property of their session: the hub snapshot is read only to find which
   // sessions carry a goal and whether it is paused.
   const { snapshot: hub } = useSupervisor();
+  const holderMachineId = hub.hub.holderMachineId ?? null;
+
+  // A view is the holder's that served it: when the lease moves (or this computer takes it) the
+  // previous holder's panel, read time and failure are dropped and the panel is read again.
+  const leaseKey = `${hub.hub.role ?? ''}:${holderMachineId ?? ''}`;
+  const leaseKeyRef = useRef(leaseKey);
+  useEffect(() => {
+    if (leaseKeyRef.current === leaseKey) return;
+    leaseKeyRef.current = leaseKey;
+    setFromRead(false);
+    setHeardAtMs(null);
+    setReadFailure(null);
+    reload();
+  }, [leaseKey, reload]);
+
+  useEffect(() => {
+    if (fromRead && snapshot && holderMachineId && isStandbyRole(hub.hub.role)) rememberPanelSnapshot(holderMachineId, snapshot);
+  }, [fromRead, snapshot, holderMachineId, hub.hub.role]);
   // The call reads the supervisor through the daemon the same way the panel does; before the
   // first unified view arrives there is nothing to talk to, so no button is offered.
   const lastUnified = getLastUnifiedSupervisor();
@@ -311,7 +355,7 @@ export function SupervisorPanelHost({
   const holderShown = showsHolderSupervisor(hub.hub);
   const holder = holderName(hub.hub);
   const holderFailure = holderShown ? (readFailure ?? hub.hub.holderView?.error ?? null) : null;
-  const shownSnapshot = holderShown && !fromRead ? getLastPanelSnapshot() : snapshot;
+  const shownSnapshot = holderShown && !fromRead ? getLastPanelSnapshot(holderMachineId) : snapshot;
   const shownReadError = holderFailure ? null : readError;
   const standbyCard = isStandbyRole(hub.hub.role) && !holderShown;
   const adopt = (goalIds: readonly string[]) => adoptResult(adoptArchived(goalIds));
@@ -363,7 +407,8 @@ export function SupervisorPanelHost({
         transcript={transcript}
         voiceConversation={voiceConversation}
         connection={{
-          updatedAtMs: heardAtMs,
+          // While the holder is out of reach the header's age is the holder's, not "just now".
+          updatedAtMs: holderFailure ? (hub.hub.holderView?.reachedAtMs ?? null) : heardAtMs,
           error: shownSnapshot || !offlineText ? shownReadError : offlineText,
           onRetry: holderShown ? retry : reload,
         }}
@@ -412,8 +457,8 @@ export function SupervisorPanelHost({
             </div>
           ) : null}
           {/* A read-only view disables every control of the panel at once. */}
-          <fieldset disabled={holderFailure !== null} data-testid="supervisor-panel-body" className="m-0 flex min-w-0 flex-col gap-3 border-0 p-0">
-            <PanelSurface snapshot={shownSnapshot} actions={actions} nowMs={tick} goals={goals} computerLabel="this computer" transcript={transcript} voiceConversation={voiceConversation} prLane={prLane} worktrees={worktrees} />
+          <PanelSurface snapshot={shownSnapshot} actions={actions} nowMs={tick} goals={goals} computerLabel="this computer" transcript={transcript} voiceConversation={voiceConversation} prLane={prLane} worktrees={worktrees} readOnly={holderFailure !== null} />
+          <fieldset disabled={holderFailure !== null} className="m-0 min-w-0 border-0 p-0">
             <ProjectMemorySwitches actions={projectMemory} />
           </fieldset>
         </div>

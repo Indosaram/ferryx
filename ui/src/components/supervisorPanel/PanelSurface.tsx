@@ -59,6 +59,8 @@ export type PanelSurfaceProps = {
    * no worktree holds shows its refusal instead of spawning into a checkout that lacks it.
    */
   worktrees?: readonly WorktreeOnBranch[];
+  /** The last view read, shown while it cannot be acted on: every control but the Sessions list is disabled. */
+  readOnly?: boolean;
 };
 
 const SESSION_GLYPH: Record<SessionGlyph, GlyphState> = {
@@ -117,7 +119,11 @@ function SetupSection({ actions, touch, computerLabel }: Pick<PanelSurfaceProps,
  * and the phone renders it with `touch`. All content comes from `buildPanelView`; all writes go
  * through `actions`, and a refused write shows its message where the user acted.
  */
-export function PanelSurface({ snapshot, actions, touch, nowMs, health, goals, computerLabel, hideComposer, onComposerText, voiceConversation, transcript, prLane, worktrees }: PanelSurfaceProps) {
+// A read-only view (a standby whose holder is out of reach) disables every control at once; the
+// Sessions section stays live so this computer's terminals can still be opened.
+const READ_ONLY_GROUP = 'm-0 flex min-w-0 flex-col gap-4 border-0 p-0';
+
+export function PanelSurface({ snapshot, actions, touch, nowMs, health, goals, computerLabel, hideComposer, onComposerText, voiceConversation, transcript, prLane, worktrees, readOnly = false }: PanelSurfaceProps) {
   const view = useMemo(() => buildPanelView(snapshot, { nowMs, health }), [snapshot, nowMs, health]);
   const prView = useMemo(
     () => (prLane ? buildPrLaneView(prLane, worktrees ?? []) : null),
@@ -174,7 +180,7 @@ export function PanelSurface({ snapshot, actions, touch, nowMs, health, goals, c
             ? {
                 text: goal.text,
                 paused: goal.paused,
-                pending: pausingLanes.has(goal.laneKey),
+                pending: pausingLanes.has(goal.laneKey) || readOnly,
                 onTogglePaused: () => void toggleLane(goal),
               }
             : undefined
@@ -185,6 +191,7 @@ export function PanelSurface({ snapshot, actions, touch, nowMs, health, goals, c
 
   return (
     <div data-testid="supervisor-panel-surface" className="flex flex-col gap-4">
+      <fieldset disabled={readOnly} className={READ_ONLY_GROUP}>
       <StatusLine
         touch={touch}
         summary={view.paused ? 'Paused · nothing is answered or retried' : view.headerLine}
@@ -230,12 +237,14 @@ export function PanelSurface({ snapshot, actions, touch, nowMs, health, goals, c
           })}
         </section>
       ) : null}
+      </fieldset>
       {otherRows.length > 0 ? (
         <section aria-label="Sessions" className="flex flex-col gap-1">
           <SectionHeading title="Sessions" count={otherRows.length} touch={touch} />
           {otherRows.map(sessionRow)}
         </section>
       ) : null}
+      <fieldset disabled={readOnly} className={READ_ONLY_GROUP}>
       {prView ? <PrSection view={prView} actions={actions} touch={touch} /> : null}
       {view.log.total > 0 ? (
         <ActionLog
@@ -268,6 +277,7 @@ export function PanelSurface({ snapshot, actions, touch, nowMs, health, goals, c
           onSend={async (text, refs) => toComposerResult(await actions.converse(text, refs))}
         />
       )}
+      </fieldset>
     </div>
   );
 }

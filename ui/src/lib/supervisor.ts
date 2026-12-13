@@ -38,8 +38,8 @@ export const SUPERVISOR_CHANGED_EVENT = "supervisor_changed";
 let snapshot: SupervisorSnapshot = EMPTY_SNAPSHOT;
 /** The last unified supervisor view the daemon reported, kept while it is unreachable. */
 let lastUnified: UnifiedSupervisorView | null = null;
-/** The last supervisor panel read, kept so a standby shows it while the holder is unreachable. */
-let lastPanel: PanelSnapshot | null = null;
+/** The last panel read from a holder, kept so a standby shows it while that holder is unreachable. */
+let lastPanel: { readonly holderMachineId: string; readonly snapshot: PanelSnapshot } | null = null;
 let supported = true;
 const listeners = new Set<() => void>();
 let started: Promise<void> | null = null;
@@ -162,13 +162,13 @@ export function getLastUnifiedSupervisor(): UnifiedSupervisorView | null {
   return lastUnified;
 }
 
-export function rememberPanelSnapshot(next: PanelSnapshot): void {
-  lastPanel = next;
+export function rememberPanelSnapshot(holderMachineId: string, snapshot: PanelSnapshot): void {
+  lastPanel = { holderMachineId, snapshot };
 }
 
-/** The last panel read, or null before the first one. */
-export function getLastPanelSnapshot(): PanelSnapshot | null {
-  return lastPanel;
+/** The last panel read from `holderMachineId`; null when none was, or it came from another holder. */
+export function getLastPanelSnapshot(holderMachineId: string | null | undefined): PanelSnapshot | null {
+  return lastPanel && holderMachineId && lastPanel.holderMachineId === holderMachineId ? lastPanel.snapshot : null;
 }
 
 /** A refusal keeps its wire code; the UI branches on `code`, never on the message. */
