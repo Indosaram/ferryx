@@ -131,6 +131,7 @@ mod tests {
         NotificationTarget {
             workspace_id: "ws".into(),
             session_id: session.into(),
+            mail: None,
         }
     }
 

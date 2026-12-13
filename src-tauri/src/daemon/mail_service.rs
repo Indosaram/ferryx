@@ -105,6 +105,69 @@ fn open_at(dir: &Path, keystore: &dyn KeyStore) -> Result<ferryx_mail::host::Eve
     })
 }
 
+/// Read-only readiness state of the daemon-owned mail store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MailStatus {
+    /// True once `<data>/mail/mail.db` exists on disk (or the store is already open).
+    pub configured: bool,
+    /// True once the store is open and sync/scheduler workers are running.
+    pub opened: bool,
+}
+
+/// Returns whether mail has been configured on this machine and whether it is currently open,
+/// without creating `mail.db` or touching the OS keystore.
+pub async fn status() -> MailStatus {
+    if OPENED.get().is_some() {
+        return MailStatus {
+            configured: true,
+            opened: true,
+        };
+    }
+    let configured = crate::ipc::run_blocking(|| {
+        Ok(data_dir().is_some_and(|dir| ferryx_mail::host::db_path(&dir).exists()))
+    })
+    .await
+    .unwrap_or(false);
+    MailStatus {
+        configured,
+        opened: false,
+    }
+}
+
+/// Returns the live event sender if the mail backend is already open.
+pub fn current_events() -> Option<ferryx_mail::host::EventSender> {
+    OPENED.get().cloned()
+}
+
+/// Opens the mail backend if `<data>/mail/mail.db` already exists on disk. Never creates a new
+/// database or touches the OS keystore on machines where Mail has never been configured.
+pub async fn open_if_configured() -> bool {
+    if OPENED.get().is_some() {
+        return true;
+    }
+    let used = crate::ipc::run_blocking(|| {
+        Ok(data_dir().is_some_and(|dir| ferryx_mail::host::db_path(&dir).exists()))
+    })
+    .await
+    .unwrap_or(false);
+    used && ensure_open().await.is_ok()
+}
+
+/// Waits without polling until the mail backend opens, returning its event sender.
+pub async fn wait_until_opened() -> ferryx_mail::host::EventSender {
+    loop {
+        if let Some(events) = OPENED.get() {
+            return events.clone();
+        }
+        let notified = opened_signal().notified();
+        if let Some(events) = OPENED.get() {
+            return events.clone();
+        }
+        notified.await;
+    }
+}
+
 /// Opens the backend once per daemon (store, key, scheduler, sync for every stored account) and
 /// returns its event channel.
 ///
@@ -255,15 +318,7 @@ pub struct HubMailSource;
 
 /// Whether the store is open for the hub (see [`HubMailSource`]), opening an existing store.
 async fn hub_store_open() -> bool {
-    if OPENED.get().is_some() {
-        return true;
-    }
-    let used = crate::ipc::run_blocking(|| {
-        Ok(data_dir().is_some_and(|dir| ferryx_mail::host::db_path(&dir).exists()))
-    })
-    .await
-    .unwrap_or(false);
-    used && ensure_open().await.is_ok()
+    open_if_configured().await
 }
 
 fn hub_error(error: impl std::fmt::Display) -> ferryx_hub::error::HubError {

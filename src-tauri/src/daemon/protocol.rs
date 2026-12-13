@@ -1907,6 +1907,13 @@ pub enum DaemonRequest {
     SubscribeMail,
     #[serde(rename_all = "camelCase")]
     SubscribeGrid { session_id: String, cols: u16, rows: u16 },
+    /// Reports whether the local mail store exists on disk and whether it is currently open,
+    /// without creating `mail.db` or prompting the OS keystore. Local owner socket only.
+    MailStatus,
+    /// Passively subscribes to mail events: opens an existing `mail.db` if present, otherwise
+    /// waits silently without creating `mail.db` or prompting the OS keystore until mail opens.
+    /// Local owner socket only. Gated by `mailV1`.
+    SubscribeMailPassive,
     /// One-time import of a decrypted Maho Mail store before this machine's mail store exists.
     /// Local owner socket only, never from inside a Ferryx pane. Gated by `mailV1`.
     /// `plain_copy` must be the CLI's `ferryx-maho-import-*/plain.db` temporary copy; any other
@@ -2724,6 +2731,8 @@ pub enum DaemonResponse {
     MailOk { value: serde_json::Value },
     SubscribeMailOk,
     SubscribeGridOk,
+    #[serde(rename_all = "camelCase")]
+    MailStatusOk { configured: bool, opened: bool },
     /// Read-only broker readiness of this daemon generation.
     #[serde(rename_all = "camelCase")]
     VaultStatusV1Ok {

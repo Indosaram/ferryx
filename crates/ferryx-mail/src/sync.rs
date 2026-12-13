@@ -224,11 +224,16 @@ async fn idle_loop(
 /// (`connection`); a failure that is not a network one leaves that state as it was.
 pub async fn sync_account_once(ctx: Arc<AppCtx>, account_id: &str) -> Result<usize> {
     crate::ffi::emit_event("sync", account_id, "started", "");
-    let result = sync_account_pass(ctx, account_id).await;
+    let result = sync_account_pass(Arc::clone(&ctx), account_id).await;
     match &result {
         Ok(_) => {
             crate::ffi::emit_event("sync", account_id, "finished", "");
             crate::ffi::emit_connection_event(account_id, true);
+            let unread_ctx = Arc::clone(&ctx);
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::ffi::emit_unread_changed_for_ctx(&unread_ctx);
+            })
+            .await;
         }
         Err(error) => {
             crate::ffi::emit_event("sync", account_id, "error", &error.to_string());
@@ -254,6 +259,10 @@ async fn sync_account_pass(ctx: Arc<AppCtx>, account_id: &str) -> Result<usize> 
     // Calendar intents queued offline (RSVP replies, event changes) go out on the same pass.
     if let Err(error) = crate::ffi::calendar_api::calendar_replay::flush(&ctx, &account_id).await {
         log::info!("[mail-ffi] pending calendar intents for {account_id} stay queued: {error}");
+    }
+    // Outgoing mail queued while offline also drains on the sync pass.
+    if let Err(error) = crate::ffi::compose_api::flush_outbox_for_account(&ctx, Some(&account_id)).await {
+        log::info!("[mail-ffi] queued outbox items for {account_id} stay queued: {error}");
     }
     // No database lease is held across the network: credential resolution
     // (including an OAuth2 refresh) and the IMAP connect take their own short
@@ -328,6 +337,13 @@ async fn sync_account_pass(ctx: Arc<AppCtx>, account_id: &str) -> Result<usize> 
                     arrival.cursor,
                     arrival.epoch,
                 );
+                let otp_ctx = Arc::clone(&ctx);
+                let otp_account = account_id.clone();
+                let otp_email = arrival.email_id.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::ffi::otp_api::maybe_emit_otp_for_email(&otp_ctx, &otp_account, &otp_email);
+                })
+                .await;
             }
         }
     }

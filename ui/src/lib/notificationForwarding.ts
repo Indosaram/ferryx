@@ -36,7 +36,10 @@ export function parseForwardedNotificationTarget(raw: unknown): ForwardedNotific
   if (!raw || typeof raw !== "object") return null;
   const { from, target } = raw as Partial<ForwardedNotificationTarget>;
   if (typeof from !== "string" || !target || typeof target !== "object") return null;
-  const { workspaceId, sessionId } = target as Partial<NotificationTarget>;
+  const { workspaceId, sessionId, mail } = target as Partial<NotificationTarget>;
+  if (mail && typeof mail === "object" && typeof mail.accountId === "string" && typeof mail.emailId === "string" && mail.emailId) {
+    return { from, target: { workspaceId: workspaceId ?? "", sessionId: sessionId ?? "", mail: { accountId: mail.accountId, emailId: mail.emailId } } };
+  }
   if (typeof workspaceId !== "string" || !workspaceId || typeof sessionId !== "string" || !sessionId) return null;
   return { from, target: { workspaceId, sessionId } };
 }

@@ -185,6 +185,7 @@ mod tests {
         let content = content_with_target(Some(NotificationTarget {
             workspace_id: "ws".into(),
             session_id: "fe".into(),
+            mail: None,
         }));
 
         assert!(route_from_content(
@@ -204,6 +205,7 @@ mod tests {
         let content = content_with_target(Some(NotificationTarget {
             workspace_id: "ws".into(),
             session_id: "fe".into(),
+            mail: None,
         }));
         assert!(!route_from_content(
             &queue,

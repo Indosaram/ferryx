@@ -37,10 +37,7 @@ fn native_content(content: &NotificationContent) -> Retained<UNMutableNotificati
         NotificationSound::Silent => native.setSound(None),
     }
     if let Some(target) = &content.target {
-        let json = serde_json::json!({
-            "workspaceId": target.workspace_id, "sessionId": target.session_id,
-        })
-        .to_string();
+        let json = serde_json::to_string(target).unwrap_or_default();
         let value = NSString::from_str(&json);
         let key = NSString::from_str(TARGET_USER_INFO_KEY);
         let key_copying = ProtocolObject::<dyn NSCopying>::from_ref(&*key);
@@ -166,6 +163,7 @@ mod tests {
             target: Some(NotificationTarget {
                 workspace_id: "ws-5".into(),
                 session_id: "fe-11".into(),
+                mail: None,
             }),
             ..Default::default()
         };
@@ -193,7 +191,8 @@ mod tests {
             decode_target(r#"{"workspaceId":"w","sessionId":"s"}"#),
             Some(NotificationTarget {
                 workspace_id: "w".into(),
-                session_id: "s".into()
+                session_id: "s".into(),
+                mail: None,
             })
         );
     }
@@ -250,6 +249,7 @@ mod tests {
         let target = NotificationTarget {
             workspace_id: "ws-5".into(),
             session_id: "fe-11".into(),
+            mail: None,
         };
         let first = submission_identifier(Some(&target));
         let second = submission_identifier(Some(&target));
@@ -273,6 +273,7 @@ mod tests {
         let targeted = submission_identifier(Some(&NotificationTarget {
             workspace_id: "ws".into(),
             session_id: "s".into(),
+            mail: None,
         }));
 
         assert_ne!(targeted, submission_identifier(None));
@@ -286,6 +287,7 @@ mod tests {
         let target = NotificationTarget {
             workspace_id: "ws-5".into(),
             session_id: "fe-11".into(),
+            mail: None,
         };
 
         assert_eq!(withdraw_notification(&target), Ok(()));

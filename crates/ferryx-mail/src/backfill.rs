@@ -89,10 +89,23 @@ async fn run_backfill_loop<F, Fut>(
     Fut: std::future::Future<Output = Result<usize>>,
 {
     let mut consecutive_errors = 0u32;
+    let mut session_completed = 0u32;
+    let mut active = false;
     while !stop.load(Ordering::SeqCst) && consecutive_errors < 5 {
         match batch().await {
             Ok(0) => {
                 consecutive_errors = 0;
+                if active {
+                    crate::ffi::emit_backfill_event(
+                        account_id,
+                        "completed",
+                        session_completed,
+                        session_completed,
+                        None,
+                    );
+                    session_completed = 0;
+                    active = false;
+                }
                 tokio::select! {
                     _ = token.cancelled() => return,
                     () = wake.notified() => {}
@@ -101,10 +114,29 @@ async fn run_backfill_loop<F, Fut>(
             }
             Ok(count) => {
                 consecutive_errors = 0;
+                if !active {
+                    active = true;
+                    crate::ffi::emit_backfill_event(account_id, "started", 0, count as u32, None);
+                }
+                session_completed = session_completed.saturating_add(count as u32);
+                crate::ffi::emit_backfill_event(
+                    account_id,
+                    "progress",
+                    session_completed,
+                    session_completed,
+                    None,
+                );
                 log::info!("[mail-ffi] backfilled {count} bodies for {account_id}");
             }
             Err(err) => {
                 consecutive_errors += 1;
+                crate::ffi::emit_backfill_event(
+                    account_id,
+                    "error",
+                    session_completed,
+                    session_completed,
+                    Some(&err.to_string()),
+                );
                 log::warn!("[mail-ffi] backfill batch failed for {account_id}: {err}");
             }
         }
@@ -227,6 +259,7 @@ fn backfill_batch_with_connector(
             if committed.is_none() {
                 break;
             }
+            crate::ffi::otp_api::maybe_emit_otp_for_email(ctx, worker.account_id, &email_id);
             fetched += 1;
         }
         Ok(fetched)

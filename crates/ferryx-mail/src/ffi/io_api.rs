@@ -370,6 +370,7 @@ pub extern "C" fn MahoMailImportEmlContent(
                     )));
                 }
                 insert_email(&db, &email)?;
+                crate::ffi::emit_import_progress_event(&account_id, "completed", 1, 1, 1, None);
                 log::info!("[IMPORT] Imported EML content as {}", email.id);
                 Ok(email)
             })
@@ -451,8 +452,17 @@ pub extern "C" fn MahoMailImportMboxContent(
                     }
                 };
 
+                crate::ffi::emit_import_progress_event(&account_id, "started", 0, 0, 0, None);
                 for line_result in reader.lines() {
                     let line = line_result.map_err(|e| {
+                        crate::ffi::emit_import_progress_event(
+                            &account_id,
+                            "error",
+                            message_index,
+                            message_index,
+                            imported,
+                            Some(&e.to_string()),
+                        );
                         MailFfiError::Internal(format!("Failed to read line: {}", e))
                     })?;
                     if line.starts_with("From ") && !current_message.is_empty() {
@@ -466,6 +476,16 @@ pub extern "C" fn MahoMailImportMboxContent(
                             &mut failed,
                         );
                         message_index += 1;
+                        if message_index % 10 == 0 {
+                            crate::ffi::emit_import_progress_event(
+                                &account_id,
+                                "progress",
+                                message_index,
+                                message_index,
+                                imported,
+                                None,
+                            );
+                        }
                         current_message.clear();
                     } else {
                         let unescaped = if line.starts_with(">From ") {
@@ -490,6 +510,15 @@ pub extern "C" fn MahoMailImportMboxContent(
                     );
                     message_index += 1;
                 }
+
+                crate::ffi::emit_import_progress_event(
+                    &account_id,
+                    "completed",
+                    message_index,
+                    message_index,
+                    imported,
+                    None,
+                );
 
                 log::info!(
                     "[IMPORT] MBOX content import complete: {} imported, {} skipped, {} failed out of {}",
@@ -564,6 +593,9 @@ pub extern "C" fn MahoMailSetAppSetting(
                         updated_at = excluded.updated_at",
                     [&key, &value],
                 )?;
+                if key == "mail_behavior_prefs" || key.starts_with("mail.") {
+                    crate::ffi::emit_behavior_prefs_changed_event();
+                }
                 Ok(())
             })
         })
@@ -587,7 +619,9 @@ pub extern "C" fn MahoMailUpdateBehaviorSetting(
         };
         accept_read(callback, user_data, move |ctx| {
             blocking_json(move || {
-                update_behavior_setting_atomic(&ctx.pool, expected_revision, &key, &value_json)
+                let updated = update_behavior_setting_atomic(&ctx.pool, expected_revision, &key, &value_json)?;
+                crate::ffi::emit_behavior_prefs_changed_event();
+                Ok(updated)
             })
         })
     })

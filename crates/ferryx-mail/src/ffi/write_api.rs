@@ -146,6 +146,7 @@ fn apply_flag_change(
         queued
     };
     deliver_queued(ctx, &queued);
+    crate::ffi::emit_unread_changed_for_ctx(ctx);
     Ok(())
 }
 
@@ -446,6 +447,7 @@ fn batch_mark_read_impl(
         tx.commit()?;
     }
 
+    crate::ffi::emit_unread_changed_for_ctx(ctx);
     Ok(json!({ "batched": true }))
 }
 
@@ -657,6 +659,7 @@ fn mutate_locations(
     if !queued.is_empty() {
         deliver_queued(ctx, &queued);
     }
+    crate::ffi::emit_unread_changed_for_ctx(ctx);
     Ok(())
 }
 

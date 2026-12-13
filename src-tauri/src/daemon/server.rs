@@ -8396,6 +8396,7 @@ impl DaemonServer {
                             | Ok(DaemonRequest::PairedTcpForwardAttach { .. })
                             | Ok(DaemonRequest::SubscribeMail)
                             | Ok(DaemonRequest::SubscribeGrid { .. })
+                            | Ok(DaemonRequest::SubscribeMailPassive)
                             // The handover exchange itself never holds a guard: the commit waits
                             // for every guarded request to finish, so CommitHandover holding one
                             // would wait on itself.
@@ -10995,7 +10996,13 @@ impl DaemonServer {
                     DaemonResponse::UnsubscribeDagOk
                 }
                 // Mail is this machine's owner's: a paired peer never reads or sends it.
-                Ok(DaemonRequest::Mail { .. } | DaemonRequest::SubscribeMail | DaemonRequest::MailImportLegacy { .. }) if !is_local => {
+                Ok(
+                    DaemonRequest::Mail { .. }
+                        | DaemonRequest::MailStatus
+                        | DaemonRequest::SubscribeMail
+                        | DaemonRequest::SubscribeMailPassive
+                        | DaemonRequest::MailImportLegacy { .. }
+                ) if !is_local => {
                     DaemonResponse::Error {
                         message: "Mail is available only over the local owner socket".into(),
                         code: Some("MAIL_LOCAL_ONLY".into()),
@@ -11066,6 +11073,13 @@ impl DaemonServer {
                         }
                     }
                 }
+                Ok(DaemonRequest::MailStatus) => {
+                    let status = super::mail_service::status().await;
+                    DaemonResponse::MailStatusOk {
+                        configured: status.configured,
+                        opened: status.opened,
+                    }
+                }
                 Ok(DaemonRequest::SubscribeMail) => {
                     let events = match super::mail_service::ensure_open().await {
                         Ok(events) => events,
@@ -11089,6 +11103,15 @@ impl DaemonServer {
                         return;
                     }
                     self.serve_mail_stream(&mut reader, &mut write_half, events.subscribe()).await;
+                    return;
+                }
+                Ok(DaemonRequest::SubscribeMailPassive) => {
+                    let mut ok = serde_json::to_string(&DaemonResponse::SubscribeMailOk).unwrap_or_default();
+                    ok.push('\n');
+                    if write_half.write_all(ok.as_bytes()).await.is_err() || write_half.flush().await.is_err() {
+                        return;
+                    }
+                    self.serve_mail_stream_passive(&mut reader, &mut write_half).await;
                     return;
                 }
                 Ok(DaemonRequest::VaultStatusV1) => DaemonResponse::VaultStatusV1Ok {
@@ -11458,9 +11481,62 @@ impl DaemonServer {
         let _ = stream.socket.close(None).await;
     }
 
+    async fn serve_mail_stream_passive<R, W>(
+        &self,
+        reader: &mut R,
+        write_half: &mut W,
+    ) where
+        R: tokio::io::AsyncBufReadExt + Unpin,
+        W: tokio::io::AsyncWriteExt + Unpin,
+    {
+        let events = if let Some(events) = super::mail_service::current_events() {
+            events
+        } else if super::mail_service::open_if_configured().await {
+            match super::mail_service::current_events() {
+                Some(events) => events,
+                None => return,
+            }
+        } else {
+            let mut line = String::new();
+            let opened = loop {
+                line.clear();
+                tokio::select! {
+                    events = super::mail_service::wait_until_opened() => break Some(events),
+                    read = reader.read_line(&mut line) => {
+                        match read {
+                            Ok(0) | Err(_) => break None,
+                            Ok(_) => continue,
+                        }
+                    }
+                }
+            };
+            let Some(events) = opened else {
+                return;
+            };
+            for bootstrap in [
+                ferryx_mail::host::MailEvent::Lifecycle {
+                    state: "ready".into(),
+                    generation: 1,
+                },
+                ferryx_mail::host::MailEvent::AccountsChanged {
+                    account_id: String::new(),
+                },
+            ] {
+                if let Ok(mut json) = serde_json::to_string(&DaemonStreamMessage::Mail { event: bootstrap }) {
+                    json.push('\n');
+                    if write_half.write_all(json.as_bytes()).await.is_err() || write_half.flush().await.is_err() {
+                        return;
+                    }
+                }
+            }
+            events
+        };
+        self.serve_mail_stream(reader, write_half, events.subscribe()).await;
+    }
+
     /// Writes every mail event as a `DaemonStreamMessage::Mail` line until the client closes
-    /// its half or a write fails. A subscriber that falls behind the channel misses the
-    /// skipped events and is told so in the log; the UI re-reads its lists on the next event.
+    /// its half or a write fails. A subscriber that falls behind the channel receives a synthetic
+    /// `AccountsChanged` refresh signal so it never drifts silently.
     async fn serve_mail_stream<R, W>(
         &self,
         reader: &mut R,
@@ -11477,8 +11553,10 @@ impl DaemonServer {
                     let event = match event {
                         Ok(event) => event,
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                            tracing::warn!(skipped, "mail subscriber fell behind");
-                            continue;
+                            tracing::warn!(skipped, "mail subscriber fell behind; emitting refresh");
+                            ferryx_mail::host::MailEvent::AccountsChanged {
+                                account_id: String::new(),
+                            }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     };

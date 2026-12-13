@@ -192,6 +192,21 @@ fn resubscribe_delay(failures: u32) -> std::time::Duration {
     std::time::Duration::from_secs(1u64 << shift).min(std::time::Duration::from_secs(30))
 }
 
+/// Read-only status of the local daemon mail store without creating `mail.db` or touching the
+/// OS keystore.
+#[tauri::command]
+pub async fn cmd_mail_status(
+    daemon_client: State<'_, Arc<DaemonClient>>,
+) -> Result<crate::daemon::mail_service::MailStatus, IpcError> {
+    Ok(daemon_client
+        .mail_status()
+        .await?
+        .unwrap_or(crate::daemon::mail_service::MailStatus {
+            configured: false,
+            opened: false,
+        }))
+}
+
 /// Starts forwarding the daemon's mail events to every window as `mail://event`. Idempotent:
 /// one forwarder runs per app for the app's life.
 ///
@@ -208,19 +223,41 @@ pub async fn cmd_mail_watch<R: tauri::Runtime>(
     app: AppHandle<R>,
     daemon_client: State<'_, Arc<DaemonClient>>,
 ) -> Result<bool, IpcError> {
+    start_mail_watch(app, Arc::clone(daemon_client.inner()), false).await
+}
+
+/// Passive counterpart to [`cmd_mail_watch`]: starts the shared app-wide `mail://event`
+/// forwarder at desktop startup without creating `mail.db` or prompting the OS keystore when Mail
+/// has never been configured on this machine.
+#[tauri::command]
+pub async fn cmd_mail_watch_passive<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    daemon_client: State<'_, Arc<DaemonClient>>,
+) -> Result<bool, IpcError> {
+    start_mail_watch(app, Arc::clone(daemon_client.inner()), true).await
+}
+
+async fn start_mail_watch<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    client: Arc<DaemonClient>,
+    passive: bool,
+) -> Result<bool, IpcError> {
     use std::sync::atomic::{AtomicBool, Ordering};
     static WATCHING: AtomicBool = AtomicBool::new(false);
     if WATCHING.swap(true, Ordering::SeqCst) {
         return Ok(true);
     }
-    let client = Arc::clone(daemon_client.inner());
     let (first_tx, first_rx) = tokio::sync::oneshot::channel::<Result<bool, IpcError>>();
     tauri::async_runtime::spawn(async move {
         let mut first = Some(first_tx);
         let mut failures: u32 = 0;
         let mut subscribed_before = false;
         loop {
-            let outcome = client.subscribe_mail().await;
+            let outcome = if passive {
+                client.subscribe_mail_passive().await
+            } else {
+                client.subscribe_mail().await
+            };
             let report = match &outcome {
                 Ok(Some(_)) => Ok(true),
                 Ok(None) => Ok(false),
@@ -231,7 +268,6 @@ pub async fn cmd_mail_watch<R: tauri::Runtime>(
             }
             match outcome {
                 Ok(Some(mut events)) => {
-                    failures = 0;
                     if subscribed_before {
                         let refresh = ferryx_mail::host::MailEvent::AccountsChanged { account_id: String::new() };
                         if let Err(error) = app.emit(MAIL_EVENT, &refresh) {

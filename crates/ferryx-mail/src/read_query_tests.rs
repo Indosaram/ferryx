@@ -325,6 +325,33 @@ fn body_text_reads_a_stored_body_or_none() {
     assert_eq!(body_text(&ctx, "missing").unwrap(), None);
 }
 
+#[test]
+fn unread_summary_counts_inbox_unread_only_and_excludes_snoozed() {
+    let ctx = fixture();
+    ctx.with_db(|conn| {
+        // Seeded fold1 is inbox with em1 (unread) and em2 (read).
+        conn.execute("UPDATE emails SET is_read = 0 WHERE id IN ('em1', 'em2')", [])?;
+        conn.execute("UPDATE emails SET snoozed_until = '2999-01-01T00:00:00Z' WHERE id = 'em2'", [])?;
+        conn.execute(
+            "INSERT INTO folders (id, account_id, name, path, folder_type) VALUES ('fold-trash', 'acc1', 'Trash', 'Trash', 'trash')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO emails (id, account_id, folder_id, uid, message_id, subject, from_address, to_addresses, date, snippet, is_read, is_starred, is_draft, has_attachments, raw_size)
+             VALUES ('em-trash', 'acc1', 'fold-trash', 99, '<t@x>', 'Junk', 'j@x', '[]', '2024-01-15T10:00:00Z', 'j', 0, 0, 0, 0, 1)",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let summary = get_unread_summary(&ctx).unwrap();
+    assert_eq!(summary.total_unread, 1);
+    assert_eq!(summary.by_account.len(), 1);
+    assert_eq!(summary.by_account[0].account_id, "acc1");
+    assert_eq!(summary.by_account[0].unread, 1);
+}
+
 fn exclude(ctx: &AppCtx, accounts: &str) {
     ctx.with_db(|conn| {
         conn.execute(

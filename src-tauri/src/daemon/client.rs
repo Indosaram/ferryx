@@ -1311,8 +1311,10 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::SupervisorRequestV1 { .. } => "supervisorRequestV1",
         DaemonRequest::SupervisorReadV1 { .. } => "supervisorReadV1",
         DaemonRequest::Mail { .. } => "mail",
+        DaemonRequest::MailStatus => "mailStatus",
         DaemonRequest::SubscribeMail => "subscribeMail",
         DaemonRequest::SubscribeGrid { .. } => "subscribeGrid",
+        DaemonRequest::SubscribeMailPassive => "subscribeMailPassive",
         DaemonRequest::MailImportLegacy { .. } => "mailImportLegacy",
         DaemonRequest::LaneLifecycle { .. } => "laneLifecycle",
         DaemonRequest::SupervisorConverseV1 { .. } => "supervisorConverseV1",
@@ -5201,10 +5203,46 @@ impl DaemonClient {
 
     /// Subscribes with an optional paired binding. With a binding the daemon streams
     /// from the authenticated remote host rather than scanning `project_path` locally.
+    /// Reads whether the daemon's mail store exists on disk and whether it is open, without
+    /// creating `mail.db` or prompting the OS keystore. Returns `None` if an older daemon does
+    /// not support `MailStatus`.
+    pub async fn mail_status(
+        &self,
+    ) -> Result<Option<crate::daemon::mail_service::MailStatus>, IpcError> {
+        match self.send_request_one_shot(DaemonRequest::MailStatus).await {
+            Ok(DaemonResponse::MailStatusOk { configured, opened }) => {
+                Ok(Some(crate::daemon::mail_service::MailStatus { configured, opened }))
+            }
+            Ok(DaemonResponse::Error { code: None, .. }) => Ok(None),
+            Ok(DaemonResponse::Error { message, code: Some(code), details }) => {
+                let mut error = IpcError::new(IpcErrorCode::from_code_str(&code), message);
+                error.details = details;
+                Err(error)
+            }
+            Ok(_) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Opens the daemon's mail event stream. The receiver ends when the daemon closes it or
     /// the receiver is dropped. `None`: this daemon predates the mail backend.
     pub async fn subscribe_mail(
         &self,
+    ) -> Result<Option<mpsc::Receiver<ferryx_mail::host::MailEvent>>, IpcError> {
+        self.subscribe_mail_request(DaemonRequest::SubscribeMail).await
+    }
+
+    /// Passively opens the daemon's mail event stream without creating `mail.db` or prompting the
+    /// OS keystore when Mail has never been configured on this machine.
+    pub async fn subscribe_mail_passive(
+        &self,
+    ) -> Result<Option<mpsc::Receiver<ferryx_mail::host::MailEvent>>, IpcError> {
+        self.subscribe_mail_request(DaemonRequest::SubscribeMailPassive).await
+    }
+
+    async fn subscribe_mail_request(
+        &self,
+        subscribe_req: DaemonRequest,
     ) -> Result<Option<mpsc::Receiver<ferryx_mail::host::MailEvent>>, IpcError> {
         let ActiveConnection { mut reader, writer: mut write_half, .. } = self.connect_and_handshake().await?;
         let exchange = |req: &DaemonRequest| {
@@ -5214,7 +5252,8 @@ impl DaemonClient {
         };
         let io = |e: std::io::Error| IpcError::new(IpcErrorCode::IoError, format!("mail subscription: {e}"));
         let mut line = String::new();
-        for req in [DaemonRequest::GetCapabilities, DaemonRequest::SubscribeMail] {
+        let is_passive = matches!(subscribe_req, DaemonRequest::SubscribeMailPassive);
+        for req in [DaemonRequest::GetCapabilities, subscribe_req] {
             write_half.write_all(exchange(&req).as_bytes()).await.map_err(io)?;
             write_half.flush().await.map_err(io)?;
             line.clear();
@@ -5231,6 +5270,10 @@ impl DaemonClient {
                     }
                 }
                 DaemonResponse::SubscribeMailOk => {}
+                DaemonResponse::Error { code: None, .. } if is_passive => {
+                    // Older daemon that knows `mailV1` but predates `SubscribeMailPassive`.
+                    return Ok(None);
+                }
                 DaemonResponse::Error { message, code, details } => {
                     let mut error = IpcError::new(
                         code.as_deref().map(IpcErrorCode::from_code_str).unwrap_or(IpcErrorCode::InternalError),
