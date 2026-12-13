@@ -4,27 +4,58 @@ import { PlatformIcon } from "@/components/ui/PlatformIcons";
 
 const FRAME_MS = 900;
 
-function useCycle(length: number, intervalMs = FRAME_MS) {
-  const [index, setIndex] = useState(0);
+const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
+
+// Starts false so the hydrating render matches the server HTML; the effect corrects it before
+// the first interval tick can fire, so a reduced-motion visitor never sees the loop advance.
+function usePrefersReducedMotion() {
+  const [reduced, setReduced] = useState(false);
   useEffect(() => {
-    const timer = window.setInterval(() => setIndex((value) => (value + 1) % length), intervalMs);
-    return () => window.clearInterval(timer);
-  }, [length, intervalMs]);
-  return index;
+    const query = window.matchMedia(REDUCED_MOTION_QUERY);
+    setReduced(query.matches);
+    const onChange = (event: MediaQueryListEvent) => setReduced(event.matches);
+    query.addEventListener("change", onChange);
+    return () => query.removeEventListener("change", onChange);
+  }, []);
+  return reduced;
 }
 
-function Chrome({ label, children }: { label: string; children: React.ReactNode }) {
+/**
+ * Steps through `length` frames. Under reduced motion there is no interval: the visual holds
+ * `stillIndex`, which a progressive reveal sets to its last frame so nothing stays hidden.
+ */
+function useCycle(length: number, intervalMs = FRAME_MS, stillIndex = 0) {
+  const reduced = usePrefersReducedMotion();
+  const [index, setIndex] = useState(0);
+  useEffect(() => {
+    if (reduced) return;
+    const timer = window.setInterval(() => setIndex((value) => (value + 1) % length), intervalMs);
+    return () => window.clearInterval(timer);
+  }, [length, intervalMs, reduced]);
+  return reduced ? stillIndex : index;
+}
+
+/** The dark terminal-chrome frame: the only landing surface allowed product colour. */
+export function TerminalFrame({ label, decorative = false, children }: { label: string; decorative?: boolean; children: React.ReactNode }) {
   return (
-    <div className="overflow-hidden rounded-xl border border-line bg-[#0e0e10]" aria-hidden="true">
+    <div className="overflow-hidden rounded-xl border border-line bg-[#0e0e10]" aria-hidden={decorative || undefined}>
       <div className="flex h-8 items-center gap-1.5 border-b border-white/10 px-3">
         <i className="h-2 w-2 rounded-full bg-white/25" />
         <i className="h-2 w-2 rounded-full bg-white/25" />
         <i className="h-2 w-2 rounded-full bg-white/25" />
         <span className="ml-1.5 font-mono text-[10px] text-white/60">{label}</span>
       </div>
+      {children}
+    </div>
+  );
+}
+
+function Chrome({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <TerminalFrame label={label} decorative>
       {/* Fixed body height: a growing visual would reflow the whole page on every frame. */}
       <div className="h-[168px] overflow-hidden">{children}</div>
-    </div>
+    </TerminalFrame>
   );
 }
 
@@ -66,7 +97,7 @@ export function SupervisorVisual() {
 }
 
 export function GhosttyVisual() {
-  const frame = useCycle(3);
+  const frame = useCycle(3, FRAME_MS, 2);
   const rows = [
     "$ ferryx --version",
     "terminal: libghostty-vt",
@@ -112,13 +143,62 @@ export function AgentsVisual() {
   );
 }
 
+function Pane({ title, active = false, children }: { title: string; active?: boolean; children: React.ReactNode }) {
+  return (
+    <div
+      className={`flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-md border ${active ? "border-white/20 bg-white/[0.06]" : "border-white/10 bg-white/[0.03]"}`}
+    >
+      <div className="truncate border-b border-white/10 px-2 py-0.5 text-[10px] text-white/55">{title}</div>
+      <div className="flex flex-col gap-0.5 px-2 py-1 text-[11px] leading-[1.45]">{children}</div>
+    </div>
+  );
+}
+
+// Static: one agent pane beside a column split in two, so both split directions show at once.
+// The agent pane reads as tool calls with their result; the bottom-right pane is the change
+// summary of what that agent touched.
 export function SplitVisual() {
-  const vertical = useCycle(2, 1400) === 1;
+  const changes = [
+    { mark: "M", file: "ipc/stream.rs", added: 12, removed: 3 },
+    { mark: "A", file: "tests/frame.rs", added: 48, removed: 0 },
+  ];
   return (
     <Chrome label="split panes">
-      <div className={`flex h-full gap-2 p-3 ${vertical ? "flex-col" : "flex-row"}`}>
-        <div className="flex-1 rounded-md bg-white/[0.07] transition-colors duration-500" />
-        <div className="flex-1 rounded-md bg-white/[0.04] transition-colors duration-500" />
+      <div className="flex h-full gap-1.5 p-2.5 font-mono">
+        <Pane title="claude · feat/ipc" active>
+          <div className="flex items-center gap-1.5">
+            <span className="shrink-0 text-emerald-300/80">✓</span>
+            <span className="shrink-0 text-white/85">Edit</span>
+            <span className="min-w-0 truncate text-white/60">ipc/stream.rs</span>
+          </div>
+          <div className="truncate pl-4 text-white/45">+12 −3 · 1 hunk</div>
+          <div className="flex items-center gap-1.5">
+            <span className="shrink-0 text-emerald-300/80">✓</span>
+            <span className="shrink-0 text-white/85">Bash</span>
+            <span className="min-w-0 truncate text-white/60">cargo test ipc</span>
+          </div>
+          <div className="truncate pl-4 text-white/45">14 passed · 0.8s</div>
+          <div className="flex items-center gap-1.5">
+            <span className="shrink-0 text-white/40">·</span>
+            <span className="min-w-0 truncate text-white/60">writing summary</span>
+          </div>
+        </Pane>
+        <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+          <Pane title="zsh · ~/ferryx">
+            <div className="truncate text-white/85">$ git status -s</div>
+            <div className="truncate text-white/55"> M src/ipc/stream.rs</div>
+          </Pane>
+          <Pane title="changes · 2 files">
+            {changes.map((change) => (
+              <div key={change.file} className="flex items-center gap-1.5">
+                <span className="shrink-0 text-white/45">{change.mark}</span>
+                <span className="min-w-0 flex-1 truncate text-white/70">{change.file}</span>
+                <span className="shrink-0 text-emerald-300/80">+{change.added}</span>
+                {change.removed > 0 && <span className="shrink-0 text-white/45">−{change.removed}</span>}
+              </div>
+            ))}
+          </Pane>
+        </div>
       </div>
     </Chrome>
   );
@@ -165,7 +245,7 @@ export function ZeroElectronVisual() {
 }
 
 export function PersistenceVisual() {
-  const step = useCycle(3, 1000);
+  const step = useCycle(3, 1000, 2);
   const stages = ["snapshot", "daemon alive", "reattached"];
   return (
     <Chrome label="persistence">

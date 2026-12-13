@@ -36,7 +36,7 @@ afterEach(() => {
   cleanup = null;
 });
 
-async function mountMenu(variant: 'hero' | 'navbar' | 'compact') {
+async function mountMenu(variant: 'hero' | 'navbar' | 'compact', { reducedMotion = false } = {}) {
   const dom = new JSDOM(
     `<!doctype html><html><head><template id="${CONSENT_TEMPLATE_ID}" data-measurement-id="${MEASUREMENT_ID}">` +
       consentMarkup({ privacyHref: '/privacy/' }) +
@@ -55,6 +55,16 @@ async function mountMenu(variant: 'hero' | 'navbar' | 'compact') {
   Object.defineProperty(win.navigator, 'platform', { value: 'MacIntel', configurable: true });
   Object.defineProperty(win.navigator, 'userAgentData', { value: undefined, configurable: true });
   win.localStorage.setItem('ferryx.site.analytics-consent', 'granted');
+  // jsdom has no matchMedia; the menu asks it whether to play its exit animation.
+  Object.defineProperty(win, 'matchMedia', {
+    configurable: true,
+    value: (query: string) => ({
+      matches: reducedMotion && query === '(prefers-reduced-motion: reduce)',
+      media: query,
+      addEventListener() {},
+      removeEventListener() {},
+    }),
+  });
 
   const globals = globalThis as unknown as Record<string, unknown>;
   const saved = new Map<string, unknown>();
@@ -121,7 +131,8 @@ describe('download menu instrumentation', () => {
   });
 
   test('a panel asset click survives the panel closing on the same click', async () => {
-    const { doc, click, downloadEvents } = await mountMenu('compact');
+    // Reduced motion skips the exit animation, so the panel unmounts on the click itself.
+    const { doc, click, downloadEvents } = await mountMenu('compact', { reducedMotion: true });
     await click(doc.querySelector('button[aria-expanded]')!);
     const deb = doc.querySelector(`a[href="${PLATFORMS.linux.assets[1]!.url}"]`)!;
     expect(deb.closest('[data-ferryx-location]')?.getAttribute('data-ferryx-location')).toBe('download_menu');
@@ -136,6 +147,24 @@ describe('download menu instrumentation', () => {
         link_location: 'download_menu',
       },
     ]);
+  });
+
+  test('closing plays the exit animation and unmounts the panel when it ends', async () => {
+    const { win, doc, click } = await mountMenu('compact');
+    const toggle = doc.querySelector('button[aria-expanded]')!;
+    await click(toggle);
+    const panel = doc.querySelector('[data-ferryx-location="download_menu"]')!;
+    expect(panel.className).toContain('animate-menu-in');
+    await click(toggle);
+    // Collapsed for assistive tech at once, still mounted while the exit plays.
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(panel.className).toContain('animate-menu-out');
+    expect(panel.isConnected).toBe(true);
+    const { act } = react;
+    await act(async () => {
+      panel.dispatchEvent(new win.Event('animationend', { bubbles: true }));
+    });
+    expect(doc.querySelector('[data-ferryx-location="download_menu"]')).toBeNull();
   });
 
   test('opening the releases listing from the panel is not a download', async () => {

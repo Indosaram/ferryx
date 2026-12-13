@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { Download, ChevronDown, ExternalLink, Sparkles } from 'lucide-react';
 import { PLATFORMS, detectUserPlatform, GITHUB_RELEASE_LATEST, type PlatformId, type DownloadAsset } from '@/lib/downloads';
 import { PlatformIcon } from '@/components/ui/PlatformIcons';
@@ -14,8 +14,27 @@ export interface DownloadMenuProps {
 export function DownloadMenu({ variant = 'hero', className, locale = getLocale('en', '/') }: DownloadMenuProps) {
   const [detectedPlatform, setDetectedPlatform] = useState<PlatformId>('macos');
   const [isOpen, setIsOpen] = useState(false);
+  // Open but playing its exit: still mounted, already reported as collapsed.
+  const [isClosing, setIsClosing] = useState(false);
   const [maxPanelHeight, setMaxPanelHeight] = useState<number>();
   const menuRef = useRef<HTMLDivElement>(null);
+  const expanded = isOpen && !isClosing;
+
+  const openMenu = useCallback(() => {
+    setIsClosing(false);
+    setIsOpen(true);
+  }, []);
+  // Reduced motion has no exit animation (motion-reduce:animate-none), so no animationend
+  // would ever unmount the panel: close it at once instead.
+  const closeMenu = useCallback(() => {
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      setIsClosing(false);
+      setIsOpen(false);
+    } else {
+      setIsClosing(true);
+    }
+  }, []);
+  const toggleMenu = () => (expanded ? closeMenu() : openMenu());
 
   useEffect(() => {
     setDetectedPlatform(detectUserPlatform());
@@ -41,12 +60,12 @@ export function DownloadMenu({ variant = 'hero', className, locale = getLocale('
   useEffect(() => {
     function handleClickOutside(event: MouseEvent) {
       if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
-        setIsOpen(false);
+        closeMenu();
       }
     }
     function handleKeyDown(event: KeyboardEvent) {
       if (event.key === 'Escape') {
-        setIsOpen(false);
+        closeMenu();
         menuRef.current?.querySelector<HTMLButtonElement>('button[aria-expanded]')?.focus();
       }
     }
@@ -58,7 +77,7 @@ export function DownloadMenu({ variant = 'hero', className, locale = getLocale('
       document.removeEventListener('mousedown', handleClickOutside);
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [isOpen]);
+  }, [isOpen, closeMenu]);
 
   const currentPlatformConfig = PLATFORMS[detectedPlatform];
   const primaryAsset = currentPlatformConfig.defaultAsset;
@@ -80,12 +99,12 @@ export function DownloadMenu({ variant = 'hero', className, locale = getLocale('
           </a>
           <button
             type="button"
-            onClick={() => setIsOpen(!isOpen)}
+            onClick={toggleMenu}
             aria-label={locale.download.select}
-            aria-expanded={isOpen}
+            aria-expanded={expanded}
             className="inline-flex items-center px-3.5 border-l border-page/15 text-page/80 hover:text-page rounded-r-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30"
           >
-            <ChevronDown className={cn('h-4 w-4 transition-transform duration-200', isOpen && 'rotate-180')} />
+            <ChevronDown className={cn('h-4 w-4 transition-transform duration-200 motion-reduce:transition-none', expanded && 'rotate-180')} />
           </button>
         </div>
       ) : variant === 'navbar' ? (
@@ -100,36 +119,46 @@ export function DownloadMenu({ variant = 'hero', className, locale = getLocale('
           </a>
           <button
             type="button"
-            onClick={() => setIsOpen(!isOpen)}
+            onClick={toggleMenu}
             aria-label={locale.download.platform}
-            aria-expanded={isOpen}
+            aria-expanded={expanded}
             className="inline-flex items-center px-2 py-1.5 border-l border-page/15 text-page/80 hover:text-page rounded-r-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30"
           >
-            <ChevronDown className={cn('h-3.5 w-3.5 transition-transform duration-200', isOpen && 'rotate-180')} />
+            <ChevronDown className={cn('h-3.5 w-3.5 transition-transform duration-200 motion-reduce:transition-none', expanded && 'rotate-180')} />
           </button>
         </div>
       ) : (
         <button
           type="button"
-          onClick={() => setIsOpen(!isOpen)}
-          aria-expanded={isOpen}
+          onClick={toggleMenu}
+          aria-expanded={expanded}
           className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-ink bg-surface border border-line rounded-lg hover:border-line-strong hover:bg-page-raised transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30"
         >
           <Download className="h-4 w-4" />
           <span>{locale.download.all}</span>
-          <ChevronDown className={cn('h-3.5 w-3.5 transition-transform duration-200', isOpen && 'rotate-180')} />
+          <ChevronDown className={cn('h-3.5 w-3.5 transition-transform duration-200 motion-reduce:transition-none', expanded && 'rotate-180')} />
         </button>
       )}
 
       {isOpen && (
         <div
           data-ferryx-location="download_menu"
+          onAnimationEnd={(event) => {
+            if (isClosing && event.target === event.currentTarget) {
+              setIsClosing(false);
+              setIsOpen(false);
+            }
+          }}
           className={cn(
             // The panel is a fixed 20/24rem by design, but at 320px that is the whole viewport:
             // right-anchored in the navbar it used to start at x=-29. Capping the width against
             // the viewport keeps a gutter on both sides at any width without moving the anchor.
-            'absolute top-full z-50 mt-2 w-80 sm:w-96 max-w-[calc(100vw-2rem)] rounded-2xl border border-line bg-surface p-3 shadow-menu transition-all text-left animate-in fade-in zoom-in-95 flex flex-col',
-            variant === 'navbar' ? 'right-0' : 'left-1/2 -translate-x-1/2 sm:left-0 sm:translate-x-0'
+            'absolute top-full z-50 mt-2 w-80 sm:w-96 max-w-[calc(100vw-2rem)] rounded-2xl border border-line bg-surface p-3 shadow-menu text-left flex flex-col motion-reduce:animate-none',
+            isClosing ? 'pointer-events-none animate-menu-out' : 'animate-menu-in',
+            // transform-origin sits on the edge the panel hangs from, so it grows out of its trigger.
+            variant === 'navbar'
+              ? 'right-0 origin-top-right'
+              : 'left-1/2 -translate-x-1/2 origin-top sm:left-0 sm:translate-x-0 sm:origin-top-left'
           )}
           style={maxPanelHeight ? { maxHeight: `${maxPanelHeight}px` } : undefined}
         >
@@ -166,7 +195,7 @@ export function DownloadMenu({ variant = 'hero', className, locale = getLocale('
                       <a
                         key={asset.id}
                         href={asset.url}
-                        onClick={() => setIsOpen(false)}
+                        onClick={closeMenu}
                         className={cn(
                           'group flex items-center justify-between p-2 rounded-xl text-xs transition-colors',
                           asset.recommended
