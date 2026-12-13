@@ -33,7 +33,7 @@ pub async fn operator_hub_pool() -> Result<ferryx_hub::goals::SqlitePool, String
 /// The agent control over this machine's daemon socket, for an operator command run outside
 /// the daemon. Reads only: a send through it would never be confirmed (no in-process observer).
 pub fn operator_agent_control() -> Arc<dyn AgentControl> {
-    Arc::new(DaemonBridge { client: DaemonClient::new(), gateway: None })
+    Arc::new(DaemonBridge::new(DaemonClient::new(), None))
 }
 
 /// First-rollout adoption (plan todo 13): the first time this daemon learns another machine
