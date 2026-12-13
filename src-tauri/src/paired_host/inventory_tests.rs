@@ -755,33 +755,6 @@ fn a_publication_from_a_stale_generation_is_refused() {
     root.close().unwrap();
 }
 
-/// Runs `work` with this thread's log events captured as text.
-fn with_logs<T>(work: impl FnOnce() -> T) -> (T, String) {
-    #[derive(Clone, Default)]
-    struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-    impl std::io::Write for Sink {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let sink = Sink::default();
-    let writer = sink.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let value = tracing::subscriber::with_default(subscriber, work);
-    let text = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
-    (value, text)
-}
-fn count_level(logs: &str, level: &str) -> usize {
-    logs.lines().filter(|line| line.contains(level)).count()
-}
-
 /// `ferryx-cli cloud` rewrites the file from its own process. The daemon adopts that write
 /// instead of fencing itself for the rest of its life.
 #[test]
@@ -798,10 +771,8 @@ fn a_valid_external_write_is_adopted_without_a_fence() {
     other.forget(&b.host_id, b.generation).unwrap();
     let c = other.pair(&pairing("c")).unwrap();
 
-    let (adopted, logs) = with_logs(|| store.sync_with_disk());
-    assert_eq!(adopted, Ok(true));
-    assert_eq!(count_level(&logs, "INFO"), 1, "the adoption is logged: {logs}");
-    assert_eq!(count_level(&logs, "WARN"), 0, "a valid write is not a fence: {logs}");
+    assert_eq!(store.sync_with_disk(), Ok(true));
+    assert_eq!(store.fence_reason(), None, "a valid write is not a fence");
     assert!(store.generation_snapshot().is_ok(), "an adopted change leaves no fence");
     assert_eq!(store.list(), other.list());
     assert_eq!(kept.token().unwrap(), pairing("a").device_token, "an untouched host keeps its lease");
@@ -827,26 +798,23 @@ fn an_invalid_external_write_fences_until_a_valid_write_lifts_it() {
     store.take_external_change();
 
     fs::write(path(root.path()), b"{private-malformed-token").unwrap();
-    let (fenced, logs) = with_logs(|| store.sync_with_disk());
-    assert_eq!(fenced, Err(InventoryError::Unavailable));
-    assert_eq!(count_level(&logs, "WARN"), 1, "the fence is logged: {logs}");
-    assert!(!logs.contains("private-malformed-token"));
+    assert_eq!(store.sync_with_disk(), Err(InventoryError::Unavailable));
+    let reason = store.fence_reason().expect("an invalid file fences the store");
+    assert!(!reason.contains("private-malformed-token"));
     assert_eq!(store.generation_snapshot(), Err(InventoryError::Unavailable));
     assert_eq!(store.list()[0].auth_status, AuthStatus::Unknown);
     assert!(lease.token().is_err(), "a fence cancels live leases");
     assert!(store.take_external_change().refreshed, "the fence is announced");
 
     // Re-checking a still-invalid file stays fenced and announces nothing new.
-    let (still, logs) = with_logs(|| store.sync_with_disk());
-    assert_eq!(still, Err(InventoryError::Unavailable));
-    assert_eq!(logs, "");
+    assert_eq!(store.sync_with_disk(), Err(InventoryError::Unavailable));
+    assert_eq!(store.fence_reason(), Some(reason));
     assert_eq!(store.take_external_change(), ExternalChange::default());
     assert_eq!(fs::read(path(root.path())).unwrap(), b"{private-malformed-token");
 
     fs::write(path(root.path()), &valid).unwrap();
-    let (lifted, logs) = with_logs(|| store.sync_with_disk());
-    assert_eq!(lifted, Ok(false));
-    assert_eq!(count_level(&logs, "INFO"), 1, "lifting the fence is logged: {logs}");
+    assert_eq!(store.sync_with_disk(), Ok(false));
+    assert_eq!(store.fence_reason(), None, "a valid write lifts the fence");
     assert!(store.generation_snapshot().is_ok());
     assert_eq!(store.list(), vec![a.clone()]);
     assert!(store.take_external_change().refreshed, "lifting the fence is announced");

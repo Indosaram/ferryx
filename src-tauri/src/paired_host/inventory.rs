@@ -676,6 +676,11 @@ impl Inventory {
     pub(crate) fn take_external_change(&mut self) -> ExternalChange {
         std::mem::take(&mut self.external)
     }
+    /// The reason the store is fenced (the one its warning logs), or `None` when it is not.
+    #[cfg(test)]
+    pub(crate) fn fence_reason(&self) -> Option<&'static str> {
+        self.fenced
+    }
     fn commit(&mut self, candidate: Disk, id: &str) -> Result<()> {
         self.write_disk(candidate)?;
         self.invalidate(id);
