@@ -1102,7 +1102,8 @@ pub(crate) fn resolve_paired_spawn_target(
             let rel = match &rel_owned {
                 Some(Some(sub)) => Some(sub.as_str()),
                 Some(None) => Some(""),
-                None if (repo_root_str.is_empty() || !is_paired_remote_absolute_path(&cwd_str))
+                None if (repo_root_str.is_empty()
+                    || (!is_paired_remote_absolute_path(cwd_path) && !cwd_norm.starts_with('/')))
                     && !cwd_norm.split('/').any(|seg| seg == "..") =>
                 {
                     Some(cwd_norm.as_str())
@@ -1254,7 +1255,7 @@ pub(crate) fn strip_paired_remote_prefix(
 
 pub(crate) fn is_paired_remote_absolute_path(path: &std::path::Path) -> bool {
     let s = path.to_string_lossy();
-    path.is_absolute() || s.starts_with('/') || is_windows_remote_path(&s)
+    path.is_absolute() || s.starts_with(['/', '\\']) || is_windows_remote_path(&s)
 }
 
 /// Whether paired-host `cmd_terminal_spawn` must fetch `Operation::Projects` before
@@ -7549,18 +7550,28 @@ mod tests {
         let win_repo = PathBuf::from(r"C:\Users\sook\ferryx");
         let traversal = PathBuf::from(r"C:\Users\sook\ferryx\.ferryx-worktrees\ws\feat-a\..\other");
         let (_, _, sub_rel) =
-            resolve_paired_spawn_target("ws", &win_repo, Some("feat-a"), Some(&traversal));
+            resolve_paired_spawn_target("ws", &win_repo, Some(&traversal), Some("feat-a"));
         assert_eq!(sub_rel, None);
 
         let unix_repo = PathBuf::from("/home/.ferryx-worktrees/ws/feat-a/repo");
         let external = PathBuf::from("/home/.ferryx-worktrees/ws/feat-a/other/sub");
         let (_, _, external_sub) =
-            resolve_paired_spawn_target("ws", &unix_repo, Some("feat-a"), Some(&external));
+            resolve_paired_spawn_target("ws", &unix_repo, Some(&external), Some("feat-a"));
         assert_eq!(external_sub, None);
+
+        let bs_rooted = PathBuf::from(r"\other\.ferryx-worktrees\ws\feat-a\sub");
+        let (_, _, bs_sub) =
+            resolve_paired_spawn_target("ws", &win_repo, Some(&bs_rooted), Some("feat-a"));
+        assert_eq!(bs_sub, None);
+
+        let triple_bs = PathBuf::from(r"\\\other\.ferryx-worktrees\ws\feat-a\sub");
+        let (_, _, triple_sub) =
+            resolve_paired_spawn_target("ws", &win_repo, Some(&triple_bs), Some("feat-a"));
+        assert_eq!(triple_sub, None);
 
         let valid = PathBuf::from(r"C:\Users\sook\ferryx\.ferryx-worktrees\ws\feat-a\src-tauri");
         let (_, _, valid_sub) =
-            resolve_paired_spawn_target("ws", &win_repo, Some("feat-a"), Some(&valid));
+            resolve_paired_spawn_target("ws", &win_repo, Some(&valid), Some("feat-a"));
         assert_eq!(valid_sub.as_deref(), Some("src-tauri"));
     }
 }

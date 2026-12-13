@@ -1827,7 +1827,7 @@ struct DurableAnswer {
 
 /// Bridges an [`AsyncAuthorizer`] into `reference_prompts::ReferenceAnswerRequest`'s sync
 /// callback by refreshing asynchronously at every async seam (entering the per-target step,
-/// after every screen read, and after every key write) without blocking Tokio workers.
+/// after every screen read, and after every clock sleep) without blocking Tokio workers.
 struct AsyncAnswerAuthState {
     authorize: AsyncAuthorizer,
     last_error: parking_lot::Mutex<Option<ScopeError>>,
