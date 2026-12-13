@@ -62,6 +62,8 @@ pub mod host;
 #[cfg(feature = "desktop")]
 pub mod mail;
 #[cfg(feature = "desktop")]
+pub mod mail_window;
+#[cfg(feature = "desktop")]
 pub mod native_menu;
 #[cfg(feature = "native-terminal")]
 pub mod native_terminal;
