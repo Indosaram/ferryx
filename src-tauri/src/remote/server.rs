@@ -8283,7 +8283,7 @@ impl ReferenceChatPromptSession {
 ///
 /// It attaches read-only, rebuilds the pane's screen through the gateway's reconstruction memo
 /// and never resizes, scrolls or writes: the only backend methods it calls are describe_session
-/// and attach_with_sequence.
+/// and snapshot_with_sequence.
 struct ReferenceGatewayScreenReader {
     backend: Arc<dyn RemoteSessionBackend>,
     screens: Arc<reference_screen_cache::ReferenceScreenCache>,

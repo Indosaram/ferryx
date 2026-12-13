@@ -560,75 +560,24 @@ impl LegacyPeer {
         Ok(())
     }
 
+    /// The history a legacy attach returns, without a relay: the connection is dropped as soon
+    /// as `AttachOk` is parsed, so the predecessor streams nothing and no task outlives the call.
+    pub async fn attach_snapshot(
+        &self,
+        session_id: &str,
+        after_sequence: Option<u64>,
+    ) -> Result<AttachmentSnapshot, String> {
+        let (snapshot, _, _) = self.request_attach(session_id, after_sequence).await?;
+        Ok(snapshot)
+    }
+
     pub async fn attach_session(
         &self,
         session_id: &str,
         after_sequence: Option<u64>,
     ) -> Result<SessionAttachment, String> {
-        let (mut reader, mut write_half) = self.connect_and_handshake().await?;
-
-        let mut line = String::new();
-        let attach_req = DaemonRequest::Attach {
-            session_id: session_id.to_string(),
-            after_sequence,
-            control_only: false,
-            binary_output: false,
-        };
-        let mut req_json = serde_json::to_string(&attach_req).map_err(|e| e.to_string())?;
-        req_json.push('\n');
-        write_half
-            .write_all(req_json.as_bytes())
-            .await
-            .map_err(|e| e.to_string())?;
-        write_half.flush().await.map_err(|e| e.to_string())?;
-
-        line.clear();
-        reader
-            .read_line(&mut line)
-            .await
-            .map_err(|e| format!("Legacy attach response read failed: {e}"))?;
-        if line.trim().is_empty() {
-            return Err("Legacy daemon closed connection on attach".to_string());
-        }
-
-        let attach_resp: DaemonResponse =
-            serde_json::from_str(line.trim()).map_err(|e| e.to_string())?;
-        let (snapshot, tx, rx) = match attach_resp {
-            DaemonResponse::AttachOk {
-                start_sequence,
-                end_sequence,
-                gap,
-                history,
-                history_segments,
-                ..
-            } => {
-                crate::daemon::perf_counters::note_legacy_attach_snapshot(
-                    session_id,
-                    history.len() + history_segments.iter().map(|segment| segment.bytes.len()).sum::<usize>(),
-                );
-                let segments = history_segments
-                    .into_iter()
-                    .map(|seg| crate::terminal::output_hub::HistorySegment {
-                        cols: seg.cols,
-                        rows: seg.rows,
-                        bytes: seg.bytes.to_vec(),
-                    })
-                    .collect();
-                let snapshot = AttachmentSnapshot {
-                    session_id: session_id.to_string(),
-                    history: history.to_vec(),
-                    history_segments: segments,
-                    history_start_sequence: start_sequence,
-                    history_end_sequence: end_sequence,
-                    gap,
-                    history_incomplete: false,
-                };
-                let (tx, rx) = broadcast::channel(2048);
-                (snapshot, tx, rx)
-            }
-            DaemonResponse::Error { message, .. } => return Err(message),
-            other => return Err(format!("Unexpected response for Attach: {other:?}")),
-        };
+        let (snapshot, mut reader, write_half) = self.request_attach(session_id, after_sequence).await?;
+        let (tx, rx) = broadcast::channel(2048);
 
         tokio::spawn(async move {
             let _keepalive = write_half;
@@ -701,6 +650,78 @@ impl LegacyPeer {
             snapshot,
             receiver: rx,
         })
+    }
+
+    /// Sends `Attach` on a fresh connection and parses `AttachOk`; the caller decides whether the
+    /// connection lives on as a relay or is dropped.
+    async fn request_attach(
+        &self,
+        session_id: &str,
+        after_sequence: Option<u64>,
+    ) -> Result<(AttachmentSnapshot, BufReader<LegacyReadHalf>, LegacyWriteHalf), String> {
+        let (mut reader, mut write_half) = self.connect_and_handshake().await?;
+
+        let mut line = String::new();
+        let attach_req = DaemonRequest::Attach {
+            session_id: session_id.to_string(),
+            after_sequence,
+            control_only: false,
+            binary_output: false,
+        };
+        let mut req_json = serde_json::to_string(&attach_req).map_err(|e| e.to_string())?;
+        req_json.push('\n');
+        write_half
+            .write_all(req_json.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        write_half.flush().await.map_err(|e| e.to_string())?;
+
+        line.clear();
+        reader
+            .read_line(&mut line)
+            .await
+            .map_err(|e| format!("Legacy attach response read failed: {e}"))?;
+        if line.trim().is_empty() {
+            return Err("Legacy daemon closed connection on attach".to_string());
+        }
+
+        let attach_resp: DaemonResponse =
+            serde_json::from_str(line.trim()).map_err(|e| e.to_string())?;
+        match attach_resp {
+            DaemonResponse::AttachOk {
+                start_sequence,
+                end_sequence,
+                gap,
+                history,
+                history_segments,
+                ..
+            } => {
+                crate::daemon::perf_counters::note_legacy_attach_snapshot(
+                    session_id,
+                    history.len() + history_segments.iter().map(|segment| segment.bytes.len()).sum::<usize>(),
+                );
+                let segments = history_segments
+                    .into_iter()
+                    .map(|seg| crate::terminal::output_hub::HistorySegment {
+                        cols: seg.cols,
+                        rows: seg.rows,
+                        bytes: seg.bytes.to_vec(),
+                    })
+                    .collect();
+                let snapshot = AttachmentSnapshot {
+                    session_id: session_id.to_string(),
+                    history: history.to_vec(),
+                    history_segments: segments,
+                    history_start_sequence: start_sequence,
+                    history_end_sequence: end_sequence,
+                    gap,
+                    history_incomplete: false,
+                };
+                Ok((snapshot, reader, write_half))
+            }
+            DaemonResponse::Error { message, .. } => Err(message),
+            other => Err(format!("Unexpected response for Attach: {other:?}")),
+        }
     }
 
     async fn recovery(
@@ -1200,6 +1221,26 @@ impl RemoteSessionBackend for SessionRouter {
         })
     }
 
+    fn snapshot_with_sequence<'a>(
+        &'a self,
+        session_id: &'a str,
+        after_sequence: Option<u64>,
+    ) -> BoxFuture<'a, Result<AttachmentSnapshot, String>> {
+        Box::pin(async move {
+            self.validate_ssh_workspace(session_id).await?;
+            if self.is_local_session(session_id) {
+                self.terminal_service
+                    .attach_with_sequence(session_id, after_sequence)
+                    .map(|attachment| attachment.snapshot)
+                    .map_err(|e| e.to_string())
+            } else if let Some(peer) = self.find_legacy_peer_for_session(session_id) {
+                peer.attach_snapshot(session_id, after_sequence).await
+            } else {
+                Err(format!("Session '{session_id}' not found"))
+            }
+        })
+    }
+
     fn write_input(&self, session_id: &str, data: &[u8]) -> BoxFuture<'_, Result<(), String>> {
         let session_id = session_id.to_string();
         let data = data.to_vec();
@@ -1311,6 +1352,78 @@ mod route_absence_tests {
             assert!(!peer.contains_session("gone"));
             assert!(peer.contains_session("live"));
         }
+    }
+}
+
+/// A screen read of a legacy-owned session goes through `LegacyPeer::attach_snapshot`: the
+/// predecessor sees its connection closed right after `AttachOk`, so no relay task holds it.
+#[cfg(all(test, unix))]
+mod attach_snapshot_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::net::UnixListener;
+
+    #[tokio::test]
+    async fn daemon_session_service_snapshot_uses_attach_snapshot_and_closes_the_legacy_connection() {
+        let socket_dir = tempfile::Builder::new().prefix("fx").tempdir_in("/tmp").unwrap();
+        std::fs::set_permissions(socket_dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket_path = socket_dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let predecessor = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            assert!(lines.next_line().await.unwrap().unwrap().contains("handshake"));
+            write
+                .write_all(b"{\"type\":\"handshakeOk\",\"version\":6,\"pid\":1,\"epoch\":1}\n")
+                .await
+                .unwrap();
+            let attach: DaemonRequest =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert!(matches!(
+                attach,
+                DaemonRequest::Attach { ref session_id, after_sequence: Some(4), .. } if session_id == "legacy-screen"
+            ));
+            write
+                .write_all(b"{\"type\":\"attachOk\",\"epoch\":1,\"sessionId\":\"legacy-screen\",\"startSequence\":1,\"endSequence\":5,\"gap\":null,\"history\":\"aGk=\"}\n")
+                .await
+                .unwrap();
+            // A relay task would keep the connection open waiting for output; EOF here proves
+            // the caller dropped both halves once AttachOk was parsed.
+            let after_ack = lines.next_line().await.unwrap();
+            (after_ack, listener)
+        });
+
+        let state_dir = tempfile::tempdir().unwrap();
+        let daemon = crate::daemon::server::DaemonServer::new_with_paths(
+            Some(state_dir.path().join("config")),
+            Some(state_dir.path().join("auth")),
+        );
+        daemon
+            .session_router
+            .add_legacy_peer(Arc::new(LegacyPeer::new(socket_path, vec!["legacy-screen".into()])));
+
+        let snapshot = RemoteSessionBackend::snapshot_with_sequence(
+            daemon.session_service.as_ref(),
+            "legacy-screen",
+            Some(4),
+        )
+        .await
+        .expect("legacy snapshot");
+        assert_eq!(snapshot.history, b"hi");
+        assert_eq!(snapshot.history_start_sequence, Some(1));
+        assert_eq!(snapshot.history_end_sequence, Some(5));
+
+        let (after_ack, listener) = tokio::time::timeout(Duration::from_secs(3), predecessor)
+            .await
+            .expect("the legacy connection stayed open after AttachOk")
+            .unwrap();
+        assert_eq!(after_ack, None, "the caller sent more after AttachOk");
+        // One connection only: no second attach was opened for a stream.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept()).await.is_err(),
+            "a second legacy connection was opened"
+        );
     }
 }
 
