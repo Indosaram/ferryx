@@ -342,37 +342,6 @@ impl Settler<'_> {
     }
 }
 
-/// The goal paths' entry point: the same live checks, run on the checks the goal's own contract
-/// names. An empty result means the close may proceed; any reason is an automatic objection the
-/// caller must not overrule. The caller records the close intent itself, in the transaction that
-/// commits the close: recording it here would leave an intent behind for a transition that then
-/// skipped.
-pub async fn verify_before_close(
-    pool: &SqlitePool,
-    target: SettleTarget<'_>,
-    verifiers: &[String],
-) -> Result<Vec<String>> {
-    if let Some(intent) = close_intent(pool, target.key).await? {
-        // A close already decided is resumed, not re-decided.
-        tracing::info!(lane = target.key, intent = %intent, "a recorded close intent is resumed");
-        return Ok(Vec::new());
-    }
-    // A verifier Ferryx cannot run is not a check it can re-run here; the goal path already
-    // refuses to grade such a contract, so it is not this gate's refusal.
-    let signals: Vec<DoneSignal> = verifiers
-        .iter()
-        .filter_map(|verifier| crate::goals::evidence::verifier_signal(verifier))
-        .collect();
-    let reasons = live_reasons(pool, target, &signals).await?;
-    if reasons.is_empty() {
-        return Ok(Vec::new());
-    }
-    match object(pool, target.key, reasons).await? {
-        Settlement::Objected { reasons } => Ok(reasons),
-        other => Ok(vec![other.detail()]),
-    }
-}
-
 /// Turns a failed check into the automatic objection the lane is told about.
 async fn object(pool: &SqlitePool, key: &str, reasons: Vec<String>) -> Result<Settlement> {
     object_claim(pool, key, &reasons).await?;
