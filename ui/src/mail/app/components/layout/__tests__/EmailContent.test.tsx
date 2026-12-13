@@ -814,7 +814,7 @@ describe("EmailContent", () => {
         {wrapper: TestProviders},
       );
 
-      expect(await screen.findByText("Inline preview unavailable")).toBeInTheDocument();
+      expect(await screen.findByRole("button", { name: "Preview image" })).toBeInTheDocument();
       expect(api.downloadAttachment).not.toHaveBeenCalled();
     });
   });

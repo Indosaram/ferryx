@@ -236,7 +236,24 @@ export const callbackRouter = {
   onBackfillEvent: route(backfillArgs),
   onStatusChanged: route((e) => (e.kind === "connection" ? [e.accountId, e.connected] : null)),
   onBrowserUiPrefsChanged: route((e) => (e.kind === "behaviorPrefsChanged" ? ["{}"] : null)),
-} as unknown as Omit<PageCallbackRouter, "$">;
+  onGatekeeperPending: route((e) =>
+    e.kind === "gatekeeperPending"
+      ? [
+          e.accountId,
+          JSON.stringify({
+            account_id: e.accountId,
+            sender_email: e.senderEmail,
+            sender_name: e.senderName ?? null,
+            email_id: e.emailId ?? "",
+            subject: e.subject ?? "",
+            pending_count: e.pendingCount,
+          }),
+        ]
+      : null,
+  ),
+} as unknown as Omit<PageCallbackRouter, "$"> & {
+  onGatekeeperPending: { addListener: (cb: (accountId: string, payload: string) => void) => number };
+};
 
 // --- Methods the page handler answered itself ----------------------------------------------
 

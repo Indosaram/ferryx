@@ -7,6 +7,8 @@ type HotkeyHandler = (e: KeyboardEvent) => void | boolean;
 export interface HotkeyConfig {
   key: string;
   handler: HotkeyHandler;
+  /** Optional two-key vim/Gmail chord prefix (e.g. `"g"` for `g i`, `g s`, `g a`, `g d`). */
+  chordPrefix?: string;
   /** Cmd on macOS, Ctrl on Windows and Linux: the app shortcut registry's `mod`. */
   mod?: boolean;
   ctrl?: boolean;
@@ -73,7 +75,10 @@ export function isEventInScope(target: EventTarget | null, scopeElement: HTMLEle
 }
 
 /** The label of a mail hotkey in the platform's notation (⌘⇧K on macOS, Ctrl+Shift+K elsewhere). */
-export function formatHotkeyLabel(hotkey: Pick<HotkeyConfig, "key" | "mod" | "ctrl" | "meta" | "shift" | "alt">, isMac = isMacShortcutPlatform()): string {
+export function formatHotkeyLabel(hotkey: Pick<HotkeyConfig, "key" | "chordPrefix" | "mod" | "ctrl" | "meta" | "shift" | "alt">, isMac = isMacShortcutPlatform()): string {
+  if (hotkey.chordPrefix) {
+    return `${hotkey.chordPrefix} ${hotkey.key}`;
+  }
   const printableShifted = Object.values(SHIFTED_PRINTABLE_KEYS_BY_CODE).includes(hotkey.key);
   if (!hotkey.mod && !hotkey.ctrl && !hotkey.meta && !hotkey.alt && (!hotkey.shift || printableShifted)) {
     // A bare key reads as the character typed: `c`, `#`, `Enter`.
@@ -113,6 +118,17 @@ export function useHotkeys(hotkeys: HotkeyConfig[], scope: HotkeyScope = {}) {
   useEffect(() => {
     if (!enabled) return;
     const isMac = isMacShortcutPlatform();
+    let pendingChord: { key: string; expiresAt: number } | null = null;
+    let chordTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearChord = () => {
+      pendingChord = null;
+      if (chordTimer !== null) {
+        clearTimeout(chordTimer);
+        chordTimer = null;
+      }
+    };
+
     function handleKeyDown(e: KeyboardEvent) {
       // The app shortcut registry (capture phase) or an open menu already took this key.
       if (e.defaultPrevented) return;
@@ -124,8 +140,45 @@ export function useHotkeys(hotkeys: HotkeyConfig[], scope: HotkeyScope = {}) {
 
       if (typing && !allowGlobal) return;
 
+      const now = Date.now();
+      const activePrefix = pendingChord && pendingChord.expiresAt > now ? pendingChord.key : null;
+      if (pendingChord && !activePrefix) {
+        clearChord();
+      }
+
+      const plainKey = !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.key.length === 1;
+      if (activePrefix) {
+        clearChord();
+        if (plainKey) {
+          for (const hotkey of hotkeysRef.current) {
+            if (hotkey.disabled || !hotkey.chordPrefix) continue;
+            if (
+              hotkey.chordPrefix.toLowerCase() === activePrefix &&
+              hotkey.key.toLowerCase() === e.key.toLowerCase()
+            ) {
+              if (hotkey.handler(e) === false) continue;
+              e.preventDefault();
+              return;
+            }
+          }
+        }
+      }
+
+      if (plainKey) {
+        const lower = e.key.toLowerCase();
+        const isPrefix = hotkeysRef.current.some(
+          (hotkey) => !hotkey.disabled && hotkey.chordPrefix?.toLowerCase() === lower,
+        );
+        if (isPrefix) {
+          pendingChord = { key: lower, expiresAt: now + 900 };
+          chordTimer = setTimeout(clearChord, 900);
+          e.preventDefault();
+          return;
+        }
+      }
+
       for (const hotkey of hotkeysRef.current) {
-        if (hotkey.disabled) continue;
+        if (hotkey.disabled || hotkey.chordPrefix) continue;
 
         const shiftedPrintableKey = e.shiftKey ? SHIFTED_PRINTABLE_KEYS_BY_CODE[e.code] : undefined;
 
@@ -149,7 +202,10 @@ export function useHotkeys(hotkeys: HotkeyConfig[], scope: HotkeyScope = {}) {
     }
 
     document.addEventListener("keydown", handleKeyDown);
-    return () => document.removeEventListener("keydown", handleKeyDown);
+    return () => {
+      clearChord();
+      document.removeEventListener("keydown", handleKeyDown);
+    };
   }, [enabled, isTypingTarget, scopeRef]);
 }
 

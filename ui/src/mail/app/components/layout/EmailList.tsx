@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { getMailItem, MAIL_SEARCH_HISTORY_STORAGE_KEY } from "@/lib/storageKeys";
+import { getMailItem, MAIL_INBOX_MODE_STORAGE_KEY, MAIL_SEARCH_HISTORY_STORAGE_KEY, setMailItem } from "@/lib/storageKeys";
 import { measureElement, useVirtualizer } from "@tanstack/react-virtual";
 import {
   Archive,
+  BellRing,
+  Cloud,
   Mail,
   MailOpen,
   Star,
@@ -29,6 +31,8 @@ import { SwipeableRow } from "../common/SwipeableRow";
 import { DraggableEmail } from "../common/DragDrop";
 import { AdvancedSearchPanel, type SearchFilters } from "../common/AdvancedSearchPanel";
 import { SearchAutocomplete } from "../common/SearchAutocomplete";
+import { GatekeeperBanner } from "../inbox/GatekeeperBanner";
+import { SmartInboxList, type SmartSectionKey } from "../inbox/SmartInboxList";
 import * as api from "../../api";
 import type { AccountSummary, EmailSummary, SearchResult, SmartCategory } from "../../types";
 import { displayFor, useAccountDisplay } from "../../account_display";
@@ -456,6 +460,14 @@ interface EmailListProps {
   enqueueRetry?: EnqueueRetry;
   /** The connected accounts when this list mixes them (unified views); each row is marked. */
   mixedAccounts?: readonly AccountSummary[];
+  /** True when rendering Inbox (single or unified) — enables Gatekeeper banner & Smart/Classic toggle. */
+  isInboxView?: boolean;
+  /** Called after Gatekeeper approves/blocks a sender or inline state requires refreshing the list. */
+  onRefreshList?: () => void;
+  /** Called when batch Snooze is clicked from the selection bar. */
+  onBatchSnooze?: (emailIds: string[]) => void;
+  /** Keyboard `x` toggle-select request from the parent shell. */
+  toggleSelectRequest?: { emailId: string; seq: number } | null;
 }
 
 interface EmailRowProps {
@@ -472,6 +484,8 @@ interface EmailRowProps {
   folderId?: string;
   onPin?: (id: string, nextPinned: boolean) => void | Promise<void>;
   onSnooze?: (id: string) => void;
+  onUnsnooze?: (id: string) => void;
+  onClearReminder?: (id: string) => void;
   onReply?: (id: string) => void;
   onForward?: (id: string) => void;
   onBlockSender?: (id: string) => void;
@@ -550,6 +564,8 @@ const EmailRow = React.memo(function EmailRow({
   folderId,
   onPin,
   onSnooze,
+  onUnsnooze,
+  onClearReminder,
   onReply,
   onForward,
   onBlockSender,
@@ -656,33 +672,41 @@ const EmailRow = React.memo(function EmailRow({
               />
             )}
             <div role="gridcell" className={cn("flex min-w-0 flex-1 items-start", isMobile ? "gap-2.5" : "gap-0")}>
-            <button
-              type="button"
-              role="checkbox"
-              tabIndex={-1}
-              aria-checked={isSelected}
-              aria-label={t("email.selectEmailFrom", { sender: senderText })}
-              onClick={(e) => {
-                e.stopPropagation();
-                toggleSelection(email.id);
-              }}
-                className={`shrink-0 rounded transition-opacity focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
-                 isMobile ? "mt-0 h-11 w-11 p-0" : "-ml-1 mr-0.5 flex h-7 w-6 items-center justify-center p-0"} ${
-                 batchMode || isSelected
-                   ? "opacity-100"
-                   : isMobile
-                     ? "pointer-events-none opacity-0"
-                     : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
-               } text-muted-foreground hover:text-foreground`}
-             >
-               {isSelected ? <CheckSquare size={isMobile ? 18 : 14} className="text-primary" /> : <Square size={isMobile ? 18 : 14} />}
-             </button>
-             <Avatar
-               name={email.from_name || email.from_address}
-               email={email.from_address}
-               size={isMobile ? "md" : "sm"}
-               className="mt-0.5 shrink-0"
-             />
+            <div className={cn("relative shrink-0", isMobile ? "mt-0 flex h-11 w-11 items-center justify-center" : "mt-0.5 h-8 w-8")}>
+              <Avatar
+                name={email.from_name || email.from_address}
+                email={email.from_address}
+                size={isMobile ? "md" : "sm"}
+                className={cn(
+                  "transition-opacity",
+                  batchMode || isSelected
+                    ? "opacity-0"
+                    : !isMobile && "group-hover:opacity-0 group-focus-within:opacity-0",
+                )}
+              />
+              <button
+                type="button"
+                role="checkbox"
+                tabIndex={-1}
+                aria-checked={isSelected}
+                aria-label={t("email.selectEmailFrom", { sender: senderText })}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  toggleSelection(email.id);
+                }}
+                className={cn(
+                  "absolute inset-0 flex items-center justify-center rounded-full transition-opacity focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary",
+                  batchMode || isSelected
+                    ? "opacity-100"
+                    : isMobile
+                      ? "pointer-events-none opacity-0"
+                      : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100",
+                  "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {isSelected ? <CheckSquare size={isMobile ? 18 : 16} className="text-primary" /> : <Square size={isMobile ? 18 : 16} />}
+              </button>
+            </div>
              <div className={cn("min-w-0 flex-1", isMobile ? "pt-0.5" : "ml-2.5")}>
                <div className="flex items-start gap-2">
                  <div className="min-w-0 flex-1">
@@ -893,6 +917,48 @@ const EmailRow = React.memo(function EmailRow({
               <span className="mt-0.5 block truncate text-xs text-muted-foreground">
                 {highlightText(email.snippet, highlightQuery ?? "")}
               </span>
+              {(email.snoozed_until || email.reminder_at) && (
+                <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+                  {email.snoozed_until && (
+                    <span className="inline-flex items-center gap-1 rounded-md bg-secondary px-1.5 py-0.5 text-foreground">
+                      <Clock size={11} className="shrink-0 text-primary" aria-hidden="true" />
+                      <span>{t("email.snoozedUntil", { time: formatRelativeDate(email.snoozed_until) })}</span>
+                      {onUnsnooze && (
+                        <button
+                          type="button"
+                          tabIndex={-1}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onUnsnooze(email.id);
+                          }}
+                          className="ml-0.5 rounded px-1 font-medium text-primary hover:bg-background/60"
+                        >
+                          {t("email.unsnooze")}
+                        </button>
+                      )}
+                    </span>
+                  )}
+                  {email.reminder_at && (
+                    <span className="inline-flex items-center gap-1 rounded-md bg-secondary px-1.5 py-0.5 text-foreground">
+                      <BellRing size={11} className="shrink-0 text-primary" aria-hidden="true" />
+                      <span>{t("email.reminderDue", { time: formatRelativeDate(email.reminder_at) })}</span>
+                      {onClearReminder && (
+                        <button
+                          type="button"
+                          tabIndex={-1}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onClearReminder(email.id);
+                          }}
+                          className="ml-0.5 rounded px-1 font-medium text-primary hover:bg-background/60"
+                        >
+                          {t("email.clearReminder")}
+                        </button>
+                      )}
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
             </div>
           </div>
@@ -921,6 +987,8 @@ const EmailRow = React.memo(function EmailRow({
     prevProps.folderId === nextProps.folderId &&
     prevProps.onPin === nextProps.onPin &&
     prevProps.onSnooze === nextProps.onSnooze &&
+    prevProps.onUnsnooze === nextProps.onUnsnooze &&
+    prevProps.onClearReminder === nextProps.onClearReminder &&
     prevProps.onReply === nextProps.onReply &&
     prevProps.onForward === nextProps.onForward &&
     prevProps.onArchive === nextProps.onArchive &&
@@ -937,7 +1005,7 @@ const EmailRow = React.memo(function EmailRow({
 
 export function EmailList({
   archiveFolders,
-  spamFolders,
+  spamFolders: _spamFolders,
   onEmailsRemoved,
   onArchiveEmail,
   onDeleteEmail,
@@ -971,6 +1039,10 @@ export function EmailList({
   onSyncErrorShownChange,
   enqueueRetry,
   mixedAccounts,
+  isInboxView = false,
+  onRefreshList,
+  onBatchSnooze,
+  toggleSelectRequest,
 }: EmailListProps) {
   const { toast } = useToast();
   const accountDisplay = useAccountDisplay();
@@ -1001,6 +1073,15 @@ export function EmailList({
   const [searchScope, setSearchScope] = useState<SearchScope>("current");
   const [searchResults, setSearchResults] = useState<SearchResult | null>(null);
   const [searchLoading, setSearchLoading] = useState(false);
+  const [remoteSearchLoading, setRemoteSearchLoading] = useState(false);
+  const [inboxMode, setInboxMode] = useState<"classic" | "smart">(() => {
+    const saved = getMailItem(MAIL_INBOX_MODE_STORAGE_KEY);
+    return saved === "smart" ? "smart" : "classic";
+  });
+  const handleInboxModeChange = useCallback((mode: "classic" | "smart") => {
+    setInboxMode(mode);
+    setMailItem(MAIL_INBOX_MODE_STORAGE_KEY, mode);
+  }, []);
   const [isSearchFocused, setIsSearchFocused] = useState(false);
   const [recentSearches, setRecentSearches] = useState<RecentSearchEntry[]>(() => loadRecentSearches());
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1269,8 +1350,7 @@ export function EmailList({
 
   const handleBlockSender = useCallback(async (emailId: string) => {
     const email = emailById.get(emailId);
-    const spam = spamFolders?.find((folder) => folder.account_id === email?.account_id);
-    if (!email || !spam) return;
+    if (!email) return;
     const sender = email.from_address.trim().toLowerCase();
     const ok = await confirm({
       title: t("email.list.blockTitle", { sender }),
@@ -1280,30 +1360,91 @@ export function EmailList({
     });
     if (!ok) return;
     try {
-      const rules = await api.listMailRules(email.account_id);
-      const blocked = rules.some((rule) =>
-        rule.conditions.some((condition) => condition.field === "from" && condition.operator === "equals" && condition.value.toLowerCase() === sender)
-        && rule.actions.some((action) => action.type === "move_to_folder" && action.value === spam.name));
-      if (!blocked) {
-        await api.createMailRule({
-          account_id: email.account_id,
-          name: t("email.list.blockRuleName", { sender }),
-          conditions: [{ field: "from", operator: "equals", value: sender }],
-          actions: [{ type: "move_to_folder", value: spam.name }],
-          stop_processing: true,
-        });
-      }
-      const fromSender = emails.filter((item) => item.account_id === email.account_id && item.from_address.trim().toLowerCase() === sender && item.folder_id !== spam.id);
-      await Promise.all(fromSender.map((item) => api.moveEmail(item.id, spam.id)));
+      await api.blockSender(email.account_id, sender, true);
+      const fromSender = emails.filter(
+        (item) =>
+          item.account_id === email.account_id &&
+          item.from_address.trim().toLowerCase() === sender,
+      );
       const moved = fromSender.map((item) => item.id);
-      onEmailsRemoved?.(moved);
-      moved.forEach((id) => void emitMailUpdated(id, "move"));
-      setSearchResults((current) => removeEmailsFromSearchResult(current, moved));
+      if (moved.length > 0) {
+        onEmailsRemoved?.(moved);
+        moved.forEach((id) => void emitMailUpdated(id, "move"));
+        setSearchResults((current) => removeEmailsFromSearchResult(current, moved));
+      }
       toast("success", t("email.list.blocked", { sender }));
     } catch (err) {
       toast("error", getErrorMessage(err, t("email.list.blockFailed", { sender })));
     }
-  }, [confirm, emailById, emails, onEmailsRemoved, spamFolders, t, toast]);
+  }, [confirm, emailById, emails, onEmailsRemoved, t, toast]);
+
+  const handleUnsnooze = useCallback(async (emailId: string) => {
+    try {
+      await api.unsnoozeEmail(emailId);
+      onEmailsRemoved?.([emailId]);
+      void emitMailUpdated(emailId, "move");
+      toast("success", t("email.unsnoozed"));
+    } catch (err) {
+      toast("error", getErrorMessage(err, t("email.list.updateFailed")));
+    }
+  }, [onEmailsRemoved, t, toast]);
+
+  const handleClearReminder = useCallback(async (emailId: string) => {
+    try {
+      await api.clearReminder(emailId);
+      onEmailsRemoved?.([emailId]);
+      void emitMailUpdated(emailId, "move");
+      toast("success", t("email.reminderCleared"));
+    } catch (err) {
+      toast("error", getErrorMessage(err, t("email.list.updateFailed")));
+    }
+  }, [onEmailsRemoved, t, toast]);
+
+  const handleSearchServer = useCallback(async () => {
+    if (remoteSearchLoading || naturalLanguage) return;
+    const scope = resolveSearchScope(effectiveSearchScope, accountId, folderId);
+    setRemoteSearchLoading(true);
+    try {
+      const res = await api.searchEmailsRemote({
+        query: normalized,
+        account_id: scope.accountId,
+        folder_id: scope.folderId,
+        from: sanitizedSearchFilters.from,
+        to: sanitizedSearchFilters.to,
+        date_from: sanitizedSearchFilters.dateFrom,
+        date_to: sanitizedSearchFilters.dateTo,
+        is_unread: sanitizedSearchFilters.isUnread || undefined,
+        is_starred: sanitizedSearchFilters.isStarred || undefined,
+        limit: 50,
+      });
+      setSearchResults({
+        emails: res.emails,
+        total_count: res.total_count,
+        query: res.query,
+      });
+      toast(
+        "success",
+        t("search.serverMatchesFound", {
+          count: res.remote_matched,
+          hydrated: res.hydrated_count,
+        }),
+      );
+    } catch (err) {
+      toast("error", getErrorMessage(err, t("search.serverSearchFailed")));
+    } finally {
+      setRemoteSearchLoading(false);
+    }
+  }, [
+    accountId,
+    effectiveSearchScope,
+    folderId,
+    naturalLanguage,
+    normalized,
+    remoteSearchLoading,
+    sanitizedSearchFilters,
+    t,
+    toast,
+  ]);
 
   const applyEmailPatch = useCallback((ids: string[], patch: EmailStatePatch, action: "markRead" | "markUnread" | "toggleStar") => {
     setSearchResults((current) => patchEmailsInSearchResult(current, ids, patch));
@@ -1505,10 +1646,37 @@ export function EmailList({
     }
   }
 
-  async function handleBatchMove() {
-    if (!archiveFolderId) return;
-    await handleBatchArchive();
-  }
+  const lastToggleSelectSeqRef = useRef<number>(-1);
+  useEffect(() => {
+    if (!toggleSelectRequest || toggleSelectRequest.seq === lastToggleSelectSeqRef.current) return;
+    lastToggleSelectSeqRef.current = toggleSelectRequest.seq;
+    toggleSelection(toggleSelectRequest.emailId);
+  }, [toggleSelectRequest, toggleSelection]);
+
+  const handleArchiveSection = useCallback(async (sectionKey: SmartSectionKey, sectionIds: string[]) => {
+    if (sectionIds.length === 0) return;
+    const idsByTarget = new Map<string, string[]>();
+    for (const id of sectionIds) {
+      const target = archiveFolders?.find((folder) => folder.account_id === emailById.get(id)?.account_id)?.id ?? archiveFolderId;
+      if (!target) continue;
+      idsByTarget.set(target, [...(idsByTarget.get(target) ?? []), id]);
+    }
+    if (idsByTarget.size === 0) return;
+    const archived: string[] = [];
+    try {
+      for (const [targetFolderId, ids] of idsByTarget) {
+        await api.batchMove({ email_ids: ids, target_folder_id: targetFolderId });
+        archived.push(...ids);
+      }
+      if (archived.length > 0) {
+        onEmailsRemoved?.(archived);
+        archived.forEach((id) => void emitMailUpdated(id, "move"));
+        toast("success", t("smartInbox.archivedSection", { count: archived.length, section: t(`smartInbox.${sectionKey === "personal" ? "priority" : sectionKey === "notification" ? "notifications" : sectionKey === "newsletter" ? "newsletters" : sectionKey === "promotion" ? "promotions" : "pinned"}`) }));
+      }
+    } catch (err) {
+      toast("error", getErrorMessage(err, t("email.batchFailed")));
+    }
+  }, [archiveFolderId, archiveFolders, emailById, onEmailsRemoved, t, toast]);
 
   const appliedSearchRequest = useRef<{query: string} | null>(null);
   useEffect(() => {
@@ -1674,6 +1842,40 @@ export function EmailList({
               </p>
             </div>
             <div className="flex shrink-0 items-center gap-1.5" role="toolbar" aria-label={t("a11y.globalActions")}>
+              {isInboxView && !isSearchActive && smartCategory == null && (
+                <div
+                  role="group"
+                  aria-label={t("email.inboxMode.label")}
+                  className="inline-flex h-8 items-center rounded-lg border border-border/70 bg-background/70 p-0.5 text-xs"
+                >
+                  <button
+                    type="button"
+                    aria-pressed={inboxMode === "smart"}
+                    onClick={() => handleInboxModeChange("smart")}
+                    className={cn(
+                      "rounded-md px-2 py-1 font-medium transition-colors",
+                      inboxMode === "smart"
+                        ? "bg-accent text-foreground"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    {t("email.inboxMode.smart")}
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={inboxMode === "classic"}
+                    onClick={() => handleInboxModeChange("classic")}
+                    className={cn(
+                      "rounded-md px-2 py-1 font-medium transition-colors",
+                      inboxMode === "classic"
+                        ? "bg-accent text-foreground"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    {t("email.inboxMode.classic")}
+                  </button>
+                </div>
+              )}
               {onSync && (
                 <button
                   type="button"
@@ -1807,7 +2009,7 @@ export function EmailList({
                         >
                           <Badge
                             variant="outline"
-                            className="cursor-pointer border-border bg-background/80 px-3 py-1 text-left text-foreground transition-colors hover:bg-surface-selected"
+                            className="cursor-pointer border-border bg-background/80 px-3 py-1 text-left text-foreground transition-colors hover:bg-accent"
                           >
                             {formatRecentSearchLabel(entry)}
                           </Badge>
@@ -1892,6 +2094,23 @@ export function EmailList({
               </p>
             </div>
             <div className="flex shrink-0 items-center gap-2">
+              {!naturalLanguage && (
+                <button
+                  type="button"
+                  disabled={remoteSearchLoading}
+                  onClick={() => void handleSearchServer()}
+                  className="mail-pressable inline-flex h-7 items-center gap-1.5 rounded-md border border-border bg-background px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-surface-hover disabled:opacity-50 pointer-coarse:min-h-11"
+                >
+                  {remoteSearchLoading ? (
+                    <Loader2 size={12} className="animate-spin" />
+                  ) : (
+                    <Cloud size={12} className="text-primary" />
+                  )}
+                  <span>
+                    {remoteSearchLoading ? t("search.searchingServer") : t("search.searchServer")}
+                  </span>
+                </button>
+              )}
               {searchLoading && <Loader2 size={14} className="animate-spin text-muted-foreground" />}
               {!showSaveSearch ? (
                 <button
@@ -2002,32 +2221,57 @@ export function EmailList({
             <MailOpen size={14} />
             {isMobile && <span className="ml-2 text-xs font-medium">{t("email.batch.read")}</span>}
           </button>
-          {isMobile ? (
+          <button
+            type="button"
+            onClick={() => void handleBatchMarkUnread()}
+            className={cn(
+              "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+              isMobile ? "flex h-11 min-w-11 items-center justify-center rounded-lg px-3" : "mail-pressable flex h-8 w-8 items-center justify-center rounded-md",
+            )}
+            title={t("email.row.markUnread")}
+            aria-label={t("email.row.markUnread")}
+          >
+            <Mail size={14} />
+            {isMobile && <span className="ml-2 text-xs font-medium">{t("email.batch.unread")}</span>}
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleBatchStar()}
+            className={cn(
+              "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+              isMobile ? "flex h-11 min-w-11 items-center justify-center rounded-lg px-3" : "mail-pressable flex h-8 w-8 items-center justify-center rounded-md",
+            )}
+            title={t("email.batch.toggleStar")}
+            aria-label={t("email.batch.toggleStar")}
+          >
+            <Star size={14} />
+            {isMobile && <span className="ml-2 text-xs font-medium">{t("email.row.star")}</span>}
+          </button>
+          {onBatchSnooze && (
             <button
               type="button"
-              onClick={() => void handleBatchMarkUnread()}
-              className="mail-pressable flex h-11 min-w-11 items-center justify-center rounded-lg px-3 text-muted-foreground hover:bg-surface-hover hover:text-foreground"
-              title={t("email.row.markUnread")}
-              aria-label={t("email.row.markUnread")}
+              onClick={() => {
+                const ids = Array.from(selectedIds);
+                if (ids.length > 0) {
+                  onBatchSnooze(ids);
+                  clearSelection();
+                }
+              }}
+              className={cn(
+                "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+                isMobile ? "flex h-11 min-w-11 items-center justify-center rounded-lg px-3" : "mail-pressable flex h-8 w-8 items-center justify-center rounded-md",
+              )}
+              title={t("email.batch.snooze")}
+              aria-label={t("email.batch.snooze")}
             >
-              <Mail size={14} />
-              <span className="ml-2 text-xs font-medium">{t("email.batch.unread")}</span>
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={() => void handleBatchStar()}
-              className="mail-pressable flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground"
-              title={t("email.batch.toggleStar")}
-              aria-label={t("email.batch.toggleStar")}
-            >
-              <Star size={14} />
+              <Clock size={14} />
+              {isMobile && <span className="ml-2 text-xs font-medium">{t("email.batch.snooze")}</span>}
             </button>
           )}
           {archiveFolderId && (
             <button
               type="button"
-              onClick={() => void handleBatchMove()}
+              onClick={() => void handleBatchArchive()}
               className={cn(
                 "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
                 isMobile ? "flex h-11 min-w-11 items-center justify-center rounded-lg px-3" : "mail-pressable flex h-8 w-8 items-center justify-center rounded-md",
@@ -2053,6 +2297,14 @@ export function EmailList({
             {isMobile && <span className="ml-2 text-xs font-medium">{t("email.row.delete")}</span>}
           </button>
         </div>
+      )}
+
+      {isInboxView && !isSearchActive && (
+        <GatekeeperBanner
+          accountId={accountId}
+          onDecision={() => onRefreshList?.()}
+          onPreviewEmail={onSelectEmail}
+        />
       )}
 
       <div
@@ -2123,6 +2375,45 @@ export function EmailList({
                  </div>
                </div>
              )}
+             {isInboxView && !isSearchActive && smartCategory == null && inboxMode === "smart" ? (
+               <SmartInboxList
+                 emails={displayEmails}
+                 pinnedIds={optimisticPinnedIds}
+                 onArchiveSection={(archiveFolderId || (archiveFolders && archiveFolders.length > 0)) ? (section, ids) => void handleArchiveSection(section, ids) : undefined}
+                 renderRow={(email) => (
+                   <EmailRow
+                     email={email}
+                     isPinned={optimisticPinnedIds.has(email.id) || Boolean(email.is_pinned)}
+                     selectedEmailId={selectedEmailId}
+                     highlightQuery={highlightQuery}
+                     selectedIds={selectedIds}
+                     batchMode={batchMode}
+                     isMobile={isMobile}
+                     density={density}
+                     onSelectEmail={onSelectEmail}
+                     onToggleStar={onToggleStar}
+                     archiveFolderId={archiveFolders?.find(folder => folder.account_id === email.account_id)?.id ?? archiveFolderId}
+                     folderId={folderId}
+                     onPin={handlePin}
+                     onSnooze={onSnooze}
+                     onUnsnooze={(id) => void handleUnsnooze(id)}
+                     onClearReminder={(id) => void handleClearReminder(id)}
+                     onReply={onReply}
+                     onForward={onForward}
+                     onBlockSender={(id) => void handleBlockSender(id)}
+                     onArchive={handleArchive}
+                     onDelete={handleDelete}
+                     onToggleRead={handleToggleRead}
+                     toggleSelection={toggleSelection}
+                     enterSelectionMode={enterSelectionMode}
+                     account={rowAccounts?.get(email.account_id)}
+                     isTabStop={email.id === tabStopId}
+                     onRowNavigate={handleRowNavigate}
+                     onRowFocus={setFocusedRowId}
+                   />
+                 )}
+               />
+             ) : (
              <div role="grid" aria-label={t("a11y.emailList")} style={{ height: virtualizer.getTotalSize(), width: "100%", position: "relative", willChange: "transform" }}>
                {virtualRows.map((virtualRow) => {
                  const email = displayEmails[virtualRow.index];
@@ -2144,7 +2435,7 @@ export function EmailList({
                   >
                       <EmailRow
                         email={email}
-                        isPinned={optimisticPinnedIds.has(email.id)}
+                        isPinned={optimisticPinnedIds.has(email.id) || Boolean(email.is_pinned)}
                         selectedEmailId={selectedEmailId}
                         highlightQuery={highlightQuery}
                         selectedIds={selectedIds}
@@ -2157,9 +2448,11 @@ export function EmailList({
                       folderId={folderId}
                        onPin={handlePin}
                       onSnooze={onSnooze}
+                      onUnsnooze={(id) => void handleUnsnooze(id)}
+                      onClearReminder={(id) => void handleClearReminder(id)}
                       onReply={onReply}
                       onForward={onForward}
-                      onBlockSender={spamFolders?.some(folder => folder.account_id === email.account_id) ? (id) => void handleBlockSender(id) : undefined}
+                      onBlockSender={(id) => void handleBlockSender(id)}
                       onArchive={handleArchive}
                        onDelete={handleDelete}
                        onToggleRead={handleToggleRead}
@@ -2174,6 +2467,7 @@ export function EmailList({
                  );
               })}
             </div>
+             )}
             {searchResults && !naturalLanguage && searchResults.emails.length < searchResults.total_count && (
               <button type="button" disabled={searchLoading} onClick={() => void runSearch(searchQuery, searchResults.emails.length)} className="w-full p-3 text-sm text-primary disabled:opacity-50">
                 {t("email.list.loadMoreResults")}

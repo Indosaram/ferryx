@@ -328,6 +328,36 @@ export function prepareIframeHtml(
       ? "'Courier New', Courier, monospace"
       : "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
   const fontSize = Math.min(Math.max(options.fontSize ?? 14, 10), 24);
+  // Compute the exact RGB inverse of Ferryx's active `--background` token so the inverted
+  // email surface matches Charcoal (#171717 -> #e8e8e8), Pure Dark (#111111 -> #eeeeee), and
+  // custom themes seamlessly without any zinc seam.
+  const darkInvertBg = (() => {
+    const fallback = "#e8e8e8";
+    if (typeof window === "undefined" || typeof document === "undefined") return fallback;
+    try {
+      const raw = window.getComputedStyle(document.documentElement).getPropertyValue("--background").trim();
+      if (!raw) return fallback;
+      const hexMatch = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(raw);
+      if (hexMatch) {
+        const hex = hexMatch[1];
+        const full = hex.length === 3 ? hex.split("").map((c) => c + c).join("") : hex;
+        const r = 255 - parseInt(full.slice(0, 2), 16);
+        const g = 255 - parseInt(full.slice(2, 4), 16);
+        const b = 255 - parseInt(full.slice(4, 6), 16);
+        return `#${r.toString(16).padStart(2, "0")}${g.toString(16).padStart(2, "0")}${b.toString(16).padStart(2, "0")}`;
+      }
+      const rgbMatch = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i.exec(raw);
+      if (rgbMatch) {
+        const r = 255 - Math.min(255, Math.max(0, Number(rgbMatch[1])));
+        const g = 255 - Math.min(255, Math.max(0, Number(rgbMatch[2])));
+        const b = 255 - Math.min(255, Math.max(0, Number(rgbMatch[3])));
+        return `#${r.toString(16).padStart(2, "0")}${g.toString(16).padStart(2, "0")}${b.toString(16).padStart(2, "0")}`;
+      }
+    } catch {
+      // Fallback for non-browser environments.
+    }
+    return fallback;
+  })();
   const style = doc.createElement("style");
   style.textContent = `
     /*
@@ -342,9 +372,8 @@ export function prepareIframeHtml(
      * the inversion turns them dark consistently.
      */
     html { color-scheme: light; background: #ffffff; }
-    /* #e7e7e4 inverts to about #18181b, the app's dark surface. */
-    html.dark { filter: invert(1) hue-rotate(180deg); background: #e7e7e4; }
-    html.dark body { background: #e7e7e4; }
+    html.dark { filter: invert(1) hue-rotate(180deg); background: ${darkInvertBg}; }
+    html.dark body { background: ${darkInvertBg}; }
     html.dark img, html.dark picture, html.dark video, html.dark svg image,
     html.dark [style*="background-image"], html.dark [background] {
       filter: invert(1) hue-rotate(180deg);

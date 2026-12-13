@@ -147,7 +147,9 @@ export type MailBackendEvent =
       readonly accountId: string;
       readonly senderEmail: string;
       readonly senderName?: string | null;
-      readonly count: number;
+      readonly emailId?: string;
+      readonly subject?: string;
+      readonly pendingCount: number;
     };
 
 export interface MailSubscribeOptions {

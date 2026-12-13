@@ -62,6 +62,7 @@ export function clampContextMenuPosition(
 }
 
 export interface EmailActionsToolbarProps {
+  onArchive?: () => void;
   onReply: () => void;
   onReplyWithAI: () => void;
   onForward: () => void;
@@ -77,6 +78,7 @@ export interface EmailActionsToolbarProps {
   draftLoading?: boolean;
   isThreadMuted?: boolean;
   isStarred?: boolean;
+  placement?: "top" | "bottom";
 }
 
 interface ContextMenuState {
@@ -88,7 +90,7 @@ interface ContextMenuState {
 
 function shouldShowLabelInPrimary(spec: ActionSpec): boolean {
   if (spec.variant === "primary" || spec.variant === "destructive") return true;
-  return spec.id === "reply" || spec.id === "forward";
+  return spec.id === "archive" || spec.id === "reply" || spec.id === "forward";
 }
 
 function primaryButtonClassName(variant: ActionSpec["variant"]): string {
@@ -128,6 +130,7 @@ function SortablePrimary({ id, children }: SortablePrimaryProps) {
 
 export function EmailActionsToolbar(props: EmailActionsToolbarProps) {
   const {
+    onArchive,
     onReply,
     onReplyWithAI,
     onForward,
@@ -143,6 +146,7 @@ export function EmailActionsToolbar(props: EmailActionsToolbarProps) {
     draftLoading,
     isThreadMuted,
     isStarred,
+    placement = "bottom",
   } = props;
 
   const { t } = useTranslation();
@@ -164,6 +168,7 @@ export function EmailActionsToolbar(props: EmailActionsToolbarProps) {
   );
 
   const handlerMap = useMemo<Partial<Record<ActionId, () => void>>>(() => ({
+    "archive": onArchive,
     "reply": onReply,
     "reply-ai": onReplyWithAI,
     "forward": onForward,
@@ -176,7 +181,7 @@ export function EmailActionsToolbar(props: EmailActionsToolbarProps) {
     "delegate": onDelegate,
     "mute": onToggleMute,
     "pop-out": onPopOut,
-  }), [onReply, onReplyWithAI, onForward, onToggleStar, onDelete, onPrint, onPin, onSnooze, onReminder, onDelegate, onToggleMute, onPopOut]);
+  }), [onArchive, onReply, onReplyWithAI, onForward, onToggleStar, onDelete, onPrint, onPin, onSnooze, onReminder, onDelegate, onToggleMute, onPopOut]);
 
   const toggleState = useMemo<Partial<Record<ActionId, boolean>>>(() => ({
     "star": !!isStarred,
@@ -314,7 +319,17 @@ export function EmailActionsToolbar(props: EmailActionsToolbarProps) {
       <div
         role="toolbar"
         aria-label={a11yLabel}
-        className={cn("sticky bottom-0 z-10 flex items-center border-t border-border bg-background", isMobile ? "gap-1 px-2 py-1.5" : "gap-2 p-4")}
+        className={cn(
+          "sticky z-10 flex items-center bg-background/95 backdrop-blur-sm",
+          placement === "top"
+            ? "top-0 border-b border-border/70"
+            : "bottom-0 border-t border-border",
+          isMobile
+            ? "gap-1 px-2 py-1.5"
+            : placement === "top"
+              ? "gap-1.5 px-6 py-2"
+              : "gap-2 p-4",
+        )}
       >
         {editMode ? (
           <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleHorizontalDragEnd}>

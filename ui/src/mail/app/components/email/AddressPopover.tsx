@@ -141,14 +141,7 @@ export function AddressPopover({
     });
     if (!ok) return;
     try {
-      await api.createMailRule({
-        account_id: accountId,
-        name: `Block ${address}`,
-        // Exact match: "contains" would also catch other addresses that
-        // merely include this one as a substring.
-        conditions: [{ field: "from", operator: "equals", value: address }],
-        actions: [{ type: "delete" }],
-      });
+      await api.blockSender(accountId, address, true);
       toast("success", t("email.senderBlocked"), address);
     } catch (err) {
       const message = err instanceof Error ? err.message : "Failed to block sender";
@@ -199,7 +192,7 @@ export function AddressPopover({
               type="button"
               onClick={stubToast}
               aria-label={t("email.changeCategory")}
-              className="mt-2 inline-flex items-center gap-1 rounded-full bg-muted px-2.5 py-1 pointer-coarse:min-h-11 text-[13px] font-medium text-foreground transition-colors hover:bg-surface-selected focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+              className="mt-2 inline-flex items-center gap-1 rounded-full bg-muted px-2.5 py-1 pointer-coarse:min-h-11 text-[13px] font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
             >
               <span>{category ?? t("email.uncategorized")}</span>
               <ChevronsUpDown className="h-3 w-3 text-muted-foreground" />

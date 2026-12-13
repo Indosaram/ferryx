@@ -3,13 +3,16 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
 import {useTranslation} from 'react-i18next';
 import { useConfirm } from '../app/components/ui/ConfirmDialog';
-import {Plus, Trash2, Loader2, ArrowUp, ArrowDown} from 'lucide-react';
+import {Plus, Trash2, Loader2, ArrowUp, ArrowDown, ShieldCheck} from 'lucide-react';
 import {Button} from '../common/ui/button';
 import {Input} from '../common/ui/input';
+import {Switch} from '../common/ui/switch';
 import {PaneShell, SectionCard} from './shell';
 import {classifyMailSettingsFailure, createMailSettingsContentState, type MailSettingsState} from './mail_settings_state';
 import type {PaneDefinition} from './models';
 import type {MahoSettingsStore} from './store';
+import * as api from '../app/api';
+import type {ScreenedSender} from '../app/types';
 
 interface MailRule {
   id: string;
@@ -31,6 +34,11 @@ export function MailRulesPane({pane, store}: {pane: PaneDefinition; store: MahoS
   const [modelState, setModelState] = useState<MailSettingsState<MailRule[]>>({status: 'loading'});
   const [editingRule, setEditingRule] = useState<Partial<MailRule> | null>(null);
   const [error, setError] = useState('');
+  const [gatekeeperEnabled, setGatekeeperEnabled] = useState(false);
+  const [gatekeeperTab, setGatekeeperTab] = useState<'pending' | 'approved' | 'blocked'>('pending');
+  const [screenedSenders, setScreenedSenders] = useState<ScreenedSender[]>([]);
+  const [gatekeeperBusy, setGatekeeperBusy] = useState(false);
+  const [gatekeeperError, setGatekeeperError] = useState('');
 
 
   useEffect(() => {
@@ -65,9 +73,63 @@ export function MailRulesPane({pane, store}: {pane: PaneDefinition; store: MahoS
     }
   }, [handler, t]);
 
+  const loadGatekeeper = useCallback(async (tab: 'pending' | 'approved' | 'blocked') => {
+    try {
+      const [enabledVal, list] = await Promise.all([
+        api.getAppSetting('mail.gatekeeper_enabled').catch(() => 'false'),
+        api.listScreenedSenders(undefined, tab).catch(() => [] as ScreenedSender[]),
+      ]);
+      if (!mountedRef.current) return;
+      setGatekeeperEnabled(enabledVal === 'true' || enabledVal === '1');
+      setScreenedSenders(Array.isArray(list) ? list : []);
+    } catch {
+      // Optional in partial test harnesses without Gatekeeper transport.
+    }
+  }, []);
+
   useEffect(() => {
     void loadRules();
   }, [loadRules]);
+
+  useEffect(() => {
+    void loadGatekeeper(gatekeeperTab);
+  }, [loadGatekeeper, gatekeeperTab]);
+
+  const handleToggleGatekeeper = async (checked: boolean) => {
+    const prev = gatekeeperEnabled;
+    setGatekeeperEnabled(checked);
+    setGatekeeperError('');
+    try {
+      await api.setGatekeeperEnabled(checked);
+    } catch {
+      if (mountedRef.current) {
+        setGatekeeperEnabled(prev);
+        setGatekeeperError(t('gatekeeper.toggleFailed'));
+      }
+    }
+  };
+
+  const handleScreenedAction = async (
+    sender: ScreenedSender,
+    action: 'approve' | 'block' | 'unblock',
+  ) => {
+    setGatekeeperBusy(true);
+    setGatekeeperError('');
+    try {
+      if (action === 'approve') {
+        await api.approveSender(sender.account_id, sender.sender_email);
+      } else if (action === 'block') {
+        await api.blockSender(sender.account_id, sender.sender_email, true);
+      } else {
+        await api.unblockSender(sender.account_id, sender.sender_email);
+      }
+      await loadGatekeeper(gatekeeperTab);
+    } catch {
+      if (mountedRef.current) setGatekeeperError(t('gatekeeper.loadFailed'));
+    } finally {
+      if (mountedRef.current) setGatekeeperBusy(false);
+    }
+  };
 
   useEffect(() => {
     const listenerId = router.onMailRulesChanged.addListener(() => {
@@ -130,6 +192,87 @@ export function MailRulesPane({pane, store}: {pane: PaneDefinition; store: MahoS
         <div className="flex flex-wrap items-center justify-between gap-3 p-4 text-sm text-muted-foreground"><span>{modelState.message}</span><Button type="button" size="sm" variant="outline" onClick={() => { void loadRules(); }}>{t('mailSettings.common.retry')}</Button></div>
       ) : (
         <div className="space-y-6">
+          <SectionCard
+            title={t('gatekeeper.title')}
+            description={t('gatekeeper.description')}
+          >
+            {gatekeeperError && <p className="px-4 pt-3 text-xs text-destructive">{gatekeeperError}</p>}
+            <div className="flex items-center justify-between border-b border-border p-4">
+              <div className="flex items-start gap-2.5">
+                <ShieldCheck className="mt-0.5 size-4 shrink-0 text-primary" aria-hidden="true" />
+                <div>
+                  <h4 className="text-sm font-semibold">{t('gatekeeper.enableLabel')}</h4>
+                  <p className="text-xs text-muted-foreground">{t('gatekeeper.enableDescription')}</p>
+                </div>
+              </div>
+              <Switch
+                aria-label={t('gatekeeper.enableLabel')}
+                checked={gatekeeperEnabled}
+                onCheckedChange={(checked) => void handleToggleGatekeeper(checked)}
+              />
+            </div>
+            <div className="flex items-center gap-1 border-b border-border px-4 py-2">
+              {(['pending', 'approved', 'blocked'] as const).map((tab) => (
+                <button
+                  key={tab}
+                  type="button"
+                  onClick={() => setGatekeeperTab(tab)}
+                  aria-pressed={gatekeeperTab === tab}
+                  className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                    gatekeeperTab === tab
+                      ? 'bg-accent text-foreground'
+                      : 'text-muted-foreground hover:bg-surface-hover hover:text-foreground'
+                  }`}
+                >
+                  {t(`gatekeeper.${tab}Tab`)}
+                </button>
+              ))}
+            </div>
+            <div className="max-h-60 divide-y divide-border overflow-y-auto">
+              {screenedSenders.map((sender) => (
+                <div
+                  key={`${sender.account_id}:${sender.sender_email}`}
+                  className="flex items-center justify-between gap-3 px-4 py-2.5 text-sm"
+                >
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate font-medium text-foreground">
+                      {sender.sender_name || sender.sender_email}
+                    </p>
+                    <p className="truncate text-xs text-muted-foreground">{sender.sender_email}</p>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {gatekeeperTab !== 'approved' && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={gatekeeperBusy}
+                        onClick={() => void handleScreenedAction(sender, gatekeeperTab === 'blocked' ? 'unblock' : 'approve')}
+                      >
+                        {gatekeeperTab === 'blocked' ? t('gatekeeper.unblock') : t('gatekeeper.approve')}
+                      </Button>
+                    )}
+                    {gatekeeperTab !== 'blocked' && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={gatekeeperBusy}
+                        className="text-destructive hover:bg-destructive/10"
+                        onClick={() => void handleScreenedAction(sender, 'block')}
+                      >
+                        {t('gatekeeper.block')}
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              ))}
+              {screenedSenders.length === 0 && (
+                <p className="p-4 text-center text-xs text-muted-foreground">{t('gatekeeper.empty')}</p>
+              )}
+            </div>
+          </SectionCard>
+
           <SectionCard
             title={t('mailSettings.rules.title')}
             description={t('mailSettings.rules.description')}

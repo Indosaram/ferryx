@@ -33,9 +33,12 @@ export function SwipeableRow({
   const rightLabel = rightLabelProp ?? t("app.markRead");
   const containerRef = useRef<HTMLDivElement>(null);
   const startX = useRef(0);
+  const startY = useRef(0);
   const currentX = useRef(0);
   const pointerId = useRef<number | null>(null);
   const activated = useRef(false);
+  const cancelledByVertical = useRef(false);
+  const suppressNextClick = useRef(false);
   const [offset, setOffset] = useState(0);
   const [swiping, setSwiping] = useState(false);
 
@@ -44,22 +47,35 @@ export function SwipeableRow({
   }
 
   function handlePointerDown(e: React.PointerEvent) {
+    // Never hijack desktop mouse clicks/drags; touch/pen (and jsdom tests with empty pointerType) swipe.
+    if (e.pointerType === "mouse") return;
     startX.current = e.clientX;
+    startY.current = e.clientY;
     currentX.current = e.clientX;
     pointerId.current = e.pointerId;
     activated.current = false;
+    cancelledByVertical.current = false;
+    suppressNextClick.current = false;
     setSwiping(true);
   }
 
   function handlePointerMove(e: React.PointerEvent) {
-    if (!swiping || pointerId.current === null) return;
+    if (!swiping || pointerId.current === null || cancelledByVertical.current) return;
     currentX.current = e.clientX;
     const dx = currentX.current - startX.current;
+    const dy = e.clientY - startY.current;
 
     if (!activated.current) {
+      if (Math.abs(dy) > Math.abs(dx) && Math.abs(dy) >= SWIPE_ACTIVATE_PX) {
+        cancelledByVertical.current = true;
+        pointerId.current = null;
+        setSwiping(false);
+        setOffset(0);
+        return;
+      }
       if (Math.abs(dx) < SWIPE_ACTIVATE_PX) return;
       activated.current = true;
-      (e.currentTarget as HTMLElement).setPointerCapture(pointerId.current);
+      (e.currentTarget as HTMLElement).setPointerCapture?.(pointerId.current);
     }
 
     const clamped = Math.max(-160, Math.min(160, dx));
@@ -70,15 +86,31 @@ export function SwipeableRow({
 
   function handlePointerUp() {
     if (!swiping) return;
+    const wasActivated = activated.current;
     pointerId.current = null;
     activated.current = false;
+    cancelledByVertical.current = false;
     setSwiping(false);
+    if (wasActivated) {
+      suppressNextClick.current = true;
+      setTimeout(() => {
+        suppressNextClick.current = false;
+      }, 250);
+    }
     if (offset < -THRESHOLD && onSwipeLeft) {
       onSwipeLeft();
     } else if (offset > THRESHOLD && onSwipeRight) {
       onSwipeRight();
     }
     setOffset(0);
+  }
+
+  function handleClickCapture(e: React.MouseEvent) {
+    if (suppressNextClick.current) {
+      suppressNextClick.current = false;
+      e.preventDefault();
+      e.stopPropagation();
+    }
   }
 
   const leftActive = offset < -THRESHOLD;
@@ -147,6 +179,7 @@ export function SwipeableRow({
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
+        onClickCapture={handleClickCapture}
         className="relative z-10 touch-pan-y"
       >
         {children}

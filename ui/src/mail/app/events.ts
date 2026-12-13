@@ -306,6 +306,19 @@ async function realListen<T>(eventName: string, handler: EventCallback<T>): Prom
     };
   }
 
+  if (eventName === 'gatekeeper-pending') {
+    const channel = callbackRouter.onGatekeeperPending;
+    if (!channel || typeof channel.addListener !== 'function') {
+      return () => {};
+    }
+    const listenerId = channel.addListener((_accountId: string, payload: string) => {
+      dispatchEvent(handler, eventName, safeParseJsonObject(payload));
+    });
+    return () => {
+      callbackRouter.removeListener(listenerId);
+    };
+  }
+
   return () => {};
 }
 

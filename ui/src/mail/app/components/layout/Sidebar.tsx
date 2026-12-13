@@ -688,7 +688,7 @@ export function Sidebar({
 
     const rowClassName = `flex w-full items-center gap-2 rounded-xl px-2 py-1 pointer-coarse:min-h-11 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
       isSelected
-        ? "mail-nav-current bg-primary/12 text-foreground"
+        ? "mail-nav-current bg-accent text-foreground"
         : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
     }`;
 
@@ -711,7 +711,7 @@ export function Sidebar({
         {(child.unreadCount ?? 0) > 0 && (
           <span
             className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
-              isSelected ? "bg-primary/20 text-primary-foreground" : "bg-card/80 text-muted-foreground"
+              isSelected ? "bg-secondary text-foreground" : "bg-card/80 text-muted-foreground"
             }`}
           >
             {child.unreadCount}
@@ -801,7 +801,7 @@ export function Sidebar({
         <div
           className={`flex items-center gap-1 rounded-2xl px-2 py-1.5 transition-colors ${
             isSelected
-              ? "mail-nav-current bg-primary/12 text-foreground"
+              ? "mail-nav-current bg-accent text-foreground"
               : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
           }`}
         >
@@ -823,7 +823,7 @@ export function Sidebar({
           >
             <div
               className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-xl ${
-                isSelected ? "bg-primary/20 text-primary-foreground" : "bg-card/80 text-muted-foreground"
+                isSelected ? "bg-secondary text-foreground" : "bg-card/80 text-muted-foreground"
               }`}
             >
               <Icon size={14} />
@@ -836,7 +836,7 @@ export function Sidebar({
             {(totalUnread ?? 0) > 0 && (
               <span
                 className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${
-                  isSelected ? "bg-primary/20 text-primary-foreground" : "bg-card/90 text-muted-foreground"
+                  isSelected ? "bg-secondary text-foreground" : "bg-card/90 text-muted-foreground"
                 }`}
               >
                 {totalUnread}
@@ -934,7 +934,7 @@ export function Sidebar({
         <div
           className={`flex items-center gap-1 rounded-2xl px-2 py-1 transition-colors ${
             isSelected
-              ? "mail-nav-current bg-primary/12 text-foreground"
+              ? "mail-nav-current bg-accent text-foreground"
               : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
           }`}
         >
@@ -969,7 +969,7 @@ export function Sidebar({
             >
               <div
                 className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-lg ${
-                  isSelected ? "bg-primary/20 text-primary-foreground" : "bg-card/80 text-muted-foreground"
+                  isSelected ? "bg-secondary text-foreground" : "bg-card/80 text-muted-foreground"
                 }`}
               >
                 <FolderIcon size={12} />
@@ -1078,14 +1078,14 @@ export function Sidebar({
           aria-current={isSelected ? "page" : undefined}
           className={`flex w-full items-center gap-1 rounded-2xl px-2 py-1.5 pointer-coarse:min-h-11 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
             isSelected
-              ? "mail-nav-current bg-primary/12 text-foreground"
+              ? "mail-nav-current bg-accent text-foreground"
               : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
           }`}
         >
           <span aria-hidden="true" className={LEADING_SLOT_CLASSNAME} />
           <div
             className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-xl ${
-              isSelected ? "bg-primary/20 text-primary-foreground" : "bg-card/80 text-muted-foreground"
+              isSelected ? "bg-secondary text-foreground" : "bg-card/80 text-muted-foreground"
             }`}
           >
             <Icon size={14} />
@@ -1233,7 +1233,7 @@ export function Sidebar({
           onClick={() => handleAggregateSelect(node.folderType)}
           className={`relative flex h-10 w-10 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-2xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
             isSelected
-              ? "mail-nav-current bg-primary/12 text-foreground"
+              ? "mail-nav-current bg-accent text-foreground"
               : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
           }`}
           aria-label={collapsedLabel}
@@ -1265,7 +1265,7 @@ export function Sidebar({
           onClick={() => handleSyntheticSelect(node.syntheticId)}
           className={`flex h-10 w-10 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-2xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
             isSelected
-              ? "mail-nav-current bg-primary/12 text-foreground"
+              ? "mail-nav-current bg-accent text-foreground"
               : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
           }`}
           aria-label={sidebarLabel(node.label)}
@@ -1312,7 +1312,7 @@ export function Sidebar({
           }}
           className={`flex h-10 w-10 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-2xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
             isSelected
-              ? "mail-nav-current bg-primary/12 text-foreground"
+              ? "mail-nav-current bg-accent text-foreground"
               : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
           }`}
           aria-label={sidebarLabel(node.label)}

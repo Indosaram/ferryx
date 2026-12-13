@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { useApplyAppearanceSettings } from "@/lib/appearanceSettings";
-import { MailPaneVisibleContext, MailPortalContainerContext } from "./app/pane_scope";
+import { MailHostContext, MailPaneVisibleContext, MailPortalContainerContext } from "./app/pane_scope";
 import { MailPaneWidthContext, paneWidthStep } from "./app/pane_width";
 import { resolveMailLanguage } from "./app/i18n/language";
 
@@ -46,21 +46,23 @@ export function MailPopoutShell() {
       data-testid="mail-popout-shell"
       data-mail-width={width === null ? undefined : paneWidthStep(width)}
     >
-      <MailPaneVisibleContext.Provider value={true}>
-        <MailPortalContainerContext.Provider value={portalContainer}>
-          <MailPaneWidthContext.Provider value={width}>
-            <Suspense
-              fallback={
-                <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
-                  {LOADING_LABEL[resolveMailLanguage()]}
-                </div>
-              }
-            >
-              <MailRoot />
-            </Suspense>
-          </MailPaneWidthContext.Provider>
-        </MailPortalContainerContext.Provider>
-      </MailPaneVisibleContext.Provider>
+      <MailHostContext.Provider value="popout">
+        <MailPaneVisibleContext.Provider value={true}>
+          <MailPortalContainerContext.Provider value={portalContainer}>
+            <MailPaneWidthContext.Provider value={width}>
+              <Suspense
+                fallback={
+                  <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
+                    {LOADING_LABEL[resolveMailLanguage()]}
+                  </div>
+                }
+              >
+                <MailRoot />
+              </Suspense>
+            </MailPaneWidthContext.Provider>
+          </MailPortalContainerContext.Provider>
+        </MailPaneVisibleContext.Provider>
+      </MailHostContext.Provider>
     </div>
   );
 }

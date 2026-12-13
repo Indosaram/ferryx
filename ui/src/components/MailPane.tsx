@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { MailPaneWidthContext, paneWidthStep } from "../mail/app/pane_width";
-import { MailPaneVisibleContext, MailPortalContainerContext } from "../mail/app/pane_scope";
+import { MailHostContext, MailPaneVisibleContext, MailPortalContainerContext, type MailHostKind } from "../mail/app/pane_scope";
 import { resolveMailLanguage } from "../mail/app/i18n/language";
 import { useNativeSurfaceOwnerVisible } from "../lib/nativeTerminalVisibility";
 import { MAC_TRAFFIC_LIGHT_CLEARANCE } from "./activity/DesktopActivityBar";
@@ -28,10 +28,12 @@ interface MailPaneProps {
   readonly visible: boolean;
   /** Horizontal macOS traffic-light overhang (px) when Mail sits directly beside the Activity Bar. */
   readonly trafficLightClearancePx?: number;
+  /** Which host surface mounts this Mail pane. */
+  readonly host?: MailHostKind;
 }
 
 /** One surface holding the whole mail client: every account, served by the daemon-owned backend. */
-export function MailPane({ visible, trafficLightClearancePx = 0 }: MailPaneProps) {
+export function MailPane({ visible, trafficLightClearancePx = 0, host = "desktop-mode" }: MailPaneProps) {
   const ownerVisible = useNativeSurfaceOwnerVisible();
   const effectiveVisible = visible && ownerVisible;
   const [settingsPane, setSettingsPane] = useState<string | null>(null);
@@ -88,6 +90,7 @@ export function MailPane({ visible, trafficLightClearancePx = 0 }: MailPaneProps
       data-mail-width={width === null ? undefined : paneWidthStep(width)}
       hidden={!effectiveVisible}
     >
+      <MailHostContext.Provider value={host}>
       <MailPaneVisibleContext.Provider value={effectiveVisible}>
       <MailPortalContainerContext.Provider value={portalContainer}>
       <MailPaneWidthContext.Provider value={width}>
@@ -98,6 +101,7 @@ export function MailPane({ visible, trafficLightClearancePx = 0 }: MailPaneProps
       </MailPaneWidthContext.Provider>
       </MailPortalContainerContext.Provider>
       </MailPaneVisibleContext.Provider>
+      </MailHostContext.Provider>
     </div>
   );
 }

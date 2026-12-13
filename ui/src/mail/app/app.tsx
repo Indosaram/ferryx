@@ -26,9 +26,6 @@ import type { UseSettingsReturn } from "./hooks/useSettings";
 
 type Density = "comfortable" | "compact";
 
-/** Mail follows the Ferryx theme; only its list density is its own. */
-const DENSITY: Density = "comfortable";
-
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import "./theme/app.css";
@@ -96,7 +93,7 @@ import {
 import {parseMailRoute} from "./mail_route";
 import { loadAccountDisplay } from "./account_display";
 import { paneWidthStep, useMailPaneWidth } from "./pane_width";
-import { MailToasterIdContext, useMailPaneVisible } from "./pane_scope";
+import { MailToasterIdContext, useMailHost, useMailPaneVisible } from "./pane_scope";
 
 const COLLAPSED_SIDEBAR_WIDTH = 72;
 
@@ -136,6 +133,7 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
   const paneWidth = useMailPaneWidth();
   // Keys act only while this pane is shown and focus is inside it.
   const paneVisible = useMailPaneVisible();
+  const mailHost = useMailHost();
   const shellRef = useRef<HTMLDivElement>(null);
   const [viewportBelowMd, setViewportBelowMd] = useState(() => typeof window !== "undefined" && window.matchMedia("(max-width: 767.98px)").matches);
   // Only the step is kept, so a window resize re-renders the mail app only when it crosses a step.
@@ -237,7 +235,8 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
     };
   }, [mail.accounts, mail.selectedAccountId]);
   const [showSnoozePicker, setShowSnoozePicker] = useState(false);
-  const [snoozeTargetId, setSnoozeTargetId] = useState<string | null>(null);
+  const [snoozeTargetIds, setSnoozeTargetIds] = useState<string[]>([]);
+  const [toggleSelectRequest, setToggleSelectRequest] = useState<{ emailId: string; seq: number } | null>(null);
   const pendingSendsRef = useRef<Map<string, {
     id: string;
     request: ComposeEmailRequest;
@@ -610,6 +609,13 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
     const target = visibleEmails[index];
     if (!target) return;
     handleSelectEmail(target.id);
+    // Keep keyboard cursor & DOM scroll in sync with j/k selection.
+    requestAnimationFrame(() => {
+      const row = shellRef.current?.querySelector<HTMLElement>(
+        `[data-email-row-id="${CSS.escape(target.id)}"]`,
+      );
+      row?.scrollIntoView({ block: "nearest" });
+    });
   };
 
   const moveSelection = (delta: number) => {
@@ -946,19 +952,68 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
   };
 
   const handleOpenSnooze = (emailId: string) => {
-    setSnoozeTargetId(emailId);
+    setSnoozeTargetIds([emailId]);
+    setShowSnoozePicker(true);
+  };
+
+  const handleOpenBatchSnooze = (emailIds: string[]) => {
+    if (emailIds.length === 0) return;
+    setSnoozeTargetIds(emailIds);
     setShowSnoozePicker(true);
   };
 
   const handleSnooze = async (until: string) => {
-    if (!snoozeTargetId) return;
+    if (snoozeTargetIds.length === 0) return;
     try {
-      await api.snoozeEmail({ email_id: snoozeTargetId, snooze_until: until });
+      await Promise.all(
+        snoozeTargetIds.map((email_id) => api.snoozeEmail({ email_id, snooze_until: until })),
+      );
+      handleEmailsRemoved(snoozeTargetIds);
       toast("success", t("app.emailSnoozed"));
       setShowSnoozePicker(false);
-      setSnoozeTargetId(null);
+      setSnoozeTargetIds([]);
     } catch (err) {
       toast("error", errorToastMessage(err, t("app.failedToSnooze")));
+    }
+  };
+
+  const handleBlockSelectedSender = async () => {
+    const target = selectedEmail ?? mail.selectedEmail?.email ?? null;
+    if (!target) return;
+    const sender = target.from_address.trim().toLowerCase();
+    const ok = await confirm({
+      title: t("email.list.blockTitle", { sender }),
+      message: t("email.list.blockMessage"),
+      confirmLabel: t("email.list.blockConfirm"),
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await api.blockSender(target.account_id, sender, true);
+      const removed = visibleEmails
+        .filter((e) => e.account_id === target.account_id && e.from_address.trim().toLowerCase() === sender)
+        .map((e) => e.id);
+      if (removed.length > 0) handleEmailsRemoved(removed);
+      toast("success", t("email.list.blocked", { sender }));
+    } catch (err) {
+      toast("error", errorToastMessage(err, t("email.list.blockFailed", { sender })));
+    }
+  };
+
+  const handleToggleMuteSelected = async () => {
+    const target = selectedEmail ?? mail.selectedEmail?.email ?? null;
+    if (!target?.message_id) return;
+    try {
+      const muted = await api.isThreadMuted(target.account_id, target.message_id);
+      if (muted) {
+        await api.unmuteThread(target.account_id, target.message_id);
+        toast("success", t("mute.unmuted"));
+      } else {
+        await api.muteThread(target.account_id, target.message_id);
+        toast("success", t("mute.muted"));
+      }
+    } catch (err) {
+      toast("error", errorToastMessage(err, t("email.failedToToggleMute")));
     }
   };
 
@@ -1168,6 +1223,7 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
 
   const toolbarHotkeys = useMemo(() => {
     const handlers: Partial<Record<ActionId, () => void>> = {
+      "archive": () => { void handleArchiveShortcut(); },
       "reply": () => { if (mail.selectedEmail) void handleReply(mail.selectedEmail.email.id); },
       "forward": () => { if (mail.selectedEmail) void handleForward(mail.selectedEmail.email.id); },
       "star": () => { if (mail.selectedEmail) void handleToggleStar(mail.selectedEmail.email.id); },
@@ -1239,6 +1295,15 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
     { key: "R", shift: true, descriptionKey: "app.replyAll", handler: () => { if (mail.selectedEmail) void handleReplyAll(mail.selectedEmail.email.id); }, disabled: mailHotkeysDisabled || !mail.selectedEmail },
     { key: "e", descriptionKey: "app.archive", handler: () => { void handleArchiveShortcut(); }, disabled: modalsOpen || !selectedEmail || syntheticView === "calendar" },
     { key: "u", descriptionKey: "app.toggleRead", handler: () => { void handleToggleReadShortcut(); }, disabled: mailHotkeysDisabled || !selectedEmail },
+    { key: "x", descriptionKey: "app.toggleSelect", handler: () => { if (selectedEmail) setToggleSelectRequest((prev) => ({ emailId: selectedEmail.id, seq: (prev?.seq ?? 0) + 1 })); }, disabled: mailHotkeysDisabled || !selectedEmail },
+    { key: "p", descriptionKey: "app.togglePinShortcut", handler: () => { if (selectedEmail) void handlePinEmail(selectedEmail.id, !pinnedIds.has(selectedEmail.id)); }, disabled: mailHotkeysDisabled || !selectedEmail },
+    { key: "z", descriptionKey: "app.snoozeShortcut", handler: () => { if (selectedEmail) handleOpenSnooze(selectedEmail.id); }, disabled: mailHotkeysDisabled || !selectedEmail },
+    { key: "m", descriptionKey: "app.toggleMuteShortcut", handler: () => { void handleToggleMuteSelected(); }, disabled: mailHotkeysDisabled || !selectedEmail },
+    { key: "b", descriptionKey: "app.blockSenderShortcut", handler: () => { void handleBlockSelectedSender(); }, disabled: mailHotkeysDisabled || !selectedEmail },
+    { key: "i", chordPrefix: "g", descriptionKey: "app.goInboxShortcut", handler: () => { setSyntheticView(null); mail.selectAggregate("Inbox"); }, disabled: modalsOpen || drawerOpen },
+    { key: "s", chordPrefix: "g", descriptionKey: "app.goSentShortcut", handler: () => { setSyntheticView(null); mail.selectAggregate("Sent"); }, disabled: modalsOpen || drawerOpen },
+    { key: "a", chordPrefix: "g", descriptionKey: "app.goArchiveShortcut", handler: () => { setSyntheticView(null); mail.selectAggregate("Archive"); }, disabled: modalsOpen || drawerOpen },
+    { key: "d", chordPrefix: "g", descriptionKey: "app.goDraftsShortcut", handler: () => { setSyntheticView(null); mail.selectAggregate("Drafts"); }, disabled: modalsOpen || drawerOpen },
     { key: "#", descriptionKey: "email.actions.delete", handler: () => { if (mail.selectedEmail) void handleDeleteEmail(mail.selectedEmail.email.id); }, disabled: mailHotkeysDisabled || !mail.selectedEmail },
     { key: "?", descriptionKey: "app.showShortcuts", handler: () => setShowCheatsheet(true) },
     { key: "k", mod: true, shift: true, descriptionKey: "app.commandPaletteShortcut", handler: () => setShowCommandPalette(true), disabled: modalsOpen },
@@ -1364,6 +1429,7 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
       {
         id: 'go-sent',
         label: t('app.commands.goSent'),
+        shortcut: 'g s',
         category: 'navigate',
         handler: () => {
           setSyntheticView(null);
@@ -1371,8 +1437,19 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
         },
       },
       {
+        id: 'go-archive',
+        label: t('app.commands.goArchive'),
+        shortcut: 'g a',
+        category: 'navigate',
+        handler: () => {
+          setSyntheticView(null);
+          mail.selectAggregate('Archive');
+        },
+      },
+      {
         id: 'go-drafts',
         label: t('app.commands.goDrafts'),
+        shortcut: 'g d',
         category: 'navigate',
         handler: () => {
           setSyntheticView(null);
@@ -1503,11 +1580,32 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
         {
           id: 'snooze',
           label: t('app.commands.snooze'),
+          shortcut: 'Z',
           category: 'mail',
           handler: () => {
             if (mail.selectedEmail) {
               handleOpenSnooze(mail.selectedEmail.email.id);
             }
+          },
+          enabled: () => mail.selectedEmail !== null,
+        },
+        {
+          id: 'mute',
+          label: t('app.commands.mute'),
+          shortcut: 'M',
+          category: 'mail',
+          handler: () => {
+            void handleToggleMuteSelected();
+          },
+          enabled: () => mail.selectedEmail !== null,
+        },
+        {
+          id: 'block-sender',
+          label: t('app.commands.blockSender'),
+          shortcut: 'B',
+          category: 'mail',
+          handler: () => {
+            void handleBlockSelectedSender();
           },
           enabled: () => mail.selectedEmail !== null,
         },
@@ -1674,11 +1772,13 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
   }
 
   return (
-    <div ref={shellRef} className="relative flex h-full overflow-hidden bg-background text-foreground">
+    <div ref={shellRef} data-mail-density={density} className="relative flex h-full overflow-hidden bg-background text-foreground">
       <a href="#main-content" className="sr-only focus:not-sr-only focus:absolute focus:z-[100] focus:rounded focus:bg-primary focus:px-4 focus:py-2 focus:text-primary-foreground">
         {t("a11y.skipToContent")}
       </a>
-      <div className="absolute inset-x-0 top-0 z-30 h-12 pointer-events-none" data-tauri-drag-region />
+      {(mailHost === "desktop-mode" || mailHost === "popout") && (
+        <div className="absolute inset-x-0 top-0 z-30 h-titlebar pointer-events-none" data-tauri-drag-region />
+      )}
       <LiveRegion message={syncing ? t("a11y.syncInProgress") : ""} />
 
       {/* The banners take their own row above the workspace, so they never cover its header. */}
@@ -1799,6 +1899,14 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
                 onSyncErrorShownChange={setListErrorCardShown}
                 enqueueRetry={enqueueRetry}
                 mixedAccounts={syntheticView || mail.selection?.type === "aggregate" ? mail.accounts : undefined}
+                isInboxView={
+                  !syntheticView &&
+                  (mail.selectedFolderType === "Inbox" ||
+                    (mail.selection?.type === "aggregate" && mail.selection.folderType === "Inbox"))
+                }
+                onRefreshList={() => void mail.syncCurrentFolder()}
+                onBatchSnooze={handleOpenBatchSnooze}
+                toggleSelectRequest={toggleSelectRequest}
               />
             </section>
           )}
@@ -1870,6 +1978,14 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
                   })?.email,
                 } : null}
                 onReconnectAccount={reconnectSelectedAccount}
+                onArchive={(id) => {
+                  const targetEmail = visibleEmails.find((e) => e.id === id) ?? mail.selectedEmail?.email;
+                  if (!targetEmail) return;
+                  const target = mail.folders.find(
+                    (folder) => folder.folder_type === "Archive" && folder.account_id === targetEmail.account_id,
+                  ) ?? archiveFolder;
+                  if (target) archiveWithUndo(targetEmail, target);
+                }}
                 onReply={(id) => void handleReply(id)}
                 onForward={(id) => void handleForward(id)}
                 onDelete={handleDeleteEmail}
@@ -1921,19 +2037,19 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
         initialInReplyTo={composeInReplyTo}
         initialReferences={composeReferences}
         onSendRequested={handleSendRequested}
-        fullscreen={false}
+        fullscreen={belowMd}
       />
       <AddAccountModal
         isOpen={showAddAccount}
         onClose={() => setShowAddAccount(false)}
         onAccountAdded={mail.loadAccounts}
-        fullscreen={false}
+        fullscreen={belowMd}
       />
       <ShortcutCheatsheet isOpen={showCheatsheet} onClose={() => setShowCheatsheet(false)} entries={cheatsheetEntries} />
       <CommandPalette open={showCommandPalette} onClose={() => setShowCommandPalette(false)} commands={paletteCommands} />
       <SnoozePicker
         isOpen={showSnoozePicker}
-        onClose={() => { setShowSnoozePicker(false); setSnoozeTargetId(null); }}
+        onClose={() => { setShowSnoozePicker(false); setSnoozeTargetIds([]); }}
         onSnooze={(until) => void handleSnooze(until)}
       />
       {pendingSends.map((item, index) => (
@@ -2243,9 +2359,9 @@ export function App({renderMailClient}: AppProps = {}) {
 
   if (accounts.length > 0) {
     if (renderMailClient) {
-      return renderMailClient({accounts, settings, density: DENSITY});
+      return renderMailClient({accounts, settings, density: settings.density});
     }
-    return <MailClientShell settings={settings} density={DENSITY} />;
+    return <MailClientShell settings={settings} density={settings.density} />;
   }
 
   return (
