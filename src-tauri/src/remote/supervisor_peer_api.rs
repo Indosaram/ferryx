@@ -5,9 +5,9 @@
 //! Access is the same-account machine rule of [`agent_control_service::http_machine_peer`]: an
 //! enrolled machine of this account is served even with the agent-control switch off, unless the
 //! owner excluded it; any other device follows the switch. A daemon on standby answers
-//! `SUPERVISOR_STANDBY`. Every call runs on this daemon's own hub through the non-forwarding
-//! `_local` entry points, attributed to the caller machine (`peer:<machineId>`), so a request
-//! never bounces between machines.
+//! `SUPERVISOR_STANDBY`. Every call runs on this daemon's own hub through entry points that never
+//! forward (a standby forwards before reaching them), attributed to the caller machine
+//! (`peer:<machineId>`), so a request never bounces between machines.
 
 use super::*;
 
@@ -153,7 +153,7 @@ pub(crate) async fn http_peer_converse(
         return reference_chat_error(ScopeErrorCode::InvalidRequest, "the body must be {text, mentions, requestId}");
     };
     tracing::info!(%by, request_id = %input.request_id, "supervisor peer converse");
-    match crate::hub_runtime::supervisor_converse_local(&state, caller, input).await {
+    match crate::hub_runtime::supervisor_converse(&state, caller, input).await {
         Ok(answer) => no_store(answer),
         Err(failure) => service_refusal(&failure),
     }
@@ -177,12 +177,12 @@ pub(crate) async fn http_peer_control(
     use crate::hub_runtime as hub;
     match action {
         SupervisorPeerControl::SetPaused { lane_key, paused } => {
-            match hub::set_lane_paused_local(&state, &lane_key, paused, &by, hub::PauseGate::default()).await {
+            match hub::set_lane_paused_gated(&state, &lane_key, paused, &by, hub::PauseGate::default()).await {
                 Ok(changed) => no_store(serde_json::json!({ "laneKey": lane_key, "paused": paused, "changed": changed })),
                 Err(error) => pause_refusal(&error),
             }
         }
-        SupervisorPeerControl::GlobalPause { paused } => match hub::set_supervisor_paused_local(&state, paused, &by).await {
+        SupervisorPeerControl::GlobalPause { paused } => match hub::set_supervisor_paused(&state, paused, &by).await {
             Ok(changed) => no_store(serde_json::json!({ "paused": paused, "changed": changed })),
             Err(error) => control_refusal(&error),
         },
@@ -212,7 +212,7 @@ pub(crate) async fn http_peer_control(
             agent_control(&state, &by, host_id, AgentControlOp::Stop { session_id, request_id }).await
         }
         SupervisorPeerControl::Team { host_id, operation } => agent_control(&state, &by, host_id, operation).await,
-        SupervisorPeerControl::Undo { id } => match hub::undo_supervisor_action_local(&state, id).await {
+        SupervisorPeerControl::Undo { id } => match hub::undo_supervisor_action(&state, id).await {
             Ok(()) => no_store(serde_json::json!({ "undone": id })),
             Err(error) => control_refusal(&error),
         },
@@ -220,15 +220,15 @@ pub(crate) async fn http_peer_control(
             Ok(value) => no_store(value),
             Err(error) => setup_refusal(&error),
         },
-        SupervisorPeerControl::Settings { enabled } => match hub::supervisor_settings_local(&state, enabled).await {
+        SupervisorPeerControl::Settings { enabled } => match hub::supervisor_settings(&state, enabled).await {
             Ok(value) => no_store(value),
             Err(error) => control_refusal(&error),
         },
-        SupervisorPeerControl::Engine { request } => match hub::supervisor_engine_local(&state, request).await {
+        SupervisorPeerControl::Engine { request } => match hub::supervisor_engine(&state, request).await {
             Ok(value) => no_store(value),
             Err(error) => coded(error.code(), error.to_string()),
         },
-        SupervisorPeerControl::Dispatch { request } => match hub::supervisor_dispatch_local(&state, request).await {
+        SupervisorPeerControl::Dispatch { request } => match hub::supervisor_dispatch(&state, request).await {
             Ok(value) => no_store(value),
             Err(error) => coded(error.code(), error.to_string()),
         },

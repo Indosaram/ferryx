@@ -116,19 +116,8 @@ pub async fn set_lane_paused(
 /// [`set_lane_paused`] behind the transport's peer gate. A supervisor goal's lane is paused or
 /// resumed through the shared supervisor service (revision bump, `paused` run state); every
 /// other lane keeps the legacy lane pause.
+/// A standby forwards before this is reached; the holder's peer control calls it directly.
 pub async fn set_lane_paused_gated(
-    state: &RemoteGatewayState,
-    lane_key: &str,
-    paused: bool,
-    by: &str,
-    gate: PauseGate,
-) -> Result<bool, LanePauseError> {
-    set_lane_paused_local(state, lane_key, paused, by, gate).await
-}
-
-/// The same call as [`set_lane_paused_gated`] (which runs here too; a standby forwards before
-/// either is reached): the name the holder's `setPaused` peer control uses.
-pub async fn set_lane_paused_local(
     state: &RemoteGatewayState,
     lane_key: &str,
     paused: bool,
@@ -262,17 +251,8 @@ pub(super) fn control_storage(error: impl std::fmt::Display) -> SupervisorContro
 /// The owner pauses (`true`) or resumes (`false`) every supervisor action at once. This is the
 /// hub-wide flag ([`ferryx_hub::control::set_paused`]), not one lane's pause. It never goes
 /// through the engine and never touches a PTY. Returns whether the flag changed.
+/// A standby forwards before this is reached; the holder's peer control calls it directly.
 pub async fn set_supervisor_paused(
-    state: &RemoteGatewayState,
-    paused: bool,
-    by: &str,
-) -> Result<bool, SupervisorControlError> {
-    set_supervisor_paused_local(state, paused, by).await
-}
-
-/// The same call as [`set_supervisor_paused`] (which runs here too; a standby forwards before
-/// either is reached): the name the holder's peer control uses.
-pub async fn set_supervisor_paused_local(
     state: &RemoteGatewayState,
     paused: bool,
     by: &str,
@@ -292,16 +272,8 @@ pub async fn set_supervisor_paused_local(
 /// the owner turned it on AND this daemon resolves the same owner home (`OMO_HOME`, else
 /// `<home>/.omo`). `requested` is the stored switch alone. `removeAll` defaults off.
 /// With `enabled` set, the switch is saved first (stamping the current owner home).
+/// A standby forwards before this is reached; the holder's peer control calls it directly.
 pub async fn supervisor_settings(
-    state: &RemoteGatewayState,
-    enabled: Option<bool>,
-) -> Result<Value, SupervisorControlError> {
-    supervisor_settings_local(state, enabled).await
-}
-
-/// The same call as [`supervisor_settings`] (which runs here too; a standby forwards before
-/// either is reached): the name the holder's peer control uses.
-pub async fn supervisor_settings_local(
     state: &RemoteGatewayState,
     enabled: Option<bool>,
 ) -> Result<Value, SupervisorControlError> {
@@ -362,16 +334,8 @@ pub(super) fn undo_hub(
 /// second undo is `NOT_FOUND`. A handle nobody can reverse is `UNSUPPORTED`; a spent or missing
 /// one is `NOT_FOUND`; a hub without its autonomy service is `SUPERVISOR_UNAVAILABLE`, checked
 /// before the log is read (see [`undo_hub`]).
+/// A standby forwards before this is reached; the holder's peer control calls it directly.
 pub async fn undo_supervisor_action(
-    state: &RemoteGatewayState,
-    id: i64,
-) -> Result<(), SupervisorControlError> {
-    undo_supervisor_action_local(state, id).await
-}
-
-/// The same call as [`undo_supervisor_action`] (which runs here too; a standby forwards before
-/// either is reached): the name the holder's peer control uses.
-pub async fn undo_supervisor_action_local(
     state: &RemoteGatewayState,
     id: i64,
 ) -> Result<(), SupervisorControlError> {
@@ -566,16 +530,8 @@ impl From<ferryx_hub::supervisor::SupervisorError> for SupervisorDispatchError {
 /// on the daemon's own hub. Only the local daemon socket carries this request, so the sender
 /// is any same-uid local process; it is admitted as the installation owner, as MCP
 /// `supervisor.request` is. `status` only reads.
+/// A standby forwards before this is reached; the holder's peer control calls it directly.
 pub async fn supervisor_dispatch(
-    state: &RemoteGatewayState,
-    action: crate::daemon::protocol::SupervisorDispatchAction,
-) -> Result<Value, SupervisorDispatchError> {
-    supervisor_dispatch_local(state, action).await
-}
-
-/// The same call as [`supervisor_dispatch`] (which runs here too; a standby forwards before
-/// either is reached): the name the holder's peer control uses.
-pub async fn supervisor_dispatch_local(
     state: &RemoteGatewayState,
     action: crate::daemon::protocol::SupervisorDispatchAction,
 ) -> Result<Value, SupervisorDispatchError> {

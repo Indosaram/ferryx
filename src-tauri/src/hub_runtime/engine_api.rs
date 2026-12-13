@@ -187,16 +187,8 @@ pub(super) async fn assess_goal(
 /// assessment needs to record its `judge_calls` row. `supervisorIdentities` are the hub's
 /// supervisor identity rows (read-only; null while the hub is not open or the read failed), so
 /// the identity the engine serves can be compared across engine and daemon restarts.
+/// A standby forwards before this is reached; the holder's peer control calls it directly.
 pub async fn supervisor_engine(
-    state: &RemoteGatewayState,
-    action: crate::daemon::protocol::SupervisorEngineAction,
-) -> Result<Value, SupervisorEngineError> {
-    supervisor_engine_local(state, action).await
-}
-
-/// The same call as [`supervisor_engine`] (which runs here too; a standby forwards before
-/// either is reached): the name the holder's `supervisor/peer/control` engine action uses.
-pub async fn supervisor_engine_local(
     state: &RemoteGatewayState,
     action: crate::daemon::protocol::SupervisorEngineAction,
 ) -> Result<Value, SupervisorEngineError> {
@@ -414,17 +406,8 @@ pub(super) fn rule_store(
 /// transcript. Without the engine nothing is stored and the answer is `MHC_NOT_RUNNING`.
 /// The reply tells the Supervisor views to refetch, and so does every row stored while the turn
 /// runs: the owner's message is announced at once, not after the whole turn.
+/// A standby forwards before this is reached; the holder's peer control calls it directly.
 pub async fn supervisor_converse(
-    state: &RemoteGatewayState,
-    caller: SupervisorCaller,
-    input: ferryx_hub::supervisor::transcript::ConverseInput,
-) -> Result<Value, ferryx_hub::supervisor::request::RequestFailure> {
-    supervisor_converse_local(state, caller, input).await
-}
-
-/// The same call as [`supervisor_converse`] (which runs here too; a standby forwards before
-/// either is reached): the name the holder's `supervisor/peer/converse` uses.
-pub async fn supervisor_converse_local(
     state: &RemoteGatewayState,
     caller: SupervisorCaller,
     input: ferryx_hub::supervisor::transcript::ConverseInput,
