@@ -142,6 +142,7 @@ async fn a_watcher_change_reaches_the_desktop_without_a_hub_generation() {
     assert_eq!(frame["type"], "panel.session");
     assert_eq!(frame["session"]["sessionRef"], host.reference("s1").as_str());
     assert_eq!(frame["session"]["hostLabel"], "Peer");
+    assert_eq!(frame["session"]["hostId"], host.id.as_str());
     assert_eq!(frame["session"]["state"], "working");
 
     // Nothing about this host went to the owner channel, which echoes to peers: the marker
@@ -193,6 +194,52 @@ async fn a_closed_paired_session_is_removed_from_the_desktop() {
         .await;
     // Every frame is bounded by the wait, so a removal that never comes fails the test.
     while next_frame(&mut desktop, &host.reference("s1")).await["type"] != "panel.sessionRemoved" {}
+}
+
+#[tokio::test]
+async fn a_lagging_desktop_subscriber_is_told_to_resync() {
+    use crate::daemon::protocol::{DaemonRequest, DaemonResponse};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let server = Arc::new(DaemonServer::new());
+    let (client, daemon_side) = tokio::io::duplex(1 << 20);
+    tokio::spawn(Arc::clone(&server).handle_client(daemon_side));
+    let (read_half, mut write_half) = tokio::io::split(client);
+    let mut reader = BufReader::new(read_half);
+    let mut line = serde_json::to_string(&DaemonRequest::SubscribeRemoteEvents).unwrap();
+    line.push('\n');
+    write_half.write_all(line.as_bytes()).await.unwrap();
+    line.clear();
+    tokio::time::timeout(WAIT, reader.read_line(&mut line))
+        .await
+        .expect("the subscription answer")
+        .expect("read the answer");
+    assert!(matches!(
+        serde_json::from_str::<DaemonResponse>(line.trim()).unwrap(),
+        DaemonResponse::SubscribeRemoteEventsOk
+    ));
+
+    // The test runtime has one thread, so the subscriber cannot drain while this burst, larger
+    // than the channel, is sent: it lags. The sentinel is the last event and survives the lag.
+    for index in 0..200 {
+        let _ = server.remote_event_tx.send(DaemonRemoteEvent { event: "lag_probe".into(), payload: json!(index) });
+    }
+    let _ = server.remote_event_tx.send(DaemonRemoteEvent { event: "lag_sentinel".into(), payload: Value::Null });
+    let mut resynced = false;
+    loop {
+        line.clear();
+        let read = tokio::time::timeout(WAIT, reader.read_line(&mut line))
+            .await
+            .expect("a desktop event line")
+            .expect("read a desktop event line");
+        assert!(read > 0, "the subscription closed");
+        let event: DaemonRemoteEvent = serde_json::from_str(line.trim()).unwrap();
+        if event.event == "lag_sentinel" {
+            break;
+        }
+        resynced |= event.event == SUPERVISOR_PANEL_EVENT && event.payload["type"] == "panel.resync";
+    }
+    assert!(resynced, "the lagged subscriber got no panel.resync before the sentinel");
 }
 
 #[test]

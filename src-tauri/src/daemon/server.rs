@@ -297,10 +297,15 @@ async fn relay_panel_session(
 }
 
 fn emit_panel_resync(desktop: &broadcast::Sender<DaemonRemoteEvent>, reason: &str) {
-    let _ = desktop.send(DaemonRemoteEvent {
+    let _ = desktop.send(panel_resync_event(reason));
+}
+
+/// The `panel.resync` frame that makes the desktop panel reload its snapshot.
+fn panel_resync_event(reason: &str) -> DaemonRemoteEvent {
+    DaemonRemoteEvent {
         event: SUPERVISOR_PANEL_EVENT.to_owned(),
         payload: serde_json::json!({ "type": "panel.resync", "reason": reason }),
-    });
+    }
 }
 
 /// The desktop event name the UI's `onSupervisorPanelEvent` listens for.
@@ -7050,13 +7055,15 @@ impl DaemonServer {
         let watcher = crate::paired_host::fleet_watcher::start(self.paired_hosts.clone(), move || {
             Self::owns_paired_host_inventory(&fleet_owner)
         });
-        if let Err(watcher) = self.paired_fleet.set(watcher) {
-            watcher.stop();
+        match self.paired_fleet.set(watcher) {
+            Ok(()) => {
+                if let Some(watcher) = self.paired_fleet.get() {
+                    self.remote_state.set_paired_fleet(watcher);
+                }
+                self.spawn_paired_fleet_forwarder();
+            }
+            Err(watcher) => watcher.stop(),
         }
-        if let Some(watcher) = self.paired_fleet.get() {
-            self.remote_state.set_paired_fleet(watcher);
-        }
-        self.spawn_paired_fleet_forwarder();
     }
 
     /// True while the server is alive and has not handed its authority to a successor.
@@ -11319,20 +11326,23 @@ impl DaemonServer {
                                 continue;
                             }
                         };
-                        match received {
-                            Ok(event) => {
-                                let Ok(mut line) = serde_json::to_string(&event) else {
-                                    continue;
-                                };
-                                line.push('\n');
-                                if write_half.write_all(line.as_bytes()).await.is_err()
-                                    || write_half.flush().await.is_err()
-                                {
-                                    return;
-                                }
+                        let event = match received {
+                            Ok(event) => event,
+                            // Frames were dropped for this subscriber: its panel reloads the
+                            // snapshot instead of silently missing a change.
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                panel_resync_event("desktopEventsLagged")
                             }
-                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
                             Err(broadcast::error::RecvError::Closed) => return,
+                        };
+                        let Ok(mut line) = serde_json::to_string(&event) else {
+                            continue;
+                        };
+                        line.push('\n');
+                        if write_half.write_all(line.as_bytes()).await.is_err()
+                            || write_half.flush().await.is_err()
+                        {
+                            return;
                         }
                     }
                 }
