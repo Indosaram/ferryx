@@ -122,6 +122,12 @@ pub(crate) fn take_summary_line() -> Option<String> {
     COUNTERS.take_summary_line()
 }
 
+/// Attaches the current window counted for `session_id`, without resetting it.
+#[cfg(test)]
+pub(crate) fn attaches_for_test(session_id: &str) -> u64 {
+    COUNTERS.window.lock().attaches.get(session_id).copied().unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
