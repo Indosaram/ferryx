@@ -233,6 +233,17 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
     capabilities.push(crate::daemon::protocol::CONTROL_STREAM_CAPABILITY);
     capabilities.push(crate::remote::reference_chat::REFERENCE_HISTORY_DELTA_V1);
     capabilities.push(crate::remote::reference_chat::REFERENCE_PAYLOAD_V1);
+    capabilities.extend([
+        crate::daemon::protocol::AGENT_GUARD_V1,
+        crate::daemon::protocol::INBOX_ASK_V1,
+        crate::daemon::protocol::SESSION_TRIAGE_V1,
+        crate::daemon::protocol::SCHEDULED_SEND_V1,
+        crate::daemon::protocol::INPUT_ACK_V1,
+        crate::daemon::protocol::HISTORY_SEARCH_V1,
+        crate::daemon::protocol::COMMIT_ATTRIBUTION_V1,
+        crate::daemon::protocol::ACCOUNT_PROFILES_V1,
+        crate::daemon::protocol::RESOURCE_PRESSURE_V1,
+    ]);
     #[cfg(feature = "remote-desktop")]
     capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_CAPABILITY);
     // Mirrors GetCapabilities: vaultBrokerV1 is present when the broker holds its writer lock
