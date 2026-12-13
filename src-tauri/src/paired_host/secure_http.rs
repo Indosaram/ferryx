@@ -97,6 +97,7 @@ fn offline_gate_update(prev: Option<Duration>) -> (Duration, bool) {
         None => (MACHINE_OFFLINE_INITIAL_PAUSE, true),
         // The entry survives its own expiry on purpose: a refusal is only ever observed after
         // the previous pause ran out, so it has to double from the recorded streak, not restart.
+        // `record_machine_offline` drops an entry that ended long enough ago to be a new outage.
         Some(pause) => ((pause * 2).min(MACHINE_OFFLINE_MAX_PAUSE), false),
     }
 }
@@ -124,7 +125,14 @@ fn record_machine_offline(
     let mut gates = MACHINE_OFFLINE_UNTIL
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let (pause, first) = offline_gate_update(gates.get(&key).map(|(_, pause)| *pause));
+    // A streak only continues while refusals keep arriving: one whose pause ended more than the
+    // ceiling ago belongs to a new outage (no allocation was even attempted in between, so no
+    // success could clear it), which restarts at the initial pause and earns its own WARN.
+    let prev = gates
+        .get(&key)
+        .filter(|(until, _)| now.saturating_duration_since(*until) <= MACHINE_OFFLINE_MAX_PAUSE)
+        .map(|(_, pause)| *pause);
+    let (pause, first) = offline_gate_update(prev);
     gates.insert(key, (now + pause, pause));
     (pause, first)
 }
@@ -1662,6 +1670,44 @@ mod tests {
         );
         clear_machine_offline(origin, machine);
         assert_eq!(offline_gate_update(None), (MACHINE_OFFLINE_INITIAL_PAUSE, true));
+    }
+
+    /// Two outages separated by an idle gap with no allocation at all are two streaks: once the
+    /// last pause ended more than the ceiling ago, the next refusal restarts at the initial pause
+    /// and WARNs again. Exactly the ceiling after the pause end still continues the streak.
+    #[test]
+    fn offline_gate_starts_a_new_streak_after_an_idle_gap() {
+        let origin = "https://offline-idle-gap.example";
+        let machine = "idle-gap-machine";
+        let t0 = std::time::Instant::now();
+
+        assert_eq!(
+            record_machine_offline(origin, machine, t0),
+            (MACHINE_OFFLINE_INITIAL_PAUSE, true)
+        );
+        // Boundary: exactly MACHINE_OFFLINE_MAX_PAUSE after the pause ended is still the streak.
+        let at_ceiling = t0 + MACHINE_OFFLINE_INITIAL_PAUSE + MACHINE_OFFLINE_MAX_PAUSE;
+        assert_eq!(
+            record_machine_offline(origin, machine, at_ceiling),
+            (Duration::from_secs(10), false)
+        );
+        // One second past the ceiling after that 10 s pause ended: a new streak.
+        let past_ceiling = at_ceiling
+            + Duration::from_secs(10)
+            + MACHINE_OFFLINE_MAX_PAUSE
+            + Duration::from_secs(1);
+        assert_eq!(
+            record_machine_offline(origin, machine, past_ceiling),
+            (MACHINE_OFFLINE_INITIAL_PAUSE, true)
+        );
+        assert!(offline_gate_active(origin, machine, past_ceiling));
+        // The new streak doubles from its own start again.
+        let retry = past_ceiling + MACHINE_OFFLINE_INITIAL_PAUSE + Duration::from_secs(1);
+        assert_eq!(
+            record_machine_offline(origin, machine, retry),
+            (Duration::from_secs(10), false)
+        );
+        clear_machine_offline(origin, machine);
     }
 
     /// The streak ends when the machine answers again: the pause and its WARN are dropped so the
