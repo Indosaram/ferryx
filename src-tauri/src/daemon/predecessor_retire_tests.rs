@@ -440,6 +440,135 @@ async fn list_predecessors_reports_the_live_generation_and_its_own_sessions() {
     assert_eq!(predecessors[0].version, None, "/bin/sleep is not a staged daemon runtime");
 }
 
+/// The Air's chain: B (1212.1) routes A's (1207.1) `a-ssh` and lists it as its own, and this daemon
+/// routes both. Returns `(a, b, successor, peer_a, peer_b)`; `peer_a` is `None` when this daemon
+/// reaches A only through B. B is added first, so it is the route `a-ssh` resolves to here.
+fn chain(
+    route_a_directly: bool,
+) -> (
+    Arc<Predecessor>,
+    Arc<Predecessor>,
+    Generation,
+    Option<Arc<crate::daemon::proxy::LegacyPeer>>,
+    Arc<crate::daemon::proxy::LegacyPeer>,
+) {
+    let a = Arc::new(predecessor(private_dir()));
+    let b = Arc::new(predecessor(private_dir()));
+    hold_ssh(a.daemon(), "a-ssh");
+    hold_ssh(b.daemon(), "b-ssh");
+    b.daemon().session_router.add_legacy_peer(Arc::new(crate::daemon::proxy::LegacyPeer::new(
+        a.socket.clone(),
+        vec!["a-ssh".to_owned()],
+    )));
+    persist_records(a.daemon(), &["a-ssh", "b-ssh"]);
+    let successor = generation(a._dir.path());
+    let peer_b = Arc::new(crate::daemon::proxy::LegacyPeer::new(
+        b.socket.clone(),
+        vec!["a-ssh".to_owned(), "b-ssh".to_owned()],
+    ));
+    successor.daemon.session_router.add_legacy_peer(Arc::clone(&peer_b));
+    let peer_a = route_a_directly.then(|| {
+        let peer = Arc::new(crate::daemon::proxy::LegacyPeer::new(a.socket.clone(), vec!["a-ssh".to_owned()]));
+        successor.daemon.session_router.add_legacy_peer(Arc::clone(&peer));
+        peer
+    });
+    (a, b, successor, peer_a, peer_b)
+}
+
+fn sorted(mut ids: Vec<String>) -> Vec<String> {
+    ids.sort();
+    ids
+}
+
+/// A refusal in the chain signals nobody, restores nothing and leaves every route as it was.
+fn assert_chain_untouched(
+    a: &Predecessor,
+    b: &Predecessor,
+    successor: &Generation,
+    peer_a: Option<&crate::daemon::proxy::LegacyPeer>,
+    peer_b: &crate::daemon::proxy::LegacyPeer,
+    signals: &[&TestSignal],
+) {
+    for signal in signals {
+        assert_eq!(signal.calls(), 0, "a refusal must never signal a predecessor");
+    }
+    assert!(a.stand_in.alive() && b.stand_in.alive());
+    assert_eq!(sorted(peer_b.session_ids()), vec!["a-ssh".to_owned(), "b-ssh".to_owned()]);
+    if let Some(peer_a) = peer_a {
+        assert_eq!(peer_a.session_ids(), vec!["a-ssh".to_owned()]);
+    }
+    assert_eq!(successor.daemon.session_router.legacy_peers().len(), 1 + usize::from(peer_a.is_some()));
+    assert!(!successor.daemon.terminal_service.remote().contains("a-ssh"));
+    assert!(!successor.daemon.terminal_service.remote().contains("b-ssh"));
+}
+
+#[tokio::test]
+async fn chained_predecessor_lists_and_retires_only_its_own_sessions() {
+    let (a, b, successor, peer_a, peer_b) = chain(true);
+    let peer_a = peer_a.unwrap();
+    let signal_a = TestSignal::new(&a);
+    let signal_b = TestSignal::new(&b);
+
+    let response = request_response(&successor.daemon, serde_json::json!({"type":"listPredecessors"})).await;
+    let DaemonResponse::ListPredecessorsOk { predecessors } = response else { panic!("{response:?}") };
+    let listed = |pid: u32| predecessors.iter().find(|info| info.pid == pid).map(|info| info.session_ids.clone());
+    assert_eq!(listed(b.stand_in.pid), Some(vec!["b-ssh".to_owned()]), "B's answer without A's session");
+    assert_eq!(listed(a.stand_in.pid), Some(vec!["a-ssh".to_owned()]));
+
+    // Confirming the aggregated answer names A's session as B's: refused by its own code.
+    let response = retire_with(&successor, b.stand_in.pid, b.stand_in.start, &["a-ssh", "b-ssh"], &signal_b).await;
+    let (code, details) = refused(&response);
+    assert_eq!(code, Some(retire::PREDECESSOR_SESSION_INHERITED));
+    assert_eq!(session_ids(details), vec!["a-ssh"]);
+    assert_chain_untouched(&a, &b, &successor, Some(&peer_a), &peer_b, &[&signal_a, &signal_b]);
+
+    // B confirmed with only its own session: B alone is signalled, only `b-ssh` is restored, and
+    // `a-ssh` stays routed to A, which still runs it.
+    let response = retire_with(&successor, b.stand_in.pid, b.stand_in.start, &["b-ssh"], &signal_b).await;
+    let DaemonResponse::RetirePredecessorOk { results } = response else { panic!("{response:?}") };
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].session_id, "b-ssh");
+    assert_eq!(results[0].outcome, RetireSessionOutcome::Restored);
+    assert_eq!((signal_a.calls(), signal_b.calls()), (0, 1));
+    assert!(a.stand_in.alive() && !b.stand_in.alive());
+    assert!(successor.daemon.terminal_service.remote().contains("b-ssh"));
+    assert!(!successor.daemon.terminal_service.remote().contains("a-ssh"));
+    assert!(a.daemon().terminal_service.remote().contains("a-ssh"));
+    let routed = successor.daemon.session_router.find_legacy_peer_for_session("a-ssh").expect("a-ssh is still routed");
+    assert!(Arc::ptr_eq(&routed, &peer_a), "a-ssh now resolves to the generation that runs it");
+    assert_eq!(successor.daemon.session_router.legacy_peers().len(), 1);
+}
+
+#[tokio::test]
+async fn older_predecessor_is_refused_while_a_newer_one_still_routes_its_session() {
+    let (a, b, successor, peer_a, peer_b) = chain(true);
+    let peer_a = peer_a.unwrap();
+    let signal_a = TestSignal::new(&a);
+
+    // Retiring A first would restore `a-ssh` here while B, the route it resolves to, still controls it.
+    let response = retire_with(&successor, a.stand_in.pid, a.stand_in.start, &["a-ssh"], &signal_a).await;
+
+    let (code, details) = refused(&response);
+    assert_eq!(code, Some(retire::PREDECESSOR_SESSION_SHARED));
+    assert_eq!(session_ids(details), vec!["a-ssh"]);
+    assert_eq!(details.unwrap()["routedBy"][0]["pid"], serde_json::json!(b.stand_in.pid));
+    assert_chain_untouched(&a, &b, &successor, Some(&peer_a), &peer_b, &[&signal_a]);
+}
+
+#[tokio::test]
+async fn chained_predecessor_is_refused_while_it_is_the_only_route_to_an_older_session() {
+    let (a, b, successor, _, peer_b) = chain(false);
+    let signal_b = TestSignal::new(&b);
+
+    let response = retire_with(&successor, b.stand_in.pid, b.stand_in.start, &["b-ssh"], &signal_b).await;
+
+    let (code, details) = refused(&response);
+    assert_eq!(code, Some(retire::PREDECESSOR_SESSION_INHERITED));
+    let stranded: Vec<String> = serde_json::from_value(details.unwrap()["inheritedSessionIds"].clone()).unwrap();
+    assert_eq!(stranded, vec!["a-ssh"]);
+    assert_chain_untouched(&a, &b, &successor, None, &peer_b, &[&signal_b]);
+}
+
 #[tokio::test]
 async fn predecessor_retirement_is_advertised_on_unix_local_transport() {
     let dir = private_dir();

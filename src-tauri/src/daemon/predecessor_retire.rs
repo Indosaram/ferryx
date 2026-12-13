@@ -9,15 +9,29 @@
 //! 1. the pid must be a predecessor this daemon routes to (`SessionRouter::legacy_peers`), never
 //!    this daemon, and its start time must equal the one the owner saw, so a reused pid is never
 //!    touched (`PREDECESSOR_NOT_FOUND`, `PREDECESSOR_IDENTITY`);
-//! 2. the predecessor's own `ListSessions` must equal the sessions the owner confirmed
-//!    (`SESSIONS_CHANGED`), none of them may be a local PTY (`PREDECESSOR_HAS_LOCAL_SESSIONS`), and
+//! 2. the sessions the predecessor runs itself must equal the sessions the owner confirmed
+//!    (`SESSIONS_CHANGED`). A generation's `ListSessions` also reports every session it routes to
+//!    its own predecessors, so a chain (1212.1 routing 1207.1's sessions) would otherwise claim
+//!    sessions it does not run; its own sessions are its own `DescribeLiveSessions` table, which
+//!    no generation aggregates, and confirming an inherited one is refused
+//!    (`PREDECESSOR_SESSION_INHERITED`). None may be a local PTY (`PREDECESSOR_HAS_LOCAL_SESSIONS`);
 //!    every one must be routed here and have a retained record this daemon can restore
-//!    (`RETAINED_RECORD_MISSING`);
+//!    (`RETAINED_RECORD_MISSING`); and none may still be routed by another live generation or
+//!    another socket's handover route (`PREDECESSOR_SESSION_SHARED`), since that generation would
+//!    become a second controller once this one exits. Every check only reads: a refusal leaves the
+//!    routes as they were;
 //! 3. sessions a draining predecessor releases are adopted first (`drain_retained_session`);
 //! 4. only then, with the predecessor pinned by a connected socket whose peer pid is `pid`, it gets
 //!    SIGTERM, never SIGKILL. It must be confirmed dead within 15 s (`PREDECESSOR_STILL_ALIVE`) and
 //!    stay dead for 5 s (`PREDECESSOR_RESPAWNED`) before the remaining sessions are restored here
-//!    from their retained records, and the route is pruned once it holds nothing.
+//!    from their retained records, and the route is pruned once it holds nothing. Inherited ids
+//!    leave this route only while another generation still routes them.
+//!
+//! The pin does not delay the exit: `shutdown_gracefully` in all three generations waits for the
+//! vault, the remote-session flush and tunnel children, never for client connections on the
+//! daemon socket (`3b23dc608:src-tauri/src/daemon/server.rs:6296-6326`,
+//! `dff47b9c2:src-tauri/src/daemon/server.rs:6326-6356`,
+//! `v2026.1212.1:src-tauri/src/daemon/server.rs:6698-6735`), and `exit(0)` follows it.
 //!
 //! Why SIGTERM is safe for the generations this exists for (checked against their source):
 //! - 1207.1 (`3b23dc608`), 1208.2 (`dff47b9c2`) and v2026.1212.1 own SIGTERM and call
@@ -39,14 +53,14 @@ use super::DaemonSessionService;
 use crate::daemon::protocol::DaemonResponse;
 #[cfg(unix)]
 use crate::daemon::protocol::{
-    DaemonRequest, PredecessorInfo, RetireSessionOutcome, RetireSessionResult,
+    DaemonRequest, LiveSessionKind, PredecessorInfo, RetireSessionOutcome, RetireSessionResult,
 };
 #[cfg(unix)]
 use crate::daemon::proxy::LegacyPeer;
 #[cfg(unix)]
 use crate::daemon::supervisor_peer::ProcError;
 #[cfg(unix)]
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
@@ -62,6 +76,10 @@ pub(crate) const PREDECESSOR_IDENTITY: &str = "PREDECESSOR_IDENTITY";
 pub(crate) const PREDECESSOR_UNREACHABLE: &str = "PREDECESSOR_UNREACHABLE";
 #[cfg(unix)]
 pub(crate) const SESSIONS_CHANGED: &str = "SESSIONS_CHANGED";
+#[cfg(unix)]
+pub(crate) const PREDECESSOR_SESSION_INHERITED: &str = "PREDECESSOR_SESSION_INHERITED";
+#[cfg(unix)]
+pub(crate) const PREDECESSOR_SESSION_SHARED: &str = "PREDECESSOR_SESSION_SHARED";
 #[cfg(unix)]
 pub(crate) const PREDECESSOR_HAS_LOCAL_SESSIONS: &str = "PREDECESSOR_HAS_LOCAL_SESSIONS";
 #[cfg(unix)]
@@ -311,6 +329,35 @@ fn pids_running(_executable: &Path) -> Vec<u32> {
     Vec::new()
 }
 
+/// One generation's sessions, split by who runs them.
+#[cfg(unix)]
+struct GenerationSessions {
+    /// What it runs itself, with the kind: its own `DescribeLiveSessions`, never aggregated.
+    own: BTreeMap<String, LiveSessionKind>,
+    /// What its `ListSessions` reports only because it routes them to an older generation.
+    inherited: BTreeSet<String>,
+}
+
+/// Both answers come from plain requests that leave this daemon's route to `peer` untouched
+/// (`LegacyPeer::list_sessions` would overwrite and persist it). Every generation this exists for
+/// serves `DescribeLiveSessions` from its own terminal table
+/// (`3b23dc608:src-tauri/src/daemon/server.rs:8806-8816`).
+#[cfg(unix)]
+async fn generation_sessions(peer: &LegacyPeer) -> Result<GenerationSessions, String> {
+    let listed = match peer.send_request(&DaemonRequest::ListSessions).await? {
+        DaemonResponse::ListSessionsOk { sessions, .. } => sessions,
+        other => return Err(format!("Unexpected answer listing sessions: {other:?}")),
+    };
+    let live = match peer.send_request(&DaemonRequest::DescribeLiveSessions).await? {
+        DaemonResponse::DescribeLiveSessionsOk { sessions, .. } => sessions,
+        other => return Err(format!("Unexpected answer describing live sessions: {other:?}")),
+    };
+    let own: BTreeMap<String, LiveSessionKind> =
+        live.into_iter().map(|session| (session.backend_id, session.kind)).collect();
+    let inherited = listed.into_iter().filter(|id| !own.contains_key(id)).collect();
+    Ok(GenerationSessions { own, inherited })
+}
+
 #[cfg(unix)]
 fn session_result(
     session_id: &str,
@@ -339,12 +386,8 @@ impl DaemonSessionService {
             let Ok(process) = inspect_blocking(pid).await else {
                 continue;
             };
-            let session_ids = match peer.send_request(&DaemonRequest::ListSessions).await {
-                Ok(DaemonResponse::ListSessionsOk { sessions, .. }) => sessions,
-                Ok(other) => {
-                    tracing::warn!(pid, ?other, "An older daemon generation did not list its sessions");
-                    continue;
-                }
+            let session_ids = match generation_sessions(&peer).await {
+                Ok(sessions) => sessions.own.into_keys().collect(),
                 Err(error) => {
                     tracing::warn!(pid, %error, "An older daemon generation did not list its sessions");
                     continue;
@@ -429,31 +472,50 @@ impl DaemonSessionService {
             })?;
         check_identity(pid, start).await?;
 
-        // The predecessor's own answer; `list_sessions` also makes the route agree with it.
-        let listed = peer.list_sessions().await.map_err(|error| {
+        let sessions = generation_sessions(&peer).await.map_err(|error| {
             refusal(PREDECESSOR_UNREACHABLE, error, Some(serde_json::json!({ "pid": pid })))
         })?;
-        let listed: BTreeSet<String> = listed.into_iter().collect();
         let confirmed: BTreeSet<&String> = confirm_sessions.iter().collect();
+        let inherited: Vec<&String> = confirmed
+            .iter()
+            .copied()
+            .filter(|id| sessions.inherited.contains(*id))
+            .collect();
+        if !inherited.is_empty() {
+            return Err(refusal(
+                PREDECESSOR_SESSION_INHERITED,
+                "Some confirmed sessions belong to an older generation this one only routes to",
+                Some(serde_json::json!({
+                    "pid": pid,
+                    "sessionIds": inherited,
+                    "inheritedSessionIds": sessions.inherited,
+                })),
+            ));
+        }
+        let listed: BTreeSet<String> = sessions.own.keys().cloned().collect();
         if listed.iter().collect::<BTreeSet<_>>() != confirmed {
             return Err(refusal(
                 SESSIONS_CHANGED,
                 "The older daemon generation's sessions changed since they were confirmed",
-                Some(serde_json::json!({ "pid": pid, "sessionIds": listed })),
+                Some(serde_json::json!({
+                    "pid": pid,
+                    "sessionIds": listed,
+                    "inheritedSessionIds": sessions.inherited,
+                })),
             ));
         }
-        let mut local = Vec::new();
+        let local: Vec<&String> = sessions
+            .own
+            .iter()
+            .filter(|(_, kind)| **kind == LiveSessionKind::Local)
+            .map(|(id, _)| id)
+            .collect();
         let mut missing = Vec::new();
         for id in &listed {
-            if !self.predecessor_retains(&peer, id).await? {
-                local.push(id.clone());
+            if sessions.own.get(id) == Some(&LiveSessionKind::Local) {
                 continue;
             }
-            let routed_here = self
-                .session_router
-                .find_legacy_peer_for_session(id)
-                .is_some_and(|routed| Arc::ptr_eq(&routed, &peer));
-            if !routed_here || self.load_retained_source(id).await.is_err() {
+            if !peer.contains_session(id) || self.load_retained_source(id).await.is_err() {
                 missing.push(id.clone());
             }
         }
@@ -469,6 +531,30 @@ impl DaemonSessionService {
                 RETAINED_RECORD_MISSING,
                 "Some sessions of the older daemon generation have no record this daemon can restore",
                 Some(serde_json::json!({ "pid": pid, "sessionIds": missing })),
+            ));
+        }
+        // An inherited session this daemon reaches only through `peer` would be cut off by the
+        // signal: the older generation that runs it must be routed here directly first.
+        let others = self.other_peers(&peer);
+        let stranded: Vec<&String> = sessions
+            .inherited
+            .iter()
+            .filter(|id| peer.contains_session(id) && !others.iter().any(|other| other.contains_session(id)))
+            .collect();
+        if !stranded.is_empty() {
+            return Err(refusal(
+                PREDECESSOR_SESSION_INHERITED,
+                "Some sessions routed through this generation run in an older one this daemon does not route to",
+                Some(serde_json::json!({ "pid": pid, "inheritedSessionIds": stranded })),
+            ));
+        }
+        let shared = self.routed_elsewhere(&peer, &listed).await;
+        if !shared.is_empty() {
+            let (ids, owners): (Vec<_>, Vec<_>) = shared.into_iter().unzip();
+            return Err(refusal(
+                PREDECESSOR_SESSION_SHARED,
+                "Another daemon generation still routes some of these sessions; retire it first",
+                Some(serde_json::json!({ "pid": pid, "sessionIds": ids, "routedBy": owners })),
             ));
         }
 
@@ -514,41 +600,70 @@ impl DaemonSessionService {
             drop(pin);
         }
 
+        let handled = results
+            .iter()
+            .filter(|result| result.outcome != RetireSessionOutcome::Failed)
+            .map(|result| result.session_id.clone());
+        // Inherited sessions stay reachable through the older generation that runs them.
+        for id in handled.chain(sessions.inherited.iter().cloned()) {
+            peer.remove_session(&id);
+        }
+        if let Err(error) = peer.persist_sessions().await {
+            tracing::warn!(pid, %error, "Retired an older daemon generation but could not update its handover route");
+        }
         if peer.session_ids().is_empty() {
-            if let Err(error) = peer.persist_sessions().await {
-                tracing::warn!(pid, %error, "Retired an older daemon generation but could not prune its handover route");
-            }
             self.session_router.remove_legacy_peer(&peer);
         }
         Ok(results)
     }
 
-    /// Whether `id` on the predecessor is a retained SSH or paired session rather than a local PTY.
-    async fn predecessor_retains(&self, peer: &LegacyPeer, id: &str) -> Result<bool, DaemonResponse> {
-        if crate::terminal::paired_runtime::Runtime::owns(id) {
-            return Ok(true);
-        }
-        match peer
-            .send_request(&DaemonRequest::RemoteSessionDetails {
-                session_id: id.to_owned(),
-            })
-            .await
-        {
-            Ok(DaemonResponse::RemoteSessionDetailsOk { details, .. }) => Ok(details.is_some()),
-            Ok(DaemonResponse::Error { code, .. }) if code.as_deref() == Some("SESSION_NOT_FOUND") => {
-                Err(refusal(
-                    SESSIONS_CHANGED,
-                    "A session of the older daemon generation ended while it was being checked",
-                    Some(serde_json::json!({ "sessionIds": [id] })),
-                ))
+    fn other_peers(&self, peer: &Arc<LegacyPeer>) -> Vec<Arc<LegacyPeer>> {
+        self.session_router
+            .legacy_peers()
+            .into_iter()
+            .filter(|other| !Arc::ptr_eq(other, peer))
+            .collect()
+    }
+
+    /// Sessions of `ids` that something other than `peer` still claims, with who claims them: a
+    /// live adopted generation that routes the id, or another socket's handover route. A
+    /// generation confirmed dead can no longer take a session over and does not count.
+    async fn routed_elsewhere(
+        &self,
+        peer: &Arc<LegacyPeer>,
+        ids: &BTreeSet<String>,
+    ) -> Vec<(String, serde_json::Value)> {
+        let mut shared = Vec::new();
+        for other in self.other_peers(peer) {
+            let claimed: Vec<&String> = ids.iter().filter(|id| other.contains_session(id)).collect();
+            if claimed.is_empty() || other.confirmed_dead().await {
+                continue;
             }
-            Ok(other) => Err(refusal(
-                PREDECESSOR_UNREACHABLE,
-                format!("Unexpected answer describing session {id}: {other:?}"),
-                None,
-            )),
-            Err(error) => Err(refusal(PREDECESSOR_UNREACHABLE, error, None)),
+            for id in claimed {
+                shared.push((id.clone(), serde_json::json!({ "pid": other.pid() })));
+            }
         }
+        let manifest_path = peer.socket_path().with_file_name("handover_routes.json");
+        let manifest = crate::ipc::run_blocking(move || {
+            Ok(crate::daemon::manifest::HandoverManifest::load_from_path(&manifest_path))
+        })
+        .await
+        .unwrap_or_default();
+        for route in manifest
+            .routes
+            .iter()
+            .filter(|route| route.legacy_socket_path != peer.socket_path())
+        {
+            for id in route.sessions.iter().filter(|id| ids.contains(*id)) {
+                if !shared.iter().any(|(known, _)| known == id) {
+                    shared.push((
+                        id.clone(),
+                        serde_json::json!({ "route": route.legacy_socket_path }),
+                    ));
+                }
+            }
+        }
+        shared
     }
 
     /// Sends SIGTERM once the predecessor is pinned and proven to still be `pid` at `start`, then
@@ -583,13 +698,24 @@ impl DaemonSessionService {
                 Some(serde_json::json!({ "pid": pid, "peerPid": served_by })),
             ));
         }
-        // Re-read right before the signal: the pin proves the socket's server, this proves the pid
-        // still names the process the owner confirmed.
-        let process = check_identity(pid, start).await?;
-        let existing = match process.executable.as_deref() {
+        let executable = crate::ipc::run_blocking(move || Ok(executable_path(pid)))
+            .await
+            .ok()
+            .flatten();
+        let existing = match executable.as_deref() {
             Some(executable) => pids_running_blocking(signal, executable).await,
             None => HashSet::new(),
         };
+        // Re-read right before the signal: the pin proves the socket's server, this proves the pid
+        // still names the process the owner confirmed.
+        let process = check_identity(pid, start).await?;
+        if process.executable != executable {
+            return Err(refusal(
+                PREDECESSOR_IDENTITY,
+                "The older daemon generation's executable changed while it was being checked",
+                Some(serde_json::json!({ "pid": pid })),
+            ));
+        }
 
         signal.terminate(pid).map_err(|error| {
             refusal(PREDECESSOR_SIGNAL_FAILED, error.to_string(), Some(serde_json::json!({ "pid": pid })))
