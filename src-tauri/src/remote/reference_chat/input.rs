@@ -476,6 +476,49 @@ impl ReferenceInputClock for SystemReferenceClock {
 const REFERENCE_SUBMIT_TOO_LARGE_MESSAGE: &str =
     "the message is larger than one submit may carry; nothing was typed";
 
+/// Async reauthorization callback used before mutations and before Enter.
+///
+/// Implemented automatically for synchronous `Fn() -> Result<(), ScopeError> + Send + Sync`
+/// closures and for [`AsyncReferenceAuthorizer`] (which awaits async token validation off the
+/// Tokio worker thread).
+pub trait ReferenceAuthorizer: Send + Sync {
+    fn authorize<'a>(&'a self) -> BoxFuture<'a, Result<(), ScopeError>>;
+}
+
+impl<F> ReferenceAuthorizer for F
+where
+    F: Fn() -> Result<(), ScopeError> + Send + Sync,
+{
+    fn authorize<'a>(&'a self) -> BoxFuture<'a, Result<(), ScopeError>> {
+        Box::pin(std::future::ready((self)()))
+    }
+}
+
+impl ReferenceAuthorizer for Box<dyn ReferenceAuthorizer> {
+    fn authorize<'a>(&'a self) -> BoxFuture<'a, Result<(), ScopeError>> {
+        (**self).authorize()
+    }
+}
+
+impl ReferenceAuthorizer for Arc<dyn ReferenceAuthorizer> {
+    fn authorize<'a>(&'a self) -> BoxFuture<'a, Result<(), ScopeError>> {
+        (**self).authorize()
+    }
+}
+
+/// Wrapper that turns an async authorization closure into a [`ReferenceAuthorizer`].
+pub struct AsyncReferenceAuthorizer<F>(pub F);
+
+impl<F, Fut> ReferenceAuthorizer for AsyncReferenceAuthorizer<F>
+where
+    F: Fn() -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = Result<(), ScopeError>> + Send + 'static,
+{
+    fn authorize<'a>(&'a self) -> BoxFuture<'a, Result<(), ScopeError>> {
+        Box::pin((self.0)())
+    }
+}
+
 /// One submit the route layer has authorized and wants typed.
 pub struct ReferenceSubmitRequest<'a> {
     /// The owning target: host + owner + daemon incarnation + backend session.
@@ -499,7 +542,7 @@ pub struct ReferenceSubmitRequest<'a> {
     pub last_typed_at_ms: Option<u64>,
     /// Whether this caller may mutate at all. Asked before the first byte and again before the
     /// Enter, so a revoke that lands mid-flight cannot be ignored.
-    pub authorize: &'a (dyn Fn() -> Result<(), ScopeError> + Send + Sync),
+    pub authorize: &'a dyn ReferenceAuthorizer,
 }
 
 /// One Stop the route layer has authorized and wants sent.
@@ -511,7 +554,7 @@ pub struct ReferenceStopRequest<'a> {
     /// The stop payload: what the caller observed about the pane's ability to stop.
     pub payload: &'a ReferenceStopPayload,
     /// Whether this caller may mutate at all.
-    pub authorize: &'a (dyn Fn() -> Result<(), ScopeError> + Send + Sync),
+    pub authorize: &'a dyn ReferenceAuthorizer,
     /// Whether the caller is still there. A Stop from a caller that left types nothing.
     pub alive: &'a (dyn Fn() -> bool + Send + Sync),
 }
@@ -759,7 +802,7 @@ impl ReferenceInputQueue {
         }
         // Reauthorize right before the first byte, after the (possibly slow) prompt probe, so a
         // revoke that lands during the probe is still a clean refusal that types nothing.
-        if let Err(error) = (request.authorize)() {
+        if let Err(error) = request.authorize.authorize().await {
             return ReferenceInputOutcome::NotTyped { error };
         }
         dispatched.store(true, Ordering::SeqCst);
@@ -774,7 +817,7 @@ impl ReferenceInputQueue {
 
         // The text is already out, so a refusal here cannot un-type it: the outcome is unknown,
         // not "nothing was typed".
-        if let Err(error) = (request.authorize)() {
+        if let Err(error) = request.authorize.authorize().await {
             return ReferenceInputOutcome::outcome_unknown(format!(
                 "the message was typed and its Enter was refused: {}",
                 error.message
@@ -799,7 +842,7 @@ impl ReferenceInputQueue {
     ) -> ReferenceInputOutcome {
         let _step = self.step(request.target).await;
 
-        if let Err(error) = (request.authorize)() {
+        if let Err(error) = request.authorize.authorize().await {
             return ReferenceInputOutcome::NotTyped { error };
         }
         // A key pressed by a caller that has gone since is not pressed. This is the one gate a
@@ -1747,7 +1790,7 @@ mod tests {
         let clock = ManualClock::at(0);
         let target = target("sess-a");
         let payload = submit_payload("hello");
-        let authorize = || Err(refusal());
+        let authorize = || -> Result<(), ScopeError> { Err(refusal()) };
 
         let request = ReferenceSubmitRequest {
             target: &target,
@@ -1939,6 +1982,47 @@ mod tests {
 
         assert_eq!(outcome.wire_code().as_deref(), Some("UNAUTHORIZED"), "{outcome:?}");
         assert!(writer.writes().is_empty(), "a revoke before the first byte must type nothing");
+    }
+
+    #[tokio::test]
+    async fn async_authorizer_runs_before_write_and_before_enter() {
+        let queue = ReferenceInputQueue::new();
+        let writer = RecordingWriter::new();
+        let clock = ManualClock::at(0);
+        let target = target("sess-a");
+        let payload = submit_payload("hello");
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let authorize = AsyncReferenceAuthorizer(move || {
+            let calls_ref = Arc::clone(&calls_ref);
+            async move {
+                tokio::task::yield_now().await;
+                if calls_ref.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(())
+                } else {
+                    Err(refusal())
+                }
+            }
+        });
+
+        let request = ReferenceSubmitRequest {
+            target: &target,
+            request_id: "r-async-revoke",
+            payload: &payload,
+            bracketed_paste: &paste_on,
+            blocked_prompt: None,
+            arrived_at_ms: 0,
+            last_typed_at_ms: None,
+            authorize: &authorize,
+        };
+        let outcome = queue.submit(&request, writer.as_ref(), &clock).await;
+
+        assert!(outcome.is_outcome_unknown());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            writer.writes(),
+            vec![format!("{REFERENCE_PASTE_START}hello{REFERENCE_PASTE_END}").into_bytes()]
+        );
     }
 
     #[tokio::test]

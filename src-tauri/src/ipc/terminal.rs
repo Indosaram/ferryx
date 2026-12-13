@@ -1092,14 +1092,18 @@ pub(crate) fn resolve_paired_spawn_target(
         // to the worktree root itself. cwd_relative must only carry subdirectories
         // relative to the worktree root, NOT relative to repo_root.
         let sub_rel = if let Some(cwd_path) = target_cwd {
-            let cwd_norm = cwd_path.to_string_lossy().replace('\\', "/");
-            let repo_norm = effective_repo_root.to_string_lossy().replace('\\', "/");
+            let cwd_str = cwd_path.to_string_lossy();
+            let cwd_norm = cwd_str.replace('\\', "/");
             // Only the part below the repo root is matched, so a managed dir name further up the
             // repo path itself is never mistaken for this worktree.
-            let rel = if !repo_norm.is_empty() && cwd_norm.starts_with(&repo_norm) {
-                cwd_norm[repo_norm.len()..].trim_start_matches('/')
-            } else {
-                cwd_norm.as_str()
+            let rel_owned = strip_paired_remote_prefix(
+                &cwd_str,
+                &effective_repo_root.to_string_lossy(),
+            );
+            let rel = match &rel_owned {
+                Some(Some(sub)) => sub.as_str(),
+                Some(None) => "",
+                None => cwd_norm.as_str(),
             };
             crate::worktree::naming::managed_worktree_subdir(rel, slug).flatten()
         } else {
@@ -1111,20 +1115,12 @@ pub(crate) fn resolve_paired_spawn_target(
             sub_rel,
         )
     } else if let Some(cwd_path) = target_cwd {
-        let cwd_norm = cwd_path.to_string_lossy().replace('\\', "/");
-        let repo_norm = effective_repo_root.to_string_lossy().replace('\\', "/");
-        if !repo_norm.is_empty() && cwd_norm == repo_norm {
-            (remote_workspace_id.to_string(), None, None)
-        } else if !repo_norm.is_empty() && cwd_norm.starts_with(&repo_norm) {
-            let rel = cwd_norm[repo_norm.len()..].trim_start_matches('/');
-            if !rel.is_empty() && !rel.contains("..") {
-                (remote_workspace_id.to_string(), None, Some(rel.to_string()))
-            } else {
-                (remote_workspace_id.to_string(), None, None)
-            }
-        } else {
-            (remote_workspace_id.to_string(), None, None)
-        }
+        let rel = strip_paired_remote_prefix(
+            &cwd_path.to_string_lossy(),
+            &effective_repo_root.to_string_lossy(),
+        )
+        .flatten();
+        (remote_workspace_id.to_string(), None, rel)
     } else {
         (remote_workspace_id.to_string(), None, None)
     }
@@ -1140,12 +1136,121 @@ pub(crate) fn is_retryable_paired_transport_error(code: &str) -> bool {
     )
 }
 
+/// Returns true when `path` is a Windows remote absolute path: a drive-letter path
+/// (`C:\...` or `C:/...`) or a UNC share path (`\\server\share...` or `//server/share...`).
+pub(crate) fn is_windows_remote_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let is_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\');
+    let is_unc = (path.starts_with("\\\\") && !path.starts_with("\\\\\\"))
+        || (path.starts_with("//") && !path.starts_with("///"));
+    is_drive || is_unc
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PairedRemoteRoot {
+    Unix,
+    Drive(u8),
+    Unc(String, String),
+}
+
+fn parse_paired_remote_path(raw: &str) -> Option<(PairedRemoteRoot, Vec<String>)> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let norm = raw.replace('\\', "/");
+    let bytes = norm.as_bytes();
+    let (root, rest) = if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes[2] == b'/'
+    {
+        (
+            PairedRemoteRoot::Drive(bytes[0].to_ascii_uppercase()),
+            &norm[3..],
+        )
+    } else if (raw.starts_with("\\\\") && !raw.starts_with("\\\\\\"))
+        || (norm.starts_with("//") && !norm.starts_with("///"))
+    {
+        let mut parts = norm[2..].split('/').filter(|s| !s.is_empty());
+        let server = parts.next()?;
+        let share = parts.next()?;
+        if matches!(server, "." | "..") || matches!(share, "." | "..") {
+            return None;
+        }
+        let mut segments = Vec::new();
+        for seg in parts {
+            if seg == ".." {
+                return None;
+            }
+            if seg != "." {
+                segments.push(seg.to_owned());
+            }
+        }
+        return Some((
+            PairedRemoteRoot::Unc(server.to_ascii_lowercase(), share.to_ascii_lowercase()),
+            segments,
+        ));
+    } else if norm.starts_with('/') {
+        (PairedRemoteRoot::Unix, norm.trim_start_matches('/'))
+    } else {
+        return None;
+    };
+
+    let mut segments = Vec::new();
+    for seg in rest.split('/').filter(|s| !s.is_empty()) {
+        if seg == ".." {
+            return None;
+        }
+        if seg != "." {
+            segments.push(seg.to_owned());
+        }
+    }
+    Some((root, segments))
+}
+
+/// Cross-platform paired-host containment and relative-path stripping.
+///
+/// Returns `Some(None)` when `target_cwd` equals `repo_root`, `Some(Some(rel))` with a
+/// `/`-normalized relative path (free of `..` traversal segments) when `target_cwd` is strictly
+/// inside `repo_root`, and `None` when outside `repo_root`, relative, empty, or containing `..`.
+pub(crate) fn strip_paired_remote_prefix(
+    target_cwd: &str,
+    repo_root: &str,
+) -> Option<Option<String>> {
+    let (target_root, target_segments) = parse_paired_remote_path(target_cwd)?;
+    let (repo_root_kind, repo_segments) = parse_paired_remote_path(repo_root)?;
+    if target_root != repo_root_kind || target_segments.len() < repo_segments.len() {
+        return None;
+    }
+    let case_insensitive =
+        is_windows_remote_path(repo_root) || is_windows_remote_path(target_cwd);
+    let matches_prefix = target_segments
+        .iter()
+        .zip(repo_segments.iter())
+        .all(|(t, r)| {
+            if case_insensitive {
+                t.eq_ignore_ascii_case(r)
+            } else {
+                t == r
+            }
+        });
+    if !matches_prefix {
+        return None;
+    }
+    let rel = &target_segments[repo_segments.len()..];
+    if rel.is_empty() {
+        Some(None)
+    } else {
+        Some(Some(rel.join("/")))
+    }
+}
+
 pub(crate) fn is_paired_remote_absolute_path(path: &std::path::Path) -> bool {
     let s = path.to_string_lossy();
-    path.is_absolute()
-        || s.starts_with('/')
-        || s.starts_with("\\\\")
-        || (s.len() >= 3 && s.as_bytes()[1] == b':' && matches!(s.as_bytes()[2], b'/' | b'\\'))
+    path.is_absolute() || s.starts_with('/') || is_windows_remote_path(&s)
 }
 
 /// Whether paired-host `cmd_terminal_spawn` must fetch `Operation::Projects` before
@@ -1166,9 +1271,9 @@ pub(crate) fn paired_spawn_needs_preflight_projects(
     let Some(cwd_path) = target_cwd else {
         return false;
     };
-    if !effective_repo_root.as_os_str().is_empty()
-        && (cwd_path == effective_repo_root || cwd_path.starts_with(effective_repo_root))
-    {
+    let repo_root_str = effective_repo_root.to_string_lossy();
+    let cwd_str = cwd_path.to_string_lossy();
+    if strip_paired_remote_prefix(&cwd_str, &repo_root_str).is_some() {
         return false;
     }
     is_paired_remote_absolute_path(cwd_path)
@@ -4739,31 +4844,10 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
             )
         } else if let Some(cwd_path) = target_cwd {
             let cwd_str = cwd_path.to_string_lossy();
+            let repo_root_str = effective_repo_root.to_string_lossy();
 
-            if !effective_repo_root.as_os_str().is_empty() && cwd_path == effective_repo_root {
-                (remote_workspace_id.clone(), None, None)
-            } else if !effective_repo_root.as_os_str().is_empty()
-                && cwd_path.starts_with(&effective_repo_root)
-            {
-                if let Ok(rel) = cwd_path.strip_prefix(&effective_repo_root) {
-                    if rel.components().all(|c| {
-                        matches!(
-                            c,
-                            std::path::Component::Normal(_) | std::path::Component::CurDir
-                        )
-                    }) && !rel.as_os_str().is_empty()
-                    {
-                        (
-                            remote_workspace_id.clone(),
-                            None,
-                            Some(rel.to_string_lossy().to_string()),
-                        )
-                    } else {
-                        (remote_workspace_id.clone(), None, None)
-                    }
-                } else {
-                    (remote_workspace_id.clone(), None, None)
-                }
+            if let Some(rel) = strip_paired_remote_prefix(&cwd_str, &repo_root_str) {
+                (remote_workspace_id.clone(), None, rel)
             } else if paired_spawn_needs_preflight_projects(
                 &effective_repo_root,
                 target_cwd,
@@ -7304,5 +7388,155 @@ mod tests {
         let wt = req.worktree.expect("worktree preserved");
         assert_eq!(wt.ws_id, "fresh-ws-id");
         assert_eq!(wt.slug, "feat-a");
+    }
+
+    #[test]
+    fn strip_paired_remote_prefix_handles_windows_and_unix_paths_cross_platform() {
+        // Windows backslash root, trailing slash, mixed slashes, and drive-letter case.
+        assert_eq!(
+            strip_paired_remote_prefix(r"C:\Users\sook\ferryx", r"C:\Users\sook\ferryx"),
+            Some(None)
+        );
+        assert_eq!(
+            strip_paired_remote_prefix(r"C:\Users\sook\ferryx\", r"C:\Users\sook\ferryx"),
+            Some(None)
+        );
+        assert_eq!(
+            strip_paired_remote_prefix(r"c:/Users/sook/ferryx/", r"C:\Users\sook\ferryx\"),
+            Some(None)
+        );
+        assert_eq!(
+            strip_paired_remote_prefix(
+                r"C:\Users\sook\ferryx\src-tauri",
+                r"C:\Users\sook\ferryx"
+            ),
+            Some(Some("src-tauri".to_string()))
+        );
+        assert_eq!(
+            strip_paired_remote_prefix(
+                r"c:/Users/sook/ferryx/src-tauri\src/",
+                r"C:\Users\sook\ferryx\"
+            ),
+            Some(Some("src-tauri/src".to_string()))
+        );
+        // Drive root containment.
+        assert_eq!(
+            strip_paired_remote_prefix(r"C:\src-tauri", r"C:\"),
+            Some(Some("src-tauri".to_string()))
+        );
+        assert_eq!(strip_paired_remote_prefix(r"c:/", r"C:\"), Some(None));
+
+        // Non-matching sibling and different drive must never match.
+        assert_eq!(
+            strip_paired_remote_prefix(r"C:\Users\sook\ferryx-other", r"C:\Users\sook\ferryx"),
+            None
+        );
+        assert_eq!(
+            strip_paired_remote_prefix(
+                r"C:\Users\sook\ferryx-other\src-tauri",
+                r"C:\Users\sook\ferryx"
+            ),
+            None
+        );
+        assert_eq!(
+            strip_paired_remote_prefix(
+                r"D:\Users\sook\ferryx\src-tauri",
+                r"C:\Users\sook\ferryx"
+            ),
+            None
+        );
+
+        // Traversal segments are rejected.
+        assert_eq!(
+            strip_paired_remote_prefix(
+                r"C:\Users\sook\ferryx\..\ferryx-other",
+                r"C:\Users\sook\ferryx"
+            ),
+            None
+        );
+        assert_eq!(
+            strip_paired_remote_prefix("/home/indo/ferryx/../other", "/home/indo/ferryx"),
+            None
+        );
+
+        // UNC paths.
+        assert_eq!(
+            strip_paired_remote_prefix(
+                r"\\server\share\ferryx\src-tauri",
+                r"\\SERVER\Share\ferryx"
+            ),
+            Some(Some("src-tauri".to_string()))
+        );
+        assert_eq!(
+            strip_paired_remote_prefix(
+                r"\\server\share\ferryx-other",
+                r"\\server\share\ferryx"
+            ),
+            None
+        );
+
+        // Unix paths stay case-sensitive and enforce segment boundaries.
+        assert_eq!(
+            strip_paired_remote_prefix("/home/indo/ferryx/src-tauri/", "/home/indo/ferryx"),
+            Some(Some("src-tauri".to_string()))
+        );
+        assert_eq!(
+            strip_paired_remote_prefix("/home/indo/ferryx-other", "/home/indo/ferryx"),
+            None
+        );
+        assert_eq!(
+            strip_paired_remote_prefix("/home/indo/Ferryx/src-tauri", "/home/indo/ferryx"),
+            None
+        );
+        assert_eq!(
+            strip_paired_remote_prefix("/src-tauri", "/"),
+            Some(Some("src-tauri".to_string()))
+        );
+        assert_eq!(strip_paired_remote_prefix("/", "/"), Some(None));
+        assert_eq!(
+            strip_paired_remote_prefix("src-tauri", "/home/indo/ferryx"),
+            None
+        );
+    }
+
+    #[test]
+    fn paired_spawn_windows_paths_skip_preflight_inside_repo_and_require_it_for_siblings() {
+        let win_repo = PathBuf::from(r"C:\Users\sook\ferryx");
+        let win_repo_slash = PathBuf::from(r"C:\Users\sook\ferryx\");
+        let win_subdir = PathBuf::from(r"C:\Users\sook\ferryx\src-tauri");
+        let win_mixed = PathBuf::from(r"c:/Users/sook/ferryx/src-tauri/src/");
+        let win_sibling = PathBuf::from(r"C:\Users\sook\ferryx-other");
+        let win_traversal = PathBuf::from(r"C:\Users\sook\ferryx\..\ferryx-other");
+
+        assert!(!paired_spawn_needs_preflight_projects(
+            &win_repo,
+            Some(&win_repo),
+            None
+        ));
+        assert!(!paired_spawn_needs_preflight_projects(
+            &win_repo,
+            Some(&win_repo_slash),
+            None
+        ));
+        assert!(!paired_spawn_needs_preflight_projects(
+            &win_repo,
+            Some(&win_subdir),
+            None
+        ));
+        assert!(!paired_spawn_needs_preflight_projects(
+            &win_repo_slash,
+            Some(&win_mixed),
+            None
+        ));
+        assert!(paired_spawn_needs_preflight_projects(
+            &win_repo,
+            Some(&win_sibling),
+            None
+        ));
+        assert!(paired_spawn_needs_preflight_projects(
+            &win_repo,
+            Some(&win_traversal),
+            None
+        ));
     }
 }

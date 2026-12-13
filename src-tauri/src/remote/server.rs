@@ -8785,40 +8785,47 @@ fn reference_chat_ensure_provider(
 
 /// The reauthorization a mutation re-runs before every write it dispatches.
 ///
-/// A token revoked mid-flight must stop the transaction; this closure is what input.rs asks
-/// before the first byte and again before the Enter.
+/// A token revoked mid-flight must stop the transaction; this authorizer is what input.rs asks
+/// before the first byte and again before the Enter, validating asynchronously so Tokio workers
+/// never block on auth persistence metadata.
 fn reference_chat_authorize(
     state: &Arc<RemoteGatewayState>,
     headers: &HeaderMap,
     target: &reference_types::ReferenceTargetRef,
-) -> Box<dyn Fn() -> Result<(), ScopeError> + Send + Sync> {
+) -> Arc<dyn reference_input::ReferenceAuthorizer> {
     let token = extract_token(headers);
     let auth = Arc::clone(&state.auth_manager);
     let state = Arc::clone(state);
     let target = target.clone();
     // Captured now: the submit and answer transactions run on spawned tasks the scope does not reach.
     let desktop_trusted = DESKTOP_REFERENCE_TRUST.try_with(|_| ()).is_ok();
-    Box::new(move || {
-        if desktop_trusted {
-            return reference_chat_ensure_provider(&state, &target);
+    Arc::new(reference_input::AsyncReferenceAuthorizer(move || {
+        let token = token.clone();
+        let auth = Arc::clone(&auth);
+        let state = Arc::clone(&state);
+        let target = target.clone();
+        async move {
+            if desktop_trusted {
+                return reference_chat_ensure_provider(&state, &target);
+            }
+            let token = token.ok_or_else(|| {
+                reference_chat_scope(ScopeErrorCode::Unauthorized, "the caller's token is gone")
+            })?;
+            let device = auth.validate_token_async(&token).await.map_err(|_| {
+                reference_chat_scope(
+                    ScopeErrorCode::Unauthorized,
+                    "the caller's device is no longer authorized",
+                )
+            })?;
+            if device.permission != DevicePermission::Control {
+                return Err(reference_chat_scope(
+                    ScopeErrorCode::Forbidden,
+                    "the caller's device may no longer control this machine",
+                ));
+            }
+            reference_chat_ensure_provider(&state, &target)
         }
-        let token = token.clone().ok_or_else(|| {
-            reference_chat_scope(ScopeErrorCode::Unauthorized, "the caller's token is gone")
-        })?;
-        let device = auth.validate_token(&token).map_err(|_| {
-            reference_chat_scope(
-                ScopeErrorCode::Unauthorized,
-                "the caller's device is no longer authorized",
-            )
-        })?;
-        if device.permission != DevicePermission::Control {
-            return Err(reference_chat_scope(
-                ScopeErrorCode::Forbidden,
-                "the caller's device may no longer control this machine",
-            ));
-        }
-        reference_chat_ensure_provider(&state, &target)
-    })
+    }))
 }
 
 /// This host's transcript root, as the history reader resolves stores against.
@@ -10187,7 +10194,7 @@ pub(crate) async fn reference_chat_submit_with_clock(
             blocked_prompt: None,
             arrived_at_ms,
             last_typed_at_ms: None,
-            authorize: &*authorize,
+            authorize: authorize.as_ref(),
         };
         let registry_id = body.registry_id.as_deref();
         let probe = || reference_chat_blocked_prompt(&state, &target, registry_id);
@@ -10251,7 +10258,7 @@ async fn reference_chat_stop(
         target: &target,
         request_id: &body.request_id,
         payload: &body.params,
-        authorize: &*authorize,
+        authorize: authorize.as_ref(),
         alive: &alive,
     };
     let writer = reference_input::ReferenceSessionWriter::new(
@@ -11127,7 +11134,10 @@ async fn reference_chat_control(
     let runtime = reference_chat_runtime();
     let composer = &runtime.composer;
     let queue = &runtime.input;
-    let check = move || authorize().map_err(|error| error.message);
+    let check = reference_control::AsyncControlAuthorizer(move || {
+        let authorize = Arc::clone(&authorize);
+        async move { authorize.authorize().await.map_err(|error| error.message) }
+    });
     let outcome = composer
         .apply(reference_control::ControlApply {
             target: &target,
