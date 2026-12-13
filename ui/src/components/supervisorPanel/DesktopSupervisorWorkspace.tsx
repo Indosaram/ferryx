@@ -661,8 +661,11 @@ export function DesktopSupervisorWorkspace({
                             {SUPERVISOR_COPY.openTerminal}
                           </Button>
                           <OverflowMenu
-                          label={`Actions for ${row.title}`}
-                          trigger={<Ellipsis aria-hidden className="size-4" />
+                            label={`Actions for ${row.title}`}
+                            trigger={<Ellipsis aria-hidden className="size-4" />}
+                            triggerClassName="min-h-7 min-w-7 rounded-md px-1.5"
+                            items={triageItemsFor(row.sessionRef)}
+                          />
                         </div>
                       </article>
                     ))}
