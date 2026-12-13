@@ -25,6 +25,7 @@ use crate::account::{connect_imap_with_retry_pooled, resolve_account_auth_pooled
 use crate::error::{MailFfiError, Result};
 use ferryx_mail_core::db::SqlitePool;
 use ferryx_mail_core::error::AppError;
+use ferryx_mail_core::imap_client::ImapClient;
 use ferryx_mail_core::services::offline_queue::{self, MutationFailure, PendingMutation};
 
 /// How many intents one flush delivers per account.
@@ -69,12 +70,126 @@ pub(super) fn deliver(
         .ok_or_else(|| MailFfiError::Internal("batch delivery produced no outcome".into()))
 }
 
-fn bulk_set_flag_for(mutation_type: &str) -> Option<&'static str> {
-    match mutation_type {
-        "mark_read" => Some("\\Seen"),
-        "star" => Some("\\Flagged"),
+#[derive(Clone, PartialEq, Eq)]
+enum BulkOp {
+    SetFlag(&'static str),
+    RemoveFlag(&'static str),
+    Move(String),
+    Delete,
+}
+
+fn bulk_op_for(mutation: &PendingMutation) -> Option<BulkOp> {
+    match mutation.mutation_type.as_str() {
+        "mark_read" => Some(BulkOp::SetFlag("\\Seen")),
+        "mark_unread" => Some(BulkOp::RemoveFlag("\\Seen")),
+        "star" => Some(BulkOp::SetFlag("\\Flagged")),
+        "unstar" => Some(BulkOp::RemoveFlag("\\Flagged")),
+        "move" => mutation.target_folder.clone().map(BulkOp::Move),
+        "delete" | "permanent_delete" => Some(BulkOp::Delete),
         _ => None,
     }
+}
+
+fn effective_uid(
+    item: &PreparedMutation<'_>,
+    folder: &str,
+    adopted_uids: &HashMap<(String, String), u32>,
+) -> Option<u32> {
+    item.stored_uid.or_else(|| {
+        item.message_id
+            .as_deref()
+            .and_then(|mid| adopted_uids.get(&(folder.to_string(), mid.to_string())).copied())
+    })
+}
+
+fn execute_single_item(
+    client: &mut ImapClient,
+    folder: &str,
+    item: &PreparedMutation<'_>,
+    uid: u32,
+    exec_results: &mut Vec<(usize, std::result::Result<Option<AdoptedUid>, Failure>)>,
+    pending_move_adoptions: &mut BTreeMap<String, Vec<(usize, String)>>,
+) -> std::result::Result<(), MailFfiError> {
+    let imap_result = match item.mutation.mutation_type.as_str() {
+        "mark_read" => client.set_flags(folder, uid, "\\Seen"),
+        "mark_unread" => client.remove_flags(folder, uid, "\\Seen"),
+        "star" => client.set_flags(folder, uid, "\\Flagged"),
+        "unstar" => client.remove_flags(folder, uid, "\\Flagged"),
+        "delete" | "permanent_delete" => client.delete_email(folder, uid),
+        "move" => match item.mutation.target_folder.as_deref() {
+            Some(target) => match client.move_email(folder, uid, target) {
+                Ok(()) => {
+                    let slot = exec_results.len();
+                    if let Some(message_id) = item.message_id.clone() {
+                        pending_move_adoptions
+                            .entry(target.to_string())
+                            .or_default()
+                            .push((slot, message_id));
+                    }
+                    exec_results.push((item.index, Ok(None)));
+                    return Ok(());
+                }
+                Err(err) => Err(err),
+            },
+            None => {
+                exec_results.push((
+                    item.index,
+                    Err(Failure::Permanent("move has no target mailbox".into())),
+                ));
+                return Ok(());
+            }
+        },
+        _ => {
+            exec_results.push((
+                item.index,
+                Err(Failure::Permanent("unsupported mail mutation".into())),
+            ));
+            return Ok(());
+        }
+    };
+
+    match imap_result {
+        Ok(()) => {
+            exec_results.push((item.index, Ok(None)));
+            Ok(())
+        }
+        Err(err) => {
+            if client.is_connection_broken() {
+                Err(err.into())
+            } else {
+                exec_results.push((item.index, Err(classify(err))));
+                Ok(())
+            }
+        }
+    }
+}
+
+fn flush_target_adoptions(
+    client: &mut ImapClient,
+    target: &str,
+    lookups: Vec<(usize, String)>,
+    exec_results: &mut [(usize, std::result::Result<Option<AdoptedUid>, Failure>)],
+    adopted_uids: &mut HashMap<(String, String), u32>,
+) -> std::result::Result<(), MailFfiError> {
+    for (slot, message_id) in lookups {
+        match client.find_uid_by_message_id(target, &message_id) {
+            Ok(Some(moved)) => {
+                adopted_uids.insert((target.to_string(), message_id.clone()), moved);
+                if let Ok(adopted) = &mut exec_results[slot].1 {
+                    *adopted = Some((target.to_string(), message_id, moved));
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                if client.is_connection_broken() {
+                    return Err(err.into());
+                }
+                // The move already happened; failing to learn the new UID
+                // only delays adoption until the next sync.
+            }
+        }
+    }
+    Ok(())
 }
 
 fn settle_failure(
@@ -132,10 +247,13 @@ struct PreparedMutation<'a> {
 
 type AdoptedUid = (String, String, u32);
 
-/// Delivers a batch of intents grouped by account and folder: opens ONE IMAP
-/// session per account, validates UIDVALIDITY once per `(folder, epoch)`,
-/// coalesces contiguous bulk-capable flag mutations (`mark_read`, `star`) into
-/// chunked UID STORE commands, batches post-move UID adoption by target folder,
+/// Delivers a batch of intents grouped by account and contiguous FIFO folder
+/// runs: opens ONE IMAP session per account, validates UIDVALIDITY once per
+/// `(folder, epoch)`, coalesces contiguous bulk-capable mutations (`mark_read`,
+/// `mark_unread`, `star`, `unstar`, `move`, `delete`/`permanent_delete`) into
+/// chunked UID commands with item-by-item fallback on server refusals, flushes
+/// post-move UID adoption before any later run targeting the destination folder,
+/// aborts immediately on transport drops without counting unattempted items,
 /// logs out once, and settles acknowledgements in one SQLite transaction per
 /// account. Returns one [`Outcome`] per input mutation in input order.
 pub(super) fn deliver_batch(
@@ -159,7 +277,7 @@ pub(super) fn deliver_batch(
     for (account_id, account_indices) in by_account {
         // 1. Fast-fail local validation before acquiring any IMAP session.
         let mut candidates: Vec<PreparedMutation<'_>> = Vec::with_capacity(account_indices.len());
-        for idx in account_indices {
+        for &idx in &account_indices {
             let mutation = &mutations[idx];
             let payload = payload(mutation);
             let message_id = payload
@@ -250,7 +368,9 @@ pub(super) fn deliver_batch(
             }
         };
 
-        let mut by_folder: BTreeMap<String, Vec<PreparedMutation<'_>>> = BTreeMap::new();
+        // Group into contiguous same-folder runs preserving input FIFO causal order
+        // (e.g. a move INBOX -> Archive stays ahead of follow-up mutations in Archive).
+        let mut folder_runs: Vec<(String, Vec<PreparedMutation<'_>>)> = Vec::new();
         for c in candidates {
             match local_epochs.get(&c.folder).copied().flatten() {
                 None => {
@@ -272,11 +392,18 @@ pub(super) fn deliver_batch(
                     )?);
                 }
                 Some(_) => {
-                    by_folder.entry(c.folder.clone()).or_default().push(c);
+                    if let Some((last_folder, last_items)) = folder_runs.last_mut() {
+                        if last_folder == &c.folder {
+                            last_items.push(c);
+                            continue;
+                        }
+                    }
+                    let folder = c.folder.clone();
+                    folder_runs.push((folder, vec![c]));
                 }
             }
         }
-        if by_folder.is_empty() {
+        if folder_runs.is_empty() {
             continue;
         }
 
@@ -286,7 +413,7 @@ pub(super) fn deliver_batch(
             Err(error) => {
                 let message = error.to_string();
                 let mut first = Some(error);
-                for items in by_folder.into_values() {
+                for (_, items) in folder_runs {
                     for item in items {
                         let err = first
                             .take()
@@ -302,7 +429,7 @@ pub(super) fn deliver_batch(
             Err(error) => {
                 let message = error.to_string();
                 let mut first = Some(error);
-                for items in by_folder.into_values() {
+                for (_, items) in folder_runs {
                     for item in items {
                         let err = first
                             .take()
@@ -314,22 +441,26 @@ pub(super) fn deliver_batch(
             }
         };
 
-        // 4. Execute each folder's mutations over the single authenticated session.
+        // 4. Execute each contiguous folder run in FIFO order over the single authenticated session.
+        enum EpochCheck {
+            Ok,
+            EpochChanged(String),
+            Counted(String),
+        }
+        let mut epoch_checks: HashMap<(String, u32), EpochCheck> = HashMap::new();
+        let mut pending_move_adoptions: BTreeMap<String, Vec<(usize, String)>> = BTreeMap::new();
+        let mut adopted_uids: HashMap<(String, String), u32> = HashMap::new();
         let mut exec_results: Vec<(usize, std::result::Result<Option<AdoptedUid>, Failure>)> =
             Vec::new();
-        for (folder, items) in by_folder {
-            enum EpochCheck {
-                Ok,
-                EpochChanged(String),
-                Counted(String),
-            }
-            let mut epoch_checks: HashMap<u32, EpochCheck> = HashMap::new();
-            let mut pending_move_adoptions: Vec<(usize, String, String)> = Vec::new();
+        let mut transport_drop: Option<MailFfiError> = None;
+
+        'account_runs: for (folder, items) in folder_runs {
             let mut pos = 0;
 
             while pos < items.len() {
                 let item = &items[pos];
-                match epoch_checks.get(&item.epoch) {
+                let epoch_key = (folder.clone(), item.epoch);
+                match epoch_checks.get(&epoch_key) {
                     Some(EpochCheck::Ok) => {}
                     Some(EpochCheck::EpochChanged(msg)) => {
                         exec_results.push((item.index, Err(Failure::EpochChanged(msg.clone()))));
@@ -346,18 +477,22 @@ pub(super) fn deliver_batch(
                     }
                     None => match client.validate_uid_validity(&folder, item.epoch) {
                         Ok(()) => {
-                            epoch_checks.insert(item.epoch, EpochCheck::Ok);
+                            epoch_checks.insert(epoch_key, EpochCheck::Ok);
                         }
                         Err(AppError::Validation(msg)) => {
                             epoch_checks
-                                .insert(item.epoch, EpochCheck::EpochChanged(msg.clone()));
+                                .insert(epoch_key, EpochCheck::EpochChanged(msg.clone()));
                             exec_results.push((item.index, Err(Failure::EpochChanged(msg))));
                             pos += 1;
                             continue;
                         }
                         Err(other) => {
+                            if client.is_connection_broken() {
+                                transport_drop = Some(other.into());
+                                break 'account_runs;
+                            }
                             let msg = other.to_string();
-                            epoch_checks.insert(item.epoch, EpochCheck::Counted(msg));
+                            epoch_checks.insert(epoch_key, EpochCheck::Counted(msg));
                             exec_results.push((item.index, Err(Failure::Counted(other.into()))));
                             pos += 1;
                             continue;
@@ -365,57 +500,109 @@ pub(super) fn deliver_batch(
                     },
                 }
 
-                // Coalesce contiguous runs of bulk-capable flag mutations with known UIDs.
-                if item.stored_uid.is_some() {
-                    if let Some(flag) = bulk_set_flag_for(&item.mutation.mutation_type) {
-                        let mut end = pos + 1;
-                        while end < items.len()
-                            && end - pos < BULK_UID_CHUNK
-                            && items[end].epoch == item.epoch
-                            && items[end].stored_uid.is_some()
-                            && items[end].mutation.mutation_type == item.mutation.mutation_type
-                        {
-                            end += 1;
-                        }
-                        if end - pos > 1 {
-                            let uid_set = items[pos..end]
-                                .iter()
-                                .filter_map(|it| it.stored_uid)
-                                .map(|uid| uid.to_string())
-                                .collect::<Vec<_>>()
-                                .join(",");
-                            match client.set_flags_bulk(&folder, &uid_set, flag) {
-                                Ok(()) => {
-                                    for it in &items[pos..end] {
-                                        exec_results.push((it.index, Ok(None)));
-                                    }
-                                }
-                                Err(AppError::Validation(msg)) => {
-                                    for it in &items[pos..end] {
-                                        exec_results
-                                            .push((it.index, Err(Failure::Permanent(msg.clone()))));
-                                    }
-                                }
-                                Err(other) => {
-                                    let msg = other.to_string();
-                                    let mut first = Some(other);
-                                    for it in &items[pos..end] {
-                                        let err = first
-                                            .take()
-                                            .map(MailFfiError::from)
-                                            .unwrap_or_else(|| MailFfiError::Internal(msg.clone()));
-                                        exec_results
-                                            .push((it.index, Err(Failure::Counted(err))));
-                                    }
-                                }
-                            }
-                            pos = end;
-                            continue;
-                        }
+                // Flush any pending post-move adoptions targeting this folder before executing
+                // follow-up mutations here so placeholder UIDs resolve immediately.
+                if let Some(lookups) = pending_move_adoptions.remove(&folder) {
+                    if let Err(drop_err) = flush_target_adoptions(
+                        &mut client,
+                        &folder,
+                        lookups,
+                        &mut exec_results,
+                        &mut adopted_uids,
+                    ) {
+                        transport_drop = Some(drop_err);
+                        break 'account_runs;
                     }
                 }
 
-                let uid = match item.stored_uid {
+                // Coalesce contiguous runs of bulk-capable mutations with resolved UIDs.
+                let first_uid = effective_uid(item, &folder, &adopted_uids);
+                if let (Some(_), Some(op)) = (first_uid, bulk_op_for(item.mutation)) {
+                    let mut end = pos + 1;
+                    while end < items.len()
+                        && end - pos < BULK_UID_CHUNK
+                        && items[end].epoch == item.epoch
+                        && effective_uid(&items[end], &folder, &adopted_uids).is_some()
+                        && bulk_op_for(items[end].mutation).as_ref() == Some(&op)
+                    {
+                        end += 1;
+                    }
+                    if end - pos > 1 {
+                        let mut uids = Vec::with_capacity(end - pos);
+                        for it in &items[pos..end] {
+                            if let Some(uid) = effective_uid(it, &folder, &adopted_uids) {
+                                if !uids.contains(&uid) {
+                                    uids.push(uid);
+                                }
+                            }
+                        }
+                        let bulk_res = match &op {
+                            BulkOp::SetFlag(flag) => {
+                                let uid_set = uids
+                                    .iter()
+                                    .map(u32::to_string)
+                                    .collect::<Vec<_>>()
+                                    .join(",");
+                                client.set_flags_bulk(&folder, &uid_set, flag)
+                            }
+                            BulkOp::RemoveFlag(flag) => {
+                                client.remove_flags_bulk(&folder, &uids, flag)
+                            }
+                            BulkOp::Move(target) => client.move_emails_bulk(&folder, &uids, target),
+                            BulkOp::Delete => client.delete_emails_bulk(&folder, &uids),
+                        };
+                        match bulk_res {
+                            Ok(()) => {
+                                for it in &items[pos..end] {
+                                    if let BulkOp::Move(ref target) = op {
+                                        if let Some(message_id) = it.message_id.clone() {
+                                            let slot = exec_results.len();
+                                            pending_move_adoptions
+                                                .entry(target.clone())
+                                                .or_default()
+                                                .push((slot, message_id));
+                                        }
+                                    }
+                                    exec_results.push((it.index, Ok(None)));
+                                }
+                            }
+                            Err(AppError::Validation(msg)) => {
+                                for it in &items[pos..end] {
+                                    exec_results
+                                        .push((it.index, Err(Failure::Permanent(msg.clone()))));
+                                }
+                            }
+                            Err(other) => {
+                                if client.is_connection_broken() {
+                                    transport_drop = Some(other.into());
+                                    break 'account_runs;
+                                }
+                                // Server refused the multi-UID command (NO/BAD) while keeping
+                                // the connection alive: fall back item-by-item so one bad UID
+                                // does not fail healthy sibling UIDs.
+                                for it in &items[pos..end] {
+                                    let uid = effective_uid(it, &folder, &adopted_uids)
+                                        .expect("coalesced bulk item must have resolved UID");
+                                    if let Err(drop_err) = execute_single_item(
+                                        &mut client,
+                                        &folder,
+                                        it,
+                                        uid,
+                                        &mut exec_results,
+                                        &mut pending_move_adoptions,
+                                    ) {
+                                        transport_drop = Some(drop_err);
+                                        break 'account_runs;
+                                    }
+                                }
+                            }
+                        }
+                        pos = end;
+                        continue;
+                    }
+                }
+
+                let uid = match first_uid {
                     Some(uid) => uid,
                     None => {
                         let message_id = item.message_id.as_deref().unwrap_or_default();
@@ -432,6 +619,10 @@ pub(super) fn deliver_batch(
                                 continue;
                             }
                             Err(err) => {
+                                if client.is_connection_broken() {
+                                    transport_drop = Some(err.into());
+                                    break 'account_runs;
+                                }
                                 exec_results.push((item.index, Err(classify(err))));
                                 pos += 1;
                                 continue;
@@ -440,66 +631,35 @@ pub(super) fn deliver_batch(
                     }
                 };
 
-                let step_result = match item.mutation.mutation_type.as_str() {
-                    "mark_read" => client
-                        .set_flags(&folder, uid, "\\Seen")
-                        .map(|()| None)
-                        .map_err(classify),
-                    "mark_unread" => client
-                        .remove_flags(&folder, uid, "\\Seen")
-                        .map(|()| None)
-                        .map_err(classify),
-                    "star" => client
-                        .set_flags(&folder, uid, "\\Flagged")
-                        .map(|()| None)
-                        .map_err(classify),
-                    "unstar" => client
-                        .remove_flags(&folder, uid, "\\Flagged")
-                        .map(|()| None)
-                        .map_err(classify),
-                    "delete" => client
-                        .delete_email(&folder, uid)
-                        .map(|()| None)
-                        .map_err(classify),
-                    "move" => match item.mutation.target_folder.clone() {
-                        Some(target) => {
-                            match client.move_email(&folder, uid, &target).map_err(classify) {
-                                Ok(()) => {
-                                    if let Some(message_id) = item.message_id.clone() {
-                                        let slot = exec_results.len();
-                                        pending_move_adoptions.push((slot, target, message_id));
-                                    }
-                                    Ok(None)
-                                }
-                                Err(failure) => Err(failure),
-                            }
-                        }
-                        None => Err(Failure::Permanent("move has no target mailbox".into())),
-                    },
-                    _ => Err(Failure::Permanent("unsupported mail mutation".into())),
-                };
-                exec_results.push((item.index, step_result));
+                if let Err(drop_err) = execute_single_item(
+                    &mut client,
+                    &folder,
+                    item,
+                    uid,
+                    &mut exec_results,
+                    &mut pending_move_adoptions,
+                ) {
+                    transport_drop = Some(drop_err);
+                    break 'account_runs;
+                }
                 pos += 1;
             }
+        }
 
-            // Adopt moved UIDs grouped by target mailbox so each target is selected once
-            // instead of ping-ponging SELECT source <-> SELECT target per moved message.
-            if !pending_move_adoptions.is_empty() {
-                let mut by_target: BTreeMap<String, Vec<(usize, String)>> = BTreeMap::new();
-                for (slot, target, message_id) in pending_move_adoptions {
-                    by_target.entry(target).or_default().push((slot, message_id));
-                }
-                for (target, lookups) in by_target {
-                    for (slot, message_id) in lookups {
-                        // The move already happened; failing to learn the new UID
-                        // only delays adoption until the next sync.
-                        if let Ok(Some(moved)) = client.find_uid_by_message_id(&target, &message_id)
-                        {
-                            if let Ok(adopted) = &mut exec_results[slot].1 {
-                                *adopted = Some((target.clone(), message_id, moved));
-                            }
-                        }
-                    }
+        // Adopt any remaining moved UIDs grouped by target mailbox so each target is
+        // selected once instead of ping-ponging SELECT source <-> SELECT target.
+        if transport_drop.is_none() && !client.is_connection_broken() {
+            for (target, lookups) in pending_move_adoptions {
+                if flush_target_adoptions(
+                    &mut client,
+                    &target,
+                    lookups,
+                    &mut exec_results,
+                    &mut adopted_uids,
+                )
+                .is_err()
+                {
+                    break;
                 }
             }
         }
@@ -532,6 +692,21 @@ pub(super) fn deliver_batch(
 
         for (idx, failure) in failed_items {
             outcomes[idx] = Some(settle_failure(pool, &mutations[idx], failure)?);
+        }
+
+        // Any item that triggered or followed a mid-batch transport drop remains
+        // queued and uncounted so connectivity loss never increments attempts.
+        if let Some(error) = transport_drop {
+            let message = error.to_string();
+            let mut first = Some(error);
+            for &idx in &account_indices {
+                if outcomes[idx].is_none() {
+                    let err = first
+                        .take()
+                        .unwrap_or_else(|| MailFfiError::Internal(message.clone()));
+                    outcomes[idx] = Some(Outcome::Unreachable(err));
+                }
+            }
         }
     }
 

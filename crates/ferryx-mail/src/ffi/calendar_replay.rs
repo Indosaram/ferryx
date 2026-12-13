@@ -1,6 +1,7 @@
 //! Serialized, bounded delivery of durable calendar mutation intents.
 use crate::error::{MailFfiError, Result};
 use crate::state::AppCtx;
+use ferryx_mail_core::db::SqlitePool;
 use ferryx_mail_core::error::AppError;
 use ferryx_mail_core::services::offline_queue::PendingMutation;
 use rusqlite::{params, OptionalExtension};
@@ -69,40 +70,73 @@ pub(super) fn is_retryable(error: &MailFfiError) -> bool {
 
 /// Whether the queued RSVP intent `id` still allows automatic replay. Unreadable state counts
 /// as not replayable; it only decides whether a failure is reported.
-fn replayable(ctx: &AppCtx, id: &str) -> bool {
-    let Ok(db) = ctx.pool.get() else { return false };
-    let payload = db
-        .query_row("SELECT payload_json FROM pending_mutations WHERE id=?1", [id], |r| r.get::<_, Option<String>>(0))
-        .optional();
-    match payload {
-        Ok(Some(payload)) => serde_json::from_str::<serde_json::Value>(payload.as_deref().unwrap_or(""))
+async fn replayable_async(pool: SqlitePool, id: String) -> bool {
+    tokio::task::spawn_blocking(move || {
+        let Ok(db) = pool.get() else { return false };
+        let payload = db
+            .query_row(
+                "SELECT payload_json FROM pending_mutations WHERE id=?1",
+                [&id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional();
+        match payload {
+            Ok(Some(payload)) => serde_json::from_str::<serde_json::Value>(
+                payload.as_deref().unwrap_or(""),
+            )
             .is_ok_and(|payload| check_state(&payload).is_ok()),
-        _ => false,
-    }
+            _ => false,
+        }
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// Reports one RSVP reply transition to the UI with the event's title.
-fn notify_rsvp(ctx: &AppCtx, account: &str, event_id: &str, state: &str, error: Option<&str>) {
-    let summary = ctx
-        .pool
-        .get()
-        .ok()
-        .and_then(|db| {
-            db.query_row("SELECT summary FROM calendar_events WHERE id=?1", [event_id], |r| r.get::<_, Option<String>>(0))
+async fn notify_rsvp_async(
+    pool: SqlitePool,
+    account: &str,
+    event_id: &str,
+    state: &str,
+    error: Option<&str>,
+) {
+    let lookup_id = event_id.to_owned();
+    let summary = tokio::task::spawn_blocking(move || {
+        pool.get()
+            .ok()
+            .and_then(|db| {
+                db.query_row(
+                    "SELECT summary FROM calendar_events WHERE id=?1",
+                    [&lookup_id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
                 .ok()
                 .flatten()
-        })
-        .unwrap_or_default();
+            })
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
     crate::ffi::emit_rsvp_reply_event(account, state, event_id, &summary, error);
 }
 
 pub(crate) async fn flush(ctx: &AppCtx, account: &str) -> Result<usize> {
     let _guard = lock(ctx, account).await?;
     let rows = {
-        let db = ctx.pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
-        let mut stmt = db.prepare(&format!("SELECT {COLUMNS} FROM pending_mutations WHERE account_id=?1 AND mutation_type LIKE 'calendar_%' ORDER BY created_at, id LIMIT 50"))?;
-        let rows = stmt.query_map([account], map_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
-        rows
+        let pool = ctx.pool.clone();
+        let account_owned = account.to_owned();
+        tokio::task::spawn_blocking(move || -> Result<Vec<PendingMutation>> {
+            let db = pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
+            let mut stmt = db.prepare(&format!(
+                "SELECT {COLUMNS} FROM pending_mutations WHERE account_id=?1 AND mutation_type LIKE 'calendar_%' ORDER BY created_at, id LIMIT 50"
+            ))?;
+            let rows = stmt
+                .query_map([&account_owned], map_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+        .map_err(|e| MailFfiError::Internal(format!("calendar replay list task: {e}")))??
     };
     let mut delivered = 0;
     let mut errors = Vec::new();
@@ -111,19 +145,33 @@ pub(crate) async fn flush(ctx: &AppCtx, account: &str) -> Result<usize> {
             .then(|| row.calendar_event_id.clone().unwrap_or_default());
         // A reply awaiting reconciliation fails here on every flush; only the attempt that
         // turns automatic replay off is reported.
-        let was_replayable = rsvp_event.is_some() && replayable(ctx, &row.id);
+        let was_replayable = if rsvp_event.is_some() {
+            replayable_async(ctx.pool.clone(), row.id.clone()).await
+        } else {
+            false
+        };
         match replay_locked(ctx, &row).await {
             Ok(true) => {
                 delivered += 1;
                 if let Some(event_id) = &rsvp_event {
-                    notify_rsvp(ctx, account, event_id, "drained", None);
+                    notify_rsvp_async(ctx.pool.clone(), account, event_id, "drained", None).await;
                 }
             }
-            Ok(false) => {},
+            Ok(false) => {}
             Err(error) => {
                 if let Some(event_id) = &rsvp_event {
-                    if was_replayable && !is_retryable(&error) && !replayable(ctx, &row.id) {
-                        notify_rsvp(ctx, account, event_id, "failed", Some(&error.to_string()));
+                    if was_replayable
+                        && !is_retryable(&error)
+                        && !replayable_async(ctx.pool.clone(), row.id.clone()).await
+                    {
+                        notify_rsvp_async(
+                            ctx.pool.clone(),
+                            account,
+                            event_id,
+                            "failed",
+                            Some(&error.to_string()),
+                        )
+                        .await;
                     }
                 }
                 errors.push(format!("{} ({}): {}", row.id, row.mutation_type, error));
@@ -158,9 +206,21 @@ pub(super) async fn replay_locked(ctx: &AppCtx, snapshot: &PendingMutation) -> R
     // Never deliver from a stale caller snapshot: another sender may have acked
     // or marked uncertainty while this caller was waiting for the account lock.
     let mutation = {
-        let db = ctx.pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
-        db.query_row(&format!("SELECT {COLUMNS} FROM pending_mutations WHERE id=?1 AND account_id=?2"),
-            params![snapshot.id, snapshot.account_id], map_row).optional()?
+        let pool = ctx.pool.clone();
+        let id = snapshot.id.clone();
+        let account_id = snapshot.account_id.clone();
+        tokio::task::spawn_blocking(move || -> Result<Option<PendingMutation>> {
+            let db = pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
+            Ok(db
+                .query_row(
+                    &format!("SELECT {COLUMNS} FROM pending_mutations WHERE id=?1 AND account_id=?2"),
+                    params![id, account_id],
+                    map_row,
+                )
+                .optional()?)
+        })
+        .await
+        .map_err(|e| MailFfiError::Internal(format!("calendar replay load task: {e}")))??
     };
     let Some(mutation) = mutation else { return Ok(false); };
     if mutation.mutation_type == "calendar_rsvp_reply" {
@@ -170,17 +230,76 @@ pub(super) async fn replay_locked(ctx: &AppCtx, snapshot: &PendingMutation) -> R
     let result = super::deliver_calendar_mutation(ctx, &mutation).await;
     match result {
         Ok(()) => {
-            let db = ctx.pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
-            db.execute("DELETE FROM pending_mutations WHERE id=?1 AND account_id=?2", params![mutation.id, mutation.account_id])?;
+            let pool = ctx.pool.clone();
+            let id = mutation.id.clone();
+            let account_id = mutation.account_id.clone();
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                let db = pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
+                db.execute(
+                    "DELETE FROM pending_mutations WHERE id=?1 AND account_id=?2",
+                    params![id, account_id],
+                )?;
+                Ok(())
+            })
+            .await
+            .map_err(|e| MailFfiError::Internal(format!("calendar replay ack task: {e}")))??;
             Ok(true)
         }
         Err(error) => {
             if is_retryable(&error) {
-                let db = ctx.pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                db.execute("UPDATE pending_mutations SET payload_json=?1 WHERE id=?2 AND account_id=?3",
-                    params![mutation.payload_json, mutation.id, mutation.account_id])?;
+                let pool = ctx.pool.clone();
+                let payload_json = mutation.payload_json.clone();
+                let id = mutation.id.clone();
+                let account_id = mutation.account_id.clone();
+                tokio::task::spawn_blocking(move || -> Result<()> {
+                    let db = pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
+                    db.execute(
+                        "UPDATE pending_mutations SET payload_json=?1 WHERE id=?2 AND account_id=?3",
+                        params![payload_json, id, account_id],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .map_err(|e| {
+                    MailFfiError::Internal(format!("calendar replay retry update task: {e}"))
+                })??;
             }
             Err(error)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flush_and_replay_locked_offload_sqlite_via_spawn_blocking() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("current_thread runtime");
+        let ctx = crate::test_support::ctx(crate::test_support::pool_with_seeded_data());
+        rt.block_on(async {
+            let delivered = flush(&ctx, "acc1").await.expect("empty flush succeeds");
+            assert_eq!(delivered, 0);
+
+            let missing = PendingMutation {
+                id: "missing-id".to_string(),
+                account_id: "acc1".to_string(),
+                email_uid: None,
+                folder_path: None,
+                mutation_type: "calendar_rsvp_reply".to_string(),
+                target_folder: None,
+                created_at: "2026-01-01 00:00:00".to_string(),
+                calendar_event_id: Some("evt-missing".to_string()),
+                payload_json: Some("{}".to_string()),
+            };
+            let _guard = lock(&ctx, "acc1").await.expect("account lock");
+            let replayed = replay_locked(&ctx, &missing)
+                .await
+                .expect("missing snapshot returns false");
+            assert!(!replayed);
+        });
     }
 }
