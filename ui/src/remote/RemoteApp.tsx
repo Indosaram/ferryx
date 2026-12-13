@@ -2614,9 +2614,11 @@ export const RemoteHostConnection: React.FC<{
         ) return;
         // The pick confirmation persists its resolved default as this worktree's preferred
         // entry, and the follow-up refresh derives candidateSid from that preference ahead
-        // of the model's own request. Persist the validated desktop active now, and mirror
-        // the same context into modelRef for readers that run before the next render.
+        // of the model's own request. Persist the validated desktop active now, invalidate any
+        // in-flight background refresh so it cannot overwrite this desktop focus with stale
+        // session state, and mirror the same context into modelRef for readers before render.
         setAccountPreferredSessionId(relayUrl, machineId, chosenWorkspace, chosenWorktree, activeSessionId);
+        workspaceRefreshVersionRef.current += 1;
         modelRef.current = {
           ...modelRef.current,
           context: {
