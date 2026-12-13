@@ -796,7 +796,10 @@ mod tests {
         for table in ["session_summaries", "summary_spend_ledger", "account_routing_state", "account_routing_events"] {
             sqlx::query(&format!("DROP TABLE {table}")).execute(&pool).await.unwrap();
         }
-        sqlx::query("DELETE FROM _sqlx_migrations WHERE version >= 75")
+        // A database migrated by a build without 0075/0076 already ran every later migration
+        // (0077+ ship on both lines): only these two are missing, and sqlx applies them out of
+        // order without re-running the later ones.
+        sqlx::query("DELETE FROM _sqlx_migrations WHERE version IN (75, 76)")
             .execute(&pool).await.unwrap();
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version IN (75,76)")
