@@ -214,10 +214,30 @@ export function resetLastUnifiedSupervisorForTest() {
   lastUnified = null;
 }
 
+/**
+ * Whether a snapshot change needs to advance the rendered clock `now`: either an action is
+ * currently active, the previous snapshot had an active window to clear, or the rendered clock is
+ * stale enough that an already-expired action still looks active under `renderedNow`.
+ */
+export function shouldRefreshSupervisorClock(
+  current: SupervisorSnapshot,
+  renderedNow: number,
+  currentNow: number,
+  hadActiveExpiry: boolean,
+): boolean {
+  const hasActiveExpiry = nextSupervisionExpiry(current, currentNow) !== null;
+  const staleClockShowsActive =
+    nextSupervisionExpiry(current, renderedNow) !== null ||
+    (renderedNow < currentNow && nextSupervisionExpiry(current, renderedNow - 1) !== null);
+  return hasActiveExpiry || hadActiveExpiry || staleClockShowsActive;
+}
+
 /** The live snapshot, the last unified view seen, and a clock that ticks only when a derived state expires. */
 export function useSupervisor(): { snapshot: SupervisorSnapshot; now: number; lastUnified: UnifiedSupervisorView | null } {
   const current = useSyncExternalStore(subscribe, () => snapshot, () => snapshot);
   const [now, setNow] = useState(() => Date.now());
+  const nowRef = useRef(now);
+  nowRef.current = now;
   const hadActiveExpiryRef = useRef(false);
   useEffect(() => {
     void startSupervisorFeed();
@@ -225,7 +245,9 @@ export function useSupervisor(): { snapshot: SupervisorSnapshot; now: number; la
   useEffect(() => {
     const currentNow = Date.now();
     const hasActiveExpiry = nextSupervisionExpiry(current, currentNow) !== null;
-    if (hasActiveExpiry || hadActiveExpiryRef.current) setNow(currentNow);
+    if (shouldRefreshSupervisorClock(current, nowRef.current, currentNow, hadActiveExpiryRef.current)) {
+      setNow(currentNow);
+    }
     hadActiveExpiryRef.current = hasActiveExpiry;
   }, [current]);
   useEffect(() => {

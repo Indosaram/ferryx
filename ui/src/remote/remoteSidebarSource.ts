@@ -196,9 +196,21 @@ function sshProjectsOf(state: unknown, known: ReadonlySet<string>): RegisteredPr
 }
 
 async function inventoryModel(fetchLike: SidebarFetch): Promise<SidebarModel> {
-  let catalog = await requireOk(fetchLike, "/api/v1/workspace/projects");
-  if (catalog.desktopLocalSnapshotExists === true) {
-    catalog = await requireOk(fetchLike, "/api/v1/workspace/projects?scope=desktopLocal");
+  const auto = await request(fetchLike, "/api/v1/workspace/projects?scope=auto");
+  let catalog: UnknownRecord;
+  if (ok(auto)) {
+    const data = objectOf(auto.data);
+    if (!data) throw new SidebarRequestError("HTTP_ERROR", `Sidebar inventory request failed (${auto.status})`);
+    catalog = data;
+  } else if (auto.status === 401 || auto.status === 403) {
+    throw new SidebarRequestError("HTTP_ERROR", `Sidebar inventory request failed (${auto.status})`);
+  } else {
+    // Older daemons reject `scope=auto` with 400 INVALID_REQUEST; fall back to the legacy
+    // two-step flow (unscoped catalog, then `?scope=desktopLocal` when advertised).
+    catalog = await requireOk(fetchLike, "/api/v1/workspace/projects");
+    if (catalog.desktopLocalSnapshotExists === true) {
+      catalog = await requireOk(fetchLike, "/api/v1/workspace/projects?scope=desktopLocal");
+    }
   }
   const parsed = (Array.isArray(catalog.projects) ? catalog.projects : []).flatMap((raw) => projectOf(raw) ?? []);
   const listingFailures: Record<string, string> = {};

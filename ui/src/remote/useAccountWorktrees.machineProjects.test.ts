@@ -209,6 +209,7 @@ describe("useAccountWorktrees machine projects discovery", () => {
     const json = (value: unknown): TunnelResponse => ({ status: 200, headers: {}, body: new TextEncoder().encode(JSON.stringify(value)) });
     const fetchLike = vi.fn(async (path: string) => {
       if (fail) throw new Error("disconnected");
+      if (path === "/api/v1/workspace/projects?scope=auto") return { status: 400, headers: {}, body: new Uint8Array() };
       if (path === "/api/v1/workspace/projects") return json({ desktopLocalSnapshotExists: true,
         projects: [{ workspaceId: "legacy", availability: "ready" }] });
       if (path === "/api/v1/workspace/projects?scope=desktopLocal") return json({ desktopLocalSnapshotExists: true,
@@ -252,7 +253,7 @@ describe("useAccountWorktrees machine projects discovery", () => {
     let fourStarted: () => void = () => undefined;
     const started = new Promise<void>((resolve) => { fourStarted = resolve; });
     const fetchLike = vi.fn(async (path: string) => {
-      if (path === "/api/v1/workspace/projects") {
+      if (path === "/api/v1/workspace/projects?scope=auto" || path === "/api/v1/workspace/projects") {
         return json({ projects: ids.map((workspaceId) => ({ workspaceId, availability: "ready" })) });
       }
       if (path === "/api/v1/sessions") {
@@ -413,6 +414,8 @@ describe("useAccountWorktrees machine projects discovery", () => {
     const machine = sshMachine("ssh-desktop");
     mockPairing(machine);
     const fetchLike = vi.fn(async (path: string) => {
+      if (path === "/api/v1/workspace/projects?scope=auto") return sshJson({ desktopLocalSnapshotExists: true,
+        projects: [{ workspaceId: "member", availability: "ready" }] });
       if (path === "/api/v1/workspace/projects") return sshJson({ desktopLocalSnapshotExists: true, projects: [] });
       if (path === "/api/v1/workspace/projects?scope=desktopLocal") return sshJson({ desktopLocalSnapshotExists: true,
         projects: [{ workspaceId: "member", availability: "ready" }] });
@@ -448,6 +451,8 @@ describe("useAccountWorktrees machine projects discovery", () => {
     const machine = sshMachine("ssh-state-fail");
     mockPairing(machine);
     const fetchLike = vi.fn(async (path: string) => {
+      if (path === "/api/v1/workspace/projects?scope=auto") return sshJson({ desktopLocalSnapshotExists: true,
+        projects: [{ workspaceId: "member", availability: "ready" }] });
       if (path === "/api/v1/workspace/projects") return sshJson({ desktopLocalSnapshotExists: true, projects: [] });
       if (path === "/api/v1/workspace/projects?scope=desktopLocal") return sshJson({ desktopLocalSnapshotExists: true,
         projects: [{ workspaceId: "member", availability: "ready" }] });

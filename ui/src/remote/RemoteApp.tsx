@@ -161,6 +161,7 @@ import {
   servesAccountApi,
 } from "./PairingPage";
 import {
+  fetchWorkspaceProjects,
   useAccountWorktrees,
   type AccountWorktreeOption,
   type AcquireConnectionOutcome,
@@ -2721,25 +2722,23 @@ export const RemoteHostConnection: React.FC<{
       if (activeTunnelConnection) {
         // In machine account mode, load state strictly from machine projects, worktrees and sessions.
         // Never query or overwrite with legacy desktop mirror /api/v1/workspace/state.
-        const [projRes, sessRes] = await Promise.all([
-          activeTunnelConnection.transport.fetchLike("/api/v1/workspace/projects", {
-            headers: { Authorization: `Bearer ${token}` },
-          }),
+        const authHeaders = { Authorization: `Bearer ${token}` };
+        const [projOutcome, sessRes] = await Promise.all([
+          fetchWorkspaceProjects(activeTunnelConnection.transport, authHeaders),
           activeTunnelConnection.transport.fetchLike("/api/v1/sessions", {
-            headers: { Authorization: `Bearer ${token}` },
+            headers: authHeaders,
           }),
         ]);
+        const { response: projRes, autoScoped } = projOutcome;
 
         if (projRes.status < 200 || projRes.status >= 300 || sessRes.status < 200 || sessRes.status >= 300) {
           return null;
         }
 
-        let projsData = projRes.status >= 200 && projRes.status < 300
-          ? JSON.parse(new TextDecoder().decode(projRes.body))
-          : null;
-        if (projsData?.desktopLocalSnapshotExists === true) {
+        let projsData = JSON.parse(new TextDecoder().decode(projRes.body));
+        if (!autoScoped && projsData?.desktopLocalSnapshotExists === true) {
           const scoped = await activeTunnelConnection.transport.fetchLike("/api/v1/workspace/projects?scope=desktopLocal", {
-            headers: { Authorization: `Bearer ${token}` },
+            headers: authHeaders,
           });
           if (scoped.status < 200 || scoped.status >= 300) return null;
           projsData = JSON.parse(new TextDecoder().decode(scoped.body));
@@ -4070,7 +4069,7 @@ export const RemoteHostConnection: React.FC<{
       if (alive && !force) {
         alive = await Promise.race([
           current.transport
-            .fetchLike("/api/v1/workspace/projects", { headers: { Authorization: `Bearer ${current.deviceToken}` } })
+            .fetchLike("/api/v1/health", { headers: { Authorization: `Bearer ${current.deviceToken}` } })
             .then(() => true, () => false),
           new Promise<boolean>((resolve) => setTimeout(() => resolve(false), TUNNEL_PROBE_TIMEOUT_MS)),
         ]);

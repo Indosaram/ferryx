@@ -1,10 +1,24 @@
-import { describe, expect, it } from "vitest";
+import { act, cleanup, renderHook } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { focusedTerminalOf, sameFocusedTerminalPayload } from "../App";
 import { applyLaneOrder } from "../components/sidebar/sidebarModel";
+import type { TunnelResponse } from "../remote/attachTunnel";
+import { loadRemoteSidebar } from "../remote/remoteSidebarSource";
+import type { SupervisorHttpResponse } from "../remote/remoteSupervisor";
+import { fetchWorkspaceProjects } from "../remote/useAccountWorktrees";
 import { createLayoutState } from "../state/layout";
 import type { WorkspaceActivityViews, WorkspaceState } from "../state/workspaceStore";
 import { getSessionStatusSnapshot } from "./sessionStatusStore";
+import {
+  actingSessionIds,
+  EMPTY_SNAPSHOT,
+  setSupervisorSnapshotForTest,
+  shouldRefreshSupervisorClock,
+  SUPERVISOR_ACTING_MS,
+  useSupervisor,
+  type SupervisorSnapshot,
+} from "./supervisor";
 import type { FocusedTerminalPayload } from "./tauri";
 import type { Worktree } from "./types";
 import { laneLifecycleKey } from "./sidebarPersistence";
@@ -122,5 +136,162 @@ describe("focusedTerminalOf", () => {
     const cached = focusedTerminalOf({ ...views }, "project", state);
     expect(initial).not.toBeNull();
     expect(cached).toBe(initial);
+  });
+});
+
+function supervisorSnapshotWithAction(atMs: number): SupervisorSnapshot {
+  return {
+    hub: { available: true, running: true },
+    lanes: [{
+      key: "lane-1", title: "Lane", status: "working", sessionId: "s1",
+      cwd: "/repo/main", goal: null, paused: false, lastActivityAt: "",
+    }],
+    watched: [],
+    actions: [{
+      deviceId: "owner", op: "send", sessionId: "s1", requestId: "r1",
+      code: "OK", atMs, text: "run tests",
+    }],
+  };
+}
+
+describe("shouldRefreshSupervisorClock and useSupervisor", () => {
+  afterEach(() => {
+    cleanup();
+    setSupervisorSnapshotForTest(EMPTY_SNAPSHOT);
+    vi.useRealTimers();
+  });
+
+  it("refreshes a stale clock when a snapshot arrives with an already-expired recent action", () => {
+    const expiredActionSnapshot = supervisorSnapshotWithAction(1_045_000);
+    // Mounted at 1_000_000; action at 1_045_000 expired at 1_053_000 (before currentNow 1_060_000),
+    // but would still look active under the stale rendered clock 1_000_000.
+    expect(shouldRefreshSupervisorClock(expiredActionSnapshot, 1_000_000, 1_060_000, false)).toBe(true);
+    // Exact expiry boundary under renderedNow (now - atMs === SUPERVISOR_ACTING_MS) also looks active.
+    expect(
+      shouldRefreshSupervisorClock(expiredActionSnapshot, 1_045_000 + SUPERVISOR_ACTING_MS, 1_060_000, false),
+    ).toBe(true);
+    // Once renderedNow has caught up to 1_060_000, subsequent idle snapshots skip redundant clock ticks.
+    expect(shouldRefreshSupervisorClock(expiredActionSnapshot, 1_060_000, 1_070_000, false)).toBe(false);
+  });
+
+  it("advances useSupervisor now once for a late expired action and skips redundant ticks after", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_000_000);
+    setSupervisorSnapshotForTest(EMPTY_SNAPSHOT);
+
+    const { result } = renderHook(() => useSupervisor());
+    expect(result.current.now).toBe(1_000_000);
+
+    vi.setSystemTime(1_060_000);
+    act(() => {
+      setSupervisorSnapshotForTest(supervisorSnapshotWithAction(1_045_000));
+    });
+    expect(result.current.now).toBe(1_060_000);
+    expect(actingSessionIds(result.current.snapshot, result.current.now).size).toBe(0);
+
+    vi.setSystemTime(1_070_000);
+    act(() => {
+      setSupervisorSnapshotForTest(supervisorSnapshotWithAction(1_045_000));
+    });
+    expect(result.current.now).toBe(1_060_000);
+  });
+});
+
+function tunnelJson(status: number, value: unknown): TunnelResponse {
+  return { status, headers: {}, body: new TextEncoder().encode(JSON.stringify(value)) };
+}
+
+function sidebarJson(status: number, value: unknown): SupervisorHttpResponse {
+  return { status, body: new TextEncoder().encode(JSON.stringify(value)) };
+}
+
+describe("workspace projects auto-scope fetch", () => {
+  it("uses /api/v1/workspace/projects?scope=auto in one round trip when supported", async () => {
+    const fetchLike = vi.fn(async (path: string) => {
+      if (path === "/api/v1/workspace/projects?scope=auto") {
+        return tunnelJson(200, {
+          desktopLocalSnapshotExists: true,
+          projects: [{ workspaceId: "ws-1", availability: "ready" }],
+        });
+      }
+      throw new Error(`Unexpected request ${path}`);
+    });
+    const outcome = await fetchWorkspaceProjects({ fetchLike }, { Authorization: "Bearer tok" });
+    expect(outcome.autoScoped).toBe(true);
+    expect(outcome.response.status).toBe(200);
+    expect(fetchLike).toHaveBeenCalledTimes(1);
+    expect(fetchLike).toHaveBeenCalledWith("/api/v1/workspace/projects?scope=auto", {
+      headers: { Authorization: "Bearer tok" },
+    });
+  });
+
+  it("falls back to /api/v1/workspace/projects when an older daemon rejects scope=auto with 400", async () => {
+    const fetchLike = vi.fn(async (path: string) => {
+      if (path === "/api/v1/workspace/projects?scope=auto") {
+        return tunnelJson(400, { error: { code: "INVALID_REQUEST" } });
+      }
+      if (path === "/api/v1/workspace/projects") {
+        return tunnelJson(200, {
+          desktopLocalSnapshotExists: true,
+          projects: [{ workspaceId: "legacy", availability: "ready" }],
+        });
+      }
+      throw new Error(`Unexpected request ${path}`);
+    });
+    const outcome = await fetchWorkspaceProjects({ fetchLike }, { Authorization: "Bearer tok" });
+    expect(outcome.autoScoped).toBe(false);
+    expect(outcome.response.status).toBe(200);
+    expect(fetchLike.mock.calls.map(([path]) => path)).toEqual([
+      "/api/v1/workspace/projects?scope=auto",
+      "/api/v1/workspace/projects",
+    ]);
+  });
+
+  it("does not fall back when scope=auto fails authentication with 401", async () => {
+    const fetchLike = vi.fn(async () => tunnelJson(401, { code: "UNAUTHORIZED" }));
+    const outcome = await fetchWorkspaceProjects({ fetchLike }, { Authorization: "Bearer expired" });
+    expect(outcome.autoScoped).toBe(false);
+    expect(outcome.response.status).toBe(401);
+    expect(fetchLike).toHaveBeenCalledTimes(1);
+  });
+
+  it("loadRemoteSidebar uses single scope=auto catalog fetch when supported and falls back on 400", async () => {
+    const autoFetch = vi.fn(async (path: string) => {
+      if (path === "/api/v1/workspace/sidebar") return sidebarJson(404, { code: "NOT_FOUND" });
+      if (path === "/api/v1/workspace/projects?scope=auto") {
+        return sidebarJson(200, {
+          desktopLocalSnapshotExists: true,
+          projects: [{ workspaceId: "ws-1", repoRoot: "/code/ws-1", availability: "ready" }],
+        });
+      }
+      if (path === "/api/v1/workspace/worktrees?workspaceId=ws-1") {
+        return sidebarJson(200, { worktrees: [{ workspaceId: "ws-1", identity: null, path: "/code/ws-1", head: "a", branch: "refs/heads/main", bare: false, detached: false, locked: null, prunable: null, managed: false }] });
+      }
+      if (path === "/api/v1/workspace/state") return sidebarJson(200, { projects: [] });
+      throw new Error(`Unexpected request ${path}`);
+    });
+    const autoResult = await loadRemoteSidebar(autoFetch);
+    expect(autoResult.kind).toBe("ok");
+    expect(autoFetch.mock.calls.map(([path]) => path)).not.toContain("/api/v1/workspace/projects?scope=desktopLocal");
+
+    const legacyFetch = vi.fn(async (path: string) => {
+      if (path === "/api/v1/workspace/sidebar") return sidebarJson(404, { code: "NOT_FOUND" });
+      if (path === "/api/v1/workspace/projects?scope=auto") return sidebarJson(400, { error: { code: "INVALID_REQUEST" } });
+      if (path === "/api/v1/workspace/projects") return sidebarJson(200, { desktopLocalSnapshotExists: true, projects: [] });
+      if (path === "/api/v1/workspace/projects?scope=desktopLocal") {
+        return sidebarJson(200, {
+          desktopLocalSnapshotExists: true,
+          projects: [{ workspaceId: "ws-1", repoRoot: "/code/ws-1", availability: "ready" }],
+        });
+      }
+      if (path === "/api/v1/workspace/worktrees?workspaceId=ws-1") {
+        return sidebarJson(200, { worktrees: [{ workspaceId: "ws-1", identity: null, path: "/code/ws-1", head: "a", branch: "refs/heads/main", bare: false, detached: false, locked: null, prunable: null, managed: false }] });
+      }
+      if (path === "/api/v1/workspace/state") return sidebarJson(200, { projects: [] });
+      throw new Error(`Unexpected request ${path}`);
+    });
+    const legacyResult = await loadRemoteSidebar(legacyFetch);
+    expect(legacyResult.kind).toBe("ok");
+    expect(legacyFetch.mock.calls.map(([path]) => path)).toContain("/api/v1/workspace/projects?scope=desktopLocal");
   });
 });
