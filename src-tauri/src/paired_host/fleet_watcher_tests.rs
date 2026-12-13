@@ -883,3 +883,39 @@ async fn a_read_answer_older_than_an_applied_frame_is_dropped() {
     assert_eq!(row.completed_at_ms, Some(60_000));
     assert!(row.pending_prompt.is_none());
 }
+
+/// The daemon's watcher reads its hosts from the paired-host service on every refresh, so a
+/// host another process pairs (`ferryx-cli cloud`) is followed without a restart, and a fenced
+/// inventory comes back as soon as the file is valid again.
+#[tokio::test]
+async fn the_daemon_transport_follows_hosts_another_process_writes() {
+    use crate::paired_host::inventory::{GrantScope, Inventory, Pairing};
+    let root = tempfile::tempdir().expect("temp dir");
+    let file = root.path().join("paired-hosts.v1.json");
+    let transport = DaemonTransport {
+        service: PairedHostService::open(root.path().to_path_buf()),
+        client: MachineClient::new(),
+    };
+    let followed = |hosts: Option<Vec<WatchedHost>>| -> Vec<String> {
+        hosts.expect("the inventory is readable").into_iter().map(|host| host.host_id).collect()
+    };
+    assert_eq!(followed(transport.hosts().await), Vec::<String>::new());
+
+    let host = Inventory::open(root.path())
+        .unwrap()
+        .pair(&Pairing {
+            relay_origin: "https://relay.example".into(),
+            machine_id: "cloud-box".into(),
+            display_label: "Cloud box".into(),
+            grant_scope: GrantScope::Machine,
+            device_token: "fixture-token-cloud-box".into(),
+        })
+        .unwrap();
+    assert_eq!(followed(transport.hosts().await), vec![host.host_id.clone()]);
+
+    let valid = std::fs::read(&file).unwrap();
+    std::fs::write(&file, b"{not json").unwrap();
+    assert_eq!(followed(transport.hosts().await), Vec::<String>::new(), "a fenced inventory grants no host");
+    std::fs::write(&file, &valid).unwrap();
+    assert_eq!(followed(transport.hosts().await), vec![host.host_id]);
+}

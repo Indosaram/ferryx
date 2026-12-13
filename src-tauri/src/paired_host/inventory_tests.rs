@@ -754,3 +754,144 @@ fn a_publication_from_a_stale_generation_is_refused() {
     );
     root.close().unwrap();
 }
+
+/// Runs `work` with this thread's log events captured as text.
+fn with_logs<T>(work: impl FnOnce() -> T) -> (T, String) {
+    #[derive(Clone, Default)]
+    struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let sink = Sink::default();
+    let writer = sink.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let value = tracing::subscriber::with_default(subscriber, work);
+    let text = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+    (value, text)
+}
+fn count_level(logs: &str, level: &str) -> usize {
+    logs.lines().filter(|line| line.contains(level)).count()
+}
+
+/// `ferryx-cli cloud` rewrites the file from its own process. The daemon adopts that write
+/// instead of fencing itself for the rest of its life.
+#[test]
+fn a_valid_external_write_is_adopted_without_a_fence() {
+    let root = fixture();
+    let mut store = Inventory::open(root.path()).unwrap();
+    let a = store.pair(&pairing("a")).unwrap();
+    let b = store.pair(&pairing("b")).unwrap();
+    let kept = store.capture(&a.host_id, a.generation).unwrap();
+    let dropped = store.capture(&b.host_id, b.generation).unwrap();
+    store.take_external_change();
+
+    let mut other = Inventory::open(root.path()).unwrap();
+    other.forget(&b.host_id, b.generation).unwrap();
+    let c = other.pair(&pairing("c")).unwrap();
+
+    let (adopted, logs) = with_logs(|| store.sync_with_disk());
+    assert_eq!(adopted, Ok(true));
+    assert_eq!(count_level(&logs, "INFO"), 1, "the adoption is logged: {logs}");
+    assert_eq!(count_level(&logs, "WARN"), 0, "a valid write is not a fence: {logs}");
+    assert!(store.generation_snapshot().is_ok(), "an adopted change leaves no fence");
+    assert_eq!(store.list(), other.list());
+    assert_eq!(kept.token().unwrap(), pairing("a").device_token, "an untouched host keeps its lease");
+    assert!(dropped.token().is_err(), "a host forgotten elsewhere loses its lease");
+    let change = store.take_external_change();
+    assert_eq!(change.superseded, vec![(b.host_id.clone(), b.generation)]);
+    assert!(change.refreshed);
+
+    // The next write builds on the adopted file, not on the stale copy.
+    store.forget(&c.host_id, c.generation).unwrap();
+    assert_eq!(Inventory::open(root.path()).unwrap().list(), store.list());
+    assert_eq!(store.list().len(), 1);
+    root.close().unwrap();
+}
+
+#[test]
+fn an_invalid_external_write_fences_until_a_valid_write_lifts_it() {
+    let root = fixture();
+    let mut store = Inventory::open(root.path()).unwrap();
+    let a = store.pair(&pairing("a")).unwrap();
+    let valid = fs::read(path(root.path())).unwrap();
+    let lease = store.capture(&a.host_id, a.generation).unwrap();
+    store.take_external_change();
+
+    fs::write(path(root.path()), b"{private-malformed-token").unwrap();
+    let (fenced, logs) = with_logs(|| store.sync_with_disk());
+    assert_eq!(fenced, Err(InventoryError::Unavailable));
+    assert_eq!(count_level(&logs, "WARN"), 1, "the fence is logged: {logs}");
+    assert!(!logs.contains("private-malformed-token"));
+    assert_eq!(store.generation_snapshot(), Err(InventoryError::Unavailable));
+    assert_eq!(store.list()[0].auth_status, AuthStatus::Unknown);
+    assert!(lease.token().is_err(), "a fence cancels live leases");
+    assert!(store.take_external_change().refreshed, "the fence is announced");
+
+    // Re-checking a still-invalid file stays fenced and announces nothing new.
+    let (still, logs) = with_logs(|| store.sync_with_disk());
+    assert_eq!(still, Err(InventoryError::Unavailable));
+    assert_eq!(logs, "");
+    assert_eq!(store.take_external_change(), ExternalChange::default());
+    assert_eq!(fs::read(path(root.path())).unwrap(), b"{private-malformed-token");
+
+    fs::write(path(root.path()), &valid).unwrap();
+    let (lifted, logs) = with_logs(|| store.sync_with_disk());
+    assert_eq!(lifted, Ok(false));
+    assert_eq!(count_level(&logs, "INFO"), 1, "lifting the fence is logged: {logs}");
+    assert!(store.generation_snapshot().is_ok());
+    assert_eq!(store.list(), vec![a.clone()]);
+    assert!(store.take_external_change().refreshed, "lifting the fence is announced");
+    assert_eq!(
+        store.capture(&a.host_id, a.generation).unwrap().token().unwrap(),
+        pairing("a").device_token
+    );
+    root.close().unwrap();
+}
+
+/// The safety the fence was for: a write built from memory never replaces a file another
+/// process wrote after memory was read.
+#[test]
+fn a_write_never_clobbers_a_file_another_process_wrote() {
+    let root = fixture();
+    let mut store = Inventory::open(root.path()).unwrap();
+    let a = store.pair(&pairing("a")).unwrap();
+    let c = Inventory::open(root.path()).unwrap().pair(&pairing("c")).unwrap();
+    let external = fs::read(path(root.path())).unwrap();
+
+    // Memory knows nothing of c, so writing it would erase c.
+    assert_eq!(
+        store.set_ssh_host_id(&a.host_id, a.generation, Some("ssh-a".into())),
+        Err(InventoryError::AuthorityChanged)
+    );
+    assert_eq!(fs::read(path(root.path())).unwrap(), external);
+    assert!(store.generation_snapshot().is_ok(), "a valid external write is adopted, not fenced");
+
+    // Retried on the adopted state, the edit lands and the other process's host survives.
+    store
+        .set_ssh_host_id(&a.host_id, a.generation, Some("ssh-a".into()))
+        .unwrap();
+    let saved = Inventory::open(root.path()).unwrap().list();
+    assert!(saved.iter().any(|host| host.host_id == c.host_id));
+    assert_eq!(
+        saved
+            .iter()
+            .find(|host| host.host_id == a.host_id)
+            .and_then(|host| host.ssh_host_id.as_deref()),
+        Some("ssh-a")
+    );
+
+    // An invalid external file is never overwritten either.
+    fs::write(path(root.path()), b"newer-authority").unwrap();
+    assert!(store.pair(&pairing("d")).is_err());
+    assert_eq!(fs::read(path(root.path())).unwrap(), b"newer-authority");
+    root.close().unwrap();
+}
