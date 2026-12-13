@@ -126,8 +126,10 @@ export function SupervisorPanelHost({
   const [readError, setReadError] = useState<string | null>(null);
   // A read the holder of a standby refused because it is out of reach; the banner says why.
   const [readFailure, setReadFailure] = useState<HolderFailure | null>(null);
-  // Whether what is in `snapshot` was read in this mount, not the empty fallback of a failed read.
-  const [fromRead, setFromRead] = useState(false);
+  // The lease (role and holder) the panel in `snapshot` was read under; null until a read lands.
+  // A view read under another holder is never shown as the current one's.
+  const [readKey, setReadKey] = useState<string | null>(null);
+  const leaseKeyNowRef = useRef<string | null>(null);
   const nowRef = useRef(now);
   nowRef.current = now;
   const loadRef = useRef(load);
@@ -166,7 +168,7 @@ export function SupervisorPanelHost({
           if (!disposed) {
             setReadError(null);
             setReadFailure(null);
-            setFromRead(true);
+            setReadKey(leaseKeyNowRef.current);
             setHeardAtMs(nowRef.current());
           }
           return initial;
@@ -267,7 +269,7 @@ export function SupervisorPanelHost({
         setSnapshot(next);
         setReadError(null);
         setReadFailure(null);
-        setFromRead(true);
+        setReadKey(leaseKeyNowRef.current);
         setHeardAtMs(nowRef.current());
       },
       (error: unknown) => {
@@ -306,11 +308,12 @@ export function SupervisorPanelHost({
   // A view is the holder's that served it: when the lease moves (or this computer takes it) the
   // previous holder's panel, read time and failure are dropped and the panel is read again.
   const leaseKey = `${hub.hub.role ?? ''}:${holderMachineId ?? ''}`;
+  leaseKeyNowRef.current = leaseKey;
+  const fromRead = readKey === leaseKey;
   const leaseKeyRef = useRef(leaseKey);
   useEffect(() => {
     if (leaseKeyRef.current === leaseKey) return;
     leaseKeyRef.current = leaseKey;
-    setFromRead(false);
     setHeardAtMs(null);
     setReadFailure(null);
     reload();
