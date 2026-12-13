@@ -8131,6 +8131,24 @@ impl DaemonServer {
             }
         });
 
+        tokio::spawn(async {
+            let mut ticks = tokio::time::interval(Duration::from_secs(30));
+            ticks.tick().await;
+            loop {
+                ticks.tick().await;
+                if let Some(line) = crate::daemon::perf_counters::take_summary_line() {
+                    if let Err(error) = crate::ipc::run_blocking(move || {
+                        crate::daemon::logging::append_record(&line);
+                        Ok(())
+                    })
+                    .await
+                    {
+                        tracing::warn!(%error, "Failed to append daemon performance summary");
+                    }
+                }
+            }
+        });
+
         let persisted_remote_config = self.remote_state.config.read().clone();
         if persisted_remote_config.mode != RemoteNetworkMode::Off {
             if let Err(error) = self.handle_remote_configure(persisted_remote_config).await {

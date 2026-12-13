@@ -44,6 +44,7 @@ pub(crate) mod logging;
 pub mod manifest;
 pub mod parent_notice;
 pub(crate) mod owner_admission;
+pub(crate) mod perf_counters;
 pub mod protocol;
 pub mod proxy;
 // Pane-liveness QA barrier producers (handover transfer/rollback, held remote RPC).
