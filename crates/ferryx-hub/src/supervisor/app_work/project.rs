@@ -96,9 +96,11 @@ pub(crate) async fn project_of_hints(
 }
 
 /// Canonical absolute path (including symlink resolution), or `None` for missing/non-canonical paths.
+/// A rooted path counts as absolute on every OS: a session's cwd is a path on its own host, so a
+/// hub on Windows still reads a Unix host's `/home/...` as absolute.
 pub(super) fn canonical_path(path: &str) -> Option<String> {
     let path = std::path::Path::new(path);
-    if !path.is_absolute() {
+    if !path.is_absolute() && !path.has_root() {
         return None;
     }
     Some(

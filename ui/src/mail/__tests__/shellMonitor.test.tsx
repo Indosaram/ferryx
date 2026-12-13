@@ -17,7 +17,7 @@ import {
   outboxArgs,
 } from "../app/mojo_client";
 
-const dispatchNotificationMock = vi.fn(async () => ({ submitted: true }));
+const dispatchNotificationMock = vi.fn(async (_req: unknown) => ({ submitted: true }));
 
 vi.mock("@/lib/tauri", () => ({
   toIpcError: (e: unknown) => ({ code: "INTERNAL", message: String(e), details: {} }),
