@@ -385,6 +385,7 @@ fn valid_socket_target(target: &str) -> bool {
                 })
         })
         || target == super::dag_api::DAG_SOCKET_TARGET
+        || target == super::mail_api::MAIL_EVENTS_SOCKET_TARGET
         || target == super::cloud_socket::SOCKET_FORWARD_TARGET
         || target == super::exec_api::EXEC_SOCKET_TARGET
         || target == super::tcp_forward::TCP_FORWARD_TARGET
@@ -6274,6 +6275,9 @@ async fn get_capabilities(
         && device.permission == DevicePermission::Control
     {
         capability_names.extend(crate::daemon::protocol::TEAM_MACHINE_CAPABILITIES);
+    }
+    if super::mail_api::is_mail_owner(&device) {
+        capability_names.push(crate::daemon::mail_service::MAIL_CAPABILITY);
     }
     let mut document = serde_json::json!({
         "apiVersion": 1,
@@ -12444,7 +12448,7 @@ async fn ensure_web_login_service() -> Option<Arc<super::web_login::WebLoginServ
 }
 
 /// Refuses an end-to-end route with `error`'s code and message on the machine error envelope.
-fn ipc_refusal(error: crate::ipc::IpcError) -> Response {
+pub(super) fn ipc_refusal(error: crate::ipc::IpcError) -> Response {
     use crate::ipc::IpcErrorCode as Code;
     let status = match &error.code {
         Code::InvalidArgument | Code::InvalidRequest | Code::InvalidPath => StatusCode::BAD_REQUEST,
@@ -13310,6 +13314,18 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             get(agent_control_service::http_sessions),
         )
         .route("/api/v1/voice/status", get(voice_api::http_status))
+        .route(
+            "/api/v1/mail/call",
+            post(super::mail_api::http_call).layer(axum::extract::DefaultBodyLimit::max(
+                super::mail_api::MAIL_CALL_BODY_MAX,
+            )),
+        )
+        .route("/api/v1/mail/status", get(super::mail_api::http_status))
+        .route("/api/v1/mail/events", get(super::mail_api::ws_events))
+        .route(
+            "/api/v1/mail/attachments/download",
+            get(super::mail_api::http_download_attachment),
+        )
         .route(
             "/api/v1/voice/transcribe",
             post(voice_api::http_transcribe).layer(axum::extract::DefaultBodyLimit::max(

@@ -3615,6 +3615,10 @@ pub const E2E_ONLY_ROUTES: &[(&str, &[&str])] = &[
     ("GET", &["web-login", "session"]),
     ("POST", &["web-login", "rotate"]),
     ("POST", &["web-login", "logout"]),
+    ("POST", &["mail", "call"]),
+    ("GET", &["mail", "status"]),
+    ("GET", &["mail", "events"]),
+    ("GET", &["mail", "attachments", "download"]),
 ];
 
 /// Plaintext proxy allowlist; routes in [`E2E_ONLY_ROUTES`] must stay excluded.
@@ -6384,7 +6388,7 @@ mod tests {
 
     #[test]
     fn test_e2e_only_routes_denied_on_plaintext_relay() {
-        assert_eq!(E2E_ONLY_ROUTES.len(), 24);
+        assert_eq!(E2E_ONLY_ROUTES.len(), 28);
         test_agent_history_search_denied_on_plaintext_relay();
         for &(method, parts) in E2E_ONLY_ROUTES {
             let method = Method::from_bytes(method.as_bytes()).unwrap();

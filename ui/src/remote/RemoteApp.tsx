@@ -233,6 +233,10 @@ const StructuredChatPane = lazy(() =>
   import("./chat/structured/StructuredChatPane").then((m) => ({ default: m.StructuredChatPane }))
 );
 
+const RemoteMailSurface = lazy(() =>
+  import("./RemoteMailSurface").then((m) => ({ default: m.RemoteMailSurface }))
+);
+
 const REMOTE_STRUCTURED_PROVIDERS = new Set([
   "codex",
   "claude",
@@ -335,6 +339,10 @@ import {
 import { userFacingError } from "./userFacingError";
 import { remoteVoicePort, type VoiceFetch } from "../lib/voiceCallPort";
 import { useVoiceConversation } from "../lib/useVoiceConversation";
+import { createRemoteMailTransport } from "./remoteMailTransport";
+import { getMailTransport, setMailTransport, type MailUnreadSummary } from "../mail/shellTransport";
+
+const REMOTE_MAIL_CAPABILITY = "mailV1";
 
 type SelectionFailureCode =
   | "LIST_FAILED"
@@ -1708,7 +1716,7 @@ export const RemoteApp: React.FC = () => {
   // default because this state is born chat; an explicit terminal choice now survives the
   // remount instead of being discarded with the component that held it. Nothing is persisted and
   // no store is involved - the owner is simply the first component that does not remount.
-  const [viewMode, setViewMode] = useState<"chat" | "terminal" | "browser">("chat");
+  const [viewMode, setViewMode] = useState<"chat" | "terminal" | "browser" | "mail">("chat");
   // Hooks stay above every early return. The /approve route is fixed for the page's lifetime.
   const [approveRoute] = useState(() => isApproveRoute(window.location.pathname));
   // The /pair route is the desktop QR target: a phone exchanges a desktop pairing code there.
@@ -1906,8 +1914,8 @@ export const RemoteHostConnection: React.FC<{
   // the host identity, so anything it owns alone is lost on a host switch. Callers that keep no
   // mode state (the desktop shell, the selection-lifetime harness) leave these out and get the
   // same chat default from the local fallback.
-  viewMode?: "chat" | "terminal" | "browser";
-  onViewModeChange?: (mode: "chat" | "terminal" | "browser") => void;
+  viewMode?: "chat" | "terminal" | "browser" | "mail";
+  onViewModeChange?: (mode: "chat" | "terminal" | "browser" | "mail") => void;
   initialMagicLinkRequested?: boolean;
   onMagicLinkConsumed?: () => void;
   onPairWithCode?: () => void;
@@ -2000,7 +2008,7 @@ export const RemoteHostConnection: React.FC<{
   // landing surface of a phone or a desktop. One owner decides the mode, so no nested drawer
   // can mount the same session twice. When the caller owns that mode, the choice outlives this
   // keyed subtree; the local fallback keeps the same default for callers that do not.
-  const [localViewMode, setLocalViewMode] = useState<"chat" | "terminal" | "browser">("chat");
+  const [localViewMode, setLocalViewMode] = useState<"chat" | "terminal" | "browser" | "mail">("chat");
   const viewMode = controlledViewMode ?? localViewMode;
   const setViewMode = onViewModeChange ?? setLocalViewMode;
   const [chatMessages, setChatMessages] = useState<MobileChatMessageProps[]>([]);
@@ -7004,6 +7012,81 @@ export const RemoteHostConnection: React.FC<{
   const fleetAccountToggle = useMemo(() => phoneAccountToggle(phoneSupervisor.fetchFor), [phoneSupervisor.fetchFor]);
   const fleetHostIds = useMemo(() => fleetHosts.map((host) => host.hostId), [fleetHosts]);
   const fleetAccounts = usePhoneFleetAccounts(phoneSupervisor.fetchFor, fleetHostIds);
+  /* The route this page's traffic takes right now. A browser page served by the computer itself
+     has no route to name; a browser page through the relay is locked there. */
+  const routeViaRelay = Boolean(activeTunnelConnection) || Boolean(activeHost?.relayOrigin) || pageIsRelay;
+  const mailRequiresE2E = routeViaRelay || transportBaseUrl.includes("/host/");
+  const canOpenMail =
+    Boolean(token && transportBaseUrl) &&
+    chatGateway?.capabilities.includes(REMOTE_MAIL_CAPABILITY) === true &&
+    (!mailRequiresE2E || e2eChannelUp);
+  const [mailUnreadCount, setMailUnreadCount] = useState(0);
+
+  useEffect(() => {
+    if (!canOpenMail && viewMode === "mail") {
+      setViewMode("chat");
+    }
+  }, [canOpenMail, setViewMode, viewMode]);
+
+  useEffect(() => {
+    if (!canOpenMail && phoneHome && phoneNav.destination === "mail") {
+      phoneNav.selectTab("supervisor");
+    }
+  }, [canOpenMail, phoneHome, phoneNav.destination, phoneNav.selectTab]);
+
+  useEffect(() => {
+    if (!canOpenMail || !token || !transportBaseUrl) {
+      setMailUnreadCount(0);
+      return;
+    }
+    const previousTransport = getMailTransport();
+    const mailTransport = createRemoteMailTransport({
+      baseUrl: transportBaseUrl,
+      token,
+      requireE2E: mailRequiresE2E,
+    });
+    setMailTransport(mailTransport);
+    let disposed = false;
+
+    const refreshUnread = async () => {
+      try {
+        const res = await mailTransport.call("GetUnreadSummary", []);
+        if (disposed || !res.ok) return;
+        const parsed = JSON.parse(res.resultJson) as Partial<MailUnreadSummary> | null;
+        if (parsed && typeof parsed.total_unread === "number" && Number.isFinite(parsed.total_unread)) {
+          setMailUnreadCount(Math.max(0, parsed.total_unread));
+        }
+      } catch {
+        // Non-fatal: keep last known unread badge count.
+      }
+    };
+
+    void mailTransport.status().then((status) => {
+      if (disposed) return;
+      if (status.configured) {
+        void refreshUnread();
+      } else {
+        setMailUnreadCount(0);
+      }
+    });
+
+    const unsubscribe = mailTransport.subscribe(
+      (event) => {
+        if (disposed) return;
+        if (event.kind === "unreadChanged" || event.kind === "newMail" || event.kind === "accountsChanged") {
+          void refreshUnread();
+        }
+      },
+      { passive: true },
+    );
+
+    return () => {
+      disposed = true;
+      unsubscribe();
+      setMailTransport(previousTransport);
+    };
+  }, [canOpenMail, mailRequiresE2E, token, transportBaseUrl]);
+
   if ((!token && !accountSessionToken) || magicLinkActive) {
     return (
       <AccountLoginPage
@@ -7270,9 +7353,6 @@ export const RemoteHostConnection: React.FC<{
     lan: "LAN",
     tailscale: "Tailscale",
   };
-  /* The route this page's traffic takes right now. A browser page served by the computer itself
-     has no route to name; a browser page through the relay is locked there. */
-  const routeViaRelay = Boolean(activeTunnelConnection) || Boolean(activeHost?.relayOrigin) || pageIsRelay;
   const activeRouteKind: CandidateEndpointType | null = activeTunnelConnection
     ? "relay"
     : transport.type !== "relay"
@@ -7576,6 +7656,17 @@ export const RemoteHostConnection: React.FC<{
           onSelectTab={phoneNav.selectTab}
           worktrees={phoneWorktrees}
           fleet={<PhoneFleetView hosts={fleetHosts} call={fleetInvoke} accounts={fleetAccounts} toggleAccountOnHost={fleetAccountToggle} />}
+          mail={
+            canOpenMail
+              ? renderLazy(
+                  <RemoteMailSurface
+                    host="remote-phone"
+                    visible={phoneNav.destination === "mail"}
+                  />,
+                )
+              : undefined
+          }
+          mailUnreadCount={mailUnreadCount}
           onRefresh={() =>
             // The Worktrees list reads account discovery, so a pull re-probes each computer.
             Promise.allSettled(accountDiscovery.machines.map((machine) => accountDiscovery.retryMachine(machine.machineId)))
@@ -7688,6 +7779,29 @@ export const RemoteHostConnection: React.FC<{
                 Browser
               </button>
             ) : null}
+            {canOpenMail ? (
+              <button
+                type="button"
+                data-testid="remote-view-mode-mail"
+                aria-pressed={viewMode === "mail"}
+                onClick={() => setViewMode("mail")}
+                className={`flex h-5 [@media(pointer:coarse)]:h-11 items-center gap-1 rounded px-1.5 [@media(pointer:coarse)]:px-3 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${
+                  viewMode === "mail"
+                    ? "bg-chat-surface-raised text-chat-foreground"
+                    : "text-chat-foreground-secondary hover:text-chat-foreground"
+                }`}
+              >
+                <span>Mail</span>
+                {mailUnreadCount > 0 ? (
+                  <span
+                    data-testid="remote-view-mode-mail-badge"
+                    className="rounded-full bg-secondary px-1 text-[10px] font-medium tabular-nums leading-tight text-foreground"
+                  >
+                    {mailUnreadCount > 99 ? "99+" : mailUnreadCount}
+                  </span>
+                ) : null}
+              </button>
+            ) : null}
           </div>
         </div>
         )}
@@ -7704,7 +7818,7 @@ export const RemoteHostConnection: React.FC<{
           pickerOpen={selectorOpen}
           onTogglePicker={() => setSelectorOpen((open) => !open)}
           attention={mobileAttention}
-          viewMode={viewMode === "browser" ? "chat" : viewMode}
+          viewMode={viewMode === "browser" || viewMode === "mail" ? "chat" : viewMode}
           onViewModeChange={setViewMode}
           sessionCount={terminalTabs.length >= 1 ? terminalTabs.length : undefined}
           switcherOpen={switcherOpen}
@@ -8134,6 +8248,8 @@ export const RemoteHostConnection: React.FC<{
                 </div>
               )}
             </div>
+          ) : viewMode === "mail" && canOpenMail ? renderLazy(
+            <RemoteMailSurface host={desktopSidebar ? "remote-web" : "remote-phone"} visible />
           ) : effectiveSessionId && token ? renderLazy(
             <RemoteTerminal
               key={`${effectiveSessionId}:${terminalRetry.generation}`}
@@ -8221,6 +8337,8 @@ export const RemoteHostConnection: React.FC<{
         onNewWorktree={createWorktree}
         onOpenMachines={isAccountMode ? undefined : () => setHostDrawerOpen(true)}
         onOpenBrowser={canOpenBrowser ? () => setViewMode("browser") : undefined}
+        onOpenMail={canOpenMail ? () => setViewMode("mail") : undefined}
+        mailUnreadCount={mailUnreadCount}
         onOpenPhoneAlerts={token && phoneAlertsSupported ? () => setPhoneAlertsOpen(true) : undefined}
         onOpenPreview={token ? () => setPreviewOpen(true) : undefined}
         onGitAction={canRunGitActions ? setGitAction : undefined}

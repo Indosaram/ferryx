@@ -9,7 +9,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { runPhoneTransition } from "./phoneTransition";
 
-export type PhoneDestination = "supervisor" | "worktrees" | "fleet";
+export type PhoneDestination = "supervisor" | "worktrees" | "mail" | "fleet";
 
 export type PhoneScreen =
   | { readonly kind: "home"; readonly destination: PhoneDestination }
@@ -21,7 +21,7 @@ export const PHONE_HISTORY_KEY = "ferryxPhone";
 const HOME_DEFAULT: PhoneScreen = { kind: "home", destination: "supervisor" };
 
 function isDestination(value: unknown): value is PhoneDestination {
-  return value === "supervisor" || value === "worktrees" || value === "fleet";
+  return value === "supervisor" || value === "worktrees" || value === "mail" || value === "fleet";
 }
 
 function sameScreen(a: PhoneScreen, b: PhoneScreen): boolean {

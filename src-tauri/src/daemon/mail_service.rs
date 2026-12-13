@@ -70,6 +70,23 @@ fn data_dir() -> Option<PathBuf> {
     crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key))
 }
 
+/// Resolves `path` (an answer of the backend's `DownloadAttachment`) if and only if it is an
+/// existing regular file inside `<data>/mail/AttachmentCache`. Shared by both desktop IPC and
+/// the remote owner gateway so neither ever reads or opens arbitrary host paths.
+pub fn cached_attachment(path: &str) -> Result<PathBuf, IpcError> {
+    let invalid = || IpcError::new(IpcErrorCode::InvalidArgument, "not a fetched mail attachment");
+    let dir = data_dir().ok_or_else(|| IpcError::new(IpcErrorCode::IoError, "no Ferryx data directory"))?;
+    let cache = ferryx_mail::host::attachment_cache_dir(&dir)
+        .canonicalize()
+        .map_err(|_| invalid())?;
+    let file = Path::new(path).canonicalize().map_err(|_| invalid())?;
+    if file.starts_with(&cache) && file.is_file() {
+        Ok(file)
+    } else {
+        Err(invalid())
+    }
+}
+
 /// The store key from the OS keystore, created on first use. Blocking. Callers hold
 /// [`open_gate`], so the create path never runs twice at once.
 fn store_key(keystore: &dyn KeyStore) -> Result<[u8; 32], IpcError> {
