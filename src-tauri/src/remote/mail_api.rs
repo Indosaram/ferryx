@@ -176,18 +176,14 @@ pub(super) async fn ws_events(
     headers: HeaderMap,
     State(state): State<Arc<RemoteGatewayState>>,
 ) -> Result<Response, (StatusCode, String)> {
-    let token = match query.ticket.as_deref() {
-        Some(ticket) => {
-            super::server::consume_socket_ticket(&state, ticket, MAIL_EVENTS_SOCKET_TARGET)
-        }
-        None => super::server::extract_token(&headers),
-    }
-    .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
-    let device = state
-        .auth_manager
-        .validate_token_async(&token)
-        .await
-        .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
+    let device = super::server::machine_socket_device(
+        &state,
+        &headers,
+        query.ticket.as_deref(),
+        None,
+        MAIL_EVENTS_SOCKET_TARGET,
+    )
+    .await?;
     if !is_mail_owner(&device) {
         return Err((
             StatusCode::FORBIDDEN,

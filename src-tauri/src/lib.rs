@@ -1583,8 +1583,16 @@ fn install_macos_terminal_scroll_monitor<R: tauri::Runtime>(
                                         Ok(crate::native_terminal::TerminalWheelOutcome::WritePty(bytes)) => {
                                             let daemon = daemon_client.clone();
                                             let sid = session_id.clone();
+                                            // A remote (SSH/paired) session only accepts input
+                                            // tagged with its observed generation; an untagged
+                                            // write is refused and the wheel report is lost.
+                                            let generation =
+                                                surface_host.session_remote_generation(&session_id);
                                             tauri::async_runtime::spawn(async move {
-                                                if let Err(error) = daemon.write_terminal(&sid, bytes).await {
+                                                if let Err(error) = daemon
+                                                    .write_terminal_at_generation(&sid, generation, bytes)
+                                                    .await
+                                                {
                                                     tracing::warn!(session_id = %sid, %error, "Native wheel input rejected");
                                                 }
                                             });

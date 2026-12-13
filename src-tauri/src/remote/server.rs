@@ -12652,7 +12652,7 @@ async fn ensure_web_login_service() -> Option<Arc<super::web_login::WebLoginServ
 }
 
 /// Refuses an end-to-end route with `error`'s code and message on the machine error envelope.
-fn ipc_refusal(error: crate::ipc::IpcError) -> Response {
+pub(super) fn ipc_refusal(error: crate::ipc::IpcError) -> Response {
     use crate::ipc::IpcErrorCode as Code;
     let status = match &error.code {
         Code::InvalidArgument | Code::InvalidRequest | Code::InvalidPath => StatusCode::BAD_REQUEST,
