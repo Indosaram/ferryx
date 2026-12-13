@@ -246,6 +246,16 @@ describe("workspace projects auto-scope fetch", () => {
       "/api/v1/workspace/projects?scope=auto",
       "/api/v1/workspace/projects",
     ]);
+
+    // Subsequent calls on the same legacy transport skip the unsupported ?scope=auto probe.
+    const second = await fetchWorkspaceProjects({ fetchLike }, { Authorization: "Bearer tok" });
+    expect(second.autoScoped).toBe(false);
+    expect(second.response.status).toBe(200);
+    expect(fetchLike.mock.calls.map(([path]) => path)).toEqual([
+      "/api/v1/workspace/projects?scope=auto",
+      "/api/v1/workspace/projects",
+      "/api/v1/workspace/projects",
+    ]);
   });
 
   it("does not fall back when scope=auto fails authentication with 401", async () => {

@@ -31,18 +31,26 @@ import {
   type SessionActivityObservation,
 } from "./remoteSessionInventory";
 
+const autoScopeUnsupportedFetch = new WeakSet<object>();
+
 /**
  * Requests `/api/v1/workspace/projects?scope=auto` so newer daemons return the desktop-local
  * catalog in one round trip. Older daemons reject unknown `scope` values with 400 (and legacy
- * test mocks return 404), in which case we fall back to the unscoped route so callers can follow
- * up with `?scope=desktopLocal` when advertised.
+ * test mocks return 404), in which case we remember that on the transport's `fetchLike` and fall
+ * back to the unscoped route so callers can follow up with `?scope=desktopLocal` when advertised
+ * without paying a wasted probe RTT on every subsequent workspace refresh.
  */
 export async function fetchWorkspaceProjects(
   transport: Pick<TunnelTransport, "fetchLike">,
   headers: Record<string, string>,
 ): Promise<{ response: TunnelResponse; autoScoped: boolean }> {
+  if (autoScopeUnsupportedFetch.has(transport.fetchLike)) {
+    const fallbackRes = await transport.fetchLike("/api/v1/workspace/projects", { headers });
+    return { response: fallbackRes, autoScoped: false };
+  }
   const autoRes = await transport.fetchLike("/api/v1/workspace/projects?scope=auto", { headers });
   if (autoRes.status === 400 || autoRes.status === 404) {
+    autoScopeUnsupportedFetch.add(transport.fetchLike);
     const fallbackRes = await transport.fetchLike("/api/v1/workspace/projects", { headers });
     return { response: fallbackRes, autoScoped: false };
   }
