@@ -21,6 +21,87 @@ function clockLabel(ms: number): string {
 const BUTTON =
   'inline-flex items-center justify-center rounded-md border border-input bg-secondary px-3 text-sm font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50';
 
+/** The lease buttons (Move here, Adopt, the force confirm) at desktop or touch size. */
+export function leaseButton(touch?: boolean): string {
+  return cn(BUTTON, touch ? 'min-h-11' : 'min-h-8');
+}
+
+/** Move here and Adopt of a standby, with their pending states, the force warning and the last error. */
+export type StandbyLease = {
+  readonly moving: boolean;
+  /** A move the holder refused without force: the data-loss window the second confirm shows. */
+  readonly forceWarning: string | null;
+  readonly adopting: ReadonlySet<string>;
+  readonly error: string | null;
+  readonly move: (force: boolean) => Promise<void>;
+  readonly cancelForce: () => void;
+  readonly adopt: (goalId: string) => Promise<void>;
+};
+
+/** Runs `moveHere` and `adoptArchived` for a standby whose supervisor runs on `holder`. */
+export function useStandbyLease(
+  holder: string,
+  moveHere?: (force: boolean) => Promise<SupervisorMoveResult>,
+  adoptArchived?: (goalIds: readonly string[]) => Promise<LeaseAdoptResult>,
+): StandbyLease {
+  const [moving, setMoving] = useState(false);
+  const [forceWarning, setForceWarning] = useState<string | null>(null);
+  const [adopting, setAdopting] = useState<ReadonlySet<string>>(() => new Set());
+  const [error, setError] = useState<string | null>(null);
+
+  const move = async (force: boolean) => {
+    if (!moveHere || moving) return;
+    setMoving(true);
+    setError(null);
+    const result = await moveHere(force);
+    setMoving(false);
+    if (result.kind === 'force-required') {
+      setForceWarning(forceMoveWarning(result, holder, clockLabel));
+      return;
+    }
+    setForceWarning(null);
+    if (result.kind === 'error') setError(`Could not move the supervisor: ${result.message}`);
+  };
+
+  const adopt = async (goalId: string) => {
+    if (!adoptArchived || adopting.has(goalId)) return;
+    setAdopting((prev) => new Set(prev).add(goalId));
+    setError(null);
+    const result = await adoptArchived([goalId]);
+    setAdopting((prev) => {
+      const copy = new Set(prev);
+      copy.delete(goalId);
+      return copy;
+    });
+    if (result.kind === 'error') setError(`Could not adopt the goal: ${result.message}`);
+  };
+
+  return { moving, forceWarning, adopting, error, move, cancelForce: () => setForceWarning(null), adopt };
+}
+
+/** The second confirm of a forced move, shown while the lease holds a force warning. */
+export function MoveForceConfirm({ lease, touch }: { lease: StandbyLease; touch?: boolean }) {
+  if (lease.forceWarning === null) return null;
+  const button = leaseButton(touch);
+  return (
+    <div
+      data-testid="supervisor-move-force"
+      role="alert"
+      className="flex flex-col gap-2 rounded-md border border-status-warning-border bg-status-warning-container p-2 text-status-warning-on"
+    >
+      <span data-testid="supervisor-move-force-warning">{lease.forceWarning}</span>
+      <div className="flex gap-2">
+        <button type="button" data-testid="supervisor-move-force-confirm" disabled={lease.moving} onClick={() => void lease.move(true)} className={button}>
+          Move anyway
+        </button>
+        <button type="button" data-testid="supervisor-move-force-cancel" disabled={lease.moving} onClick={lease.cancelForce} className={button}>
+          Cancel
+        </button>
+      </div>
+    </div>
+  );
+}
+
 /** Lease warnings of one computer (`here` names it): unreachable hosts, dropped observations, a blocked takeover. */
 export function LeaseNotices({ hub, here, touch }: { hub: SupervisorHubState; here: string; touch?: boolean }) {
   const notices = leaseNotices(hub, here);
@@ -62,40 +143,11 @@ export type StandbyCardProps = {
 
 export function StandbyCard({ hub, here, fallbackHolder, moveHere, adoptArchived, touch, machineId }: StandbyCardProps) {
   const holder = hub.holderLabel || fallbackHolder || hub.holderMachineId || 'another computer';
-  const [moving, setMoving] = useState(false);
-  const [forceWarning, setForceWarning] = useState<string | null>(null);
-  const [adopting, setAdopting] = useState<ReadonlySet<string>>(() => new Set());
-  const [error, setError] = useState<string | null>(null);
-
-  const move = async (force: boolean) => {
-    if (!moveHere || moving) return;
-    setMoving(true);
-    setError(null);
-    const result = await moveHere(force);
-    setMoving(false);
-    if (result.kind === 'force-required') {
-      setForceWarning(forceMoveWarning(result, holder, clockLabel));
-      return;
-    }
-    setForceWarning(null);
-    if (result.kind === 'error') setError(`Could not move the supervisor: ${result.message}`);
-  };
-
-  const adopt = async (goalId: string) => {
-    if (!adoptArchived || adopting.has(goalId)) return;
-    setAdopting((prev) => new Set(prev).add(goalId));
-    setError(null);
-    const result = await adoptArchived([goalId]);
-    setAdopting((prev) => {
-      const copy = new Set(prev);
-      copy.delete(goalId);
-      return copy;
-    });
-    if (result.kind === 'error') setError(`Could not adopt the goal: ${result.message}`);
-  };
+  const lease = useStandbyLease(holder, moveHere, adoptArchived);
+  const { moving, forceWarning, adopting, error, move, adopt } = lease;
 
   const text = touch ? 'text-sm' : 'text-xs';
-  const button = cn(BUTTON, touch ? 'min-h-11' : 'min-h-8');
+  const button = leaseButton(touch);
   const adoptable = hub.adoptable ?? [];
   const unmapped = hub.unmappedHosts ?? [];
   return (
@@ -120,26 +172,11 @@ export function StandbyCard({ hub, here, fallbackHolder, moveHere, adoptArchived
           {moving ? 'Moving…' : 'Move supervisor here'}
         </button>
       ) : null}
-      {forceWarning !== null ? (
-        <div
-          data-testid="supervisor-move-force"
-          role="alert"
-          className="flex flex-col gap-2 rounded-md border border-status-warning-border bg-status-warning-container p-2 text-status-warning-on"
-        >
-          <span data-testid="supervisor-move-force-warning">{forceWarning}</span>
-          <div className="flex gap-2">
-            <button type="button" data-testid="supervisor-move-force-confirm" disabled={moving} onClick={() => void move(true)} className={button}>
-              Move anyway
-            </button>
-            <button type="button" data-testid="supervisor-move-force-cancel" disabled={moving} onClick={() => setForceWarning(null)} className={button}>
-              Cancel
-            </button>
-          </div>
-        </div>
-      ) : null}
+      <MoveForceConfirm lease={lease} touch={touch} />
       {hub.holderPaired === false ? (
         <p data-testid="supervisor-standby-unpaired">
           {here} is not paired to {holder}, so its sessions are not supervised yet.
+          {hub.holderPairingReason ? ` To fix: ${hub.holderPairingReason}.` : null}
         </p>
       ) : null}
       {unmapped.length > 0 ? (

@@ -1,0 +1,202 @@
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { EMPTY_SNAPSHOT, resetLastUnifiedSupervisorForTest, setSupervisorSnapshotForTest } from "../../lib/supervisor";
+import { normalizeSnapshot, type SupervisorHubState } from "../../lib/supervisorModel";
+import type { PanelActions } from "../../lib/supervisorPanel/actions";
+import type { PanelSnapshot, WorkItem } from "../../lib/supervisorPanel/contract";
+import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
+import { holderFailureText } from "./HolderBanner";
+import { SupervisorPanelHost, type SupervisorPanelHostProps } from "./SupervisorPanelHost";
+
+afterEach(() => {
+  cleanup();
+  resetLastUnifiedSupervisorForTest();
+  act(() => setSupervisorSnapshotForTest(EMPTY_SNAPSHOT));
+});
+
+const NOW = Date.UTC(2026, 11, 13, 9, 30, 0);
+const HOLDER = "MacBook Pro";
+const LAYOUTS = ["workspace", "sidebar"] as const;
+type Layout = (typeof LAYOUTS)[number];
+
+const WORK: WorkItem[] = [
+  { goalId: "goal-docs", title: "Write the standby docs", runState: "running", origin: "owner", doneMeans: [], detail: null, updatedAtMs: NOW },
+];
+const HOLDER_PANEL: PanelSnapshot = { ...panelSnapshotFixture, work: WORK };
+
+function standbyHub(overrides: Partial<SupervisorHubState> = {}): SupervisorHubState {
+  return {
+    available: true,
+    running: false,
+    role: "standby",
+    holderMachineId: "pro",
+    holderLabel: HOLDER,
+    holderPaired: true,
+    holderPairing: "paired",
+    holderView: { reachedAtMs: NOW - 60_000, error: null },
+    adoptable: [{ goalId: "goal-old", title: "Old goal", supervisorId: "sup-air", fromMachine: "Air" }],
+    ...overrides,
+  };
+}
+
+function setHub(hub: SupervisorHubState) {
+  act(() => setSupervisorSnapshotForTest({ ...EMPTY_SNAPSHOT, hub }));
+}
+
+function actionsMock(): PanelActions {
+  return {
+    answer: vi.fn(async () => ({ ok: true }) as const),
+    setPaused: vi.fn(async () => ({ ok: true }) as const),
+    setLanePaused: vi.fn(async () => ({ ok: true }) as const),
+    converse: vi.fn(async () => ({ ok: true }) as const),
+    stop: vi.fn(async () => ({ ok: true }) as const),
+    undo: vi.fn(async () => ({ ok: true }) as const),
+    turnOn: vi.fn(async () => ({ ok: true }) as const),
+    openSession: vi.fn(),
+  };
+}
+
+function renderHost(layout: Layout, extra: Partial<SupervisorPanelHostProps> = {}) {
+  const actions = actionsMock();
+  const onFocusSession = vi.fn();
+  const load = vi.fn(() => Promise.resolve(HOLDER_PANEL));
+  const refreshHub = vi.fn(async () => undefined);
+  const moveHere = vi.fn(async () => ({ kind: "ok" as const, moved: true }));
+  const adoptArchived = vi.fn(async () => ({ kind: "ok" as const, value: {} }));
+  render(
+    <SupervisorPanelHost
+      onFocusSession={onFocusSession}
+      load={load}
+      subscribe={() => Promise.resolve(() => undefined)}
+      actionsFor={({ openSession }) => ({ ...actions, openSession })}
+      now={() => NOW}
+      loadTranscript={async (cursor) => ({ messages: [], nextCursor: cursor, hasMore: false })}
+      loadPrs={async () => ({ prs: [], outage: null, refreshedAtMs: NOW })}
+      refreshHub={refreshHub}
+      moveHere={moveHere}
+      adoptArchived={adoptArchived}
+      layout={layout}
+      {...extra}
+    />,
+  );
+  return { actions, onFocusSession, load, refreshHub, moveHere, adoptArchived };
+}
+
+const banner = () => screen.getByTestId("supervisor-holder-banner");
+const composer = () => screen.getByRole("combobox", { name: "Tell the supervisor anything" });
+
+describe("SupervisorPanelHost on a standby paired to the holder", () => {
+  it("renders the holder's work list and chat in the workspace, with the holder banner", async () => {
+    setHub(standbyHub());
+    renderHost("workspace");
+    expect(await screen.findAllByTestId("work-row")).toHaveLength(1);
+    expect(composer()).toBeEnabled();
+    expect(screen.queryByTestId("supervisor-standby")).toBeNull();
+    expect(banner().dataset.state).toBe("live");
+    expect(banner()).toHaveTextContent(HOLDER);
+  });
+
+  it("keeps Move here and Adopt in the workspace overflow menu and runs them", async () => {
+    setHub(standbyHub());
+    const { moveHere, adoptArchived, actions } = renderHost("workspace");
+    await screen.findAllByTestId("work-row");
+    fireEvent.click(screen.getByRole("button", { name: "More supervisor actions" }));
+    await act(async () => fireEvent.click(screen.getByRole("menuitem", { name: "Move supervisor here" })));
+    expect(moveHere).toHaveBeenCalledWith(false);
+    fireEvent.click(screen.getByRole("button", { name: "More supervisor actions" }));
+    await act(async () => fireEvent.click(screen.getByRole("menuitem", { name: "Adopt Old goal" })));
+    expect(adoptArchived).toHaveBeenCalledWith(["goal-old"]);
+    fireEvent.click(screen.getByRole("button", { name: "More supervisor actions" }));
+    await act(async () => fireEvent.click(screen.getByRole("menuitem", { name: "Pause supervisor" })));
+    expect(actions.setPaused).toHaveBeenCalledWith(true);
+  });
+
+  it("renders the compact panel in the sidebar with the holder banner and a working Move here/Adopt row", async () => {
+    setHub(standbyHub());
+    const { moveHere, adoptArchived, onFocusSession } = renderHost("sidebar");
+    expect(await screen.findAllByTestId("decision-card")).toHaveLength(2);
+    expect(composer()).toBeEnabled();
+    expect(screen.queryByTestId("desktop-supervisor-workspace")).toBeNull();
+    expect(screen.queryByTestId("supervisor-standby")).toBeNull();
+    const row = within(banner()).getByTestId("supervisor-holder-actions");
+    await act(async () => fireEvent.click(within(row).getByRole("button", { name: "Move supervisor here" })));
+    expect(moveHere).toHaveBeenCalledWith(false);
+    await act(async () => fireEvent.click(within(row).getByRole("button", { name: "Adopt Old goal" })));
+    expect(adoptArchived).toHaveBeenCalledWith(["goal-old"]);
+    // A pane the holder lists for this computer opens the local pane.
+    fireEvent.click(within(screen.getByRole("region", { name: "Sessions" })).getByText("Release notes for 11.2"));
+    expect(onFocusSession).toHaveBeenCalledWith("omarchy:notes");
+  });
+
+  it.each(LAYOUTS)("shows the last view read-only with a retry when the holder is unreachable (%s)", async (layout) => {
+    setHub(standbyHub({ holderView: { reachedAtMs: NOW - 300_000, error: { code: "SUPERVISOR_UNAVAILABLE", message: "unreachable" } } }));
+    const { refreshHub, load } = renderHost(layout);
+    await waitFor(() => expect(screen.getAllByTestId("session-row").length).toBeGreaterThan(0));
+    expect(banner().dataset.state).toBe("offline");
+    expect(banner().dataset.code).toBe("SUPERVISOR_UNAVAILABLE");
+    expect(screen.getByTestId("supervisor-panel-body")).toBeDisabled();
+    expect(composer()).toBeDisabled();
+    await act(async () => fireEvent.click(screen.getByTestId("supervisor-holder-retry")));
+    expect(refreshHub).toHaveBeenCalledTimes(1);
+    expect(load).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the last panel read when a later read is refused because the holder is unreachable", async () => {
+    setHub(standbyHub());
+    renderHost("sidebar");
+    expect(await screen.findAllByTestId("decision-card")).toHaveLength(2);
+    cleanup();
+    const load = vi.fn(() => Promise.reject({ code: "SUPERVISOR_UNAVAILABLE", message: "the holder did not answer" }));
+    renderHost("sidebar", { load });
+    await waitFor(() => expect(banner().dataset.state).toBe("offline"));
+    expect(screen.getAllByTestId("decision-card")).toHaveLength(2);
+    expect(screen.getByTestId("supervisor-panel-body")).toBeDisabled();
+    expect(screen.queryByTestId("supervisor-read-error")).toBeNull();
+  });
+
+  it("asks to re-pair when the holder refuses with SUPERVISOR_HOLDER_REPAIR_REQUIRED", async () => {
+    setHub(standbyHub({ holderView: { reachedAtMs: null, error: { code: "SUPERVISOR_HOLDER_REPAIR_REQUIRED", message: "" } } }));
+    renderHost("sidebar");
+    await screen.findByTestId("supervisor-holder-banner");
+    expect(banner().dataset.code).toBe("SUPERVISOR_HOLDER_REPAIR_REQUIRED");
+    const hint = holderFailureText("SUPERVISOR_HOLDER_REPAIR_REQUIRED", HOLDER);
+    expect(hint).not.toBe(holderFailureText("SUPERVISOR_UNAVAILABLE", HOLDER));
+    expect(within(banner()).getByTestId("supervisor-holder-text")).toHaveTextContent(hint);
+  });
+
+  it.each(LAYOUTS)("keeps the standby card on a standby not paired to the holder (%s)", async (layout) => {
+    setHub(standbyHub({ holderPaired: false, holderPairing: "not paired to holder" }));
+    renderHost(layout);
+    expect(await screen.findByTestId("supervisor-standby")).toBeInTheDocument();
+    expect(screen.queryByTestId("supervisor-holder-banner")).toBeNull();
+  });
+
+  it.each(LAYOUTS)("keeps the standby card when an older daemon sends no holder view (%s)", async (layout) => {
+    setHub(standbyHub({ holderView: undefined }));
+    renderHost(layout);
+    expect(await screen.findByTestId("supervisor-standby")).toBeInTheDocument();
+    expect(screen.queryByTestId("supervisor-holder-banner")).toBeNull();
+    expect(screen.queryAllByTestId("work-row")).toHaveLength(0);
+  });
+});
+
+describe("normalizeSnapshot holder fields", () => {
+  it("reads the holder view, pairing and this machine's name on the holder", () => {
+    const { hub } = normalizeSnapshot({
+      hub: {
+        role: "standby",
+        holderPairing: "paired",
+        selfHostIdOnHolder: "host-air",
+        holderView: { reachedAtMs: 42, error: { code: "SUPERVISOR_HOLDER_OUTDATED", message: "old" } },
+      },
+    });
+    expect(hub.holderPairing).toBe("paired");
+    expect(hub.selfHostIdOnHolder).toBe("host-air");
+    expect(hub.holderView).toEqual({ reachedAtMs: 42, error: { code: "SUPERVISOR_HOLDER_OUTDATED", message: "old" } });
+  });
+
+  it("leaves the holder view out for a daemon that does not send it", () => {
+    expect(normalizeSnapshot({ hub: { role: "standby" } }).hub.holderView).toBeUndefined();
+  });
+});

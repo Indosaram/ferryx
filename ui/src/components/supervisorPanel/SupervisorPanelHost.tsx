@@ -9,7 +9,7 @@ import { applyPanelEvent } from '../../lib/supervisorPanel/model';
 import { legacyGoalsBySession } from '../../lib/supervisorPanel/legacyGoals';
 import { loadDesktopTranscriptPage, type TranscriptPageLoader } from '../../lib/supervisorPanel/transcript';
 import { useTranscript } from '../../lib/supervisorPanel/useTranscript';
-import { adoptArchivedGoals, desktopUnifiedClient, getLastUnifiedSupervisor, moveSupervisorHere, useSupervisor } from '../../lib/supervisor';
+import { adoptArchivedGoals, desktopUnifiedClient, getLastPanelSnapshot, getLastUnifiedSupervisor, moveSupervisorHere, refreshSupervisor, rememberPanelSnapshot, useSupervisor } from '../../lib/supervisor';
 import { SupervisorCallButton } from '../supervisor/SupervisorCallButton';
 import { isStandbyRole } from '../../lib/supervisorModel';
 import type { SupervisorCallResult, SupervisorMoveResult } from '../../lib/unifiedSupervisor';
@@ -17,7 +17,8 @@ import { getSupervisorPanel, getSupervisorPrs, listWorktrees, onSupervisorPanelE
 import type { PrLane } from '../../lib/supervisorPanel/contract';
 import type { WorktreeOnBranch } from '../../lib/supervisorPanel/prLane';
 import { DesktopSupervisorWorkspace } from './DesktopSupervisorWorkspace';
-import { LeaseNotices, StandbyCard, type LeaseAdoptResult } from './LeaseStatus';
+import { HolderBanner, holderFailureOf, holderFailureText, holderMenuItems, holderName, showsHolderSupervisor, type HolderFailure } from './HolderBanner';
+import { LeaseNotices, StandbyCard, useStandbyLease, type LeaseAdoptResult } from './LeaseStatus';
 import { PanelSurface } from './PanelSurface';
 import { desktopVoicePort } from '../../lib/voiceCallPort';
 import { useVoiceConversation } from '../../lib/useVoiceConversation';
@@ -37,6 +38,8 @@ export type SupervisorPanelHostProps = {
   /** The supervisor lease writes; the defaults are the daemon's move and adopt commands. */
   moveHere?: (force: boolean) => Promise<SupervisorMoveResult>;
   adoptArchived?: (goalIds: readonly string[]) => Promise<SupervisorCallResult>;
+  /** Reads the hub snapshot again (a standby's holder view with it); the default is the daemon's. */
+  refreshHub?: () => Promise<void>;
   /** The per-project "give my project decisions to agents" switches (setup surface). */
   projectMemory?: ProjectMemoryActions;
   /** The hub's PR lane; the default reads it from this daemon. */
@@ -80,6 +83,7 @@ export function SupervisorPanelHost({
   loadTranscript = loadDesktopTranscriptPage,
   moveHere = moveSupervisorHere,
   adoptArchived = adoptArchivedGoals,
+  refreshHub = refreshSupervisor,
   projectMemory = desktopProjectMemoryActions,
   loadPrs = getSupervisorPrs,
   loadWorktrees,
@@ -98,6 +102,10 @@ export function SupervisorPanelHost({
   // When the panel last heard from the supervisor, and whether the last read failed.
   const [heardAtMs, setHeardAtMs] = useState<number | null>(null);
   const [readError, setReadError] = useState<string | null>(null);
+  // A read the holder of a standby refused because it is out of reach; the banner says why.
+  const [readFailure, setReadFailure] = useState<HolderFailure | null>(null);
+  // Whether what is in `snapshot` was read in this mount, not the empty fallback of a failed read.
+  const [fromRead, setFromRead] = useState(false);
   const nowRef = useRef(now);
   nowRef.current = now;
   const loadRef = useRef(load);
@@ -135,12 +143,17 @@ export function SupervisorPanelHost({
         (initial) => {
           if (!disposed) {
             setReadError(null);
+            setReadFailure(null);
+            setFromRead(true);
             setHeardAtMs(nowRef.current());
           }
           return initial;
         },
-        () => {
-          if (!disposed) setReadError(READ_ERROR);
+        (error: unknown) => {
+          if (!disposed) {
+            setReadError(READ_ERROR);
+            setReadFailure(holderFailureOf(error));
+          }
           return emptyPanelSnapshot();
         },
       )
@@ -231,14 +244,22 @@ export function SupervisorPanelHost({
         if (reloadSeq.current !== seq) return;
         setSnapshot(next);
         setReadError(null);
+        setReadFailure(null);
+        setFromRead(true);
         setHeardAtMs(nowRef.current());
       },
-      () => {
-        if (reloadSeq.current === seq) setReadError(READ_ERROR);
+      (error: unknown) => {
+        if (reloadSeq.current !== seq) return;
+        setReadError(READ_ERROR);
+        setReadFailure(holderFailureOf(error));
       },
     );
     refreshPrs();
   }, [refreshPrs]);
+
+  useEffect(() => {
+    if (fromRead && snapshot) rememberPanelSnapshot(snapshot);
+  }, [fromRead, snapshot]);
 
   const actions = useMemo(
     () => actionsFor({ openSession: onFocusSession, onChanged: reload }),
@@ -284,18 +305,52 @@ export function SupervisorPanelHost({
     transcriptVersionRef.current,
   );
 
+  // A standby paired to the holder shows the holder's supervisor. When the holder could not be
+  // read (the hub's holder view or this panel's own read says so) the last view read stays on
+  // screen read-only. A routine events reconnect is neither, so it never flashes the banner.
+  const holderShown = showsHolderSupervisor(hub.hub);
+  const holder = holderName(hub.hub);
+  const holderFailure = holderShown ? (readFailure ?? hub.hub.holderView?.error ?? null) : null;
+  const shownSnapshot = holderShown && !fromRead ? getLastPanelSnapshot() : snapshot;
+  const shownReadError = holderFailure ? null : readError;
+  const standbyCard = isStandbyRole(hub.hub.role) && !holderShown;
+  const adopt = (goalIds: readonly string[]) => adoptResult(adoptArchived(goalIds));
+  const lease = useStandbyLease(holder, moveHere, adopt);
+  const retry = useCallback(() => {
+    void refreshHub();
+    reload();
+  }, [refreshHub, reload]);
+  const holderBanner = (variant: 'strip' | 'card') =>
+    holderShown ? (
+      <HolderBanner
+        holder={holder}
+        failure={holderFailure}
+        reachedAtMs={heardAtMs ?? hub.hub.holderView?.reachedAtMs ?? null}
+        showingLast={shownSnapshot !== null}
+        onRetry={retry}
+        lease={lease}
+        variant={variant}
+        row={variant === 'card' ? { canMove: hub.hub.available, adoptable: hub.hub.adoptable ?? [] } : undefined}
+      />
+    ) : null;
+  const call =
+    lastUnified && !holderFailure
+      ? { view: lastUnified, client: desktopUnifiedClient, projectId: lastUnified.projects[0]?.projectId ?? null }
+      : undefined;
+
   if (layout === 'workspace') {
-    const standby = isStandbyRole(hub.hub.role) ? (
+    const standby = standbyCard ? (
       <StandbyCard
         hub={hub.hub}
         here="This computer"
         moveHere={moveHere}
-        adoptArchived={(goalIds) => adoptResult(adoptArchived(goalIds))}
+        adoptArchived={adopt}
       />
     ) : undefined;
+    const offlineText = holderFailure ? holderFailureText(holderFailure.code, holder) : null;
     return (
       <DesktopSupervisorWorkspace
-        snapshot={snapshot}
+        snapshot={shownSnapshot}
         actions={actions}
         nowMs={tick}
         computerLabel="this computer"
@@ -304,19 +359,18 @@ export function SupervisorPanelHost({
         prLane={prLane}
         worktrees={worktrees}
         projectMemory={projectMemory}
-        call={
-          lastUnified
-            ? {
-                view: lastUnified,
-                client: desktopUnifiedClient,
-                projectId: lastUnified.projects[0]?.projectId ?? null,
-              }
-            : undefined
-        }
+        call={call}
         transcript={transcript}
         voiceConversation={voiceConversation}
-        connection={{ updatedAtMs: heardAtMs, error: readError, onRetry: reload }}
+        connection={{
+          updatedAtMs: heardAtMs,
+          error: shownSnapshot || !offlineText ? shownReadError : offlineText,
+          onRetry: holderShown ? retry : reload,
+        }}
         trafficLightClearancePx={trafficLightClearancePx}
+        holder={holderBanner('strip')}
+        menuItems={holderShown ? holderMenuItems(hub.hub, lease) : undefined}
+        readOnly={holderFailure !== null}
       />
     );
   }
@@ -326,23 +380,23 @@ export function SupervisorPanelHost({
       data-testid="supervisor-panel"
       className="min-h-0 flex-1 overflow-y-auto px-3 pb-3 pt-1 text-xs scrollbar-sleek"
     >
-      {isStandbyRole(hub.hub.role) ? (
-        // Another computer holds the account supervisor lease: this one never offers to turn a
-        // second supervisor on, only to move the one there is.
+      {standbyCard ? (
+        // Another computer holds the account supervisor lease and this one cannot show it: it
+        // never offers to turn a second supervisor on, only to move the one there is.
         <StandbyCard
           hub={hub.hub}
           here="This computer"
           moveHere={moveHere}
-          adoptArchived={(goalIds) => adoptResult(adoptArchived(goalIds))}
+          adoptArchived={adopt}
         />
-      ) : snapshot ? (
+      ) : shownSnapshot ? (
         <div className="flex flex-col gap-3">
-          {readError ? (
+          {shownReadError ? (
             <p role="alert" data-testid="supervisor-read-error" className="flex items-center gap-2 text-status-warning">
-              <span className="min-w-0 flex-1">{readError}</span>
+              <span className="min-w-0 flex-1">{shownReadError}</span>
               <button
                 type="button"
-                onClick={reload}
+                onClick={holderShown ? retry : reload}
                 className="shrink-0 rounded-md px-2 py-1 font-medium text-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               >
                 Try again
@@ -350,18 +404,24 @@ export function SupervisorPanelHost({
             </p>
           ) : null}
           <LeaseNotices hub={hub.hub} here="This computer" />
-          {lastUnified ? (
+          {holderBanner('card')}
+          {call ? (
             <div data-testid="supervisor-call" className="flex min-h-9 items-center gap-2">
               <span className="text-muted-foreground">Talk to the supervisor</span>
-              <SupervisorCallButton
-                view={lastUnified}
-                client={desktopUnifiedClient}
-                projectId={lastUnified.projects[0]?.projectId ?? null}
-              />
+              <SupervisorCallButton view={call.view} client={call.client} projectId={call.projectId} />
             </div>
           ) : null}
-          <PanelSurface snapshot={snapshot} actions={actions} nowMs={tick} goals={goals} computerLabel="this computer" transcript={transcript} voiceConversation={voiceConversation} prLane={prLane} worktrees={worktrees} />
-          <ProjectMemorySwitches actions={projectMemory} />
+          {/* A read-only view disables every control of the panel at once. */}
+          <fieldset disabled={holderFailure !== null} data-testid="supervisor-panel-body" className="m-0 flex min-w-0 flex-col gap-3 border-0 p-0">
+            <PanelSurface snapshot={shownSnapshot} actions={actions} nowMs={tick} goals={goals} computerLabel="this computer" transcript={transcript} voiceConversation={voiceConversation} prLane={prLane} worktrees={worktrees} />
+            <ProjectMemorySwitches actions={projectMemory} />
+          </fieldset>
+        </div>
+      ) : holderShown ? (
+        <div className="flex flex-col gap-3">
+          <LeaseNotices hub={hub.hub} here="This computer" />
+          {holderBanner('card')}
+          {holderFailure ? null : <p className="text-muted-foreground">Loading supervisor…</p>}
         </div>
       ) : (
         <p className="text-muted-foreground">Loading supervisor…</p>

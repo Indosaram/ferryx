@@ -4,6 +4,7 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { EMPTY_SNAPSHOT, nextSupervisionExpiry, normalizeSnapshot, type SupervisorSnapshot } from "./supervisorModel";
+import type { PanelSnapshot } from "./supervisorPanel/contract";
 import { moveRefusal, type SupervisorCallResult, type SupervisorMoveResult, type UnifiedSupervisorClient, type UnifiedSupervisorView } from "./unifiedSupervisor";
 
 export {
@@ -37,6 +38,8 @@ export const SUPERVISOR_CHANGED_EVENT = "supervisor_changed";
 let snapshot: SupervisorSnapshot = EMPTY_SNAPSHOT;
 /** The last unified supervisor view the daemon reported, kept while it is unreachable. */
 let lastUnified: UnifiedSupervisorView | null = null;
+/** The last supervisor panel read, kept so a standby shows it while the holder is unreachable. */
+let lastPanel: PanelSnapshot | null = null;
 let supported = true;
 const listeners = new Set<() => void>();
 let started: Promise<void> | null = null;
@@ -159,6 +162,15 @@ export function getLastUnifiedSupervisor(): UnifiedSupervisorView | null {
   return lastUnified;
 }
 
+export function rememberPanelSnapshot(next: PanelSnapshot): void {
+  lastPanel = next;
+}
+
+/** The last panel read, or null before the first one. */
+export function getLastPanelSnapshot(): PanelSnapshot | null {
+  return lastPanel;
+}
+
 /** A refusal keeps its wire code; the UI branches on `code`, never on the message. */
 async function desktopCall(call: () => Promise<unknown>): Promise<SupervisorCallResult> {
   try {
@@ -209,9 +221,10 @@ export function setSupervisorSnapshotForTest(next: SupervisorSnapshot) {
   publish(next);
 }
 
-/** For tests: forget the last unified view. */
+/** For tests: forget the last unified view and the last panel. */
 export function resetLastUnifiedSupervisorForTest() {
   lastUnified = null;
+  lastPanel = null;
 }
 
 /**
