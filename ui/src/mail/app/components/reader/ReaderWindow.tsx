@@ -72,6 +72,9 @@ export function ReaderWindow({ emailId }: ReaderWindowProps) {
       setError(null);
       const detail = await api.getEmail(emailId);
       setEmailDetail(detail);
+      if (detail.email.subject) {
+        document.title = detail.email.subject;
+      }
       if (!detail.email.is_read) {
         await api.markRead(emailId);
         void emitMailUpdated(emailId, "markRead");
@@ -135,7 +138,7 @@ export function ReaderWindow({ emailId }: ReaderWindowProps) {
         forwardEmailUid: email.uid,
         forwardFolderId: email.folder_id,
       };
-      void openCompose(payload as any);
+      void openCompose(payload);
     } catch (err) {
       toast("error", err instanceof Error ? err.message : t("reader.forwardFailed"));
     }

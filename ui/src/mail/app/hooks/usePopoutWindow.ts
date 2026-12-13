@@ -1,28 +1,25 @@
 // Copyright 2026 Maho Browser. All rights reserved.
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { emit as emitTauri, listen as listenTauri } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { currentWindowLabel, isDesktopRuntime } from "@/lib/windowIdentity";
 import { useToast } from "../components/ui/Toast";
-import type { ReplyContext } from "../types";
+import type { ComposeInitPayload } from "../events";
 import i18next from "i18next";
+
+export type { ComposeInitPayload };
 
 export interface PopoutOptions {
   url: string;
   title: string;
   width?: number;
   height?: number;
-}
-
-export interface ComposeInitPayload {
-  to?: string;
-  cc?: string;
-  bcc?: string;
-  subject?: string;
-  body?: string;
-  bodyHtml?: string;
-  accountId?: string;
-  draftId?: string;
-  replyTo?: ReplyContext;
-  forwardFrom?: ReplyContext;
+  /** Optional query string (`emailId=...&popout=1` or `mode=compose&popout=1`) used by native Tauri popouts. */
+  query?: string;
+  /** Optional staged compose payload handed to Rust before the popout window opens. */
+  initPayload?: ComposeInitPayload;
 }
 
 export type MailUpdateAction =
@@ -46,16 +43,41 @@ export interface MailRollbackPayload {
 }
 
 const POPOUT_CHANNEL_NAME = "maho-mail-popout";
+const TAURI_MAIL_UPDATED_EVENT = "mail://updated";
+const TAURI_MAIL_ROLLBACK_EVENT = "mail://rollback";
 
-/** Identity of this window. Popouts are opened via window.open(url, label), which
- *  assigns the child window's `window.name`, so each popout can recover its label. */
+function sanitizeLabelSegment(raw: string): string {
+  const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
+  return cleaned || "item";
+}
+
+function queryFromOptions(options: PopoutOptions): string {
+  if (options.query) return options.query.replace(/^\?/, "");
+  const qIndex = options.url.indexOf("?");
+  return qIndex >= 0 ? options.url.slice(qIndex + 1) : "popout=1";
+}
+
+function toTauriLabel(label: string): string {
+  if (label.startsWith("mail-")) return label;
+  return `mail-${sanitizeLabelSegment(label)}`;
+}
+
+/** Identity of this window. On Tauri desktop reads the native window label; on web reads `window.name`. */
 export function getWindowLabel(): string {
   if (typeof window === "undefined") return "main";
+  if (isDesktopRuntime()) return currentWindowLabel();
   return window.name || "main";
 }
 
 export function closeSelf(): void {
-  if (typeof window !== "undefined") window.close();
+  if (typeof window === "undefined") return;
+  if (isDesktopRuntime()) {
+    void getCurrentWindow()
+      .close()
+      .catch(() => window.close());
+    return;
+  }
+  window.close();
 }
 
 interface PopoutMessage {
@@ -64,6 +86,16 @@ interface PopoutMessage {
 }
 
 function popoutEmit(event: string, payload: unknown): void {
+  if (isDesktopRuntime()) {
+    const tauriEvent =
+      event === "mail-updated"
+        ? TAURI_MAIL_UPDATED_EVENT
+        : event === "mail-rollback"
+          ? TAURI_MAIL_ROLLBACK_EVENT
+          : `mail://${event}`;
+    void emitTauri(tauriEvent, payload).catch(() => undefined);
+    return;
+  }
   if (typeof BroadcastChannel === "undefined") return;
   const channel = new BroadcastChannel(POPOUT_CHANNEL_NAME);
   channel.postMessage({ event, payload } satisfies PopoutMessage);
@@ -74,6 +106,29 @@ function popoutListen(
   event: string,
   handler: (payload: unknown) => void,
 ): () => void {
+  if (isDesktopRuntime()) {
+    const tauriEvent =
+      event === "mail-updated"
+        ? TAURI_MAIL_UPDATED_EVENT
+        : event === "mail-rollback"
+          ? TAURI_MAIL_ROLLBACK_EVENT
+          : `mail://${event}`;
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void listenTauri<unknown>(tauriEvent, (ev) => {
+      if (!disposed) handler(ev.payload);
+    })
+      .then((stop) => {
+        if (disposed) stop();
+        else unlisten = stop;
+      })
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+      unlisten?.();
+      unlisten = null;
+    };
+  }
   if (typeof BroadcastChannel === "undefined") return () => {};
   const channel = new BroadcastChannel(POPOUT_CHANNEL_NAME);
   const onMessage = (e: MessageEvent<PopoutMessage>) => {
@@ -97,6 +152,20 @@ export async function focusOrCreate(
   label: string,
   options: PopoutOptions,
 ): Promise<boolean> {
+  if (isDesktopRuntime()) {
+    const nativeLabel = toTauriLabel(label);
+    return invoke<boolean>("cmd_mail_popout_open", {
+      request: {
+        label: nativeLabel,
+        query: queryFromOptions(options),
+        title: options.title,
+        width: options.width ?? 900,
+        height: options.height ?? 700,
+        initPayload: options.initPayload ?? null,
+      },
+    });
+  }
+
   const existing = openWindows.get(label);
   if (existing && !existing.closed) {
     existing.focus();
@@ -128,6 +197,10 @@ export async function focusOrCreate(
 }
 
 export async function closePopout(label: string): Promise<void> {
+  if (isDesktopRuntime()) {
+    await invoke<void>("cmd_mail_popout_close", { label: toTauriLabel(label) }).catch(() => undefined);
+    return;
+  }
   const existing = openWindows.get(label);
   if (existing && !existing.closed) {
     existing.close();
@@ -136,8 +209,10 @@ export async function closePopout(label: string): Promise<void> {
 }
 
 export function isPopout(): boolean {
-  return typeof window !== "undefined" &&
-    new URLSearchParams(window.location.search).has("popout");
+  return (
+    typeof window !== "undefined" &&
+    new URLSearchParams(window.location.search).has("popout")
+  );
 }
 
 export function getPopoutType(): "reader" | "compose" | null {
@@ -226,10 +301,28 @@ export function useComposeInitListener(
   useEffect(() => {
     if (received) return;
     const myLabel = getWindowLabel();
-    return popoutListen(`compose:init:${myLabel}`, (raw) => {
+    let cancelled = false;
+
+    if (isDesktopRuntime() && myLabel.startsWith("mail-")) {
+      void invoke<ComposeInitPayload | null>("cmd_mail_popout_take_init", { label: myLabel })
+        .then((staged) => {
+          if (cancelled || !staged) return;
+          setReceived(true);
+          callbackRef.current(staged);
+        })
+        .catch(() => undefined);
+    }
+
+    const unlisten = popoutListen(`compose:init:${myLabel}`, (raw) => {
+      if (cancelled) return;
       setReceived(true);
       callbackRef.current(raw as ComposeInitPayload);
     });
+
+    return () => {
+      cancelled = true;
+      unlisten();
+    };
   }, [received]);
 }
 
@@ -238,9 +331,13 @@ export function usePopoutWindow() {
 
   const openReader = useCallback(
     async (emailId: string, subject: string) => {
-      const label = `reader-${emailId}`;
+      const query = `emailId=${encodeURIComponent(emailId)}&popout=1`;
+      const label = isDesktopRuntime()
+        ? `mail-reader-${sanitizeLabelSegment(emailId)}`
+        : `reader-${emailId}`;
       await focusOrCreate(label, {
-        url: popoutUrl(`emailId=${encodeURIComponent(emailId)}&popout=1`),
+        url: popoutUrl(query),
+        query,
         title: subject || "Email",
         width: 900,
         height: 700,
@@ -251,9 +348,29 @@ export function usePopoutWindow() {
 
   const openCompose = useCallback(
     async (initPayload: ComposeInitPayload): Promise<boolean> => {
+      if (isDesktopRuntime()) {
+        const label = `mail-compose-${Date.now()}`;
+        try {
+          await focusOrCreate(label, {
+            url: popoutUrl("mode=compose&popout=1"),
+            query: "mode=compose&popout=1",
+            title: initPayload.subject?.trim() || i18next.t("app.compose"),
+            width: 800,
+            height: 650,
+            initPayload,
+          });
+          return true;
+        } catch (err) {
+          const message =
+            err instanceof Error ? err.message : i18next.t("compose.popoutOpenFailed");
+          toast("error", message);
+          return false;
+        }
+      }
+
       const label = `compose-${Date.now()}`;
       const created = await focusOrCreate(label, {
-        url: popoutUrl(`mode=compose&popout=1`),
+        url: popoutUrl("mode=compose&popout=1"),
         title: i18next.t("app.compose"),
         width: 800,
         height: 650,
@@ -322,6 +439,9 @@ export function usePopoutWindow() {
 /** Emits the compose-ready signal and answers ping requests from the opener.
  *  Used by the compose popout window to complete the open handshake. */
 export function announceComposeReady(): () => void {
+  if (isDesktopRuntime()) {
+    return () => {};
+  }
   const label = getWindowLabel();
   popoutEmit(`compose:ready:${label}`, null);
   return popoutListen(`compose:ping:${label}`, () => {

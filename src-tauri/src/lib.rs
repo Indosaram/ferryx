@@ -1783,6 +1783,7 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
             match event {
                 tauri::WindowEvent::Destroyed => {
                     crate::ipc::display_refresh::global_refresh_hub().remove_window(window.label());
+                    crate::ipc::mail_window::note_mail_popout_destroyed(window);
                     handle_window_destroyed(window)
                 }
                 tauri::WindowEvent::Focused(true)
@@ -2073,11 +2074,13 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         .plugin(tauri_plugin_process::init())
         // Restore the main window's size, position, and maximized state from the last run.
         .plugin({
-            let window_state = tauri_plugin_window_state::Builder::default().with_state_flags(
-                tauri_plugin_window_state::StateFlags::SIZE
-                    | tauri_plugin_window_state::StateFlags::POSITION
-                    | tauri_plugin_window_state::StateFlags::MAXIMIZED,
-            );
+            let window_state = tauri_plugin_window_state::Builder::default()
+                .with_filter(|label| !label.starts_with(crate::ipc::mail_window::MAIL_POPOUT_PREFIX))
+                .with_state_flags(
+                    tauri_plugin_window_state::StateFlags::SIZE
+                        | tauri_plugin_window_state::StateFlags::POSITION
+                        | tauri_plugin_window_state::StateFlags::MAXIMIZED,
+                );
             // The plugin joins the name onto the app config dir; an absolute path replaces it,
             // which keeps an isolated run's window state under FERRYX_DATA_DIR.
             let window_state = match crate::browser::data_paths::window_state_file(
@@ -2110,6 +2113,7 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         .manage(crate::ipc::updater::UpdaterDownloadState::default());
     let builder = builder.manage(window_registry::WindowRegistry::default());
     let builder = builder.manage(crate::ipc::window::PendingWindowAdoptions::default());
+    let builder = builder.manage(crate::ipc::mail_window::PendingMailComposeInit::default());
     let builder = match file_preview_service {
         Some(service) => builder.manage(service),
         None => builder,
@@ -2375,6 +2379,9 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         ipc::mail::cmd_mail_status,
         ipc::mail::cmd_mail_watch,
         ipc::mail::cmd_mail_watch_passive,
+        ipc::mail_window::cmd_mail_popout_open,
+        ipc::mail_window::cmd_mail_popout_take_init,
+        ipc::mail_window::cmd_mail_popout_close,
         ipc::mail::cmd_mail_open_attachment,
         ipc::mail::cmd_mail_save_attachment,
         ipc::supervisor::cmd_lane_lifecycle,
