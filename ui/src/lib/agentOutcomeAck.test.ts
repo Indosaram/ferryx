@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { acknowledgeOutcomeOnce, agentOutcomeKey, resetAgentOutcomeAcksForTest } from "./agentOutcomeAck";
+import { acknowledgeOutcomeOnce, agentOutcomeKey, localOutcomeAckKey, resetAgentOutcomeAcksForTest } from "./agentOutcomeAck";
 import { noteAck } from "./recoveryPerf";
 import { acknowledgeAgentOutcome } from "./tauri";
 
@@ -22,6 +22,17 @@ describe("agentOutcomeKey", () => {
     expect(agentOutcomeKey({ outcome: "done" })).toBeNull();
     expect(agentOutcomeKey({ completedAtMs: 5 })).toBeNull();
     expect(agentOutcomeKey({})).toBeNull();
+  });
+});
+
+describe("localOutcomeAckKey", () => {
+  it("keys an unseen keyless activity locally and nothing for working or absent activity", () => {
+    const base = { title: "agent", isAgent: true } as const;
+    expect(localOutcomeAckKey({ ...base, state: "done", episodeAtMs: 9 })).toBe("local:done::9");
+    expect(localOutcomeAckKey({ ...base, state: "waiting" })).toBe("local:waiting::");
+    expect(localOutcomeAckKey({ ...base, state: "working", failed: true })).toBe("local:working::");
+    expect(localOutcomeAckKey({ ...base, state: "working" })).toBeNull();
+    expect(localOutcomeAckKey(undefined)).toBeNull();
   });
 });
 

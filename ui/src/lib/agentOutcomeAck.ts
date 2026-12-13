@@ -1,3 +1,4 @@
+import type { TerminalActivity } from "./activity";
 import { noteAck } from "./recoveryPerf";
 import { acknowledgeAgentOutcome, isStructuredIpcError } from "./tauri";
 
@@ -22,6 +23,16 @@ export function agentOutcomeKey(input: {
   if (input.episodeId) return input.episodeId;
   if (input.outcome && input.completedAtMs != null) return `${input.outcome}:${input.completedAtMs}`;
   return null;
+}
+
+/**
+ * Identifies an outcome the user may not have seen when the activity carries no daemon key (screen-rule
+ * activity has no episode or completion time). Used as the fallback to [`agentOutcomeKey`].
+ */
+export function localOutcomeAckKey(activity: TerminalActivity | undefined): string | null {
+  if (!activity) return null;
+  const unseen = activity.state === "done" || activity.state === "waiting" || activity.failed === true || activity.outcome != null;
+  return unseen ? `local:${activity.state}:${activity.outcome ?? ""}:${activity.episodeAtMs ?? ""}` : null;
 }
 
 function setState(backendSessionId: string, key: string, state: AckState): void {

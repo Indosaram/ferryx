@@ -40,7 +40,7 @@ import {
 } from "./TerminalCopyMode";
 import { openTerminalToken } from "../lib/linkRouting";
 import { loadFileLinkEditor } from "../lib/fileLinkSettings";
-import { acknowledgeOutcomeOnce, agentOutcomeKey } from "../lib/agentOutcomeAck";
+import { acknowledgeOutcomeOnce, agentOutcomeKey, localOutcomeAckKey } from "../lib/agentOutcomeAck";
 import {
   attachTerminal,
   isStructuredIpcError,
@@ -145,13 +145,6 @@ export interface NativeTerminalPaneProps {
 interface GeometryState {
   bounds: TerminalBounds;
   scaleFactor: number;
-}
-
-/** Identifies an outcome the user may not have seen when the activity carries no daemon key. */
-function localOutcomeAckKey(activity: TerminalActivity | undefined): string | null {
-  if (!activity) return null;
-  const unseen = activity.state === "done" || activity.state === "waiting" || activity.failed === true || activity.outcome != null;
-  return unseen ? `local:${activity.state}:${activity.outcome ?? ""}:${activity.episodeAtMs ?? ""}` : null;
 }
 
 function isGeometryEqual(a: GeometryState | null, b: GeometryState | null): boolean {
