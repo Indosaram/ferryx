@@ -254,7 +254,9 @@ Old lanes can be adopted in one action: the desktop's adopt-all, the phone's
 `POST /api/v1/supervisor/adopt-all` (Control devices), or `supervisorSetup {action: "adoptAll"}`.
 It adopts every adoptable legacy lane as the owner, through the same adopt request as
 "Adopting old work" below. A lane is adoptable when it is queued or blocked, is not a supervisor
-goal, and was not adopted before. The answer is
+goal, and was not adopted before. Adopt-all names no requirements: a lane with a legacy goal
+contract keeps its requirements, and a lane without one (most legacy lanes) is adopted with its
+own done check as its one requirement (`legacy-done`). The answer is
 `{"adopted": [lane], "refused": [{"lane", "code", "message"}]}`. One refusal does not stop the
 others.
 

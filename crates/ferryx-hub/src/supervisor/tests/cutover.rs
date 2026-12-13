@@ -416,9 +416,10 @@ async fn unadopted_legacy_lanes_stay_history_and_only_an_adoption_brings_them_ba
 }
 
 /// The device's real leftover shape: legacy lanes left `blocked` with the id of a pane that no
-/// longer runs and no legacy goal row. Adopting through the shared request service probes the
-/// pane: a gone pane is detached and the lane adopted, so adopt-all drains to zero; a pane that
-/// still runs keeps the lane refused as live.
+/// longer runs and no legacy goal row. Adopting through the shared request service, with no
+/// requirements named (as adopt-all sends it), probes the pane: a gone pane is detached and the
+/// lane adopted with its own done check as its requirement, so adopt-all drains to zero; a pane
+/// that still runs keeps the lane refused as live.
 #[tokio::test]
 async fn blocked_legacy_lanes_with_a_dead_pane_are_adopted_and_adopt_all_drains() {
     let pool = fresh_pool().await;

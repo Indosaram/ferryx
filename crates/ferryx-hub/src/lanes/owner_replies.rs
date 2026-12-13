@@ -18,7 +18,7 @@ use sqlx::SqlitePool;
 use super::state::reopen_unless_supervised;
 use crate::agent_control::{AgentControl, AgentOp};
 use crate::error::Result;
-use crate::storage::{now_rfc3339, WriteTx};
+use crate::storage::now_rfc3339;
 
 pub struct OwnerReply<'a> {
     pub channel: &'a str,
@@ -154,7 +154,9 @@ async fn refuse_historical(
     ))
     .to_string();
     let now = now_rfc3339();
-    let mut tx = pool.begin_write().await?;
+    // The claim commits first, as [`intercept`]'s does for a reply it applies: an adoption that
+    // committed after the lookup is seen by the check below, and then the reply belongs to the
+    // supervisor goal, not to the history refusal.
     let inserted = sqlx::query(
         "INSERT OR IGNORE INTO lane_owner_replies(message_id, lane_key, author_id, text, state, error, created_at)
          VALUES (?, ?, ?, ?, 'refused', ?, ?)",
@@ -165,21 +167,30 @@ async fn refuse_historical(
     .bind(text)
     .bind(&refusal)
     .bind(&now)
-    .execute(&mut *tx)
+    .execute(pool)
     .await?;
-    if inserted.rows_affected() == 1 {
-        sqlx::query(
-            "INSERT INTO lane_events(lane_key, lead_session_key, kind, body, created_at, release_at) VALUES(?,?,'owner_reply_failed',?,?,?)",
-        )
-        .bind(key)
-        .bind(lead)
-        .bind(&refusal)
-        .bind(&now)
-        .bind(&now)
-        .execute(&mut *tx)
-        .await?;
+    if inserted.rows_affected() == 0 {
+        return Ok(true);
     }
-    tx.commit().await?;
+    if crate::supervisor::supervisor_owns_lane(pool, key).await? {
+        // Adopted after the lookup: forget the claim so the reply, and a redelivery of it,
+        // takes normal routing.
+        sqlx::query("DELETE FROM lane_owner_replies WHERE message_id = ?")
+            .bind(reply.message_id)
+            .execute(pool)
+            .await?;
+        return Ok(false);
+    }
+    sqlx::query(
+        "INSERT INTO lane_events(lane_key, lead_session_key, kind, body, created_at, release_at) VALUES(?,?,'owner_reply_failed',?,?,?)",
+    )
+    .bind(key)
+    .bind(lead)
+    .bind(&refusal)
+    .bind(&now)
+    .bind(&now)
+    .execute(pool)
+    .await?;
     Ok(true)
 }
 

@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use sqlx::SqlitePool;
 
 use super::*;
-use crate::error::HubError;
+use crate::error::{HubError, Result};
 use crate::supervisor::health::SessionHealthClassifier;
 use crate::supervisor::panel_contract::{
     default_rules, ActionEntry, ActionKind, FleetSession, HealthKind, RuleKind, StandingRule,

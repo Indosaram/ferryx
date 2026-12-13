@@ -1794,13 +1794,19 @@ impl TaskLauncher for AdoptingLauncher {
     }
 }
 
+/// The lane runner still drives lanes that are not legacy history (one a tracker issue or a
+/// cron remediation opened, with no legacy goal); such a lane can be adopted while its drive
+/// launches. A lane under a legacy goal never reaches the launcher at all.
 #[tokio::test]
 async fn an_adoption_during_a_legacy_launch_wins_and_the_legacy_drive_sends_nothing() {
     use crate::lanes::guard::{GuardThresholds, HostLoad};
     use crate::lanes::runner::LaneRunner;
 
     let pool = owner_pool().await;
-    legacy_lane(&pool, "nightly", GoalMode::Full, 50).await;
+    crate::lanes::state::insert_lane(&pool, "nightly", "Nightly", "lead", REPO, "file marker")
+        .await
+        .unwrap();
+    legacy_lane(&pool, "ledger", GoalMode::Full, 50).await;
     let launcher = Arc::new(AdoptingLauncher {
         pool: pool.clone(),
         lane_key: "nightly",
@@ -1824,6 +1830,13 @@ async fn an_adoption_during_a_legacy_launch_wins_and_the_legacy_drive_sends_noth
             lanes_max: 4,
         },
     };
+    let history = timeout(DEADLINE, runner.drive("ledger"))
+        .await
+        .expect("the legacy drive finishes")
+        .expect_err("a lane under a legacy goal is history");
+    assert_eq!(history.code(), Some(crate::lanes::runner::LEGACY_LANE_HISTORICAL), "{history:?}");
+    assert!(launcher.adopted.lock().unwrap().is_none(), "the history lane never reached the launcher");
+
     let refused = timeout(DEADLINE, runner.drive("nightly"))
         .await
         .expect("the legacy drive finishes")
@@ -2071,8 +2084,9 @@ async fn approving_a_legacy_proposal_is_a_historical_refusal_that_changes_nothin
 
 /// An owner reply whose lane is adopted between intercept's lookup and its apply. Simulated
 /// by hiding a committed adoption's `adopt:` row from the lookup and restoring it when the
-/// reply is claimed, which is what the apply then sees. Nothing is reopened, closed or sent,
-/// the claim is forgotten, and the reply (and a redelivery) takes normal routing.
+/// reply is claimed, which is what the apply (here the legacy-history refusal, since both lanes
+/// carry a legacy goal) then sees. Nothing is reopened, closed, sent or refused, the claim is
+/// forgotten, and the reply (and a redelivery) takes normal routing.
 #[tokio::test]
 async fn an_owner_reply_racing_an_adoption_is_left_to_normal_routing() {
     use crate::lanes::owner_replies::{intercept, OwnerReply};

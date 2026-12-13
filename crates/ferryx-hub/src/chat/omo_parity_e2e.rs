@@ -509,7 +509,12 @@ async fn e2e_messages_missed_while_down_are_answered_once_after_restart() {
     use super::slack_backfill::{read_cursor, run, write_cursor, BotIdentity};
     let pool = crate::storage::memory().await.unwrap();
     let (omo_url, log) = serve(script(&["누락된 요청을 처리했습니다."], false)).await;
-    let config = config(omo_url);
+    // UOWNER is the hub's owner (the first allowed user); UTEAM is an allowed teammate. The
+    // owner is never answered by an omo turn, so his missed message gets the typed notice.
+    let config = SlackTurnConfig {
+        allowed_users: vec!["UOWNER".into(), "UTEAM".into()],
+        ..config(omo_url)
+    };
     let bot = BotIdentity {
         user_id: "UBOT".into(),
         team_id: "T1".into(),
@@ -527,12 +532,13 @@ async fn e2e_messages_missed_while_down_are_answered_once_after_restart() {
                 vec![
                     // CHOME page 1 (newest first) with has_more, then page 2 repeating a boundary.
                     json!({"ok": true, "has_more": true, "messages": [
-                        {"ts": "1003.000000", "user": "UOWNER", "text": "third"},
+                        {"ts": "1003.000000", "user": "UTEAM", "text": "third"},
+                        {"ts": "1002.500000", "user": "UOWNER", "text": "owner ask"},
                         {"ts": "1002.000000", "user": "USTRANGER", "text": "not for us"}
                     ]}),
                     json!({"ok": true, "has_more": false, "messages": [
                         {"ts": "1002.000000", "user": "USTRANGER", "text": "not for us"},
-                        {"ts": "1001.000000", "user": "UOWNER", "text": "first"},
+                        {"ts": "1001.000000", "user": "UTEAM", "text": "first"},
                         {"ts": "1000.000000", "user": "UOWNER", "text": "already answered"}
                     ]}),
                     // DOWNER has no cursor: it is seeded at its newest message, nothing replayed.
@@ -546,7 +552,7 @@ async fn e2e_messages_missed_while_down_are_answered_once_after_restart() {
         run(&config, &pool, &bot, None).await.unwrap()
     })
     .await;
-    assert_eq!(routed, 2);
+    assert_eq!(routed, 3);
     let turn_texts: Vec<String> = log
         .frames
         .lock()
@@ -561,6 +567,13 @@ async fn e2e_messages_missed_while_down_are_answered_once_after_restart() {
     let posts = calls_of(&calls, "chat.postMessage");
     assert_eq!(posts.iter().filter(|p| p["text"] == "누락된 요청을 처리했습니다.").count(), 2);
     assert!(posts.iter().any(|p| p["thread_ts"] == "1001.000000"));
+    let notices: Vec<_> = posts
+        .iter()
+        .filter(|p| p["text"] == super::slack_supervisor::OWNER_NOT_SET_UP_NOTICE)
+        .collect();
+    assert_eq!(notices.len(), 1, "{posts:?}");
+    assert_eq!(notices[0]["thread_ts"], "1002.500000");
+    assert_eq!(posts.len(), 3, "two omo answers and one notice, nothing else: {posts:?}");
     assert_eq!(
         read_cursor(&pool, "UBOT", "CHOME", "")
             .await
@@ -586,7 +599,7 @@ async fn e2e_messages_missed_while_down_are_answered_once_after_restart() {
             "conversations.history",
             vec![
                 // CHOME: Slack's `oldest` boundary repeats the cursor message itself.
-                json!({"ok": true, "messages": [{"ts": "1003.000000", "user": "UOWNER", "text": "third"}]}),
+                json!({"ok": true, "messages": [{"ts": "1003.000000", "user": "UTEAM", "text": "third"}]}),
                 // DOWNER: nothing new since the seed.
                 json!({"ok": true, "messages": [{"ts": "990.000000", "user": "UOWNER", "text": "old dm"}]}),
             ],

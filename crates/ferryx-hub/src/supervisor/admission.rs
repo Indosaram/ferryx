@@ -168,7 +168,8 @@ pub struct AdoptWork {
     pub project_id: Option<String>,
     #[serde(default)]
     pub host_id: Option<String>,
-    /// Used only when the legacy lane has no goal contract of its own.
+    /// Used only when the legacy lane has no goal contract of its own. Empty there means the
+    /// lane's own done check is the one requirement ([`adopt_work`]).
     #[serde(default)]
     pub requirements: Vec<RequirementSpec>,
 }
@@ -557,12 +558,12 @@ pub async fn adopt_work(
         ))
         .into());
     }
-    let lane: Option<(String, String)> =
-        sqlx::query_as("SELECT title, cwd FROM lanes WHERE key = ?")
+    let lane: Option<(String, String, String)> =
+        sqlx::query_as("SELECT title, cwd, done_signals FROM lanes WHERE key = ?")
             .bind(lane_key)
             .fetch_optional(pool)
             .await?;
-    let Some((title, cwd)) = lane else {
+    let Some((title, cwd, done_signals)) = lane else {
         return Err(SupervisorError::NotFound {
             kind: "lane",
             id: lane_key.to_owned(),
@@ -638,7 +639,12 @@ pub async fn adopt_work(
                 verifier: requirement.verifier.clone(),
             })
             .collect(),
-        _ => adopt.requirements.clone(),
+        _ if !adopt.requirements.is_empty() => adopt.requirements.clone(),
+        // A legacy lane without a goal contract (most of them: the legacy goal loop was opt-in)
+        // still has the done check it was launched with; adopt-all names no requirements, so
+        // that check is the adopted goal's one requirement. A lane without one is refused as
+        // an empty contract, and the owner states the work.
+        _ => legacy_done_requirement(&title, &done_signals).into_iter().collect(),
     };
     let work = SubmitWork {
         project_id: adopt.project_id.clone(),
@@ -665,6 +671,17 @@ pub async fn adopt_work(
         None,
     )
     .await
+}
+
+/// The one requirement of an adopted legacy lane that has no goal contract: its own done check,
+/// verbatim. None when the lane has none.
+fn legacy_done_requirement(title: &str, done_signals: &str) -> Option<RequirementSpec> {
+    let check = done_signals.trim();
+    (!check.is_empty()).then(|| RequirementSpec {
+        id: "legacy-done".into(),
+        text: format!("The legacy lane's work is done: {}", title.trim()),
+        verifier: check.to_owned(),
+    })
 }
 
 /// The authorized history of an old channel session as untrusted context: its most recent

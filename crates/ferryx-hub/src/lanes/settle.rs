@@ -36,7 +36,7 @@ use super::settle_close::{
     OBJECTION_EVENT,
 };
 use super::settle_stop::SessionStopper;
-use super::signals::{parse_signals, DoneSignal};
+use super::signals::parse_signals;
 use super::state::{transition, LaneStatus};
 use crate::error::{HubError, Result};
 use crate::storage::now_rfc3339;
