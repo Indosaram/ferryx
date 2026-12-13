@@ -3514,6 +3514,10 @@ mod paired_host_process_tests;
 #[path = "../paired_host/native_operation_tests.rs"]
 mod paired_host_operation_tests;
 
+#[cfg(test)]
+#[path = "paired_fleet_standby_tests.rs"]
+mod paired_fleet_standby_tests;
+
 #[cfg(all(test, unix))]
 mod paired_host_native_tests {
     use super::*;
@@ -7039,6 +7043,22 @@ impl DaemonServer {
         self.paired_fleet.get()
     }
 
+    /// Starts this daemon's watcher over its paired hosts' agent sessions and the forwarder of
+    /// its changes to the desktop, whatever the hub or the supervisor lease does.
+    fn start_paired_fleet(self: &Arc<Self>) {
+        let fleet_owner = Arc::downgrade(self);
+        let watcher = crate::paired_host::fleet_watcher::start(self.paired_hosts.clone(), move || {
+            Self::owns_paired_host_inventory(&fleet_owner)
+        });
+        if let Err(watcher) = self.paired_fleet.set(watcher) {
+            watcher.stop();
+        }
+        if let Some(watcher) = self.paired_fleet.get() {
+            self.remote_state.set_paired_fleet(watcher);
+        }
+        self.spawn_paired_fleet_forwarder();
+    }
+
     /// True while the server is alive and has not handed its authority to a successor.
     fn owns_paired_host_inventory(server: &std::sync::Weak<Self>) -> bool {
         server.upgrade().is_some_and(|server| {
@@ -8653,18 +8673,7 @@ impl DaemonServer {
         self.spawn_account_reconcile(ACCOUNT_RECONCILE_INTERVAL);
         self.spawn_account_probe_scheduler(crate::agent_accounts::PROBE_SCHEDULER_TICK);
         self.spawn_paired_host_route_forwarder();
-        // Paired hosts' agent sessions, watched whatever the hub or the supervisor lease does.
-        let fleet_owner = Arc::downgrade(&self);
-        let watcher = crate::paired_host::fleet_watcher::start(self.paired_hosts.clone(), move || {
-            Self::owns_paired_host_inventory(&fleet_owner)
-        });
-        if let Err(watcher) = self.paired_fleet.set(watcher) {
-            watcher.stop();
-        }
-        if let Some(watcher) = self.paired_fleet.get() {
-            self.remote_state.set_paired_fleet(watcher);
-        }
-        self.spawn_paired_fleet_forwarder();
+        self.start_paired_fleet();
         // Reconcile an external remote desktop worker. The in-process host starts on the first
         // request that needs it, never here. This may block on the worker pipe, so it runs on a
         // blocking worker and never delays readiness.
