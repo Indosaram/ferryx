@@ -15,7 +15,8 @@ describe("desktopSessionTriagePort", () => {
     const request = sessionTriageRequest(session, "done", NOW, "req-1");
     const result = await port.send(request);
 
-    expect(send).toHaveBeenCalledWith("triage", request.body);
+    // The row is on `mac`: the daemon gets the routing envelope beside the triage fields.
+    expect(send).toHaveBeenCalledWith("triage", { ...request.body, hostId: "mac" });
     expect(onChanged).toHaveBeenCalledTimes(1);
     expect(result).toEqual({
       ok: true,

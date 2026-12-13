@@ -2052,6 +2052,37 @@ async fn team_ask(
     Ok(serde_json::json!({ "inbox": settled }))
 }
 
+/// Whether this daemon's own inbox holds the ask `ask_id`. Only a definite "no such ask" is
+/// `false`: a store that cannot be opened or read answers `true`, so the answer runs here and
+/// reports that failure instead of leaving the machine.
+pub(crate) async fn inbox_holds_ask(state: &Arc<RemoteGatewayState>, ask_id: &str) -> bool {
+    use crate::agent_control::inbox::InboxError;
+    let Ok(team) = team_machine(state).await else {
+        return true;
+    };
+    let inbox = team.inbox.clone();
+    let ask_id = ask_id.to_owned();
+    !matches!(team_blocking(move || Ok(inbox.get(&ask_id))).await, Ok(Err(InboxError::NotFound)))
+}
+
+/// Test-only: opens a non-blocking question for `session_id` in this daemon's inbox and returns
+/// its ask id.
+#[cfg(test)]
+pub(crate) async fn open_ask_for_test(state: &Arc<RemoteGatewayState>, session_id: &str) -> String {
+    use crate::agent_control::inbox::{InboxKind, OpenAskRequest};
+    let team = team_machine(state).await.expect("the team machine");
+    let request = OpenAskRequest {
+        request_id: format!("ask-{session_id}"),
+        session_id: session_id.into(),
+        kind: InboxKind::Question,
+        question: "Ship it?".into(),
+        options: Vec::new(),
+        blocking: false,
+        replace_key: None,
+    };
+    team.inbox.open_ask(request, 1).expect("the ask opens").item_id
+}
+
 /// The person answers one ask: in plain text for a question, or with a sealed envelope only for
 /// a secret request ([`record_inbox_answer`]). Supplying both is refused.
 async fn team_inbox_answer(

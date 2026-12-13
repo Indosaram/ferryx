@@ -468,15 +468,28 @@ pub async fn cmd_agent_control_team(
     op: String,
     body: serde_json::Value,
 ) -> Result<serde_json::Value, IpcError> {
-    control_result(daemon_client.send_request(team_request(&op, body)?).await?)
+    control_result(daemon_client.send_request(team_request(&op, body, &local_host_id())?).await?)
 }
 
 /// The `AgentControl` request for one named team operation. The name must be a team operation
-/// and the body must parse as that operation, the same check the remote route makes.
-fn team_request(op_name: &str, mut body: serde_json::Value) -> Result<DaemonRequest, IpcError> {
+/// and the body must parse as that operation, the same check the remote route makes. A top-level
+/// `hostId` (the host part of the panel row's session ref) is the routing envelope: it is lifted
+/// out of the body and names the pane's machine by the [`agent_target`] rule, so `local` or this
+/// machine's own id runs here and any other host is reached through its paired route (on a
+/// standby, through the lease holder).
+fn team_request(op_name: &str, mut body: serde_json::Value, local_host_id: &str) -> Result<DaemonRequest, IpcError> {
     let fields = body
         .as_object_mut()
         .ok_or_else(|| IpcError::new(IpcErrorCode::InvalidArgument, "the team operation body is not an object"))?;
+    let host_id = match fields.remove("hostId") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(host)) if !host.is_empty() => {
+            (host != ferryx_hub::agent_control::LOCAL_HOST_ID && host != local_host_id).then_some(host)
+        }
+        Some(_) => {
+            return Err(IpcError::new(IpcErrorCode::InvalidArgument, "the team operation hostId is not a host id"))
+        }
+    };
     let supervisor_fence = fields.remove("supervisorFence").and_then(|value| value.as_u64());
     let supervisor_account =
         fields.remove("supervisorAccount").and_then(|value| value.as_str().map(str::to_string));
@@ -490,7 +503,7 @@ fn team_request(op_name: &str, mut body: serde_json::Value) -> Result<DaemonRequ
             ))
         }
     };
-    Ok(DaemonRequest::AgentControl { request, host_id: None, supervisor_fence, supervisor_account })
+    Ok(DaemonRequest::AgentControl { request, host_id, supervisor_fence, supervisor_account })
 }
 
 fn deliver_request(session_id: String, text: String, request_id: String) -> DaemonRequest {
@@ -807,6 +820,37 @@ pub async fn cmd_supervisor_dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The routing envelope: a row on this machine runs here, a row on another host names it, and
+    /// the envelope never reaches the operation body.
+    #[test]
+    fn a_team_operation_routes_by_its_host_id_envelope() {
+        let triage = |host: serde_json::Value| {
+            serde_json::json!({ "requestId": "r1", "sessionId": "s9", "state": "done", "hostId": host })
+        };
+        let host_of = |request: DaemonRequest| match request {
+            DaemonRequest::AgentControl { request, host_id, .. } => {
+                assert!(matches!(request, AgentControlOp::Triage(ref payload) if payload.session_id == "s9"), "{request:?}");
+                host_id
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(host_of(team_request("triage", triage(serde_json::json!("local")), "studio").unwrap()), None);
+        assert_eq!(host_of(team_request("triage", triage(serde_json::json!("studio")), "studio").unwrap()), None);
+        assert_eq!(host_of(team_request("triage", triage(serde_json::Value::Null), "studio").unwrap()), None);
+        let pro = "https://relay.example.test/host/mach-pro";
+        assert_eq!(host_of(team_request("triage", triage(serde_json::json!(pro)), "studio").unwrap()), Some(pro.to_owned()));
+        let draft = serde_json::json!({ "requestId": "r2", "sessionId": "s9", "draftRequestId": "d1", "hostId": pro });
+        let DaemonRequest::AgentControl { request, host_id, .. } = team_request("clearUnknownDraft", draft, "studio").unwrap() else {
+            panic!("not agent control");
+        };
+        assert!(matches!(request, AgentControlOp::ClearUnknownDraft(_)), "{request:?}");
+        assert_eq!(host_id.as_deref(), Some(pro));
+        for bad in [serde_json::json!(7), serde_json::json!("")] {
+            let error = team_request("triage", triage(bad), "studio").unwrap_err();
+            assert_eq!(error.code, IpcErrorCode::InvalidArgument);
+        }
+    }
 
     #[test]
     fn a_move_refusal_keeps_its_code_and_details() {

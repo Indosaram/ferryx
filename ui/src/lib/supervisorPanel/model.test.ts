@@ -5,12 +5,14 @@ import { panelSnapshotFixture } from "./fixtures";
 import {
   applyPanelEvent,
   buildPanelView,
+  clearUnknownDraftRequest,
   computeSnoozeUntilMs,
   deliveryPill,
   deliveryStateOfRefusal,
   dropTriageRequest,
   formatStatusLine,
   holdItemsOf,
+  inboxAnswerRequest,
   isReplyUnverified,
   nextSnoozeWakeMs,
   parseMentions,
@@ -739,6 +741,20 @@ describe("session triage", () => {
       expectedRevision: 4,
     });
     expect(sessionTriageRequest(session, "done", new Date(NOW), "req-2").body).not.toHaveProperty("snoozeUntilMs");
+  });
+
+  it("routes a pane operation by its row's host beside the body, never in it", () => {
+    const pro = "https://relay.ferryx.dev/host/mach-pro";
+    const triage = sessionTriageRequest(fleetSession({ sessionRef: `${pro}:s-9`, episodeId: "ep-1" }), "done", new Date(NOW), "req-1");
+    expect(triage.hostId).toBe(pro);
+    expect(triage.body.sessionId).toBe("s-9");
+    expect(triage.body).not.toHaveProperty("hostId");
+    const clear = clearUnknownDraftRequest("omarchy:pane:7", "send-9", "req-2");
+    expect(clear.hostId).toBe("omarchy");
+    expect(clear.body).toEqual({ requestId: "req-2", sessionId: "pane:7", draftRequestId: "send-9" });
+    expect(sessionTriageRequest(fleetSession({ sessionRef: "local:s-1" }), "done", new Date(NOW), "req-3").hostId).toBe("local");
+    expect(clearUnknownDraftRequest("bare", "send-1", "req-4")).not.toHaveProperty("hostId");
+    expect(inboxAnswerRequest("ask-1", "yes", "req-5")).not.toHaveProperty("hostId");
   });
 
   it("undoes with the daemon's handle as an open mark fenced on the revision it produced", () => {

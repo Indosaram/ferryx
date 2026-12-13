@@ -1,6 +1,7 @@
 // The desktop's SessionTriagePort: Done / Snooze / Undo, inbox answers (sealed secrets included)
 // and held-draft clears go to this machine's daemon as agent-control team operations, with the
-// same camelCase bodies the phone posts to `POST /api/v1/agent-control/team/{op}`.
+// same camelCase bodies the phone posts to `POST /api/v1/agent-control/team/{op}`, plus the
+// request's `hostId` routing envelope for a pane on another machine.
 import { agentControlTeam, isStructuredIpcError, onSupervisorPanelEvent } from "../tauri";
 import type { UndoHandle } from "./contract";
 import { parseMutationFailedEvent, type AgentControlRequest, type MutationFailedEvent } from "./model";
@@ -67,7 +68,9 @@ export function desktopSessionTriagePort(deps: DesktopTriagePortDeps = {}): Sess
   return {
     send: async (request) => {
       try {
-        const result = desktopTriageReply(request, await send(request.op, request.body));
+        // The daemon lifts the `hostId` envelope out of the body and routes by it.
+        const body = request.hostId ? { ...(request.body as Record<string, unknown>), hostId: request.hostId } : request.body;
+        const result = desktopTriageReply(request, await send(request.op, body));
         deps.onChanged?.();
         return result;
       } catch (error) {

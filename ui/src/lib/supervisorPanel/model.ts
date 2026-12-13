@@ -2,7 +2,7 @@
 // `applyPanelEvent` folds owner event frames into a PanelSnapshot and
 // `buildPanelView` derives the sections the panel renders. No I/O, no clocks:
 // callers pass `nowMs`.
-import { backendSessionIdOf, effectiveAttentionGroup, groupOf, type AttentionGroup } from "../attentionGroup";
+import { backendSessionIdOf, effectiveAttentionGroup, groupOf, hostIdOf, type AttentionGroup } from "../attentionGroup";
 import {
   failedDeliveryState,
   isOutcomeUnknownCode,
@@ -768,6 +768,18 @@ export interface AgentControlRequest<B> {
   /** The team-machine operation name (`POST /api/v1/agent-control/team/{op}` takes the same body). */
   readonly op: "triage" | "inboxAnswer" | "clearUnknownDraft";
   readonly body: B;
+  /**
+   * Routing envelope beside the body (never in it): the host part of the panel row's session ref,
+   * so the desktop daemon reaches the pane's machine (through the holder on a standby). Absent
+   * for an operation that names no pane.
+   */
+  readonly hostId?: string;
+}
+
+/** The `hostId` envelope of a request about `sessionRef`, empty for a bare id. */
+function routedTo(sessionRef: SessionRef): { hostId?: string } {
+  const hostId = hostIdOf(sessionRef);
+  return hostId ? { hostId } : {};
 }
 
 export interface SessionTriageBody {
@@ -792,6 +804,7 @@ function triageRequest(sessionRef: SessionRef, body: Omit<SessionTriageBody, "se
     path: `${AGENT_CONTROL_API}/sessions/${encodeURIComponent(sessionId)}/triage`,
     op: "triage",
     body: { ...body, sessionId },
+    ...routedTo(sessionRef),
   };
 }
 
@@ -891,6 +904,7 @@ export function clearUnknownDraftRequest(
     path: `${AGENT_CONTROL_API}/sessions/${encodeURIComponent(sessionId)}/clear-unknown-draft`,
     op: "clearUnknownDraft",
     body: { requestId, sessionId, draftRequestId },
+    ...routedTo(sessionRef),
   };
 }
 

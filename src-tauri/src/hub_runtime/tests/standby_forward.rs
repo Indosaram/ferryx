@@ -257,6 +257,76 @@ async fn triage_of_a_holder_pane_is_forwarded_with_the_bare_session_id() {
     assert_eq!(sent[0]["control"]["operation"]["sessionId"], "s9");
 }
 
+fn team_op(body: Value) -> AgentControlOp {
+    serde_json::from_value(body).expect("a team operation")
+}
+
+fn triage_op() -> AgentControlOp {
+    team_op(json!({ "op": "triage", "requestId": "t1", "sessionId": "s9", "state": "done" }))
+}
+
+/// The panel's triage and held-draft clear of a holder pane carry the holder's host id (the
+/// `hostId` envelope): each reaches the holder once as Team, with its own `local` host and the
+/// bare backend session id.
+#[tokio::test]
+async fn team_triage_and_draft_clear_of_a_holder_pane_reach_the_holder_once() {
+    let standby = Standby::seeded().await;
+    let clear = team_op(json!({ "op": "clearUnknownDraft", "requestId": "c1", "sessionId": "s9", "draftRequestId": "d1" }));
+    for (op, name) in [(triage_op(), "triage"), (clear, "clearUnknownDraft")] {
+        standby.hosts.sent.lock().clear();
+        let answer = standby.respond(&agent_control(Some(&pro()), op)).await;
+        assert!(matches!(answer, Some(DaemonResponse::AgentControlOk { .. })), "{name}: {answer:?}");
+        let sent = standby.sent();
+        assert_eq!(sent.len(), 1, "{name}: {sent:?}");
+        assert_eq!(sent[0]["control"]["action"], "team");
+        assert_eq!(sent[0]["control"]["hostId"], "local");
+        assert_eq!(sent[0]["control"]["operation"]["op"], name);
+        assert_eq!(sent[0]["control"]["operation"]["sessionId"], "s9");
+    }
+}
+
+/// Triage of this machine's own row, or of a machine this standby paired itself, never goes
+/// to the holder.
+#[tokio::test]
+async fn team_triage_of_a_local_row_stays_local_on_a_standby() {
+    let standby = Standby::seeded().await;
+    assert!(standby.respond(&agent_control(None, triage_op())).await.is_none());
+    assert!(standby.respond(&agent_control(Some(&win_on_air()), triage_op())).await.is_none());
+    assert!(standby.sent().is_empty(), "nothing went to the holder");
+}
+
+/// An inbox answer names its ask, never a pane: an ask this machine's inbox holds is answered
+/// here, and one it does not hold (the holder's panel showed it) goes to the holder once.
+#[tokio::test]
+async fn an_inbox_answer_this_machine_does_not_hold_goes_to_the_holder() {
+    let standby = Standby::seeded().await;
+    let server = DaemonServer::new();
+    let dir = tempfile::tempdir().expect("temp dir");
+    crate::remote::server::agent_control_service::use_team_machine_store_for_test(
+        server.remote_state(),
+        dir.path().join("team-machine-state.v1.json"),
+    );
+    let answer = |ask_id: &str| {
+        agent_control(
+            None,
+            team_op(json!({ "op": "inboxAnswer", "requestId": "a1", "askId": ask_id, "answer": "yes" })),
+        )
+    };
+    let held = crate::remote::server::agent_control_service::open_ask_for_test(server.remote_state(), "air-pane").await;
+    let here = holder_response_via(&standby.route(), server.remote_state(), &answer(&held), false).await;
+    assert!(here.is_none(), "an ask held here is answered here: {here:?}");
+    assert!(standby.sent().is_empty(), "nothing went to the holder");
+
+    let forwarded = holder_response_via(&standby.route(), server.remote_state(), &answer("ask-on-pro"), false).await;
+    assert!(matches!(forwarded, Some(DaemonResponse::AgentControlOk { .. })), "{forwarded:?}");
+    let sent = standby.sent();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0]["control"]["action"], "team");
+    assert!(sent[0]["control"]["hostId"].is_null(), "the holder's own inbox: {sent:?}");
+    assert_eq!(sent[0]["control"]["operation"]["op"], "inboxAnswer");
+    assert_eq!(sent[0]["control"]["operation"]["askId"], "ask-on-pro");
+}
+
 /// A pane on a machine only the holder paired keeps the holder's URL id: its stop and answer
 /// go through the holder under that id, unchanged.
 #[tokio::test]

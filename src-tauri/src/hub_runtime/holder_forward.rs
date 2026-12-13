@@ -30,7 +30,7 @@ pub(crate) struct HolderRoute<'a> {
 /// it from the owner: its pause gets this daemon's standby refusal, and its agent control keeps
 /// the paired agent-control path the holder's agent-control switch gates.
 pub(crate) async fn holder_response(
-    state: &RemoteGatewayState,
+    state: &Arc<RemoteGatewayState>,
     request: &DaemonRequest,
     pane_peer: bool,
 ) -> Option<DaemonResponse> {
@@ -43,7 +43,7 @@ pub(crate) async fn holder_response(
 /// [`holder_response`] on a standby whose holder link is `route`.
 pub(crate) async fn holder_response_via(
     route: &HolderRoute<'_>,
-    state: &RemoteGatewayState,
+    state: &Arc<RemoteGatewayState>,
     request: &DaemonRequest,
     pane_peer: bool,
 ) -> Option<DaemonResponse> {
@@ -52,11 +52,32 @@ pub(crate) async fn holder_response_via(
     {
         return None;
     }
+    // An inbox answer or cancel names its ask, never a pane: an ask this machine's own inbox holds
+    // is answered here, and any other is one the holder's panel showed, so it goes to the holder.
+    if let Some(ask_id) = inbox_ask_of(request) {
+        if crate::remote::server::agent_control_service::inbox_holds_ask(state, ask_id).await {
+            return None;
+        }
+    }
     if matches!(request, DaemonRequest::SupervisorSnapshot) {
         let local = supervisor_snapshot(state).await;
         return Some(DaemonResponse::SupervisorSnapshotOk { snapshot: holder_snapshot(route, local).await });
     }
     respond(route, request).await
+}
+
+/// The ask an owner's inbox answer or cancel names, when it carries no host and no fence.
+fn inbox_ask_of(request: &DaemonRequest) -> Option<&str> {
+    match request {
+        DaemonRequest::AgentControl {
+            request: AgentControlOp::InboxAnswer(crate::agent_control::InboxAnswerPayload { ask_id, .. })
+                | AgentControlOp::InboxCancel(crate::agent_control::InboxCancelPayload { ask_id, .. }),
+            host_id: None,
+            supervisor_fence: None,
+            supervisor_account: None,
+        } => Some(ask_id.as_str()),
+        _ => None,
+    }
 }
 
 /// Whether this daemon is on standby (a lease holder other than itself is named).
@@ -79,7 +100,9 @@ pub(crate) enum HolderCall {
 }
 
 /// The forwarding table: the call a desktop request becomes on a standby and the daemon answer
-/// its result is, or `None` for a request this daemon serves itself.
+/// its result is, or `None` for a request this daemon serves itself. An inbox answer or cancel
+/// without a host is in the table: [`holder_response_via`] has already kept one whose ask this
+/// machine holds.
 pub(crate) async fn respond(route: &HolderRoute<'_>, request: &DaemonRequest) -> Option<DaemonResponse> {
     use DaemonRequest as R;
     use SupervisorPeerControl as C;
@@ -160,6 +183,16 @@ pub(crate) async fn respond(route: &HolderRoute<'_>, request: &DaemonRequest) ->
                 |result| DaemonResponse::AgentControlOk { result },
             )
         }
+        // The owner's answer or cancel of an ask this machine's inbox does not hold: the holder's.
+        R::AgentControl {
+            request: operation @ (AgentControlOp::InboxAnswer(_) | AgentControlOp::InboxCancel(_)),
+            host_id: None,
+            supervisor_fence: None,
+            supervisor_account: None,
+        } => (
+            HolderCall::Control(C::Team { host_id: None, operation: operation.clone() }),
+            |result| DaemonResponse::AgentControlOk { result },
+        ),
         _ => return None,
     };
     Some(match forward(route, call).await {

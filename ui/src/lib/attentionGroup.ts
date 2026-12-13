@@ -132,6 +132,12 @@ export function backendSessionIdOf(sessionRef: string): string {
   return sessionRef.slice(at + 1);
 }
 
+/** The host id a `<hostId>:<backendSessionId>` ref names (`local` for this machine); null for a bare id. */
+export function hostIdOf(sessionRef: string): string | null {
+  const backend = backendSessionIdOf(sessionRef);
+  return backend.length < sessionRef.length ? sessionRef.slice(0, sessionRef.length - backend.length - 1) : null;
+}
+
 /**
  * The lease a surface may judge a session by. A paired host's clock may skew from ours, so only a
  * local session's lease counts; a paired session follows its host watcher's `stale` flag instead.
