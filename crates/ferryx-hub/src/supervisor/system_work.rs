@@ -15,9 +15,10 @@
 //!   session and never answers or asks a project question.
 //! - A system-scope request never reaches the Slack handler: the system tools answer every
 //!   request of their scope themselves.
-//! - This is the only loop that dispatches lane events: the legacy Slack system-turn loop was
-//!   removed with the legacy intake (hardening plan B2). A hub without an engine dispatches none;
-//!   its events stay queued and are never answered by another model.
+//! - This is the only loop that runs lane events as model turns: the legacy Slack system-turn
+//!   loop was removed with the legacy intake (hardening plan B2). A hub without an engine runs
+//!   [`relay_without_engine`] instead: each batch goes to its session through the report gate as
+//!   received ([`report_unhandled`]), so no event is stranded and no other model answers it.
 //! - A batch is receipted when its turn is admitted. When the engine turn
 //!   then fails, the batch's text goes to its session through the report gate as received
 //!   ([`report_unhandled`]), so an owner-urgent event is never lost to an engine fault.
@@ -226,7 +227,7 @@ impl SystemTurns {
                 }
                 Err(fault) => {
                     tracing::warn!(%fault, "the system turn failed; its events go to the owner as received");
-                    if let Err(error) = report_unhandled(&pool, &key, &text, urgent).await {
+                    if let Err(error) = report_unhandled(&pool, &key, &text, urgent, ENGINE_FAILED).await {
                         tracing::warn!(%error, "the events of a failed system turn were not queued");
                     }
                 }
@@ -280,14 +281,12 @@ async fn report_unhandled(
     key: &SessionKey,
     event: &str,
     urgent: bool,
+    why: (&'static str, &'static str),
 ) -> crate::Result<Decision> {
     let target = key.storage_key();
     let salience = if urgent { Salience::Action } else { Salience::Fyi };
     let event_hash = report_gate::state_hash(event);
-    let line = crate::locale::text(
-        "엔진이 허브 이벤트를 처리하지 못해 받은 그대로 전달합니다.",
-        "The supervisor engine could not handle these hub events; here they are as received.",
-    );
+    let line = crate::locale::text(why.0, why.1);
     // Each failed batch is its own state: `dispatch_tick` already withholds a repeated fact, and
     // the same text failing again later is news the owner has not been told.
     let id = uuid::Uuid::new_v4().to_string();
@@ -303,6 +302,52 @@ async fn report_unhandled(
     let text = format!("{}\n{event}", report.body);
     let (decision, _) = report_gate::queue_delivery(pool, &target, &report, false, &text, None).await?;
     Ok(decision)
+}
+
+/// Why a batch went to the owner as received: the engine's turn failed.
+const ENGINE_FAILED: (&str, &str) = (
+    "엔진이 허브 이벤트를 처리하지 못해 받은 그대로 전달합니다.",
+    "The supervisor engine could not handle these hub events; here they are as received.",
+);
+
+/// Why a batch went to the owner as received: this hub runs no supervisor engine.
+const NO_ENGINE: (&str, &str) = (
+    "이 허브에는 감독 엔진이 없어 허브 이벤트를 받은 그대로 전달합니다.",
+    "No supervisor engine runs on this hub, so these hub events are delivered as received.",
+);
+
+/// One lane-event tick of a hub without an engine: every due batch goes to the session it was
+/// addressed to through the report gate as received (an Action report for the owner DM lead,
+/// an FYI otherwise), and is receipted only once the gate took it. A batch the gate did not
+/// take stays queued for the next tick. Returns the batches delivered.
+pub async fn relay_without_engine(
+    pool: &SqlitePool,
+    lead: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> crate::Result<usize> {
+    crate::lanes::dispatch::dispatch_tick(pool, now, |key, text| async move {
+        let urgent = key.storage_key() == lead;
+        match report_unhandled(pool, &key, &text, urgent, NO_ENGINE).await {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::warn!(%error, "a hub event batch was not queued for the owner; it stays queued");
+                false
+            }
+        }
+    })
+    .await
+}
+
+/// The lane-event loop of a hub without an engine: every 5 s one [`relay_without_engine`].
+pub async fn serve_without_engine(pool: SqlitePool, lead: String) {
+    let mut ticks = tokio::time::interval(std::time::Duration::from_secs(5));
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        ticks.tick().await;
+        if let Err(error) = relay_without_engine(&pool, &lead, chrono::Utc::now()).await {
+            tracing::warn!(%error, "lane event relay tick failed; events remain queued");
+        }
+    }
 }
 
 /// The engine's lane-event loop: every 5 s one [`SystemTurns::tick`].
@@ -441,6 +486,37 @@ pub(crate) mod tests {
         turns.settled().await;
         assert_eq!(system_prompts(&harness).len(), 1);
         assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL").await, 0);
+    }
+
+    /// A hub without an engine strands no lane event: each batch reaches its session through the
+    /// report gate as received (the owner-urgent one now, the routine one in the digest), is
+    /// receipted once, and no model runs.
+    #[tokio::test]
+    async fn without_an_engine_lane_events_reach_the_owner_as_received_once() {
+        let pool = owner_pool().await;
+        let urgent = "a cron job failed three times";
+        let routine = "nightly build retried";
+        queue_event(&pool, &dm(), "cron_problem", urgent).await;
+        queue_event(&pool, &home(), "action_loop", routine).await;
+        assert_eq!(relay_without_engine(&pool, &dm(), chrono::Utc::now()).await.unwrap(), 2);
+        let outbox: Vec<(String, String)> = sqlx::query_as("SELECT session_key, text FROM chat_outbox")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(outbox.len(), 1, "{outbox:?}");
+        assert_eq!(outbox[0].0, dm());
+        assert!(outbox[0].1.contains(urgent) && outbox[0].1.contains("cron_problem"), "{outbox:?}");
+        let digested: Vec<String> = sqlx::query_scalar(
+            "SELECT quote FROM report_digest_pending WHERE source = 'system_turn'",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(digested.len(), 1, "{digested:?}");
+        assert!(digested[0].contains(routine), "{digested:?}");
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL").await, 0);
+        assert_eq!(relay_without_engine(&pool, &dm(), chrono::Utc::now()).await.unwrap(), 0, "delivered once");
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM report_suppressions").await, 2);
     }
 
     #[tokio::test]
