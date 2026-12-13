@@ -7482,7 +7482,7 @@ export const RemoteHostConnection: React.FC<{
         </div>
       }
       contextTitle={model.context.workspaceId ? contextName(model.context) : null}
-      loading={isAccountMode && accountInventoryLoading && accountInventoryRead !== "stalled"}
+      loading={isAccountMode && accountInventoryLoading}
     >
       <RemoteWorkspaceMirror
         inline

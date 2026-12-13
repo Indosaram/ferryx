@@ -27,15 +27,12 @@ export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, mail
       : 0;
   const tabs: PhoneDestination[] = ["supervisor", "worktrees"];
   if (mail !== undefined) tabs.push("mail");
-  if (fleet !== undefined) tabs.push("fleet");
   const currentTab: PhoneDestination | null =
     destination === "supervisor" || destination === "worktrees"
       ? destination
       : showMail
         ? "mail"
-        : showFleet
-          ? "fleet"
-          : null;
+        : null;
   const currentTabIndex = currentTab ? tabs.indexOf(currentTab) : -1;
 
   return (
