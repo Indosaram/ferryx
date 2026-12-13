@@ -77,7 +77,7 @@ async fn pin_attach(
     prologue_session: &str,
     enrollment_epoch: &str,
 ) -> anyhow::Result<RelayAttachedStream> {
-    let (stream, _) = tokio_tungstenite::connect_async(url)
+    let (stream, _) = tokio_tungstenite::connect_async_with_config(url, None, true)
         .await
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     attach_opaque_session(
@@ -351,7 +351,7 @@ pub async fn attach_paired_session_with_candidates_and_path(
                     let url = attach_ws_url(&candidate.base_origin, &s, is_relay);
                     let prologue_session = prologue_session_id(&candidate, &s).to_string();
                     let start = std::time::Instant::now();
-                    let (stream, _) = tokio_tungstenite::connect_async(url)
+                    let (stream, _) = tokio_tungstenite::connect_async_with_config(url, None, true)
                         .await
                         .map_err(|_| ())?;
                     let attached = attach_opaque_session(
@@ -415,7 +415,7 @@ pub async fn attach_paired_session_with_candidates_and_path(
     let url = attach_ws_url(&chosen_origin, session_id, is_relay);
     let prologue_session = if is_relay { session_id } else { DIRECT_ATTACH_SESSION_ID };
 
-    let (stream, _) = tokio_tungstenite::connect_async(url).await?;
+    let (stream, _) = tokio_tungstenite::connect_async_with_config(url, None, true).await?;
     let attached = attach_opaque_session(
         stream,
         &identity,

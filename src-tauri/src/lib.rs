@@ -1704,9 +1704,15 @@ fn start_remote_event_bridge<R: tauri::Runtime>(
         loop {
             match daemon_client.subscribe_remote_events().await {
                 Ok(mut events) => {
-                    retry = INITIAL_RETRY;
                     let _ = app.emit("desktop_local_projects_resync", ());
+                    let mut delivered = false;
                     while let Some(event) = events.recv().await {
+                        // Only a subscription that carried an event resets the backoff, so a
+                        // daemon that accepts and closes at once cannot spin this loop.
+                        if !delivered {
+                            delivered = true;
+                            retry = INITIAL_RETRY;
+                        }
                         crate::ipc::debug::record_webview_emit(&event.event, &event.payload);
                         if let Err(error) = app.emit(event.event.as_str(), event.payload) {
                             tracing::debug!("Failed to relay remote event: {error}");

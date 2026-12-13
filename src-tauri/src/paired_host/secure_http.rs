@@ -847,7 +847,7 @@ async fn establish_stream_with_path(
                             ws_base.trim_end_matches('/')
                         );
                         let (ws, _) =
-                            tokio_tungstenite::connect_async(url)
+                            tokio_tungstenite::connect_async_with_config(url, None, true)
                                 .await
                                 .map_err(|error| {
                                     record_candidate_failure(
@@ -879,7 +879,7 @@ async fn establish_stream_with_path(
                         .replacen("https://", "wss://", 1)
                         .replacen("http://", "ws://", 1);
                     let url = format!("{}/api/v1/attach", ws_base.trim_end_matches('/'));
-                    let (ws, _) = tokio_tungstenite::connect_async(url)
+                    let (ws, _) = tokio_tungstenite::connect_async_with_config(url, None, true)
                         .await
                         .map_err(|error| {
                             record_candidate_failure(

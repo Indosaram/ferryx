@@ -1688,12 +1688,16 @@ export function EmailList({
       const failure = await archiveByTarget(idsByTarget, archived);
       if (failure) throw failure.reason;
       if (archived.length > 0) {
-        onEmailsRemoved?.(archived);
-        archived.forEach((id) => void emitMailUpdated(id, "move"));
         toast("success", t("smartInbox.archivedSection", { count: archived.length, section: t(`smartInbox.${sectionKey === "personal" ? "priority" : sectionKey === "notification" ? "notifications" : sectionKey === "newsletter" ? "newsletters" : sectionKey === "promotion" ? "promotions" : "pinned"}`) }));
       }
     } catch (err) {
       toast("error", getErrorMessage(err, t("email.batchFailed")));
+    } finally {
+      // Folders that moved leave the list even when another folder's move failed.
+      if (archived.length > 0) {
+        onEmailsRemoved?.(archived);
+        archived.forEach((id) => void emitMailUpdated(id, "move"));
+      }
     }
   }, [archiveFolderId, archiveFolders, emailById, onEmailsRemoved, t, toast]);
 

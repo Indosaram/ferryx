@@ -1111,6 +1111,9 @@ fn request_is_retry_safe(req: &DaemonRequest) -> bool {
             | DaemonRequest::Ping
             | DaemonRequest::MachineSessionDetail { .. }
             | DaemonRequest::Spawn { .. }
+            // Idempotent: an unchanged registration is a no-op and a root mismatch is the same
+            // deterministic error, so a stale pooled connection may be retried.
+            | DaemonRequest::RegisterWorkspace { .. }
             | DaemonRequest::Hibernate { .. }
             | DaemonRequest::Suspend { .. }
             | DaemonRequest::Resume { .. }

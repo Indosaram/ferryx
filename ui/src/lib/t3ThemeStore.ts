@@ -1,5 +1,6 @@
 import { parseT3ThemeFile, type ThemeColorRole } from "./themePalettes";
 import type { ThemeDocumentV1 } from "./themeDocument";
+import { mapLimit } from "./mapLimit";
 
 /**
  * Client for the t3code community theme store (t3themes.com, sourced from
@@ -112,21 +113,6 @@ function textField(raw: unknown, key: string): string | null {
   if (!isRecord(raw)) return null;
   const value = raw[key];
   return typeof value === "string" && value.trim() ? value.trim() : null;
-}
-
-/** Maps `tasks` with at most `limit` in flight, preserving input order. */
-async function mapLimit<T, R>(items: T[], limit: number, run: (item: T) => Promise<R>): Promise<R[]> {
-  const results = new Array<R>(items.length);
-  let next = 0;
-  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    for (;;) {
-      const index = next++;
-      if (index >= items.length) return;
-      results[index] = await run(items[index]);
-    }
-  });
-  await Promise.all(workers);
-  return results;
 }
 
 async function loadOne(fetchImpl: T3StoreFetch, entry: { id: string; addedAt: number }): Promise<T3StoreTheme | null> {

@@ -16,6 +16,7 @@ import {
   type WorkspaceTab,
 } from "../lib/types";
 import { isSameWorktreePath } from "../components/sidebar/sidebarSupervisor";
+import { mapLimit } from "../lib/mapLimit";
 import { isStandbyBackendSessionId } from "../lib/sessionLifecycle";
 import { normalizeLayout } from "./layout";
 import { clampRatio, collectLeafIds, type PaneDirection } from "./paneTree";
@@ -889,10 +890,12 @@ export async function publishPersistedLayouts(
   transportFor: (workspaceId: string) => LayoutSyncTransport,
   skipWorkspaceId: string | null,
 ): Promise<string[]> {
-  // Each workspace is its own document, so the reads and seeds run side by side; a save with many
-  // inactive workspaces then costs one round trip instead of one per workspace.
-  const outcomes = await Promise.all(
-    Array.from(workspaces, async (workspace): Promise<string | null> => {
+  // Each workspace is its own document, so the reads and seeds run side by side, a few at a time:
+  // each read opens its own daemon connection, so the fan-out stays bounded.
+  const outcomes = await mapLimit(
+    Array.from(workspaces),
+    PUBLISH_LAYOUT_CONCURRENCY,
+    async (workspace): Promise<string | null> => {
       if (workspace.workspaceId === skipWorkspaceId) return null;
       if (workspace.target?.kind === "pairedDaemon") return null;
       const transport = transportFor(workspace.workspaceId);
@@ -915,10 +918,12 @@ export async function publishPersistedLayouts(
       if (tabs.length === 0) return null;
       const result = await transport.put(0, tabs);
       return result.conflict ? null : workspace.workspaceId;
-    }),
+    },
   );
   return outcomes.filter((id): id is string => id !== null);
 }
+
+const PUBLISH_LAYOUT_CONCURRENCY = 4;
 
 export type LayoutSyncLoopOptions = {
   transport: LayoutSyncTransport;
