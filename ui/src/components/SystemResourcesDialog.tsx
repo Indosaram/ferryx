@@ -680,6 +680,16 @@ export function SystemResourcesDialog({
   const [killing, setKilling] = useState(false);
   const [killError, setKillError] = useState<string | null>(null);
   const alive = useRef(true);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  // The dialog plays its exit animation before the parent unmounts it. With no running
+  // animation (reduced motion, or an environment without the Web Animations API) it closes at once.
+  const [closing, setClosing] = useState(false);
+  const requestClose = useCallback(() => setClosing(true), []);
+  useEffect(() => {
+    if (!closing) return;
+    const dialog = dialogRef.current;
+    if (!dialog || typeof dialog.getAnimations !== "function" || dialog.getAnimations().length === 0) onClose();
+  }, [closing, onClose]);
 
   const hostMap = useSyncExternalStore(remoteHostStore.subscribe, () => remoteHostStore.getState().hosts);
   const hosts = resourceHosts(hostMap);
@@ -944,11 +954,11 @@ export function SystemResourcesDialog({
         if (!killing) setKillTarget(null);
         return;
       }
-      onClose();
+      requestClose();
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [onClose, killTarget, killing]);
+  }, [requestClose, killTarget, killing]);
 
   const machines: MachineEntry[] = [
     {
@@ -1054,18 +1064,30 @@ export function SystemResourcesDialog({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
-      onMouseDown={onClose}
+      className={cn(
+        "fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4",
+        closing && "pointer-events-none animate-out fade-out-0 fill-mode-forwards duration-quick motion-reduce:animate-none",
+      )}
+      onMouseDown={requestClose}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label="System resources"
         data-testid="system-resources-dialog"
         className={floatingSurface(
-          "relative flex h-[82vh] max-h-[760px] w-full max-w-5xl animate-enter flex-col overflow-hidden rounded-xl motion-reduce:animate-none",
+          cn(
+            "relative flex h-[82vh] max-h-[760px] w-full max-w-5xl flex-col overflow-hidden rounded-xl motion-reduce:animate-none",
+            closing
+              ? "animate-out fade-out-0 zoom-out-[0.96] fill-mode-forwards duration-quick ease-out-expo"
+              : "animate-enter",
+          ),
         )}
         onMouseDown={(event) => event.stopPropagation()}
+        onAnimationEnd={(event) => {
+          if (closing && event.target === event.currentTarget) onClose();
+        }}
       >
         <header className="flex shrink-0 items-center gap-2.5 border-b border-border bg-card px-4 py-3">
           <Activity aria-hidden="true" className="size-4 shrink-0 text-status-success" />
@@ -1077,7 +1099,7 @@ export function SystemResourcesDialog({
             <IconButton label="Refresh now" size="sm" onClick={refreshAll}>
               <RefreshCw className="size-3.5" />
             </IconButton>
-            <IconButton label="Close system resources" size="sm" onClick={onClose}>
+            <IconButton label="Close system resources" size="sm" onClick={requestClose}>
               <X className="size-3.5" />
             </IconButton>
           </span>
