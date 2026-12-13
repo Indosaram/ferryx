@@ -8854,6 +8854,11 @@ impl DaemonServer {
                         Err(message) => daemon_error(message),
                     }
                 }
+                Ok(DaemonRequest::ListPredecessors) if !is_local => DaemonResponse::Error {
+                    message: "Listing older daemon generations is available only over the local owner socket".into(),
+                    code: Some("PREDECESSOR_RETIRE_LOCAL_ONLY".into()),
+                    details: None,
+                },
                 Ok(DaemonRequest::ListPredecessors) => self.session_service.list_predecessors().await,
                 Ok(DaemonRequest::RetirePredecessor { .. }) if !is_local => DaemonResponse::Error {
                     message: "Retiring an older daemon generation is available only over the local owner socket".into(),
