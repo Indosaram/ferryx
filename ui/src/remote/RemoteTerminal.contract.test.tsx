@@ -1321,7 +1321,7 @@ describe("remote terminal grid contract", () => {
     expect(MockWebSocket.instances).toHaveLength(2);
   });
 
-  it("caps fast backoff at 30s, then keeps retrying once every 30s", async () => {
+  it("caps fast backoff at 30s, then keeps retrying once every 10s", async () => {
     vi.useFakeTimers();
     vi.stubGlobal("WebSocket", MockWebSocket);
 
@@ -1341,7 +1341,7 @@ describe("remote terminal grid contract", () => {
     }
 
     // A prolonged outage never strands a foreground phone: after the fast episode
-    // each failed dial schedules exactly one successor on the 30-second cadence.
+    // each failed dial schedules exactly one successor on the 10-second cadence.
     for (const expected of [8, 9]) {
       const created = MockWebSocket.nextCreation();
       act(() => socket().onclose?.());
