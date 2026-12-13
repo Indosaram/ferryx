@@ -1,0 +1,173 @@
+use super::*;
+
+/// Whether this daemon's hub control listener was started; it runs once and outlives a parked hub.
+#[cfg(unix)]
+pub(super) static CONTROL_SERVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Serves `control.sock` for the hub, open or parked: `hub start` opens a parked hub first.
+/// Started once per daemon; a handover commit aborts it with the other hub tasks.
+pub(super) fn serve_control() {
+    #[cfg(unix)]
+    {
+        if CONTROL_SERVED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let path = ferryx_hub::control::control_socket(&home_dir());
+        let control = tokio::spawn(async move {
+            let mut backoff = ferryx_hub::lifecycle::BindBackoff::default();
+            let listener = loop {
+                match ferryx_hub::lifecycle::bind_control_socket(&path).await {
+                    Ok(listener) => break listener,
+                    Err(error) => {
+                        tracing::warn!(%error, "hub control socket was not bound; retrying");
+                        tokio::time::sleep(backoff.step()).await;
+                    }
+                }
+            };
+            tracing::info!(path = %path.display(), "hub control socket listening");
+            loop {
+                let (stream, _) = match listener.accept().await {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        tracing::warn!(%error, "hub control accept failed");
+                        continue;
+                    }
+                };
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+                    let mut reader = tokio::io::BufReader::new(stream);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.is_err() {
+                        return;
+                    }
+                    let parsed = ferryx_hub::control::parse_control(&line);
+                    // Holder-only ops are refused on a standby before anything runs.
+                    let reply = match parsed.as_ref().ok().and_then(standby_control_refusal) {
+                        Some(refusal) => format!("{refusal}\n"),
+                        None => control_reply(parsed).await,
+                    };
+                    let mut stream = reader.into_inner();
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        HUB_TASKS.track(&control);
+    }
+}
+
+/// The reply to a control line that names no known op.
+#[cfg(unix)]
+pub(super) const CONTROL_USAGE: &str =
+    "{\"status\":\"failed\",\"error\":\"expected stop, start, status, approve_rerun, report, report_status, report_mutate, or report_adopt\"}\n";
+
+/// The answer to one control line. A parked hub answers `stop` (it is stopped) and `status`
+/// without opening; every other op opens it first.
+#[cfg(unix)]
+pub(super) async fn control_reply(
+    parsed: Result<ferryx_hub::control::ControlOp, ferryx_hub::error::HubError>,
+) -> String {
+    if hub_parked() {
+        match &parsed {
+            Ok(ferryx_hub::control::ControlOp::Stop) => return "{\"status\":\"ok\",\"op\":\"stop\"}\n".to_owned(),
+            Ok(ferryx_hub::control::ControlOp::Status) => return format!("{}\n", parked_status().await),
+            Ok(_) => ensure_open_now().await,
+            Err(_) => return CONTROL_USAGE.to_owned(),
+        }
+    }
+    // A promotion may have reopened the hub on an imported database since the last line.
+    let (Some((_, running)), Some(launch)) = (supervisor_view(), supervisor_launch()) else {
+        return "{\"status\":\"failed\",\"error\":\"the hub is not open in this daemon\"}\n".to_owned();
+    };
+    let reply = match parsed {
+        Ok(ferryx_hub::control::ControlOp::Stop) => {
+            let persisted = ferryx_hub::control::mark_stopped(&launch.hub.pool).await;
+            if persisted.is_ok() {
+                crate::supervisor_checkpoint::shared().set_hub_stopped(true);
+            }
+            let previous = running.lock().await.take();
+            if let Some(generation) = previous {
+                generation.end().await;
+            }
+            // A holder's clean stop hands the supervisor on: the final
+            // checkpoint first (the release records it), then the lease.
+            let holder = lease_handle().filter(|handle| handle.current_fence() != 0 && handle.is_holder_now());
+            if let (Ok(()), Some(handle)) = (&persisted, holder) {
+                crate::supervisor_checkpoint::publish_then_release(
+                    || publish_checkpoint(&launch),
+                    || async move { handle.release().await.is_some_and(|role| !role.runs_hub()) },
+                )
+                .await;
+            }
+            match persisted {
+                Ok(()) => {
+                    // A stopped hub parks again: nothing but this listener stays open.
+                    park().await;
+                    "{\"status\":\"ok\",\"op\":\"stop\"}\n"
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "hub stop was not persisted");
+                    "{\"status\":\"failed\",\"error\":\"hub stop was not persisted\"}\n"
+                }
+            }
+        }
+        Ok(ferryx_hub::control::ControlOp::Start) if HUB_TASKS.is_retired() => {
+            "{\"status\":\"failed\",\"error\":\"this daemon handed the hub over to its successor\"}\n"
+        }
+        Ok(ferryx_hub::control::ControlOp::Start) => match start_generation(&running, &launch).await {
+            Ok(_) => "{\"status\":\"ok\",\"op\":\"start\"}\n",
+            Err(HubStartError::HandedOver) => {
+                "{\"status\":\"failed\",\"error\":\"this daemon handed the hub over to its successor\"}\n"
+            }
+            Err(error @ HubStartError::Standby { .. }) => {
+                return format!("{}\n", standby_reply(&error));
+            }
+            Err(_) => "{\"status\":\"failed\",\"error\":\"hub start was not persisted\"}\n",
+        },
+        Ok(ferryx_hub::control::ControlOp::Status) => {
+            let running_now = running.lock().await.is_some();
+            let lease = live_lease(Some(&launch.hub.pool)).await;
+            let telegram = telegram_setup(launch.config.owner_telegram_id.clone()).await;
+            let report = ferryx_hub::control::status_report(
+                &launch.hub.pool,
+                &live_hub(running_now, &launch.config, lease, &telegram),
+            )
+            .await;
+            let report = with_holder_pairing(report, holder_pairing_state(), holder_pairing_reason());
+            return format!("{report}\n");
+        }
+        Ok(ferryx_hub::control::ControlOp::ApproveRerun(problem)) => {
+            return ferryx_hub::control::approve_rerun_reply(problem).await;
+        }
+        Ok(ferryx_hub::control::ControlOp::ReportStatus(id)) => {
+            let reply = ferryx_hub::control::report_status_reply(&launch.hub.pool, id).await;
+            return format!("{reply}\n");
+        }
+        Ok(op @ (ferryx_hub::control::ControlOp::ReportAdopt(_)
+        | ferryx_hub::control::ControlOp::ReportMutate(_)
+        | ferryx_hub::control::ControlOp::Report(_))) => {
+            let reply = report_control_reply(&launch, &op).await.unwrap_or(Value::Null);
+            return format!("{reply}\n");
+        }
+        Err(_) => CONTROL_USAGE,
+    };
+    reply.to_owned()
+}
+
+/// `hub status` of a parked hub: the persisted state read on a connection closed again at
+/// once (a fresh install's empty state when there is no database), with no hub tasks running.
+#[cfg(unix)]
+pub(super) async fn parked_status() -> Value {
+    let config = slot_get(&HUB_INPUTS).map(|inputs| inputs.config).unwrap_or_default();
+    let pool = match existing_pool(&hub_database(&config)).await {
+        Some(pool) => pool,
+        None => match ferryx_hub::storage::memory().await {
+            Ok(pool) => pool,
+            Err(error) => return json!({ "status": "failed", "error": format!("hub status was not read: {error}") }),
+        },
+    };
+    let lease = live_lease(Some(&pool)).await;
+    let telegram = telegram_setup(config.owner_telegram_id.clone()).await;
+    let report = ferryx_hub::control::status_report(&pool, &live_hub(false, &config, lease, &telegram)).await;
+    ferryx_hub::storage::close_fully(&pool).await;
+    with_holder_pairing(report, holder_pairing_state(), holder_pairing_reason())
+}
