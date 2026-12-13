@@ -84,6 +84,11 @@ pub fn debug_sink_in_flight() -> usize {
     DEBUG_SINK_IN_FLIGHT.load(Ordering::Relaxed)
 }
 
+/// Serializes tests that reset or exhaust the global sink slots, so they cannot starve or
+/// underflow each other's [`SinkTaskGuard`]s.
+#[cfg(test)]
+static SINK_METRICS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 pub fn reset_debug_sink_metrics_for_test() {
     DEBUG_SINK_IN_FLIGHT.store(0, Ordering::SeqCst);
     DEBUG_SINK_DROPS.store(0, Ordering::SeqCst);
@@ -770,9 +775,55 @@ fn close_cached_switch_debug_files() {
     *SINK_FILES.lock().unwrap_or_else(|p| p.into_inner()) = None;
 }
 
+/// Most entries one `cmd_switch_debug_log_batch` call may carry; the webview flushes at 32.
+pub const MAX_SWITCH_DEBUG_BATCH_ENTRIES: usize = 256;
+
 #[cfg(feature = "desktop")]
 #[tauri::command]
-pub async fn cmd_switch_debug_log(mut entry: SwitchDebugEntry) -> Result<(), IpcError> {
+pub async fn cmd_switch_debug_log(entry: SwitchDebugEntry) -> Result<(), IpcError> {
+    log_switch_debug_entry(std::env::temp_dir(), entry).await
+}
+
+/// Persists a webview batch with the same per-entry processing as [`cmd_switch_debug_log`], in
+/// order. A failing entry does not stop the ones after it; the first error is returned.
+#[cfg(feature = "desktop")]
+#[tauri::command]
+pub async fn cmd_switch_debug_log_batch(entries: Vec<SwitchDebugEntry>) -> Result<(), IpcError> {
+    log_switch_debug_entries(std::env::temp_dir(), entries).await
+}
+
+#[cfg(feature = "desktop")]
+async fn log_switch_debug_entries(
+    root: std::path::PathBuf,
+    entries: Vec<SwitchDebugEntry>,
+) -> Result<(), IpcError> {
+    if entries.len() > MAX_SWITCH_DEBUG_BATCH_ENTRIES {
+        return Err(IpcError::new(
+            IpcErrorCode::InvalidRequest,
+            format!(
+                "Switch debug batch exceeds {MAX_SWITCH_DEBUG_BATCH_ENTRIES} entries (actual: {})",
+                entries.len()
+            ),
+        )
+        .with_details(serde_json::json!({
+            "maxEntries": MAX_SWITCH_DEBUG_BATCH_ENTRIES,
+            "entries": entries.len(),
+        })));
+    }
+    let mut first_error = None;
+    for entry in entries {
+        if let Err(error) = log_switch_debug_entry(root.clone(), entry).await {
+            first_error.get_or_insert(error);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+#[cfg(feature = "desktop")]
+async fn log_switch_debug_entry(
+    root: std::path::PathBuf,
+    mut entry: SwitchDebugEntry,
+) -> Result<(), IpcError> {
     if !should_persist_to_disk(&entry.event) {
         return Ok(());
     }
@@ -798,7 +849,7 @@ pub async fn cmd_switch_debug_log(mut entry: SwitchDebugEntry) -> Result<(), Ipc
     run_blocking(move || {
         let _guard = guard;
         let file_name = switch_debug_file_for_event(&entry.event);
-        append_switch_debug_entry(&std::env::temp_dir(), file_name, &entry)
+        append_switch_debug_entry(&root, file_name, &entry)
     })
     .await
 }
@@ -1305,6 +1356,7 @@ mod pane_liveness_diagnostics_tests {
 
     #[test]
     fn pane_liveness_diagnostics_sink_concurrency_and_drop_accounting() {
+        let _slots = SINK_METRICS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         reset_debug_sink_metrics_for_test();
         let mut guards = Vec::new();
         for _ in 0..MAX_CONCURRENT_SINK_TASKS {
@@ -1332,6 +1384,7 @@ mod pane_liveness_diagnostics_tests {
 
     #[test]
     fn pane_liveness_diagnostics_entry_size_bound() {
+        let _slots = SINK_METRICS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         reset_debug_sink_metrics_for_test();
         let root = tempfile::tempdir().expect("owned sink root");
         let valid_entry = SwitchDebugEntry {
@@ -1354,6 +1407,74 @@ mod pane_liveness_diagnostics_tests {
         let err = append_switch_debug_entry(root.path(), SWITCH_DEBUG_FILE, &oversized_entry);
         assert!(err.is_err());
         assert_eq!(debug_sink_drop_count(), 1);
+        close_cached_switch_debug_files();
+        root.close().expect("remove owned sink");
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn switch_debug_log_batch_rejects_oversize_and_keeps_order() {
+        let _slots = SINK_METRICS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let root = tempfile::tempdir().expect("owned sink root");
+        let operation_id = format!("switch-debug-batch-{}", uuid::Uuid::new_v4());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let _hook = {
+            let seen = Arc::clone(&seen);
+            set_scoped_sink_for_operation(&operation_id, move |entry| {
+                seen.lock().unwrap_or_else(|p| p.into_inner()).push(entry.sequence);
+            })
+        };
+        let event = "terminal.surface.presented";
+        let batch = |count: u64| -> Vec<SwitchDebugEntry> {
+            (1..=count)
+                .map(|sequence| SwitchDebugEntry {
+                    run_id: "batch-run".into(),
+                    sequence,
+                    event: event.into(),
+                    wall_time_ms: sequence as f64,
+                    details: serde_json::json!({"operationId": operation_id}),
+                })
+                .collect()
+        };
+
+        let oversize = MAX_SWITCH_DEBUG_BATCH_ENTRIES as u64 + 1;
+        let error = tauri::async_runtime::block_on(log_switch_debug_entries(
+            root.path().to_path_buf(),
+            batch(oversize),
+        ))
+        .expect_err("oversize batch is refused");
+        assert_eq!(error.code, IpcErrorCode::InvalidRequest);
+        assert_eq!(
+            error.details,
+            Some(serde_json::json!({
+                "maxEntries": MAX_SWITCH_DEBUG_BATCH_ENTRIES,
+                "entries": oversize,
+            }))
+        );
+        assert!(seen.lock().unwrap().is_empty(), "a refused batch persists nothing");
+
+        let count = MAX_SWITCH_DEBUG_BATCH_ENTRIES as u64;
+        tauri::async_runtime::block_on(log_switch_debug_entries(
+            root.path().to_path_buf(),
+            batch(count),
+        ))
+        .expect("batch at the limit persists");
+        let expected: Vec<u64> = (1..=count).collect();
+        assert_eq!(*seen.lock().unwrap(), expected, "scoped sink sees batch order");
+        let text = std::fs::read_to_string(switch_debug_path(
+            root.path(),
+            switch_debug_file_for_event(event),
+        ))
+        .expect("read batch sink");
+        let written: Vec<u64> = text
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<SwitchDebugEntry>(line)
+                    .expect("JSONL record")
+                    .sequence
+            })
+            .collect();
+        assert_eq!(written, expected, "file keeps batch order");
         close_cached_switch_debug_files();
         root.close().expect("remove owned sink");
     }

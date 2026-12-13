@@ -126,8 +126,46 @@ const runId = safeRandomUUID();
 export const switchDebugRunId = runId;
 const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 let sinkTail = Promise.resolve();
+/** Entries buffered or in flight to the backend; capped so a stalled IPC cannot grow memory. */
 let pendingSinkCount = 0;
 const MAX_PENDING_SINK_ENTRIES = 64;
+const SINK_BATCH_ENTRIES = 32;
+const SINK_FLUSH_DELAY_MS = 250;
+let sinkBuffer: SwitchDebugEntry[] = [];
+let sinkFlushTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** Sends every buffered entry in one IPC call, after the calls already queued. */
+function flushSinkBuffer(): void {
+  if (sinkFlushTimer !== null) {
+    clearTimeout(sinkFlushTimer);
+    sinkFlushTimer = null;
+  }
+  if (sinkBuffer.length === 0) return;
+  const entries = sinkBuffer;
+  sinkBuffer = [];
+  sinkTail = sinkTail
+    .then(() => invoke<void>("cmd_switch_debug_log_batch", { entries }))
+    .catch((error: unknown) => {
+      console.warn("[ferryx:switch] log sink failed", String(error));
+    })
+    .finally(() => {
+      pendingSinkCount = Math.max(0, pendingSinkCount - entries.length);
+    });
+}
+
+function flushSinkBufferWhenHidden(): void {
+  if (document.visibilityState === "hidden") flushSinkBuffer();
+}
+
+if (isTauri) {
+  window.addEventListener("pagehide", flushSinkBuffer);
+  document.addEventListener("visibilitychange", flushSinkBufferWhenHidden);
+  import.meta.hot?.dispose(() => {
+    window.removeEventListener("pagehide", flushSinkBuffer);
+    document.removeEventListener("visibilitychange", flushSinkBufferWhenHidden);
+    flushSinkBuffer();
+  });
+}
 
 const logger = createSwitchDebugLogger({
   enabled: debugEnabled,
@@ -143,14 +181,12 @@ const logger = createSwitchDebugLogger({
       return;
     }
     pendingSinkCount += 1;
-    sinkTail = sinkTail
-      .then(() => invoke<void>("cmd_switch_debug_log", { entry }))
-      .catch((error: unknown) => {
-        console.warn("[ferryx:switch] log sink failed", String(error));
-      })
-      .finally(() => {
-        pendingSinkCount = Math.max(0, pendingSinkCount - 1);
-      });
+    sinkBuffer.push(entry);
+    if (sinkBuffer.length >= SINK_BATCH_ENTRIES) {
+      flushSinkBuffer();
+    } else if (sinkFlushTimer === null) {
+      sinkFlushTimer = setTimeout(flushSinkBuffer, SINK_FLUSH_DELAY_MS);
+    }
   },
 });
 
