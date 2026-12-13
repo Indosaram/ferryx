@@ -3032,16 +3032,18 @@ async fn a_chat_submit_right_behind_raw_terminal_keystrokes_waits_for_them_to_se
         .await
         .expect("terminal socket upgrade");
 
+    // A key typed and erased: raw keystrokes the submit must wait out, but no held draft, which
+    // the human-draft gate would refuse outright (see `input::human_draft_*`).
     let typed_at = std::time::Instant::now();
     socket
-        .send(tokio_tungstenite::tungstenite::Message::Binary(b"x".to_vec().into()))
+        .send(tokio_tungstenite::tungstenite::Message::Binary(b"x\x7f".to_vec().into()))
         .await
         .expect("keystroke sent");
     let keystroke = tokio::time::timeout(std::time::Duration::from_secs(5), written.recv())
         .await
         .expect("the keystroke reached the pane")
         .expect("the keystroke was written");
-    assert_eq!(keystroke, b"x".to_vec());
+    assert_eq!(keystroke, b"x\x7f".to_vec());
 
     let (status, response) = server
         .request(
@@ -3055,7 +3057,7 @@ async fn a_chat_submit_right_behind_raw_terminal_keystrokes_waits_for_them_to_se
 
     assert_eq!(status, 200, "{response}");
     let writes = backend.writes.lock().expect("writes").clone();
-    assert_eq!(writes, vec![b"x".to_vec(), b"hello".to_vec(), b"\r".to_vec()]);
+    assert_eq!(writes, vec![b"x\x7f".to_vec(), b"hello".to_vec(), b"\r".to_vec()]);
     // The paste waits out the settle window measured from the keystroke, then the Enter gap.
     let floor = std::time::Duration::from_millis(
         super::input::REFERENCE_TYPED_SETTLE_MS + super::input::REFERENCE_SUBMIT_DELAY_MS - 20,
