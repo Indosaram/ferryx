@@ -13,6 +13,19 @@ fn ac09_preferences_redact_paths_when_authenticated() {
     std::fs::create_dir_all(config.parent().unwrap()).unwrap();
     std::fs::create_dir(root.path().join("empty-bin")).unwrap();
     std::fs::write(&config, "font-family = AC09 Display Font\nfont-size = 19\ncursor-style = bar\nbackground = #123456\nforeground = #abcdef\nmacos-option-as-alt = true\nscrollback-limit = 4321\n").unwrap();
+    // Windows loads the test binary's DLLs through PATH, so the child there keeps every
+    // inherited directory that holds no `ghostty.exe`; elsewhere PATH is the empty dir alone.
+    let empty_bin = root.path().join("empty-bin");
+    #[cfg(windows)]
+    let child_path = std::env::join_paths(
+        std::iter::once(empty_bin.clone()).chain(
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                .filter(|dir| !dir.join("ghostty.exe").exists()),
+        ),
+    )
+    .unwrap();
+    #[cfg(not(windows))]
+    let child_path = empty_bin.into_os_string();
     // When: the real router is exercised in a child with private environment.
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
@@ -23,7 +36,7 @@ fn ac09_preferences_redact_paths_when_authenticated() {
         .env("FERRYX_AC09_CHILD", "1")
         .env("HOME", root.path())
         .env("XDG_CONFIG_HOME", root.path().join(".config"))
-        .env("PATH", root.path().join("empty-bin"))
+        .env("PATH", child_path)
         .output()
         .unwrap();
     // Then: clean the private root even when the child regression fails.
