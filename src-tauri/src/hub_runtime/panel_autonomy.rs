@@ -313,22 +313,6 @@ fn local_host_ids() -> Vec<String> {
     ]
 }
 
-/// Reads one paired-host session from the daemon's fleet watcher, overlaid with `sources`, for
-/// `refresh_panel_session`.
-pub(crate) async fn remote_fleet_session_over(
-    state: &RemoteGatewayState,
-    session_ref: &SessionRef,
-    sources: &ferryx_hub::fleet::PanelSources,
-) -> Option<FleetSession> {
-    let found = state
-        .paired_fleet()?
-        .snapshot()
-        .into_iter()
-        .find(|session| &session.session_ref == session_ref)?;
-    let since_ms = super::unix_ms() - super::PANEL_LOG_WINDOW_MS;
-    Some(ferryx_hub::fleet::overlay_attention_from_sources(found, sources, since_ms).await)
-}
-
 /// This computer's sessions and every paired computer's. The local list is read in-process; the
 /// paired hosts' rows come from the daemon's fleet watcher, stale ones included, whether or not
 /// a hub runs or the autonomy service is installed. Non-owner redaction is unchanged: callers of
@@ -363,6 +347,19 @@ struct FullFleet {
 impl ferryx_hub::meta::mhc_supervisor::FleetSource for FullFleet {
     async fn list(&self) -> ferryx_hub::error::Result<Vec<FleetSession>> {
         Ok(fleet_sessions(&self.state).await)
+    }
+}
+
+/// The paired hosts' rows of the daemon's fleet watcher, stale ones included, as the hub's
+/// `/api/agent/sessions` board reads them.
+pub(super) struct PairedFleet {
+    pub(super) state: Arc<RemoteGatewayState>,
+}
+
+#[async_trait]
+impl ferryx_hub::meta::mhc_supervisor::FleetSource for PairedFleet {
+    async fn list(&self) -> ferryx_hub::error::Result<Vec<FleetSession>> {
+        Ok(self.state.paired_fleet().map(|watcher| watcher.snapshot()).unwrap_or_default())
     }
 }
 
@@ -1361,10 +1358,12 @@ pub(crate) mod tests {
         watcher.stop();
     }
 
-    /// A decision or action on a paired host's session refreshes its row on this computer's
-    /// desktop only; the owner panel channel would echo it to the paired hosts' own sockets.
+    /// A decision or action on a paired host's session announces its row again on the fleet
+    /// watcher, whose desktop forwarder is the one task sending paired `panel.session` frames;
+    /// the refresh sends nothing to the desktop itself, nor to the owner panel channel, which
+    /// would echo it to the paired hosts' own sockets.
     #[tokio::test]
-    async fn a_paired_session_refresh_reaches_the_desktop_and_not_the_owner_channel() {
+    async fn a_paired_session_refresh_goes_through_the_fleet_watcher_only() {
         let state = one_pane_gateway();
         let (desktop_tx, mut desktop) = tokio::sync::mpsc::unbounded_channel();
         state.set_desktop_event_sink(Arc::new(move |event: &str, payload: serde_json::Value| {
@@ -1374,16 +1373,24 @@ pub(crate) mod tests {
         let host_id = peers.hosts[0].host_id.clone();
         let watcher = watch(&state, peers);
         seeded(&watcher).await;
+        let mut changes = watcher.subscribe();
         let mut owner_channel = super::super::subscribe_panel_events();
         let reference = SessionRef::new(&host_id, "s1");
 
-        super::super::refresh_paired_session(&state, &reference, &Default::default()).await;
-        let (_, frame) = std::iter::from_fn(|| desktop.try_recv().ok())
-            .find(|(event, _)| event == crate::daemon::server::SUPERVISOR_PANEL_EVENT)
-            .expect("the refreshed row reached the desktop");
-        assert_eq!(frame["type"], "panel.session", "{frame}");
-        assert_eq!(frame["sessionRef"], reference.as_str(), "{frame}");
-        assert_eq!(frame["session"]["state"], "working", "{frame}");
+        super::super::refresh_panel_session(Arc::downgrade(&state), &reference, Default::default());
+        let announced = tokio::time::timeout(std::time::Duration::from_secs(10), changes.recv())
+            .await
+            .expect("the row is announced again")
+            .expect("the change feed is open");
+        assert!(
+            matches!(&announced, crate::paired_host::fleet_watcher::FleetChange::Upserted(row)
+                if row.session_ref == reference && row.state == "working"),
+            "{announced:?}"
+        );
+        let sent: Vec<_> = std::iter::from_fn(|| desktop.try_recv().ok())
+            .filter(|(event, _)| event == crate::daemon::server::SUPERVISOR_PANEL_EVENT)
+            .collect();
+        assert!(sent.is_empty(), "the refresh is not a second desktop sender: {sent:?}");
 
         // The refresh has returned, so anything it sent the owner channel is already queued: the
         // marker published now must be the first frame there naming this host.

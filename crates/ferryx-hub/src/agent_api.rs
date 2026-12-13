@@ -454,7 +454,9 @@ async fn sessions(State(state): State<AgentState>, Query(query): Query<SessionsQ
         .is_some_and(|value| !matches!(value, "" | "0" | "false"));
     let snapshots = match state.control() {
         Some(control) => {
-            crate::sessions::live::snapshots_on(control.as_ref(), &state.pool, refresh).await
+            let paired = crate::sessions::live::paired();
+            crate::sessions::live::snapshots_on(control.as_ref(), &state.pool, paired.as_deref(), refresh)
+                .await
         }
         None => Vec::new(),
     };
@@ -488,8 +490,9 @@ async fn session_send(
         return no_control();
     };
     let text = body.get("text").and_then(Value::as_str).unwrap_or("");
+    let paired = crate::sessions::live::paired();
     session_result(
-        crate::sessions::live::send_on(control.as_ref(), &state.pool, &machine, &session_id, text)
+        crate::sessions::live::send_on(control.as_ref(), paired.as_deref(), &machine, &session_id, text)
             .await,
     )
 }
@@ -501,8 +504,9 @@ async fn session_interrupt(
     let Some(control) = state.control() else {
         return no_control();
     };
+    let paired = crate::sessions::live::paired();
     session_result(
-        crate::sessions::live::interrupt_on(control.as_ref(), &state.pool, &machine, &session_id)
+        crate::sessions::live::interrupt_on(control.as_ref(), paired.as_deref(), &machine, &session_id)
             .await,
     )
 }
@@ -520,10 +524,11 @@ async fn session_answer(
         .get("request_id")
         .or_else(|| body.get("request"))
         .and_then(Value::as_str);
+    let paired = crate::sessions::live::paired();
     session_result(
         crate::sessions::live::answer_on(
             control.as_ref(),
-            &state.pool,
+            paired.as_deref(),
             &machine,
             &session_id,
             text,

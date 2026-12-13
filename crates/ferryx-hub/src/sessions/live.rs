@@ -1,7 +1,8 @@
-//! The agent sessions engine: the agent panes of this machine (`local`) and of every paired
-//! host the fleet has listed, read and driven through `AgentControl`. `shape` is the board
-//! JSON omo-gateway served; send / interrupt / answer act on a pane. `/api/agent/sessions`
-//! serves both.
+//! The agent sessions engine: the agent panes of this machine (`local`), listed through
+//! `AgentControl`, and of every paired host the daemon's fleet watcher follows, read from its
+//! rows. `shape` is the board JSON omo-gateway served; send / interrupt / answer act on a pane
+//! through `AgentControl`. `/api/agent/sessions` serves both.
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -12,16 +13,26 @@ use uuid::Uuid;
 
 use crate::agent_control::{AgentControl, AgentOp};
 use crate::error::{HubError, Result};
+use crate::meta::mhc_supervisor::FleetSource;
+use crate::supervisor::panel_contract::FleetSession;
 
 pub const PREVIEW_CHARS: usize = 400;
 const LIST_TIMEOUT: Duration = Duration::from_secs(5);
 
 static CONTROL: OnceLock<Arc<dyn AgentControl>> = OnceLock::new();
+static PAIRED: OnceLock<Arc<dyn FleetSource>> = OnceLock::new();
 
-/// Gives the sessions engine the hub's agent control. Without it the board is empty, as omo's
-/// was with no hosts configured.
-pub fn install(control: Arc<dyn AgentControl>) {
+/// Gives the sessions engine the hub's agent control and the paired hosts' sessions (the
+/// daemon's fleet watcher). Without them the board is empty, as omo's was with no hosts
+/// configured.
+pub fn install(control: Arc<dyn AgentControl>, paired: Arc<dyn FleetSource>) {
     let _ = CONTROL.set(control);
+    let _ = PAIRED.set(paired);
+}
+
+/// The paired hosts' sessions [`install`] gave the hub, if any.
+pub fn paired() -> Option<Arc<dyn FleetSource>> {
+    PAIRED.get().cloned()
 }
 
 /// The hub's agent control, once [`install`] gave it one.
@@ -52,15 +63,6 @@ impl LiveSession {
             .get("state")
             .and_then(Value::as_str)
             .unwrap_or("unknown");
-        let state = if pending.is_some() {
-            "question"
-        } else {
-            match raw {
-                "working" => "working",
-                "blocked" => "blocked",
-                _ => "idle",
-            }
-        };
         Some(Self {
             session_id,
             name: entry
@@ -68,7 +70,7 @@ impl LiveSession {
                 .and_then(Value::as_str)
                 .map(str::to_owned),
             cwd: entry.get("cwd").and_then(Value::as_str).map(str::to_owned),
-            state,
+            state: board_state(raw, pending.is_some()),
             streaming: raw == "working",
             question: pending,
             last_assistant: entry
@@ -78,34 +80,79 @@ impl LiveSession {
                 .to_owned(),
         })
     }
+
+    /// A paired host's session, from the daemon's fleet watcher.
+    pub fn from_fleet(session: &FleetSession) -> Self {
+        let question = session.pending_prompt.as_ref().map(|prompt| {
+            json!({
+                "id": prompt.prompt_id,
+                "kind": prompt.kind,
+                "question": prompt.question,
+                "options": prompt.options,
+            })
+        });
+        let text = |value: &str| (!value.is_empty()).then(|| value.to_owned());
+        Self {
+            session_id: session.session_ref.backend_session_id().to_owned(),
+            name: text(&session.agent),
+            cwd: text(&session.cwd),
+            state: board_state(&session.state, question.is_some()),
+            streaming: session.state == "working",
+            question,
+            last_assistant: session
+                .last_assistant_line
+                .clone()
+                .or_else(|| session.reason.clone())
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// omo's board state for an agent state word.
+fn board_state(raw: &str, pending: bool) -> &'static str {
+    if pending {
+        return "question";
+    }
+    match raw {
+        "working" => "working",
+        "blocked" => "blocked",
+        _ => "idle",
+    }
 }
 
 /// A host's answer: its sessions, or why it could not be listed.
 pub type Snapshot = (String, std::result::Result<Vec<LiveSession>, String>);
 
-fn last_snapshots() -> &'static RwLock<Option<Vec<Snapshot>>> {
+fn last_local() -> &'static RwLock<Option<Vec<Snapshot>>> {
     static LAST: OnceLock<RwLock<Option<Vec<Snapshot>>>> = OnceLock::new();
     LAST.get_or_init(|| RwLock::new(None))
 }
 
-/// The last collected snapshots, or a fresh `collect` on `control` when `refresh` is set or
-/// nothing was collected yet.
+/// This machine's last listed sessions, or a fresh list through `control` when `refresh` is set
+/// or nothing was listed yet, followed by every paired host's rows in `paired`.
 pub async fn snapshots_on(
     control: &dyn AgentControl,
     pool: &SqlitePool,
+    paired: Option<&dyn FleetSource>,
     refresh: bool,
 ) -> Vec<Snapshot> {
-    if !refresh {
-        let cached = last_snapshots()
+    let cached = if refresh {
+        None
+    } else {
+        last_local()
             .read()
             .unwrap_or_else(|poison| poison.into_inner())
-            .clone();
-        if let Some(cached) = cached {
-            return cached;
+            .clone()
+    };
+    let mut snapshots = match cached {
+        Some(local) => local,
+        None => {
+            let local = local_snapshots(pool, control).await;
+            remember(&local);
+            local
         }
-    }
-    let snapshots = collect(pool, control).await;
-    remember(&snapshots);
+    };
+    snapshots.extend(paired_snapshots(paired).await);
     snapshots
 }
 
@@ -115,30 +162,44 @@ pub fn installed() -> Option<Arc<dyn AgentControl>> {
 }
 
 fn remember(snapshots: &[Snapshot]) {
-    *last_snapshots()
+    *last_local()
         .write()
         .unwrap_or_else(|poison| poison.into_inner()) = Some(snapshots.to_vec());
 }
 
-/// `local` plus every paired host the fleet has listed.
-async fn hosts(pool: &SqlitePool) -> Vec<String> {
-    let mut hosts = vec!["local".to_owned()];
-    let known: Vec<String> =
-        sqlx::query_scalar("SELECT host_id FROM fleet_inventory_cache ORDER BY host_id")
-            .fetch_all(pool)
-            .await
-            .unwrap_or_default();
-    for host in known {
-        if !hosts.contains(&host) {
-            hosts.push(host);
+/// The paired hosts' sessions in `paired`. A host the watcher no longer follows (forgotten or
+/// revoked) has none; an unreachable one keeps its last rows.
+async fn paired_sessions(paired: Option<&dyn FleetSource>) -> Vec<FleetSession> {
+    let Some(paired) = paired else {
+        return Vec::new();
+    };
+    match paired.list().await {
+        Ok(sessions) => sessions,
+        Err(error) => {
+            tracing::warn!(%error, "the paired sessions were not read");
+            Vec::new()
         }
     }
-    hosts
 }
 
-pub async fn collect(pool: &SqlitePool, control: &dyn AgentControl) -> Vec<Snapshot> {
-    let hosts = hosts(pool).await;
-    let entries = crate::fleet::list_persisted(control, pool, &hosts, LIST_TIMEOUT).await;
+/// One snapshot per paired host that has a session, in host order.
+async fn paired_snapshots(paired: Option<&dyn FleetSource>) -> Vec<Snapshot> {
+    let mut hosts: BTreeMap<String, Vec<LiveSession>> = BTreeMap::new();
+    for session in paired_sessions(paired).await {
+        hosts
+            .entry(session.host_id.clone())
+            .or_default()
+            .push(LiveSession::from_fleet(&session));
+    }
+    hosts
+        .into_iter()
+        .map(|(host, sessions)| (host, Ok(sessions)))
+        .collect()
+}
+
+async fn local_snapshots(pool: &SqlitePool, control: &dyn AgentControl) -> Vec<Snapshot> {
+    let entries =
+        crate::fleet::list_persisted(control, pool, &["local".to_owned()], LIST_TIMEOUT).await;
     entries
         .into_iter()
         .map(|entry| {
@@ -221,12 +282,16 @@ pub fn shape(snapshots: &[Snapshot], now: DateTime<Utc>) -> Value {
     })
 }
 
-/// Which session a board action targets; a host the hub does not know is refused.
-async fn target(pool: &SqlitePool, machine: &str) -> Result<Option<String>> {
+/// Which session a board action targets; a host the fleet watcher does not follow is refused.
+async fn target(paired: Option<&dyn FleetSource>, machine: &str) -> Result<Option<String>> {
     if machine == "local" {
         return Ok(None);
     }
-    if hosts(pool).await.iter().any(|host| host == machine) {
+    if paired_sessions(paired)
+        .await
+        .iter()
+        .any(|session| session.host_id == machine)
+    {
         Ok(Some(machine.to_owned()))
     } else {
         Err(HubError::message(format!(
@@ -237,7 +302,7 @@ async fn target(pool: &SqlitePool, machine: &str) -> Result<Option<String>> {
 
 pub(crate) async fn send_on(
     control: &dyn AgentControl,
-    pool: &SqlitePool,
+    paired: Option<&dyn FleetSource>,
     machine: &str,
     session_id: &str,
     text: &str,
@@ -246,7 +311,7 @@ pub(crate) async fn send_on(
     if text.is_empty() {
         return Err(HubError::message("text is required"));
     }
-    let host = target(pool, machine).await?;
+    let host = target(paired, machine).await?;
     control
         .execute(
             host.as_deref(),
@@ -261,11 +326,11 @@ pub(crate) async fn send_on(
 
 pub(crate) async fn interrupt_on(
     control: &dyn AgentControl,
-    pool: &SqlitePool,
+    paired: Option<&dyn FleetSource>,
     machine: &str,
     session_id: &str,
 ) -> Result<Value> {
-    let host = target(pool, machine).await?;
+    let host = target(paired, machine).await?;
     control
         .execute(
             host.as_deref(),
@@ -281,7 +346,7 @@ pub(crate) async fn interrupt_on(
 /// is typed as the answer, as omo's `answer` took free text.
 pub(crate) async fn answer_on(
     control: &dyn AgentControl,
-    pool: &SqlitePool,
+    paired: Option<&dyn FleetSource>,
     machine: &str,
     session_id: &str,
     text: &str,
@@ -291,7 +356,7 @@ pub(crate) async fn answer_on(
     if text.is_empty() {
         return Err(HubError::message("text is required"));
     }
-    let host = target(pool, machine).await?;
+    let host = target(paired, machine).await?;
     let read = control
         .execute(
             host.as_deref(),

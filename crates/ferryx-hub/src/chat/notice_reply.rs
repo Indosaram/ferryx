@@ -41,9 +41,10 @@ pub async fn deliver_watch_reply(
         .await;
         return true;
     };
+    let paired = crate::sessions::live::paired();
     let answered = crate::sessions::live::answer_on(
         control,
-        pool,
+        paired.as_deref(),
         &machine,
         &session_id,
         text,
@@ -55,7 +56,7 @@ pub async fn deliver_watch_reply(
         // The prompt the notice named is gone (answered, or the agent moved on): the owner's
         // text still belongs to that session, so it is sent as a message instead of dropped.
         Err(error) if error.to_string().contains("no pending question") => {
-            match crate::sessions::live::send_on(control, pool, &machine, &session_id, text).await {
+            match crate::sessions::live::send_on(control, paired.as_deref(), &machine, &session_id, text).await {
                 Ok(_) => format!(
                     "대기 중인 질문이 없어 {machine} · {session_id} 세션에 메시지로 전달했습니다."
                 ),

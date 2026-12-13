@@ -27,7 +27,7 @@
 //! [`PERSIST_MIN_GAP`], and come back stale after a restart.
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -57,9 +57,12 @@ pub const CAPABILITY_RECHECK: Duration = Duration::from_secs(300);
 pub const CUT_GRACE: Duration = Duration::from_secs(15);
 /// Upper bound of the random delay before reconnecting a socket the relay cut.
 pub const RECONNECT_JITTER_MAX: Duration = Duration::from_secs(5);
-/// First and last delay of the backoff after a refused or failed connection.
+/// First and last base delay of the backoff after a refused or failed connection.
 pub const BACKOFF_MIN: Duration = Duration::from_secs(1);
 pub const BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// Largest share of a failure or 429 wait added at random on top of it, so hosts refused
+/// together do not all ask again in the same instant.
+pub const BACKOFF_JITTER: f64 = 0.25;
 /// Bound on one agent-control `list` or `read` on a paired host.
 pub const AGENT_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bound on opening one event socket (capability round trip, relay allocation, upgrade).
@@ -141,6 +144,8 @@ pub struct PairedFleetWatcher {
     dirty: tokio::sync::Notify,
     writes: watch::Sender<u64>,
     task: parking_lot::Mutex<Option<tokio::task::AbortHandle>>,
+    /// A value in `0.0..=1.0` picking how much of [`BACKOFF_JITTER`] one wait gets.
+    backoff_jitter: fn() -> f64,
 }
 
 /// Starts a watcher over `service` for one daemon, which keeps it. It runs until `alive` turns
@@ -149,7 +154,7 @@ pub fn start(
     service: PairedHostService,
     alive: impl Fn() -> bool + Send + Sync + 'static,
 ) -> Arc<PairedFleetWatcher> {
-    let watcher = PairedFleetWatcher::new();
+    let watcher = PairedFleetWatcher::new(rand::random::<f64>);
     let transport: Arc<dyn FleetTransport> = Arc::new(DaemonTransport {
         service: service.clone(),
         client: MachineClient::new(),
@@ -167,24 +172,37 @@ pub fn start(
 }
 
 impl PairedFleetWatcher {
-    fn new() -> Arc<Self> {
+    fn new(backoff_jitter: fn() -> f64) -> Arc<Self> {
         Arc::new(Self {
             rows: parking_lot::Mutex::new(BTreeMap::new()),
             changes: broadcast::channel(CHANGE_CAPACITY).0,
             dirty: tokio::sync::Notify::new(),
             writes: watch::channel(0).0,
             task: parking_lot::Mutex::new(None),
+            backoff_jitter,
         })
     }
 
-    /// Runs a watcher over `transport`, persisting to `persist` when given.
+    /// Runs a watcher over `transport`, persisting to `persist` when given, with no backoff
+    /// jitter.
     #[cfg(test)]
     pub(crate) fn spawn_with(
         transport: Arc<dyn FleetTransport>,
         persist: Option<PathBuf>,
         alive: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Arc<Self> {
-        let watcher = Self::new();
+        Self::spawn_jittered(transport, persist, alive, || 0.0)
+    }
+
+    /// [`Self::spawn_with`] whose backoff jitter is drawn from `backoff_jitter`.
+    #[cfg(test)]
+    pub(crate) fn spawn_jittered(
+        transport: Arc<dyn FleetTransport>,
+        persist: Option<PathBuf>,
+        alive: impl Fn() -> bool + Send + Sync + 'static,
+        backoff_jitter: fn() -> f64,
+    ) -> Arc<Self> {
+        let watcher = Self::new(backoff_jitter);
         let task = tokio::spawn(Arc::clone(&watcher).run(transport, persist, Box::new(alive)));
         *watcher.task.lock() = Some(task.abort_handle());
         watcher
@@ -202,6 +220,21 @@ impl PairedFleetWatcher {
     /// Changes from now on. A lagged receiver should read [`Self::snapshot`] again.
     pub fn subscribe(&self) -> broadcast::Receiver<FleetChange> {
         self.changes.subscribe()
+    }
+
+    /// Announces the row of `session_ref` again, unchanged, for a change the watcher cannot see
+    /// (its handling or decisions moved): the change feed's consumers overlay it afresh. A row
+    /// the watcher does not hold announces nothing.
+    pub fn touch(&self, session_ref: &SessionRef) {
+        let row = self
+            .rows
+            .lock()
+            .get(session_ref.host_id())
+            .and_then(|sessions| sessions.get(session_ref.backend_session_id()))
+            .cloned();
+        if let Some(row) = row {
+            let _ = self.changes.send(FleetChange::Upserted(row));
+        }
     }
 
     /// Stops watching; the rows stay readable.
@@ -383,7 +416,13 @@ impl PairedFleetWatcher {
 
     async fn restore(&self, path: PathBuf) {
         let loaded = crate::ipc::run_blocking(move || match std::fs::read(&path) {
-            Ok(bytes) => Ok(serde_json::from_slice::<PersistedFleet>(&bytes).ok()),
+            Ok(bytes) => match serde_json::from_slice::<PersistedFleet>(&bytes) {
+                Ok(persisted) => Ok(Some(persisted)),
+                Err(error) => {
+                    tracing::warn!(path = %path.display(), %error, "the persisted paired fleet is unreadable; it starts empty");
+                    Ok(None)
+                }
+            },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(crate::ipc::IpcError::internal(error.to_string())),
         })
@@ -421,7 +460,11 @@ impl PairedFleetWatcher {
                     .collect(),
             };
             let target = path.clone();
-            if let Err(error) = crate::ipc::run_blocking(move || write_snapshot(&target, &persisted)).await {
+            let written = crate::ipc::run_blocking(move || {
+                crate::remote::auth::write_private_json(&target, &persisted)
+                    .map_err(|error| crate::ipc::IpcError::internal(error.to_string()))
+            });
+            if let Err(error) = written.await {
                 tracing::warn!(%error, "the paired fleet was not persisted");
             }
             self.writes.send_modify(|count| *count += 1);
@@ -435,18 +478,6 @@ impl PairedFleetWatcher {
 struct PersistedFleet {
     version: u32,
     hosts: BTreeMap<String, Vec<FleetSession>>,
-}
-
-fn write_snapshot(path: &Path, persisted: &PersistedFleet) -> Result<(), crate::ipc::IpcError> {
-    let internal = |error: std::io::Error| crate::ipc::IpcError::internal(error.to_string());
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(internal)?;
-    }
-    let bytes = serde_json::to_vec(persisted)
-        .map_err(|error| crate::ipc::IpcError::internal(error.to_string()))?;
-    let staged = path.with_extension("json.tmp");
-    std::fs::write(&staged, bytes).map_err(internal)?;
-    std::fs::rename(&staged, path).map_err(internal)
 }
 
 /// Equal apart from the time the row was read.
@@ -700,10 +731,22 @@ impl HostTask {
         }
     }
 
-    fn next_backoff(&mut self) -> Duration {
+    /// The next base delay of the backoff, doubling up to [`BACKOFF_MAX`].
+    fn step_backoff(&mut self) -> Duration {
         let delay = self.backoff;
         self.backoff = (self.backoff * 2).min(BACKOFF_MAX);
         delay
+    }
+
+    fn next_backoff(&mut self) -> Duration {
+        let delay = self.step_backoff();
+        self.jittered(delay)
+    }
+
+    /// `delay` plus a random share of it of at most [`BACKOFF_JITTER`].
+    fn jittered(&self, delay: Duration) -> Duration {
+        let unit = (self.watcher.backoff_jitter)().clamp(0.0, 1.0);
+        delay + delay.mul_f64(BACKOFF_JITTER * unit)
     }
 
     /// Waits `delay`, marking the rows stale when the grace runs out meanwhile. Returns early
@@ -743,8 +786,19 @@ impl HostTask {
         let listed = self
             .guarded(tokio::time::timeout(AGENT_CALL_TIMEOUT, transport.list(&host.host_id)))
             .await;
-        let Ok(Ok(value)) = listed else { return false };
+        let value = match listed {
+            Ok(Ok(value)) => value,
+            Ok(Err(code)) => {
+                tracing::debug!(host_id = %host.host_id, %code, "paired host sessions were not listed");
+                return false;
+            }
+            Err(_) => {
+                tracing::debug!(host_id = %host.host_id, "paired host session list timed out");
+                return false;
+            }
+        };
         let Some(sessions) = value.get("sessions").and_then(Value::as_array) else {
+            tracing::debug!(host_id = %host.host_id, "paired host session list has no sessions array");
             return false;
         };
         self.watcher.replace_host(&host.host_id, rows_of(&host, sessions.clone()));
@@ -765,8 +819,8 @@ impl HostTask {
             Ok(Err(AttachError::Unsupported)) => return Next::Unsupported,
             Ok(Err(AttachError::RateLimited { retry_after })) => {
                 self.lost();
-                let backoff = self.next_backoff();
-                return Next::Wait(retry_after.max(backoff));
+                let backoff = self.step_backoff();
+                return Next::Wait(self.jittered(retry_after.max(backoff)));
             }
             Ok(Err(AttachError::Failed(code))) => {
                 tracing::debug!(host_id = %host_id, %code, "paired host event socket did not open");
@@ -949,7 +1003,13 @@ impl HostTask {
     }
 
     fn finished_read(&mut self, done: Result<ReadDone, tokio::task::JoinError>) {
-        let Ok((id, read)) = done else { return };
+        let (id, read) = match done {
+            Ok(done) => done,
+            Err(error) => {
+                tracing::warn!(host_id = %self.host.borrow().host_id, %error, "paired session read task failed");
+                return;
+            }
+        };
         let Some(flight) = self.inflight.remove(&id) else { return };
         if flight.cancelled {
             return;
@@ -961,12 +1021,17 @@ impl HostTask {
             self.start_read(&id);
             return;
         }
-        if let Ok(value) = read {
-            let entry = value.get("session").cloned().unwrap_or(value);
-            if let Some(session) = rows_of(&host, vec![entry]).into_iter().next() {
-                if session.session_ref.backend_session_id() == id {
-                    self.watcher.put(session);
+        match read {
+            Ok(value) => {
+                let entry = value.get("session").cloned().unwrap_or(value);
+                if let Some(session) = rows_of(&host, vec![entry]).into_iter().next() {
+                    if session.session_ref.backend_session_id() == id {
+                        self.watcher.put(session);
+                    }
                 }
+            }
+            Err(code) => {
+                tracing::debug!(host_id = %host.host_id, session_id = %id, %code, "paired session was not read");
             }
         }
         if flight.again {
@@ -1020,7 +1085,19 @@ impl DaemonTransport {
 #[async_trait]
 impl FleetTransport for DaemonTransport {
     async fn hosts(&self) -> Option<Vec<WatchedHost>> {
-        let hosts = self.service.list().await.ok()?;
+        // A fenced inventory says nothing about which hosts are gone: their rows stay and go
+        // stale. Only a readable inventory without a host (a forget or revoke) drops its rows.
+        if !self.service.available().await {
+            tracing::debug!("the paired-host inventory is unavailable; paired rows are kept");
+            return None;
+        }
+        let hosts = match self.service.list().await {
+            Ok(hosts) => hosts,
+            Err(error) => {
+                tracing::warn!(code = %error.code, "the paired hosts were not listed; paired rows are kept");
+                return None;
+            }
+        };
         Some(
             hosts
                 .into_iter()
