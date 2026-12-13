@@ -475,7 +475,12 @@ The holder serves three routes to a standby desktop of the same account:
   | the owner's own agent control (answer, stop, other operations) on a pane of the holder, or of a machine only the holder has paired | `control` (`team`) |
 
   `fleet` and `role` reads, agent control of a machine this standby has paired itself, and fenced
-  supervisor requests stay local. Lane lifecycle and `supervisor.request` keep their own
+  supervisor requests stay local. A process inside a pane (not the owner) never acts through
+  the holder's peer routes: its lane pause gets this daemon's `SUPERVISOR_STANDBY`, and its
+  agent control of a paired pane keeps the paired agent-control path that the holder's
+  agent-control switch gates. When the holder is outdated, a pane read (`list`, `read`, `wait`,
+  `events`) falls back to that path too, while a pane mutation is reported outdated and not
+  sent again. Lane lifecycle and `supervisor.request` keep their own
   forwarding paths. Nothing is forwarded when this machine is the holder or unleased.
 - **Session refs.** The holder names its own panes `local:<id>`, this standby by
   `selfHostIdOnHolder` and every other machine by its own paired-host id; the standby names the
