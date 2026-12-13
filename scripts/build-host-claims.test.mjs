@@ -876,3 +876,50 @@ test("build-remote holds, releases and converts the slot it was given", async t 
   assert.match(claimText(nm.dir, "stubhost@2"), /^until \d+$/, "its slot becomes a time lease");
   assert.equal(readFileSync(join(nm.dir, "stubhost"), "utf8"), legacyPayload("pid", process.pid));
 });
+
+// --- cloud sandbox fallback (roster `<name> cloud <provider> slots=<n>`) ---
+
+function cloudPicker(t, rosterText, probes, configured, { oldCli = false } = {}) {
+  const sb = pickerSandbox(t, rosterText, probes);
+  const bin = join(sb.dir, "..", "bin");
+  const providers = configured.map(id => `{"id":"${id}","transport":"ssh","configured":true,"secretKeys":["K"],"missingKeys":[]}`);
+  providers.push(`{"id":"freestyle","transport":"ssh","configured":false,"secretKeys":["K"],"missingKeys":["K"]}`);
+  writeFileSync(join(bin, "ferryx-cli"), [
+    "#!/usr/bin/env bash",
+    oldCli ? `[ "$2" = exec ] && { echo 'ferryx-cli exec (NOT_FOUND): no paired host named cloud'; exit 3; }` : "",
+    `echo '[${providers.join(",")}]'`,
+  ].join("\n"));
+  chmodSync(join(bin, "ferryx-cli"), 0o755);
+  return sb;
+}
+
+test("an idle real host wins over a cloud line", async t => {
+  const { pick } = cloudPicker(t, "sbx cloud daytona slots=2\nreal ssh-unix real\n", { real: IDLE }, ["daytona"]);
+  const r = await pick();
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.out, "real\n");
+});
+
+test("with no idle host the first configured cloud line is claimed instead of exit 3", async t => {
+  const { dir, pick } = cloudPicker(t,
+    "busy ssh-unix busy\noff cloud freestyle\nsbx cloud daytona slots=2\n", { busy: "32 64.00 60 180 3" }, ["daytona"]);
+  const first = await pick();
+  assert.equal(first.code, 0, first.err);
+  assert.equal(first.out, "sbx\n");
+  assert.match(first.err, /off: cloud provider freestyle is not configured/);
+  assert.match(first.err, /sbx: no idle host; using a cloud sandbox on daytona/);
+  const second = await pick();
+  assert.equal(second.code, 0, second.err);
+  assert.match(claimText(dir, "sbx"), /^until \d+$/);
+  assert.match(claimText(dir, "sbx@2"), /^until \d+$/);
+  const third = await pick();
+  assert.equal(third.code, 3, "every cloud slot is taken");
+  assert.match(third.err, /sbx: claimed \(all 2 slots\)/);
+});
+
+test("a ferryx-cli that reads `cloud exec` as a host is refused rather than given a box", async t => {
+  const { pick } = cloudPicker(t, "sbx cloud daytona\n", {}, ["daytona"], { oldCli: true });
+  const r = await pick();
+  assert.equal(r.code, 3, r.err);
+  assert.match(r.err, /sbx: ferryx-cli cannot run `cloud exec`/);
+});

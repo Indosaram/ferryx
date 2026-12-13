@@ -517,7 +517,8 @@ pub async fn reconcile(
     let reaper = HostReaper::from_env().ok();
     let scheduler: Option<&dyn ReaperScheduler> =
         reaper.as_ref().map(|reaper| reaper as &dyn ReaperScheduler);
-    Sweep { catalog, providers, scheduler, now_ms: now_ms() }.run().await
+    let slots = SlotRegistry::default_location().ok();
+    Sweep { catalog, providers, scheduler, slots: slots.as_ref(), now_ms: now_ms() }.run().await
 }
 
 /// [`reconcile`] at an explicit instant, so a test never races a clock.
@@ -526,23 +527,25 @@ pub async fn reconcile_at(
     providers: &ProviderRegistry,
     now_ms: i64,
 ) -> Result<ReconcileReport, LifecycleError> {
-    Sweep { catalog, providers, scheduler: None, now_ms }.run().await
+    Sweep { catalog, providers, scheduler: None, slots: None, now_ms }.run().await
 }
 
-/// [`reconcile`] with an explicit scheduler and instant: what the tests drive.
+/// [`reconcile`] with an explicit scheduler, slot pool and instant: what the tests drive.
 pub async fn reconcile_with(
     catalog: &CatalogStore,
     providers: &ProviderRegistry,
     scheduler: Option<&dyn ReaperScheduler>,
+    slots: Option<&SlotRegistry>,
     now_ms: i64,
 ) -> Result<ReconcileReport, LifecycleError> {
-    Sweep { catalog, providers, scheduler, now_ms }.run().await
+    Sweep { catalog, providers, scheduler, slots, now_ms }.run().await
 }
 
 struct Sweep<'a> {
     catalog: &'a CatalogStore,
     providers: &'a ProviderRegistry,
     scheduler: Option<&'a dyn ReaperScheduler>,
+    slots: Option<&'a SlotRegistry>,
     now_ms: i64,
 }
 
@@ -703,6 +706,17 @@ impl Sweep<'_> {
 
         if changed {
             self.catalog.save(&current).await?;
+        }
+
+        // A tombstone holds no relay slot. The sweep tombstones boxes the provider already removed
+        // (an E2B box past its one-hour cap), so without this the record stayed leased to a dead
+        // name and every later relay box failed with NO_RELAY_SLOT. Walking every tombstone, not
+        // only this run's, also returns records an older build leaked. Released only after the
+        // tombstone is saved, as in `delete_with_scheduler`.
+        if let Some(slots) = self.slots {
+            for row in current.rows.iter().filter(|row| row.is_tombstone()) {
+                release_slot(slots, slots.lease_of(&row.name).await?.as_ref()).await;
+            }
         }
 
         if let Some(scheduler) = self.scheduler {
@@ -1657,7 +1671,7 @@ mod tests {
         let provider = Arc::new(FakeProvider::new());
         let scheduler = FakeScheduler::loaded();
 
-        let report = reconcile_with(&store, &registry(provider), Some(&scheduler), T0 + MINUTE_MS)
+        let report = reconcile_with(&store, &registry(provider), Some(&scheduler), None, T0 + MINUTE_MS)
             .await
             .expect("reconcile");
 
@@ -1665,6 +1679,31 @@ mod tests {
         assert!(report.reaper_removed);
         assert!(!scheduler.is_loaded_flag());
         assert_eq!(store.load().await.unwrap().rows.len(), 1, "the tombstone stays");
+    }
+
+    #[tokio::test]
+    async fn the_sweep_returns_the_relay_slot_of_every_tombstone() {
+        let dir = tempfile::tempdir().unwrap();
+        // `fx-a` is gone at the provider and is tombstoned by this sweep; `fx-old` was tombstoned by
+        // an older build that left its slot leased. Both records must come back to the pool.
+        let store = seed(
+            &dir,
+            vec![row("fx-a", "fake-404", SandboxState::Ready), row("fx-old", "fake-405", SandboxState::Deleted)],
+        )
+        .await;
+        let slots = pool(&dir, &["record-1", "record-2"]);
+        slots.lease("fx-a").await.expect("lease for fx-a");
+        slots.lease("fx-old").await.expect("lease for fx-old");
+        let provider = Arc::new(FakeProvider::new());
+
+        let report = reconcile_with(&store, &registry(provider), None, Some(&slots), T0 + MINUTE_MS)
+            .await
+            .expect("reconcile");
+
+        assert_eq!(report.acted(SweepAction::ConfirmedGone).len(), 1);
+        assert!(slots.lease_of("fx-a").await.unwrap().is_none(), "the swept box's slot went back");
+        assert!(slots.lease_of("fx-old").await.unwrap().is_none(), "the leaked slot went back");
+        slots.lease("fx-b").await.expect("a new relay box gets a record");
     }
 
     #[tokio::test]
@@ -1684,7 +1723,7 @@ mod tests {
         let store = seed(&dir, vec![row("fx-a", "fake-1", SandboxState::Ready)]).await;
         let scheduler = FakeScheduler::loaded();
 
-        let report = reconcile_with(&store, &registry(provider), Some(&scheduler), T0 + MINUTE_MS)
+        let report = reconcile_with(&store, &registry(provider), Some(&scheduler), None, T0 + MINUTE_MS)
             .await
             .expect("reconcile");
         assert!(!report.reaper_removed);
@@ -1817,7 +1856,7 @@ mod tests {
 
         let report = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            reconcile_with(&store, &registry, None, 1_000_000),
+            reconcile_with(&store, &registry, None, None, 1_000_000),
         )
         .await
         .expect("provider.list() calls must run concurrently without deadlocking the barrier")

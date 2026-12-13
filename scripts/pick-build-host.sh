@@ -126,6 +126,7 @@ PY
 }
 
 best=""; best_score=999999; best_prio=-1; best_slots=1
+cloud_hosts=()
 if [ ! -f "$HOSTS_FILE" ]; then
   echo "no build-host config at $HOSTS_FILE" >&2
   echo "create it with one host per line: <name> <transport> <target>" >&2
@@ -167,6 +168,16 @@ while read -r h transport target f4 f5 _rest; do
     if [ "$nslots" = 1 ]; then echo "$h: claimed ($(cat "$lock"))" >&2; else echo "$h: claimed (all $nslots slots)" >&2; fi
     continue
   fi
+  # A cloud line is a fresh sandbox per run, not a machine to probe: it is the fallback
+  # taken below only when no real host is idle, and its slots cap concurrent boxes.
+  if [ "$transport" = cloud ]; then
+    ccli=ferryx-cli
+    for tok in ${f4:-} ${f5:-} ${_rest:-}; do
+      case "$tok" in cli=?*) ccli=${tok#cli=} ;; esac
+    done
+    cloud_hosts+=("$h $target $nslots ${FERRYX_CLI:-$ccli}")
+    continue
+  fi
   read -r cores load ram disk busy extra < <(probe "$transport" "$target") || true
   if [ -z "${cores:-}" ]; then echo "$h: unreachable" >&2; continue; fi
   if [ "${extra:-}" = headroom ]; then
@@ -193,12 +204,34 @@ while read -r h transport target f4 f5 _rest; do
   unset cores load ram disk busy extra
 done < "$HOSTS_FILE"
 
+# No idle machine: take the first cloud line (roster order) whose provider `ferryx-cli cloud`
+# reports as configured. build-remote.sh creates the box and deletes it after the run.
+if [ -z "$best" ] && [ "${#cloud_hosts[@]}" -gt 0 ]; then
+  for line in "${cloud_hosts[@]}"; do
+    read -r ch cprov cslots ccli <<<"$line"
+    # A ferryx-cli from before the cloud dispatch fix reads `cloud exec` as a host named
+    # "cloud", so build-remote.sh could create a box it can never run anything on.
+    if tmo 60 "$ccli" cloud exec fx-capability-probe -- true 2>&1 | grep -q 'no paired host named cloud'; then
+      echo "$ch: $ccli cannot run \`cloud exec\`; point the line's cli=<path> (or FERRYX_CLI) at a newer ferryx-cli" >&2
+      continue
+    fi
+    providers=$(tmo 60 "$ccli" cloud providers --json 2>/dev/null || true)
+    if [ "$cprov" = auto ] || printf '%s' "$providers" | grep -q "\"id\":\"$cprov\"[^}]*\"configured\":true"; then
+      echo "$ch: no idle host; using a cloud sandbox on $cprov" >&2
+      best=$ch; best_slots=$cslots
+      break
+    fi
+    echo "$ch: cloud provider $cprov is not configured in ferryx-cli" >&2
+  done
+fi
+
 # Paid fallbacks, in order. Both cost money for a real build; neither is a probe target.
 #   1. Docker Cloud Sandboxes ($250 credit, Medium 4 vCPU/8 GiB $0.280/h, expires 2027-05-06)
 #   2. XenoCI macOS runners (prepaid credits)
 if [ -z "$best" ]; then
   cat >&2 <<'MSG'
-no idle free host. Paid fallbacks, in this order:
+no idle free host and no free cloud sandbox slot (roster lines `<name> cloud <provider> slots=<n>`).
+Paid fallbacks, in this order:
   1. Docker Cloud Sandboxes  -> scripts/build-on-sbx.sh <slug> -- <command...>
      $250 credit, Medium (4 vCPU / 8 GiB) at $0.280/h, expires 2027-05-06.
      Requires: sbx daemon start, then sbx login (check: sbx --cloud diagnose).

@@ -1,0 +1,63 @@
+set -euo pipefail
+# Provision a fresh Debian/Ubuntu sandbox for a Ferryx Linux build and check the repository
+# out at one revision. Shared by scripts/build-on-sbx.sh (Docker Cloud Sandboxes) and the
+# `cloud` transport of scripts/build-remote.sh (ferryx-cli cloud boxes): both read this file
+# and run it inside the sandbox, so it never runs on the host that reads it.
+#   $1 = repo url, $2 = revision, $3 = checkout dir (default /work)
+export DEBIAN_FRONTEND=noninteractive
+SUDO=
+[ "$(id -u)" = 0 ] || SUDO=sudo
+$SUDO apt-get update -qq
+$SUDO apt-get install -y -qq build-essential cmake pkg-config libssl-dev curl git unzip xz-utils \
+  libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev \
+  libxdo-dev libasound2-dev protobuf-compiler clang libclang-dev \
+  libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev libva-dev libdrm-dev \
+  libgbm-dev libegl-dev libgl-dev libxcb1-dev libxcb-shm0-dev \
+  libxcb-randr0-dev libxcb-xfixes0-dev libx11-dev libxext-dev \
+  libxrandr-dev libxfixes-dev libxtst-dev libxi-dev
+# stable matches CI (dtolnay/rust-toolchain@stable); clippy/rustfmt are what the gate
+# commands need, and --profile minimal excludes them.
+if ! command -v cargo >/dev/null 2>&1; then
+  curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --component clippy --component rustfmt
+fi
+. "$HOME/.cargo/env"
+if ! command -v bun >/dev/null 2>&1; then
+  curl -fsSL https://bun.sh/install | bash
+fi
+export PATH="$HOME/.bun/bin:$PATH"
+# ZIG <arch> comes FIRST in the release filename (zig-aarch64-linux-0.17.0);
+# zig-linux-<arch> is a 404. The pinned ghostty submodule refuses any other version.
+if ! { command -v zig >/dev/null 2>&1 && [ "$(zig version)" = 0.17.0 ]; }; then
+  zigarch=x86_64
+  if [ "$(uname -m)" = aarch64 ]; then zigarch=aarch64; fi
+  if curl -fsSL -o /tmp/zig.tar.xz "https://ziglang.org/download/0.17.0/zig-${zigarch}-linux-0.17.0.tar.xz"; then
+    $SUDO tar xf /tmp/zig.tar.xz -C /opt
+    $SUDO ln -sfn "/opt/zig-${zigarch}-linux-0.17.0/zig" /usr/local/bin/zig
+  else
+    # Sandboxes with an egress allowlist (Daytona's lower tiers reset ziglang.org) still
+    # reach PyPI, whose `ziglang` wheel carries the same official 0.17.0 toolchain.
+    wheel=$(curl -fsSL https://pypi.org/pypi/ziglang/0.17.0/json |
+      grep -o "https://files.pythonhosted.org/[^\"]*manylinux[^\"]*_${zigarch}[^\"]*\.whl" | head -1)
+    curl -fsSL -o /tmp/zig.whl "$wheel"
+    $SUDO rm -rf /opt/zig-pypi-0.17.0 && $SUDO mkdir -p /opt/zig-pypi-0.17.0
+    $SUDO unzip -q -o /tmp/zig.whl -d /opt/zig-pypi-0.17.0
+    $SUDO chmod +x /opt/zig-pypi-0.17.0/ziglang/zig
+    $SUDO ln -sfn /opt/zig-pypi-0.17.0/ziglang/zig /usr/local/bin/zig
+  fi
+  zig version
+fi
+work=${3:-/work}
+$SUDO mkdir -p "$work" && $SUDO chown "$(id -u):$(id -g)" "$work"
+git clone --quiet "$1" "$work" && cd "$work"
+# A clone has every remote branch, so the plain rev is enough; fetch only as a fallback.
+# (Do not rely on a branch name: the revision may be a raw SHA with no branch.)
+git checkout --quiet "$2" 2>/dev/null || { git fetch --quiet origin && git checkout --quiet "$2"; }
+git submodule update --init --recursive --quiet
+bun install --frozen-lockfile
+bun install --cwd ui --frozen-lockfile
+# ui/dist is needed by tauri builds, not by cargo check/test. Keep a failure here
+# from blocking the caller's command; a tauri build will report the missing dist itself.
+bun run --cwd ui build || echo 'warning: ui build failed; tauri bundles need ui/dist'
+# Default features link LGPL FFmpeg via .cargo/config.toml's relative FFMPEG_DIR, so a
+# default-features cargo build needs this SDK. --no-default-features builds do not.
+bun scripts/fetch-ffmpeg.mjs || echo 'warning: no FFmpeg SDK; default-features cargo builds will fail'
