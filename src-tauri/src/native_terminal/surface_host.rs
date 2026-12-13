@@ -5951,8 +5951,7 @@ impl NativeTerminalSurfaceHostState {
                                 // wait up to 2 seconds for pump_task to install remote_generation.
                                 let deadline = tokio::time::Instant::now()
                                     + std::time::Duration::from_millis(2000);
-                                let mut resolved_gen = None;
-                                loop {
+                                let resolved_gen = loop {
                                     let notified = remote_gen_notify_writer.notified();
                                     tokio::pin!(notified);
                                     notified.as_mut().enable();
@@ -5960,16 +5959,13 @@ impl NativeTerminalSurfaceHostState {
                                         read_session(&sessions, &id, |s| s.remote_generation)
                                             .flatten()
                                     {
-                                        resolved_gen = Some(gen);
-                                        break;
+                                        break Some(gen);
                                     }
                                     if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                                        resolved_gen =
-                                            read_session(&sessions, &id, |s| s.remote_generation)
-                                                .flatten();
-                                        break;
+                                        break read_session(&sessions, &id, |s| s.remote_generation)
+                                            .flatten();
                                     }
-                                }
+                                };
                                 let Some(gen) = resolved_gen else {
                                     tracing::warn!(
                                         session_id = %id,

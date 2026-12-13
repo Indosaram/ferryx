@@ -5475,6 +5475,7 @@ impl DaemonServer {
             capabilities.push(crate::daemon::protocol::VAULT_BROKER_CAPABILITY.into());
         }
         capabilities.push(super::protocol::LIST_SESSION_SUMMARIES_CAPABILITY.into());
+        capabilities.push(super::protocol::HANDSHAKE_FULL_CAPABILITIES_V1.into());
         capabilities.push(super::protocol::LOCAL_SPLIT_LIFECYCLE_CAPABILITY.into());
         capabilities.push(super::control::CONTROL_CAPABILITY.into());
         capabilities
@@ -9481,17 +9482,18 @@ impl DaemonServer {
                     use futures_util::stream::{self, StreamExt};
                     let sessions = stream::iter(self.session_router.list_sessions().await)
                         .map(|session_id| async move {
+                            if self.handover_manager.session_not_owned(&session_id) {
+                                return None;
+                            }
                             let legacy_guard = if self.session_router.find_legacy_peer_for_session(&session_id).is_some() {
                                 Some(self.session_router.recovery_lock.lock().await)
                             } else { None };
-                            if !self.handover_manager.session_not_owned(&session_id) {
-                                let recovery = if legacy_guard.is_some() {
-                                    self.session_service.recover_retained_session_locked(&session_id, &self.paired_hosts).await
-                                } else {
-                                    self.session_service.recover_retained_session(&session_id, &self.paired_hosts).await
-                                };
-                                if recovery.is_err() { return None; }
-                            }
+                            let recovery = if legacy_guard.is_some() {
+                                self.session_service.recover_retained_session_locked(&session_id, &self.paired_hosts).await
+                            } else {
+                                self.session_service.recover_retained_session(&session_id, &self.paired_hosts).await
+                            };
+                            if recovery.is_err() { return None; }
                             match self.describe_session_identity(&session_id).await {
                                 DaemonResponse::DescribeSessionOk { session, daemon_epoch } => {
                                     Some(super::protocol::SessionSummaryEntry {

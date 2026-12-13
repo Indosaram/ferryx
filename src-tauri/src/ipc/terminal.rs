@@ -5275,8 +5275,9 @@ pub struct SpawnTerminalBatchEntry {
 
 #[cfg(feature = "desktop")]
 /// Batch spawn for workspace restore/recovery: collapses N per-session spawn
-/// invocations into one IPC round trip. Each entry spawns independently and
-/// reports its own failure without aborting the rest of the batch.
+/// invocations into one IPC round trip. Each entry spawns independently with
+/// bounded concurrency and reports its own failure without aborting the rest of
+/// the batch, returning entries strictly ordered by their original index.
 #[tauri::command]
 pub async fn cmd_terminal_spawn_batch<R: Runtime>(
     app: AppHandle<R>,
@@ -5284,22 +5285,34 @@ pub async fn cmd_terminal_spawn_batch<R: Runtime>(
     registry: State<'_, WorkspaceRegistry>,
     request: SpawnTerminalBatchRequest,
 ) -> Result<Vec<SpawnTerminalBatchEntry>, IpcError> {
-    let mut entries = Vec::with_capacity(request.spawns.len());
-    for (index, spawn) in request.spawns.into_iter().enumerate() {
-        match cmd_terminal_spawn(app.clone(), daemon_client.clone(), registry.clone(), spawn).await
-        {
-            Ok(response) => entries.push(SpawnTerminalBatchEntry {
-                index,
-                session_id: Some(response.session_id),
-                error: None,
-            }),
-            Err(err) => entries.push(SpawnTerminalBatchEntry {
-                index,
-                session_id: None,
-                error: Some(err.message),
-            }),
-        }
-    }
+    use futures_util::stream::{self, StreamExt};
+    const SPAWN_BATCH_CONCURRENCY: usize = 6;
+
+    let mut entries: Vec<SpawnTerminalBatchEntry> =
+        stream::iter(request.spawns.into_iter().enumerate())
+            .map(|(index, spawn)| {
+                let app = app.clone();
+                let daemon_client = daemon_client.clone();
+                let registry = registry.clone();
+                async move {
+                    match cmd_terminal_spawn(app, daemon_client, registry, spawn).await {
+                        Ok(response) => SpawnTerminalBatchEntry {
+                            index,
+                            session_id: Some(response.session_id),
+                            error: None,
+                        },
+                        Err(err) => SpawnTerminalBatchEntry {
+                            index,
+                            session_id: None,
+                            error: Some(err.message),
+                        },
+                    }
+                }
+            })
+            .buffer_unordered(SPAWN_BATCH_CONCURRENCY)
+            .collect()
+            .await;
+    entries.sort_by_key(|entry| entry.index);
     Ok(entries)
 }
 
@@ -6244,6 +6257,58 @@ mod tests {
                 assert_eq!(summaries[1].worktree_path, None);
             }
             peer.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn spawn_batch_runs_independently_and_preserves_index_order() {
+        let root = tempfile::tempdir().unwrap();
+        let app = tauri::test::mock_builder()
+            .manage(Arc::new(DaemonClient::new_with_socket(
+                root.path().join("unused.sock"),
+            )))
+            .manage(WorkspaceRegistry::new())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let spawns: Vec<SpawnTerminalRequest> = (0..8)
+            .map(|i| {
+                if i % 2 == 0 {
+                    serde_json::from_value(serde_json::json!({
+                        "workspaceId": format!("ws-{i}"),
+                        "worktree": null,
+                        "createOnly": true,
+                    }))
+                    .unwrap()
+                } else {
+                    serde_json::from_value(serde_json::json!({
+                        "workspaceId": format!("unregistered-ws-{i}"),
+                        "worktree": null,
+                    }))
+                    .unwrap()
+                }
+            })
+            .collect();
+        let entries = cmd_terminal_spawn_batch(
+            app.handle().clone(),
+            app.state(),
+            app.state(),
+            SpawnTerminalBatchRequest { spawns },
+        )
+        .await
+        .unwrap();
+        assert_eq!(entries.len(), 8);
+        for (i, entry) in entries.iter().enumerate() {
+            assert_eq!(entry.index, i);
+            assert!(entry.session_id.is_none());
+            let err = entry.error.as_deref().expect("each invalid entry reports its own error");
+            if i % 2 == 0 {
+                assert_eq!(err, "Create-only requires preparedLocalSplit");
+            } else {
+                assert!(
+                    err.contains(&format!("unregistered-ws-{i}")),
+                    "expected workspace id in error for index {i}, got: {err}"
+                );
+            }
         }
     }
 

@@ -2,7 +2,7 @@
 use crate::daemon::protocol::{
     DaemonRemoteEvent, DaemonRemoteStatus, DaemonRequest, DaemonResponse, DaemonSessionDetails,
     DaemonStreamMessage, SessionSummaryEntry, TerminalStartup, DAEMON_PROTOCOL_VERSION,
-    LIST_SESSION_SUMMARIES_CAPABILITY,
+    HANDSHAKE_FULL_CAPABILITIES_V1, LIST_SESSION_SUMMARIES_CAPABILITY,
 };
 use crate::daemon::protocol::{
     LocalSplitEnvelope, PreparedLocalSplit, SplitDelivery, SplitIdentity, SplitOperationResult,
@@ -122,6 +122,13 @@ mod paired_host_compatibility_tests {
                     };
                     let mut capabilities = vec!["pairedHostInventoryV1".to_string()];
                     if supported { capabilities.push(required.into()); }
+                    let handshake_capabilities = if fallback {
+                        Vec::<String>::new()
+                    } else {
+                        let mut full = capabilities.clone();
+                        full.push(HANDSHAKE_FULL_CAPABILITIES_V1.to_string());
+                        full
+                    };
                     let peer = async {
                         let (stream, _) = listener.accept().await.unwrap();
                         let (reader, mut writer) = stream.into_split();
@@ -131,7 +138,7 @@ mod paired_host_compatibility_tests {
                         let response = json!({
                             "type": "handshakeOk", "version": DAEMON_PROTOCOL_VERSION,
                             "pid": 1, "epoch": 1,
-                            "capabilities": if fallback { Vec::<String>::new() } else { capabilities.clone() },
+                            "capabilities": handshake_capabilities,
                         });
                         writer.write_all(format!("{response}\n").as_bytes()).await.unwrap();
                         if fallback {
@@ -188,8 +195,11 @@ mod paired_host_compatibility_tests {
                 reader.read_line(&mut line).await.expect("handshake");
                 assert!(matches!(serde_json::from_str::<DaemonRequest>(&line).expect("handshake request"), DaemonRequest::Handshake { .. }));
                 let capabilities = if handshake_capabilities {
-                    if advertised == Some(true) { vec![crate::daemon::protocol::LANE_LIFECYCLE_CAPABILITY] }
-                    else { vec!["oldCapability"] }
+                    if advertised == Some(true) {
+                        vec![crate::daemon::protocol::LANE_LIFECYCLE_CAPABILITY, HANDSHAKE_FULL_CAPABILITIES_V1]
+                    } else {
+                        vec!["oldCapability", HANDSHAKE_FULL_CAPABILITIES_V1]
+                    }
                 } else { Vec::new() };
                 let handshake = json!({"type": "handshakeOk", "version": DAEMON_PROTOCOL_VERSION,
                     "pid": 1, "epoch": 1, "capabilities": capabilities});
@@ -227,6 +237,194 @@ mod paired_host_compatibility_tests {
                 .await.expect("bounded event-driven exchange");
             assert_eq!(result.expect("negotiation").is_some(), advertised == Some(true));
             assert!(!client.upgrade_requested.load(Ordering::SeqCst));
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_partial_handshake_capabilities_fall_back_to_get_capabilities() {
+        use futures_util::FutureExt;
+        let partial_handshake = vec![
+            "machinePairingV1".to_string(),
+            LOCAL_SPLIT_LIFECYCLE_CAPABILITY.to_string(),
+            "controlV1".to_string(),
+        ];
+
+        // 1. Paired host connection + optional paired-host list falls back once to GetCapabilities.
+        {
+            let root = tempfile::tempdir().unwrap();
+            let socket = root.path().join("legacy-partial-paired.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let partial = partial_handshake.clone();
+            let peer = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (reader, mut writer) = stream.into_split();
+                let mut lines = BufReader::new(reader).lines();
+                let handshake: DaemonRequest = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert!(matches!(handshake, DaemonRequest::Handshake { .. }));
+                let response = json!({
+                    "type": "handshakeOk", "version": DAEMON_PROTOCOL_VERSION,
+                    "pid": 1, "epoch": 1, "capabilities": partial,
+                });
+                writer.write_all(format!("{response}\n").as_bytes()).await.unwrap();
+
+                let query: DaemonRequest = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert!(matches!(query, DaemonRequest::GetCapabilities));
+                let caps = DaemonResponse::CapabilitiesOk {
+                    capabilities: vec![
+                        "pairedHostInventoryV1".into(),
+                        crate::paired_host::reachability::PAIRED_HOST_REACHABILITY_CAPABILITY.into(),
+                    ],
+                };
+                writer.write_all(format!("{}\n", serde_json::to_string(&caps).unwrap()).as_bytes()).await.unwrap();
+
+                let list_req: DaemonRequest = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert!(matches!(list_req, DaemonRequest::PairedHostReachabilityList));
+                let list_resp = DaemonResponse::PairedHostReachabilityListOk { entries: Vec::new() };
+                writer.write_all(format!("{}\n", serde_json::to_string(&list_resp).unwrap()).as_bytes()).await.unwrap();
+
+                assert!(lines.next_line().await.unwrap().is_none(), "no second GetCapabilities or extra requests");
+                assert!(listener.accept().now_or_never().is_none(), "only one connection");
+            };
+            let client = DaemonClient::new_with_socket(socket);
+            let action = async {
+                let entries = client.paired_host_reachability_list().await.unwrap();
+                assert_eq!(entries, Some(Vec::new()));
+            };
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(peer, action) }).await.unwrap();
+        }
+
+        // 2. negotiated_optional_request (lane_lifecycle) falls back to GetCapabilities on partial handshake.
+        {
+            let root = tempfile::tempdir().unwrap();
+            let socket = root.path().join("legacy-partial-lane.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let partial = partial_handshake;
+            let peer = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (reader, mut writer) = stream.into_split();
+                let mut lines = BufReader::new(reader).lines();
+                let handshake: DaemonRequest = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert!(matches!(handshake, DaemonRequest::Handshake { .. }));
+                let response = json!({
+                    "type": "handshakeOk", "version": DAEMON_PROTOCOL_VERSION,
+                    "pid": 1, "epoch": 1, "capabilities": partial,
+                });
+                writer.write_all(format!("{response}\n").as_bytes()).await.unwrap();
+
+                let query: DaemonRequest = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert!(matches!(query, DaemonRequest::GetCapabilities));
+                let caps = DaemonResponse::CapabilitiesOk {
+                    capabilities: vec![crate::daemon::protocol::LANE_LIFECYCLE_CAPABILITY.into()],
+                };
+                writer.write_all(format!("{}\n", serde_json::to_string(&caps).unwrap()).as_bytes()).await.unwrap();
+
+                let lane_req: DaemonRequest = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert!(matches!(
+                    lane_req,
+                    DaemonRequest::LaneLifecycle { operation, body } if operation == "read" && body == json!({})
+                ));
+                let lane_resp = DaemonResponse::LaneLifecycleOk {
+                    status: 200,
+                    value: json!({"sections": [], "revision": 0}),
+                };
+                writer.write_all(format!("{}\n", serde_json::to_string(&lane_resp).unwrap()).as_bytes()).await.unwrap();
+
+                assert!(lines.next_line().await.unwrap().is_none(), "no extra requests");
+                assert!(listener.accept().now_or_never().is_none(), "only one connection");
+            };
+            let client = DaemonClient::new_with_socket(socket);
+            let action = async {
+                let resp = client.lane_lifecycle("read".into(), json!({})).await.unwrap();
+                assert!(matches!(resp, Some(DaemonResponse::LaneLifecycleOk { status: 200, .. })));
+            };
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(peer, action) }).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn session_summaries_reconnects_once_on_stale_cached_connection() {
+        let expected = vec![SessionSummaryEntry {
+            session_id: "reconnected".into(),
+            cwd: Some("/workspace".into()),
+            running: true,
+            daemon_epoch: Some("55".into()),
+            incarnation: Some("inc-2".into()),
+        }];
+
+        for new_daemon_capable in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let socket = root.path().join("stale-summaries.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let client = DaemonClient::new_with_socket(socket);
+            let (pong_done_tx, pong_done_rx) = tokio::sync::oneshot::channel::<()>();
+            let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<()>();
+
+            let peer = async {
+                // Connection #1: warm the pool, then close it so the cached connection is dead.
+                let (stream, _) = listener.accept().await.unwrap();
+                let (reader, mut writer) = stream.into_split();
+                let mut lines = BufReader::new(reader).lines();
+                let req: DaemonRequest = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert!(matches!(req, DaemonRequest::Handshake { .. }));
+                let handshake = json!({
+                    "type": "handshakeOk", "version": DAEMON_PROTOCOL_VERSION,
+                    "pid": std::process::id(), "epoch": 1,
+                    "capabilities": [LIST_SESSION_SUMMARIES_CAPABILITY, HANDSHAKE_FULL_CAPABILITIES_V1],
+                });
+                writer.write_all(format!("{handshake}\n").as_bytes()).await.unwrap();
+                let req: DaemonRequest = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert!(matches!(req, DaemonRequest::Ping));
+                writer.write_all(format!("{}\n", serde_json::to_string(&DaemonResponse::Pong).unwrap()).as_bytes()).await.unwrap();
+                let _ = pong_done_rx.await;
+                drop(lines);
+                drop(writer);
+                let _ = closed_tx.send(());
+
+                // Connection #2: fresh connection after stale reconnect.
+                let (stream, _) = listener.accept().await.unwrap();
+                let (reader, mut writer) = stream.into_split();
+                let mut lines = BufReader::new(reader).lines();
+                let req: DaemonRequest = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert!(matches!(req, DaemonRequest::Handshake { .. }));
+                let caps = if new_daemon_capable {
+                    vec![LIST_SESSION_SUMMARIES_CAPABILITY, HANDSHAKE_FULL_CAPABILITIES_V1]
+                } else {
+                    vec!["oldCapability", HANDSHAKE_FULL_CAPABILITIES_V1]
+                };
+                let handshake = json!({
+                    "type": "handshakeOk", "version": DAEMON_PROTOCOL_VERSION,
+                    "pid": std::process::id(), "epoch": 55, "capabilities": caps,
+                });
+                writer.write_all(format!("{handshake}\n").as_bytes()).await.unwrap();
+                let req: DaemonRequest = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                let response = if new_daemon_capable {
+                    assert!(matches!(req, DaemonRequest::ListSessionSummaries));
+                    DaemonResponse::ListSessionSummariesOk { epoch: 55, sessions: expected.clone() }
+                } else {
+                    assert!(matches!(req, DaemonRequest::Ping), "incapable reconnected daemon must not receive ListSessionSummaries");
+                    DaemonResponse::Pong
+                };
+                writer.write_all(format!("{}\n", serde_json::to_string(&response).unwrap()).as_bytes()).await.unwrap();
+                assert!(lines.next_line().await.unwrap().is_none());
+            };
+
+            let action = async {
+                assert!(matches!(client.send_request(DaemonRequest::Ping).await.unwrap(), DaemonResponse::Pong));
+                let _ = pong_done_tx.send(());
+                let _ = closed_rx.await;
+
+                let summaries = client.list_session_summaries().await.unwrap();
+                if new_daemon_capable {
+                    assert_eq!(summaries.as_ref(), Some(&expected));
+                    assert_eq!(*client.epoch.read(), Some(55));
+                } else {
+                    assert_eq!(summaries, None);
+                    assert!(matches!(client.send_request(DaemonRequest::Ping).await.unwrap(), DaemonResponse::Pong));
+                }
+                drop(client.connection.lock().await.take());
+            };
+
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(peer, action) }).await.unwrap();
         }
     }
 
@@ -1408,6 +1606,26 @@ fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
 }
 
 impl ActiveConnection {
+    fn has_capability(&self, capability: &str) -> bool {
+        self.capabilities.iter().any(|c| c == capability)
+    }
+
+    fn needs_capability_fallback(&self, required: &str) -> bool {
+        !self.has_capability(required)
+            && !self.has_capability(HANDSHAKE_FULL_CAPABILITIES_V1)
+    }
+
+    fn merge_capabilities(&mut self, fetched: Vec<String>) {
+        for capability in fetched {
+            if !self.has_capability(&capability) {
+                self.capabilities.push(capability);
+            }
+        }
+        if !self.has_capability(HANDSHAKE_FULL_CAPABILITIES_V1) {
+            self.capabilities.push(HANDSHAKE_FULL_CAPABILITIES_V1.to_string());
+        }
+    }
+
     async fn request(
         &mut self,
         req: &DaemonRequest,
@@ -2738,15 +2956,16 @@ impl DaemonClient {
             DaemonResponse::HandshakeOk { version: DAEMON_PROTOCOL_VERSION, capabilities, .. } => capabilities,
             _ => return Err(ServiceError::unavailable()),
         };
-        if connection.capabilities.is_empty() {
-            connection.capabilities = match Self::paired_host_exchange(
+        if connection.needs_capability_fallback("pairedHostInventoryV1") {
+            let capabilities = match Self::paired_host_exchange(
                 &mut connection, &DaemonRequest::GetCapabilities,
             ).await? {
                 DaemonResponse::CapabilitiesOk { capabilities } => capabilities,
                 _ => return Err(ServiceError::unavailable()),
             };
+            connection.merge_capabilities(capabilities);
         }
-        if !connection.capabilities.iter().any(|c| c == "pairedHostInventoryV1") {
+        if !connection.has_capability("pairedHostInventoryV1") {
             return Err(ServiceError::unavailable());
         }
         Ok(connection)
@@ -2760,7 +2979,16 @@ impl DaemonClient {
         use crate::paired_host::service::ServiceError;
         tokio::time::timeout(Self::outer_deadline_for_request(&request), async {
             let mut connection = self.paired_host_connection().await?;
-            if !connection.capabilities.iter().any(|c| c == required_capability) {
+            if connection.needs_capability_fallback(required_capability) {
+                let capabilities = match Self::paired_host_exchange(
+                    &mut connection, &DaemonRequest::GetCapabilities,
+                ).await? {
+                    DaemonResponse::CapabilitiesOk { capabilities } => capabilities,
+                    _ => return Err(ServiceError::unavailable()),
+                };
+                connection.merge_capabilities(capabilities);
+            }
+            if !connection.has_capability(required_capability) {
                 return Ok(None);
             }
             match Self::paired_host_exchange(&mut connection, &request).await? {
@@ -3943,16 +4171,17 @@ impl DaemonClient {
         request: DaemonRequest,
     ) -> Result<Option<DaemonResponse>, IpcError> {
         let mut conn = self.connect_and_handshake().await?;
-        if conn.capabilities.is_empty() {
+        if conn.needs_capability_fallback(required) {
             let query = DaemonRequest::GetCapabilities;
-            conn.capabilities = match conn.request(&query).await
+            let capabilities = match conn.request(&query).await
                 .map_err(|error| error.into_ipc_error(&query, false))? {
                 DaemonResponse::CapabilitiesOk { capabilities } => capabilities,
                 DaemonResponse::Error { .. } => return Ok(None),
                 _ => return Err(IpcError::internal("Unexpected daemon capabilities response")),
             };
+            conn.merge_capabilities(capabilities);
         }
-        if !conn.capabilities.iter().any(|c| c == required) {
+        if !conn.has_capability(required) {
             return Ok(None);
         }
         conn.request(&request).await
@@ -5774,17 +6003,32 @@ impl DaemonClient {
 
     pub async fn list_session_summaries(&self) -> Result<Option<Vec<SessionSummaryEntry>>, IpcError> {
         let mut slot = self.connection.lock().await;
-        let mut conn = match slot.take() {
+        let cached = slot.take();
+        let from_cache = cached.is_some();
+        let mut conn = match cached {
             Some(conn) => conn,
             None => self.connect_and_handshake().await?,
         };
-        if !conn.capabilities.iter().any(|c| c == LIST_SESSION_SUMMARIES_CAPABILITY) {
+        if !conn.has_capability(LIST_SESSION_SUMMARIES_CAPABILITY) {
             *slot = Some(conn);
             return Ok(None);
         }
         let request = DaemonRequest::ListSessionSummaries;
-        let response = conn.request(&request).await
-            .map_err(|error| error.into_ipc_error(&request, false))?;
+        let response = match conn.request(&request).await {
+            Ok(response) => response,
+            Err(_) if from_cache => {
+                drop(conn);
+                conn = self.connect_and_handshake().await?;
+                if !conn.has_capability(LIST_SESSION_SUMMARIES_CAPABILITY) {
+                    *slot = Some(conn);
+                    return Ok(None);
+                }
+                conn.request(&request)
+                    .await
+                    .map_err(|error| error.into_ipc_error(&request, false))?
+            }
+            Err(error) => return Err(error.into_ipc_error(&request, false)),
+        };
         *slot = Some(conn);
         match response {
             DaemonResponse::ListSessionSummariesOk { epoch, sessions } => {

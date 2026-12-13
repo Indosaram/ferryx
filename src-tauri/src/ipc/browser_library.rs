@@ -25,6 +25,20 @@ const LEGACY_MIGRATION_KEY: &str = "ferryx.browser.history.localStorageMigrated"
 
 static LIBRARY: OnceLock<Arc<BrowserLibrary>> = OnceLock::new();
 static RECORDER: OnceLock<HistoryRecorder> = OnceLock::new();
+static SUGGEST_HTTP_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+
+fn suggest_http_client() -> Result<&'static reqwest::Client, IpcError> {
+    SUGGEST_HTTP_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .user_agent(concat!("Ferryx/", env!("CARGO_PKG_VERSION")))
+                .timeout(std::time::Duration::from_millis(1500))
+                .build()
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(|error| IpcError::internal(error.clone()))
+}
 
 fn recorder() -> &'static HistoryRecorder {
     RECORDER.get_or_init(HistoryRecorder::default)
@@ -338,15 +352,23 @@ pub async fn cmd_browser_search_suggest(engine: String, query: String) -> Result
     }
     let url = suggest::suggest_url(&engine, &query)
         .ok_or_else(|| IpcError::new(IpcErrorCode::InvalidArgument, format!("unknown search engine: {engine}")))?;
-    let client = reqwest::Client::builder()
-        .user_agent(concat!("Ferryx/", env!("CARGO_PKG_VERSION")))
-        .timeout(std::time::Duration::from_millis(1500))
-        .build()
-        .map_err(|error| IpcError::internal(error.to_string()))?;
+    let client = suggest_http_client()?;
     let response = client.get(url).send().await.map_err(|error| unavailable(error.to_string()))?;
     if !response.status().is_success() {
         return Err(unavailable(format!("suggest endpoint answered {}", response.status())));
     }
     let body = response.bytes().await.map_err(|error| unavailable(error.to_string()))?;
     suggest::parse_open_search(&body, 6).ok_or_else(|| unavailable("suggest endpoint sent an unexpected body".into()))
+}
+
+#[cfg(test)]
+mod suggest_client_tests {
+    use super::*;
+
+    #[test]
+    fn suggest_http_client_reuses_same_static_instance() {
+        let first = suggest_http_client().expect("suggest HTTP client should initialize");
+        let second = suggest_http_client().expect("suggest HTTP client should be reused");
+        assert!(std::ptr::eq(first, second));
+    }
 }

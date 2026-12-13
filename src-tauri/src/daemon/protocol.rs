@@ -16,6 +16,10 @@ use std::path::PathBuf;
 pub const GRID_FRAMES_CAPABILITY: &str = "gridFramesV1";
 /// Batched terminal identities for listing without per-session requests.
 pub const LIST_SESSION_SUMMARIES_CAPABILITY: &str = "listSessionSummariesV1";
+/// Advertised in `HandshakeOk.capabilities` (and `GetCapabilities`) by a daemon whose
+/// handshake already carries its full capability list, so clients skip a follow-up
+/// `GetCapabilities` round trip when a capability is absent.
+pub const HANDSHAKE_FULL_CAPABILITIES_V1: &str = "handshakeFullCapabilitiesV1";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -994,6 +998,7 @@ mod tunnel_wire_tests {
     fn capability_constant_and_protocol_version_pinned() {
         assert_eq!(SSH_TUNNEL_CAPABILITY, "sshTunnelV1");
         assert_eq!(BINARY_STREAM_CAPABILITY, "binaryStreamV1");
+        assert_eq!(HANDSHAKE_FULL_CAPABILITIES_V1, "handshakeFullCapabilitiesV1");
         // This base already advanced to v6 (QA v7); tunnels must NOT bump it.
         #[cfg(not(feature = "qa-protocol-bump"))]
         assert_eq!(DAEMON_PROTOCOL_VERSION, 6);
