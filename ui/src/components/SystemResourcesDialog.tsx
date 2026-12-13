@@ -120,7 +120,7 @@ function Meter({ label, detail, ratio }: { label: string; detail: string; ratio:
       <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-muted">
         <div
           className={cn(
-            "h-full w-full origin-left rounded-full transition-transform duration-300 motion-reduce:transition-none",
+            "h-full w-full origin-left rounded-full transition-transform duration-base ease-out-expo motion-reduce:transition-none",
             meterFillClass(ratio),
           )}
           style={{ transform: `scaleX(${clamped / 100})` }}
