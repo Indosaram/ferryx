@@ -38,6 +38,7 @@
 //! promotion runs it with the relay stopped and the `standby.readonly` marker removed, so every
 //! fence the promoted relay grants is above every fence the old primary issued.
 
+use axum::serve::ListenerExt as _;
 use base64::Engine as _;
 use ferryx_lib::remote::relay_server::{
     bump_supervisor_lease_epoch, relay_router_with_account, spawn_session_reaper,
@@ -430,6 +431,11 @@ async fn main() {
     }
 
     tracing::info!("ferryx-relay listening on {addr}");
+    // Nagle off for every accepted socket, as on the TLS path; the tap still yields the peer
+    // address to `ConnectInfo` (axum implements `Connected` for `TapIo`).
+    let listener = listener.tap_io(|tcp| {
+        let _ = tcp.set_nodelay(true);
+    });
     if let Err(err) = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<std::net::SocketAddr>(),

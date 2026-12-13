@@ -926,7 +926,7 @@ describe("remote terminal grid contract", () => {
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
     expect(screen.queryByTestId("remote-terminal-takeover")).toBeNull();
     expect(vi.getTimerCount()).toBe(1);
-    await act(async () => { await vi.advanceTimersByTimeAsync(30000 - 1); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(10000 - 1); });
     expect(dial.dialed).toBe(7);
     await act(async () => { await vi.advanceTimersByTimeAsync(1); });
     expect(dial.dialed).toBe(8);
@@ -1346,7 +1346,7 @@ describe("remote terminal grid contract", () => {
       const created = MockWebSocket.nextCreation();
       act(() => socket().onclose?.());
       expect(screen.queryByTestId("remote-terminal-outcome")).toBeNull();
-      act(() => vi.advanceTimersByTime(29_999));
+      act(() => vi.advanceTimersByTime(9_999));
       expect(MockWebSocket.instances).toHaveLength(expected - 1);
       act(() => vi.advanceTimersByTime(1));
       await (await created).waitForHandlers();
@@ -3395,7 +3395,7 @@ describe("remote terminal grid contract", () => {
       await finalWs.waitForHandlers();
       act(() => finalWs.onerror?.(new Event("error")));
       expect(screen.queryByTestId("remote-terminal-outcome")).toBeNull();
-      act(() => vi.advanceTimersByTime(29_999));
+      act(() => vi.advanceTimersByTime(9_999));
       expect(sockets).toHaveLength(7);
 
       // One connectivity transition reopens exactly one bounded episode, not an unbounded loop.
