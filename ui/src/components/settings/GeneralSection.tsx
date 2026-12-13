@@ -428,6 +428,9 @@ export const PREDECESSOR_REFUSAL_COPY: Readonly<Record<string, string>> = {
     "Another background service still uses some of these tabs. Retire it first; nothing was retired.",
   PREDECESSOR_SIGNAL_FAILED: "Ferryx could not ask the service to stop. Nothing was retired.",
   HOST_UNAVAILABLE: "A remote connection needed to move these tabs is unavailable. Nothing was retired.",
+  HANDOVER_BUSY: "Ferryx is busy finishing an update right now. Nothing was retired; try again shortly.",
+  TIMEOUT:
+    "No answer came in time, so the result is unknown: the service may or may not have stopped. The list below was refreshed.",
 };
 
 function predecessorRefusalMessage(code: string): string {

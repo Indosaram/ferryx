@@ -95,6 +95,18 @@ pub(crate) const RESTORE_FAILED: &str = "RESTORE_FAILED";
 #[cfg(unix)]
 const HOST_UNAVAILABLE: &str = "HOST_UNAVAILABLE";
 
+/// A refused `retain_request`: a committing handover is busy and worth retrying shortly, so it keeps
+/// its own `HANDOVER_BUSY` code; anything else (a retired daemon, no capacity) is unavailable.
+#[cfg(unix)]
+pub(crate) fn retain_refusal(error: String) -> DaemonResponse {
+    let code = if crate::daemon::handover::is_spawn_gate_busy(&error) {
+        crate::daemon::handover::HANDOVER_BUSY
+    } else {
+        HOST_UNAVAILABLE
+    };
+    refusal(code, error, None)
+}
+
 fn refusal(code: &str, message: impl Into<String>, details: Option<serde_json::Value>) -> DaemonResponse {
     DaemonResponse::Error {
         message: message.into(),
@@ -437,7 +449,7 @@ impl DaemonSessionService {
         };
         let _retirement = match handover.retain_request(self.terminal_service.clone()) {
             Ok(guard) => guard,
-            Err(error) => return refusal(HOST_UNAVAILABLE, error, None),
+            Err(error) => return retain_refusal(error),
         };
         match self
             .retire_locked(pid, start, &confirm_sessions, paired_hosts, &signal, timings)

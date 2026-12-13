@@ -218,6 +218,16 @@ fn session_ids(details: Option<&serde_json::Value>) -> Vec<String> {
     serde_json::from_value(details.unwrap()["sessionIds"].clone()).unwrap()
 }
 
+#[test]
+fn retire_keeps_a_busy_handover_refusal_apart_from_an_unavailable_host() {
+    let busy = retire::retain_refusal(format!("{}: handover is committing", crate::daemon::handover::HANDOVER_BUSY));
+    assert_eq!(refused(&busy).0, Some(crate::daemon::handover::HANDOVER_BUSY));
+    let retired = retire::retain_refusal("HOST_UNAVAILABLE".into());
+    assert_eq!(refused(&retired).0, Some("HOST_UNAVAILABLE"));
+    let full = retire::retain_refusal("CAPACITY_EXCEEDED".into());
+    assert_eq!(refused(&full).0, Some("HOST_UNAVAILABLE"));
+}
+
 /// Every refusal leaves the predecessor exactly as it was: alive, still routed, nothing signalled.
 fn assert_untouched(predecessor: &Predecessor, successor: &Generation, signal: &TestSignal) {
     assert_eq!(signal.calls(), 0, "a refusal must never signal the predecessor");

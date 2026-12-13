@@ -394,6 +394,8 @@ describe("GeneralSection older background services", () => {
     "PREDECESSOR_RESPAWNED",
     "PREDECESSOR_SESSION_INHERITED",
     "PREDECESSOR_SESSION_SHARED",
+    "HANDOVER_BUSY",
+    "TIMEOUT",
   ])("%s renders its own message and no success text", async (code) => {
     predecessors.listPredecessors.mockResolvedValue({ status: "ok", predecessors: [older] });
     predecessors.retirePredecessor.mockResolvedValue({
@@ -411,6 +413,22 @@ describe("GeneralSection older background services", () => {
   it("every refusal message is distinct", () => {
     const messages = Object.values(PREDECESSOR_REFUSAL_COPY);
     expect(new Set(messages).size).toBe(messages.length);
+    expect(PREDECESSOR_REFUSAL_COPY.HANDOVER_BUSY).not.toBe(PREDECESSOR_REFUSAL_COPY.HOST_UNAVAILABLE);
+    expect(PREDECESSOR_REFUSAL_COPY.TIMEOUT).toBeDefined();
+  });
+
+  it("a timeout refreshes the list after reporting an unknown result", async () => {
+    predecessors.listPredecessors.mockResolvedValue({ status: "ok", predecessors: [older] });
+    predecessors.retirePredecessor.mockResolvedValue({
+      status: "refused",
+      error: { code: "TIMEOUT", message: "x", details: {} },
+    });
+    await openConfirm();
+    const listsBefore = predecessors.listPredecessors.mock.calls.length;
+    fireEvent.click(screen.getByTestId("retire-predecessor-confirm-button"));
+    const report = await screen.findByTestId("retire-predecessor-report");
+    expect(report).toHaveTextContent(PREDECESSOR_REFUSAL_COPY.TIMEOUT);
+    await waitFor(() => expect(predecessors.listPredecessors.mock.calls.length).toBeGreaterThan(listsBefore));
   });
 
   it("a timeout after partial drains still lists what moved", async () => {
