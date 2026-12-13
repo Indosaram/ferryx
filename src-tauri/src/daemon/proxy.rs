@@ -875,6 +875,8 @@ impl SessionRouter {
     }
 
     /// Stops routing to a predecessor that no longer holds any session (a retired generation).
+    /// Only predecessor retirement calls it, and that exists on unix only.
+    #[cfg(unix)]
     pub(crate) fn remove_legacy_peer(&self, peer: &Arc<LegacyPeer>) {
         self.legacy_peers.write().retain(|known| !Arc::ptr_eq(known, peer));
     }
