@@ -862,7 +862,10 @@ async fn a_read_answer_older_than_an_applied_frame_is_dropped() {
     fake.send(idle);
     assert_eq!(upserted(&mut changes).await.state, "idle");
     // The first read answers with the older blocked row; the follow-up read then fails, so only
-    // that older answer could change the row.
+    // that older answer could change the row. A gate hands its permit back, so the follow-up read
+    // waits on a gate of its own.
+    let follow_up = Arc::new(Semaphore::new(0));
+    *fake.read_gate.lock() = Some(Arc::clone(&follow_up));
     let mut reads = fake.read_calls.subscribe();
     gate.add_permits(1);
     tokio::time::timeout(WAIT, reads.wait_for(|calls| calls.len() >= 2))
@@ -870,7 +873,7 @@ async fn a_read_answer_older_than_an_applied_frame_is_dropped() {
         .expect("the follow-up read")
         .expect("open");
     fake.reads.lock().remove("s1");
-    gate.add_permits(1);
+    follow_up.add_permits(1);
     tokio::time::sleep(AGENT_CALL_TIMEOUT * 2).await;
     for change in drain(&mut changes) {
         assert!(!matches!(change, FleetChange::Upserted(ref row) if row.state != "idle"), "{change:?}");
