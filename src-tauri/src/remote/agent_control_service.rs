@@ -2729,16 +2729,27 @@ pub(crate) async fn http_machine_peer_async(
     authorize_http_machine_peer(state, device, mutation)
 }
 
+/// Whether agent control admits `device` on the same-account machine-to-machine surfaces
+/// ([`http_machine_peer`] and the owner frames of the machine events socket): an enrolled
+/// machine of this account ([`DeviceInfo::account_machine_id`]) unless the owner excluded it by
+/// name, every other device by the switch and its allowlist.
+pub(crate) fn machine_peer_permitted(
+    policy: &crate::agent_control::policy::AgentControlPolicy,
+    device: &DeviceInfo,
+) -> bool {
+    if device.account_machine_id.is_some() {
+        !policy.excludes(&device.id)
+    } else {
+        policy.permits(&device.id)
+    }
+}
+
 fn authorize_http_machine_peer(
     state: &RemoteGatewayState,
     device: DeviceInfo,
     mutation: bool,
 ) -> Result<DeviceInfo, Box<Response>> {
-    let allowed = if device.account_machine_id.is_some() {
-        !state.agent_control_policy.excludes(&device.id)
-    } else {
-        state.agent_control_policy.permits(&device.id)
-    };
+    let allowed = machine_peer_permitted(&state.agent_control_policy, &device);
     // A grant without the account's same-machine mark refused only by the switch (or its
     // allowlist) is marked with a fixed detail a standby keys its grant repair on, so neither
     // the supervisor's own FORBIDDEN outcomes nor a permission refusal triggers it. An explicit

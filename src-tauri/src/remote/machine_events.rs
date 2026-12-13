@@ -286,7 +286,7 @@ pub(crate) async fn serve(
     mut socket: axum::extract::ws::WebSocket,
     state: Arc<super::state::RemoteGatewayState>,
     mut receiver: broadcast::Receiver<Value>,
-    device_id: String,
+    device: super::auth::DeviceInfo,
     token: String,
 ) {
     use axum::extract::ws::Message;
@@ -323,13 +323,16 @@ pub(crate) async fn serve(
     let mut prompts = crate::agent_control::events::PromptChangeFilter::default();
     let mut panel = PanelTransitions::default();
     // Decision, action and rule frames go to owner subscribers only. Ownership is the device's
-    // current agent-control permission, asked again for every frame, so `set_enabled(false)`,
-    // `exclude` and `restrict_to` stop prompt bodies at once.
+    // current agent-control permission under the same-account machine peer rule, asked again
+    // for every frame, so `exclude` (and, for a device without the account mark,
+    // `set_enabled(false)` and `restrict_to`) stop prompt bodies at once.
     let mut panel_rx = crate::hub_runtime::subscribe_panel_events();
     let mut panel_open = true;
     let is_owner: Arc<dyn Fn() -> bool + Send + Sync> = {
         let policy = Arc::clone(&state.agent_control_policy);
-        Arc::new(move || policy.permits(&device_id))
+        Arc::new(move || {
+            super::server::agent_control_service::machine_peer_permitted(&policy, &device)
+        })
     };
     let host_id = super::reference_chat::files::reference_host_id();
     // The owner's fleet read can take a second; it runs on this worker so the socket loop keeps
