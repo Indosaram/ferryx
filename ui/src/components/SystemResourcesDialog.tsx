@@ -684,11 +684,19 @@ export function SystemResourcesDialog({
   // The dialog plays its exit animation before the parent unmounts it. With no running
   // animation (reduced motion, or an environment without the Web Animations API) it closes at once.
   const [closing, setClosing] = useState(false);
-  const requestClose = useCallback(() => setClosing(true), []);
+  const requestClose = useCallback(() => {
+    const dialog = dialogRef.current;
+    const animates =
+      dialog !== null &&
+      typeof dialog.getAnimations === "function" &&
+      !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    if (animates) setClosing(true);
+    else onClose();
+  }, [onClose]);
   useEffect(() => {
     if (!closing) return;
     const dialog = dialogRef.current;
-    if (!dialog || typeof dialog.getAnimations !== "function" || dialog.getAnimations().length === 0) onClose();
+    if (!dialog || dialog.getAnimations().length === 0) onClose();
   }, [closing, onClose]);
 
   const hostMap = useSyncExternalStore(remoteHostStore.subscribe, () => remoteHostStore.getState().hosts);
