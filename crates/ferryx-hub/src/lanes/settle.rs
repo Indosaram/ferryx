@@ -21,9 +21,7 @@
 //! grading is a done claim through [`claim_done`], and when the window closes the checks are its
 //! live contract's typed requirement checks, a pass completes the goal and records the close
 //! intent in one transaction, and a failure or an objection sends the goal back to its worker.
-//! Model grading is advisory input and never a settlement by itself. The legacy lane goal loop
-//! (`goals/loop_driver.rs`) still closes on its own decision through [`verify_before_close`],
-//! which runs the same three live checks.
+//! Model grading is advisory input and never a settlement by itself.
 //!
 //! The window is durable on the lane row (`claim_objection_until`, migration 0064). Its close is
 //! driven by [`super::settle_driver::DueDriver`], which sleeps until the earliest deadline and is

@@ -2,9 +2,10 @@
 //!
 //! An authenticated owner's Slack DM, or a message in a channel/thread the owner bound to the
 //! supervisor (`supervisor_channel_bindings`), runs as a turn of the retained mhc conversation
-//! for that scope instead of the omo app-server. Everything else keeps the legacy path.
+//! for that scope instead of the omo app-server, also when no engine can take it (the owner is
+//! told so). Every other allowed user keeps the omo path.
 //!
-//! - An owner-led thread binds itself: once cut over, the owner's message that addresses the
+//! - An owner-led thread binds itself: the owner's message that addresses the
 //!   bot (an `app_mention`) and roots its thread (a top-level message, or a reply whose
 //!   `parent_user_id` is the owner) creates the thread-scoped binding of that thread, never a
 //!   channel-wide one. Nobody else's message creates or uses it.
@@ -987,7 +988,7 @@ async fn bind_owner_thread(
     {
         Ok(binding) => Some(binding.binding_id),
         Err(error) => {
-            tracing::warn!(%error, "the owner-led thread was not bound; the message keeps the legacy turn");
+            tracing::warn!(%error, "the owner-led thread was not bound; the owner gets the bind failure");
             None
         }
     }
@@ -997,8 +998,7 @@ async fn bind_owner_thread(
 #[derive(Debug, Clone)]
 pub enum SlackRoute {
     /// Not the supervisor's: a non-owner (an allowed user who is not the supervisor's owner
-    /// keeps the omo turn and gets no obligation), or the unified intake is closed (before a
-    /// cutover, after a rollback).
+    /// keeps the omo turn and gets no obligation), or a message without an event or ts.
     Legacy,
     /// A turn of the owner's supervisor conversation.
     Supervisor(Routed),
@@ -1011,8 +1011,8 @@ pub enum SlackRoute {
 /// The reply an owner message gets when its channel or thread could not be bound.
 pub const BIND_FAILED_NOTICE: &str = "SUPERVISOR_BIND_FAILED: this thread could not be connected to your supervisor, so nothing was started. Ask again in a DM, or try again in a minute.";
 
-/// Routes every authenticated owner message after cutover, binding a new channel or thread
-/// on first contact. Non-owner traffic and closed unified intake keep the legacy path.
+/// Routes every authenticated owner message, binding a new channel or thread on first contact.
+/// Non-owner traffic keeps the omo turn.
 pub async fn route(pool: &SqlitePool, admitted: &Admitted) -> Option<Routed> {
     match route_owner(pool, admitted).await {
         SlackRoute::Supervisor(routed) => Some(routed),
@@ -1051,16 +1051,6 @@ pub async fn route_owner(pool: &SqlitePool, admitted: &Admitted) -> SlackRoute {
     let Some(principal) = owner_principal(pool, team.as_deref(), &admitted.user).await else {
         return SlackRoute::Legacy;
     };
-    // Exactly one intake takes the owner's message: the supervisor once cut over, the legacy
-    // omo turn before a cutover and after a rollback.
-    match crate::supervisor::cutover::installation_intake(pool).await {
-        Ok(intake) if intake.unified_open => {}
-        Ok(_) => return SlackRoute::Legacy,
-        Err(error) => {
-            tracing::warn!(%error, "the supervisor intake was not read; the message keeps the legacy turn");
-            return SlackRoute::Legacy;
-        }
-    }
     let thread = super::slack_turn::reply_thread_ts(&admitted.event)
         .map(str::to_owned)
         .or_else(|| owner_led_thread(admitted))
@@ -1621,7 +1611,7 @@ async fn continue_open_requests(
     }
 }
 
-/// The owner's Slack message a profile routes to a lane pane, after the unified intake opened:
+/// The owner's Slack message a profile routes to a lane pane:
 /// it keeps its routing (it is addressed to that lane), and the owner still gets a read
 /// receipt, an obligation and an answer saying where it went.
 pub(crate) struct LaneMessage {
@@ -1634,7 +1624,7 @@ pub(crate) struct LaneMessage {
 }
 
 /// Acknowledges the owner's lane-routed message and opens its obligation; `None` (touching
-/// nothing) for another author, a closed unified intake or a frame without a message ts.
+/// nothing) for another author or a frame without a message ts.
 pub(crate) async fn begin_lane_message(
     pool: &SqlitePool,
     frame: &Value,
@@ -1648,10 +1638,6 @@ pub(crate) async fn begin_lane_message(
         .or_else(|| event.get("team"))
         .and_then(Value::as_str);
     owner_principal(pool, team, &inbound.user_id).await?;
-    match crate::supervisor::cutover::installation_intake(pool).await {
-        Ok(intake) if intake.unified_open => {}
-        _ => return None,
-    }
     let thread = inbound.thread_id.clone().unwrap_or_else(|| ts.to_owned());
     let source_message_id = format!("{}/{ts}", inbound.channel_id);
     super::slack_turn::react(&inbound.channel_id, ts, "eyes", true).await;
@@ -1699,32 +1685,17 @@ pub(crate) async fn finish_lane_message(pool: &SqlitePool, lane: &LaneMessage, e
     }
 }
 
-/// The dashboard's direct chat (`POST /api/sessions/{id}/chat`) once the unified intake is
-/// open: the dashboard is the owner's own surface, so the message is a turn of the supervisor's
-/// app conversation (the owner's work tools, adapter `desktop`), answered into the session's
-/// transcript the dashboard streams and, for a Slack session, in its Slack thread. It carries an
-/// obligation like every other owner message. `None` keeps the legacy session turn: before a
-/// cutover, after a rollback, or on a fresh hub without a ready engine. After a cutover without
-/// a ready engine the owner is told so instead.
+/// The dashboard's direct chat (`POST /api/sessions/{id}/chat`): the dashboard is the owner's
+/// own surface, so the message is a turn of the supervisor's app conversation (the owner's work
+/// tools, adapter `desktop`), answered into the session's transcript the dashboard streams and,
+/// for a Slack session, in its Slack thread. It carries an obligation like every other owner
+/// message. Without a ready engine the owner is told so; no other model answers instead.
 pub async fn try_dashboard(
     pool: &SqlitePool,
     key: &crate::chat::session::SessionKey,
     text: &str,
-) -> Option<String> {
-    use crate::supervisor::cutover::LegacyIntake;
-    let intake = match crate::supervisor::cutover::installation_intake(pool).await {
-        Ok(intake) if intake.unified_open => intake,
-        Ok(_) => return None,
-        Err(error) => {
-            tracing::warn!(%error, "the supervisor intake was not read; the dashboard message keeps the legacy turn");
-            return None;
-        }
-    };
-    let conversation = match engine() {
-        Ok(conversation) => Some(conversation),
-        Err(_) if intake.legacy == LegacyIntake::Stopped => None,
-        Err(_) => return None,
-    };
+) -> String {
+    let conversation = engine().ok();
     let storage_key = key.storage_key();
     let request_id = format!("dashboard:{}", uuid::Uuid::new_v4());
     let slack = key.platform == "slack";
@@ -1787,68 +1758,19 @@ pub async fn try_dashboard(
     // The reply is in the transcript the dashboard streams: the owner was answered.
     crate::supervisor::obligations::note_answered(pool, ChannelProvider::Desktop.as_str(), &request_id).await;
     crate::dashboard_api::notify_messages_changed();
-    Some(reply)
+    reply
 }
 
-/// Code and text of the reply an owner message gets when the supervisor owns it (cut over)
-/// but no ready mhc engine runs in this daemon.
+/// Code and text of the reply an owner message gets when no ready mhc engine runs in this
+/// daemon to take it.
 pub const ENGINE_UNAVAILABLE_NOTICE: &str = "MHC_NOT_RUNNING: the supervisor engine is not running on this hub, so new work cannot be started. Earlier conversations stay readable; nothing was registered.";
 
-/// Answers an owner message the unified supervisor owns ([`route`]: the owner, a DM or bound
-/// channel) with [`ENGINE_UNAVAILABLE_NOTICE`] when no ready engine can take it (`gap`).
-/// After an explicit cutover the legacy turn is stopped, so the owner gets the notice whether
-/// the engine is absent or not ready. On a fresh hub (unified intake open, legacy idle) the
-/// notice answers only when the hub env file turns the engine on and none is installed; an
-/// installed engine that is not ready yet (starting, degraded, capability-short) lets the
-/// legacy turn answer instead, as does a fresh hub with the engine off. Returns false,
-/// touching nothing, for every message that keeps its legacy turn.
-pub async fn refuse_without_engine(
-    pool: &SqlitePool,
-    admitted: &Admitted,
-    gap: EngineGap,
-) -> bool {
-    // Tests never read the developer's hub env file. A not-ready engine on a fresh hub keeps
-    // the legacy turn exactly as the engine flag being off does.
-    let engine_enabled = !cfg!(test) && gap == EngineGap::Absent && engine_flag_on().await;
-    refuse_without_engine_in(pool, admitted, engine_enabled).await
-}
-
-/// Whether the engine is on as [`crate::supervisor::setup::EngineView::enabled_for`] decides
-/// it (the hub env file, unless this process turns it off), read on the blocking pool so a
-/// slow disk never stalls a runtime worker. A read that cannot finish counts as off.
-async fn engine_flag_on() -> bool {
-    tokio::task::spawn_blocking(|| {
-        let process = std::env::var(crate::meta::mhc_profile::ENABLE_KEY).ok();
-        engine_flag(&crate::hub_env::read_file_env(), process.as_deref())
-    })
-    .await
-    .unwrap_or_else(|error| {
-        tracing::warn!(%error, "the hub env file was not read; the supervisor engine counts as off");
-        false
-    })
-}
-
-/// [`engine_flag_on`] for given hub env file entries and process value.
-fn engine_flag(shared: &std::collections::BTreeMap<String, String>, process: Option<&str>) -> bool {
-    crate::supervisor::setup::EngineView::enabled_for(shared, process)
-}
-
-/// [`refuse_without_engine`] with whether the hub env file turns the engine on.
-async fn refuse_without_engine_in(
-    pool: &SqlitePool,
-    admitted: &Admitted,
-    engine_enabled: bool,
-) -> bool {
-    use crate::supervisor::cutover::LegacyIntake;
-    let supervisor_owns = match crate::supervisor::cutover::installation_intake(pool).await {
-        // An explicit cutover stopped the legacy turn.
-        Ok(intake) if intake.legacy == LegacyIntake::Stopped => true,
-        // A fresh hub set up for the engine: the owner's message is the supervisor's, and a
-        // legacy turn would answer it with another model.
-        Ok(intake) => engine_enabled && intake.unified_open && intake.legacy == LegacyIntake::Idle,
-        Err(_) => false,
-    };
-    if !supervisor_owns || matches!(route_owner(pool, admitted).await, SlackRoute::Legacy) {
+/// Answers an owner message the supervisor owns ([`route`]: the owner, a DM or bound channel)
+/// with [`ENGINE_UNAVAILABLE_NOTICE`] when no ready engine can take it, whether the engine is
+/// absent or not ready: the legacy omo turn never answers the owner instead. Returns false,
+/// touching nothing, for a message that is not the owner's (it keeps its omo turn).
+pub async fn refuse_without_engine(pool: &SqlitePool, admitted: &Admitted) -> bool {
+    if matches!(route_owner(pool, admitted).await, SlackRoute::Legacy) {
         return false;
     }
     let storage_key = admitted.key.storage_key();
@@ -3215,9 +3137,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn before_cutover_an_owner_mention_keeps_the_legacy_turn_and_binds_nothing() {
+    async fn on_an_upgraded_hub_an_owner_mention_is_the_supervisors_and_binds_its_thread() {
         let (pool, _, _) = owner_pool().await;
-        // Legacy work on the hub keeps the unified intake closed until a cutover.
+        // Legacy work on the hub (an omo import) once kept the owner on the legacy turn.
         crate::supervisor::cutover::note_import(&pool).await.unwrap();
         let config = slack_config(false);
         let root = admit(
@@ -3227,8 +3149,8 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(route(&pool, &root).await, None);
-        assert!(bindings(&pool).await.is_empty());
+        assert!(route(&pool, &root).await.is_some());
+        assert_eq!(bindings(&pool).await, vec![("CLED3".to_owned(), "7921.000001".to_owned())]);
         assert_eq!(goals(&pool).await, 0);
     }
 
@@ -3451,32 +3373,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_fresh_hub_set_up_for_the_engine_refuses_without_one_and_keeps_the_legacy_turn_otherwise() {
-        // A fresh hub: no legacy history, so the unified intake is open and the legacy idle.
+    async fn without_an_engine_the_owner_gets_the_notice_on_every_hub_and_a_stranger_keeps_omo() {
         let (pool, _, _) = owner_pool().await;
-        let intake = crate::supervisor::cutover::installation_intake(&pool).await.unwrap();
-        assert!(intake.unified_open);
-        assert_eq!(intake.legacy, crate::supervisor::cutover::LegacyIntake::Idle);
         let config = slack_config(false);
         let owner = admit(&config, &dm("UOWNER", "D8", "7901.000001", WORK), "UBOT", false)
             .unwrap();
         let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
-        let (off, on) = with_test_api(base, "xoxb-test".into(), async {
-            // The engine flag is off: the legacy turn answers, nothing is posted here.
-            let off = refuse_without_engine_in(&pool, &owner, false).await;
-            // The hub env file turns the engine on but none runs: the explicit notice.
-            let on = refuse_without_engine_in(&pool, &owner, true).await;
-            (off, on)
+        let (fresh, upgraded) = with_test_api(base, "xoxb-test".into(), async {
+            // A fresh hub: the owner's message is the supervisor's, so the notice answers it.
+            let fresh = refuse_without_engine(&pool, &owner).await;
+            // An upgraded hub (legacy history) is the same: no legacy turn answers the owner.
+            crate::supervisor::cutover::note_import(&pool).await.unwrap();
+            let upgraded = refuse_without_engine(&pool, &owner).await;
+            (fresh, upgraded)
         })
         .await;
-        assert!(!off, "with the engine off a fresh hub keeps the legacy turn");
-        assert!(on, "with the engine on and absent the owner gets the notice");
+        assert!(fresh && upgraded, "the owner always gets the notice");
         let posts = posted(&calls);
-        assert_eq!(posts.len(), 1, "{posts:?}");
-        assert_eq!(posts[0]["text"], ENGINE_UNAVAILABLE_NOTICE);
+        assert_eq!(posts.len(), 2, "{posts:?}");
+        assert!(posts.iter().all(|post| post["text"] == ENGINE_UNAVAILABLE_NOTICE), "{posts:?}");
         assert_eq!(goals(&pool).await, 0);
 
-        // A stranger is never answered by the supervisor, whatever the flag.
+        // A stranger is never answered by the supervisor: their message keeps its omo turn.
         let stranger_config = slack_config(true);
         let stranger = admit(
             &stranger_config,
@@ -3485,11 +3403,7 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(!refuse_without_engine_in(&pool, &stranger, true).await);
-
-        // An upgraded hub before cutover keeps the legacy turn even with the flag on.
-        crate::supervisor::cutover::note_import(&pool).await.unwrap();
-        assert!(!refuse_without_engine_in(&pool, &owner, true).await);
+        assert!(!refuse_without_engine(&pool, &stranger).await);
     }
 
     fn engine_health(
@@ -3523,7 +3437,7 @@ mod tests {
 
     /// An engine that exited without a fault relaunches on its next use, so the owner's Slack
     /// turn must still reach it; an exit with a fault does not, including an early exit that
-    /// waits out its backoff (the legacy turn answers before cutover). A lead the hub slept for
+    /// waits out its backoff (the owner gets the unavailable notice). A lead the hub slept for
     /// idleness is the same kind of use.
     #[test]
     fn an_exited_engine_without_a_fault_still_takes_slack_turns() {
@@ -3544,18 +3458,8 @@ mod tests {
         assert!(!engine_ready(Some(&faulted)));
     }
 
-    /// The Slack engine flag reads through the same rule as setup: the hub env file turns
-    /// the engine on and this process's own value can only turn it off.
-    #[test]
-    fn a_process_override_turns_the_slack_engine_flag_off() {
-        let file: std::collections::BTreeMap<String, String> =
-            [(crate::meta::mhc_profile::ENABLE_KEY.to_owned(), "1".to_owned())].into();
-        assert!(engine_flag(&file, None));
-        assert!(!engine_flag(&file, Some("0")));
-    }
-
     #[tokio::test]
-    async fn an_installed_engine_that_is_not_ready_keeps_the_fresh_hub_on_the_legacy_turn() {
+    async fn an_installed_engine_that_is_not_ready_refuses_the_owner_with_the_notice() {
         use crate::meta::mhc_supervisor::HealthState;
         let (pool, _, _) = owner_pool().await;
         let config = slack_config(false);
@@ -3583,18 +3487,9 @@ mod tests {
         assert!(ready, "a ready engine with every capability takes the turn");
 
         let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
-        let (fresh, cut_over) = with_test_api(base, "xoxb-test".into(), async {
-            // A fresh hub: the legacy turn answers while the engine gets ready.
-            let fresh = refuse_without_engine(&pool, &owner, EngineGap::NotReady).await;
-            // After an explicit cutover the legacy turn is stopped: the owner gets the notice.
-            let health = engine_health(HealthState::Ready, None);
-            crate::supervisor::cutover::cutover(&pool, Some(&health)).await.unwrap();
-            let cut_over = refuse_without_engine(&pool, &owner, EngineGap::NotReady).await;
-            (fresh, cut_over)
-        })
-        .await;
-        assert!(!fresh, "a fresh hub keeps the legacy turn while the engine is not ready");
-        assert!(cut_over, "after a cutover a not-ready engine refuses with the notice");
+        // While the engine gets ready the owner is told so; no legacy turn answers meanwhile.
+        let refused = with_test_api(base, "xoxb-test".into(), refuse_without_engine(&pool, &owner)).await;
+        assert!(refused, "a not-ready engine refuses the owner with the notice");
         let posts = posted(&calls);
         assert_eq!(posts.len(), 1, "{posts:?}");
         assert_eq!(posts[0]["text"], ENGINE_UNAVAILABLE_NOTICE);
@@ -4168,8 +4063,8 @@ mod tests {
         assert_eq!(unanswered(&pool).await, 1, "nothing answered it yet");
     }
 
-    /// The owner's message a profile routes to a lane pane keeps that routing, and once the
-    /// unified intake is open it gets a read receipt, an obligation and an answer in its thread.
+    /// The owner's message a profile routes to a lane pane keeps that routing, and it gets a
+    /// read receipt, an obligation and an answer in its thread.
     #[tokio::test]
     async fn an_owner_message_routed_to_a_lane_is_acknowledged_and_answered() {
         let (pool, _, _) = owner_pool().await;
@@ -4213,25 +4108,31 @@ mod tests {
             .collect();
         assert_eq!(reactions, ["eyes", "x"]);
 
-        // Before a cutover the lane routing stays exactly as it was.
+        // An upgraded hub (legacy history) acknowledges the owner's lane message the same way.
         crate::supervisor::cutover::note_import(&pool).await.unwrap();
-        assert!(begin_lane_message(&pool, &frame, &inbound("UOWNER"), "lane-1").await.is_none());
+        let (base, _calls) = serve_scripted("UBOT", Vec::new()).await;
+        let upgraded = with_test_api(base, "xoxb-test".into(), async {
+            begin_lane_message(&pool, &frame, &inbound("UOWNER"), "lane-1").await
+        })
+        .await;
+        assert!(upgraded.is_some(), "the owner's lane message is still acknowledged");
     }
 
-    /// Before a cutover the dashboard chat keeps the legacy session turn.
+    /// Without a ready engine the dashboard chat is answered with the notice, its obligation
+    /// closed, on an upgraded hub too: no legacy session turn answers the owner.
     #[tokio::test]
-    async fn before_cutover_the_dashboard_chat_keeps_the_legacy_turn() {
+    async fn without_an_engine_the_dashboard_chat_answers_with_the_notice() {
         let (pool, _, _) = owner_pool().await;
         crate::supervisor::cutover::note_import(&pool).await.unwrap();
-        let key = crate::chat::session::SessionKey::new("slack", None::<String>, "C1", None::<String>, "UOWNER");
-        assert_eq!(try_dashboard(&pool, &key, "status?").await, None);
-        assert_eq!(unanswered(&pool).await, 0);
+        let key = crate::chat::session::SessionKey::new("web", None::<String>, "dash", None::<String>, "UOWNER");
+        assert_eq!(try_dashboard(&pool, &key, "status?").await, ENGINE_UNAVAILABLE_NOTICE);
+        assert_eq!(unanswered(&pool).await, 0, "the transcript reply answered the owner");
     }
 
-    /// After a cutover the dashboard chat is a supervisor turn with an obligation, answered
-    /// into the session transcript.
+    /// The dashboard chat is a supervisor turn with an obligation, answered into the session
+    /// transcript.
     #[tokio::test]
-    async fn after_cutover_the_dashboard_chat_is_a_supervisor_turn() {
+    async fn the_dashboard_chat_is_a_supervisor_turn() {
         let (pool, _, _) = owner_pool().await;
         let fake = FakeConversation::new(&pool, false, "Two goals are running.");
         let conversation: Arc<dyn SupervisorConversation> = fake.clone();
@@ -4239,7 +4140,7 @@ mod tests {
         let reply = TEST_CONVERSATION
             .scope(conversation, async { try_dashboard(&pool, &key, "status?").await })
             .await;
-        assert_eq!(reply.as_deref(), Some("Two goals are running."));
+        assert_eq!(reply, "Two goals are running.");
         assert_eq!(fake.turns(), 1);
         assert_eq!(unanswered(&pool).await, 0, "the transcript reply answered the owner");
         let adapter: String = sqlx::query_scalar("SELECT adapter FROM owner_answer_obligations")

@@ -1,11 +1,8 @@
 //! Reads the persisted rows of an earlier run once (M1): fault generations move past every
 //! stored incident key, so a new incident never reuses (and overwrites) an old row; incident
-//! rows left live by the crash are closed; deferred goal lanes are rescheduled.
+//! rows left live by the crash are closed, and so are the rows of legacy goal lanes an earlier
+//! version deferred, since nothing retries those any more.
 use super::*;
-
-/// Evidence kinds that carry a goal row's schedule across a restart.
-pub(super) const EV_RETRY_AT: &str = "retryAt";
-pub(super) const EV_ATTEMPTS: &str = "attempts";
 
 impl RecoveryScheduler {
     /// `false` when the rows could not be read: the pass is skipped and retried next time, so
@@ -22,10 +19,11 @@ impl RecoveryScheduler {
             }
         };
         let mut interrupted = Vec::new();
+        let mut retired = Vec::new();
         for row in rows {
-            if let Some(lane) = row.incident_key.strip_prefix(super::super::GOAL_QUOTA_PREFIX) {
+            if row.incident_key.starts_with(super::super::GOAL_QUOTA_PREFIX) {
                 if row.live {
-                    self.restore_goal(lane, &row, now);
+                    retired.push(row);
                 }
                 continue;
             }
@@ -56,28 +54,19 @@ impl RecoveryScheduler {
                 tracing::warn!(%error, "an interrupted recovery row was not closed");
             }
         }
+        for mut row in retired {
+            row.live = false;
+            row.kind = ActionKind::Finished;
+            row.summary = format!(
+                "{} (not retried: the legacy goal loop is gone; adopt the lane to continue it)",
+                row.summary
+            );
+            row.updated_at_ms = now;
+            if let Err(error) = self.deps.log.upsert_incident(row).await {
+                tracing::warn!(%error, "a legacy goal recovery row was not closed");
+            }
+        }
         st.restored = true;
         true
-    }
-
-    fn restore_goal(&self, lane: &str, row: &ActionEntry, now: i64) {
-        let number = |kind: &str| {
-            row.evidence
-                .iter()
-                .find(|e| e.kind == kind)
-                .and_then(|e| e.id.parse::<i64>().ok())
-        };
-        self.goals
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(lane.to_owned())
-            .or_insert(GoalWait {
-                at_ms: number(EV_RETRY_AT).unwrap_or(now),
-                started_ms: row.created_at_ms,
-                session: row.session_ref.clone(),
-                attempts: number(EV_ATTEMPTS).map_or(0, |n| u32::try_from(n).unwrap_or(0)),
-                requeued: false,
-                in_flight: false,
-            });
     }
 }

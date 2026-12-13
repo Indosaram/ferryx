@@ -192,15 +192,11 @@ pub enum SupervisorError {
         session_id: String,
         goal_id: String,
     },
-    /// The unified supervisor intake is closed on this installation: an upgrade that has not
-    /// been cut over yet, or a rollback. New work is refused (503-class); nothing was written.
-    #[error("SUPERVISOR_INTAKE_CLOSED: {0}")]
-    IntakeClosed(String),
     /// This machine does not hold the supervisor lease now: the goal write is held, nothing
     /// was written.
     #[error("SUPERVISOR_STANDBY: goal {goal_id} is held; this machine does not hold the supervisor lease")]
     Standby { goal_id: String },
-    /// A cutover needs the mhc engine with every required capability; `code` is the engine's
+    /// New autonomy needs the mhc engine with every required capability; `code` is the engine's
     /// fault code (`MHC_CAPABILITY_MISSING`, `MHC_NOT_RUNNING`, ...). Nothing was changed.
     #[error("{code}: {detail}")]
     EngineUnavailable { code: &'static str, detail: String },
@@ -239,7 +235,6 @@ impl SupervisorError {
             SupervisorError::LegacyTermsChanged { .. } => admission::LEGACY_TERMS_CHANGED,
             SupervisorError::SetupConflict(_) => SETUP_CONFLICT,
             SupervisorError::SessionAlreadyBound { .. } => SESSION_ALREADY_BOUND,
-            SupervisorError::IntakeClosed(_) => cutover::SUPERVISOR_INTAKE_CLOSED,
             SupervisorError::Standby { .. } => crate::holder::SUPERVISOR_STANDBY,
             SupervisorError::EngineUnavailable { code, .. } => code,
             SupervisorError::Invalid(_)
@@ -1885,15 +1880,15 @@ pub async fn replayed_admission(
 type LegacyLaneRow = (String, Option<String>, Option<String>, Option<String>);
 
 /// Refuses a legacy lane that cannot be adopted at `admitted_mode` now. `LEGACY_LANE_LIVE`: a
-/// worker attached to a lane that has not ended, a legacy goal turn `pending` (committed by a
-/// loop pass or an approval before its send) or `sent`, or a lane close removing its worktree.
+/// worker attached to a lane that has not ended, a legacy goal turn `pending` or `sent` (left
+/// from before the legacy loop was removed), or a lane close removing its worktree.
 /// `LEGACY_TERMS_CHANGED`: a legacy goal that became stricter after the adoption read it (now
 /// `off`, or `supervised` under a `full` adoption). `NOT_FOUND` for an unknown lane.
 ///
-/// Runs under the admission's write lock. The legacy goal loop re-checks ownership after it
-/// commits a proposal `pending` and before it sends, and a lane close claims each worktree
-/// `removing` in a statement that refuses an adopted lane, so of a racing adoption and either
-/// one exactly one wins.
+/// Runs under the admission's write lock. No code commits a new legacy turn: a `sent` turn ends
+/// when its pane settles ([`cutover::settle_legacy_turn`]) and the startup conversion marks a
+/// `pending` one `uncertain`. A lane close claims each worktree `removing` in a statement
+/// that refuses an adopted lane, so of a racing adoption and a close exactly one wins.
 ///
 /// The adopted requirements and budget are re-checked by the caller against
 /// [`AdmitTerms::legacy_goal_read`].
@@ -1954,7 +1949,7 @@ async fn legacy_lane_live(
         why.push_str(&format!(", worktree {path} being removed by a lane close"));
     }
     why.push_str(
-        "; end it, let its legacy goal loop stop and let a close finish or fail before adopting it",
+        "; end it, let its legacy turn settle and let a close finish or fail before adopting it",
     );
     Err(SupervisorError::LegacyLaneLive {
         lane_key: lane_key.to_owned(),
@@ -2085,9 +2080,6 @@ pub async fn admit_request_bound(
             request.supervisor_id
         )));
     }
-    // Under the write lock: a rollback that committed first refuses this admission, and one
-    // that commits after it finds the goal and leaves it for the next cutover.
-    cutover::require_unified_intake(&mut tx, &request.supervisor_id).await?;
     require_project_of(&mut tx, &request.supervisor_id, &request.project_id).await?;
     let mapped: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM supervisor_project_hosts WHERE project_id = ? AND host_id = ?)",
@@ -3112,9 +3104,6 @@ pub async fn claim_dispatch(
         });
     }
     require_nothing_in_flight(&mut tx, &goal.goal_id).await?;
-    // A closed intake (an upgrade not cut over yet, or a rollback) claims nothing: the intent
-    // stays `ready` for the next cutover.
-    cutover::require_unified_intake(&mut tx, &goal.supervisor_id).await?;
     let now = now_rfc3339();
     sqlx::query(
         "UPDATE supervisor_dispatches SET state = 'claimed', claimed_at = ?, updated_at = ?

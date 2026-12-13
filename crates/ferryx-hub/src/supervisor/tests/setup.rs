@@ -323,7 +323,7 @@ mod status {
     }
 
     #[tokio::test]
-    async fn an_upgrade_walks_owner_projects_cutover_memory_and_adoption_in_order() {
+    async fn an_upgrade_walks_owner_projects_memory_and_adoption_in_order() {
         let pool = crate::storage::memory().await.unwrap();
         crate::lanes::state::insert_lane(&pool, "nightly", "Nightly", "lead", "/repo", "file marker")
             .await
@@ -333,29 +333,27 @@ mod status {
         provision_identity(&pool, OWNER).await.unwrap();
         assert_eq!(next(&pool, ready()).await, NextAction::MapProjects);
         provision_owner(&pool, OWNER, "qa-supervisor", REPO, HOST, DIR).await.unwrap();
-        let closed = setup_status(&pool, ready()).await.unwrap();
-        assert_eq!(closed.next_action, NextAction::Cutover);
-        assert_eq!(closed.projects, 1);
+        // No cutover step: the legacy intake is gone, and the startup conversion records it.
+        let converted = setup_status(&pool, ready()).await.unwrap();
+        assert_eq!(converted.next_action, NextAction::Adopt);
+        assert_eq!(converted.projects, 1);
         assert_eq!(
-            (closed.intake.unified_open, closed.intake.legacy.as_str(), closed.intake.origin.as_str()),
-            (false, "open", "upgrade")
+            (converted.intake.unified_open, converted.intake.legacy.as_str(), converted.intake.origin.as_str()),
+            (true, "stopped", "cutover")
         );
-        assert!(closed.intake.legacy_history && !closed.auto_cutover && !closed.memory_import.enabled);
+        assert!(converted.intake.legacy_history && converted.auto_cutover && !converted.memory_import.enabled);
 
-        let engine = ready();
-        crate::supervisor::cutover::cutover(&pool, engine.health.as_ref()).await.unwrap();
-        set_setup_flags(&pool, Some(true), Some(true)).await.unwrap();
+        set_setup_flags(&pool, Some(true)).await.unwrap();
         let import = setup_status(&pool, ready()).await.unwrap();
         assert_eq!(import.next_action, NextAction::ImportMemory);
-        assert!(import.auto_cutover && import.memory_import.enabled);
-        assert_eq!(import.intake.legacy, "stopped");
+        assert!(import.memory_import.enabled);
         assert_eq!(import.adoptable, 1);
         assert_eq!(
             crate::supervisor::setup::adoptable_lane_keys(&pool).await.unwrap(),
             vec!["nightly".to_owned()]
         );
 
-        set_setup_flags(&pool, None, Some(false)).await.unwrap();
+        set_setup_flags(&pool, Some(false)).await.unwrap();
         assert_eq!(next(&pool, ready()).await, NextAction::Adopt);
         crate::lanes::state::transition(&pool, "nightly", crate::lanes::state::LaneStatus::Failed, Some("given up"))
             .await
@@ -364,19 +362,18 @@ mod status {
         assert_eq!((done.adoptable, done.next_action), (0, NextAction::None));
     }
 
+    /// A fresh hub reads as open with no legacy, and setup never asks for a cutover.
     #[tokio::test]
-    async fn after_a_rollback_setup_does_not_ask_for_the_cutover_again() {
+    async fn a_fresh_hub_reads_the_unified_intake_open_and_never_asks_for_a_cutover() {
         let pool = crate::storage::memory().await.unwrap();
-        crate::supervisor::cutover::note_import(&pool).await.unwrap();
         provision_owner(&pool, OWNER, "qa-supervisor", REPO, HOST, DIR).await.unwrap();
-        assert_eq!(next(&pool, ready()).await, NextAction::Cutover);
-        let engine = ready();
-        crate::supervisor::cutover::cutover(&pool, engine.health.as_ref()).await.unwrap();
-        crate::supervisor::cutover::rollback(&pool).await.unwrap();
-        let rolled_back = setup_status(&pool, ready()).await.unwrap();
-        assert_eq!(rolled_back.intake.origin, "rollback");
-        assert!(!rolled_back.intake.unified_open);
-        assert_eq!(rolled_back.next_action, NextAction::None);
+        let fresh = setup_status(&pool, ready()).await.unwrap();
+        assert_eq!(
+            (fresh.intake.unified_open, fresh.intake.legacy.as_str(), fresh.intake.origin.as_str()),
+            (true, "idle", "fresh")
+        );
+        assert!(!fresh.intake.legacy_history && fresh.auto_cutover);
+        assert_eq!(fresh.next_action, NextAction::None);
     }
 
     #[tokio::test]

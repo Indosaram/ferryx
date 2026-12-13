@@ -1765,7 +1765,7 @@ impl Runtime for Fake {
     }
 }
 
-// Plan todo 14: a script bug's fix is one supervisor goal while the unified intake is open.
+// Plan todo 14: a script bug's fix is one supervisor goal.
 
 /// A checkout directory for a cron job: `<tmp>/<name>` with a `.git` directory unless `git` is
 /// false. Removed by the caller.
@@ -1778,14 +1778,9 @@ pub(crate) fn job_checkout(git: bool) -> PathBuf {
     dir
 }
 
-/// A hub with one owner, one project mapped at `checkout` on this machine, the intake
-/// `(legacy, unified)`, and one open problem of job `job` whose working directory is `cwd`.
-pub(crate) async fn goal_hub(
-    checkout: &Path,
-    cwd: &Path,
-    job: &str,
-    intake: (&str, &str),
-) -> (SqlitePool, i64) {
+/// A hub with one owner, one project mapped at `checkout` on this machine, and one open
+/// problem of job `job` whose working directory is `cwd`.
+pub(crate) async fn goal_hub(checkout: &Path, cwd: &Path, job: &str) -> (SqlitePool, i64) {
     let (pool, id) = seeded(
         job,
         json!({"name": "nightly", "workdir": cwd.to_string_lossy(), "command": "true"}),
@@ -1802,16 +1797,6 @@ pub(crate) async fn goal_hub(
         crate::agent_control::LOCAL_HOST_ID,
         &checkout.join(".git").to_string_lossy(),
     )
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO supervisor_cutover(supervisor_id, legacy_intake, unified_intake, origin, updated_at)
-         VALUES(?, ?, ?, 'cutover', '2026-11-08T00:00:00Z')",
-    )
-    .bind(&identity.supervisor_id)
-    .bind(intake.0)
-    .bind(intake.1)
-    .execute(&pool)
     .await
     .unwrap();
     (pool, id)
@@ -1849,7 +1834,7 @@ async fn the_goal(pool: &SqlitePool) -> (String, String, String, Option<String>)
 async fn a_cron_problem_yields_one_verified_supervisor_goal_and_no_lane() {
     let checkout = job_checkout(true);
     let cwd = checkout.join("jobs");
-    let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report", ("stopped", "open")).await;
+    let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report").await;
     let r = quiet_hub(&pool, &checkout);
     crate::lanes::dispatch::enqueue(&pool, "nightly-report", "meta", "cron_problem", &json!({"problem_id": id}).to_string())
         .await
@@ -1934,23 +1919,18 @@ async fn a_cron_problem_yields_one_verified_supervisor_goal_and_no_lane() {
 }
 
 #[tokio::test]
-async fn with_the_unified_intake_closed_a_cron_problem_still_gets_a_lane() {
+async fn on_an_upgraded_hub_a_cron_problem_is_a_supervisor_goal_not_a_legacy_lane() {
+    // Legacy history (an omo import) once closed the unified intake and opened a cron-fix lane.
     let checkout = job_checkout(true);
     let cwd = checkout.join("jobs");
-    let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report", ("open", "closed")).await;
+    let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report").await;
+    crate::supervisor::cutover::note_import(&pool).await.unwrap();
     let r = quiet_hub(&pool, &checkout);
     r.on_problem(id, "meta").await.unwrap();
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 0);
-    let key = problem(&pool, id).await.unwrap().unwrap().lane_key.unwrap();
-    assert!(key.starts_with(LANE_KEY_PREFIX), "{key}");
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM lanes WHERE key LIKE 'cron-fix-%'").await, 1);
-    let done: String = sqlx::query_scalar("SELECT done_signals FROM lanes WHERE key = ?")
-        .bind(&key)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert!(done.contains("ferryx-cli") && !done.contains("omo-gateway"), "{done}");
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_events WHERE body LIKE '%lane.drive%'").await, 0);
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 1);
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM lanes WHERE key LIKE 'cron-fix-%'").await, 0);
+    let (_, lane_key, _, _) = the_goal(&pool).await;
+    assert_eq!(problem(&pool, id).await.unwrap().unwrap().lane_key.as_deref(), Some(lane_key.as_str()));
     let _ = std::fs::remove_dir_all(checkout);
 }
 
@@ -1958,7 +1938,7 @@ async fn with_the_unified_intake_closed_a_cron_problem_still_gets_a_lane() {
 async fn a_job_in_no_supervisor_project_needs_the_owner_and_admits_no_goal() {
     let checkout = job_checkout(true);
     let elsewhere = job_checkout(true);
-    let (pool, id) = goal_hub(&checkout, &elsewhere.join("jobs"), "nightly-report", ("stopped", "open")).await;
+    let (pool, id) = goal_hub(&checkout, &elsewhere.join("jobs"), "nightly-report").await;
     let r = quiet_hub(&pool, &checkout);
     r.on_problem(id, "meta").await.unwrap();
     assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 0);
@@ -1979,7 +1959,7 @@ async fn a_job_in_no_supervisor_project_needs_the_owner_and_admits_no_goal() {
 async fn a_job_whose_cwd_is_not_a_git_checkout_is_held_for_the_owner() {
     let checkout = job_checkout(false);
     let cwd = checkout.join("jobs");
-    let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report", ("stopped", "open")).await;
+    let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report").await;
     quiet_hub(&pool, &checkout).on_problem(id, "meta").await.unwrap();
     let (_, _, state, detail) = the_goal(&pool).await;
     assert_eq!(state, "awaiting_owner");
@@ -1996,7 +1976,7 @@ async fn a_job_whose_cwd_is_not_a_git_checkout_is_held_for_the_owner() {
 async fn a_job_too_slow_to_verify_is_held_for_the_owner() {
     let checkout = job_checkout(true);
     let cwd = checkout.join("jobs");
-    let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report", ("stopped", "open")).await;
+    let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report").await;
     for (run, secs) in [("s1", 150), ("s2", 180), ("s3", 30)] {
         let started = chrono::Utc::now() - chrono::TimeDelta::hours(1);
         let finished = started + chrono::TimeDelta::seconds(secs);
@@ -2034,7 +2014,7 @@ pub(crate) async fn clean_run(pool: &SqlitePool, job: &str, run: &str, by: &str)
 async fn only_a_natural_recovery_cancels_the_goal_and_it_posts_nothing() {
     let checkout = job_checkout(true);
     let cwd = checkout.join("jobs");
-    let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report", ("stopped", "open")).await;
+    let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report").await;
     quiet_hub(&pool, &checkout).on_problem(id, "meta").await.unwrap();
     let (goal_id, _, _, _) = the_goal(&pool).await;
     // The goal's own verifier run succeeding is the goal's evidence, not a recovery.
@@ -2053,7 +2033,7 @@ async fn only_a_natural_recovery_cancels_the_goal_and_it_posts_nothing() {
     // Another goal's verifier is not this goal's, whose fix nothing verified: it recovered.
     let checkout = job_checkout(true);
     let cwd = checkout.join("jobs");
-    let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report", ("stopped", "open")).await;
+    let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report").await;
     quiet_hub(&pool, &checkout).on_problem(id, "meta").await.unwrap();
     let posted = count(&pool, "SELECT COUNT(*) FROM chat_outbox").await;
     clean_run(&pool, "nightly-report", "v2", "verifier:another-goal").await;
@@ -2071,7 +2051,7 @@ async fn only_a_natural_recovery_cancels_the_goal_and_it_posts_nothing() {
 async fn a_scheduled_success_cancels_the_goal_recovered() {
     let checkout = job_checkout(true);
     let cwd = checkout.join("jobs");
-    let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report", ("stopped", "open")).await;
+    let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report").await;
     quiet_hub(&pool, &checkout).on_problem(id, "meta").await.unwrap();
     clean_run(&pool, "nightly-report", "s1", crate::schedule::STARTED_BY_SCHEDULED).await;
     let (_, lane_key, state, detail) = the_goal(&pool).await;
@@ -2091,7 +2071,7 @@ async fn a_scheduled_success_cancels_the_goal_recovered() {
 async fn a_cron_problem_follows_its_goal() {
     let checkout = job_checkout(true);
     let cwd = checkout.join("jobs");
-    let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report", ("stopped", "open")).await;
+    let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report").await;
     quiet_hub(&pool, &checkout).on_problem(id, "meta").await.unwrap();
     let set = |state: &'static str, detail: &'static str| {
         let pool = pool.clone();
@@ -2136,7 +2116,7 @@ async fn a_cron_problem_follows_its_goal() {
 async fn a_publishing_fix_waits_for_the_owner_after_its_staged_file_passes() {
     let checkout = job_checkout(true);
     let cwd = checkout.join("jobs");
-    let (pool, id) = goal_hub(&checkout, &cwd, "omon-playstore-daily-publish", ("stopped", "open")).await;
+    let (pool, id) = goal_hub(&checkout, &cwd, "omon-playstore-daily-publish").await;
     quiet_hub(&pool, &checkout).on_problem(id, "meta").await.unwrap();
     let (goal_id, lane_key, state, _) = the_goal(&pool).await;
     assert_eq!(state, "ready");
@@ -2212,7 +2192,7 @@ async fn an_uncommitted_cron_fix_completes_its_goal(remote: bool) {
     use crate::supervisor::completion::{CompletionDriver, CompletionHandler};
     let checkout = git_job_checkout(remote);
     let cwd = checkout.join("jobs");
-    let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report", ("stopped", "open")).await;
+    let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report").await;
     quiet_hub(&pool, &checkout).on_problem(id, "meta").await.unwrap();
     let (goal_id, lane_key, _, _) = the_goal(&pool).await;
     // The test has no ferryx-cli: the verifier stands in as the job's own script run live

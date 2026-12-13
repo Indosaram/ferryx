@@ -17,7 +17,7 @@ use crate::lanes::kibitzer::ModelTurn;
 use crate::meta::mhc_supervisor::tests::{all_capabilities, Harness};
 use crate::owner_alert::{self, sweep_with, KAKAO_HOLD_MINUTES};
 use crate::supervisor::system_work::tests::{dm, engine, owner_pool, queue_event, system_prompts};
-use crate::supervisor::system_work::{LaneDispatch, LaneEventBrain, SystemTurns};
+use crate::supervisor::system_work::SystemTurns;
 use crate::supervisor::RunState;
 
 /// Bound on every awaited signal. Reaching it fails the test; it never makes one pass.
@@ -350,11 +350,8 @@ async fn s06_a_kibitzer_wake_reaches_only_the_digest() {
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO supervisor_cutover(supervisor_id, legacy_intake, unified_intake, origin, updated_at) VALUES(?, 'stopped', 'open', 'cutover', '2026-10-21T00:00:00Z')")
-        .bind(supervisor)
-        .execute(&pool)
-        .await
-        .unwrap();
+    // Legacy history on the hub never brings back the old owner lead wake.
+    crate::supervisor::cutover::note_import(&pool).await.unwrap();
     sqlx::query(
         "INSERT INTO inbox_items(id, source, source_ref, snippet, received_at, raw_hash, collected_at) VALUES('i1','mail','r1','please sign today','2026-10-21T02:00:00Z','h','2026-10-21T02:00:00Z')",
     )
@@ -416,7 +413,7 @@ async fn s08_a_cron_problem_is_one_system_goal_with_a_runnable_verifier() {
     use crate::cron_remediate::tests::{goal_hub, job_checkout, quiet_hub};
     let checkout = job_checkout(true);
     let cwd = checkout.join("jobs");
-    let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report", ("stopped", "open")).await;
+    let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report").await;
     let remediator = quiet_hub(&pool, &checkout);
     crate::lanes::dispatch::enqueue(
         &pool,
@@ -535,7 +532,7 @@ async fn s09_a_cron_goal_whose_verifier_passes_completes_with_one_report() {
     std::fs::write(cwd.join("run.sh"), "exit 1\n").unwrap();
     git(&checkout, &["add", "jobs/run.sh"]);
     git(&checkout, &["commit", "-q", "-m", "nightly job"]);
-    let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report", ("stopped", "open")).await;
+    let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report").await;
     quiet_hub(&pool, &checkout)
         .on_problem(id, "meta")
         .await
@@ -638,7 +635,7 @@ async fn s10_a_cron_job_that_recovers_on_its_own_cancels_its_goal_silently() {
     use crate::cron_remediate::tests::{clean_run, goal_hub, job_checkout, quiet_hub};
     let checkout = job_checkout(true);
     let cwd = checkout.join("jobs");
-    let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report", ("stopped", "open")).await;
+    let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report").await;
     quiet_hub(&pool, &checkout)
         .on_problem(id, "meta")
         .await
@@ -998,7 +995,7 @@ async fn s12_no_reply_posts_nothing_on_slack_app_and_telegram() {
 
         use crate::chat::telegram::stub_tests::{calls_of, private, serve_stub, OWNER_ID, TOKEN};
         use crate::chat::telegram::{parse_update, with_test_api, Engine, Handled, Telegram};
-        let pool = owner_pool(None).await;
+        let pool = owner_pool().await;
         let (base, calls) = serve_stub(Vec::new()).await;
         let telegram = Telegram::new(
             pool.clone(),
@@ -1067,32 +1064,16 @@ async fn s14_the_worker_instruction_carries_the_contract() {
     assert_eq!(sent[0].matches(WORKER_CONTRACT).count(), 1, "{}", sent[0]);
 }
 
-/// One tick of the legacy lane-event loop over `lanes`; returns the batches it admitted.
-async fn legacy_tick(pool: &SqlitePool, lanes: &LaneDispatch) -> usize {
-    let mut admitted = 0;
-    lanes
-        .tick(pool, Utc::now(), LaneEventBrain::Legacy, |_, _| {
-            admitted += 1;
-            std::future::ready(true)
-        })
-        .await
-        .unwrap();
-    admitted
-}
-
+/// The engine is the only lane-event loop: a queued event is one system turn there, on a
+/// fresh hub and on one with legacy history alike.
 #[tokio::test]
-async fn s15_after_cutover_a_lane_event_runs_in_the_engine_never_the_legacy_turn() {
-    let pool = owner_pool(Some(("stopped", "open"))).await;
+async fn s15_a_lane_event_runs_once_in_the_engine() {
+    let pool = owner_pool().await;
     queue_event(&pool, &dm(), "action_loop", "nightly build failed twice").await;
-    let (harness, supervisor) = engine("behaviour-cutover", &pool);
-    let lanes = LaneDispatch::new(true);
-    assert_eq!(
-        legacy_tick(&pool, &lanes).await,
-        0,
-        "the legacy turn stands down"
-    );
-    let turns = SystemTurns::new(pool.clone(), supervisor, dm(), lanes);
+    let (harness, supervisor) = engine("behaviour-engine", &pool);
+    let turns = SystemTurns::new(pool.clone(), supervisor, dm());
     assert_eq!(turns.tick(Utc::now()).await.unwrap(), 1);
+    assert_eq!(turns.tick(Utc::now()).await.unwrap(), 0, "a delivered event is not taken twice");
     timeout(DEADLINE, turns.settled())
         .await
         .expect("the lane event turn settles");
@@ -1113,19 +1094,17 @@ async fn s15_after_cutover_a_lane_event_runs_in_the_engine_never_the_legacy_turn
 }
 
 #[tokio::test]
-async fn s16_with_the_legacy_intake_open_lane_events_take_the_legacy_path() {
-    let pool = owner_pool(Some(("open", "closed"))).await;
+async fn s16_on_an_upgraded_hub_lane_events_still_run_in_the_engine() {
+    let pool = owner_pool().await;
+    crate::supervisor::cutover::note_import(&pool).await.unwrap();
     queue_event(&pool, &dm(), "action_loop", "nightly build failed twice").await;
-    let (harness, supervisor) = engine("behaviour-legacy", &pool);
-    let lanes = LaneDispatch::new(true);
-    let turns = SystemTurns::new(pool.clone(), supervisor, dm(), lanes.clone());
-    assert_eq!(
-        turns.tick(Utc::now()).await.unwrap(),
-        0,
-        "the engine stands down"
-    );
-    assert!(harness.peer.of_type("prompt").is_empty());
-    assert_eq!(legacy_tick(&pool, &lanes).await, 1);
+    let (harness, supervisor) = engine("behaviour-upgraded", &pool);
+    let turns = SystemTurns::new(pool.clone(), supervisor, dm());
+    assert_eq!(turns.tick(Utc::now()).await.unwrap(), 1, "no legacy loop takes the event");
+    timeout(DEADLINE, turns.settled())
+        .await
+        .expect("the lane event turn settles");
+    assert_eq!(system_prompts(&harness).len(), 1);
     assert_eq!(
         count(
             &pool,
@@ -1139,7 +1118,7 @@ async fn s16_with_the_legacy_intake_open_lane_events_take_the_legacy_path() {
 #[tokio::test]
 async fn s17_a_system_submit_with_push_waits_for_the_owner() {
     use crate::supervisor::admission::{OperationClass, SubmitOutcome, SubmitWork};
-    let pool = owner_pool(Some(("stopped", "open"))).await;
+    let pool = owner_pool().await;
     let work = SubmitWork {
         project_id: None,
         host_id: None,
@@ -1190,7 +1169,7 @@ async fn s18_telegram_converses_with_the_owner_and_ignores_anyone_else() {
     use crate::chat::telegram::{
         parse_update, with_test_api, Engine, Handled, Telegram, TelegramWorkTools,
     };
-    let pool = owner_pool(None).await;
+    let pool = owner_pool().await;
     let (base, calls) = serve_stub(Vec::new()).await;
     let harness = Harness::new("behaviour-telegram", all_capabilities());
     let supervisor = harness.supervisor();

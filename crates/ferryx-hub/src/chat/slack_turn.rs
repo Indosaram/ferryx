@@ -1898,9 +1898,9 @@ async fn run_admitted_turn(config: &SlackTurnConfig, pool: &SqlitePool, admitted
         ))
         .await
         .is_some(),
-        // After a cutover the owner's messages belong to the supervisor; with no ready engine
-        // they get an explicit unavailable reply, never a silent legacy turn.
-        Err(gap) => super::slack_supervisor::refuse_without_engine(pool, &admitted, gap).await,
+        // The owner's messages belong to the supervisor; with no ready engine they get an
+        // explicit unavailable reply, never an omo turn. Other users keep their omo turn.
+        Err(_) => super::slack_supervisor::refuse_without_engine(pool, &admitted).await,
     };
     if !supervised {
         Box::pin(run_session_turn(
@@ -2065,138 +2065,50 @@ async fn owner_reaction(config: &SlackTurnConfig, pool: &SqlitePool, payload: &V
     }
 }
 
-/// omo's system admission (`EventOrigin::System`): a lane event becomes a turn in `key`'s
-/// session and the reply is posted where that session lives (the owner DM or the home channel,
-/// top level). Returns false without running when the session already has a turn.
-pub async fn system_turn(
-    config: &'static SlackTurnConfig,
-    pool: SqlitePool,
-    key: SessionKey,
-    text: String,
-) -> bool {
-    let lock = session_lock(&key.storage_key());
-    let Ok(guard) = lock.clone().try_lock_owned() else {
-        return false;
-    };
-    // Only the owner DM (the supervisor's own conversation) keeps the session's model.
-    let background = !config
-        .allowed_users
-        .first()
-        .is_some_and(|owner| is_owner_dm(&key, owner));
-    tokio::spawn(async move {
-        // The admission lock is held until this task starts, then released before
-        // `run_session_turn` takes the same lock for the whole turn.
-        drop(guard);
-        let channel = key.channel_id.clone();
-        let thread = key.thread_id.clone().filter(|thread| !thread.is_empty());
-        let _ = run_session_turn(
-            config,
-            &pool,
-            SessionTurn {
-                reply_channel: Some(channel),
-                reply_thread: thread,
-                status_ts: None,
-                key,
-                text,
-                background,
-            },
-        )
-        .await;
-    });
-    true
-}
-
-/// The owner's direct-message session, the one conversation that is not background work.
-fn is_owner_dm(key: &SessionKey, owner: &str) -> bool {
-    key.guild_id.is_none() && key.thread_id.is_none() && key.user_id == owner
-}
-
-/// omo-gateway's lane-event dispatcher on the Slack turn path: every 5s queued lane events
-/// become a system turn in the owner DM (urgent) or the home channel (routine) while the legacy
-/// intake is open (after it, `supervisor::system_work::serve` runs them in the engine), and owner
-/// alerts queued in `chat_outbox` are posted to their session's channel.
-pub async fn serve_lane_events(
-    config: &'static SlackTurnConfig,
-    pool: SqlitePool,
-    lead: String,
-    lanes: crate::supervisor::system_work::LaneDispatch,
-) {
+/// The Slack side of the hub's delivery: every 5s it sweeps reply commitments and report
+/// lessons, and posts the owner alerts queued in `chat_outbox` to their session's channel. Lane
+/// events are not dispatched here: the supervisor engine (`supervisor::system_work::serve`) is
+/// their only loop, and without an engine they stay queued.
+pub async fn serve_slack_delivery(pool: SqlitePool, lead: String) {
     let mut ticks = tokio::time::interval(std::time::Duration::from_secs(5));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_sweep: Option<std::time::Instant> = None;
     loop {
         ticks.tick().await;
-        if last_sweep.is_none_or(|at| at.elapsed() >= COMMITMENT_SWEEP_EVERY) {
-            last_sweep = Some(std::time::Instant::now());
-            sweep_commitments(&pool).await;
-            sweep_report_lessons(&pool).await;
-        }
-        let turn_pool = pool.clone();
-        if let Err(error) = legacy_lane_tick(&lanes, &pool, chrono::Utc::now(), |key, text| {
-            system_turn(config, turn_pool.clone(), key, text)
-        })
-        .await
-        {
-            tracing::warn!(%error, "lane event dispatch tick failed; events remain queued");
-        }
-        if let Err(error) = drain_outbox(&pool, &lead).await {
-            tracing::warn!(%error, "slack outbox was not drained");
-        }
+        delivery_tick(&pool, &lead, &mut last_sweep).await;
     }
 }
 
-/// One lane-event tick of the legacy loop: `admit` (the legacy system turn) runs only when
-/// `system_work::lane_event_brain` picks the legacy loop.
-async fn legacy_lane_tick<A, F>(
-    lanes: &crate::supervisor::system_work::LaneDispatch,
-    pool: &SqlitePool,
-    now: chrono::DateTime<chrono::Utc>,
-    admit: A,
-) -> Result<usize>
-where
-    A: FnMut(SessionKey, String) -> F,
-    F: std::future::Future<Output = bool>,
-{
-    lanes
-        .tick(pool, now, crate::supervisor::system_work::LaneEventBrain::Legacy, admit)
-        .await
+/// One tick of [`serve_slack_delivery`].
+async fn delivery_tick(pool: &SqlitePool, lead: &str, last_sweep: &mut Option<std::time::Instant>) {
+    if last_sweep.is_none_or(|at| at.elapsed() >= COMMITMENT_SWEEP_EVERY) {
+        *last_sweep = Some(std::time::Instant::now());
+        sweep_commitments(pool).await;
+        sweep_report_lessons(pool).await;
+    }
+    if let Err(error) = drain_outbox(pool, lead).await {
+        tracing::warn!(%error, "slack outbox was not drained");
+    }
 }
 
 /// The dashboard's direct chat (omo `POST /api/sessions/{id}/chat` and the websocket
 /// `message`): the owner's message runs as a turn of that session. A Slack session answers in
 /// its Slack thread; a web session answers into the transcript the dashboard streams.
 pub fn submit_dashboard_message(pool: &SqlitePool, key: SessionKey, text: String) -> bool {
-    let Some(config) = installed() else {
+    if installed().is_none() {
         return false;
-    };
+    }
     let pool = pool.clone();
     super::slack::spawn_carrying_test_api(async move {
-        run_dashboard_turn(config, &pool, key, text).await;
+        run_dashboard_turn(&pool, key, text).await;
     });
     true
 }
 
-pub async fn run_dashboard_turn(
-    config: &SlackTurnConfig,
-    pool: &SqlitePool,
-    key: SessionKey,
-    text: String,
-) -> Option<String> {
-    // Once the unified intake is open the supervisor is the owner's only conversational brain:
-    // the dashboard chat is its turn, never the legacy persona's.
-    if let Some(reply) = Box::pin(super::slack_supervisor::try_dashboard(pool, &key, &text)).await {
-        return Some(reply);
-    }
-    let slack = key.platform == PLATFORM;
-    let turn = SessionTurn {
-        reply_channel: slack.then(|| key.channel_id.clone()),
-        reply_thread: if slack { key.thread_id.clone() } else { None },
-        status_ts: None,
-        key,
-        text,
-        background: false,
-    };
-    Box::pin(run_session_turn(config, pool, turn)).await
+/// The owner's dashboard message as a supervisor turn: the supervisor is the owner's only
+/// conversational brain, so the dashboard chat is never an omo session turn.
+pub async fn run_dashboard_turn(pool: &SqlitePool, key: SessionKey, text: String) -> String {
+    Box::pin(super::slack_supervisor::try_dashboard(pool, &key, &text)).await
 }
 
 /// Undelivered Slack outbox rows from the last day that are older than
@@ -2860,18 +2772,6 @@ mod tests {
     }
 
     #[test]
-    fn only_the_owner_dm_is_not_background_work() {
-        let dm = SessionKey::new("slack", None::<String>, "D1", None::<String>, "UOWNER");
-        assert!(is_owner_dm(&dm, "UOWNER"));
-        let dm_thread = SessionKey::new("slack", None::<String>, "D1", Some("1.1"), "UOWNER");
-        assert!(!is_owner_dm(&dm_thread, "UOWNER"));
-        let home = SessionKey::new("slack", Some("T1"), "CHOME", None::<String>, "");
-        assert!(!is_owner_dm(&home, "UOWNER"));
-        let stranger = SessionKey::new("slack", None::<String>, "D2", None::<String>, "U2");
-        assert!(!is_owner_dm(&stranger, "UOWNER"));
-    }
-
-    #[test]
     fn every_thread_starts_with_the_turn_rules_and_a_leaked_handoff_is_dropped() {
         assert!(with_turn_rules(None).starts_with(TURN_RULES_MARKER));
         let persona = with_turn_rules(Some("You are wawabot."));
@@ -3208,79 +3108,44 @@ mod tests {
         drop(first);
     }
 
-    /// One tick of both lane-event loops, as the hub runs them: the legacy Slack loop with a
-    /// recorder in place of `system_turn`, and the engine loop. Returns the legacy admits.
-    /// `turns` is `None` when the hub runs no engine.
-    async fn both_loops(
-        pool: &SqlitePool,
-        lanes: &crate::supervisor::system_work::LaneDispatch,
-        turns: Option<&crate::supervisor::system_work::SystemTurns>,
-    ) -> usize {
-        let legacy = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counted = legacy.clone();
-        let now = chrono::Utc::now();
-        legacy_lane_tick(lanes, pool, now, move |_, _| {
-            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            async { true }
-        })
-        .await
-        .unwrap();
-        if let Some(turns) = turns {
-            turns.tick(now).await.unwrap();
-            turns.settled().await;
-        }
-        legacy.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    async fn lane_events_reach(intake: Option<(&str, &str)>, tag: &str) -> (usize, Vec<String>) {
+    #[tokio::test]
+    async fn a_queued_action_loop_event_reaches_the_engine_on_any_hub() {
         use crate::supervisor::system_work::{tests as system, SystemTurns};
-        let pool = system::owner_pool(intake).await;
-        system::queue_event(&pool, &system::dm(), "action_loop", "a routine bot-handled item").await;
-        let (harness, supervisor) = system::engine(tag, &pool);
-        let lanes = crate::supervisor::system_work::LaneDispatch::new(true);
-        let turns = SystemTurns::new(pool.clone(), supervisor, system::dm(), lanes.clone());
-        let legacy = both_loops(&pool, &lanes, Some(&turns)).await;
-        let open: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(open, 0, "exactly one loop admitted the event");
-        (legacy, system::system_prompts(&harness))
+        for (upgraded, tag) in [(false, "lanes-fresh"), (true, "lanes-upgraded")] {
+            let pool = system::owner_pool().await;
+            if upgraded {
+                crate::supervisor::cutover::note_import(&pool).await.unwrap();
+            }
+            system::queue_event(&pool, &system::dm(), "action_loop", "a routine bot-handled item").await;
+            let (harness, supervisor) = system::engine(tag, &pool);
+            let turns = SystemTurns::new(pool.clone(), supervisor, system::dm());
+            assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
+            turns.settled().await;
+            let engine = system::system_prompts(&harness);
+            assert_eq!(engine.len(), 1, "{engine:?}");
+            assert!(engine[0].contains("action_loop"), "{engine:?}");
+            let open: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(open, 0, "the engine admitted the event");
+        }
     }
 
+    /// Without an engine nothing else runs a lane event as a model turn: the Slack delivery
+    /// tick drains the outbox only, and the event stays queued for the engine.
     #[tokio::test]
-    async fn after_cutover_a_queued_action_loop_event_reaches_the_engine_not_system_turn() {
-        let (legacy, engine) = lane_events_reach(Some(("stopped", "open")), "lanes-cutover").await;
-        assert_eq!(legacy, 0);
-        assert_eq!(engine.len(), 1, "{engine:?}");
-        assert!(engine[0].contains("action_loop"), "{engine:?}");
-    }
-
-    #[tokio::test]
-    async fn with_the_legacy_intake_open_lane_events_still_run_as_system_turns() {
-        let (legacy, engine) = lane_events_reach(Some(("open", "closed")), "lanes-legacy").await;
-        assert_eq!(legacy, 1);
-        assert!(engine.is_empty(), "{engine:?}");
-    }
-
-    #[tokio::test]
-    async fn a_fresh_install_routes_lane_events_through_the_engine() {
-        let (legacy, engine) = lane_events_reach(None, "lanes-idle").await;
-        assert_eq!(legacy, 0);
-        assert_eq!(engine.len(), 1, "{engine:?}");
-    }
-
-    #[tokio::test]
-    async fn a_fresh_install_without_an_engine_still_runs_lane_events_as_system_turns() {
-        use crate::supervisor::system_work::{tests as system, LaneDispatch};
-        let pool = system::owner_pool(None).await;
+    async fn without_an_engine_the_slack_delivery_tick_leaves_lane_events_queued() {
+        use crate::supervisor::system_work::tests as system;
+        let pool = system::owner_pool().await;
         system::queue_event(&pool, &system::dm(), "cron_problem", "a cron job failed").await;
-        let legacy = both_loops(&pool, &LaneDispatch::new(false), None).await;
-        assert_eq!(legacy, 1);
+        let mut last_sweep = None;
+        delivery_tick(&pool, &system::dm(), &mut last_sweep).await;
+        assert!(last_sweep.is_some(), "the sweeps ran");
         let open: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL")
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(open, 0, "the lane_events row was delivered");
+        assert_eq!(open, 1, "the lane_events row is still queued");
     }
 }

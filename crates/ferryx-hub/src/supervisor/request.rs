@@ -141,7 +141,7 @@ pub fn status_for_code(code: &str) -> u16 {
         | crate::holder::SUPERVISOR_STANDBY
         | TURN_LIMIT => 409,
         "STORAGE" | "INTERNAL" => 500,
-        "SUPERVISOR_UNAVAILABLE" | "JUDGE_UNAVAILABLE" | super::cutover::SUPERVISOR_INTAKE_CLOSED => 503,
+        "SUPERVISOR_UNAVAILABLE" | "JUDGE_UNAVAILABLE" => 503,
         code if code.starts_with("MHC_") || code.starts_with("MEMORY_") => 503,
         _ => 500,
     }

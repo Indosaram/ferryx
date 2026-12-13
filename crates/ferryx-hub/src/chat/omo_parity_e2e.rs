@@ -342,20 +342,22 @@ async fn an_unanswered_card_expires_and_a_stale_click_clears_it() {
     assert_eq!(updates[1]["text"], super::turn_approval::STALE_APPROVAL);
 }
 
+/// The dashboard is the owner's own surface: its chat is a supervisor turn. Without a ready
+/// engine the owner is told so, in the transcript and, for a Slack session, in its thread; no
+/// omo turn answers instead.
 #[tokio::test]
-async fn e2e_dashboard_chat_runs_an_omo_turn_for_web_and_slack_sessions() {
-    let (omo_url, log) = serve(script(&["working", "done: 2 files"], false)).await;
-    let first = config(omo_url);
+async fn e2e_dashboard_chat_without_an_engine_answers_with_the_notice_for_web_and_slack_sessions() {
+    use super::slack_supervisor::ENGINE_UNAVAILABLE_NOTICE;
     let pool = crate::storage::memory().await.unwrap();
     let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
 
     // A dashboard-only session: no Slack traffic, the transcript carries both sides.
     let web = SessionKey::new("web", None::<String>, "dash-1", None::<String>, "dashboard");
     let reply = with_test_api(base.clone(), "xoxb-test".into(), async {
-        run_dashboard_turn(&first, &pool, web.clone(), "summarise the repo".into()).await
+        run_dashboard_turn(&pool, web.clone(), "summarise the repo".into()).await
     })
     .await;
-    assert_eq!(reply.as_deref(), Some("done: 2 files"));
+    assert_eq!(reply, ENGINE_UNAVAILABLE_NOTICE);
     assert!(calls_of(&calls, "chat.postMessage").is_empty());
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT role, content FROM messages WHERE session_key = ? ORDER BY sequence",
@@ -365,39 +367,27 @@ async fn e2e_dashboard_chat_runs_an_omo_turn_for_web_and_slack_sessions() {
     .await
     .unwrap();
     assert_eq!(
-        rows.first().unwrap(),
-        &("user".to_owned(), "summarise the repo".to_owned())
+        rows,
+        vec![
+            ("user".to_owned(), "summarise the repo".to_owned()),
+            ("assistant".to_owned(), ENGINE_UNAVAILABLE_NOTICE.to_owned()),
+        ]
     );
-    assert_eq!(
-        rows.last().unwrap(),
-        &("assistant".to_owned(), "done: 2 files".to_owned())
-    );
-    let turn_start = log
-        .frames
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|f| f["type"] == "prompt")
-        .cloned()
-        .unwrap();
-    assert_eq!(turn_start["message"], "summarise the repo");
 
-    // A Slack session typed into from the dashboard answers in its Slack thread.
-    let (omo_url, _log) = serve(script(&["확인하겠습니다.", "파일 두 개를 수정했습니다."], false)).await;
-    let second = config(omo_url);
+    // A Slack session typed into from the dashboard gets the notice in its Slack thread.
     let slack =
         SessionKey::new("slack", Some("T1"), "CHOME", Some("200.1"), "").with_bot_id("UBOT");
     let reply = with_test_api(base, "xoxb-test".into(), async {
-        run_dashboard_turn(&second, &pool, slack, "follow up".into()).await
+        run_dashboard_turn(&pool, slack, "follow up".into()).await
     })
     .await;
-    assert_eq!(reply.as_deref(), Some("파일 두 개를 수정했습니다."));
+    assert_eq!(reply, ENGINE_UNAVAILABLE_NOTICE);
     let posts = calls_of(&calls, "chat.postMessage");
     assert_eq!(posts.len(), 1, "{posts:?}");
     assert!(posts
         .iter()
         .all(|p| p["channel"] == "CHOME" && p["thread_ts"] == "200.1"));
-    assert_eq!(posts[0]["text"], "파일 두 개를 수정했습니다.");
+    assert_eq!(posts[0]["text"], ENGINE_UNAVAILABLE_NOTICE);
 }
 
 #[tokio::test]
@@ -1052,26 +1042,18 @@ async fn a_resume_that_times_out_again_notices_the_owner_exactly_once() {
     }
 }
 
-/// A dashboard turn has no Slack channel to notice and no stable owner turn id: its failure
-/// stays in its own transcript and never becomes a chat outbox message or a resume lane.
+/// A dashboard turn has no Slack channel to notice and no stable owner turn id: an unanswered
+/// turn stays in its own transcript and never becomes a chat outbox message or a resume lane.
 #[tokio::test]
-async fn a_dashboard_turn_that_times_out_queues_no_owner_notice() {
-    let (omo_url, _log) = serve(silent_script()).await;
-    let mut config = config(omo_url);
-    config.omo.ack_window = std::time::Duration::from_millis(200);
+async fn a_dashboard_turn_without_an_engine_queues_no_owner_notice() {
     let pool = crate::storage::memory().await.unwrap();
     let (base, _calls) = serve_scripted("UBOT", Vec::new()).await;
     let web = SessionKey::new("web", None::<String>, "dash-1", None::<String>, "dashboard");
     let reply = with_test_api(base, "xoxb-test".into(), async {
-        FULL_ACCESS_TEST
-            .scope(
-                true,
-                run_dashboard_turn(&config, &pool, web.clone(), "deploy it".into()),
-            )
-            .await
+        run_dashboard_turn(&pool, web.clone(), "deploy it".into()).await
     })
     .await;
-    assert_eq!(reply, None);
+    assert_eq!(reply, super::slack_supervisor::ENGINE_UNAVAILABLE_NOTICE);
     assert_eq!(outbox_texts(&pool).await, Vec::<String>::new());
     assert_eq!(ack_notice_states(&pool).await, Vec::<String>::new());
     assert_eq!(owner_turn_lanes(&pool).await, Vec::<(String, String, String)>::new());
@@ -1082,8 +1064,5 @@ async fn a_dashboard_turn_that_times_out_queues_no_owner_notice() {
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(stored.len(), 1, "{stored:?}");
-    for internal in ["ack_timeout", "mhc", "owner_turn", "TIMEOUT"] {
-        assert!(!stored[0].contains(internal), "the notice names internals: {}", stored[0]);
-    }
+    assert_eq!(stored, vec![super::slack_supervisor::ENGINE_UNAVAILABLE_NOTICE.to_owned()]);
 }

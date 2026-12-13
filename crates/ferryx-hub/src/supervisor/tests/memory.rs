@@ -628,7 +628,7 @@ mod import {
                 queued_decisions: 0,
             }),
         };
-        set_setup_flags(&fixture.pool, Some(true), Some(true)).await.unwrap();
+        set_setup_flags(&fixture.pool, Some(true)).await.unwrap();
         let before = setup_status(&fixture.pool, engine()).await.unwrap();
         assert_eq!(before.next_action, NextAction::ImportMemory);
 

@@ -14,9 +14,10 @@ use super::state::{self, set_host, transition, LaneStatus};
 use crate::agent_control::{AgentControl, AgentOp, TaskLauncher};
 use crate::error::{HubError, Result};
 
-/// Code of a refused drive of an owner-supervised legacy lane after a cutover stopped the
-/// legacy intake.
-pub const LEGACY_INTAKE_STOPPED: &str = "LEGACY_INTAKE_STOPPED";
+/// Code of a refused drive of a lane under a legacy goal contract. The legacy intake that drove
+/// such lanes is gone; the lane is history until an explicit adoption moves its work to the
+/// unified supervisor.
+pub const LEGACY_LANE_HISTORICAL: &str = "LEGACY_LANE_HISTORICAL";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DriveReport {
@@ -47,14 +48,12 @@ impl LaneRunner {
         if super::pause::is_paused(&self.pool, key).await? {
             return Err(HubError::message(format!("lane {key} is paused")));
         }
-        // A lane under a legacy goal contract is the owner's legacy supervision; once a cutover
-        // stopped the legacy intake only an adoption moves it. Lanes without one (cron
-        // remediation, tracker issues) keep running whatever the intake.
-        if supervised_by_legacy_goal(&self.pool, key).await?
-            && !crate::supervisor::cutover::legacy_intake_runs(&self.pool).await?
-        {
+        // A lane under a legacy goal contract was the owner's legacy supervision. That intake no
+        // longer exists, so the lane is never driven again: only an adoption moves its work.
+        // Lanes without one (cron remediation, tracker issues) keep running.
+        if supervised_by_legacy_goal(&self.pool, key).await? {
             return Err(HubError::message(format!(
-                "{LEGACY_INTAKE_STOPPED}: lane {key} is under a legacy goal and the supervisor cutover stopped the legacy intake; adopt it to continue"
+                "{LEGACY_LANE_HISTORICAL}: lane {key} is under a legacy goal, which is history now that the legacy intake is gone; adopt it to continue"
             )));
         }
         let mut session_id = pane.unwrap_or_default();
@@ -524,7 +523,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn after_a_cutover_only_lanes_under_a_legacy_goal_are_refused() {
+    async fn lanes_under_a_legacy_goal_are_history_and_never_driven() {
         use crate::goals::contract::{set_contract, RequirementSpec};
         use crate::goals::types::GoalMode;
         let pool = crate::storage::memory().await.unwrap();
@@ -546,15 +545,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let identity = crate::supervisor::provision_identity(&pool, "local:owner").await.unwrap();
-        sqlx::query(
-            "INSERT INTO supervisor_cutover(supervisor_id, legacy_intake, unified_intake, origin, updated_at)
-             VALUES(?, 'stopped', 'open', 'cutover', '2026-11-01T00:00:00Z')",
-        )
-        .bind(&identity.supervisor_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+        // No intake record at all (a fresh install): the refusal is permanent, not a cutover's.
         let control = Arc::new(RecordingControl::default());
         *control.result.lock().unwrap() = json!({"session": {"screen": {"text": "", "revision": "1"}}});
         let runner = LaneRunner {
@@ -565,7 +556,7 @@ mod tests {
             thresholds: GuardThresholds { load_alert: 10.0, mem_free_min_pct: 10, disk_free_min_gb: 1, lanes_max: 4 },
         };
         let refused = runner.drive("lane-goal").await.unwrap_err();
-        assert!(refused.to_string().contains(LEGACY_INTAKE_STOPPED), "{refused}");
+        assert!(refused.to_string().contains(LEGACY_LANE_HISTORICAL), "{refused}");
         assert!(control.ops().is_empty(), "nothing was launched or sent");
         assert_eq!(state::status_of(&pool, "lane-goal").await.unwrap(), Some(LaneStatus::Queued));
         // A lane without a legacy goal (a cron remediation lane) still runs.

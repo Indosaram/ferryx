@@ -236,11 +236,6 @@ pub(crate) fn tool_list() -> Vec<Value> {
             ),
         ),
         (
-            "lane_goal_approve",
-            "Approve and send the lane's proposal awaiting approval, once (owner meta-agent channel only).",
-            schema(json!({"key": {"type": "string"}}), &["key"]),
-        ),
-        (
             "supervisor.request",
             "Send owner work and owner decisions to the unified supervisor (owner meta-agent channel only). action=submit with payload {request: the owner's exact words, work: {title, instruction, requirements, projectId?, hostId?, kind?, cwd?, operations?, turnLimit?}} admits one goal in a single transaction and returns the persisted receipt; the hub daemon then starts the worker. Only an outcome of admitted or awaiting_owner means work is registered. action=message with payload {text, work?} is conversation unless work is attached. action=adopt with payload {laneKey, projectId?, hostId?, requirements?} adopts one legacy lane explicitly, keeping its mode and remaining budget. operations lists what the work needs (edit, test, commit, push, publish, spend, destructive): only declared operations are granted, so omitting it makes the request read-only, and anything beyond edit, test and commit holds the goal for the owner. Goal actions need goalId and expectedRevision (a stale revision is REVISION_CONFLICT): correct {text, requirements?}, pause {reason?}, resume {}, cancel {reason?}, approve {} (releases an awaiting_owner hold under the existing grant, never widens it), resolve_delivery {outcome: delivered|not_delivered} (the owner's answer to a delivery_uncertain goal: delivered grades the run without resending, not_delivered queues the same instruction as a new dispatch; the uncertain one is never resent), depend {childGoalId} or {eventKey}. teach {text} and forget {memoryId} reach supervisor memory (MEMORY_* when unavailable). Goal and memory actions are refused from inside a Ferryx pane.",
             schema(
@@ -613,18 +608,6 @@ async fn call_tool(
                 .await
                 .map_err(|error| error.to_string())?;
             Ok(json!({"key": key, "goalContract": view}))
-        }
-        "lane_goal_approve" => {
-            let key = required(args, "key")?;
-            refuse_supervisor_owned(context, &key, "the hub dispatcher sends its turns").await?;
-            let outcome = crate::goals::r#loop::approve_proposal(
-                &context.pool,
-                context.control.as_ref(),
-                &key,
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-            Ok(json!(outcome))
         }
         "supervisor.request" => supervisor_request(context, args).await,
         "tracker.issues" => {
@@ -1046,12 +1029,14 @@ mod tests {
             .iter()
             .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
             .collect();
-        for name in ["lane_goal_show", "lane_goal_set", "lane_goal_approve"] {
+        for name in ["lane_goal_show", "lane_goal_set"] {
             assert!(
                 names.iter().any(|known| known == name),
                 "{name} missing from {names:?}"
             );
         }
+        // The legacy goal loop that sent approved proposals is gone, and so is its approval.
+        assert!(!names.iter().any(|known| known == "lane_goal_approve"), "{names:?}");
     }
 
     #[test]
@@ -1131,7 +1116,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lane_goal_tools_set_show_and_refuse_an_approval_with_nothing_awaiting() {
+    async fn lane_goal_tools_set_and_show_a_contract() {
         let pool = crate::storage::memory().await.unwrap();
         crate::lanes::state::insert_lane(&pool, "ledger", "Ledger", "lead", "/repo", "file marker")
             .await
@@ -1161,12 +1146,6 @@ mod tests {
         assert_eq!(body["goalContract"]["mode"], "full");
         assert_eq!(body["goalContract"]["turnLimit"], 3);
         assert_eq!(body["goalContract"]["requirements"][0]["id"], "r1");
-        let approve = dispatch(
-            &context,
-            &call("lane_goal_approve", json!({"key": "ledger"})),
-        )
-        .await;
-        assert!(approve.get("error").is_some(), "{approve}");
     }
 
     #[tokio::test]
@@ -1415,8 +1394,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status, "queued");
-        // The legacy goal APIs are fenced the same way: no requirement, mode or approval
-        // change bypasses the supervisor's revision.
+        // The legacy goal APIs are fenced the same way: no requirement or mode change bypasses
+        // the supervisor's revision.
         let set = dispatch(
             &context,
             &call(
@@ -1427,8 +1406,6 @@ mod tests {
         )
         .await;
         assert!(set.to_string().contains("SUPERVISOR_OWNED"), "{set}");
-        let approve = dispatch(&context, &call("lane_goal_approve", json!({"key": lane_key}))).await;
-        assert!(approve.to_string().contains("SUPERVISOR_OWNED"), "{approve}");
         let mode: String = sqlx::query_scalar("SELECT mode FROM lane_goal WHERE lane_key = ?")
             .bind(&lane_key)
             .fetch_one(&pool)

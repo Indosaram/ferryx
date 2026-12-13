@@ -10,9 +10,8 @@
 //!   goal waits for the owner's `ferryx hub cron approve-rerun` instead. The fix stays
 //!   uncommitted in the live checkout, so the settlement gate does not refuse it as unsent
 //!   work. A natural recovery before the goal's own verifier run succeeded cancels the goal
-//!   `CRON_RECOVERED`. While the unified intake is closed (before cutover, or
-//!   after a rollback) the problem opens a legacy `cron-fix-*` remediation lane instead, which
-//!   settles only when a hub-owned rerun verifies;
+//!   `CRON_RECOVERED`. A hub with no supervisor owner to admit the goal for opens a
+//!   `cron-fix-*` remediation lane instead, which settles only when a hub-owned rerun verifies;
 //! - login, quota, or payment trouble goes to the owner;
 //! - a host/environment fault (a missing working directory, script or program, recorded by
 //!   `cron_exec` before any judge call) is one owner incident per missing path, whichever jobs
@@ -2271,12 +2270,9 @@ pub async fn acknowledge_digest(pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
-/// True when a script bug's fix becomes a supervisor goal: the unified intake is open and the
-/// installation has its one owner to admit it for. Otherwise the legacy lane path runs.
+/// True when a script bug's fix becomes a supervisor goal: the installation has its one owner
+/// to admit it for. Otherwise the remediation lane path runs.
 pub async fn goal_intake(pool: &SqlitePool) -> Result<bool> {
-    if !crate::supervisor::cutover::installation_intake(pool).await?.unified_open {
-        return Ok(false);
-    }
     Ok(crate::supervisor::admission::installation_owner(pool).await.is_ok())
 }
 

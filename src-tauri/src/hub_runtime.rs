@@ -691,9 +691,6 @@ pub fn run_hub_cli(args: &[String]) -> i32 {
     match rest.next().map(String::as_str) {
         Some("stop") => return hub_control(ferryx_hub::control::ControlOp::Stop, false),
         Some("start") => return hub_control(ferryx_hub::control::ControlOp::Start, false),
-        Some("cutover") => return hub_control(ferryx_hub::control::ControlOp::Cutover, false),
-        Some("rollback") => return hub_control(ferryx_hub::control::ControlOp::Rollback, false),
-        Some("intake") => return hub_control(ferryx_hub::control::ControlOp::Intake, false),
         Some("status") => {
             return match rest.next().map(String::as_str) {
                 None => hub_control(ferryx_hub::control::ControlOp::Status, false),
@@ -715,7 +712,6 @@ pub fn run_hub_cli(args: &[String]) -> i32 {
         _ => {
             eprintln!("usage: ferryx hub migrate [--from-omo <db>] [--cwd <dir>] [--imported-from <db>] [--dry-run]");
             eprintln!("       ferryx hub stop | start | status [--check]");
-            eprintln!("       ferryx hub cutover | rollback | intake");
             eprintln!("       {HUB_TELEGRAM_USAGE}");
             eprintln!("       {}", setup::HUB_SETUP_USAGE);
             eprintln!(
@@ -2690,8 +2686,8 @@ fn standby_refusal() -> Option<ferryx_hub::supervisor::request::RequestFailure> 
 
 /// The control.sock answer to an op only the lease holder may run, when this daemon is on
 /// standby: `{"status":"standby","op":..,"code":"SUPERVISOR_STANDBY","holder":..}`. Report
-/// intake, cutover/rollback and cron rerun approval are holder-only; reads (status, intake,
-/// report_status) and start/stop are not refused here.
+/// intake and cron rerun approval are holder-only; reads (status, report_status) and
+/// start/stop are not refused here.
 #[cfg(any(unix, test))]
 fn standby_control_refusal(op: &ferryx_hub::control::ControlOp) -> Option<Value> {
     use ferryx_hub::control::ControlOp;
@@ -2699,8 +2695,6 @@ fn standby_control_refusal(op: &ferryx_hub::control::ControlOp) -> Option<Value>
         ControlOp::Report(_) => "report",
         ControlOp::ReportMutate(_) => "report_mutate",
         ControlOp::ReportAdopt(_) => "report_adopt",
-        ControlOp::Cutover => "cutover",
-        ControlOp::Rollback => "rollback",
         ControlOp::ApproveRerun(_) => "approve_rerun",
         _ => return None,
     };
@@ -5285,7 +5279,7 @@ pub async fn supervisor_goal(
         return Err(SupervisorGoalError::Unavailable);
     };
     let mutates = action.mutates();
-    let (lane_key, changed) = apply_goal_action(&hub.pool, hub.control.as_ref(), action).await?;
+    let (lane_key, changed) = apply_goal_action(&hub.pool, action).await?;
     if mutates {
         let mut payload = json!({ "laneKey": lane_key });
         if let (Some(payload), Value::Object(extra)) = (payload.as_object_mut(), changed) {
@@ -5430,7 +5424,6 @@ async fn apply_dispatch_action(
 /// action changed.
 async fn apply_goal_action(
     pool: &ferryx_hub::goals::SqlitePool,
-    control: &dyn AgentControl,
     action: crate::daemon::protocol::SupervisorGoalAction,
 ) -> Result<(String, Value), SupervisorGoalError> {
     use crate::daemon::protocol::SupervisorGoalAction as Action;
@@ -5461,7 +5454,7 @@ async fn apply_goal_action(
                 refused => SupervisorGoalError::Conflict(refused.to_string()),
             })?;
     }
-    let mut changed = json!({});
+    let changed = json!({});
     let lane_key: String = match action {
         Action::Show { lane_key } => lane_key,
         Action::Set { lane_key, requirements, mode, turn_limit } => {
@@ -5480,25 +5473,12 @@ async fn apply_goal_action(
             lane_key
         }
         Action::Approve { lane_key } => {
-            let awaiting = contract::contract_of(pool, &lane_key)
-                .await?
-                .ok_or_else(|| SupervisorGoalError::NotFound(format!("lane {lane_key} has no goal contract")))?
-                .proposal
-                .is_some_and(|proposal| proposal.state == ProposalState::AwaitingApproval);
-            if !awaiting {
-                return Err(SupervisorGoalError::Conflict(format!(
-                    "lane {lane_key} has no proposal awaiting approval"
-                )));
-            }
-            let outcome = ferryx_hub::goals::r#loop::approve_proposal(pool, control, &lane_key)
-                .await
-                // The proposal moved between the check and the send (a person spoke, a pass ran).
-                .map_err(|error| match error {
-                    ferryx_hub::goals::GoalError::InvalidContract(message) => SupervisorGoalError::Conflict(message),
-                    other => other.into(),
-                })?;
-            changed = json!({ "stopReason": outcome.stop_reason, "sent": outcome.sent });
-            lane_key
+            // The legacy goal loop that sent an approved proposal is gone: an unadopted legacy
+            // lane is history, and only an adoption moves its work on. Nothing is sent.
+            return Err(SupervisorGoalError::Conflict(format!(
+                "{}: lane {lane_key} is under a legacy goal, which is history; adopt it to continue",
+                ferryx_hub::lanes::runner::LEGACY_LANE_HISTORICAL
+            )));
         }
         Action::Discard { lane_key } => {
             if contract::contract_of(pool, &lane_key).await?.is_none() {
@@ -6017,21 +5997,55 @@ async fn rearm_owner_obligations(
 }
 
 /// The supervisor's recovery scheduler for this hub generation: it watches the fleet for
-/// upstream errors, quota stops and stalls, and retries goal lanes whose model hit a quota.
-/// Without an installed autonomy service there is nothing to run. The scheduler reads the
-/// owner's persisted pause itself, through the decision gate, on every tick.
-fn spawn_supervisor_recovery(launch: &HubLaunch) -> tokio::task::JoinHandle<()> {
+/// upstream errors, quota stops and stalls. Without an installed autonomy service there is
+/// nothing to run. The scheduler reads the owner's persisted pause itself, through the
+/// decision gate, on every tick.
+fn spawn_supervisor_recovery(_launch: &HubLaunch) -> tokio::task::JoinHandle<()> {
     let scheduler = panel_autonomy::recovery();
-    let quota = panel_autonomy::quota_recovery();
-    let pool = launch.hub.pool.clone();
-    let bridge = launch.bridge.clone();
     tokio::spawn(async move {
-        let (Some(scheduler), Some(quota)) = (scheduler, quota) else {
+        let Some(scheduler) = scheduler else {
             return;
         };
-        scheduler.set_loop_retry(Arc::new(panel_autonomy::GoalRetry::new(pool, bridge, quota)));
         scheduler.run(std::time::Duration::from_secs(15)).await;
     })
+}
+
+/// How long a hub generation's startup conversion waits for legacy turns still running in their
+/// panes before it marks them `uncertain` ([`ferryx_hub::supervisor::cutover::convert_at_startup`]).
+const LEGACY_TURN_DRAIN: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// What one agent observation settles. An idle reading without a pending prompt ends the
+/// supervisor run on that pane (`pty_run`): the supervisor's completion path grades it once.
+/// An idle reading after a working one also ends the legacy turn that may still run there
+/// (`legacy_turn`), which is only cleared, never graded. `worked` holds the panes seen working.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Settles {
+    pty_run: bool,
+    legacy_turn: bool,
+}
+
+fn settles_of(
+    worked: &mut std::collections::HashSet<String>,
+    observation: &crate::agent_control::events::AgentObservation,
+) -> Settles {
+    let idle = matches!(observation.state, AgentControlState::Idle) && observation.prompt_id.is_none();
+    if matches!(observation.state, AgentControlState::Working | AgentControlState::Blocked) {
+        worked.insert(observation.session_id.clone());
+    }
+    Settles {
+        pty_run: idle,
+        legacy_turn: idle && worked.remove(&observation.session_id),
+    }
+}
+
+/// Clears the legacy turn of a pane that settled and wakes a waiting startup conversion.
+fn settle_legacy_turn(pool: &ferryx_hub::goals::SqlitePool, session_id: String) {
+    let pool = pool.clone();
+    tokio::spawn(async move {
+        if let Err(error) = ferryx_hub::supervisor::cutover::settle_legacy_turn(&pool, &session_id).await {
+            tracing::warn!(%error, session_id = %session_id, "a settled legacy turn was not cleared");
+        }
+    });
 }
 
 /// Lane oversight, the one silence system of every supervised lane (dispatched or handed
@@ -6106,20 +6120,13 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
         loop {
             match events.recv().await {
                 Ok(observation) => {
-                    let idle = matches!(observation.state, AgentControlState::Idle);
-                    if idle && observation.prompt_id.is_none() {
+                    let settles = settles_of(&mut worked, &observation);
+                    if settles.pty_run {
                         // The idle reading after a supervisor run's start reading settles it.
                         settle_pty_run(&watch_hub.pool, &watch_idle, &instance, &observation);
                     }
-                    if matches!(observation.state, AgentControlState::Working | AgentControlState::Blocked) {
-                        worked.insert(observation.session_id.clone());
-                    } else if idle && observation.prompt_id.is_none() && worked.remove(&observation.session_id) {
-                        settle_goal_turn(
-                            Arc::clone(&watch_server),
-                            Arc::clone(&watch_hub),
-                            watch_bridge.clone(),
-                            observation.session_id.clone(),
-                        );
+                    if settles.legacy_turn {
+                        settle_legacy_turn(&watch_hub.pool, observation.session_id.clone());
                     }
                     panel_autonomy::observed(watch_server.remote_state(), &observation);
                     let run = state_run(&mut runs, &observation);
@@ -6139,6 +6146,18 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
+        }
+    }));
+    // The one-shot conversion from the legacy intake: started after the observer above, which
+    // clears each legacy turn still running in a pane when that pane settles and so ends the
+    // conversion's wait. Nothing waits for it: no code starts a legacy turn, and the dispatcher
+    // and wakes below consult no intake record.
+    let conversion_pool = launch.hub.pool.clone();
+    tasks.push(tokio::spawn(async move {
+        if let Err(error) =
+            ferryx_hub::supervisor::cutover::convert_at_startup(&conversion_pool, LEGACY_TURN_DRAIN).await
+        {
+            tracing::warn!(%error, "the legacy intake conversion did not finish; the next hub start retries it");
         }
     }));
     tasks.push(spawn_supervisor_dispatcher(launch, idle));
@@ -6214,8 +6233,8 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
     // each generation supervises it (launch, owned-exit watch, 5s..300s relaunch backoff).
     // Aborting the generation's tasks (hub stop, handover retirement) closes the engine's stdin
     // and kills it after a short grace; the next generation's supervise call re-enables it.
-    // Upgrade path: an installation on the unified intake that resolves no mhc installs the
-    // pinned runtime once in the background (never on a fresh install; that is setup's job).
+    // Upgrade path: an installation that resolves no mhc installs the pinned runtime once in
+    // the background.
     tasks.push(tokio::spawn(setup::ensure_runtime_on_start(launch.hub.pool.clone())));
     // from_env reads the hub env file: off the async runtime threads.
     let mhc_config = match tokio::task::spawn_blocking(ferryx_hub::meta::mhc_profile::MhcProfileConfig::from_env).await {
@@ -6284,7 +6303,7 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
             ferryx_hub::meta::mhc_supervisor::SqliteLeadActivity::new(launch.hub.pool.clone()),
         ));
         tasks.push(tokio::spawn(runtime.clone().supervise()));
-        // Automatic cutover and owner memory seeding run as this generation's task: only on
+        // Owner memory seeding runs as this generation's task: only on
         // the lease holder, and a stand-down ends them with the generation.
         tasks.push(tokio::spawn(setup::auto_setup(
             runtime.clone(),
@@ -6468,8 +6487,9 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
             }
         }));
     }
-    // The kibitzer wakes the owner DM lead on its own clock; evaluate() enforces arming,
-    // spacing, the daily cap and quiet hours, so a tick is cheap when nothing is due.
+    // The kibitzer reviews open items on its own clock and files a wake as a digest topic;
+    // evaluate() enforces arming, spacing, the daily cap and quiet hours, so a tick is cheap
+    // when nothing is due.
     {
         let pool = launch.hub.pool.clone();
         let (owner, fallback) = (lead_owner.clone(), lead_fallback.clone());
@@ -6487,7 +6507,7 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
             };
             loop {
                 match ferryx_hub::lanes::kibitzer::evaluate(&pool, &lead, model.as_ref()).await {
-                    Ok(true) => tracing::info!(%lead, "kibitzer woke the owner lead"),
+                    Ok(true) => tracing::info!(%lead, "kibitzer filed a digest topic"),
                     Ok(false) => {}
                     Err(error) => tracing::warn!(%error, %lead, "kibitzer evaluation failed"),
                 }
@@ -6495,33 +6515,25 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
             }
         }));
     }
-    // After the cutover (and on a fresh install) lane events run in the supervisor engine with
-    // its work tools, whatever chat platform is configured; before it the Slack loop below runs
-    // them. `system_work::lane_event_brain` picks exactly one per tick; with no engine (a hub
-    // without `FERRYX_HUB_MHC_SUPERVISOR`) it is always the Slack loop, and with no Slack loop
-    // it is always the engine.
-    #[cfg(feature = "hub-slack")]
-    let slack_lanes = ferryx_hub::chat::slack_turn::installed();
-    #[cfg(not(feature = "hub-slack"))]
-    let slack_lanes: Option<()> = None;
-    let lanes = ferryx_hub::supervisor::system_work::LaneDispatch::new(mhc_supervisor.is_some())
-        .with_legacy_loop(slack_lanes.is_some());
+    // Lane events run only in the supervisor engine with its work tools, whatever chat platform
+    // is configured. Without an engine (a hub without `FERRYX_HUB_MHC_SUPERVISOR`) they stay
+    // queued: no other model answers them.
     if let Some(engine) = mhc_supervisor.clone() {
         let pool = launch.hub.pool.clone();
-        let lanes = lanes.clone();
         let (owner, fallback) = (lead_owner.clone(), lead_fallback.clone());
         tasks.push(tokio::spawn(async move {
             let lead = ferryx_hub::lanes::lead::resolve(&pool, &owner, &fallback).await;
-            ferryx_hub::supervisor::system_work::serve(pool, engine, lead, lanes).await;
+            ferryx_hub::supervisor::system_work::serve(pool, engine, lead).await;
         }));
     }
+    // The Slack side of delivery: commitment and report-lesson sweeps and the Slack outbox.
     #[cfg(feature = "hub-slack")]
-    if let Some(config) = slack_lanes {
+    if ferryx_hub::chat::slack_turn::installed().is_some() {
         let pool = launch.hub.pool.clone();
         let (owner, fallback) = (lead_owner, lead_fallback);
         tasks.push(tokio::spawn(async move {
             let lead = ferryx_hub::lanes::lead::resolve(&pool, &owner, &fallback).await;
-            ferryx_hub::chat::slack_turn::serve_lane_events(config, pool, lead, lanes).await;
+            ferryx_hub::chat::slack_turn::serve_slack_delivery(pool, lead).await;
         }));
     }
     tasks.push(tokio::spawn(ferryx_hub::owner_alert::serve_delivery(
@@ -6753,7 +6765,7 @@ fn serve_control() {
 /// The reply to a control line that names no known op.
 #[cfg(unix)]
 const CONTROL_USAGE: &str =
-    "{\"status\":\"failed\",\"error\":\"expected stop, start, status, approve_rerun, cutover, rollback, or intake\"}\n";
+    "{\"status\":\"failed\",\"error\":\"expected stop, start, status, approve_rerun, report, report_status, report_mutate, or report_adopt\"}\n";
 
 /// The answer to one control line. A parked hub answers `stop` (it is stopped) and `status`
 /// without opening; every other op opens it first.
@@ -6818,38 +6830,6 @@ async fn control_reply(
             }
             Err(_) => "{\"status\":\"failed\",\"error\":\"hub start was not persisted\"}\n",
         },
-        Ok(op @ (ferryx_hub::control::ControlOp::Cutover
-        | ferryx_hub::control::ControlOp::Rollback
-        | ferryx_hub::control::ControlOp::Intake)) => {
-            use ferryx_hub::control::ControlOp;
-            use ferryx_hub::supervisor::cutover;
-            let pool = &launch.hub.pool;
-            // The installed engine's health is the only capability evidence;
-            // without an engine a cutover is refused (MHC_NOT_RUNNING).
-            let health = ferryx_hub::meta::mhc_supervisor::installed().map(|engine| engine.health());
-            let (name, result) = match op {
-                ControlOp::Cutover => ("cutover", cutover::cutover(pool, health.as_ref()).await),
-                ControlOp::Rollback => ("rollback", cutover::rollback(pool).await),
-                _ => (
-                    "intake",
-                    cutover::installation_intake(pool)
-                        .await
-                        .map(|intake| cutover::Transition { intake, steps: Vec::new() })
-                        .map_err(ferryx_hub::supervisor::SupervisorError::from),
-                ),
-            };
-            let mut reply = ferryx_hub::control::intake_reply(name, result);
-            if let (Some(fields), Some(health)) = (reply.as_object_mut(), health) {
-                fields.insert("engine".into(), serde_json::to_value(health).unwrap_or(Value::Null));
-            }
-            if name != "intake" && reply["status"] == "ok" {
-                crate::remote::server::agent_control_service::publish_supervisor_changed(
-                    launch.server.remote_state(),
-                    json!({ "intake": reply["intake"].clone() }),
-                );
-            }
-            return format!("{reply}\n");
-        }
         Ok(ferryx_hub::control::ControlOp::Status) => {
             let running_now = running.lock().await.is_some();
             let lease = live_lease(Some(&launch.hub.pool)).await;
@@ -6897,45 +6877,6 @@ async fn parked_status() -> Value {
     let report = ferryx_hub::control::status_report(&pool, &live_hub(false, &config, lease, &telegram)).await;
     ferryx_hub::storage::close_fully(&pool).await;
     with_holder_pairing(report, holder_pairing_state(), holder_pairing_reason())
-}
-
-/// A lane pane went Idle after a Working run: one turn settled. Lanes with a goal contract get
-/// one supervisor goal-loop pass, off the event loop because a confirmed send waits on the
-/// observer. The desktop refetches when the pass changed the lane's goal state.
-fn settle_goal_turn(server: Arc<DaemonServer>, hub: Arc<Hub>, bridge: Arc<DaemonBridge>, session_id: String) {
-    tokio::spawn(async move {
-        let lane_key = match ferryx_hub::goals::turns::lane_of_session(&hub.pool, &session_id).await {
-            Ok(Some(lane_key)) => lane_key,
-            Ok(None) => return,
-            Err(error) => {
-                tracing::warn!(%error, session_id = %session_id, "the settled pane's lane was not found");
-                return;
-            }
-        };
-        let judge = ferryx_hub::judge::Judge::from_config(ferryx_hub::judge::typesafe_from_env());
-        let quota = panel_autonomy::quota_recovery();
-        match ferryx_hub::goals::r#loop::on_turn_settled_with(
-            &hub.pool,
-            &judge,
-            bridge.as_ref(),
-            &lane_key,
-            true,
-            quota.as_deref(),
-        )
-        .await
-        {
-            Ok(Some(outcome)) => server.remote_state().emit_desktop_event(
-                crate::remote::server::agent_control_service::SUPERVISOR_CHANGED_EVENT,
-                json!({
-                    "laneKey": outcome.lane_key,
-                    "stopReason": outcome.stop_reason,
-                    "awaitingApproval": outcome.awaiting_approval,
-                }),
-            ),
-            Ok(None) => {}
-            Err(error) => tracing::warn!(%error, lane = %lane_key, "the supervisor goal loop did not run"),
-        }
-    });
 }
 
 /// Sequence of the first observation in this session's current state run. A blocked pane
@@ -7861,9 +7802,8 @@ mod tests {
             operation_grant: sv::admission::OperationClass::BASELINE.to_vec(),
         };
         let lane = sv::admit_request(&pool, &request).await.unwrap().receipt.lane_key;
-        let control = ferryx_hub::agent_control::RecordingControl::default();
 
-        let refused = apply_goal_action(&pool, &control, Action::Mode { lane_key: lane.clone(), mode: GoalMode::Off })
+        let refused = apply_goal_action(&pool, Action::Mode { lane_key: lane.clone(), mode: GoalMode::Off })
             .await
             .unwrap_err();
         assert!(
@@ -7871,7 +7811,7 @@ mod tests {
             "{refused}"
         );
         assert_eq!(contract_of(&pool, &lane).await.unwrap().unwrap().mode, GoalMode::Full);
-        let (shown, _) = apply_goal_action(&pool, &control, Action::Show { lane_key: lane.clone() })
+        let (shown, _) = apply_goal_action(&pool, Action::Show { lane_key: lane.clone() })
             .await
             .unwrap();
         assert_eq!(shown, lane);
@@ -7891,7 +7831,7 @@ mod tests {
             Action::AcceptRevision { id: proposed.id },
             Action::RejectRevision { id: proposed.id },
         ] {
-            let refused = apply_goal_action(&pool, &control, action)
+            let refused = apply_goal_action(&pool, action)
                 .await
                 .unwrap_err();
             assert!(
@@ -7904,7 +7844,35 @@ mod tests {
             contract_of(&pool, &lane).await.unwrap().unwrap().revision,
             base
         );
-        assert!(control.ops().is_empty());
+    }
+
+    /// Approving a legacy proposal is a typed historical refusal: the lane is not the
+    /// supervisor's, so it passes the fence, and nothing is sent or changed.
+    #[tokio::test]
+    async fn approving_a_legacy_proposal_is_refused_as_history() {
+        use crate::daemon::protocol::SupervisorGoalAction as Action;
+        use ferryx_hub::goals::contract::{contract_of, set_contract, RequirementSpec};
+        use ferryx_hub::goals::GoalMode;
+        let pool = ferryx_hub::storage::memory().await.unwrap();
+        ferryx_hub::lanes::state::insert_lane(&pool, "ledger", "Ledger", "lead", "/repo", "file marker")
+            .await
+            .unwrap();
+        let requirement = RequirementSpec {
+            id: "r1".into(),
+            text: "reconcile runs".into(),
+            verifier: "cargo test reconcile".into(),
+        };
+        set_contract(&pool, "ledger", &[requirement], GoalMode::Supervised, 5).await.unwrap();
+        let before = contract_of(&pool, "ledger").await.unwrap().unwrap();
+        let refused = apply_goal_action(&pool, Action::Approve { lane_key: "ledger".into() })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&refused, SupervisorGoalError::Conflict(message)
+                if message.starts_with(ferryx_hub::lanes::runner::LEGACY_LANE_HISTORICAL)),
+            "{refused}"
+        );
+        assert_eq!(contract_of(&pool, "ledger").await.unwrap().unwrap(), before);
     }
 
     /// `supervisor submit` binds the chosen pane at admission and `dispatch status` reads it
@@ -9586,26 +9554,70 @@ mod tests {
         assert!(served["outbox_id"].as_i64().is_some(), "{served}");
     }
 
-    /// cutover, rollback and approve_rerun are holder-only on control.sock; the intake read
-    /// and a serving daemon are not refused.
+    /// One idle reading ends exactly one supervisor run, which the supervisor's completion path
+    /// grades once: there is no second, legacy grading of the same turn. The pane's legacy turn
+    /// (if one still runs there) is only cleared, and only after a working reading; an idle
+    /// reading that repeats clears nothing more.
     #[test]
-    fn a_standby_refuses_control_cutover_rollback_and_approve_rerun() {
+    fn one_idle_reading_settles_one_run_and_grades_nothing_else() {
+        use crate::agent_control::events::AgentObservation;
+        use crate::agent_control::{AgentStateSource, AgentTier};
+        let reading = |state: AgentControlState, sequence: u64| AgentObservation {
+            sequence,
+            session_id: "pane-1".into(),
+            state,
+            state_source: AgentStateSource::Provider,
+            tier: AgentTier::Native,
+            prompt_id: None,
+            kind: None,
+            screen_revision: None,
+            state_since_ms: None,
+            screen_changed_at_ms: None,
+            read: false,
+            completed_at_ms: None,
+            last_seen_at_ms: None,
+            lease_expires_at_ms: None,
+        };
+        let mut worked = std::collections::HashSet::new();
+        let none = Settles { pty_run: false, legacy_turn: false };
+        assert_eq!(settles_of(&mut worked, &reading(AgentControlState::Working, 1)), none);
+        assert_eq!(
+            settles_of(&mut worked, &reading(AgentControlState::Idle, 2)),
+            Settles { pty_run: true, legacy_turn: true }
+        );
+        // The same idle state read again: the run's settle is an idempotent no-op in the store,
+        // and no legacy turn is cleared twice.
+        assert_eq!(
+            settles_of(&mut worked, &reading(AgentControlState::Idle, 3)),
+            Settles { pty_run: true, legacy_turn: false }
+        );
+        // An idle reading with a pending prompt is a question, not the end of a turn.
+        let mut asking = reading(AgentControlState::Working, 4);
+        settles_of(&mut worked, &asking);
+        asking.state = AgentControlState::Idle;
+        asking.prompt_id = Some("p1".into());
+        assert_eq!(settles_of(&mut worked, &asking), none);
+    }
+
+    /// approve_rerun is holder-only on control.sock; the status read and a serving daemon are
+    /// not refused.
+    #[test]
+    fn a_standby_refuses_control_approve_rerun() {
         use ferryx_hub::control::ControlOp;
         stand_by_for_test(Some(("mach-b", "Laptop B")));
-        let refused: Vec<_> = [ControlOp::Cutover, ControlOp::Rollback, ControlOp::ApproveRerun(7)]
-            .iter()
-            .map(|op| standby_control_refusal(op).expect("a standby refuses a holder-only op"))
-            .collect();
-        let intake = standby_control_refusal(&ControlOp::Intake);
+        let refused = standby_control_refusal(&ControlOp::ApproveRerun(7))
+            .expect("a standby refuses a holder-only op");
+        let status = standby_control_refusal(&ControlOp::Status);
         stand_by_for_test(None);
 
-        for (reply, op) in refused.iter().zip(["cutover", "rollback", "approve_rerun"]) {
-            assert_eq!(reply["op"], op);
-            assert_eq!(reply["code"], ferryx_hub::holder::SUPERVISOR_STANDBY);
-            assert_eq!(reply["holder"], "Laptop B");
-        }
-        assert!(intake.is_none(), "intake is a read and stays served");
-        assert!(standby_control_refusal(&ControlOp::Cutover).is_none(), "a serving daemon runs cutover");
+        assert_eq!(refused["op"], "approve_rerun");
+        assert_eq!(refused["code"], ferryx_hub::holder::SUPERVISOR_STANDBY);
+        assert_eq!(refused["holder"], "Laptop B");
+        assert!(status.is_none(), "status is a read and stays served");
+        assert!(
+            standby_control_refusal(&ControlOp::ApproveRerun(7)).is_none(),
+            "a serving daemon runs approve_rerun"
+        );
     }
 
     /// A chat transport that counts what reached it.

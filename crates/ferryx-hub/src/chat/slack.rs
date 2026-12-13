@@ -353,7 +353,7 @@ pub(crate) async fn apply_frame_routed(
     }
     if let SlackFrame::Inbound(inbound) = &frame {
         // The owner's message a profile addresses to a lane pane keeps that routing, and the
-        // owner still gets an answer and an obligation once the unified intake is open.
+        // owner still gets an answer and an obligation.
         #[cfg(feature = "hub-slack")]
         let lane = match pool {
             Some(pool) if turns.is_some() => {

@@ -21,9 +21,7 @@ use crate::agent_control::{
 use crate::goals::contract::{
     contract_of, set_contract, set_mode, set_proposal_state, RequirementSpec,
 };
-use crate::goals::loop_driver::{approve_proposal, on_turn_settled, LoopOutcome};
 use crate::goals::types::{GoalMode, ProposalState, SendOutcome, TurnOrigin};
-use crate::lanes::kibitzer::ModelTurn;
 use crate::lanes::state::{set_pane, transition, LaneStatus};
 use crate::supervisor::admission::{
     adopt_work, handle_message, is_ordinary_question, submit_work, ActorContext, AdmittedWork,
@@ -239,13 +237,9 @@ async fn run_state(pool: &SqlitePool, goal_id: &str) -> RunState {
 
 /// The legacy lane-goal actions of the desktop and daemon path (`supervisor_goal`) as they
 /// reach the store: the fence first, exactly as `hub_runtime::supervisor_goal` calls it, then
-/// the legacy write the action makes.
-async fn legacy_goal_action(
-    pool: &SqlitePool,
-    control: &RecordingControl,
-    lane_key: &str,
-    action: &str,
-) -> Result<(), String> {
+/// the legacy write the action makes. An approval sends nothing any more: past the fence it is
+/// the historical refusal `hub_runtime` answers.
+async fn legacy_goal_action(pool: &SqlitePool, lane_key: &str, action: &str) -> Result<(), String> {
     refuse_legacy_goal_action(pool, lane_key, action != "show")
         .await
         .map_err(|error| error.to_string())?;
@@ -262,7 +256,12 @@ async fn legacy_goal_action(
                 .map(drop)
         }
         "mode" => set_mode(pool, lane_key, GoalMode::Off).await.map(drop),
-        "approve" => approve_proposal(pool, control, lane_key).await.map(drop),
+        "approve" => {
+            return Err(format!(
+                "{}: lane {lane_key} is history",
+                crate::lanes::runner::LEGACY_LANE_HISTORICAL
+            ))
+        }
         "discard" => set_proposal_state(
             pool,
             lane_key,
@@ -300,19 +299,15 @@ async fn lane_goal_snapshot(pool: &SqlitePool, lane_key: &str) -> GoalSnapshot {
 
 /// Every mutating legacy goal action on `lane_key` is refused with SUPERVISOR_OWNED, and show
 /// still answers.
-async fn assert_legacy_goal_actions_refused(
-    pool: &SqlitePool,
-    control: &RecordingControl,
-    lane_key: &str,
-) {
+async fn assert_legacy_goal_actions_refused(pool: &SqlitePool, lane_key: &str) {
     for action in ["set", "mode", "approve", "discard"] {
-        let refused = timeout(DEADLINE, legacy_goal_action(pool, control, lane_key, action))
+        let refused = timeout(DEADLINE, legacy_goal_action(pool, lane_key, action))
             .await
             .expect("a legacy goal action finishes")
             .expect_err(action);
         assert!(refused.starts_with(SUPERVISOR_OWNED), "{action}: {refused}");
     }
-    legacy_goal_action(pool, control, lane_key, "show")
+    legacy_goal_action(pool, lane_key, "show")
         .await
         .expect("show is never fenced");
 }
@@ -1517,7 +1512,7 @@ async fn a_legacy_goal_action_on_a_supervisor_lane_is_refused_and_changes_nothin
     assert_eq!(before.0, "full");
 
     let control = RecordingControl::default();
-    assert_legacy_goal_actions_refused(&pool, &control, &lane).await;
+    assert_legacy_goal_actions_refused(&pool, &lane).await;
     assert_eq!(lane_goal_snapshot(&pool, &lane).await, before);
     assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_goal_revisions").await, 0);
     assert!(control.ops().is_empty(), "nothing reached a pane");
@@ -1526,7 +1521,7 @@ async fn a_legacy_goal_action_on_a_supervisor_lane_is_refused_and_changes_nothin
 
     // A lane the supervisor does not own keeps the legacy APIs.
     legacy_lane(&pool, "ledger", GoalMode::Supervised, 3).await;
-    legacy_goal_action(&pool, &control, "ledger", "mode").await.unwrap();
+    legacy_goal_action(&pool, "ledger", "mode").await.unwrap();
     assert_eq!(lane_goal_snapshot(&pool, "ledger").await.0, "off");
 }
 
@@ -1546,7 +1541,7 @@ async fn an_adopted_legacy_lane_is_fenced_from_the_legacy_goal_apis() {
 
     let before = lane_goal_snapshot(&pool, "nightly").await;
     let control = RecordingControl::default();
-    assert_legacy_goal_actions_refused(&pool, &control, "nightly").await;
+    assert_legacy_goal_actions_refused(&pool, "nightly").await;
     assert_eq!(
         lane_goal_snapshot(&pool, "nightly").await,
         before,
@@ -1944,29 +1939,6 @@ async fn an_adopted_lane_is_not_reopened_or_sent_to_by_the_legacy_paths() {
     );
     assert_eq!(lane_state().await, ended);
 
-    // Even with the lane forced back to work, the legacy goal loop sends nothing to its pane.
-    sqlx::query("UPDATE lanes SET status = 'working' WHERE key = 'nightly'")
-        .execute(&pool)
-        .await
-        .unwrap();
-    let before = lane_goal_snapshot(&pool, "nightly").await;
-    let settled = timeout(
-        DEADLINE,
-        crate::goals::loop_driver::on_turn_settled(
-            &pool,
-            &crate::judge::Judge::fallback_yes(),
-            &legacy,
-            "nightly",
-            true,
-        ),
-    )
-    .await
-    .expect("the loop pass finishes")
-    .unwrap();
-    assert_eq!(settled, None);
-    assert!(legacy.ops().is_empty(), "the legacy loop did not touch the legacy pane");
-    assert_eq!(lane_goal_snapshot(&pool, "nightly").await, before);
-
     // The adopting goal is the one worker.
     let worker = Arc::new(RecordingControl::observing());
     let dispatcher = dispatcher(&pool, worker.clone(), Arc::new(FixedLauncher::new(PANE)));
@@ -2029,8 +2001,8 @@ async fn an_adoption_that_finds_the_legacy_terms_changed_is_refused_at_commit() 
     assert!(supervisor_owns_lane(&pool, "nightly").await.unwrap());
 }
 
-/// A legacy lane `key` its legacy goal loop drives: a `mode` goal with ten turns, the legacy
-/// pane attached, working.
+/// A legacy lane `key` as the removed legacy goal loop left it: a `mode` goal with ten turns,
+/// the legacy pane attached, working.
 async fn driven_legacy_lane(pool: &SqlitePool, key: &str, mode: GoalMode) {
     legacy_lane(pool, key, mode, 10).await;
     set_pane(pool, key, "pane-legacy").await.unwrap();
@@ -2039,137 +2011,48 @@ async fn driven_legacy_lane(pool: &SqlitePool, key: &str, mode: GoalMode) {
         .unwrap();
 }
 
-/// A valid `continue` assessment of a [`legacy_lane`] goal.
-fn legacy_continue(lane_key: &str) -> String {
-    json!({
-        "gaps": [{
-            "id": "g1",
-            "kind": "work",
-            "requirement_ids": [format!("r-{lane_key}")],
-            "summary": "tests not run"
-        }],
-        "decision": {
-            "decision": "continue",
-            "instruction": "run the tests",
-            "gap_ids": ["g1"],
-            "expected_change": "tests pass",
-            "verification": "sig:0"
-        }
-    })
-    .to_string()
-}
-
-/// The legacy goal loop's judge model. With `before_adopting`, its first answer comes only
-/// after that statement ran on the legacy lane and the owner adopted the lane: the adoption
-/// commits after the loop pass checked ownership and before it proposes and sends.
-struct LegacyJudge {
-    pool: SqlitePool,
-    lane_key: &'static str,
-    before_adopting: Option<&'static str>,
-    adopted: Mutex<bool>,
-}
-
-#[async_trait]
-impl ModelTurn for LegacyJudge {
-    async fn complete(&self, _prompt: &str) -> crate::error::Result<String> {
-        let adopt = self
-            .before_adopting
-            .filter(|_| !*self.adopted.lock().unwrap());
-        if let Some(sql) = adopt {
-            sqlx::query(sql)
-                .bind(self.lane_key)
-                .execute(&self.pool)
-                .await?;
-            adopt_work(
-                &self.pool,
-                &actor("m-judge", "adopt it"),
-                &adopt_of(self.lane_key),
-            )
-            .await
-            .unwrap();
-            *self.adopted.lock().unwrap() = true;
-        }
-        Ok(legacy_continue(self.lane_key))
-    }
-}
-
-fn legacy_judge(
-    pool: &SqlitePool,
-    lane_key: &'static str,
-    before_adopting: Option<&'static str>,
-) -> crate::judge::Judge {
-    crate::judge::Judge::bare()
-        .with_pool(pool.clone())
-        .with_fallback(Arc::new(LegacyJudge {
-            pool: pool.clone(),
-            lane_key,
-            before_adopting,
-            adopted: Mutex::new(false),
-        }))
-}
-
-/// A legacy goal pass checks ownership, then waits on its judge. Meanwhile the lane is ended
-/// (a tracker cancel, a forced close) or loses its pane, and the owner adopts it. The pass
-/// then proposes, and its send re-checks ownership after the proposal is committed `pending`:
-/// nothing reaches the legacy pane, and the adopting goals are the only workers.
+/// A legacy turn still running in its pane (`sent`) refuses an adoption with
+/// `LEGACY_LANE_LIVE`. When the pane goes idle, the daemon's settle (the startup conversion
+/// waits on the same signal) clears the turn, and the adoption commits. Nothing new is ever
+/// sent to the legacy pane.
 #[tokio::test]
-async fn a_legacy_goal_pass_never_sends_to_a_lane_adopted_during_its_judge_call() {
+async fn a_running_legacy_turn_refuses_an_adoption_until_its_pane_settles() {
     let pool = owner_pool().await;
-    let legacy = RecordingControl::default();
-    for (lane_key, before_adopting) in [
-        (
-            "nightly",
-            "UPDATE lanes SET status = 'failed' WHERE key = ?",
-        ),
-        // Not ended, only detached: the ownership re-check alone refuses the send.
-        (
-            "detached",
-            "UPDATE lanes SET omo_thread_id = NULL WHERE key = ?",
-        ),
-    ] {
-        driven_legacy_lane(&pool, lane_key, GoalMode::Full).await;
-        let judge = legacy_judge(&pool, lane_key, Some(before_adopting));
-        let settled = timeout(
-            DEADLINE,
-            on_turn_settled(&pool, &judge, &legacy, lane_key, true),
-        )
+    driven_legacy_lane(&pool, "nightly", GoalMode::Full).await;
+    sqlx::query(
+        "UPDATE lane_goal SET proposal_state = 'sent', proposal_text = 'run the tests',
+                proposal_gap_ids = '[]', proposal_at = ? WHERE lane_key = 'nightly'",
+    )
+    .bind(crate::storage::now_rfc3339())
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Ended, so only the running turn keeps the lane live.
+    sqlx::query("UPDATE lanes SET status = 'failed' WHERE key = 'nightly'")
+        .execute(&pool)
         .await
-        .expect("the loop pass finishes")
         .unwrap();
-        assert_eq!(
-            settled,
-            Some(LoopOutcome {
-                lane_key: lane_key.to_owned(),
-                stop_reason: None,
-                awaiting_approval: false,
-                sent: false,
-            }),
-            "{lane_key}"
-        );
-        assert!(supervisor_owns_lane(&pool, lane_key).await.unwrap());
-        assert_eq!(
-            lane_goal_snapshot(&pool, lane_key).await.3.as_deref(),
-            Some(ProposalState::Superseded.as_str()),
-            "{lane_key}: the proposal is superseded, never sent"
-        );
-    }
-    assert!(sends(&legacy).is_empty(), "nothing reached a legacy pane");
+    let error = adopt_work(&pool, &actor("m-early", "adopt it"), &adopt_of("nightly"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), LEGACY_LANE_LIVE, "{error}");
+    assert!(!supervisor_owns_lane(&pool, "nightly").await.unwrap());
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 0);
 
-    let worker = Arc::new(RecordingControl::observing());
-    let dispatcher = dispatcher(&pool, worker.clone(), Arc::new(FixedLauncher::new(PANE)));
-    assert_eq!(dispatcher.drain().await.len(), 2);
-    let panes: Vec<String> = sends(&worker)
-        .into_iter()
-        .map(|(_, pane, _)| pane)
-        .collect();
-    assert_eq!(panes, [PANE, PANE]);
-    assert!(sends(&legacy).is_empty());
+    // Another pane going idle settles nothing.
+    assert!(!crate::supervisor::cutover::settle_legacy_turn(&pool, "pane-other").await.unwrap());
+    assert!(crate::supervisor::cutover::settle_legacy_turn(&pool, "pane-legacy").await.unwrap());
+    assert_eq!(lane_goal_snapshot(&pool, "nightly").await.3, None);
+    adopt_work(&pool, &actor("m-late", "adopt it"), &adopt_of("nightly"))
+        .await
+        .unwrap();
+    assert!(supervisor_owns_lane(&pool, "nightly").await.unwrap());
 }
 
-/// An approval whose caller checked ownership before the adoption committed: the claim
-/// commits the proposal `pending`, and the send's re-check sends nothing.
+/// Approving a legacy proposal never sends: on a lane the supervisor does not own the action
+/// passes the fence and is refused as history, and nothing changes.
 #[tokio::test]
-async fn an_approval_racing_an_adoption_sends_nothing_to_the_legacy_pane() {
+async fn approving_a_legacy_proposal_is_a_historical_refusal_that_changes_nothing() {
     let pool = owner_pool().await;
     driven_legacy_lane(&pool, "ledger", GoalMode::Supervised).await;
     sqlx::query(
@@ -2180,113 +2063,10 @@ async fn an_approval_racing_an_adoption_sends_nothing_to_the_legacy_pane() {
     .execute(&pool)
     .await
     .unwrap();
-    // A proposal awaiting approval is not in flight, so once the lane ends the adoption commits.
-    sqlx::query("UPDATE lanes SET status = 'failed' WHERE key = 'ledger'")
-        .execute(&pool)
-        .await
-        .unwrap();
-    adopt_work(
-        &pool,
-        &actor("m-ledger", "adopt ledger"),
-        &adopt_of("ledger"),
-    )
-    .await
-    .unwrap();
-    assert!(supervisor_owns_lane(&pool, "ledger").await.unwrap());
-
-    let legacy = RecordingControl::default();
-    let outcome = timeout(DEADLINE, approve_proposal(&pool, &legacy, "ledger"))
-        .await
-        .expect("the approval finishes")
-        .unwrap();
-    assert!(!outcome.sent);
-    assert!(legacy.ops().is_empty(), "nothing reached the legacy pane");
-    assert_eq!(
-        lane_goal_snapshot(&pool, "ledger").await.3.as_deref(),
-        Some(ProposalState::Superseded.as_str())
-    );
-}
-
-/// Tries to adopt the legacy lane from inside the legacy goal loop's send, after the pass
-/// committed its proposal `pending` and re-checked ownership. The lane is ended first, so only
-/// the pending turn stands between the adoption and a second worker. Records the refusal's
-/// code, then sends.
-struct AdoptOnSend {
-    pool: SqlitePool,
-    inner: RecordingControl,
-    refusal: Mutex<Option<&'static str>>,
-}
-
-#[async_trait]
-impl AgentControl for AdoptOnSend {
-    async fn execute(&self, host_id: Option<&str>, op: AgentOp) -> crate::error::Result<Value> {
-        self.inner.execute(host_id, op).await
-    }
-
-    async fn send_confirmed(
-        &self,
-        host_id: Option<&str>,
-        session_id: &str,
-        text: &str,
-        request_id: &str,
-    ) -> SendOutcome {
-        sqlx::query("UPDATE lanes SET status = 'failed' WHERE key = 'nightly'")
-            .execute(&self.pool)
-            .await
-            .unwrap();
-        let refused = adopt_work(
-            &self.pool,
-            &actor("m-send", "adopt it"),
-            &adopt_of("nightly"),
-        )
-        .await
-        .expect_err("a pending legacy turn refuses the adoption");
-        *self.refusal.lock().unwrap() = Some(refused.code());
-        self.inner
-            .send_confirmed(host_id, session_id, text, request_id)
-            .await
-    }
-}
-
-/// The other order of the goal-loop race: the legacy pass commits its proposal `pending`
-/// first, so the adoption is refused with `LEGACY_LANE_LIVE` and the pass sends its one turn.
-#[tokio::test]
-async fn a_pending_legacy_turn_refuses_an_adoption_that_comes_after_it() {
-    let pool = owner_pool().await;
-    driven_legacy_lane(&pool, "nightly", GoalMode::Full).await;
-    let control = AdoptOnSend {
-        pool: pool.clone(),
-        inner: RecordingControl::default(),
-        refusal: Mutex::new(None),
-    };
-    let judge = legacy_judge(&pool, "nightly", None);
-    let settled = timeout(
-        DEADLINE,
-        on_turn_settled(&pool, &judge, &control, "nightly", true),
-    )
-    .await
-    .expect("the loop pass finishes")
-    .unwrap()
-    .expect("the pass changed the lane");
-    assert!(
-        settled.sent,
-        "the legacy pass won the race and sent its one turn"
-    );
-    let refusal = *control.refusal.lock().unwrap();
-    assert_eq!(refusal, Some(LEGACY_LANE_LIVE));
-    let sent = sends(&control.inner);
-    assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].1, "pane-legacy");
-    // The sent turn refuses it too, and nothing was admitted.
-    let error = adopt_work(&pool, &actor("m-after", "adopt it"), &adopt_of("nightly"))
-        .await
-        .unwrap_err();
-    assert_eq!(error.code(), LEGACY_LANE_LIVE, "{error}");
-    assert!(!supervisor_owns_lane(&pool, "nightly").await.unwrap());
-    assert_eq!(
-        count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await,
-        0
-    );
+    let before = lane_goal_snapshot(&pool, "ledger").await;
+    let refused = legacy_goal_action(&pool, "ledger", "approve").await.unwrap_err();
+    assert!(refused.starts_with(crate::lanes::runner::LEGACY_LANE_HISTORICAL), "{refused}");
+    assert_eq!(lane_goal_snapshot(&pool, "ledger").await, before);
 }
 
 /// An owner reply whose lane is adopted between intercept's lookup and its apply. Simulated

@@ -1,213 +1,238 @@
-//! Reversible cutover from the legacy supervision intake to the unified supervisor (todo 16).
+//! One-shot conversion of an installation from the legacy supervision intake to the unified
+//! supervisor (hardening plan B2), and the engine readiness checks every chat adapter shares.
 //!
-//! Two intakes can supervise an owner's work. The legacy intake is the omo app-server owner
-//! turn, the legacy lane goal loop and the kibitzer lead wake. The unified intake is admission,
-//! the dispatcher and the wake scheduler. They must never both take the same owner's work, so
-//! the persisted row in `supervisor_cutover` (migration 0025) refuses both open at once.
+//! The legacy intake (the omo app-server owner turn, the legacy lane goal loop and the kibitzer
+//! lead wake) is no longer in this binary. Nothing decides between two intakes at runtime: the
+//! unified supervisor (admission, the dispatcher and the wake scheduler) is the only one, and no
+//! code reads `supervisor_cutover` to route work. The table and its log (migration 0027) stay as
+//! the history of how each installation moved.
 //!
-//! - **Upgrade.** A hub that held legacy work before the unified supervisor could run it (lanes
-//!   or chat sessions at migration time, or an omo import, recorded in
-//!   `supervisor_legacy_history`) starts with the legacy intake open and the unified intake
-//!   closed. Upgrading schedules nothing: no goal is admitted or dispatched, no wake is
-//!   delivered, and no legacy lane is revived.
-//! - **Fresh install.** A hub without legacy history has nothing to stop: the unified intake is
-//!   open and the legacy intake is idle (it never had work).
-//! - **Cutover** ([`cutover`]) is refused unless the installed mhc engine is ready with every
-//!   required capability ([`require_engine`]). It commits the legacy stop first and opens the
-//!   unified intake in a later commit, so there is no instant when both are open.
-//! - **Rollback** ([`rollback`]) closes the unified intake first (no new admission, claim or
-//!   wake delivery), then reopens the legacy intake. It deletes nothing: goals, dispatches,
-//!   receipts and wakes stay, and no pane is touched. A later cutover opens the unified
-//!   intake again over the same rows.
+//! [`convert_at_startup`] runs once at the start of every hub generation:
 //!
-//! Reads never write: the row is created by the first cutover or rollback.
+//! 1. **In-flight legacy turns.** A legacy goal proposal committed `pending` was never confirmed
+//!    sent: it is marked `uncertain` and never sent, as the old loop did after a crash mid-send.
+//!    A `sent` proposal is a worker turn still running in its pane. No code can start a new
+//!    legacy turn, and the conversion waits for the running one: the daemon's agent observer
+//!    calls [`settle_legacy_turn`] when that pane goes idle after working, which clears the
+//!    proposal and wakes the wait. The wait is bounded by the caller's deadline; a turn still
+//!    running then is marked `uncertain`, so its lane can be adopted once its worker ends.
+//! 2. **The conversion record.** On an installation with legacy history, every supervisor
+//!    identity whose row does not show the unified intake open is moved: the legacy stop commits
+//!    first and the unified open in a later commit, the same two log steps an explicit cutover
+//!    wrote, so the history never shows both open. The conditional writes are the only place the
+//!    row is consulted, and only to keep a restart from logging the move twice.
 //!
-//! - **Automatic cutover** ([`auto_cutover`]) runs the same cutover once setup finishes, when
-//!   the owner opted in (`hub_meta.supervisor_auto_cutover = 1`), the upgraded installation
-//!   has exactly one identity, the owner never cut over or rolled back (no row: an explicit
-//!   rollback is never overridden), no legacy goal turn is pending or sent, and the engine is
-//!   ready. Otherwise it changes nothing and [`auto_cutover_blocker`] names why.
-use serde::Serialize;
-use sqlx::{SqliteConnection, SqlitePool};
+//! A restart runs it again, finds nothing in flight and nothing to record, and writes nothing.
+//! Unadopted legacy lanes are neither deleted nor revived: their lane, contract, requirements,
+//! transcript, worktree ownership and receipts stay as history. Explicit adoption
+//! (`admission::adopt_work`, `hub setup` adopt-all) is the only way back to supervised work, and
+//! the lane runner refuses to drive them ([`crate::lanes::runner::LEGACY_LANE_HISTORICAL`]).
+//!
+//! There is no rollback command. Going back to the legacy intake means restoring a hub backup
+//! taken before the upgrade (`docs/supervisor/unified-cutover.md`, "Disaster recovery").
+use std::sync::LazyLock;
+use std::time::Duration;
 
-use super::{SupervisorError, SupervisorIdentity};
+use sqlx::{SqliteConnection, SqlitePool};
+use tokio::sync::Notify;
+
+use super::SupervisorError;
 use crate::meta::mhc_profile::REQUIRED_CAPABILITIES;
 use crate::meta::mhc_supervisor::{HealthState, SupervisorHealth};
 use crate::storage::{now_rfc3339, WriteTx};
 
-/// Wire code of [`SupervisorError::IntakeClosed`]: new unified work is refused (503-class).
-pub const SUPERVISOR_INTAKE_CLOSED: &str = "SUPERVISOR_INTAKE_CLOSED";
+/// Wakes a running [`convert_at_startup`] each time [`settle_legacy_turn`] settled a turn.
+static LEGACY_TURN_SETTLED: LazyLock<Notify> = LazyLock::new(Notify::new);
 
-/// `hub_meta` key: `1` when the owner opted in to the automatic cutover after setup.
-pub const AUTO_CUTOVER_KEY: &str = "supervisor_auto_cutover";
-
-/// Why [`auto_cutover`] does nothing now; an engine refusal is the engine's own code instead.
-pub const AUTO_CUTOVER_OFF: &str = "AUTO_CUTOVER_OFF";
-pub const AUTO_CUTOVER_NO_OWNER: &str = "AUTO_CUTOVER_NO_OWNER";
-pub const AUTO_CUTOVER_OWNER_DECIDED: &str = "AUTO_CUTOVER_OWNER_DECIDED";
-pub const AUTO_CUTOVER_NO_LEGACY: &str = "AUTO_CUTOVER_NO_LEGACY";
-pub const AUTO_CUTOVER_LEGACY_TURN: &str = "AUTO_CUTOVER_LEGACY_TURN";
-
-/// The legacy intake as the installation sees it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LegacyIntake {
-    /// It takes the owner's work (an upgrade before cutover, or after a rollback).
-    Open,
-    /// A cutover stopped it.
-    Stopped,
-    /// A fresh install: there is no legacy work to take and nothing to stop.
-    Idle,
+/// What one startup conversion did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Conversion {
+    /// Supervisor identities whose record moved to the unified intake in this run. Empty on a
+    /// restart and on an installation without legacy history.
+    pub converted: Vec<String>,
+    /// Lanes whose legacy proposal was committed but never confirmed sent: marked `uncertain`.
+    pub interrupted: Vec<String>,
+    /// Lanes whose legacy turn was still running at the deadline: marked `uncertain`.
+    pub expired: Vec<String>,
 }
 
-/// Where the current intake came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Origin {
-    Fresh,
-    Upgrade,
-    Cutover,
-    Rollback,
+/// Converts this installation to the unified supervisor: settles or bounds every legacy turn
+/// in flight, waiting at most `drain` for running ones, then records the conversion (module
+/// docs). Idempotent: a second run writes nothing.
+pub async fn convert_at_startup(
+    pool: &SqlitePool,
+    drain: Duration,
+) -> Result<Conversion, SupervisorError> {
+    convert_with(pool, drain, |lanes| {
+        tracing::info!(?lanes, "waiting for running legacy turns before recording the supervisor conversion");
+    })
+    .await
 }
 
-impl Origin {
-    fn as_str(self) -> &'static str {
-        match self {
-            Origin::Fresh => "fresh",
-            Origin::Upgrade => "upgrade",
-            Origin::Cutover => "cutover",
-            Origin::Rollback => "rollback",
+/// [`convert_at_startup`], calling `waiting` with the lanes whose legacy turn is still running
+/// each time it starts to wait for one of them to settle.
+pub(crate) async fn convert_with(
+    pool: &SqlitePool,
+    drain: Duration,
+    mut waiting: impl FnMut(&[String]),
+) -> Result<Conversion, SupervisorError> {
+    let deadline = tokio::time::Instant::now() + drain;
+    let mut conversion = Conversion {
+        interrupted: mark_uncertain(pool, "pending").await?,
+        ..Conversion::default()
+    };
+    loop {
+        let settled = LEGACY_TURN_SETTLED.notified();
+        tokio::pin!(settled);
+        // Registered before the read: a settle that commits after the read still wakes the wait.
+        settled.as_mut().enable();
+        let running = lanes_with_proposal(pool, "sent").await?;
+        if running.is_empty() {
+            break;
+        }
+        waiting(&running);
+        tokio::select! {
+            _ = &mut settled => {}
+            _ = tokio::time::sleep_until(deadline) => {
+                conversion.expired = mark_uncertain(pool, "sent").await?;
+                break;
+            }
         }
     }
-
-    fn parse(text: &str) -> Self {
-        match text {
-            "cutover" => Origin::Cutover,
-            "rollback" => Origin::Rollback,
-            "upgrade" => Origin::Upgrade,
-            _ => Origin::Fresh,
-        }
+    conversion.converted = record(pool).await?;
+    if conversion != Conversion::default() {
+        tracing::info!(?conversion, "the legacy supervision intake was converted at startup");
     }
+    Ok(conversion)
 }
 
-/// Which intake takes the owner's work now.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Intake {
-    pub supervisor_id: Option<String>,
-    pub legacy: LegacyIntake,
-    pub unified_open: bool,
-    pub origin: Origin,
-    /// True when the hub held legacy work at upgrade or import.
-    pub legacy_history: bool,
-}
-
-impl Intake {
-    /// The legacy paths may take work (anything but an explicit cutover stop).
-    pub fn legacy_runs(&self) -> bool {
-        self.legacy != LegacyIntake::Stopped
+/// The pane `session_id` went idle after working: the legacy turn sent to it (the `sent`
+/// proposal of a lane on that pane) has settled. Clears that proposal, as the old loop did when
+/// the turn settled, and wakes a running [`convert_at_startup`]. It grades nothing, proposes
+/// nothing and sends nothing. Returns whether a legacy turn settled.
+pub async fn settle_legacy_turn(pool: &SqlitePool, session_id: &str) -> Result<bool, sqlx::Error> {
+    let settled = sqlx::query(
+        "UPDATE lane_goal SET proposal_text = NULL, proposal_gap_ids = NULL, proposal_state = NULL,
+                proposal_request_id = NULL, proposal_at = NULL, updated_at = ?
+          WHERE proposal_state = 'sent'
+            AND lane_key IN (SELECT key FROM lanes WHERE omo_thread_id = ?)",
+    )
+    .bind(now_rfc3339())
+    .bind(session_id)
+    .execute(pool)
+    .await?
+    .rows_affected()
+        > 0;
+    if settled {
+        LEGACY_TURN_SETTLED.notify_waiters();
     }
+    Ok(settled)
 }
 
-async fn legacy_history(conn: &mut SqliteConnection) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM supervisor_legacy_history)")
-        .fetch_one(conn)
+async fn lanes_with_proposal(pool: &SqlitePool, state: &str) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT lane_key FROM lane_goal WHERE proposal_state = ? ORDER BY lane_key")
+        .bind(state)
+        .fetch_all(pool)
         .await
 }
 
-/// The intake of `supervisor_id`, read without writing.
-pub async fn intake_in(
+/// Marks every legacy proposal in `state` `uncertain` in one commit; returns their lanes.
+async fn mark_uncertain(pool: &SqlitePool, state: &str) -> Result<Vec<String>, sqlx::Error> {
+    let mut tx = pool.begin_write().await?;
+    let lanes: Vec<String> = sqlx::query_scalar(
+        "SELECT lane_key FROM lane_goal WHERE proposal_state = ? ORDER BY lane_key",
+    )
+    .bind(state)
+    .fetch_all(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE lane_goal SET proposal_state = 'uncertain', updated_at = ? WHERE proposal_state = ?")
+        .bind(now_rfc3339())
+        .bind(state)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(lanes)
+}
+
+const STOPPED_DETAIL: &str = "startup conversion: legacy owner turns, the legacy goal loop and the kibitzer lead wake no longer exist";
+const ENABLED_DETAIL: &str = "startup conversion: the unified supervisor admits, dispatches and wakes";
+
+/// Records the conversion of every identity of an installation with legacy history, legacy
+/// stop first and unified open in a later commit. Returns the identities it moved.
+async fn record(pool: &SqlitePool) -> Result<Vec<String>, sqlx::Error> {
+    let history: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM supervisor_legacy_history)")
+            .fetch_one(pool)
+            .await?;
+    if !history {
+        return Ok(Vec::new());
+    }
+    let identities: Vec<String> =
+        sqlx::query_scalar("SELECT supervisor_id FROM supervisor_identity ORDER BY created_at")
+            .fetch_all(pool)
+            .await?;
+    let mut converted = Vec::new();
+    for supervisor_id in identities {
+        let mut tx = pool.begin_write().await?;
+        let now = now_rfc3339();
+        let stopped = sqlx::query(
+            "INSERT INTO supervisor_cutover(supervisor_id, legacy_intake, unified_intake, origin, updated_at)
+             VALUES(?, 'stopped', 'closed', 'cutover', ?)
+             ON CONFLICT(supervisor_id) DO UPDATE SET legacy_intake = 'stopped',
+                 unified_intake = 'closed', origin = 'cutover', updated_at = excluded.updated_at
+             WHERE supervisor_cutover.legacy_intake <> 'stopped'",
+        )
+        .bind(&supervisor_id)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        if stopped {
+            log_step(&mut tx, &supervisor_id, "legacy_intake_stopped", STOPPED_DETAIL, &now).await?;
+        }
+        tx.commit().await?;
+
+        let mut tx = pool.begin_write().await?;
+        let now = now_rfc3339();
+        let enabled = sqlx::query(
+            "UPDATE supervisor_cutover SET unified_intake = 'open', origin = 'cutover', updated_at = ?
+              WHERE supervisor_id = ? AND unified_intake <> 'open'",
+        )
+        .bind(&now)
+        .bind(&supervisor_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        if enabled {
+            log_step(&mut tx, &supervisor_id, "unified_intake_enabled", ENABLED_DETAIL, &now).await?;
+        }
+        tx.commit().await?;
+        if stopped || enabled {
+            converted.push(supervisor_id);
+        }
+    }
+    Ok(converted)
+}
+
+async fn log_step(
     conn: &mut SqliteConnection,
     supervisor_id: &str,
-) -> Result<Intake, sqlx::Error> {
-    let history = legacy_history(conn).await?;
-    let row: Option<(String, String, String)> = sqlx::query_as(
-        "SELECT legacy_intake, unified_intake, origin FROM supervisor_cutover WHERE supervisor_id = ?",
+    step: &str,
+    detail: &str,
+    at: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO supervisor_cutover_log(supervisor_id, step, detail, created_at) VALUES(?,?,?,?)",
     )
     .bind(supervisor_id)
-    .fetch_optional(&mut *conn)
+    .bind(step)
+    .bind(detail)
+    .bind(at)
+    .execute(conn)
     .await?;
-    Ok(match row {
-        Some((legacy, unified, origin)) => Intake {
-            supervisor_id: Some(supervisor_id.to_owned()),
-            legacy: if legacy == "stopped" {
-                LegacyIntake::Stopped
-            } else {
-                LegacyIntake::Open
-            },
-            unified_open: unified == "open",
-            origin: Origin::parse(&origin),
-            legacy_history: history,
-        },
-        None => default_intake(Some(supervisor_id.to_owned()), history),
-    })
-}
-
-fn default_intake(supervisor_id: Option<String>, history: bool) -> Intake {
-    if history {
-        Intake {
-            supervisor_id,
-            legacy: LegacyIntake::Open,
-            unified_open: false,
-            origin: Origin::Upgrade,
-            legacy_history: true,
-        }
-    } else {
-        Intake {
-            supervisor_id,
-            legacy: LegacyIntake::Idle,
-            unified_open: true,
-            origin: Origin::Fresh,
-            legacy_history: false,
-        }
-    }
-}
-
-/// The installation's intake: that of its one supervisor identity, or, before set-up, what an
-/// identity would start with.
-pub async fn installation_intake(pool: &SqlitePool) -> Result<Intake, sqlx::Error> {
-    let mut conn = pool.acquire().await?;
-    let supervisor: Option<String> =
-        sqlx::query_scalar("SELECT supervisor_id FROM supervisor_identity ORDER BY created_at LIMIT 1")
-            .fetch_optional(&mut *conn)
-            .await?;
-    match supervisor {
-        Some(supervisor_id) => intake_in(&mut conn, &supervisor_id).await,
-        None => {
-            let history = legacy_history(&mut conn).await?;
-            Ok(default_intake(None, history))
-        }
-    }
-}
-
-/// True unless a cutover stopped the legacy intake. The legacy goal loop, the legacy approval
-/// send and the kibitzer lead wake check it before they act.
-pub async fn legacy_intake_runs(pool: &SqlitePool) -> Result<bool, sqlx::Error> {
-    Ok(installation_intake(pool).await?.legacy_runs())
-}
-
-/// Refuses new unified work for `supervisor_id` while its unified intake is closed. Runs under
-/// the caller's write lock (admission, claim), so a rollback commit and the write it gates are
-/// ordered: one of them sees the other.
-pub async fn require_unified_intake(
-    conn: &mut SqliteConnection,
-    supervisor_id: &str,
-) -> Result<(), SupervisorError> {
-    let intake = intake_in(conn, supervisor_id).await?;
-    if intake.unified_open {
-        return Ok(());
-    }
-    let why = match intake.origin {
-        Origin::Rollback => "a rollback closed the unified supervisor intake; the legacy intake takes the owner's work until the next cutover",
-        _ => "this hub was upgraded with legacy work and has not been cut over; run `ferryx hub cutover` once the mhc supervisor engine is ready",
-    };
-    Err(SupervisorError::IntakeClosed(why.to_owned()))
-}
-
-/// The unified intake of the goal's owner is open.
-pub async fn unified_open_for(pool: &SqlitePool, supervisor_id: &str) -> Result<bool, sqlx::Error> {
-    let mut conn = pool.acquire().await?;
-    Ok(intake_in(&mut conn, supervisor_id).await?.unified_open)
+    Ok(())
 }
 
 /// Whether the engine may take a new owner turn: ready with every required capability
@@ -258,231 +283,8 @@ pub fn require_engine(health: Option<&SupervisorHealth>) -> Result<(), Superviso
     Ok(())
 }
 
-/// What a cutover or rollback did.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Transition {
-    pub intake: Intake,
-    /// The steps committed by this call, in commit order. Empty when nothing had to change.
-    pub steps: Vec<&'static str>,
-}
-
-async fn write_row(
-    conn: &mut SqliteConnection,
-    supervisor_id: &str,
-    legacy: &str,
-    unified: &str,
-    origin: Origin,
-    step: &'static str,
-    detail: &str,
-) -> Result<(), sqlx::Error> {
-    let now = now_rfc3339();
-    sqlx::query(
-        "INSERT INTO supervisor_cutover(supervisor_id, legacy_intake, unified_intake, origin, updated_at)
-         VALUES(?,?,?,?,?)
-         ON CONFLICT(supervisor_id) DO UPDATE SET legacy_intake = excluded.legacy_intake,
-             unified_intake = excluded.unified_intake, origin = excluded.origin,
-             updated_at = excluded.updated_at",
-    )
-    .bind(supervisor_id)
-    .bind(legacy)
-    .bind(unified)
-    .bind(origin.as_str())
-    .bind(&now)
-    .execute(&mut *conn)
-    .await?;
-    sqlx::query(
-        "INSERT INTO supervisor_cutover_log(supervisor_id, step, detail, created_at) VALUES(?,?,?,?)",
-    )
-    .bind(supervisor_id)
-    .bind(step)
-    .bind(detail)
-    .bind(&now)
-    .execute(&mut *conn)
-    .await?;
-    Ok(())
-}
-
-async fn the_identity(pool: &SqlitePool) -> Result<SupervisorIdentity, SupervisorError> {
-    let owner = super::admission::installation_owner(pool)
-        .await
-        .map_err(|error| SupervisorError::Invalid(error.to_string()))?;
-    super::identity_of(pool, &owner)
-        .await?
-        .ok_or_else(|| SupervisorError::NotFound {
-            kind: "supervisor identity",
-            id: owner,
-        })
-}
-
-/// Moves the installation's owner to the unified intake. Refused, with nothing changed, unless
-/// `health` passes [`require_engine`]. The legacy stop commits first; the unified intake opens
-/// in a second commit, so no reader ever sees both open. Running it again is a no-op.
-pub async fn cutover(
-    pool: &SqlitePool,
-    health: Option<&SupervisorHealth>,
-) -> Result<Transition, SupervisorError> {
-    match cutover_with(pool, health, false).await? {
-        Some(transition) => Ok(transition),
-        // Only an automatic cutover stops early; report the unchanged intake regardless.
-        None => Ok(Transition {
-            intake: installation_intake(pool).await?,
-            steps: Vec::new(),
-        }),
-    }
-}
-
-/// [`cutover`]; `automatic` additionally re-checks, under the first commit's write lock, that
-/// the owner never decided (no row) and no legacy goal turn is pending or sent, answering
-/// `None` with nothing written otherwise.
-async fn cutover_with(
-    pool: &SqlitePool,
-    health: Option<&SupervisorHealth>,
-    automatic: bool,
-) -> Result<Option<Transition>, SupervisorError> {
-    require_engine(health)?;
-    let identity = the_identity(pool).await?;
-    let id = identity.supervisor_id.as_str();
-    let mut steps = Vec::new();
-    let mut tx = pool.begin_write().await?;
-    if automatic && (has_row(&mut tx, id).await? || legacy_turn_open(&mut tx).await?) {
-        tx.commit().await?;
-        return Ok(None);
-    }
-    let now = intake_in(&mut tx, id).await?;
-    if now.legacy == LegacyIntake::Stopped && now.unified_open {
-        tx.commit().await?;
-        return Ok(Some(Transition { intake: now, steps }));
-    }
-    let stopped = if automatic {
-        "automatic cutover after setup: legacy owner turns, the legacy goal loop and the kibitzer lead wake take no new work"
-    } else {
-        "legacy owner turns, the legacy goal loop and the kibitzer lead wake take no new work"
-    };
-    write_row(&mut tx, id, "stopped", "closed", Origin::Cutover, "legacy_intake_stopped", stopped)
-        .await?;
-    tx.commit().await?;
-    steps.push("legacy_intake_stopped");
-
-    let mut tx = pool.begin_write().await?;
-    let enabled = if automatic {
-        "automatic cutover after setup: the unified supervisor admits, dispatches and wakes"
-    } else {
-        "the unified supervisor admits, dispatches and wakes"
-    };
-    write_row(&mut tx, id, "stopped", "open", Origin::Cutover, "unified_intake_enabled", enabled)
-        .await?;
-    let intake = intake_in(&mut tx, id).await?;
-    tx.commit().await?;
-    steps.push("unified_intake_enabled");
-    super::dispatcher::poke();
-    super::wakes::poke();
-    Ok(Some(Transition { intake, steps }))
-}
-
-async fn has_row(conn: &mut SqliteConnection, supervisor_id: &str) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM supervisor_cutover WHERE supervisor_id = ?)")
-        .bind(supervisor_id)
-        .fetch_one(conn)
-        .await
-}
-
-/// A legacy goal turn is committed but not settled: cutting over now would strand it.
-async fn legacy_turn_open(conn: &mut SqliteConnection) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM lane_goal WHERE proposal_state IN ('pending','sent'))",
-    )
-    .fetch_one(conn)
-    .await
-}
-
-/// Whether the owner opted in to the automatic cutover.
-pub async fn auto_cutover_enabled(pool: &SqlitePool) -> Result<bool, sqlx::Error> {
-    let value: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
-        .bind(AUTO_CUTOVER_KEY)
-        .fetch_optional(pool)
-        .await?;
-    Ok(value.as_deref() == Some("1"))
-}
-
-/// Why [`auto_cutover`] would change nothing now, or `None` when it would cut over: one of the
-/// `AUTO_CUTOVER_*` codes, or the engine's refusal code from [`require_engine`]
-/// (`MHC_NOT_RUNNING`, `MHC_CAPABILITY_MISSING`, ...). Reads only.
-pub async fn auto_cutover_blocker(
-    pool: &SqlitePool,
-    health: Option<&SupervisorHealth>,
-) -> Result<Option<&'static str>, SupervisorError> {
-    if !auto_cutover_enabled(pool).await? {
-        return Ok(Some(AUTO_CUTOVER_OFF));
-    }
-    let mut conn = pool.acquire().await?;
-    let owners: Vec<String> =
-        sqlx::query_scalar("SELECT supervisor_id FROM supervisor_identity LIMIT 2")
-            .fetch_all(&mut *conn)
-            .await?;
-    let [supervisor_id] = owners.as_slice() else {
-        return Ok(Some(AUTO_CUTOVER_NO_OWNER));
-    };
-    if has_row(&mut conn, supervisor_id).await? {
-        return Ok(Some(AUTO_CUTOVER_OWNER_DECIDED));
-    }
-    if !legacy_history(&mut conn).await? {
-        return Ok(Some(AUTO_CUTOVER_NO_LEGACY));
-    }
-    if legacy_turn_open(&mut conn).await? {
-        return Ok(Some(AUTO_CUTOVER_LEGACY_TURN));
-    }
-    drop(conn);
-    Ok(require_engine(health).err().map(|error| error.code()))
-}
-
-/// The automatic cutover after setup: [`cutover`] when [`auto_cutover_blocker`] finds nothing
-/// in the way, else `Ok(None)` with nothing written, so the caller retries on the next engine
-/// health change. An owner's explicit cutover or rollback is never overridden.
-pub async fn auto_cutover(
-    pool: &SqlitePool,
-    health: Option<&SupervisorHealth>,
-) -> Result<Option<Transition>, SupervisorError> {
-    if let Some(blocker) = auto_cutover_blocker(pool, health).await? {
-        tracing::debug!(blocker, "automatic supervisor cutover is not due");
-        return Ok(None);
-    }
-    let transition = cutover_with(pool, health, true).await?;
-    if let Some(transition) = &transition {
-        tracing::info!(steps = ?transition.steps, "automatic supervisor cutover after setup");
-    }
-    Ok(transition)
-}
-
-/// Moves the installation's owner back to the legacy intake. The unified intake closes first
-/// (no new admission, claim or wake delivery), then the legacy intake reopens. Nothing is
-/// deleted and no pane is touched: goals, dispatches, receipts and pending wakes stay for the
-/// next cutover. Running it again is a no-op.
-pub async fn rollback(pool: &SqlitePool) -> Result<Transition, SupervisorError> {
-    let identity = the_identity(pool).await?;
-    let id = identity.supervisor_id.as_str();
-    let mut steps = Vec::new();
-    let mut tx = pool.begin_write().await?;
-    let now = intake_in(&mut tx, id).await?;
-    if now.legacy == LegacyIntake::Open && !now.unified_open {
-        tx.commit().await?;
-        return Ok(Transition { intake: now, steps });
-    }
-    write_row(&mut tx, id, "stopped", "closed", Origin::Rollback, "unified_intake_closed",
-        "no new admission, claim or wake delivery; receipts, goals and panes are kept").await?;
-    tx.commit().await?;
-    steps.push("unified_intake_closed");
-
-    let mut tx = pool.begin_write().await?;
-    write_row(&mut tx, id, "open", "closed", Origin::Rollback, "legacy_intake_reopened",
-        "legacy owner turns, the legacy goal loop and the kibitzer lead wake take work again").await?;
-    let intake = intake_in(&mut tx, id).await?;
-    tx.commit().await?;
-    steps.push("legacy_intake_reopened");
-    Ok(Transition { intake, steps })
-}
-
-/// Records that this hub received legacy work by an omo import.
+/// Records that this hub received legacy work by an omo import: provenance only, so the next
+/// [`convert_at_startup`] records the conversion of an imported installation too.
 pub async fn note_import(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT OR IGNORE INTO supervisor_legacy_history(id, source, detected_at) VALUES(1, 'import', ?)",

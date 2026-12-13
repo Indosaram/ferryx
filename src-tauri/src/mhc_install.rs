@@ -1,7 +1,7 @@
 //! Installs the supervisor runtime (the pinned mhc release and the bun its eval kernel needs) on
 //! demand, so Ferryx ships without it. Hub setup calls [`ensure`] when neither
-//! `FERRYX_HUB_MHC_BIN`, a bundled mhc nor an installed one exists; a hub whose unified intake is
-//! open and that resolves no mhc at all runs it once in the background at start.
+//! `FERRYX_HUB_MHC_BIN`, a bundled mhc nor an installed one exists; a hub that resolves no mhc at
+//! all runs it once in the background at start.
 //!
 //! It verifies exactly what `scripts/fetch-mhc.mjs` verifies for a bundled payload:
 //! - mhc (`Indosaram/mhc`): the pinned sha256 AND the release's minisign signature with the

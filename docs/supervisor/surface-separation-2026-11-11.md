@@ -90,7 +90,7 @@ const agentComposer = Boolean(chatId?.startsWith('slack:')) && slackView.mode ==
 The wake scheduler no longer fires only for goals the supervisor dispatched. A pane the owner
 already runs can become a goal in two ways, and both feed the same wake path:
 
-- **Adoption.** A legacy lane that the cutover adopts is bound to a goal, and every lane event of
+- **Adoption.** A legacy lane that the owner adopts is bound to a goal, and every lane event of
   a supervisor-owned lane goes to `wakes::report` keyed by the lane event id, so a re-run after a
   crash is the same wake (`lanes/dispatch.rs`, `hand_to_supervisor`).
 - **Handover.** The owner hands a running pane over instead of asking for a new one. In the app

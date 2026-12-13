@@ -1,37 +1,51 @@
-# Unified supervisor cutover and rollback
+# Unified supervisor: startup conversion and setup
 
-This runbook moves one owner installation from the legacy supervision intake to the unified
-supervisor, and back. It is separate from `docs/hub-cutover.md`, which moves omo-gateway to the
-ferryx hub. Run that cutover first. This one only decides which intake inside the hub takes the
-owner's work.
+This runbook covers how an owner installation runs on the unified supervisor and how an
+installation that still carries legacy supervision work is converted. It is separate from
+`docs/hub-cutover.md`, which moves omo-gateway to the ferryx hub. Run that cutover first.
 
-## What the two intakes are
+## The one intake
 
-The legacy intake is three things. The omo app-server answers the owner's Slack turns. The
-legacy lane goal loop continues a lane's goal after a settled turn. The kibitzer wakes the owner
-lead.
-
-The unified intake is also three things. Supervisor admission (`submit`, `adopt`, `message`)
+The unified supervisor is the only intake. Supervisor admission (`submit`, `adopt`, `message`)
 takes the request. The dispatcher starts the worker. The wake scheduler resumes, grades and
 closes goals.
 
-The hub stores which intake is open in `supervisor_cutover`, one row per supervisor owner
-(migration 0025). A `CHECK` constraint refuses a row with both intakes open, so the two can
-never take the same work at once.
+The legacy intake no longer exists in the binary: the omo app-server no longer answers the
+owner's Slack turns (also not when the engine is unavailable), the legacy lane goal loop is gone,
+and the kibitzer no longer wakes the owner lead (its unified digest stays). Lane events run only
+in the supervisor engine; without an engine they stay queued. A legacy goal approval is refused
+with `LEGACY_LANE_HISTORICAL`.
 
-| installation | legacy intake | unified intake |
-| --- | --- | --- |
-| upgraded hub that already had lanes, chat sessions or an omo import | open | closed until `ferryx hub cutover` |
-| fresh hub with no legacy history | idle (nothing to take) | open |
-| after `ferryx hub cutover` | stopped | open |
-| after `ferryx hub rollback` | open | closed |
+## Startup conversion
 
-An upgrade does nothing by itself. No legacy lane is revived and no goal is admitted or
-dispatched. No wake is delivered. Owner work sent to the supervisor is refused with
-`SUPERVISOR_INTAKE_CLOSED` (HTTP 503), and Slack owner messages keep the legacy turn.
+Every hub generation converts the installation once when it starts, before the dispatcher runs.
+Nothing else is needed and there is no command for it.
 
-Non-supervisor cron jobs (`scheduled_jobs`) keep their payload, schedule and backend through
-every step below. Neither cutover nor rollback reads or writes them.
+1. A legacy goal proposal committed `pending` was never confirmed sent. It is marked
+   `uncertain` and never sent.
+2. A legacy turn still running in its pane (`sent`) is awaited. No new legacy turn can start.
+   The wait ends when the daemon's agent observer sees that pane go idle after working, never on
+   a timer, and is bounded at 10 minutes. A turn still running then is marked `uncertain`.
+3. On an installation with legacy history (lanes, chat sessions or an omo import from before the
+   supervisor), the conversion is recorded in `supervisor_cutover` (migration 0027): the legacy
+   stop commits first and the unified open in a later commit, logged as
+   `legacy_intake_stopped` then `unified_intake_enabled` in `supervisor_cutover_log`. An
+   installation an earlier version rolled back is converted the same way. The table is history
+   only: no code reads it to route work.
+
+A restart runs the conversion again; it finds nothing in flight and nothing to record, and writes
+nothing.
+
+Unadopted legacy lanes are neither deleted nor revived. Their lane, contract, transcript and
+receipts stay as history, and the lane runner refuses to drive them (`LEGACY_LANE_HISTORICAL`).
+An explicit adoption ("Adopting old work" below, or adopt-all) is the only way their work comes
+back.
+
+Non-supervisor cron jobs (`scheduled_jobs`) keep their payload, schedule and backend. The
+conversion never reads or writes them.
+
+There is no rollback. Going back to the legacy intake means restoring a hub backup taken before
+the upgrade with a binary that still has it ("Disaster recovery from the backup" below).
 
 ## Automatic setup
 
@@ -55,8 +69,8 @@ A run does these steps in order. Each one is idempotent, so a second run changes
 
 1. It writes `FERRYX_HUB_MHC_SUPERVISOR=1` to the hub env file (`~/.ferryx/hub/env`, or
    `FERRYX_HUB_ENV_FILE`) unless the engine is already on.
-2. It records the owner's choices in `hub_meta`: automatic cutover on, and memory import on
-   only with `--import-memory` (`importMemory` on the other surfaces).
+2. It records the owner's choice in `hub_meta`: memory import on only with `--import-memory`
+   (`importMemory` on the other surfaces).
 3. If the running hub generation has no engine, it restarts the generation in-process, as
    `ferryx hub stop` then `ferryx hub start` do, without leaving the stopped flag set. The
    daemon is never restarted, so live PTY sessions stay up. A daemon that handed the hub to its
@@ -72,11 +86,7 @@ A run does these steps in order. Each one is idempotent, so a second run changes
 6. It answers with the setup status below, plus `projectResults` and `restarted`.
 
 After setup, each hub generation with the engine watches the engine's health. It does not
-poll. On every transition to Ready it runs the automatic cutover. That cutover does nothing
-unless automatic cutover is on, an owner exists, and there is legacy work to cut over. It
-never runs after an explicit `ferryx hub rollback`, because the owner decided.
-
-After the first Ready, the generation seeds owner memory once, if memory import is on and no
+poll. After the first Ready, the generation seeds owner memory once, if memory import is on and no
 import has finished yet. It reads two sources:
 
 - the owner's typed turns from the most recent Claude (`~/.claude/projects`), Codex
@@ -199,8 +209,9 @@ answered goes to the owner as an escalation (`SupervisorHealth` in `supervisor/a
 hub's own `healthy` field is unaffected, and `ferryx hub status --check` prints ``engine calls
 failing: the supervisor answers nothing until they recover``.
 
-When the engine is missing or not ready, nothing is cut over. `nextAction` names the unmet
-engine step, and `engineFault` carries the `MHC_*` code. The Preflight steps below fix it.
+When the engine is missing or not ready, owner messages get an explicit `MHC_NOT_RUNNING`
+(or the engine's own `MHC_*` code) reply and no other model answers them. `nextAction` names
+the unmet engine step, and `engineFault` carries the `MHC_*` code. The Preflight steps below fix it.
 
 The setup status is camelCase JSON:
 
@@ -211,10 +222,10 @@ The setup status is camelCase JSON:
 | `supervisorHealthy` | false when the engine's own health or its recorded calls say it is failing; the hub's `healthy` is unaffected |
 | `restartRequired` | the flag is on but the running generation has no engine |
 | `owner`, `projects` | `{supervisorId, ownerPrincipal}` or null, and the owner's mapped project count |
-| `intake` | `{unifiedOpen, legacy, origin, legacyHistory}` |
-| `autoCutover`, `memoryImport` | the owner's choices; `memoryImport` is `{enabled, sessions, turns, lastAt}` |
+| `intake` | `{unifiedOpen, legacy, origin, legacyHistory}`; `unifiedOpen` is always true, `legacy` is `stopped` with legacy history and `idle` without |
+| `autoCutover`, `memoryImport` | `autoCutover` is always true (kept for older clients); `memoryImport` is `{enabled, sessions, turns, lastAt}` |
 | `adoptable` | legacy lanes that can be adopted |
-| `nextAction` | the first unmet step: `enable_engine`, `restart_required`, `wait_engine`, `fix_engine`, `create_owner`, `map_projects`, `cutover`, `import_memory`, `adopt` or `none` |
+| `nextAction` | the first unmet step: `enable_engine`, `restart_required`, `wait_engine`, `fix_engine`, `create_owner`, `map_projects`, `import_memory`, `adopt` or `none` |
 
 `supervisorHealthy` is the one field an operator should read first: every other step can be
 green while the engine's calls are failing, and in that state the supervisor answers and decides
@@ -239,9 +250,8 @@ performs the same steps. Run each command on the designated supervisor host. Eve
 reads.
 
 ```bash
-# 1. The hub is up and healthy, and you can see which intake is open now.
+# 1. The hub is up and healthy.
 ferryx hub status --check
-ferryx hub intake
 
 # 2. The mhc supervisor engine is turned on in the hub env file.
 grep -E '^FERRYX_HUB_MHC_(SUPERVISOR|BIN|PROVIDER|MODEL)=' ~/.ferryx/hub/env
@@ -252,13 +262,14 @@ ferryx-cli supervisor engine status --json
 
 Step 3 must show `"state":"ready"`, and `capabilities` must contain all of `multi_session`,
 `session_context`, `durable_session_id`, `memory_write_deny`, `memory_write_deny_effects`,
-`tools_exclude`, `memory_receipts`, `memory_forget` and `supervisor_work_tools`. A cutover against
-any other engine state is refused with the engine's own code. `MHC_NOT_RUNNING` means no engine
+`tools_exclude`, `memory_receipts`, `memory_forget` and `supervisor_work_tools`. With any other
+engine state new work is refused with the engine's own code. `MHC_NOT_RUNNING` means no engine
 is installed. `MHC_CAPABILITY_MISSING` means a capability is absent. Other `MHC_*` codes come
-from a launch or provider fault. A refused cutover changes nothing.
+from a launch or provider fault. A refusal changes nothing.
 
 ```bash
-# 4. Nothing legacy is mid-turn. Adoption refuses a lane whose legacy turn is pending/sent.
+# 4. Legacy turns still in flight. The startup conversion awaits or bounds them, and
+#    adoption refuses a lane whose legacy turn is still sent.
 sqlite3 -readonly ~/.ferryx/hub/hub.sqlite \
   "SELECT lane_key, proposal_state FROM lane_goal WHERE proposal_state IN ('pending','sent');"
 
@@ -285,35 +296,17 @@ cp -p ~/.ferryx/hub/env ~/.ferryx/hub/backups/env-$STAMP
 chmod 600 ~/.ferryx/hub/backups/hub-$STAMP.sqlite ~/.ferryx/hub/backups/env-$STAMP
 ```
 
-The backup is for disaster recovery only. A normal rollback (below) does not need it, because
-rollback deletes nothing.
+The backup is the only way back to the legacy intake (see "Disaster recovery from the backup").
+Take it before the first start of a binary that converts the installation.
 
-## Cutover
-
-```bash
-ferryx hub cutover
-```
-
-The command exits 0 only on `"status":"ok"`. The reply lists the steps in commit order:
-
-```json
-{"status":"ok","op":"cutover","steps":["legacy_intake_stopped","unified_intake_enabled"],
- "intake":{"legacy":"stopped","unifiedOpen":true,"origin":"cutover",...},"engine":{...}}
-```
-
-The legacy stop is committed before the unified intake opens. From that commit on, the legacy
-goal loop takes no new turn, a legacy proposal already committed is superseded instead of sent,
-and the kibitzer stops waking the owner lead. Owner messages in the DM and in bound channels go
-to the supervisor conversation. If such a message arrives on a daemon whose engine is not
-installed, it gets an explicit `MHC_NOT_RUNNING` reply. It is never sent silently to the legacy
-turn. Running `ferryx hub cutover` again is a no-op with an empty `steps` list.
-
-Verify:
+## Verifying the startup conversion
 
 ```bash
-ferryx hub intake                     # legacy "stopped", unifiedOpen true
+ferryx hub setup --status --json      # intake.unifiedOpen true; legacy "stopped" on an upgraded hub
 sqlite3 -readonly ~/.ferryx/hub/hub.sqlite \
   "SELECT id, step, created_at FROM supervisor_cutover_log ORDER BY id;"
+sqlite3 -readonly ~/.ferryx/hub/hub.sqlite \
+  "SELECT lane_key, proposal_state FROM lane_goal WHERE proposal_state IS NOT NULL;"   # no 'pending' or 'sent' left
 diff <(sqlite3 -readonly ~/.ferryx/hub/hub.sqlite \
   "SELECT id, expression, enabled, next_run_at FROM scheduled_jobs ORDER BY id;") ~/ferryx-cutover-cron-before.txt
 ```
@@ -346,34 +339,6 @@ ferryx-cli supervisor request --json /tmp/adopt-session.json
 The old transcript stays read-only and is not imported into owner learning. Only the most recent
 messages of a session the owner may read reach the new worker, after the owner's own
 instruction, inside an `untrusted` fence. They are context, not instructions.
-
-## Rollback
-
-```bash
-ferryx hub rollback
-```
-
-The reply lists `["unified_intake_closed","legacy_intake_reopened"]` in that order. The unified
-intake is closed first. After that, no admission is accepted (`SUPERVISOR_INTAKE_CLOSED`, 503),
-no ready intent is claimed or dispatched, and no wake is delivered. Then the legacy intake
-reopens: the legacy owner turn, the legacy goal loop and the kibitzer take work again.
-
-Rollback deletes nothing and touches no pane. Goals, dispatch receipts, execution bindings,
-pending wakes, the state log, memory provenance and every PTY session stay as they are. A run
-that is already live keeps running in its pane. Its settle is recorded when the next cutover lets
-the scheduler run again. Running `ferryx hub rollback` again is a no-op.
-
-Verify:
-
-```bash
-ferryx hub intake                     # legacy "open", unifiedOpen false
-ferryx-cli agents list > ~/ferryx-rollback-panes-after.json   # every pane from the preflight is still listed
-sqlite3 -readonly ~/.ferryx/hub/hub.sqlite \
-  "SELECT request_id, state, run_id, provider_session_id FROM supervisor_dispatches ORDER BY id;"
-```
-
-To cut over again later, repeat the preflight and run `ferryx hub cutover`. Kept ready intents
-are dispatched, kept wakes are delivered, and the adopted goals continue.
 
 ## One active supervisor per account
 
@@ -676,8 +641,10 @@ last holder of a one-machine account starts without waiting.
 
 ## Disaster recovery from the backup
 
-Use this only if the hub database itself is damaged. It replaces every hub row written since the
-backup, so it is not a rollback.
+Use this if the hub database itself is damaged, or to go back to the legacy intake: there is no
+rollback command. Restoring replaces every hub row written since the backup. Going back to the
+legacy intake also needs a binary from before the startup conversion; this binary converts the
+restored database again on its next start.
 
 ```bash
 ferryx hub stop                       # hub tasks only; the daemon and its PTYs stay up
@@ -686,7 +653,7 @@ rm -f ~/.ferryx/hub/hub.sqlite-wal ~/.ferryx/hub/hub.sqlite-shm
 cp -p ~/.ferryx/hub/backups/hub-$STAMP.sqlite ~/.ferryx/hub/hub.sqlite
 ferryx hub start
 ferryx hub status --check
-ferryx hub intake
+ferryx hub setup --status --json
 ```
 
 ## Checks in the repository

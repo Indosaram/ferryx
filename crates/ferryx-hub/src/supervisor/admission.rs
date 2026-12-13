@@ -521,9 +521,8 @@ pub async fn submit_hub_work(
 /// it would start a second worker or lose its working directory. That check runs under the
 /// admission's write lock, together with a re-check that the legacy goal did not become
 /// stricter or change its adopted terms since it was read here ([`LEGACY_TERMS_CHANGED`],
-/// [`AdmitTerms::legacy_goal_read`]). The legacy runner attaches a launched pane, the legacy
-/// goal loop sends a committed proposal and a lane close removes a worktree only after a
-/// check that refuses an adopted lane ([`super::attach_legacy_pane`]), so of a racing
+/// [`AdmitTerms::legacy_goal_read`]). The legacy runner attaches a launched pane and a lane
+/// close removes a worktree only after a check that refuses an adopted lane ([`super::attach_legacy_pane`]), so of a racing
 /// adoption and any of them exactly one wins. A second adoption, from any adapter, returns the
 /// first one's goal, also when both race. Once adopted, the legacy lane is fenced from the
 /// legacy lane APIs ([`super::supervisor_owns_lane`]), and the legacy paths that reopen an

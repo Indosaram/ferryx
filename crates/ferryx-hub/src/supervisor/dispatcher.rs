@@ -846,11 +846,6 @@ impl Dispatcher {
         if self.refused_retry_waiting(&goal).await? {
             return Ok(skipped(request_id, SEND_REFUSED_RETRY));
         }
-        // An upgrade not cut over yet, or a rollback: nothing is held, launched or sent, and
-        // the intent stays `ready` for the next cutover (the claim refuses it as well).
-        if !super::cutover::unified_open_for(&self.pool, &goal.supervisor_id).await? {
-            return Ok(skipped(request_id, super::cutover::SUPERVISOR_INTAKE_CLOSED));
-        }
         let Some(binding) = execution_binding_of(&self.pool, &goal.goal_id).await? else {
             return Ok(skipped(request_id, "NOT_FOUND"));
         };

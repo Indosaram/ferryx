@@ -72,7 +72,7 @@ async fn cancel(pool: &sqlx::SqlitePool, (goal_id, revision, state): &(String, i
 
 #[tokio::test]
 async fn the_work_list_shows_owner_and_cron_goals_with_what_done_means() {
-    let pool = owner_pool(None).await;
+    let pool = owner_pool().await;
     let (owner, ..) = owner_goal(&pool, "m-1", "Write result.txt").await;
     let (cron, ..) = admitted(
         system_work::submit(

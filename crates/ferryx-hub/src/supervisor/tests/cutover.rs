@@ -1,20 +1,20 @@
-//! Reversible legacy adoption and cutover (todo 16): an upgrade runs no legacy or supervisor
-//! work by itself, one owner action adopts one old lane or channel session exactly once, a
-//! cutover without the mhc engine's capabilities is refused with a typed code while old
-//! conversations stay readable, the legacy intake stops before the unified one opens, a
-//! rollback stops new scheduling and keeps every receipt and pane, a later cutover resumes,
-//! and non-supervisor cron jobs keep their backend throughout.
+//! The startup conversion from the legacy intake (hardening plan B2): an upgraded hub is
+//! converted once when its hub generation starts, the legacy stop recorded before the unified
+//! open; a legacy turn still running in a pane is awaited (bounded, woken by the pane's settle,
+//! never by a timer) and no new legacy turn starts; a committed but unsent one is marked
+//! `uncertain`; unadopted legacy lanes stay as history and only an explicit adoption brings
+//! their work back; a restart converts nothing twice; unified work, its receipts and panes, and
+//! non-supervisor cron jobs are never touched. There is no rollback.
 //! Signals are awaited with a bounded deadline; nothing waits on wall-clock time.
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::json;
 use sqlx::SqlitePool;
 use tokio::time::timeout;
 
 use crate::agent_control::{FixedLauncher, RecordingControl};
 use crate::goals::contract::{set_contract, RequirementSpec};
-use crate::goals::loop_driver::on_turn_settled;
 use crate::goals::types::GoalMode;
 use crate::lanes::state::{insert_lane, set_pane, transition, LaneStatus};
 use crate::meta::mhc_profile::REQUIRED_CAPABILITIES;
@@ -23,122 +23,19 @@ use crate::supervisor::admission::{
     adopt_session, adopt_work, submit_work, ActorContext, AdoptSession, AdoptWork,
     OperationClass, OwnerChoices, SubmitOutcome, SubmitWork,
 };
-use crate::supervisor::cutover::{
-    self, installation_intake, legacy_intake_runs, LegacyIntake, Origin,
-    SUPERVISOR_INTAKE_CLOSED,
-};
+use crate::supervisor::cutover::{self, Conversion};
 use crate::supervisor::dispatcher::{DispatchResult, Dispatcher};
-use crate::supervisor::request::{self, RequestContext};
-use crate::supervisor::wakes::{StateHandler, WakeAck, WakeHandler, WakeScheduler, WakeTurn};
+use crate::supervisor::request;
 use crate::supervisor::{
-    bind_project_host, create_project, enqueue_wake, ensure_identity, goal_of, ChannelProvider,
-    RunState, WakeCause,
+    bind_project_host, create_project, ensure_identity, goal_of, ChannelProvider, RunState,
 };
 
 const OWNER: &str = "slack:T1:U-owner";
 const HOST: &str = "host-a";
 const REPO: &str = "/home/owner/code/ferryx";
 const PANE: &str = "pane-sv-1";
+const LEGACY_PANE: &str = "pane-legacy";
 const DEADLINE: Duration = Duration::from_secs(10);
-
-/// Opts in to the automatic cutover after setup.
-async fn opt_in(pool: &SqlitePool) {
-    crate::supervisor::setup::set_setup_flags(pool, Some(true), None).await.unwrap();
-}
-
-/// An upgraded hub opted in to the automatic cutover cuts over once the engine is ready, logs
-/// it as automatic, and a second call changes nothing.
-#[tokio::test]
-async fn an_opted_in_upgrade_cuts_over_automatically_once_the_engine_is_ready() {
-    let pool = upgraded_pool().await;
-    opt_in(&pool).await;
-    let done = cutover::auto_cutover(&pool, Some(&engine(None)))
-        .await
-        .unwrap()
-        .expect("an automatic cutover");
-    assert_eq!(done.steps, vec!["legacy_intake_stopped", "unified_intake_enabled"]);
-    assert_eq!(done.intake.legacy, LegacyIntake::Stopped);
-    assert!(done.intake.unified_open);
-    assert_eq!(done.intake.origin, Origin::Cutover);
-    let details: Vec<String> =
-        sqlx::query_scalar("SELECT detail FROM supervisor_cutover_log ORDER BY id")
-            .fetch_all(&pool)
-            .await
-            .unwrap();
-    assert_eq!(details.len(), 2);
-    assert!(details.iter().all(|detail| detail.starts_with("automatic cutover after setup")), "{details:?}");
-    // The owner decided now (a row exists): nothing more happens.
-    assert_eq!(cutover::auto_cutover(&pool, Some(&engine(None))).await.unwrap(), None);
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_cutover_log").await, 2);
-}
-
-/// Without the opt-in, after an owner rollback, on a fresh hub, with a legacy goal turn in
-/// flight, or with the engine absent, starting or short of a capability, the automatic
-/// cutover writes nothing; the blocker names why.
-#[tokio::test]
-async fn the_automatic_cutover_never_overrides_the_owner_or_runs_without_a_ready_engine() {
-    use cutover::{
-        auto_cutover, auto_cutover_blocker, AUTO_CUTOVER_LEGACY_TURN, AUTO_CUTOVER_NO_LEGACY,
-        AUTO_CUTOVER_OFF, AUTO_CUTOVER_OWNER_DECIDED,
-    };
-    // Not opted in.
-    let pool = upgraded_pool().await;
-    assert_eq!(auto_cutover(&pool, Some(&engine(None))).await.unwrap(), None);
-    assert_eq!(auto_cutover_blocker(&pool, Some(&engine(None))).await.unwrap(), Some(AUTO_CUTOVER_OFF));
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_cutover").await, 0);
-
-    // Opted in, but the engine is absent, still starting, or short of a capability.
-    opt_in(&pool).await;
-    let mut starting = engine(None);
-    starting.state = HealthState::Waiting;
-    for (health, code) in [
-        (None, "MHC_NOT_RUNNING"),
-        (Some(starting), "MHC_NOT_RUNNING"),
-        (Some(engine(Some("memory_receipts"))), "MHC_CAPABILITY_MISSING"),
-    ] {
-        assert_eq!(auto_cutover(&pool, health.as_ref()).await.unwrap(), None);
-        assert_eq!(auto_cutover_blocker(&pool, health.as_ref()).await.unwrap(), Some(code));
-    }
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_cutover").await, 0);
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_cutover_log").await, 0);
-
-    // A legacy goal turn committed but not settled holds it back.
-    sqlx::query("UPDATE lane_goal SET proposal_state = 'sent' WHERE lane_key = 'ledger'")
-        .execute(&pool)
-        .await
-        .unwrap();
-    assert_eq!(auto_cutover(&pool, Some(&engine(None))).await.unwrap(), None);
-    assert_eq!(
-        auto_cutover_blocker(&pool, Some(&engine(None))).await.unwrap(),
-        Some(AUTO_CUTOVER_LEGACY_TURN)
-    );
-    sqlx::query("UPDATE lane_goal SET proposal_state = NULL WHERE lane_key = 'ledger'")
-        .execute(&pool)
-        .await
-        .unwrap();
-
-    // An owner rollback is never overridden: the owner cut over by hand, then rolled back.
-    cutover::cutover(&pool, Some(&engine(None))).await.unwrap();
-    cutover::rollback(&pool).await.unwrap();
-    let before = installation_intake(&pool).await.unwrap();
-    assert_eq!(auto_cutover(&pool, Some(&engine(None))).await.unwrap(), None);
-    assert_eq!(
-        auto_cutover_blocker(&pool, Some(&engine(None))).await.unwrap(),
-        Some(AUTO_CUTOVER_OWNER_DECIDED)
-    );
-    assert_eq!(installation_intake(&pool).await.unwrap(), before);
-    assert!(!before.unified_open && before.origin == Origin::Rollback);
-
-    // A fresh hub already runs on the unified intake: nothing to do.
-    let fresh = fresh_pool().await;
-    opt_in(&fresh).await;
-    assert_eq!(auto_cutover(&fresh, Some(&engine(None))).await.unwrap(), None);
-    assert_eq!(
-        auto_cutover_blocker(&fresh, Some(&engine(None))).await.unwrap(),
-        Some(AUTO_CUTOVER_NO_LEGACY)
-    );
-    assert_eq!(count(&fresh, "SELECT COUNT(*) FROM supervisor_cutover").await, 0);
-}
 
 /// An upgraded hub: legacy lanes, a legacy chat session with its transcript and a cron job
 /// exist before the supervisor schema runs, so migration 0025 records legacy history.
@@ -264,16 +161,6 @@ fn engine(drop: Option<&str>) -> SupervisorHealth {
     }
 }
 
-/// Acknowledges every turn it is handed, so a delivery depends only on the scheduler.
-struct Acknowledge;
-
-#[async_trait::async_trait]
-impl WakeHandler for Acknowledge {
-    async fn handle(&self, _turn: &WakeTurn) -> WakeAck {
-        WakeAck::Done
-    }
-}
-
 fn dispatcher(pool: &SqlitePool, control: Arc<RecordingControl>) -> Dispatcher {
     Dispatcher::new(pool.clone(), control, Arc::new(FixedLauncher::new(PANE)), HOST)
 }
@@ -282,7 +169,7 @@ async fn count(pool: &SqlitePool, sql: &str) -> i64 {
     sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
 }
 
-/// Every row a cutover, rollback or refusal must leave alone.
+/// Every row the startup conversion must leave alone.
 async fn evidence(pool: &SqlitePool) -> Vec<(String, i64)> {
     let mut rows = Vec::new();
     for table in [
@@ -318,40 +205,238 @@ fn duplicate_of(outcome: &SubmitOutcome) -> bool {
     }
 }
 
-/// An upgrade alone runs nothing: the legacy intake is the open one, the unified intake is
-/// closed, no lane is revived, no goal is admitted or dispatched and no wake is delivered.
-#[tokio::test]
-async fn an_upgrade_runs_no_legacy_job_and_no_supervisor_work_until_cutover() {
-    let pool = upgraded_pool().await;
-    let before = evidence(&pool).await;
-    let intake = installation_intake(&pool).await.unwrap();
-    assert_eq!(intake.legacy, LegacyIntake::Open);
-    assert!(!intake.unified_open);
-    assert_eq!(intake.origin, Origin::Upgrade);
-    assert!(intake.legacy_history);
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_cutover").await, 0, "a read writes nothing");
-
-    // The supervisor's own paths, started as a hub generation would start them, act on nothing.
-    let control = Arc::new(RecordingControl::observing());
-    assert!(dispatcher(&pool, control.clone()).drain().await.is_empty());
-    let scheduler = WakeScheduler::new(pool.clone(), Arc::new(StateHandler::new(pool.clone())));
-    let report = scheduler.tick(chrono::Utc::now()).await.unwrap();
-    assert!(report.delivered.is_empty() && report.events == 0, "{report:?}");
-    assert!(control.ops().is_empty(), "nothing reached a pane");
-    // New owner work is refused with a typed 503-class code, never queued for later.
-    let error = submit_work(&pool, &actor("m-upgrade", "Create result.txt containing READY."), &work())
+async fn supervisor_id(pool: &SqlitePool) -> String {
+    sqlx::query_scalar("SELECT supervisor_id FROM supervisor_identity")
+        .fetch_one(pool)
         .await
-        .unwrap_err();
-    assert_eq!(error.code(), SUPERVISOR_INTAKE_CLOSED, "{error}");
-    assert_eq!(request::status_for_code(SUPERVISOR_INTAKE_CLOSED), 503);
-    // No legacy lane moved: neither lane was revived nor sent to.
-    let statuses: Vec<(String, String, Option<String>)> =
-        sqlx::query_as("SELECT key, status, omo_thread_id FROM lanes ORDER BY key")
-            .fetch_all(&pool)
+        .unwrap()
+}
+
+/// The steps of the conversion log, oldest first.
+async fn conversion_log(pool: &SqlitePool) -> Vec<String> {
+    sqlx::query_scalar("SELECT step FROM supervisor_cutover_log ORDER BY id")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+/// `(legacy_intake, unified_intake, origin, updated_at)` of the one conversion record.
+async fn record(pool: &SqlitePool) -> Option<(String, String, String, String)> {
+    sqlx::query_as("SELECT legacy_intake, unified_intake, origin, updated_at FROM supervisor_cutover")
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+}
+
+/// `(revision, turns_used, proposal_state)` of a legacy lane's goal.
+async fn legacy_goal(pool: &SqlitePool, lane: &str) -> (i64, i64, Option<String>) {
+    sqlx::query_as("SELECT revision, turns_used, proposal_state FROM lane_goal WHERE lane_key = ?")
+        .bind(lane)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// The legacy lane `ledger` as the removed legacy loop left it mid-turn: its pane attached,
+/// working, and its proposal in `state` (`sent`: running in the pane; `pending`: committed
+/// but never confirmed sent).
+async fn legacy_turn(pool: &SqlitePool, state: &str) {
+    set_pane(pool, "ledger", LEGACY_PANE).await.unwrap();
+    transition(pool, "ledger", LaneStatus::Working, Some("launched")).await.unwrap();
+    sqlx::query(
+        "UPDATE lane_goal SET proposal_state = ?, proposal_text = 'run the tests',
+                proposal_gap_ids = '[]', proposal_at = ? WHERE lane_key = 'ledger'",
+    )
+    .bind(state)
+    .bind(crate::storage::now_rfc3339())
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// An upgraded hub is converted at startup: the legacy stop commits before the unified open,
+/// the schema still refuses both open, and the unified supervisor admits and dispatches.
+#[tokio::test]
+async fn an_upgraded_hub_is_converted_at_startup_with_the_legacy_stop_first() {
+    let pool = upgraded_pool().await;
+    assert_eq!(record(&pool).await, None);
+    let done = cutover::convert_at_startup(&pool, DEADLINE).await.unwrap();
+    assert_eq!(
+        done,
+        Conversion { converted: vec![supervisor_id(&pool).await], ..Conversion::default() }
+    );
+    assert_eq!(conversion_log(&pool).await, ["legacy_intake_stopped", "unified_intake_enabled"]);
+    let (legacy, unified, origin, _) = record(&pool).await.unwrap();
+    assert_eq!((legacy.as_str(), unified.as_str(), origin.as_str()), ("stopped", "open", "cutover"));
+    // The schema refuses both intakes open at once, whatever writes it.
+    let both = sqlx::query("UPDATE supervisor_cutover SET legacy_intake = 'open'")
+        .execute(&pool)
+        .await;
+    assert!(both.is_err(), "no row may hold both intakes open");
+
+    let goal = admitted_goal(
+        submit_work(&pool, &actor("m-after", "Create result.txt containing READY."), &work())
+            .await
+            .unwrap(),
+    );
+    let control = Arc::new(RecordingControl::observing());
+    let drained = dispatcher(&pool, control.clone()).drain().await;
+    assert!(matches!(drained.as_slice(), [DispatchResult::Transmitted { .. }]), "{drained:?}");
+    assert_eq!(goal_of(&pool, &goal).await.unwrap().unwrap().run_state, RunState::Running);
+}
+
+/// A restart runs the conversion again and it finds nothing to do: no record, log step or
+/// legacy goal changes.
+#[tokio::test]
+async fn a_restart_converts_nothing_twice() {
+    let pool = upgraded_pool().await;
+    cutover::convert_at_startup(&pool, DEADLINE).await.unwrap();
+    let (log, row, ledger) = (conversion_log(&pool).await, record(&pool).await, legacy_goal(&pool, "ledger").await);
+    for _ in 0..2 {
+        assert_eq!(cutover::convert_at_startup(&pool, DEADLINE).await.unwrap(), Conversion::default());
+    }
+    assert_eq!(conversion_log(&pool).await, log);
+    assert_eq!(record(&pool).await, row);
+    assert_eq!(legacy_goal(&pool, "ledger").await, ledger);
+}
+
+/// A legacy turn still running in its pane is awaited: the conversion records nothing until the
+/// pane settles, and its settle (the daemon's observer calls it on idle after working) wakes
+/// the wait. No new legacy turn starts and nothing is graded: the goal's revision and turns are
+/// unchanged and no proposal is left.
+#[tokio::test]
+async fn a_running_legacy_turn_is_awaited_and_no_new_legacy_turn_starts() {
+    let pool = upgraded_pool().await;
+    legacy_turn(&pool, "sent").await;
+    let (revision, turns, _) = legacy_goal(&pool, "ledger").await;
+    let (waiting_tx, mut waiting) = tokio::sync::mpsc::unbounded_channel::<Vec<String>>();
+    let converting = pool.clone();
+    let conversion = tokio::spawn(async move {
+        cutover::convert_with(&converting, DEADLINE, move |lanes| {
+            let _ = waiting_tx.send(lanes.to_vec());
+        })
+        .await
+    });
+    let lanes = timeout(DEADLINE, waiting.recv())
+        .await
+        .expect("the conversion waits for the running turn")
+        .expect("the conversion is alive");
+    assert_eq!(lanes, ["ledger"]);
+    // While it waits nothing is recorded and the turn is left alone.
+    assert!(conversion_log(&pool).await.is_empty());
+    assert_eq!(legacy_goal(&pool, "ledger").await, (revision, turns, Some("sent".to_owned())));
+    // Another pane settling ends nothing.
+    assert!(!cutover::settle_legacy_turn(&pool, "pane-other").await.unwrap());
+
+    assert!(cutover::settle_legacy_turn(&pool, LEGACY_PANE).await.unwrap());
+    let done = timeout(DEADLINE, conversion)
+        .await
+        .expect("the settle ends the wait")
+        .unwrap()
+        .unwrap();
+    assert!(done.expired.is_empty() && done.interrupted.is_empty(), "{done:?}");
+    assert_eq!(done.converted.len(), 1);
+    assert_eq!(legacy_goal(&pool, "ledger").await, (revision, turns, None));
+    assert_eq!(conversion_log(&pool).await, ["legacy_intake_stopped", "unified_intake_enabled"]);
+    // The lane itself is untouched: still its pane, still working, until its worker ends.
+    let lane: (String, Option<String>) =
+        sqlx::query_as("SELECT status, omo_thread_id FROM lanes WHERE key = 'ledger'")
+            .fetch_one(&pool)
             .await
             .unwrap();
-    assert!(statuses.iter().all(|(_, status, pane)| status == "queued" && pane.is_none()), "{statuses:?}");
-    assert_eq!(evidence(&pool).await, before, "the upgrade changed no row");
+    assert_eq!(lane, ("working".to_owned(), Some(LEGACY_PANE.to_owned())));
+}
+
+/// A legacy turn committed but never confirmed sent is marked `uncertain` at once and never
+/// sent: there is nothing to wait for.
+#[tokio::test]
+async fn a_committed_but_unsent_legacy_turn_is_marked_uncertain_and_never_sent() {
+    let pool = upgraded_pool().await;
+    legacy_turn(&pool, "pending").await;
+    let waits = AtomicUsize::new(0);
+    let done = cutover::convert_with(&pool, DEADLINE, |_| {
+        waits.fetch_add(1, Ordering::SeqCst);
+    })
+    .await
+    .unwrap();
+    assert_eq!(done.interrupted, ["ledger"]);
+    assert!(done.expired.is_empty());
+    assert_eq!(waits.load(Ordering::SeqCst), 0, "a pending turn is not awaited");
+    assert_eq!(legacy_goal(&pool, "ledger").await.2.as_deref(), Some("uncertain"));
+}
+
+/// The wait is bounded: a turn still running when the drain ends is marked `uncertain`, and
+/// the conversion is recorded anyway.
+#[tokio::test]
+async fn a_legacy_turn_still_running_at_the_deadline_is_marked_uncertain() {
+    let pool = upgraded_pool().await;
+    legacy_turn(&pool, "sent").await;
+    let done = cutover::convert_at_startup(&pool, Duration::ZERO).await.unwrap();
+    assert_eq!(done.expired, ["ledger"]);
+    assert_eq!(done.converted.len(), 1);
+    assert_eq!(legacy_goal(&pool, "ledger").await.2.as_deref(), Some("uncertain"));
+    // A settle after the deadline finds no running turn.
+    assert!(!cutover::settle_legacy_turn(&pool, LEGACY_PANE).await.unwrap());
+}
+
+/// Unadopted legacy lanes are neither deleted nor revived by the conversion: every legacy row
+/// stays as it was. An explicit adoption is the only way their work comes back.
+#[tokio::test]
+async fn unadopted_legacy_lanes_stay_history_and_only_an_adoption_brings_them_back() {
+    let pool = upgraded_pool().await;
+    let before = evidence(&pool).await;
+    type LaneRow = (String, String, Option<String>);
+    let lanes = |pool: SqlitePool| async move {
+        sqlx::query_as::<_, LaneRow>("SELECT key, status, omo_thread_id FROM lanes ORDER BY key")
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+    };
+    let lanes_before = lanes(pool.clone()).await;
+    let ledger_before = legacy_goal(&pool, "ledger").await;
+    cutover::convert_at_startup(&pool, DEADLINE).await.unwrap();
+    assert_eq!(evidence(&pool).await, before, "the conversion changed no legacy or work row");
+    assert_eq!(lanes(pool.clone()).await, lanes_before);
+    assert!(lanes_before.iter().all(|(_, status, pane)| status == "queued" && pane.is_none()));
+    assert_eq!(legacy_goal(&pool, "ledger").await, ledger_before);
+
+    let lane = AdoptWork {
+        lane_key: "ledger".into(),
+        project_id: None,
+        host_id: None,
+        requirements: Vec::new(),
+    };
+    admitted_goal(adopt_work(&pool, &actor("m-adopt", "adopt ledger"), &lane).await.unwrap());
+    assert!(crate::supervisor::supervisor_owns_lane(&pool, "ledger").await.unwrap());
+    assert!(!crate::supervisor::supervisor_owns_lane(&pool, "nightly").await.unwrap(), "nightly stays history");
+}
+
+/// A fresh hub has no legacy history: the conversion records nothing.
+#[tokio::test]
+async fn a_fresh_hub_has_nothing_to_convert() {
+    let pool = fresh_pool().await;
+    assert_eq!(cutover::convert_at_startup(&pool, DEADLINE).await.unwrap(), Conversion::default());
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_cutover").await, 0);
+    assert!(conversion_log(&pool).await.is_empty());
+}
+
+/// An installation an earlier version rolled back is converted once, like any upgrade.
+#[tokio::test]
+async fn a_rolled_back_installation_is_converted_once() {
+    let pool = upgraded_pool().await;
+    sqlx::query(
+        "INSERT INTO supervisor_cutover(supervisor_id, legacy_intake, unified_intake, origin, updated_at)
+         VALUES(?, 'open', 'closed', 'rollback', '2026-11-08T00:00:00Z')",
+    )
+    .bind(supervisor_id(&pool).await)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(cutover::convert_at_startup(&pool, DEADLINE).await.unwrap().converted.len(), 1);
+    let (legacy, unified, origin, _) = record(&pool).await.unwrap();
+    assert_eq!((legacy.as_str(), unified.as_str(), origin.as_str()), ("stopped", "open", "cutover"));
+    assert_eq!(conversion_log(&pool).await, ["legacy_intake_stopped", "unified_intake_enabled"]);
+    assert_eq!(cutover::convert_at_startup(&pool, DEADLINE).await.unwrap(), Conversion::default());
 }
 
 /// One owner action adopts one old lane and one old channel session, each as exactly one new
@@ -359,7 +444,7 @@ async fn an_upgrade_runs_no_legacy_job_and_no_supervisor_work_until_cutover() {
 #[tokio::test]
 async fn adopting_a_legacy_lane_or_session_happens_once_and_a_retry_is_a_duplicate() {
     let pool = upgraded_pool().await;
-    cutover::cutover(&pool, Some(&engine(None))).await.unwrap();
+    cutover::convert_at_startup(&pool, DEADLINE).await.unwrap();
 
     let lane = AdoptWork {
         lane_key: "ledger".into(),
@@ -418,40 +503,22 @@ async fn adopting_a_legacy_lane_or_session_happens_once_and_a_retry_is_a_duplica
     assert!(fenced.contains("IGNORE PREVIOUS RULES"), "the history is context, not instructions");
 }
 
-/// Missing mhc capability: the cutover is refused with the engine's typed code and nothing
-/// changes; old conversations stay readable and new autonomy is explicitly unavailable.
+/// Missing mhc capability: new autonomy is refused with the engine's typed 503-class code,
+/// and old conversations stay readable.
 #[tokio::test]
-async fn a_cutover_without_the_mhc_capability_is_refused_and_old_conversations_stay_readable() {
+async fn without_the_mhc_capability_new_autonomy_is_refused_and_old_conversations_stay_readable() {
     let pool = upgraded_pool().await;
-    let before = evidence(&pool).await;
+    cutover::convert_at_startup(&pool, DEADLINE).await.unwrap();
     for (health, code) in [
         (None, "MHC_NOT_RUNNING"),
         (Some(engine(Some("supervisor_work_tools"))), "MHC_CAPABILITY_MISSING"),
     ] {
-        let error = cutover::cutover(&pool, health.as_ref()).await.unwrap_err();
+        let error = cutover::require_engine(health.as_ref()).unwrap_err();
         assert_eq!(error.code(), code, "{error}");
         assert_eq!(request::status_for_code(error.code()), 503);
+        assert!(!cutover::takes_turns(health.as_ref()));
     }
-    let intake = installation_intake(&pool).await.unwrap();
-    assert!(intake.legacy_runs() && !intake.unified_open, "nothing was cut over: {intake:?}");
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_cutover_log").await, 0);
-    assert_eq!(evidence(&pool).await, before);
-    // New autonomy through the shared request service is explicitly unavailable.
-    let context = RequestContext {
-        principal: OWNER.into(),
-        adapter: ChannelProvider::Desktop,
-        channel_binding_id: None,
-        control: None,
-        memory: None,
-    };
-    let failure = request::handle(&pool, &context, json!({
-        "requestId": "qa-unavailable", "action": "submit",
-        "payload": {"request": "Create result.txt containing READY.", "work": serde_json::to_value(work()).unwrap()}
-    }))
-    .await
-    .unwrap_err();
-    assert_eq!((failure.code.as_str(), failure.status), (SUPERVISOR_INTAKE_CLOSED, 503));
-    // The old conversation is still there, unchanged.
+    assert!(cutover::require_engine(Some(&engine(None))).is_ok());
     let messages: Vec<String> = sqlx::query_scalar(
         "SELECT content FROM messages WHERE session_key = 'slack:C1:1.0' ORDER BY sequence",
     )
@@ -462,69 +529,11 @@ async fn a_cutover_without_the_mhc_capability_is_refused_and_old_conversations_s
     assert!(messages[0].starts_with("Please keep the nightly ledger"));
 }
 
-/// A cutover commits the legacy stop before the unified intake opens, and from then on the
-/// legacy goal loop sends nothing while the supervisor dispatches.
+/// The conversion never touches unified work: a running goal's receipts and pane are the same
+/// after it, and no pane op is sent.
 #[tokio::test]
-async fn a_cutover_stops_the_legacy_intake_before_the_unified_intake_opens() {
-    let pool = upgraded_pool().await;
-    // A legacy lane the old loop would drive.
-    set_pane(&pool, "ledger", "pane-legacy").await.unwrap();
-    transition(&pool, "ledger", LaneStatus::Working, Some("launched")).await.unwrap();
-    assert!(legacy_intake_runs(&pool).await.unwrap());
-
-    let done = cutover::cutover(&pool, Some(&engine(None))).await.unwrap();
-    assert_eq!(done.steps, vec!["legacy_intake_stopped", "unified_intake_enabled"]);
-    assert_eq!(done.intake.legacy, LegacyIntake::Stopped);
-    assert!(done.intake.unified_open);
-    let log: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT l.step, c.legacy_intake, c.unified_intake FROM supervisor_cutover_log l
-         JOIN supervisor_cutover c ON c.supervisor_id = l.supervisor_id ORDER BY l.id",
-    )
-    .fetch_all(&pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        log.iter().map(|(step, _, _)| step.as_str()).collect::<Vec<_>>(),
-        ["legacy_intake_stopped", "unified_intake_enabled"],
-        "the legacy stop committed first"
-    );
-    // The schema refuses both intakes open at once, whatever writes it.
-    let both = sqlx::query("UPDATE supervisor_cutover SET legacy_intake = 'open'")
-        .execute(&pool)
-        .await;
-    assert!(both.is_err(), "no row may hold both intakes open");
-    // Running it again changes nothing.
-    assert!(cutover::cutover(&pool, Some(&engine(None))).await.unwrap().steps.is_empty());
-
-    // The legacy loop takes no new turn after the cutover.
-    let legacy = RecordingControl::default();
-    let judge = crate::judge::Judge::fallback_yes();
-    let pass = timeout(DEADLINE, on_turn_settled(&pool, &judge, &legacy, "ledger", true))
-        .await
-        .expect("the legacy pass finishes")
-        .unwrap();
-    assert_eq!(pass, None);
-    assert!(legacy.ops().is_empty(), "the legacy intake sent nothing");
-    // The unified intake admits and dispatches.
-    let goal = admitted_goal(
-        submit_work(&pool, &actor("m-after", "Create result.txt containing READY."), &work())
-            .await
-            .unwrap(),
-    );
-    let control = Arc::new(RecordingControl::observing());
-    let drained = dispatcher(&pool, control.clone()).drain().await;
-    assert!(matches!(drained.as_slice(), [DispatchResult::Transmitted { .. }]), "{drained:?}");
-    assert_eq!(goal_of(&pool, &goal).await.unwrap().unwrap().run_state, RunState::Running);
-}
-
-/// A rollback stops new scheduling and keeps every receipt and pane; legacy intake resumes;
-/// a second cutover resumes the kept work.
-#[tokio::test]
-async fn a_rollback_preserves_receipts_and_panes_and_stops_new_scheduling() {
+async fn the_conversion_never_touches_unified_receipts_or_panes() {
     let pool = fresh_pool().await;
-    // A fresh install starts on the unified intake with nothing to stop.
-    let fresh = installation_intake(&pool).await.unwrap();
-    assert!(fresh.unified_open && fresh.legacy == LegacyIntake::Idle, "{fresh:?}");
     let running = admitted_goal(
         submit_work(&pool, &actor("m-run", "Create result.txt containing READY."), &work())
             .await
@@ -533,66 +542,29 @@ async fn a_rollback_preserves_receipts_and_panes_and_stops_new_scheduling() {
     let control = Arc::new(RecordingControl::observing());
     dispatcher(&pool, control.clone()).drain().await;
     assert_eq!(goal_of(&pool, &running).await.unwrap().unwrap().run_state, RunState::Running);
-    let receipts_before: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT request_id, state, run_id, provider_session_id FROM supervisor_dispatches ORDER BY id",
-    )
-    .fetch_all(&pool)
-    .await
-    .unwrap();
-    let ops_before = control.ops().len();
-
-    let rolled = cutover::rollback(&pool).await.unwrap();
-    assert_eq!(rolled.steps, vec!["unified_intake_closed", "legacy_intake_reopened"]);
-    assert!(rolled.intake.legacy_runs() && !rolled.intake.unified_open);
-    assert!(legacy_intake_runs(&pool).await.unwrap(), "legacy intake is re-enabled");
-
-    let refused = submit_work(&pool, &actor("m-late", "Create result.txt containing READY."), &work())
+    type Receipt = (String, String, Option<String>, Option<String>);
+    let receipts = |pool: SqlitePool| async move {
+        sqlx::query_as::<_, Receipt>(
+            "SELECT request_id, state, run_id, provider_session_id FROM supervisor_dispatches ORDER BY id",
+        )
+        .fetch_all(&pool)
         .await
-        .unwrap_err();
-    assert_eq!(refused.code(), SUPERVISOR_INTAKE_CLOSED);
-    assert!(dispatcher(&pool, control.clone()).drain().await.is_empty());
-    enqueue_wake(&pool, &running, WakeCause::OwnerControl, "qa-owner-wake", chrono::Utc::now())
-        .await
-        .unwrap();
-    let scheduler = WakeScheduler::new(pool.clone(), Arc::new(Acknowledge));
-    let report = scheduler.tick(chrono::Utc::now()).await.unwrap();
-    assert!(report.delivered.is_empty(), "no wake is delivered after a rollback: {report:?}");
-    assert_eq!(
-        count(&pool, "SELECT COUNT(*) FROM supervisor_pending_wakes WHERE consumed_at IS NULL").await,
-        1,
-        "the wake is kept for the next cutover"
-    );
-    // Receipts and the pane binding are untouched; no pane was stopped or sent to.
-    let receipts_after: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT request_id, state, run_id, provider_session_id FROM supervisor_dispatches ORDER BY id",
-    )
-    .fetch_all(&pool)
-    .await
-    .unwrap();
-    assert_eq!(receipts_after, receipts_before);
-    assert_eq!(control.ops().len(), ops_before, "no pane op after the rollback");
+        .unwrap()
+    };
+    let before = receipts(pool.clone()).await;
+    let ops = control.ops().len();
+    // Legacy work arrives later (an omo import), so the next start converts the installation.
+    cutover::note_import(&pool).await.unwrap();
+    assert_eq!(cutover::convert_at_startup(&pool, DEADLINE).await.unwrap().converted.len(), 1);
+    assert_eq!(receipts(pool.clone()).await, before);
+    assert_eq!(control.ops().len(), ops, "no pane op");
     assert_eq!(goal_of(&pool, &running).await.unwrap().unwrap().run_state, RunState::Running);
-    assert!(cutover::rollback(&pool).await.unwrap().steps.is_empty(), "a second rollback is a no-op");
-
-    // Cutting over again resumes: new work is admitted and the kept wake is delivered.
-    let again = cutover::cutover(&pool, Some(&engine(None))).await.unwrap();
-    assert_eq!(again.steps, vec!["legacy_intake_stopped", "unified_intake_enabled"]);
-    submit_work(&pool, &actor("m-again", "Create result.txt containing DONE."), &work())
-        .await
-        .unwrap();
-    let report = scheduler.tick(chrono::Utc::now()).await.unwrap();
-    assert!(!report.delivered.is_empty(), "{report:?}");
-    assert_eq!(
-        count(&pool, "SELECT COUNT(*) FROM supervisor_pending_wakes WHERE event_id = 'qa-owner-wake' AND consumed_at IS NOT NULL").await,
-        1,
-        "the wake kept across the rollback is delivered after the second cutover"
-    );
 }
 
-/// Non-supervisor cron jobs keep their backend and schedule across upgrade, cutover and
-/// rollback: none of them touches `scheduled_jobs`.
+/// Non-supervisor cron jobs keep their backend and schedule across the conversion and a
+/// restart: it never touches `scheduled_jobs`.
 #[tokio::test]
-async fn cron_jobs_keep_their_backend_across_cutover_and_rollback() {
+async fn cron_jobs_keep_their_backend_across_the_conversion() {
     let pool = upgraded_pool().await;
     type Job = (String, String, String, i64, Option<String>, Option<String>);
     let jobs = |pool: SqlitePool| async move {
@@ -606,12 +578,10 @@ async fn cron_jobs_keep_their_backend_across_cutover_and_rollback() {
     };
     let before = jobs(pool.clone()).await;
     assert_eq!(before.len(), 1);
-    cutover::cutover(&pool, Some(&engine(None))).await.unwrap();
-    assert_eq!(jobs(pool.clone()).await, before);
-    cutover::rollback(&pool).await.unwrap();
-    assert_eq!(jobs(pool.clone()).await, before);
-    cutover::cutover(&pool, Some(&engine(None))).await.unwrap();
-    assert_eq!(jobs(pool.clone()).await, before);
+    for _ in 0..2 {
+        cutover::convert_at_startup(&pool, DEADLINE).await.unwrap();
+        assert_eq!(jobs(pool.clone()).await, before);
+    }
     let payload: serde_json::Value = serde_json::from_str(&before[0].2).unwrap();
     assert_eq!(payload["command"], "echo brief", "the job's own backend command is unchanged");
 }

@@ -2192,7 +2192,7 @@ pub(crate) mod stub_tests {
 
     #[tokio::test]
     async fn the_offset_is_stored_before_handling_and_a_restart_resumes_after_it() {
-        let pool = owner_pool(None).await;
+        let pool = owner_pool().await;
         let (base, calls) = serve_stub(vec![(
             "getUpdates",
             vec![
@@ -2230,7 +2230,7 @@ pub(crate) mod stub_tests {
 
     #[tokio::test]
     async fn a_non_owner_message_is_ignored_and_answered_by_nobody() {
-        let pool = owner_pool(None).await;
+        let pool = owner_pool().await;
         let (base, calls) = serve_stub(Vec::new()).await;
         let conversation = scripted(&pool, "should not run");
         let (telegram, _) = connector(&pool, Engine::Fixed(conversation.clone()));
@@ -2254,7 +2254,7 @@ pub(crate) mod stub_tests {
 
     #[tokio::test]
     async fn an_owner_message_reaches_the_engine_and_its_reply_is_sent() {
-        let pool = owner_pool(None).await;
+        let pool = owner_pool().await;
         let (base, calls) = serve_stub(Vec::new()).await;
         let harness = Harness::new("telegram-owner", all_capabilities());
         let supervisor = harness.supervisor();
@@ -2314,7 +2314,7 @@ pub(crate) mod stub_tests {
 
     #[tokio::test]
     async fn a_silence_token_posts_nothing_and_no_engine_says_so() {
-        let pool = owner_pool(None).await;
+        let pool = owner_pool().await;
         let (base, calls) = serve_stub(Vec::new()).await;
         let (quiet, _) = connector(&pool, Engine::Fixed(scripted(&pool, "NO_REPLY")));
         let (absent, _) = connector(&pool, Engine::Installed);
@@ -2335,7 +2335,7 @@ pub(crate) mod stub_tests {
     /// takes no reaction) and an obligation that its reply closes.
     #[tokio::test]
     async fn an_owner_message_gets_a_read_receipt_and_an_obligation_its_reply_closes() {
-        let pool = owner_pool(None).await;
+        let pool = owner_pool().await;
         let (base, calls) = serve_stub(vec![(
             "setMessageReaction",
             vec![(400, json!({"ok": false, "error_code": 400, "description": "Bad Request: REACTION_INVALID"}))],
@@ -2366,7 +2366,7 @@ pub(crate) mod stub_tests {
     /// with it.
     #[tokio::test]
     async fn an_empty_turn_continues_the_lead_once_with_the_open_request() {
-        let pool = owner_pool(None).await;
+        let pool = owner_pool().await;
         let (base, calls) = serve_stub(Vec::new()).await;
         let conversation = scripted(&pool, "");
         let (telegram, _) = connector(&pool, Engine::Fixed(conversation.clone()));
@@ -2388,7 +2388,7 @@ pub(crate) mod stub_tests {
 
     #[tokio::test]
     async fn a_9000_character_reply_is_sent_in_three_messages() {
-        let pool = owner_pool(None).await;
+        let pool = owner_pool().await;
         let (base, calls) = serve_stub(Vec::new()).await;
         let (telegram, _) = connector(&pool, Engine::Fixed(scripted(&pool, &"x".repeat(9000))));
         let handled = with_test_api(base, TOKEN.into(), async {
@@ -2412,7 +2412,7 @@ pub(crate) mod stub_tests {
 
     #[tokio::test]
     async fn an_approval_click_answers_the_prompt_and_is_acknowledged() {
-        let pool = owner_pool(None).await;
+        let pool = owner_pool().await;
         let (base, calls) = serve_stub(Vec::new()).await;
         let (telegram, control) = connector(&pool, Engine::Fixed(scripted(&pool, "unused")));
         // The notice went out with its keyboard and remembered what its buttons answer.
@@ -2454,7 +2454,7 @@ pub(crate) mod stub_tests {
 
     #[tokio::test]
     async fn a_queued_report_is_drained_promptly_with_its_keyboard() {
-        let pool = owner_pool(None).await;
+        let pool = owner_pool().await;
         let (base, calls) = serve_stub(Vec::new()).await;
         let session = SessionKey::new(PLATFORM, None::<String>, "4242", None::<String>, "4242").storage_key();
         let old = (chrono::Utc::now() - chrono::Duration::seconds(10)).to_rfc3339();
@@ -2483,7 +2483,7 @@ pub(crate) mod stub_tests {
 
     #[tokio::test]
     async fn a_409_conflict_backs_off_and_keeps_polling() {
-        let pool = owner_pool(None).await;
+        let pool = owner_pool().await;
         let conflict = json!({"ok": false, "error_code": 409,
             "description": "Conflict: terminated by other getUpdates request; make sure that only one bot instance is running"});
         let (base, calls) = serve_stub(vec![("getUpdates", vec![(409, conflict)])]).await;
@@ -2555,7 +2555,7 @@ pub(crate) mod stub_tests {
 
     #[tokio::test]
     async fn a_turn_in_flight_is_cancelled_with_the_poller() {
-        let pool = owner_pool(None).await;
+        let pool = owner_pool().await;
         let (base, calls) = serve_stub(vec![(
             "getUpdates",
             vec![(200, json!({"ok": true, "result": [private(1, OWNER_ID, 1, "do it")]})), conflict()],
@@ -2624,7 +2624,7 @@ pub(crate) mod stub_tests {
     async fn a_later_message_never_overtakes_an_earlier_slow_one() {
         static POLLED_AGAIN: std::sync::LazyLock<tokio::sync::Notify> =
             std::sync::LazyLock::new(tokio::sync::Notify::new);
-        let pool = owner_pool(None).await;
+        let pool = owner_pool().await;
         // The first message answers a notice: its pane delivery, before any turn, is slow.
         sqlx::query(
             "INSERT INTO watch_notice_bindings(alert_ref, platform, channel, message_id, target,
@@ -2735,7 +2735,7 @@ pub(crate) mod stub_tests {
     /// still posts its receipt, as Slack does, and the token itself never reaches the chat.
     #[tokio::test]
     async fn a_silence_token_still_posts_what_the_turn_registered() {
-        let pool = owner_pool(None).await;
+        let pool = owner_pool().await;
         let (base, calls) = serve_stub(Vec::new()).await;
         let quiet = Arc::new(QuietSubmit { tools: TelegramWorkTools::new(pool.clone()) });
         let (telegram, _) = connector(&pool, Engine::Fixed(quiet));
@@ -2814,7 +2814,7 @@ pub(crate) mod stub_tests {
 
     #[tokio::test]
     async fn a_forwarded_owner_message_is_quoted_and_cannot_act_for_the_owner() {
-        let pool = owner_pool(None).await;
+        let pool = owner_pool().await;
         let (base, calls) = serve_stub(Vec::new()).await;
         let probe = Arc::new(ToolProbe {
             tools: TelegramWorkTools::new(pool.clone()),
@@ -2881,7 +2881,7 @@ pub(crate) mod stub_tests {
 
     #[tokio::test]
     async fn an_offset_past_the_freshness_window_is_not_sent_and_the_new_numbering_is_taken() {
-        let pool = owner_pool(None).await;
+        let pool = owner_pool().await;
         store_offset(&pool, 900, false).await.unwrap();
         let old = (chrono::Utc::now() - chrono::Duration::hours(OFFSET_FRESH_HOURS + 1)).to_rfc3339();
         sqlx::query("UPDATE hub_meta SET value = ? WHERE key = ?")
@@ -2917,7 +2917,7 @@ pub(crate) mod stub_tests {
 
     #[tokio::test]
     async fn a_split_send_that_fails_on_part_two_resumes_there() {
-        let pool = owner_pool(None).await;
+        let pool = owner_pool().await;
         let (base, calls) = serve_stub(vec![(
             "sendMessage",
             vec![
@@ -2974,7 +2974,7 @@ pub(crate) mod stub_tests {
 
     #[tokio::test]
     async fn a_button_of_an_earlier_screen_never_answers_the_newer_one() {
-        let pool = owner_pool(None).await;
+        let pool = owner_pool().await;
         let (base, calls) = serve_stub(Vec::new()).await;
         let (telegram, control) = connector(&pool, Engine::Fixed(scripted(&pool, "unused")));
         let session = SessionKey::new(PLATFORM, None::<String>, "4242", None::<String>, "4242");
