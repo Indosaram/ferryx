@@ -1705,18 +1705,17 @@ fn start_remote_event_bridge<R: tauri::Runtime>(
             match daemon_client.subscribe_remote_events().await {
                 Ok(mut events) => {
                     let _ = app.emit("desktop_local_projects_resync", ());
-                    let mut delivered = false;
+                    let opened = std::time::Instant::now();
                     while let Some(event) = events.recv().await {
-                        // Only a subscription that carried an event resets the backoff, so a
-                        // daemon that accepts and closes at once cannot spin this loop.
-                        if !delivered {
-                            delivered = true;
-                            retry = INITIAL_RETRY;
-                        }
                         crate::ipc::debug::record_webview_emit(&event.event, &event.payload);
                         if let Err(error) = app.emit(event.event.as_str(), event.payload) {
                             tracing::debug!("Failed to relay remote event: {error}");
                         }
+                    }
+                    // Only a subscription that stayed up resets the backoff: the daemon sends an
+                    // event right after accepting, so one that accepts and closes must not spin.
+                    if opened.elapsed() >= MAX_RETRY {
+                        retry = INITIAL_RETRY;
                     }
                 }
                 Err(error) => {

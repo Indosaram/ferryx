@@ -244,27 +244,26 @@ export function useMailClient(onError?: (message: string) => void) {
       setLoading(true);
       setError(null);
 
-      const results: AccountFolders[] = [];
-
-      for (const account of accounts) {
+      // Accounts sync independently, so they run together; results keep the account order.
+      const results: AccountFolders[] = await Promise.all(accounts.map(async (account): Promise<AccountFolders> => {
         try {
           await api.syncFolders(account.id);
           const listResult = await api.listFolders(account.id);
           const folders = Array.isArray(listResult) ? listResult : [];
-          results.push({ account, folders });
+          return { account, folders };
         } catch (err) {
           reportError(i18next.t("app.errors.syncFoldersFor", { email: account.email }), err);
 
           try {
             const listResult = await api.listFolders(account.id);
             const folders = Array.isArray(listResult) ? listResult : [];
-            results.push({ account, folders });
+            return { account, folders };
           } catch (listErr) {
             reportError(i18next.t("app.errors.loadFoldersFor", { email: account.email }), listErr);
-            results.push({ account, folders: [] });
+            return { account, folders: [] };
           }
         }
-      }
+      }));
 
       setAccountFolders(results);
 
