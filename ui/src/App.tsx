@@ -7016,11 +7016,13 @@ function WorkspaceApp({
     isMac: isMacShortcutPlatform(),
     isDesktop: isNativeRuntime,
     hasActiveTab: Boolean(state.layout.activeTabId),
-    hasMultipleTabs: state.layout.tabs.length > 1,
+    // In Browser mode tab.next/previous step the Maho tabs (a single tab is a no-op there), so the
+    // worktree layout's tab count must not disable them.
+    hasMultipleTabs: activityMode === "browser" || state.layout.tabs.length > 1,
     hasActiveWorktree: Boolean(activeWorktree),
     canSplitActiveLeaf: Boolean(activeWorktree) && state.layout.tabs.length > 0,
     hasRemoteConnection: Boolean(activeRemoteHost),
-  }), [activeRemoteHost, activeWorktree, isNativeRuntime, state.layout.activeTabId, state.layout.tabs.length]);
+  }), [activeRemoteHost, activeWorktree, activityMode, isNativeRuntime, state.layout.activeTabId, state.layout.tabs.length]);
   useShortcuts(shortcutHandlers, {
     overrides: shortcutOverrides,
     preset: shortcutPreset,
