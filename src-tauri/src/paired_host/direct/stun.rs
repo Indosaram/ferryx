@@ -107,6 +107,16 @@ pub fn parse_binding_response(
     Err(StunError::AddressNotFound)
 }
 
+fn is_transient_recv_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+    )
+}
+
 pub async fn discover_public_endpoint(
     socket: &UdpSocket,
     stun_servers: &[SocketAddr],
@@ -163,6 +173,10 @@ pub async fn discover_public_endpoint(
                 }
             }
             Ok(Err(e)) => {
+                if is_transient_recv_error(&e) {
+                    tracing::debug!("Transient error receiving from socket during STUN: {e}");
+                    continue;
+                }
                 tracing::debug!("Error receiving from socket during STUN: {e}");
                 break;
             }
@@ -228,5 +242,68 @@ mod tests {
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let result = discover_public_endpoint(&client, &["[::1]:3478".parse().unwrap()]).await;
         assert!(matches!(result, Err(StunError::NoServersResponded)));
+    }
+
+    #[test]
+    fn transient_recv_error_classification_allows_peer_errors_and_stops_on_fatal() {
+        for kind in [
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::ConnectionRefused,
+            std::io::ErrorKind::Interrupted,
+            std::io::ErrorKind::WouldBlock,
+        ] {
+            assert!(
+                is_transient_recv_error(&std::io::Error::from(kind)),
+                "{kind:?} must be treated as transient during parallel STUN discovery"
+            );
+        }
+        for kind in [
+            std::io::ErrorKind::InvalidInput,
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::BrokenPipe,
+        ] {
+            assert!(
+                !is_transient_recv_error(&std::io::Error::from(kind)),
+                "{kind:?} must remain fatal during STUN discovery"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_continues_past_closed_port_peer_to_healthy_responder() {
+        let closed_addr = {
+            let dead = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            dead.local_addr().unwrap()
+        };
+        let responder = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let servers = [closed_addr, responder.local_addr().unwrap()];
+        let mapped = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 42), 45678);
+
+        let respond = async {
+            let mut request = [0u8; 512];
+            let (len, from) = responder.recv_from(&mut request).await.unwrap();
+            assert_eq!(len, 20);
+            let mut response = [0u8; 32];
+            response[..20].copy_from_slice(&request[..20]);
+            response[..2].copy_from_slice(&STUN_BINDING_RESPONSE.to_be_bytes());
+            response[2..4].copy_from_slice(&12u16.to_be_bytes());
+            response[20..22].copy_from_slice(&STUN_ATTR_XOR_MAPPED_ADDRESS.to_be_bytes());
+            response[22..24].copy_from_slice(&8u16.to_be_bytes());
+            response[25] = 1;
+            response[26..28]
+                .copy_from_slice(&(mapped.port() ^ STUN_MAGIC_COOKIE_UPPER_16).to_be_bytes());
+            response[28..32]
+                .copy_from_slice(&(u32::from(*mapped.ip()) ^ STUN_MAGIC_COOKIE).to_be_bytes());
+            responder.send_to(&response, from).await.unwrap();
+        };
+
+        let (result, ()) = tokio::time::timeout(Duration::from_millis(500), async {
+            tokio::join!(discover_public_endpoint(&client, &servers), respond)
+        })
+        .await
+        .expect("a healthy STUN responder must not stall behind a closed-port peer");
+
+        assert_eq!(result.unwrap(), mapped);
     }
 }

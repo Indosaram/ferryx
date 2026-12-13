@@ -16,10 +16,48 @@ use tauri::{AppHandle, Manager, Runtime};
 /// command's change. The store is a single process-wide file, so one global
 /// lock is the whole fix.
 static SSH_STORE_LOCK: Mutex<()> = Mutex::new(());
-// Credential mutations and probes must not race a replacement password in the
-// other process. This lock spans the GUI/daemon transaction, not network I/O on
-// the credential store's synchronous mutex.
-static SSH_CREDENTIAL_TRANSACTION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+// Credential mutations and probes must not race a replacement password for the
+// same host in the other process. Keying per canonical host endpoint ensures a
+// slow probe on Host A never blocks testing or editing credentials on Host B,
+// while expired `Weak` entries are pruned so the map cannot grow unbounded.
+#[cfg(any(feature = "desktop", test))]
+static SSH_CREDENTIAL_TRANSACTIONS: std::sync::OnceLock<
+    Mutex<std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(any(feature = "desktop", test))]
+fn ssh_credential_transaction_key(host: &SshHost) -> String {
+    let jump = host
+        .jump_host
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .split(',')
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{}|{}", host.key(), jump)
+}
+
+#[cfg(any(feature = "desktop", test))]
+fn ssh_credential_transaction_lock(host: &SshHost) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    let key = ssh_credential_transaction_key(host);
+    let map =
+        SSH_CREDENTIAL_TRANSACTIONS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = guard.get(&key).and_then(std::sync::Weak::upgrade) {
+        return existing;
+    }
+    let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+    guard.insert(key, std::sync::Arc::downgrade(&lock));
+    lock
+}
+
+#[cfg(any(feature = "desktop", test))]
+async fn lock_ssh_credential_transaction(host: &SshHost) -> tokio::sync::OwnedMutexGuard<()> {
+    ssh_credential_transaction_lock(host).lock_owned().await
+}
 static SSH_TAILSCALE_SYNC: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Acquires the store lock, recovering from a poisoned mutex.
@@ -840,7 +878,7 @@ pub async fn cmd_ssh_test_connection<R: Runtime>(
     candidate_password: Option<crate::ssh::password::Password>,
 ) -> Result<SshTargetSummary, IpcError> {
     let path = get_ssh_store_path(&app)?;
-    let _transaction = SSH_CREDENTIAL_TRANSACTION.lock().await;
+    let _transaction = lock_ssh_credential_transaction(&host).await;
     if let Some(password) = candidate_password {
         let candidate = crate::ssh::password::push_candidate(&host, password)?;
         let mut summary = ssh_test_connection_summary(host.clone()).await;
@@ -882,7 +920,7 @@ pub async fn cmd_ssh_set_password(
     host: SshHost,
     password: crate::ssh::password::Password,
 ) -> Result<(), IpcError> {
-    let _transaction = SSH_CREDENTIAL_TRANSACTION.lock().await;
+    let _transaction = lock_ssh_credential_transaction(&host).await;
     let credential_host = host.clone();
     let credential = password.clone();
     run_blocking(move || crate::ssh::password::set(&credential_host, credential)).await?;
@@ -915,7 +953,7 @@ pub async fn cmd_ssh_clear_password(
     daemon_client: tauri::State<'_, std::sync::Arc<crate::daemon::client::DaemonClient>>,
     host: SshHost,
 ) -> Result<(), IpcError> {
-    let _transaction = SSH_CREDENTIAL_TRANSACTION.lock().await;
+    let _transaction = lock_ssh_credential_transaction(&host).await;
     clear_password_in_daemon(&daemon_client, host).await
 }
 
@@ -2372,5 +2410,73 @@ Host dev-box
             TEST_KEY,
         );
         assert_eq!(detail(&download, "stage").and_then(|v| v.as_str()), Some("download"));
+    }
+}
+
+#[cfg(test)]
+mod credential_transaction_lock_tests {
+    use super::*;
+
+    fn test_host(id: &str, hostname: &str, jump_host: Option<&str>) -> SshHost {
+        SshHost {
+            os: None,
+            id: id.into(),
+            label: hostname.into(),
+            hostname: hostname.into(),
+            username: Some("alice".into()),
+            port: Some(22),
+            identity_file: None,
+            jump_host: jump_host.map(str::to_string),
+            source: crate::ssh::SshHostSource::Manual,
+            auth_method: crate::ssh::SshAuthMethod::Password,
+            disabled: None,
+            shell: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn distinct_hosts_acquire_credential_locks_concurrently() {
+        let host_a = test_host("id-a", "cred-lock-a.example", None);
+        let host_b = test_host("id-b", "cred-lock-b.example", None);
+
+        let guard_a = lock_ssh_credential_transaction(&host_a).await;
+        let lock_b = ssh_credential_transaction_lock(&host_b);
+        let guard_b = lock_b
+            .try_lock_owned()
+            .expect("holding Host A's credential lock must not block Host B");
+
+        drop(guard_b);
+        drop(guard_a);
+    }
+
+    #[tokio::test]
+    async fn canonical_same_host_serializes_and_prunes_expired_entries() {
+        let host_a = test_host("id-1", "cred-lock-same.example", Some("bastion1, bastion2"));
+        let host_a_variant = test_host("id-2", "cred-lock-same.example", Some("bastion1,bastion2"));
+        assert_eq!(
+            ssh_credential_transaction_key(&host_a),
+            ssh_credential_transaction_key(&host_a_variant),
+        );
+
+        let guard = lock_ssh_credential_transaction(&host_a).await;
+        let same_lock = ssh_credential_transaction_lock(&host_a_variant);
+        assert!(
+            same_lock.try_lock().is_err(),
+            "same canonical endpoint must share one serialized transaction lock"
+        );
+        drop(same_lock);
+        drop(guard);
+
+        // Trigger pruning via an unrelated lookup and confirm the dropped entry was evicted.
+        let other = test_host("id-other", "cred-lock-prune-trigger.example", None);
+        let _other_guard = lock_ssh_credential_transaction(&other).await;
+        let map = SSH_CREDENTIAL_TRANSACTIONS
+            .get()
+            .expect("transaction map initialized");
+        let entries = map.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            !entries.contains_key(&ssh_credential_transaction_key(&host_a)),
+            "expired Weak lock entry must be pruned to prevent unbounded map growth"
+        );
     }
 }

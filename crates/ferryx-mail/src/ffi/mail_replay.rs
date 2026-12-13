@@ -19,6 +19,8 @@
 //! reported through the backend event callback as
 //! `emit_event("mutationFailed", account_id, <op>, {"emailIds":[..],"error":".."})`
 //! (contract C1).
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
 use crate::account::{connect_imap_with_retry_pooled, resolve_account_auth_pooled, safe_logout};
 use crate::error::{MailFfiError, Result};
 use ferryx_mail_core::db::SqlitePool;
@@ -27,6 +29,8 @@ use ferryx_mail_core::services::offline_queue::{self, MutationFailure, PendingMu
 
 /// How many intents one flush delivers per account.
 const FLUSH_BATCH: usize = 50;
+/// UID STORE chunk size for batched flag delivery.
+const BULK_UID_CHUNK: usize = 500;
 
 /// The result of one delivery attempt.
 #[derive(Debug)]
@@ -54,18 +58,33 @@ fn lease(pool: &SqlitePool) -> Result<ferryx_mail_core::db::DbConnection<'_>> {
 
 /// Delivers one intent and acknowledges it, settling a failure in the queue.
 /// `Err` is reserved for the store itself failing.
-pub(super) fn deliver(pool: &SqlitePool, key: &[u8; 32], mutation: &PendingMutation) -> Result<Outcome> {
-    match attempt(pool, key, mutation) {
-        Ok(adopted) => {
-            let conn = lease(pool)?;
-            if let Some((target, message_id, uid)) = adopted {
-                adopt_resolved_uid(&conn, &mutation.account_id, &target, &message_id, uid)?;
-            }
-            offline_queue::remove_mutation(&conn, &mutation.id)?;
-            Ok(Outcome::Delivered)
-        }
-        Err(Failure::Unreachable(error)) => Ok(Outcome::Unreachable(error)),
-        Err(Failure::Counted(error)) => {
+pub(super) fn deliver(
+    pool: &SqlitePool,
+    key: &[u8; 32],
+    mutation: &PendingMutation,
+) -> Result<Outcome> {
+    let mut outcomes = deliver_batch(pool, key, std::slice::from_ref(mutation))?;
+    outcomes
+        .pop()
+        .ok_or_else(|| MailFfiError::Internal("batch delivery produced no outcome".into()))
+}
+
+fn bulk_set_flag_for(mutation_type: &str) -> Option<&'static str> {
+    match mutation_type {
+        "mark_read" => Some("\\Seen"),
+        "star" => Some("\\Flagged"),
+        _ => None,
+    }
+}
+
+fn settle_failure(
+    pool: &SqlitePool,
+    mutation: &PendingMutation,
+    failure: Failure,
+) -> Result<Outcome> {
+    match failure {
+        Failure::Unreachable(error) => Ok(Outcome::Unreachable(error)),
+        Failure::Counted(error) => {
             let message = error.to_string();
             let settled = {
                 let conn = lease(pool)?;
@@ -79,7 +98,7 @@ pub(super) fn deliver(pool: &SqlitePool, key: &[u8; 32], mutation: &PendingMutat
                 }
             }
         }
-        Err(Failure::Permanent(message)) => {
+        Failure::Permanent(message) => {
             {
                 let conn = lease(pool)?;
                 offline_queue::record_mutation_failure(&conn, &mutation.id, &message, true)?;
@@ -87,19 +106,10 @@ pub(super) fn deliver(pool: &SqlitePool, key: &[u8; 32], mutation: &PendingMutat
             discard(pool, mutation, &message, false)?;
             Ok(Outcome::Discarded(message))
         }
-        Err(Failure::EpochChanged(message)) => {
+        Failure::EpochChanged(message) => {
             discard(pool, mutation, &message, true)?;
             Ok(Outcome::Discarded(message))
         }
-    }
-}
-
-/// [`deliver`] for callers that only need success or the reason it did not
-/// happen. A discarded intent is reported by event, not as an error.
-pub(super) fn deliver_and_ack(pool: &SqlitePool, key: &[u8; 32], mutation: &PendingMutation) -> Result<()> {
-    match deliver(pool, key, mutation)? {
-        Outcome::Delivered | Outcome::Discarded(_) => Ok(()),
-        Outcome::Unreachable(error) | Outcome::Retained(error) => Err(error),
     }
 }
 
@@ -111,94 +121,426 @@ fn payload(mutation: &PendingMutation) -> serde_json::Value {
         .unwrap_or_else(|| serde_json::json!({}))
 }
 
-/// Runs the intent against the server. On success returns the UID a moved
-/// message now has in its target mailbox, when the server reported one.
-fn attempt(
+struct PreparedMutation<'a> {
+    index: usize,
+    mutation: &'a PendingMutation,
+    folder: String,
+    epoch: u32,
+    stored_uid: Option<u32>,
+    message_id: Option<String>,
+}
+
+type AdoptedUid = (String, String, u32);
+
+/// Delivers a batch of intents grouped by account and folder: opens ONE IMAP
+/// session per account, validates UIDVALIDITY once per `(folder, epoch)`,
+/// coalesces contiguous bulk-capable flag mutations (`mark_read`, `star`) into
+/// chunked UID STORE commands, batches post-move UID adoption by target folder,
+/// logs out once, and settles acknowledgements in one SQLite transaction per
+/// account. Returns one [`Outcome`] per input mutation in input order.
+pub(super) fn deliver_batch(
     pool: &SqlitePool,
     key: &[u8; 32],
-    mutation: &PendingMutation,
-) -> std::result::Result<Option<(String, String, u32)>, Failure> {
-    let payload = payload(mutation);
-    let message_id = payload.get("message_id").and_then(|v| v.as_str()).map(str::to_string);
-    let Some(epoch) = payload.get("uid_validity").and_then(|v| v.as_u64())
-        .and_then(|v| u32::try_from(v).ok()).filter(|v| *v != 0)
-    else {
-        return Err(Failure::Permanent("mail mutation has no valid UIDVALIDITY".into()));
-    };
-    let stored_uid = mutation.email_uid.and_then(|v| u32::try_from(v).ok()).filter(|v| *v != 0);
-    let Some(folder) = mutation.folder_path.clone() else {
-        return Err(Failure::Permanent("mail mutation has no mailbox".into()));
-    };
-    // Validate addressability before opening a connection so a mutation that can
-    // never name its server copy fails fast instead of holding an IMAP session.
-    if stored_uid.is_none() && message_id.is_none() {
-        return Err(Failure::Permanent("mail mutation has no valid UID".into()));
-    }
-    let local_epoch: Option<i64> = {
-        let conn = lease(pool).map_err(Failure::Unreachable)?;
-        conn.query_row(
-            "SELECT uid_validity FROM folders WHERE account_id = ?1 AND path = ?2",
-            rusqlite::params![mutation.account_id, folder],
-            |row| row.get(0),
-        )
-        .map(Some)
-        .or_else(|err| match err {
-            rusqlite::Error::QueryReturnedNoRows => Ok(None),
-            other => Err(other),
-        })
-        .map_err(|e| Failure::Unreachable(e.into()))?
-    };
-    match local_epoch {
-        None => return Err(Failure::Permanent(format!("mailbox {folder} no longer exists"))),
-        // Sync already saw the mailbox reset: the queued UID names another message.
-        Some(local) if local != 0 && local != i64::from(epoch) => {
-            return Err(Failure::EpochChanged(format!("mailbox {folder} was reset (UIDVALIDITY changed)")));
-        }
-        Some(_) => {}
+    mutations: &[PendingMutation],
+) -> Result<Vec<Outcome>> {
+    if mutations.is_empty() {
+        return Ok(Vec::new());
     }
 
-    let mut resolved = resolve_account_auth_pooled(pool, key, &mutation.account_id)
-        .map_err(Failure::Unreachable)?;
-    let mut client = connect_imap_with_retry_pooled(pool, key, &mut resolved)
-        .map_err(Failure::Unreachable)?;
-    let outcome = (|| -> std::result::Result<Option<(String, String, u32)>, Failure> {
-        client.validate_uid_validity(&folder, epoch).map_err(|error| match error {
-            AppError::Validation(message) => Failure::EpochChanged(message),
-            other => Failure::Counted(other.into()),
-        })?;
-        let uid = match stored_uid {
-            Some(uid) => uid,
-            None => {
-                let message_id = message_id.as_deref().unwrap_or_default();
-                client.find_uid_by_message_id(&folder, message_id).map_err(classify)?
-                    .ok_or_else(|| Failure::Counted(MailFfiError::Internal("mail mutation UID is not resolvable yet".into())))?
+    let mut outcomes: Vec<Option<Outcome>> = (0..mutations.len()).map(|_| None).collect();
+    let mut by_account: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (idx, mutation) in mutations.iter().enumerate() {
+        by_account
+            .entry(mutation.account_id.as_str())
+            .or_default()
+            .push(idx);
+    }
+
+    for (account_id, account_indices) in by_account {
+        // 1. Fast-fail local validation before acquiring any IMAP session.
+        let mut candidates: Vec<PreparedMutation<'_>> = Vec::with_capacity(account_indices.len());
+        for idx in account_indices {
+            let mutation = &mutations[idx];
+            let payload = payload(mutation);
+            let message_id = payload
+                .get("message_id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let Some(epoch) = payload
+                .get("uid_validity")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|v| *v != 0)
+            else {
+                outcomes[idx] = Some(settle_failure(
+                    pool,
+                    mutation,
+                    Failure::Permanent("mail mutation has no valid UIDVALIDITY".into()),
+                )?);
+                continue;
+            };
+            let stored_uid = mutation
+                .email_uid
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|v| *v != 0);
+            let Some(folder) = mutation.folder_path.clone() else {
+                outcomes[idx] = Some(settle_failure(
+                    pool,
+                    mutation,
+                    Failure::Permanent("mail mutation has no mailbox".into()),
+                )?);
+                continue;
+            };
+            if stored_uid.is_none() && message_id.is_none() {
+                outcomes[idx] = Some(settle_failure(
+                    pool,
+                    mutation,
+                    Failure::Permanent("mail mutation has no valid UID".into()),
+                )?);
+                continue;
+            }
+            candidates.push(PreparedMutation {
+                index: idx,
+                mutation,
+                folder,
+                epoch,
+                stored_uid,
+                message_id,
+            });
+        }
+        if candidates.is_empty() {
+            continue;
+        }
+
+        // 2. Check local mailbox epochs in one short SQLite lease.
+        let unique_folders: BTreeSet<&str> =
+            candidates.iter().map(|c| c.folder.as_str()).collect();
+        let local_epochs_result: std::result::Result<HashMap<String, Option<i64>>, MailFfiError> =
+            (|| {
+                let conn = lease(pool)?;
+                let mut map = HashMap::with_capacity(unique_folders.len());
+                for folder in unique_folders {
+                    let epoch: Option<i64> = conn
+                        .query_row(
+                            "SELECT uid_validity FROM folders WHERE account_id = ?1 AND path = ?2",
+                            rusqlite::params![account_id, folder],
+                            |row| row.get(0),
+                        )
+                        .map(Some)
+                        .or_else(|err| match err {
+                            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                            other => Err(other),
+                        })?;
+                    map.insert(folder.to_string(), epoch);
+                }
+                Ok(map)
+            })();
+        let local_epochs = match local_epochs_result {
+            Ok(map) => map,
+            Err(error) => {
+                let message = error.to_string();
+                let mut first = Some(error);
+                for c in candidates {
+                    let err = first
+                        .take()
+                        .unwrap_or_else(|| MailFfiError::Internal(message.clone()));
+                    outcomes[c.index] = Some(Outcome::Unreachable(err));
+                }
+                continue;
             }
         };
-        let mut adopted = None;
-        match mutation.mutation_type.as_str() {
-            "mark_read" => client.set_flags(&folder, uid, "\\Seen").map_err(classify)?,
-            "mark_unread" => client.remove_flags(&folder, uid, "\\Seen").map_err(classify)?,
-            "star" => client.set_flags(&folder, uid, "\\Flagged").map_err(classify)?,
-            "unstar" => client.remove_flags(&folder, uid, "\\Flagged").map_err(classify)?,
-            "delete" => client.delete_email(&folder, uid).map_err(classify)?,
-            "move" => {
-                let target = mutation.target_folder.clone()
-                    .ok_or_else(|| Failure::Permanent("move has no target mailbox".into()))?;
-                client.move_email(&folder, uid, &target).map_err(classify)?;
-                if let Some(message_id) = message_id.as_deref() {
-                    // The move already happened; failing to learn the new UID
-                    // only delays adoption until the next sync.
-                    if let Ok(Some(moved)) = client.find_uid_by_message_id(&target, message_id) {
-                        adopted = Some((target, message_id.to_string(), moved));
+
+        let mut by_folder: BTreeMap<String, Vec<PreparedMutation<'_>>> = BTreeMap::new();
+        for c in candidates {
+            match local_epochs.get(&c.folder).copied().flatten() {
+                None => {
+                    outcomes[c.index] = Some(settle_failure(
+                        pool,
+                        c.mutation,
+                        Failure::Permanent(format!("mailbox {} no longer exists", c.folder)),
+                    )?);
+                }
+                // Sync already saw the mailbox reset: the queued UID names another message.
+                Some(local) if local != 0 && local != i64::from(c.epoch) => {
+                    outcomes[c.index] = Some(settle_failure(
+                        pool,
+                        c.mutation,
+                        Failure::EpochChanged(format!(
+                            "mailbox {} was reset (UIDVALIDITY changed)",
+                            c.folder
+                        )),
+                    )?);
+                }
+                Some(_) => {
+                    by_folder.entry(c.folder.clone()).or_default().push(c);
+                }
+            }
+        }
+        if by_folder.is_empty() {
+            continue;
+        }
+
+        // 3. Resolve credentials and open ONE IMAP connection for this account.
+        let mut resolved = match resolve_account_auth_pooled(pool, key, account_id) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                let message = error.to_string();
+                let mut first = Some(error);
+                for items in by_folder.into_values() {
+                    for item in items {
+                        let err = first
+                            .take()
+                            .unwrap_or_else(|| MailFfiError::Internal(message.clone()));
+                        outcomes[item.index] = Some(Outcome::Unreachable(err));
+                    }
+                }
+                continue;
+            }
+        };
+        let mut client = match connect_imap_with_retry_pooled(pool, key, &mut resolved) {
+            Ok(client) => client,
+            Err(error) => {
+                let message = error.to_string();
+                let mut first = Some(error);
+                for items in by_folder.into_values() {
+                    for item in items {
+                        let err = first
+                            .take()
+                            .unwrap_or_else(|| MailFfiError::Internal(message.clone()));
+                        outcomes[item.index] = Some(Outcome::Unreachable(err));
+                    }
+                }
+                continue;
+            }
+        };
+
+        // 4. Execute each folder's mutations over the single authenticated session.
+        let mut exec_results: Vec<(usize, std::result::Result<Option<AdoptedUid>, Failure>)> =
+            Vec::new();
+        for (folder, items) in by_folder {
+            enum EpochCheck {
+                Ok,
+                EpochChanged(String),
+                Counted(String),
+            }
+            let mut epoch_checks: HashMap<u32, EpochCheck> = HashMap::new();
+            let mut pending_move_adoptions: Vec<(usize, String, String)> = Vec::new();
+            let mut pos = 0;
+
+            while pos < items.len() {
+                let item = &items[pos];
+                match epoch_checks.get(&item.epoch) {
+                    Some(EpochCheck::Ok) => {}
+                    Some(EpochCheck::EpochChanged(msg)) => {
+                        exec_results.push((item.index, Err(Failure::EpochChanged(msg.clone()))));
+                        pos += 1;
+                        continue;
+                    }
+                    Some(EpochCheck::Counted(msg)) => {
+                        exec_results.push((
+                            item.index,
+                            Err(Failure::Counted(MailFfiError::Internal(msg.clone()))),
+                        ));
+                        pos += 1;
+                        continue;
+                    }
+                    None => match client.validate_uid_validity(&folder, item.epoch) {
+                        Ok(()) => {
+                            epoch_checks.insert(item.epoch, EpochCheck::Ok);
+                        }
+                        Err(AppError::Validation(msg)) => {
+                            epoch_checks
+                                .insert(item.epoch, EpochCheck::EpochChanged(msg.clone()));
+                            exec_results.push((item.index, Err(Failure::EpochChanged(msg))));
+                            pos += 1;
+                            continue;
+                        }
+                        Err(other) => {
+                            let msg = other.to_string();
+                            epoch_checks.insert(item.epoch, EpochCheck::Counted(msg));
+                            exec_results.push((item.index, Err(Failure::Counted(other.into()))));
+                            pos += 1;
+                            continue;
+                        }
+                    },
+                }
+
+                // Coalesce contiguous runs of bulk-capable flag mutations with known UIDs.
+                if item.stored_uid.is_some() {
+                    if let Some(flag) = bulk_set_flag_for(&item.mutation.mutation_type) {
+                        let mut end = pos + 1;
+                        while end < items.len()
+                            && end - pos < BULK_UID_CHUNK
+                            && items[end].epoch == item.epoch
+                            && items[end].stored_uid.is_some()
+                            && items[end].mutation.mutation_type == item.mutation.mutation_type
+                        {
+                            end += 1;
+                        }
+                        if end - pos > 1 {
+                            let uid_set = items[pos..end]
+                                .iter()
+                                .filter_map(|it| it.stored_uid)
+                                .map(|uid| uid.to_string())
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            match client.set_flags_bulk(&folder, &uid_set, flag) {
+                                Ok(()) => {
+                                    for it in &items[pos..end] {
+                                        exec_results.push((it.index, Ok(None)));
+                                    }
+                                }
+                                Err(AppError::Validation(msg)) => {
+                                    for it in &items[pos..end] {
+                                        exec_results
+                                            .push((it.index, Err(Failure::Permanent(msg.clone()))));
+                                    }
+                                }
+                                Err(other) => {
+                                    let msg = other.to_string();
+                                    let mut first = Some(other);
+                                    for it in &items[pos..end] {
+                                        let err = first
+                                            .take()
+                                            .map(MailFfiError::from)
+                                            .unwrap_or_else(|| MailFfiError::Internal(msg.clone()));
+                                        exec_results
+                                            .push((it.index, Err(Failure::Counted(err))));
+                                    }
+                                }
+                            }
+                            pos = end;
+                            continue;
+                        }
+                    }
+                }
+
+                let uid = match item.stored_uid {
+                    Some(uid) => uid,
+                    None => {
+                        let message_id = item.message_id.as_deref().unwrap_or_default();
+                        match client.find_uid_by_message_id(&folder, message_id) {
+                            Ok(Some(uid)) => uid,
+                            Ok(None) => {
+                                exec_results.push((
+                                    item.index,
+                                    Err(Failure::Counted(MailFfiError::Internal(
+                                        "mail mutation UID is not resolvable yet".into(),
+                                    ))),
+                                ));
+                                pos += 1;
+                                continue;
+                            }
+                            Err(err) => {
+                                exec_results.push((item.index, Err(classify(err))));
+                                pos += 1;
+                                continue;
+                            }
+                        }
+                    }
+                };
+
+                let step_result = match item.mutation.mutation_type.as_str() {
+                    "mark_read" => client
+                        .set_flags(&folder, uid, "\\Seen")
+                        .map(|()| None)
+                        .map_err(classify),
+                    "mark_unread" => client
+                        .remove_flags(&folder, uid, "\\Seen")
+                        .map(|()| None)
+                        .map_err(classify),
+                    "star" => client
+                        .set_flags(&folder, uid, "\\Flagged")
+                        .map(|()| None)
+                        .map_err(classify),
+                    "unstar" => client
+                        .remove_flags(&folder, uid, "\\Flagged")
+                        .map(|()| None)
+                        .map_err(classify),
+                    "delete" => client
+                        .delete_email(&folder, uid)
+                        .map(|()| None)
+                        .map_err(classify),
+                    "move" => match item.mutation.target_folder.clone() {
+                        Some(target) => {
+                            match client.move_email(&folder, uid, &target).map_err(classify) {
+                                Ok(()) => {
+                                    if let Some(message_id) = item.message_id.clone() {
+                                        let slot = exec_results.len();
+                                        pending_move_adoptions.push((slot, target, message_id));
+                                    }
+                                    Ok(None)
+                                }
+                                Err(failure) => Err(failure),
+                            }
+                        }
+                        None => Err(Failure::Permanent("move has no target mailbox".into())),
+                    },
+                    _ => Err(Failure::Permanent("unsupported mail mutation".into())),
+                };
+                exec_results.push((item.index, step_result));
+                pos += 1;
+            }
+
+            // Adopt moved UIDs grouped by target mailbox so each target is selected once
+            // instead of ping-ponging SELECT source <-> SELECT target per moved message.
+            if !pending_move_adoptions.is_empty() {
+                let mut by_target: BTreeMap<String, Vec<(usize, String)>> = BTreeMap::new();
+                for (slot, target, message_id) in pending_move_adoptions {
+                    by_target.entry(target).or_default().push((slot, message_id));
+                }
+                for (target, lookups) in by_target {
+                    for (slot, message_id) in lookups {
+                        // The move already happened; failing to learn the new UID
+                        // only delays adoption until the next sync.
+                        if let Ok(Some(moved)) = client.find_uid_by_message_id(&target, &message_id)
+                        {
+                            if let Ok(adopted) = &mut exec_results[slot].1 {
+                                *adopted = Some((target.clone(), message_id, moved));
+                            }
+                        }
                     }
                 }
             }
-            _ => return Err(Failure::Permanent("unsupported mail mutation".into())),
         }
-        Ok(adopted)
-    })();
-    safe_logout(client);
-    outcome
+        safe_logout(client);
+
+        // 5. Settle acknowledgements in one SQLite transaction for all delivered items.
+        let mut delivered_items: Vec<(usize, Option<AdoptedUid>)> = Vec::new();
+        let mut failed_items: Vec<(usize, Failure)> = Vec::new();
+        for (idx, result) in exec_results {
+            match result {
+                Ok(adopted) => delivered_items.push((idx, adopted)),
+                Err(failure) => failed_items.push((idx, failure)),
+            }
+        }
+
+        if !delivered_items.is_empty() {
+            let conn = lease(pool)?;
+            let tx = conn.unchecked_transaction()?;
+            for (idx, adopted) in &delivered_items {
+                if let Some((target, message_id, uid)) = adopted {
+                    adopt_resolved_uid(&tx, account_id, target, message_id, *uid)?;
+                }
+                offline_queue::remove_mutation(&tx, &mutations[*idx].id)?;
+            }
+            tx.commit()?;
+            for (idx, _) in delivered_items {
+                outcomes[idx] = Some(Outcome::Delivered);
+            }
+        }
+
+        for (idx, failure) in failed_items {
+            outcomes[idx] = Some(settle_failure(pool, &mutations[idx], failure)?);
+        }
+    }
+
+    outcomes
+        .into_iter()
+        .map(|slot| {
+            slot.ok_or_else(|| MailFfiError::Internal("missing batch delivery outcome".into()))
+        })
+        .collect()
 }
 
 /// A refusal that names a missing server capability can never clear; anything
@@ -304,11 +646,13 @@ pub(super) async fn flush(ctx: &crate::state::AppCtx, account: &str) -> Result<u
             }
             offline_queue::list_deliverable_mail_mutations(&conn, &account)?
         };
+        let batch: Vec<_> = rows.into_iter().take(FLUSH_BATCH).collect();
+        let outcomes = deliver_batch(&pool, &key, &batch)?;
         let mut delivered = 0;
         let mut discarded = 0;
         let mut errors = Vec::new();
-        for row in rows.into_iter().take(FLUSH_BATCH) {
-            match deliver(&pool, &key, &row)? {
+        for (row, outcome) in batch.iter().zip(outcomes) {
+            match outcome {
                 Outcome::Delivered => delivered += 1,
                 Outcome::Discarded(_) => discarded += 1,
                 Outcome::Retained(error) => errors.push(format!("{}: {error}", row.id)),

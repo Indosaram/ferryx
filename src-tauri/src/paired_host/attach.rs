@@ -246,7 +246,8 @@ pub async fn attach_paired_session_with_candidates_and_path(
     let identity = crate::ipc::run_blocking(move || {
         Ok(load_or_generate_client_attach_identity(&identity_dir))
     })
-    .await?
+    .await
+    .map_err(|error| anyhow::anyhow!("attach identity worker failed: {}", error.message))?
     .map_err(|error| anyhow::anyhow!(error))?;
 
     if let Some(existing) = GLOBAL_SESSION_ATTACH_ORIGINS.get(session_id) {

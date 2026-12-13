@@ -8,7 +8,7 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::account::resolve_account_auth;
+use crate::account::resolve_account_auth_pooled;
 use crate::error::{MailFfiError, Result};
 use crate::ffi::read_api::{accept_read, accept_read_call, blocking_json, MahoMailReadCallback};
 use crate::state::AppCtx;
@@ -951,6 +951,21 @@ async fn deliver_google_calendar_mutation(
     Ok(())
 }
 
+static CALENDAR_HTTP_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+
+fn shared_calendar_http_client() -> std::result::Result<reqwest::Client, MailFfiError> {
+    if let Some(client) = CALENDAR_HTTP_CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let built = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| {
+            MailFfiError::Core(ferryx_mail_core::error::AppError::Network(e.to_string()))
+        })?;
+    Ok(CALENDAR_HTTP_CLIENT.get_or_init(|| built).clone())
+}
+
 async fn get_client_and_token(
     ctx: &AppCtx,
     account_id: &str,
@@ -959,8 +974,7 @@ async fn get_client_and_token(
     let credential_key = ctx.credential_key;
     let account_id = account_id.to_owned();
     let resolved = tokio::task::spawn_blocking(move || {
-        let db = pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
-        resolve_account_auth(&db, &credential_key, &account_id)
+        resolve_account_auth_pooled(&pool, &credential_key, &account_id)
     })
     .await
     .map_err(|e| MailFfiError::Internal(format!("calendar auth task: {e}")))??;
@@ -972,10 +986,7 @@ async fn get_client_and_token(
             )))
         }
     };
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Network(e.to_string())))?;
+    let client = shared_calendar_http_client()?;
     Ok((client, access_token))
 }
 
@@ -1674,53 +1685,151 @@ fn upsert_calendar(db: &rusqlite::Connection, account_id: &str, cal: &GCalListIt
     Ok(())
 }
 
+const CALENDAR_FETCH_CONCURRENCY: usize = 4;
+
+enum CalendarFetchResult {
+    Synced {
+        cal_id: String,
+        events: Vec<GEvent>,
+        next_sync_token: Option<String>,
+    },
+    Failed {
+        cal_id: String,
+        stored_token: Option<String>,
+        error: String,
+    },
+    Skipped,
+}
+
+fn ensure_calendar_sync_schema(db: &rusqlite::Connection) -> std::result::Result<(), MailFfiError> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS calendar_sync_state (
+            account_id TEXT NOT NULL,
+            calendar_id TEXT NOT NULL,
+            sync_token TEXT,
+            last_synced_at TEXT,
+            last_error TEXT,
+            PRIMARY KEY (account_id, calendar_id),
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+        );",
+    )?;
+    let _ = db.execute_batch(
+        "ALTER TABLE calendar_events ADD COLUMN source TEXT NOT NULL DEFAULT 'local';",
+    );
+    let _ = db.execute_batch("ALTER TABLE calendar_events ADD COLUMN external_id TEXT;");
+    let _ = db.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_calendar_events_external
+            ON calendar_events(account_id, source, external_id)
+            WHERE external_id IS NOT NULL;",
+    );
+    Ok(())
+}
+
+async fn fetch_calendar_events_with_resync(
+    client: &reqwest::Client,
+    access_token: &str,
+    cal_id: String,
+    stored_token: Option<String>,
+) -> CalendarFetchResult {
+    let outcome = match fetch_events(client, access_token, &cal_id, stored_token.as_deref()).await {
+        Ok(o) => o,
+        Err(e) => {
+            return CalendarFetchResult::Failed {
+                cal_id,
+                stored_token,
+                error: e.to_string(),
+            };
+        }
+    };
+
+    match outcome {
+        FetchEventsOutcome::Done {
+            events,
+            next_sync_token,
+        } => CalendarFetchResult::Synced {
+            cal_id,
+            events,
+            next_sync_token,
+        },
+        FetchEventsOutcome::ResyncRequired => {
+            match fetch_events(client, access_token, &cal_id, None).await {
+                Ok(FetchEventsOutcome::Done {
+                    events,
+                    next_sync_token,
+                }) => CalendarFetchResult::Synced {
+                    cal_id,
+                    events,
+                    next_sync_token,
+                },
+                _ => CalendarFetchResult::Skipped,
+            }
+        }
+    }
+}
+
+fn persist_calendar_sync_batch(
+    db: &mut rusqlite::Connection,
+    account_id: &str,
+    account_email: Option<&str>,
+    cal_id: &str,
+    events: &[GEvent],
+    next_sync_token: Option<&str>,
+) -> std::result::Result<(u32, u32, u32), MailFfiError> {
+    let tx = db.transaction()?;
+    let mut upserted: u32 = 0;
+    let mut deleted: u32 = 0;
+    let mut auto_declined: u32 = 0;
+
+    for event in events {
+        match upsert_event(&tx, account_id, account_email, cal_id, event) {
+            Ok(UpsertOutcome::Inserted) | Ok(UpsertOutcome::Updated) => upserted += 1,
+            Ok(UpsertOutcome::AutoDeclined) => {
+                upserted += 1;
+                auto_declined += 1;
+            }
+            Ok(UpsertOutcome::Deleted) => deleted += 1,
+            _ => {}
+        }
+    }
+
+    let now = chrono::Utc::now().to_rfc3339();
+    tx.execute(
+        "INSERT INTO calendar_sync_state (account_id, calendar_id, sync_token, last_synced_at, last_error)
+         VALUES (?1, ?2, ?3, ?4, NULL)
+         ON CONFLICT(account_id, calendar_id) DO UPDATE SET
+            sync_token = excluded.sync_token,
+            last_synced_at = excluded.last_synced_at,
+            last_error = NULL",
+        params![account_id, cal_id, next_sync_token, now],
+    )?;
+    tx.commit()?;
+    Ok((upserted, deleted, auto_declined))
+}
+
 pub(crate) async fn sync_internal(
     ctx: &AppCtx,
     account_id: &str,
 ) -> std::result::Result<GoogleCalendarSyncResult, MailFfiError> {
-    {
-        let db = ctx
-            .pool
-            .get()
-            .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-        db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS calendar_sync_state (
-                account_id TEXT NOT NULL,
-                calendar_id TEXT NOT NULL,
-                sync_token TEXT,
-                last_synced_at TEXT,
-                last_error TEXT,
-                PRIMARY KEY (account_id, calendar_id),
-                FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
-            );",
-        )?;
-        let _ = db.execute_batch(
-            "ALTER TABLE calendar_events ADD COLUMN source TEXT NOT NULL DEFAULT 'local';",
-        );
-        let _ = db.execute_batch("ALTER TABLE calendar_events ADD COLUMN external_id TEXT;");
-        let _ = db.execute_batch(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_calendar_events_external
-                ON calendar_events(account_id, source, external_id)
-                WHERE external_id IS NOT NULL;",
-        );
-    }
-
     let (auth_type, account_email): (String, Option<String>) = {
-        let db = ctx
-            .pool
-            .get()
-            .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-        db.query_row(
-            "SELECT auth_type, email FROM accounts WHERE id = ?1",
-            params![account_id],
-            |row| {
-                Ok((
-                    row.get::<_, Option<String>>(0)?.unwrap_or_default(),
-                    row.get::<_, Option<String>>(1)?,
-                ))
-            },
-        )
-        .map_err(|_| MailFfiError::AccountNotFound(account_id.to_string()))?
+        let pool = ctx.pool.clone();
+        let account_id = account_id.to_owned();
+        tokio::task::spawn_blocking(move || -> std::result::Result<_, MailFfiError> {
+            let db = pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
+            ensure_calendar_sync_schema(&db)?;
+            db.query_row(
+                "SELECT auth_type, email FROM accounts WHERE id = ?1",
+                params![account_id],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                        row.get::<_, Option<String>>(1)?,
+                    ))
+                },
+            )
+            .map_err(|_| MailFfiError::AccountNotFound(account_id))
+        })
+        .await
+        .map_err(|e| MailFfiError::Internal(format!("calendar sync init task: {e}")))??
     };
     if auth_type != "oauth2_gmail" {
         return Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Validation(
@@ -1749,16 +1858,20 @@ pub(crate) async fn sync_internal(
         Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Network(msg)))
             if msg.contains("HTTP 401") || msg.contains("HTTP 403") =>
         {
-            let db = ctx
-                .pool
-                .get()
-                .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-            let _ = db.execute(
-                "INSERT INTO calendar_sync_state (account_id, calendar_id, sync_token, last_synced_at, last_error)
-                 VALUES (?1, '*', NULL, ?2, ?3)
-                 ON CONFLICT(account_id, calendar_id) DO UPDATE SET last_error = excluded.last_error, last_synced_at = excluded.last_synced_at",
-                params![account_id, chrono::Utc::now().to_rfc3339(), msg],
-            );
+            let pool = ctx.pool.clone();
+            let account_id = account_id.to_owned();
+            tokio::task::spawn_blocking(move || {
+                if let Ok(db) = pool.get() {
+                    let _ = db.execute(
+                        "INSERT INTO calendar_sync_state (account_id, calendar_id, sync_token, last_synced_at, last_error)
+                         VALUES (?1, '*', NULL, ?2, ?3)
+                         ON CONFLICT(account_id, calendar_id) DO UPDATE SET last_error = excluded.last_error, last_synced_at = excluded.last_synced_at",
+                        params![account_id, chrono::Utc::now().to_rfc3339(), msg],
+                    );
+                }
+            })
+            .await
+            .map_err(|e| MailFfiError::Internal(format!("calendar sync error task: {e}")))?;
             return Ok(GoogleCalendarSyncResult {
                 calendars_synced: 0,
                 events_upserted: 0,
@@ -1769,95 +1882,97 @@ pub(crate) async fn sync_internal(
         Err(e) => return Err(e),
     };
 
+    let calendars_count = calendars.len() as u32;
+    let cal_plans: Vec<(String, Option<String>)> = {
+        let pool = ctx.pool.clone();
+        let account_id = account_id.to_owned();
+        tokio::task::spawn_blocking(move || -> std::result::Result<_, MailFfiError> {
+            let mut db = pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
+            let tx = db.transaction()?;
+            let mut plans = Vec::with_capacity(calendars.len());
+            for cal in &calendars {
+                let _ = upsert_calendar(&tx, &account_id, cal);
+                let stored_token: Option<String> = tx
+                    .query_row(
+                        "SELECT sync_token FROM calendar_sync_state WHERE account_id = ?1 AND calendar_id = ?2",
+                        params![account_id, cal.id],
+                        |row| row.get(0),
+                    )
+                    .ok()
+                    .flatten();
+                plans.push((cal.id.clone(), stored_token));
+            }
+            tx.commit()?;
+            Ok(plans)
+        })
+        .await
+        .map_err(|e| MailFfiError::Internal(format!("calendar metadata task: {e}")))??
+    };
+
+    use futures::stream::{self, StreamExt};
+
     let mut events_upserted: u32 = 0;
     let mut events_deleted: u32 = 0;
     let mut auto_declined: u32 = 0;
 
-    for cal in &calendars {
-        {
-            let db = ctx
-                .pool
-                .get()
-                .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-            let _ = upsert_calendar(&db, account_id, cal);
-        }
-
-        let stored_token: Option<String> = {
-            let db = ctx
-                .pool
-                .get()
-                .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-            db.query_row(
-                "SELECT sync_token FROM calendar_sync_state WHERE account_id = ?1 AND calendar_id = ?2",
-                params![account_id, cal.id],
-                |row| row.get(0),
-            )
-            .ok()
-            .flatten()
-        };
-
-        let outcome = match fetch_events(&client, &access_token, &cal.id, stored_token.as_deref())
-            .await
-        {
-            Ok(o) => o,
-            Err(e) => {
-                let db = ctx
-                    .pool
-                    .get()
-                    .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                let _ = db.execute(
-                    "INSERT INTO calendar_sync_state (account_id, calendar_id, sync_token, last_synced_at, last_error)
-                     VALUES (?1, ?2, ?3, ?4, ?5)
-                     ON CONFLICT(account_id, calendar_id) DO UPDATE SET last_synced_at = excluded.last_synced_at, last_error = excluded.last_error",
-                    params![account_id, cal.id, stored_token, chrono::Utc::now().to_rfc3339(), e.to_string()],
-                );
-                continue;
+    let mut fetches = stream::iter(cal_plans)
+        .map(|(cal_id, stored_token)| {
+            let client = client.clone();
+            let access_token = access_token.clone();
+            async move {
+                fetch_calendar_events_with_resync(&client, &access_token, cal_id, stored_token).await
             }
-        };
+        })
+        .buffer_unordered(CALENDAR_FETCH_CONCURRENCY);
 
-        let (events, next_sync_token) = match outcome {
-            FetchEventsOutcome::Done {
+    while let Some(fetch_result) = fetches.next().await {
+        match fetch_result {
+            CalendarFetchResult::Synced {
+                cal_id,
                 events,
                 next_sync_token,
-            } => (events, next_sync_token),
-            FetchEventsOutcome::ResyncRequired => {
-                match fetch_events(&client, &access_token, &cal.id, None).await {
-                    Ok(FetchEventsOutcome::Done {
-                        events,
-                        next_sync_token,
-                    }) => (events, next_sync_token),
-                    _ => continue,
-                }
+            } => {
+                let pool = ctx.pool.clone();
+                let account_id = account_id.to_owned();
+                let account_email = account_email.clone();
+                let (upserted, deleted, declined) = tokio::task::spawn_blocking(move || {
+                    let mut db = pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
+                    persist_calendar_sync_batch(
+                        &mut db,
+                        &account_id,
+                        account_email.as_deref(),
+                        &cal_id,
+                        &events,
+                        next_sync_token.as_deref(),
+                    )
+                })
+                .await
+                .map_err(|e| MailFfiError::Internal(format!("calendar upsert batch task: {e}")))??;
+                events_upserted += upserted;
+                events_deleted += deleted;
+                auto_declined += declined;
             }
-        };
-
-        {
-            let db = ctx
-                .pool
-                .get()
-                .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-            for event in &events {
-                match upsert_event(&db, account_id, account_email.as_deref(), &cal.id, event) {
-                    Ok(UpsertOutcome::Inserted) | Ok(UpsertOutcome::Updated) => events_upserted += 1,
-                    Ok(UpsertOutcome::AutoDeclined) => {
-                        events_upserted += 1;
-                        auto_declined += 1;
+            CalendarFetchResult::Failed {
+                cal_id,
+                stored_token,
+                error,
+            } => {
+                let pool = ctx.pool.clone();
+                let account_id = account_id.to_owned();
+                tokio::task::spawn_blocking(move || {
+                    if let Ok(db) = pool.get() {
+                        let _ = db.execute(
+                            "INSERT INTO calendar_sync_state (account_id, calendar_id, sync_token, last_synced_at, last_error)
+                             VALUES (?1, ?2, ?3, ?4, ?5)
+                             ON CONFLICT(account_id, calendar_id) DO UPDATE SET last_synced_at = excluded.last_synced_at, last_error = excluded.last_error",
+                            params![account_id, cal_id, stored_token, chrono::Utc::now().to_rfc3339(), error],
+                        );
                     }
-                    Ok(UpsertOutcome::Deleted) => events_deleted += 1,
-                    _ => {}
-                }
+                })
+                .await
+                .map_err(|e| MailFfiError::Internal(format!("calendar error-state task: {e}")))?;
             }
-
-            let now = chrono::Utc::now().to_rfc3339();
-            db.execute(
-                "INSERT INTO calendar_sync_state (account_id, calendar_id, sync_token, last_synced_at, last_error)
-                 VALUES (?1, ?2, ?3, ?4, NULL)
-                 ON CONFLICT(account_id, calendar_id) DO UPDATE SET
-                    sync_token = excluded.sync_token,
-                    last_synced_at = excluded.last_synced_at,
-                    last_error = NULL",
-                params![account_id, cal.id, next_sync_token, now],
-            )?;
+            CalendarFetchResult::Skipped => {}
         }
     }
 
@@ -1865,7 +1980,7 @@ pub(crate) async fn sync_internal(
         crate::ffi::emit_calendar_auto_declined_event(account_id, auto_declined);
     }
     Ok(GoogleCalendarSyncResult {
-        calendars_synced: calendars.len() as u32,
+        calendars_synced: calendars_count,
         events_upserted,
         events_deleted,
         reauthorize_required: false,
@@ -4975,6 +5090,109 @@ mod tests {
         let entry = primary_calendar_entry(None, serde_json::from_str("{}").unwrap());
         assert_eq!(entry.id, "primary");
         assert_eq!(entry.access_role, None);
+    }
+
+    #[test]
+    fn shared_calendar_http_client_initializes_once_and_reuses_singleton() {
+        let _first = shared_calendar_http_client().expect("first client init");
+        assert!(CALENDAR_HTTP_CLIENT.get().is_some());
+        let ptr_before = CALENDAR_HTTP_CLIENT.get().unwrap() as *const reqwest::Client;
+        let _second = shared_calendar_http_client().expect("second client reuse");
+        let ptr_after = CALENDAR_HTTP_CLIENT.get().unwrap() as *const reqwest::Client;
+        assert_eq!(
+            ptr_before, ptr_after,
+            "calendar API calls must reuse the shared OnceLock reqwest::Client"
+        );
+    }
+
+    #[test]
+    fn persist_calendar_sync_batch_commits_events_and_sync_state_atomically() {
+        let pool = crate::test_support::pool_with_seeded_data();
+        let mut db = pool.get().unwrap();
+        ensure_calendar_sync_schema(&db).expect("ensure calendar sync schema");
+
+        let mk_event = |id: &str, summary: &str, status: &str| GEvent {
+            id: id.to_string(),
+            status: Some(status.to_string()),
+            summary: Some(summary.to_string()),
+            description: None,
+            location: None,
+            organizer: None,
+            start: Some(GTime {
+                date_time: Some("2026-07-15T10:00:00Z".to_string()),
+                date: None,
+                time_zone: Some("UTC".to_string()),
+            }),
+            end: Some(GTime {
+                date_time: Some("2026-07-15T11:00:00Z".to_string()),
+                date: None,
+                time_zone: Some("UTC".to_string()),
+            }),
+            recurrence: None,
+            ical_uid: Some(format!("{id}@google.com")),
+            attendees: None,
+            recurring_event_id: None,
+            color_id: None,
+            hangout_link: None,
+            reminders: None,
+            event_type: None,
+            updated: None,
+            sequence: Some(0),
+        };
+
+        let events = vec![
+            mk_event("evt-1", "Standup", "confirmed"),
+            mk_event("evt-2", "Design Review", "confirmed"),
+        ];
+        let (upserted, deleted, declined) = persist_calendar_sync_batch(
+            &mut db,
+            "acc1",
+            Some("user@example.com"),
+            "primary",
+            &events,
+            Some("sync-token-1"),
+        )
+        .expect("transactional batch persist");
+        assert_eq!((upserted, deleted, declined), (2, 0, 0));
+
+        let stored_events: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM calendar_events WHERE account_id = 'acc1' AND source = 'google'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_events, 2);
+
+        let token: Option<String> = db
+            .query_row(
+                "SELECT sync_token FROM calendar_sync_state WHERE account_id = 'acc1' AND calendar_id = 'primary'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(token.as_deref(), Some("sync-token-1"));
+
+        let cancel_batch = vec![mk_event("evt-1", "Standup", "cancelled")];
+        let (upserted, deleted, declined) = persist_calendar_sync_batch(
+            &mut db,
+            "acc1",
+            Some("user@example.com"),
+            "primary",
+            &cancel_batch,
+            Some("sync-token-2"),
+        )
+        .expect("transactional delete persist");
+        assert_eq!((upserted, deleted, declined), (0, 1, 0));
+
+        let token_after: Option<String> = db
+            .query_row(
+                "SELECT sync_token FROM calendar_sync_state WHERE account_id = 'acc1' AND calendar_id = 'primary'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(token_after.as_deref(), Some("sync-token-2"));
     }
 }
 

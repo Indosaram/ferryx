@@ -878,11 +878,7 @@ pub fn reconnect_account_with_runtime(
     rt: Option<&tokio::runtime::Runtime>,
 ) -> Result<()> {
     crate::state::registry().stop_account(account_id);
-    let conn = ctx
-        .pool
-        .get()
-        .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-    resolve_account_auth(&conn, &ctx.credential_key, account_id)?;
+    resolve_account_auth_pooled(&ctx.pool, &ctx.credential_key, account_id)?;
     let rt = rt.ok_or(MailFfiError::NotInitialized)?;
     crate::state::start_account_workers(rt, ctx, account_id);
     crate::ffi::emit_accounts_changed_event(account_id);
@@ -1475,6 +1471,102 @@ mod tests {
         );
 
         crate::state::registry().stop_account(&response.id);
+    }
+
+    #[test]
+    fn reconnect_account_releases_db_pool_lock_during_oauth_refresh() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let token_url = format!("http://{}", listener.local_addr().unwrap());
+        let (arrived_tx, arrived_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+
+        let token_server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut wire = BufReader::new(socket);
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                assert!(wire.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(len) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_len = len.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            wire.read_exact(&mut body).unwrap();
+            let _ = arrived_tx.send(());
+            release_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("main thread must acquire pool lock while HTTP refresh is in flight");
+            let payload =
+                r#"{"access_token":"reconnected-access","refresh_token":"rotated-refresh","expires_in":3600}"#;
+            write!(
+                wire.get_mut(),
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            )
+            .unwrap();
+        });
+
+        let pool = crate::test_support::pool_with_seeded_data();
+        let ctx = crate::test_support::ctx_arc(pool);
+        {
+            let conn = ctx.pool.get().unwrap();
+            conn.execute(
+                "UPDATE accounts SET smtp_host=?1, auth_type='oauth2_gmail', oauth2_client_id='review-loopback', \
+                 oauth2_refresh_token='old-refresh', oauth2_access_token=NULL, oauth2_expires_at='2000-01-01T00:00:00Z' \
+                 WHERE id='acc1'",
+                [&token_url],
+            )
+            .unwrap();
+        }
+
+        let ctx_bg = Arc::clone(&ctx);
+        let worker =
+            std::thread::spawn(move || reconnect_account_with_runtime(&ctx_bg, "acc1", None));
+
+        arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reconnect must initiate OAuth2 token refresh");
+        {
+            let conn = ctx
+                .pool
+                .get()
+                .expect("pool lock must not be held during OAuth2 HTTP refresh");
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM accounts", [], |row| row.get(0))
+                .unwrap();
+            assert!(count >= 1);
+        }
+        let _ = release_tx.send(());
+
+        let result = worker.join().unwrap();
+        token_server.join().unwrap();
+        assert!(matches!(result, Err(MailFfiError::NotInitialized)));
+
+        let conn = ctx.pool.get().unwrap();
+        assert_eq!(
+            crate::credentials::get_encrypted_credential(
+                &conn,
+                &ctx.credential_key,
+                "acc1",
+                "oauth2_access_token"
+            )
+            .unwrap()
+            .as_deref(),
+            Some("reconnected-access")
+        );
     }
 }
 

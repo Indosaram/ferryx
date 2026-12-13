@@ -16,7 +16,7 @@
 //! reparse point) under the skill's name is never read, written through or deleted, and removing
 //! the skill also takes its `ferryx` directory when nothing else is left in it.
 
-use super::helper_setup::{self, HelperProbeState};
+use super::helper_setup;
 use super::operations::RemoteRemovalReport;
 use super::runtime::{powershell_data, RemoteEnvironment, RemotePlatform};
 use super::{direct, SshHost};
@@ -33,6 +33,8 @@ use std::time::Duration;
 /// Settings files are read whole; this bounds one read.
 const MAX_SETTINGS_BYTES: usize = 4 * 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(20);
+/// Maximum concurrent SSH exec channels for remote hook reads and writes.
+const HOOK_CONCURRENCY: usize = 4;
 
 /// One file Ferryx writes on the host.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -418,22 +420,56 @@ pub(super) fn removal_change(
 }
 
 /// Installs every agent's hooks through `exec`. Returns how many files were written.
+///
+/// Runs all independent `Step::Read` probes concurrently (bounded by [`HOOK_CONCURRENCY`]),
+/// computes changes locally, then executes only the needed `Step::Write` steps concurrently
+/// while preserving deterministic ordering and error propagation.
 pub(super) async fn install_with<F, Fut>(
     platform: RemotePlatform,
     reporter: &Reporter,
-    mut exec: F,
+    exec: F,
 ) -> Result<usize, IpcError>
 where
-    F: FnMut(Step) -> Fut,
+    F: Fn(Step) -> Fut,
     Fut: Future<Output = Result<Vec<u8>, IpcError>>,
 {
+    use futures_util::stream::{self, StreamExt};
+
+    let exec_ref = &exec;
+    let mut reads = stream::iter(hook_files(platform))
+        .map(|file| async move {
+            let output = exec_ref(Step::Read(read_script(platform, &file))).await?;
+            let found = parse_found(&output)?;
+            Ok::<_, IpcError>((file, found))
+        })
+        .buffered(HOOK_CONCURRENCY);
+
+    let mut pending_writes = Vec::new();
+    while let Some(item) = reads.next().await {
+        let (file, found) = item?;
+        if let Some((expect, change)) = install_change(&file, reporter, found) {
+            pending_writes.push((file, expect, change));
+        }
+    }
+
+    let mut writes = stream::iter(pending_writes)
+        .map(|(file, expect, change)| async move {
+            let output = exec_ref(write_step(platform, &file, expect, change)).await?;
+            let status = write_result(&output)?;
+            Ok::<_, IpcError>((file, status))
+        })
+        .buffered(HOOK_CONCURRENCY);
+
     let mut written = 0;
-    for file in hook_files(platform) {
-        let found = parse_found(&exec(Step::Read(read_script(platform, &file))).await?)?;
-        let Some((expect, change)) = install_change(&file, reporter, found) else { continue };
-        match write_result(&exec(write_step(platform, &file, expect, change)).await?)? {
+    while let Some(item) = writes.next().await {
+        let (file, status) = item?;
+        match status {
             "written" => written += 1,
-            "changed" => tracing::warn!(agent = file.agent, file = %file.rel, "Remote agent hook file changed while installing; left as is"),
+            "changed" => tracing::warn!(
+                agent = file.agent,
+                file = %file.rel,
+                "Remote agent hook file changed while installing; left as is"
+            ),
             _ => {}
         }
     }
@@ -452,28 +488,59 @@ pub(super) fn removal_label(agent: &str) -> String {
 pub(super) async fn remove_with<F, Fut>(
     platform: RemotePlatform,
     report: &mut RemoteRemovalReport,
-    mut exec: F,
+    exec: F,
 ) -> Result<(), IpcError>
 where
-    F: FnMut(Step) -> Fut,
+    F: Fn(Step) -> Fut,
     Fut: Future<Output = Result<Vec<u8>, IpcError>>,
 {
-    for (agent, _) in HOOK_AGENTS {
-        let (mut removed, mut kept) = (false, false);
-        for file in hook_files(platform).into_iter().filter(|file| file.agent == agent) {
-            let found = parse_found(&exec(Step::Read(read_script(platform, &file))).await?)?;
-            match removal_change(&file, found) {
-                Ok(None) => {}
-                Err(()) => kept = true,
-                Ok(Some((expect, change))) => {
-                    match write_result(&exec(write_step(platform, &file, expect, change)).await?)? {
-                        "written" | "removed" => removed = true,
-                        "changed" => kept = true,
-                        _ => {}
-                    }
-                }
+    use futures_util::stream::{self, StreamExt};
+    use std::collections::HashMap;
+
+    let exec_ref = &exec;
+    let mut reads = stream::iter(hook_files(platform))
+        .map(|file| async move {
+            let output = exec_ref(Step::Read(read_script(platform, &file))).await?;
+            let found = parse_found(&output)?;
+            Ok::<_, IpcError>((file, found))
+        })
+        .buffered(HOOK_CONCURRENCY);
+
+    let mut agent_states: HashMap<&'static str, (bool, bool)> = HashMap::new();
+    let mut pending_writes = Vec::new();
+    while let Some(item) = reads.next().await {
+        let (file, found) = item?;
+        match removal_change(&file, found) {
+            Ok(None) => {}
+            Err(()) => {
+                agent_states.entry(file.agent).or_default().1 = true;
+            }
+            Ok(Some((expect, change))) => {
+                pending_writes.push((file, expect, change));
             }
         }
+    }
+
+    let mut writes = stream::iter(pending_writes)
+        .map(|(file, expect, change)| async move {
+            let output = exec_ref(write_step(platform, &file, expect, change)).await?;
+            let status = write_result(&output)?;
+            Ok::<_, IpcError>((file, status))
+        })
+        .buffered(HOOK_CONCURRENCY);
+
+    while let Some(item) = writes.next().await {
+        let (file, status) = item?;
+        let state = agent_states.entry(file.agent).or_default();
+        match status {
+            "written" | "removed" => state.0 = true,
+            "changed" => state.1 = true,
+            _ => {}
+        }
+    }
+
+    for (agent, _) in HOOK_AGENTS {
+        let (removed, kept) = agent_states.get(agent).copied().unwrap_or((false, false));
         let slot = if removed {
             &mut report.removed
         } else if kept {
@@ -486,16 +553,36 @@ where
     Ok(())
 }
 
+/// Checks helper existence (+ executability on POSIX) and `--capabilities` in one SSH round trip.
+fn probe_agent_hook_script(platform: RemotePlatform, exe: &str) -> String {
+    match platform {
+        RemotePlatform::Posix => format!(
+            "exe={}; if [ ! -f \"$exe\" ] || [ ! -x \"$exe\" ]; then exit 127; fi; exec \"$exe\" --capabilities",
+            direct::quote_posix(exe)
+        ),
+        RemotePlatform::Windows => format!(
+            "$exe = {}; if (-not [System.IO.File]::Exists($exe)) {{ exit 127; }}; & $exe --capabilities",
+            powershell_data(exe)
+        ),
+    }
+}
+
 /// The staged helper that the hook commands name. The version-qualified copy for this desktop's
 /// helper version is tried first, then the legacy unversioned one. Returns `None` when neither is
 /// staged, or when the staged one does not advertise `agentHookV1` in `--capabilities`: a hook
 /// naming a missing executable, or one without the subcommand, would fail in the agent's UI.
 async fn staged_reporter(host: &SshHost, environment: &RemoteEnvironment) -> Option<Reporter> {
-    for location in helper_setup::probe_locations(host, environment).ok()? {
-        if helper_setup::probe_ready_at(host, environment, &location).await
-            == HelperProbeState::Installed
-            && answers_agent_hook(host, environment, &location.executable).await
-        {
+    use futures_util::stream::{self, StreamExt};
+
+    let locations = helper_setup::probe_locations(host, environment).ok()?;
+    let mut probes = stream::iter(locations)
+        .map(|location| async move {
+            let ready = answers_agent_hook(host, environment, &location.executable).await;
+            (location, ready)
+        })
+        .buffered(2);
+    while let Some((location, ready)) = probes.next().await {
+        if ready {
             return Some(Reporter {
                 exe: location.executable,
                 windows: environment.platform == RemotePlatform::Windows,
@@ -505,14 +592,16 @@ async fn staged_reporter(host: &SshHost, environment: &RemoteEnvironment) -> Opt
     None
 }
 
-/// Runs the staged helper's `--capabilities` and checks it lists `agentHookV1`.
+/// Verifies the staged helper exists and its `--capabilities` report lists `agentHookV1`.
 async fn answers_agent_hook(host: &SshHost, environment: &RemoteEnvironment, exe: &str) -> bool {
-    let script = match environment.platform {
-        RemotePlatform::Posix => format!("{} --capabilities", direct::quote_posix(exe)),
-        RemotePlatform::Windows => format!("& {} --capabilities", powershell_data(exe)),
-    };
+    let script = probe_agent_hook_script(environment.platform, exe);
     let output = async {
-        let plan = direct::ssh_plan(host, environment.executor.command(&script), false)?;
+        let master = super::master::acquire(host).await.ok().flatten();
+        super::master::note_path("agent_hooks_probe", master.is_some());
+        let mut plan = direct::ssh_plan(host, environment.executor.command(&script), false)?;
+        if let Some(lease) = master.as_ref() {
+            direct::use_master(&mut plan, lease.socket());
+        }
         direct::bounded_output(&plan, Duration::from_secs(10)).await
     }
     .await;
@@ -552,7 +641,12 @@ async fn exec(
                     format!("$homeRoot={}; {script}", powershell_data(&environment.home))
                 }
             };
-            let plan = direct::ssh_plan(host, environment.executor.command(&script), false)?;
+            let master = super::master::acquire(host).await.ok().flatten();
+            super::master::note_path("agent_hooks_read", master.is_some());
+            let mut plan = direct::ssh_plan(host, environment.executor.command(&script), false)?;
+            if let Some(lease) = master.as_ref() {
+                direct::use_master(&mut plan, lease.socket());
+            }
             direct::bounded_output_with_limit(&plan, DEADLINE, MAX_SETTINGS_BYTES).await
         }
     }
@@ -580,3 +674,142 @@ pub async fn remove(
 #[cfg(test)]
 #[path = "remote_hooks_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod concurrency_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::sync::{Barrier, Notify};
+
+    #[tokio::test]
+    async fn install_with_runs_reads_then_writes_with_bounded_concurrency() {
+        let total_files = hook_files(RemotePlatform::Posix).len();
+        assert!(total_files >= HOOK_CONCURRENCY);
+
+        let read_barrier = Arc::new(Barrier::new(HOOK_CONCURRENCY));
+        let write_barrier = Arc::new(Barrier::new(HOOK_CONCURRENCY));
+        let read_started = Arc::new(AtomicUsize::new(0));
+        let read_completed = Arc::new(AtomicUsize::new(0));
+        let write_started = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_read_in_flight = Arc::new(AtomicUsize::new(0));
+        let max_write_in_flight = Arc::new(AtomicUsize::new(0));
+
+        let reporter = Reporter {
+            exe: "/home/u/.ferryx/bin/ferryx-remote-helper".into(),
+            windows: false,
+        };
+
+        let written = tokio::time::timeout(
+            Duration::from_secs(5),
+            install_with(RemotePlatform::Posix, &reporter, |step| {
+                let read_barrier = Arc::clone(&read_barrier);
+                let write_barrier = Arc::clone(&write_barrier);
+                let read_started = Arc::clone(&read_started);
+                let read_completed = Arc::clone(&read_completed);
+                let write_started = Arc::clone(&write_started);
+                let in_flight = Arc::clone(&in_flight);
+                let max_read_in_flight = Arc::clone(&max_read_in_flight);
+                let max_write_in_flight = Arc::clone(&max_write_in_flight);
+                async move {
+                    let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    let output = match step {
+                        Step::Read(_) => {
+                            assert_eq!(
+                                write_started.load(Ordering::SeqCst),
+                                0,
+                                "writes must not begin until all read probes finish"
+                            );
+                            max_read_in_flight.fetch_max(current, Ordering::SeqCst);
+                            let idx = read_started.fetch_add(1, Ordering::SeqCst);
+                            if idx < HOOK_CONCURRENCY {
+                                read_barrier.wait().await;
+                            }
+                            read_completed.fetch_add(1, Ordering::SeqCst);
+                            b"absent\n".to_vec()
+                        }
+                        Step::Write(_, _) => {
+                            assert_eq!(
+                                read_completed.load(Ordering::SeqCst),
+                                total_files,
+                                "all read probes must complete before any write runs"
+                            );
+                            max_write_in_flight.fetch_max(current, Ordering::SeqCst);
+                            let idx = write_started.fetch_add(1, Ordering::SeqCst);
+                            if idx < HOOK_CONCURRENCY {
+                                write_barrier.wait().await;
+                            }
+                            b"written\n".to_vec()
+                        }
+                    };
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    Ok(output)
+                }
+            }),
+        )
+        .await
+        .expect("concurrent reads and writes must satisfy both barriers")
+        .expect("install_with must succeed");
+
+        assert_eq!(written, total_files);
+        assert_eq!(max_read_in_flight.load(Ordering::SeqCst), HOOK_CONCURRENCY);
+        assert_eq!(max_write_in_flight.load(Ordering::SeqCst), HOOK_CONCURRENCY);
+    }
+
+    #[tokio::test]
+    async fn remove_with_preserves_agent_report_order_under_out_of_order_reads() {
+        let notifies: Arc<Vec<Notify>> =
+            Arc::new((0..HOOK_CONCURRENCY).map(|_| Notify::new()).collect());
+        let read_idx = Arc::new(AtomicUsize::new(0));
+        let mut report = RemoteRemovalReport::default();
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            remove_with(RemotePlatform::Posix, &mut report, |step| {
+                let notifies = Arc::clone(&notifies);
+                let read_idx = Arc::clone(&read_idx);
+                async move {
+                    if let Step::Read(_) = step {
+                        let i = read_idx.fetch_add(1, Ordering::SeqCst);
+                        if i < HOOK_CONCURRENCY {
+                            if i + 1 < HOOK_CONCURRENCY {
+                                notifies[i].notified().await;
+                            }
+                            if i > 0 {
+                                notifies[i - 1].notify_one();
+                            }
+                        }
+                        return Ok(b"nodir\n".to_vec());
+                    }
+                    panic!("nodir reads must not issue writes");
+                }
+            }),
+        )
+        .await
+        .expect("out-of-order read probes must complete")
+        .expect("remove_with must succeed");
+
+        let expected: Vec<String> = HOOK_AGENTS
+            .iter()
+            .map(|(agent, _)| removal_label(agent))
+            .collect();
+        assert_eq!(report.absent, expected);
+        assert!(report.removed.is_empty());
+        assert!(report.kept_modified.is_empty());
+    }
+
+    #[test]
+    fn probe_agent_hook_script_combines_existence_check_and_capabilities() {
+        let posix = probe_agent_hook_script(RemotePlatform::Posix, "/home/u/.ferryx/helper");
+        assert!(posix.contains("[ ! -f \"$exe\" ] || [ ! -x \"$exe\" ]"));
+        assert!(posix.contains("--capabilities"));
+
+        let win = probe_agent_hook_script(
+            RemotePlatform::Windows,
+            r"C:\Users\u\.ferryx\bin\ferryx-remote-helper.exe",
+        );
+        assert!(win.contains("[System.IO.File]::Exists($exe)"));
+        assert!(win.contains("--capabilities"));
+    }
+}

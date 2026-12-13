@@ -581,12 +581,11 @@ pub extern "C" fn MahoMailRefreshOAuthToken(
         };
         accept_read(callback, user_data, move |ctx| {
             blocking_json(move || {
-                let db = ctx
-                    .pool
-                    .get()
-                    .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                let auth =
-                    crate::account::resolve_account_auth(&db, &ctx.credential_key, &account_id)?;
+                let auth = crate::account::resolve_account_auth_pooled(
+                    &ctx.pool,
+                    &ctx.credential_key,
+                    &account_id,
+                )?;
                 let token = match auth.auth {
                     crate::account::ImapAuth::OAuth2 { access_token } => access_token,
                     _ => return Err(MailFfiError::OAuth2Refresh("not an oauth2 account".into())),
