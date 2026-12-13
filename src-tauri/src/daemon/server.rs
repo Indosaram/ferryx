@@ -7094,6 +7094,9 @@ impl DaemonServer {
                 // The CommitHandover answer never arrived (timeout, closed connection): the
                 // predecessor may still be writing its decision.
                 let mut commit_reply_lost = false;
+                // The predecessor refused CommitHandover with its retryable busy outcome (its
+                // in-flight requests did not drain in time): the GUI that asked retries later.
+                let mut commit_refused_busy = false;
                 // The predecessor's authority descriptors, validated but not yet used. Dropping
                 // them only closes this process's copies: the predecessor keeps serving.
                 let mut received_authority: Option<crate::daemon::handover_socket::TransferredAuthority> = None;
@@ -7453,6 +7456,14 @@ impl DaemonServer {
                         .inspect_err(|_| commit_reply_lost = true)
                         .map_err(|e| format!("CommitHandover request failed: {e}"))?;
                     if !matches!(commit_resp, DaemonResponse::CommitHandoverOk) {
+                        // HandoverRejected has no code field on the frozen wire; its reason starts
+                        // with the HANDOVER_BUSY token, the predecessor's typed retry contract
+                        // (handover.rs `is_spawn_gate_busy`).
+                        commit_refused_busy = matches!(
+                            &commit_resp,
+                            DaemonResponse::HandoverRejected { reason }
+                                if super::handover::is_spawn_gate_busy(reason)
+                        );
                         return Err(format!("CommitHandover failed: {commit_resp:?}"));
                     }
                     // The predecessor retires with exit 0 right after confirming; systemd must be
@@ -7601,10 +7612,20 @@ impl DaemonServer {
                                         .await;
                                     }
                                 }
-                                if handover_expires_at.is_some() {
+                                if let Some(expires_at) = handover_expires_at {
                                     // The decision is not Retired: the predecessor kept its
                                     // authority and resumed; this candidate exits 0.
                                     tracing::warn!(%reason, ?decision, "Unconfirmed commit aborted; exiting 0");
+                                    crate::daemon::handover_request::record_candidate_outcome(
+                                        &legacy_path,
+                                        if commit_refused_busy {
+                                            super::handover::HANDOVER_BUSY
+                                        } else {
+                                            crate::daemon::handover_request::OUTCOME_ABORTED
+                                        },
+                                        expires_at,
+                                    )
+                                    .await;
                                     crate::daemon::supervisor_linux::notify_ready();
                                     return Ok(());
                                 }
@@ -7668,6 +7689,14 @@ impl DaemonServer {
                             rolled_back,
                         ) {
                             tracing::warn!(%reason, expired_before_commit, "HandoverCandidate aborted before commit; predecessor resumed, exiting 0");
+                            if let Some(expires_at) = handover_expires_at {
+                                crate::daemon::handover_request::record_candidate_outcome(
+                                    &legacy_path,
+                                    crate::daemon::handover_request::OUTCOME_ABORTED,
+                                    expires_at,
+                                )
+                                .await;
+                            }
                             crate::daemon::supervisor_linux::notify_ready();
                             return Ok(());
                         }
