@@ -10,6 +10,12 @@ pub type HolderGate = Arc<dyn Fn() -> bool + Send + Sync>;
 /// Refusal code of a side effect a standby was asked to perform.
 pub const SUPERVISOR_STANDBY: &str = "SUPERVISOR_STANDBY";
 
+/// A standby's call the holder cannot serve: its release predates the standby desktop routes.
+pub const SUPERVISOR_HOLDER_OUTDATED: &str = "SUPERVISOR_HOLDER_OUTDATED";
+
+/// A standby's pairing with the holder has no end-to-end key: the owner pairs it again.
+pub const SUPERVISOR_HOLDER_REPAIR_REQUIRED: &str = "SUPERVISOR_HOLDER_REPAIR_REQUIRED";
+
 static GATE: RwLock<Option<HolderGate>> = RwLock::new(None);
 
 /// Set in a process that learned it runs beside a standby daemon (`ferryx-cli mcp`): every

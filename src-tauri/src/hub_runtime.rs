@@ -6,6 +6,10 @@
 use std::sync::Arc;
 
 pub(crate) mod holder_link;
+mod holder_forward;
+pub(crate) mod holder_refs;
+
+pub(crate) use holder_forward::holder_response;
 
 use async_trait::async_trait;
 use ferryx_hub::agent_control::{AgentControl, AgentOp, TaskLauncher};

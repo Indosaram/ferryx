@@ -1,0 +1,264 @@
+//! A standby desktop's supervisor calls, answered by the lease holder over the paired channel
+//! (`supervisor/peer/*`, served by todo 1's holder routes). The closed forwarding table is
+//! [`respond`]: the snapshot, panel, PR lane, conversation, memory and transcript reads,
+//! converse, every panel control, and agent control of a pane only the holder reaches. Fleet and
+//! Role reads stay local; lane lifecycle and supervisor requests forward on their own paths.
+//!
+//! Nothing here runs on the holder or an unleased daemon ([`current_holder`] is `None`), and
+//! nothing opens the local hub database: the call goes out before any hub entry point. Each
+//! call is sent once through [`holder_link::HolderLink::forward`], whose single grant repair is
+//! the only retry; a lost answer is reported, never sent again.
+use super::holder_link::{AccountGrants, Holder, HolderLink, HolderSeen, PairedHosts};
+use super::holder_refs::HolderNames;
+use super::*;
+use crate::daemon::protocol::{SupervisorDispatchAction, SupervisorReadAction};
+use crate::paired_host::client::Operation;
+use crate::remote::server::supervisor_api::peer::SupervisorPeerControl;
+use ferryx_hub::supervisor::request::RequestFailure;
+
+/// The link, holder, inventory and account grants one forwarded call goes through.
+pub(crate) struct HolderRoute<'a> {
+    pub link: &'a HolderLink,
+    pub holder: &'a Holder,
+    pub hosts: &'a dyn PairedHosts,
+    pub account: &'a dyn AccountGrants,
+}
+
+/// The holder's answer to a request from this machine's owner, when this daemon is on standby
+/// and the request is in the forwarding table; `None` runs it here as before. A process inside
+/// a pane (`pane_peer`) does not pause lanes through the holder, which cannot tell it from the
+/// owner: it gets this daemon's standby refusal.
+pub(crate) async fn holder_response(
+    state: &RemoteGatewayState,
+    request: &DaemonRequest,
+    pane_peer: bool,
+) -> Option<DaemonResponse> {
+    let holder = current_holder()?;
+    if pane_peer && matches!(request, DaemonRequest::SupervisorSetPaused { .. }) {
+        return None;
+    }
+    let hosts = holder_link::DaemonPairedHosts(DaemonClient::new());
+    let route = HolderRoute { link: &holder_link::LINK, holder: &holder, hosts: &hosts, account: &holder_link::AccountService };
+    if matches!(request, DaemonRequest::SupervisorSnapshot) {
+        let local = supervisor_snapshot(state).await;
+        return Some(DaemonResponse::SupervisorSnapshotOk { snapshot: holder_snapshot(&route, local).await });
+    }
+    respond(&route, request).await
+}
+
+/// One forwarded call before it is put in the holder's names.
+#[derive(Debug, Clone)]
+pub(crate) enum HolderCall {
+    Read(SupervisorReadAction),
+    Converse { text: String, mentions: Vec<String>, request_id: String, question_id: Option<String> },
+    Control(SupervisorPeerControl),
+}
+
+/// The forwarding table: the call a desktop request becomes on a standby and the daemon answer
+/// its result is, or `None` for a request this daemon serves itself.
+pub(crate) async fn respond(route: &HolderRoute<'_>, request: &DaemonRequest) -> Option<DaemonResponse> {
+    use DaemonRequest as R;
+    use SupervisorPeerControl as C;
+    let (call, answer): (HolderCall, fn(Value) -> DaemonResponse) = match request {
+        R::SupervisorReadV1 { request: SupervisorReadAction::Fleet | SupervisorReadAction::Role } => return None,
+        R::SupervisorReadV1 { request } => {
+            (HolderCall::Read(request.clone()), |value| DaemonResponse::SupervisorReadV1Ok { value })
+        }
+        R::SupervisorConverseV1 { text, mentions, request_id, question_id } => (
+            HolderCall::Converse {
+                text: text.clone(),
+                mentions: mentions.clone(),
+                request_id: request_id.clone(),
+                question_id: question_id.clone(),
+            },
+            |value| DaemonResponse::SupervisorConverseV1Ok { value },
+        ),
+        R::SupervisorSetPaused { lane_key, paused } => (
+            HolderCall::Control(C::SetPaused { lane_key: lane_key.clone(), paused: *paused }),
+            |value| DaemonResponse::SupervisorSetPausedOk { paused: value["paused"].as_bool().unwrap_or_default() },
+        ),
+        R::SupervisorGlobalPause { paused } => {
+            (HolderCall::Control(C::GlobalPause { paused: *paused }), |result| DaemonResponse::SupervisorControlOk { result })
+        }
+        R::SupervisorGoal { request } => {
+            (HolderCall::Control(C::Goal { request: request.clone() }), |snapshot| DaemonResponse::SupervisorGoalOk { snapshot })
+        }
+        R::SupervisorHandOver { host_id, session_id, instruction } => (
+            HolderCall::Control(C::HandOver {
+                host_id: host_id.clone(),
+                session_id: session_id.clone(),
+                instruction: instruction.clone(),
+            }),
+            |value| DaemonResponse::SupervisorHandOverOk {
+                goal_id: value["goalId"].as_str().unwrap_or_default().to_owned(),
+            },
+        ),
+        R::SupervisorActionUndo { id } => {
+            (HolderCall::Control(C::Undo { id: *id }), |result| DaemonResponse::SupervisorControlOk { result })
+        }
+        R::SupervisorSetup { request } => {
+            (HolderCall::Control(C::Setup { request: request.clone() }), |value| DaemonResponse::SupervisorSetupOk { value })
+        }
+        R::SupervisorSettings { enabled } => {
+            (HolderCall::Control(C::Settings { enabled: *enabled }), |result| DaemonResponse::SupervisorControlOk { result })
+        }
+        R::SupervisorEngine { request } => {
+            (HolderCall::Control(C::Engine { request: request.clone() }), |snapshot| DaemonResponse::SupervisorEngineOk { snapshot })
+        }
+        R::SupervisorDispatch { request } => (
+            HolderCall::Control(C::Dispatch { request: request.clone() }),
+            |result| DaemonResponse::SupervisorDispatchOk { result },
+        ),
+        // The owner's own answer, stop or other pane operation (never a fenced supervisor
+        // request) for a pane on the holder, or on a machine only the holder has paired.
+        R::AgentControl { request, host_id: Some(host_id), supervisor_fence: None, supervisor_account: None } => {
+            if reached_directly(route, host_id).await {
+                return None;
+            }
+            (
+                HolderCall::Control(C::Team { host_id: Some(host_id.clone()), operation: request.clone() }),
+                |result| DaemonResponse::AgentControlOk { result },
+            )
+        }
+        _ => return None,
+    };
+    Some(match forward(route, call).await {
+        Ok(value) => answer(value),
+        Err(failure) => DaemonResponse::Error {
+            message: failure.message.clone(),
+            code: Some(failure.code.clone()),
+            details: Some(failure.to_json()),
+        },
+    })
+}
+
+/// Whether `host_id` is one of this machine's own paired hosts other than the holder: its
+/// panes are controlled from here as before. An unreadable inventory keeps today's path.
+async fn reached_directly(route: &HolderRoute<'_>, host_id: &str) -> bool {
+    let Ok(own) = route.hosts.list().await else {
+        return true;
+    };
+    own.iter()
+        .find(|host| host.host_id == host_id)
+        .is_some_and(|host| route.holder.machine_id.as_deref() != Some(host.machine_id.as_str()))
+}
+
+/// Sends one call to the holder in its names and answers in this machine's. The names come
+/// from the last snapshot read of this holder, or one snapshot read first.
+pub(crate) async fn forward(route: &HolderRoute<'_>, call: HolderCall) -> Result<Value, RequestFailure> {
+    let read_snapshot = matches!(call, HolderCall::Read(SupervisorReadAction::Snapshot));
+    let seen = match route.link.seen_from(route.holder) {
+        Some(seen) if !read_snapshot => seen,
+        _ => {
+            let seen = read_holder_snapshot(route).await?;
+            if read_snapshot {
+                return Ok(seen.snapshot);
+            }
+            seen
+        }
+    };
+    let operation = holder_operation(&seen.names, call)?;
+    let mut value = route.link.forward(route.holder, route.hosts, route.account, operation).await?;
+    seen.names.localize(&mut value);
+    Ok(value)
+}
+
+/// The holder's snapshot read, localized and kept as the names for the calls after it.
+async fn read_holder_snapshot(route: &HolderRoute<'_>) -> Result<HolderSeen, RequestFailure> {
+    let read = Operation::SupervisorRead { request: SupervisorReadAction::Snapshot };
+    let mut snapshot = route.link.forward(route.holder, route.hosts, route.account, read).await?;
+    let own = route.hosts.list().await.unwrap_or_default();
+    let holder_host = own
+        .iter()
+        .find(|host| route.holder.machine_id.as_deref() == Some(host.machine_id.as_str()))
+        .map(|host| host.host_id.clone())
+        .unwrap_or_default();
+    let names = HolderNames::of(&holder_host, &own, &snapshot);
+    names.localize(&mut snapshot);
+    let seen = HolderSeen {
+        holder: route.holder.machine_id.clone(),
+        names,
+        snapshot,
+        reached_at_ms: super::panel::unix_ms(),
+    };
+    route.link.set_seen(seen.clone());
+    Ok(seen)
+}
+
+fn unmapped(code: &str, host: &str) -> RequestFailure {
+    RequestFailure::new(code, format!("the supervisor holder has no name for the pane host {host}"))
+}
+
+/// The paired operation for `call`, every host and session ref it names put in the holder's
+/// names. A pane of this machine the holder has no name for is refused before anything is sent.
+fn holder_operation(names: &HolderNames, call: HolderCall) -> Result<Operation, RequestFailure> {
+    let host = |host: &str| names.to_holder_host(host).map_err(|code| unmapped(code, host));
+    Ok(match call {
+        HolderCall::Read(request) => Operation::SupervisorRead { request },
+        HolderCall::Converse { text, mentions, request_id, question_id } => {
+            let mentions = mentions
+                .iter()
+                .map(|mention| names.to_holder_ref(mention).map_err(|code| unmapped(code, mention)))
+                .collect::<Result<Vec<_>, _>>()?;
+            Operation::SupervisorConverse {
+                input: json!({ "text": text, "mentions": mentions, "requestId": request_id, "questionId": question_id }),
+            }
+        }
+        HolderCall::Control(action) => {
+            let action = match action {
+                SupervisorPeerControl::HandOver { host_id, session_id, instruction } => {
+                    SupervisorPeerControl::HandOver { host_id: host(&host_id)?, session_id, instruction }
+                }
+                SupervisorPeerControl::Team { host_id: Some(target), operation } => {
+                    SupervisorPeerControl::Team { host_id: Some(host(&target)?), operation }
+                }
+                SupervisorPeerControl::Dispatch { request: SupervisorDispatchAction::Submit { message_id, body, host_id, session_id, work } } => {
+                    // A pane on this machine is bound with no host; the holder's `None` is itself.
+                    let bound = match (&host_id, &session_id) {
+                        (Some(target), _) => Some(host(target)?),
+                        (None, Some(_)) => Some(host(ferryx_hub::agent_control::LOCAL_HOST_ID)?),
+                        (None, None) => None,
+                    };
+                    let host_id = bound.filter(|target| target != ferryx_hub::agent_control::LOCAL_HOST_ID);
+                    SupervisorPeerControl::Dispatch {
+                        request: SupervisorDispatchAction::Submit { message_id, body, host_id, session_id, work },
+                    }
+                }
+                other => other,
+            };
+            let action = serde_json::to_value(&action)
+                .map_err(|error| RequestFailure::new("INVALID_REQUEST", error.to_string()))?;
+            Operation::SupervisorControl { action }
+        }
+    })
+}
+
+/// The fields of the desktop snapshot that are the holder's on a standby.
+const HOLDER_SNAPSHOT_FIELDS: [&str; 4] = ["lanes", "watched", "actions", "supervisor"];
+
+/// The desktop snapshot on a standby: this daemon's own lease fields in `hub`, and the
+/// supervisor state from the holder's snapshot read. `hub.holderView` says when the holder was
+/// last reached (`reachedAtMs`) and why it was not now (`error`); after a failed read the last
+/// one read is shown, so the panel is never blanked by a holder that went away.
+/// `hub.selfHostIdOnHolder` is this machine's name on the holder.
+pub(crate) async fn holder_snapshot(route: &HolderRoute<'_>, mut local: Value) -> Value {
+    let read = read_holder_snapshot(route).await;
+    let error = read.as_ref().err().map(|failure| json!({ "code": failure.code, "message": failure.message }));
+    let seen = read.ok().or_else(|| route.link.seen_from(route.holder));
+    if let (Some(seen), Some(fields)) = (&seen, local.as_object_mut()) {
+        for key in HOLDER_SNAPSHOT_FIELDS {
+            fields.insert(key.into(), seen.snapshot.get(key).cloned().unwrap_or(Value::Null));
+        }
+    }
+    if let Some(hub) = local.get_mut("hub").and_then(Value::as_object_mut) {
+        hub.insert(
+            "holderView".into(),
+            json!({ "reachedAtMs": seen.as_ref().map(|seen| seen.reached_at_ms), "error": error }),
+        );
+        hub.insert(
+            "selfHostIdOnHolder".into(),
+            json!(seen.as_ref().and_then(|seen| seen.names.self_on_holder.clone())),
+        );
+    }
+    local
+}

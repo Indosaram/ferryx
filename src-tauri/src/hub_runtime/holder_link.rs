@@ -61,6 +61,20 @@ pub(crate) struct HolderLink {
     refused_host: std::sync::Mutex<Option<(String, crate::scoped_contracts::Epoch)>>,
     /// The last pairing attempt failed for want of an account session.
     needs_login: std::sync::atomic::AtomicBool,
+    /// What this machine last read from the holder's supervisor, for the holder it read it
+    /// from; dropped when the holder changes.
+    seen: std::sync::Mutex<Option<HolderSeen>>,
+}
+
+/// The holder's last snapshot read as this machine kept it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct HolderSeen {
+    /// The holder machine the read came from.
+    pub holder: Option<String>,
+    pub names: super::holder_refs::HolderNames,
+    /// The localized snapshot answer.
+    pub snapshot: Value,
+    pub reached_at_ms: i64,
 }
 
 /// The daemon's one link.
@@ -87,7 +101,21 @@ impl HolderLink {
             attempt: tokio::sync::Mutex::const_new(()),
             refused_host: std::sync::Mutex::new(None),
             needs_login: std::sync::atomic::AtomicBool::new(false),
+            seen: std::sync::Mutex::new(None),
         }
+    }
+
+    /// The last holder read, when it came from `holder`.
+    pub(crate) fn seen_from(&self, holder: &Holder) -> Option<HolderSeen> {
+        self.seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .filter(|seen| seen.holder == holder.machine_id)
+    }
+
+    pub(crate) fn set_seen(&self, seen: HolderSeen) {
+        *self.seen.lock().unwrap_or_else(|e| e.into_inner()) = Some(seen);
     }
 
     fn refused_host(&self) -> Option<(String, crate::scoped_contracts::Epoch)> {
@@ -116,6 +144,7 @@ impl HolderLink {
         }
         *known = id;
         *self.last_attempt.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.seen.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.set_refused_host(None);
         self.needs_login.store(false, std::sync::atomic::Ordering::Relaxed);
         true
@@ -260,12 +289,14 @@ impl HolderLink {
                 holder.label.as_deref(),
             ));
         };
+        let peer = is_peer_operation(&operation);
+        let failure = |error| failure_of(error, holder, peer);
         match hosts.send(&host, operation.clone()).await {
             Err(error) if is_forbidden(&error) => match self.repair_refused(holder, hosts, account, &host).await {
-                Some(repaired) => hosts.send(&repaired, operation).await.map_err(|error| failure_of(error, holder)),
-                None => Err(failure_of(error, holder)),
+                Some(repaired) => hosts.send(&repaired, operation).await.map_err(failure),
+                None => Err(failure(error)),
             },
-            sent => sent.map_err(|error| failure_of(error, holder)),
+            sent => sent.map_err(failure),
         }
     }
 }
@@ -286,19 +317,48 @@ fn is_forbidden(error: &ClientError) -> bool {
 
 /// The code a standby reports when its grant on the holder predates end-to-end attach, so an
 /// end-to-end-only supervisor route was refused before anything was sent: the owner re-pairs.
-pub(crate) const SUPERVISOR_HOLDER_REPAIR_REQUIRED: &str = "SUPERVISOR_HOLDER_REPAIR_REQUIRED";
+pub(crate) const SUPERVISOR_HOLDER_REPAIR_REQUIRED: &str = ferryx_hub::holder::SUPERVISOR_HOLDER_REPAIR_REQUIRED;
 
-/// The holder's refusal as this machine reports it; a transport failure is unavailable.
-fn failure_of(error: ClientError, holder: &Holder) -> RequestFailure {
+/// A standby desktop's read, converse or control (`supervisor/peer/*`, `supervisorPeerV1`).
+fn is_peer_operation(operation: &Operation) -> bool {
+    matches!(
+        operation,
+        Operation::SupervisorRead { .. } | Operation::SupervisorConverse { .. } | Operation::SupervisorControl { .. }
+    )
+}
+
+/// The holder runs a release without the peer routes: its capabilities lack `supervisorPeerV1`
+/// (refused here before anything is sent), or, from a holder that advertised them, a route
+/// answered 404/405 without a typed error body (the client marks such an answer with its
+/// `contentTypeClass`); a typed refusal such as a goal NOT_FOUND is the holder's own answer.
+fn is_outdated_holder(error: &ClientError) -> bool {
+    let Some(machine) = &error.machine_error else {
+        return error.code == "PAIRED_HOST_CAPABILITY_UNAVAILABLE";
+    };
+    let status = machine.details.get("httpStatus").and_then(Value::as_u64);
+    matches!(status, Some(404 | 405)) && machine.details.contains_key("contentTypeClass")
+}
+
+/// The holder's refusal as this machine reports it; a transport failure is unavailable. A
+/// holder that cannot serve a peer operation (`peer`) is reported outdated, naming it.
+fn failure_of(error: ClientError, holder: &Holder, peer: bool) -> RequestFailure {
+    let named = |code: &str, message: &str| {
+        let mut failure = RequestFailure::new(code, message);
+        failure.holder = Some((holder.machine_id.clone(), holder.label.clone()));
+        failure
+    };
+    if peer && is_outdated_holder(&error) {
+        return named(
+            ferryx_hub::holder::SUPERVISOR_HOLDER_OUTDATED,
+            "the supervisor holder runs an older Ferryx without standby desktop support; update it",
+        );
+    }
     let Some(machine) = error.machine_error else {
         if error.code == "REPAIR_REQUIRED" {
-            let mut failure = RequestFailure::new(
+            return named(
                 SUPERVISOR_HOLDER_REPAIR_REQUIRED,
                 "this machine's pairing with the supervisor holder has no end-to-end key; pair it again",
             );
-            failure.status = 409;
-            failure.holder = Some((holder.machine_id.clone(), holder.label.clone()));
-            return failure;
         }
         return RequestFailure::new(
             "SUPERVISOR_UNAVAILABLE",
@@ -559,7 +619,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn holder() -> Holder {
+    pub(crate) fn holder() -> Holder {
         Holder { machine_id: Some("mach-b".into()), label: Some("Laptop B".into()) }
     }
 
@@ -576,6 +636,9 @@ pub(crate) mod tests {
         pub forbid_sends: std::sync::atomic::AtomicUsize,
         /// How many next sends the holder's supervisor refuses with an ordinary FORBIDDEN.
         pub refuse_sends: std::sync::atomic::AtomicUsize,
+        /// The holder's next answers, in order, once the refusals above are spent; a plain
+        /// `{ok: true}` after them.
+        pub replies: parking_lot::Mutex<std::collections::VecDeque<Result<Value, ClientError>>>,
     }
 
     #[async_trait]
@@ -611,10 +674,14 @@ pub(crate) mod tests {
             let body = match operation {
                 Operation::SupervisorObserve { observation } => observation,
                 Operation::SupervisorRequest { envelope } => envelope,
+                Operation::SupervisorRead { request } => serde_json::json!({ "read": request }),
+                Operation::SupervisorConverse { input } => serde_json::json!({ "converse": input }),
+                Operation::SupervisorControl { action } => serde_json::json!({ "control": action }),
+                Operation::LaneLifecycle { operation, body } => serde_json::json!({ "lifecycle": operation, "body": body }),
                 _ => Value::Null,
             };
             self.sent.lock().push((host.host_id.clone(), body));
-            Ok(serde_json::json!({"ok": true}))
+            self.replies.lock().pop_front().unwrap_or_else(|| Ok(serde_json::json!({"ok": true})))
         }
     }
 
@@ -880,11 +947,63 @@ pub(crate) mod tests {
     /// reports a re-pair naming the holder, not an unreachable supervisor.
     #[test]
     fn a_local_repair_refusal_is_reported_as_holder_repair_required() {
-        let failure = failure_of(ClientError::local("REPAIR_REQUIRED"), &holder());
+        let failure = failure_of(ClientError::local("REPAIR_REQUIRED"), &holder(), true);
         assert_eq!(failure.code, SUPERVISOR_HOLDER_REPAIR_REQUIRED);
+        assert_eq!(failure.status, 409);
         assert_eq!(failure.holder, Some((Some("mach-b".into()), Some("Laptop B".into()))));
         assert_eq!(failure.to_json()["holderLabel"], "Laptop B");
-        assert_eq!(failure_of(ClientError::local("TIMEOUT"), &holder()).code, "SUPERVISOR_UNAVAILABLE");
+        assert_eq!(failure_of(ClientError::local("TIMEOUT"), &holder(), true).code, "SUPERVISOR_UNAVAILABLE");
+    }
+
+    /// A holder whose capabilities lack `supervisorPeerV1` (refused before sending), or whose
+    /// peer route answers an untyped 404/405, is outdated and named; a typed NOT_FOUND from the
+    /// holder's supervisor is its own answer, and an older holder refusing a non-peer operation
+    /// stays what it was.
+    #[test]
+    fn a_holder_without_the_peer_routes_is_reported_outdated() {
+        let untyped = |status: u16| {
+            crate::paired_host::client::map_operation_http_error(
+                reqwest::StatusCode::from_u16(status).unwrap(),
+                None,
+                None,
+                b"",
+            )
+        };
+        for error in [ClientError::local("PAIRED_HOST_CAPABILITY_UNAVAILABLE"), untyped(404), untyped(405)] {
+            let failure = failure_of(error.clone(), &holder(), true);
+            assert_eq!(failure.code, ferryx_hub::holder::SUPERVISOR_HOLDER_OUTDATED, "{error:?}");
+            assert_eq!(failure.status, 409);
+            assert_eq!(failure.holder, Some((Some("mach-b".into()), Some("Laptop B".into()))));
+        }
+        let typed = crate::paired_host::client::map_operation_http_error(
+            reqwest::StatusCode::NOT_FOUND,
+            Some(&reqwest::header::HeaderValue::from_static("application/json")),
+            None,
+            br#"{"error":{"code":"NOT_FOUND","message":"no such goal","retryable":false,"requestId":"r","details":{}}}"#,
+        );
+        assert_eq!(failure_of(typed, &holder(), true).code, "NOT_FOUND");
+        assert_eq!(
+            failure_of(ClientError::local("PAIRED_HOST_CAPABILITY_UNAVAILABLE"), &holder(), false).code,
+            "SUPERVISOR_UNAVAILABLE"
+        );
+    }
+
+    /// The capability refusal reaches the caller through `forward` as the outdated holder: one
+    /// attempt, nothing redeemed, the call not repeated.
+    #[tokio::test]
+    async fn a_forwarded_peer_call_to_an_outdated_holder_is_refused_once() {
+        let link = HolderLink::new();
+        let hosts = FakeHosts::default();
+        hosts.hosts.lock().push(host("mach-b", AuthStatus::Paired));
+        hosts.replies.lock().push_back(Err(ClientError::local("PAIRED_HOST_CAPABILITY_UNAVAILABLE")));
+        let account = FakeAccount { session: true, grants: parking_lot::Mutex::new(Vec::new()) };
+        let refused = link
+            .forward(&holder(), &hosts, &account, Operation::SupervisorControl { action: serde_json::json!({"action": "globalPause", "paused": true}) })
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, ferryx_hub::holder::SUPERVISOR_HOLDER_OUTDATED);
+        assert_eq!(hosts.sent.lock().len(), 1);
+        assert!(account.grants.lock().is_empty());
     }
 
     /// Without an account session the not-paired state carries the fix: `ferryx account login`.

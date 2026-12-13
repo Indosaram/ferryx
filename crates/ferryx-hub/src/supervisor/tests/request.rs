@@ -833,6 +833,11 @@ fn wire_codes_map_to_the_contract_statuses() {
         ("MEMORY_UNAVAILABLE", 503),
         ("MEMORY_CONTENT_RETAINED", 409),
         ("MEMORY_REFUSED", 409),
+        ("SUPERVISOR_STANDBY", 409),
+        ("SUPERVISOR_HOLDER_OUTDATED", 409),
+        ("SUPERVISOR_HOLDER_REPAIR_REQUIRED", 409),
+        ("REMOTE_HOST_UNMAPPED", 409),
+        ("INVENTORY_INCOMPLETE", 503),
     ] {
         assert_eq!(status_for_code(code), status, "{code}");
     }

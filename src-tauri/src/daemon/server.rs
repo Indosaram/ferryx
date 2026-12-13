@@ -8547,10 +8547,29 @@ impl DaemonServer {
                         } else { None }
                     } else { None };
                     let mut commit_reply_sent: Option<tokio::sync::oneshot::Sender<()>> = None;
+                    // On standby the lease holder answers the owner's supervisor calls; a
+                    // refused or busy request never goes out. Boxed for the poll frame size.
+                    let mut holder_answer = match req.as_ref() {
+                        Ok(request)
+                            if is_local
+                                && busy_refusal.is_none()
+                                && recovery_refusal.is_none()
+                                && peer_refusal.is_none() =>
+                        {
+                            Box::pin(crate::hub_runtime::holder_response(
+                                self.remote_state(),
+                                request,
+                                pause_peer_refusal.is_some(),
+                            ))
+                            .await
+                        }
+                        _ => None,
+                    };
                     let resp = match req {
                 _ if busy_refusal.is_some() => busy_refusal.take().expect("checked above"),
                 _ if recovery_refusal.is_some() => recovery_refusal.expect("checked above"),
                 _ if peer_refusal.is_some() => peer_refusal.expect("checked above"),
+                _ if holder_answer.is_some() => holder_answer.take().expect("checked above"),
                 // A committed predecessor never serves a local session it transferred: the
                 // successor is that session's only owner (todo 8).
                 Ok(ref request) if request_session_id(request)
