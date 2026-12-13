@@ -8643,6 +8643,11 @@ impl DaemonServer {
         self.spawn_account_reconcile(ACCOUNT_RECONCILE_INTERVAL);
         self.spawn_account_probe_scheduler(crate::agent_accounts::PROBE_SCHEDULER_TICK);
         self.spawn_paired_host_route_forwarder();
+        // Paired hosts' agent sessions, watched whatever the hub or the supervisor lease does.
+        let fleet_owner = Arc::downgrade(&self);
+        crate::paired_host::fleet_watcher::start(self.paired_hosts.clone(), move || {
+            Self::owns_paired_host_inventory(&fleet_owner)
+        });
         // Reconcile an external remote desktop worker. The in-process host starts on the first
         // request that needs it, never here. This may block on the worker pipe, so it runs on a
         // blocking worker and never delays readiness.

@@ -451,6 +451,11 @@ pub struct Capabilities {
     /// nothing, so an older or loopback-only host keeps the exact wire shape it had before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub published_origins: Vec<crate::paired_host::inventory::PublishedOrigin>,
+    /// The host's own reference host id (`FERRYX_HOST_ID`, else `local`) as its capability
+    /// document publishes it. The session refs on the host's event socket name this host or
+    /// `local`. Absent from hosts that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_host_id: Option<String>,
 }
 impl Capabilities {
     pub fn schema_gate(&self) -> SchemaGate {
@@ -649,6 +654,10 @@ pub const LAYOUT_SYNC_CAPABILITY: &str = "layoutSyncV1";
 /// Capability name a host advertises when `POST /api/v1/sessions` accepts `worktreePath`
 /// for verified external/unmanaged Git worktrees of the target workspace.
 pub const EXTERNAL_WORKTREE_SPAWN_CAPABILITY: &str = "externalWorktreeSpawnV1";
+
+/// Capability name a host advertises when its machine event socket (`/api/v1/events`) carries a
+/// `panel.session` frame for every agent transition. A peer without it is polled instead.
+pub const PANEL_SESSION_EVENTS_CAPABILITY: &str = "panelSessionEventsV1";
 
 /// Longest worktree key a layout document may be bucketed under.
 const MAX_SHARED_WORKTREE_KEY_BYTES: usize = 4 + 128;

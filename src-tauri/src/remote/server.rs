@@ -6100,6 +6100,8 @@ fn gateway_capability_names(
         capabilities.push(crate::agent_control::AGENT_CONTROL_EPISODE_ACK_CAPABILITY);
         capabilities.push(crate::agent_control::fence::SUPERVISOR_FENCE_CAPABILITY);
         capabilities.push(crate::agent_control::AGENT_CONTROL_SPAWN_CAPABILITY);
+        // The machine event socket carries a `panel.session` frame for every agent transition.
+        capabilities.push(super::machine_protocol::PANEL_SESSION_EVENTS_CAPABILITY);
         // One browser command per request, on the same backend the remote UI already drives.
         capabilities.push(BROWSER_REMOTE_CAPABILITY);
         if supervisor {
@@ -6249,6 +6251,14 @@ mod gateway_capability_name_tests {
         let names = gateway_capability_names(true, true, true, true, false, false);
         assert!(names.contains(&crate::remote::exec_api::EXEC_CAPABILITY));
         assert!(names.contains(&crate::remote::tcp_forward::TCP_FORWARD_CAPABILITY));
+    }
+
+    #[test]
+    fn only_machine_control_is_told_the_event_socket_carries_panel_sessions() {
+        let capability = crate::remote::machine_protocol::PANEL_SESSION_EVENTS_CAPABILITY;
+        assert!(gateway_capability_names(true, true, true, true, false, false).contains(&capability));
+        assert!(!gateway_capability_names(true, true, false, true, false, false).contains(&capability));
+        assert!(!gateway_capability_names(true, false, true, true, true, true).contains(&capability));
     }
 
     #[test]

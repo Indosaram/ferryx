@@ -1431,6 +1431,21 @@ pub struct PairedDagStream {
     pub lease: CredentialLease,
 }
 
+/// Ticket target of the machine event socket.
+pub const MACHINE_EVENTS_SOCKET_TARGET: &str = "/api/v1/events";
+/// Largest machine event frame: an inventory boundary carries up to 1 MiB of payload.
+pub const MACHINE_EVENTS_MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
+
+/// A live authenticated machine event socket (`/api/v1/events`). Holding the lease keeps it
+/// bound to the generation that authorized it.
+pub struct PairedMachineEvents {
+    pub socket: super::secure_http::PairedSocket,
+    pub lease: CredentialLease,
+    /// The host's own reference host id: besides `local`, the only host a session ref on this
+    /// socket may name. `None` from a host that does not publish one.
+    pub reference_host_id: Option<String>,
+}
+
 /// Transport route taken by a remote desktop socket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoteDesktopRoute {
@@ -2045,6 +2060,53 @@ impl MachineClient {
             .current_generation(host.host_id.clone(), generation)
             .await?;
         Ok(PairedDagStream { socket, lease })
+    }
+
+    /// Opens the paired host's machine event socket (`/api/v1/events`).
+    ///
+    /// The capability round trip runs through the same executor as every machine operation,
+    /// so the host's `machineId` and its machine/control grant are bound before any frame is
+    /// read. A host that does not advertise [`m::PANEL_SESSION_EVENTS_CAPABILITY`] is refused
+    /// with `PAIRED_HOST_CAPABILITY_UNAVAILABLE`, which the fleet watcher answers by polling.
+    pub async fn attach_machine_events(
+        &self,
+        service: &PairedHostService,
+        host_id: String,
+        generation: Epoch,
+    ) -> Result<PairedMachineEvents> {
+        let response = self
+            .execute_with_capability(
+                service,
+                OperationRequest {
+                    host_id: host_id.clone(),
+                    generation,
+                    operation: Operation::Capabilities,
+                },
+                Some(m::PANEL_SESSION_EVENTS_CAPABILITY),
+            )
+            .await?;
+        let OperationResult::Capabilities(caps) = response.result else {
+            return Err(ClientError::local("PAIRED_HOST_INVALID_RESPONSE"));
+        };
+        let (host, lease) = service.capture_operation(host_id, generation).await?;
+        let (socket, _) = self
+            .open_socket(
+                &host,
+                &lease,
+                &["api", "v1", "events"].map(str::to_owned),
+                &[],
+                MACHINE_EVENTS_SOCKET_TARGET,
+                MACHINE_EVENTS_MAX_FRAME_BYTES,
+            )
+            .await?;
+        service
+            .current_generation(host.host_id.clone(), generation)
+            .await?;
+        Ok(PairedMachineEvents {
+            socket,
+            lease,
+            reference_host_id: caps.reference_host_id,
+        })
     }
 
     /// Opens a ticketed WebSocket on the paired host. The ticket and the socket
@@ -3552,6 +3614,7 @@ mod capabilities_cache_tests {
             schema_fingerprint: None,
             schema_major: None,
             published_origins: Vec::new(),
+            reference_host_id: None,
         }
     }
 

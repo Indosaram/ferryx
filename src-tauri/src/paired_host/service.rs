@@ -698,6 +698,17 @@ impl PairedHostService {
     pub async fn list(&self) -> Result<Vec<HostView>> {
         self.run(|store| Ok(store.list())).await
     }
+    /// The private directory holding this inventory; daemon state about paired hosts lives
+    /// beside it. `None` when the inventory lock is poisoned.
+    pub(crate) async fn data_directory(&self) -> Option<PathBuf> {
+        let inventory = Arc::clone(&self.inventory);
+        crate::ipc::run_blocking(move || {
+            Ok(inventory.lock().ok().map(|owner| owner.directory.clone()))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
     pub(crate) async fn paired_machine_epochs(&self) -> Result<std::collections::BTreeMap<String, String>> {
         self.run(|store| Ok(store.paired_machine_epochs())).await
     }
