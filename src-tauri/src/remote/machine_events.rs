@@ -582,8 +582,20 @@ pub(crate) async fn serve(
                     Err(broadcast::error::RecvError::Closed) => agent_open = false,
                 },
                 Some(work) = out_rx.recv() => {
-                    let frame = panel_work_frame(&host_id, &work, is_owner());
+                    let owner = is_owner();
+                    let frame = panel_work_frame(&host_id, &work, owner);
                     if !push_text(&mut socket, frame).await { return; }
+                    // A failed owner read went out as `panel.resync`, which latency samples skip.
+                    if !(owner && work.failed) {
+                        tracing::info!(
+                            target: "ferryx::panel_latency",
+                            stage = "host_sent",
+                            session_ref = format_args!("{host_id}:{}", work.observation.session_id),
+                            sequence = work.observation.sequence,
+                            state = ?work.observation.state,
+                            unix_ms = crate::paired_host::direct_wire::unix_now_ms(),
+                        );
+                    }
                 },
                 frame = panel_rx.recv(), if panel_open => match frame {
                     Ok(frame) => {

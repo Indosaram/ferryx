@@ -855,6 +855,18 @@ impl HostTask {
                 true
             }
             Some("panel.session") => {
+                // Bound outside the macro: its expansion imports tracing's own `Value`.
+                let session_ref = frame.get("sessionRef").and_then(Value::as_str).unwrap_or("");
+                let sequence = frame.get("sequence").and_then(Value::as_u64);
+                let state = frame.get("state").and_then(Value::as_str).unwrap_or("");
+                tracing::info!(
+                    target: "ferryx::panel_latency",
+                    stage = "watcher_recv",
+                    %session_ref,
+                    sequence,
+                    %state,
+                    unix_ms = now_ms(),
+                );
                 self.panel_session(&frame, own_host_id);
                 true
             }

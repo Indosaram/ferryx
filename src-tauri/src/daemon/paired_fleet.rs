@@ -125,6 +125,14 @@ async fn forward(
                 }
                 seen.insert(session.session_ref.clone(), fingerprint);
                 send_session(&desktop, &session);
+                tracing::info!(
+                    target: "ferryx::panel_latency",
+                    stage = "desktop_fwd",
+                    session_ref = %session.session_ref,
+                    sequence = session.event_sequence,
+                    state = %session.state,
+                    unix_ms = crate::paired_host::direct_wire::unix_now_ms(),
+                );
             }
             Ok(FleetChange::Removed(reference)) => {
                 seen.remove(&reference);
