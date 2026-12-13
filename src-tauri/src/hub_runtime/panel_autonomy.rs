@@ -350,16 +350,15 @@ impl ferryx_hub::meta::mhc_supervisor::FleetSource for FullFleet {
     }
 }
 
-/// The paired hosts' rows of the daemon's fleet watcher, stale ones included, as the hub's
+/// The paired hosts the daemon's fleet watcher follows, with their rows, as the hub's
 /// `/api/agent/sessions` board reads them.
 pub(super) struct PairedFleet {
     pub(super) state: Arc<RemoteGatewayState>,
 }
 
-#[async_trait]
-impl ferryx_hub::meta::mhc_supervisor::FleetSource for PairedFleet {
-    async fn list(&self) -> ferryx_hub::error::Result<Vec<FleetSession>> {
-        Ok(self.state.paired_fleet().map(|watcher| watcher.snapshot()).unwrap_or_default())
+impl ferryx_hub::sessions::live::PairedHosts for PairedFleet {
+    fn hosts(&self) -> Vec<ferryx_hub::sessions::live::PairedHost> {
+        self.state.paired_fleet().map(|watcher| watcher.hosts()).unwrap_or_default()
     }
 }
 

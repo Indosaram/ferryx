@@ -2,36 +2,38 @@ use super::*;
 use crate::agent_control::RecordingControl;
 use crate::fleet::{merge_sessions, InventoryEntry};
 
-/// The daemon's fleet watcher as the hub sees it: the paired hosts' rows.
+/// The daemon's fleet watcher as the hub sees it: the paired hosts and their rows.
 #[derive(Default)]
 struct PairedFleet {
-    sessions: std::sync::Mutex<Vec<FleetSession>>,
+    hosts: std::sync::Mutex<Vec<PairedHost>>,
 }
 
 impl PairedFleet {
-    fn hold(&self, rows: &[(&str, Value)]) {
-        *self.sessions.lock().unwrap() = rows
+    /// Follows `hosts`, in host order: whether contact with each is lost, and its list entries.
+    fn hold(&self, hosts: &[(&str, bool, Vec<Value>)]) {
+        *self.hosts.lock().unwrap() = hosts
             .iter()
-            .flat_map(|(host, entry)| {
-                merge_sessions(
+            .map(|(host, stale, entries)| PairedHost {
+                host_id: (*host).to_owned(),
+                stale: *stale,
+                sessions: merge_sessions(
                     &std::collections::HashMap::new(),
                     &[InventoryEntry {
                         host_id: (*host).to_owned(),
-                        sessions: vec![entry.clone()],
+                        sessions: entries.clone(),
                         error: None,
-                        stale: false,
+                        stale: *stale,
                     }],
                     0,
-                )
+                ),
             })
             .collect();
     }
 }
 
-#[async_trait::async_trait]
-impl FleetSource for PairedFleet {
-    async fn list(&self) -> Result<Vec<FleetSession>> {
-        Ok(self.sessions.lock().unwrap().clone())
+impl PairedHosts for PairedFleet {
+    fn hosts(&self) -> Vec<PairedHost> {
+        self.hosts.lock().unwrap().clone()
     }
 }
 
@@ -94,17 +96,17 @@ async fn the_board_lists_the_hosts_the_fleet_watcher_follows() {
             .collect()
     };
 
-    fleet.hold(&[("studio", entry("b", "idle", None))]);
-    let board = shape(&paired_snapshots(Some(&fleet)).await, Utc::now());
+    fleet.hold(&[("studio", false, vec![entry("b", "idle", None)])]);
+    let board = shape(&paired_snapshots(Some(&fleet)), Utc::now());
     assert_eq!(machines(&board), vec!["studio"]);
     assert!(send_on(&control, Some(&fleet), "mini", "a", "hi").await.is_err());
 
     // A newly paired host is on the board, with its sessions, as soon as the watcher has rows.
     fleet.hold(&[
-        ("mini", entry("a", "blocked", Some(json!({"id": "p1", "question": "Proceed?"})))),
-        ("studio", entry("b", "idle", None)),
+        ("mini", false, vec![entry("a", "blocked", Some(json!({"id": "p1", "question": "Proceed?"})))]),
+        ("studio", false, vec![entry("b", "idle", None)]),
     ]);
-    let board = shape(&paired_snapshots(Some(&fleet)).await, Utc::now());
+    let board = shape(&paired_snapshots(Some(&fleet)), Utc::now());
     assert_eq!(machines(&board), vec!["mini", "studio"]);
     assert_eq!(board["sessions"][0]["machine"], "mini");
     assert_eq!(board["sessions"][0]["state"], "question");
@@ -116,8 +118,8 @@ async fn the_board_lists_the_hosts_the_fleet_watcher_follows() {
     );
 
     // A forgotten host leaves the watcher, and with it the board and the action targets.
-    fleet.hold(&[("studio", entry("b", "idle", None))]);
-    let board = shape(&paired_snapshots(Some(&fleet)).await, Utc::now());
+    fleet.hold(&[("studio", false, vec![entry("b", "idle", None)])]);
+    let board = shape(&paired_snapshots(Some(&fleet)), Utc::now());
     assert_eq!(machines(&board), vec!["studio"]);
     assert!(board["sessions"]
         .as_array()
@@ -125,6 +127,38 @@ async fn the_board_lists_the_hosts_the_fleet_watcher_follows() {
         .iter()
         .all(|row| row["machine"] != "mini"));
     assert!(send_on(&control, Some(&fleet), "mini", "a", "hi").await.is_err());
+}
+
+/// A paired host the watcher lost contact with is reported unreachable, as a hung local host is,
+/// never with its last sessions as live. A host with no session is listed and can be acted on.
+#[tokio::test]
+async fn an_unreachable_paired_host_is_not_live_and_an_empty_one_is_listed() {
+    let fleet = PairedFleet::default();
+    let control = RecordingControl::default();
+    fleet.hold(&[
+        ("empty", false, Vec::new()),
+        ("mini", true, vec![entry("a", "working", None)]),
+    ]);
+    let board = shape(&paired_snapshots(Some(&fleet)), Utc::now());
+    assert_eq!(
+        board["machines"],
+        json!([
+            {"machine": "empty", "ok": true, "error": null, "session_count": 0},
+            {"machine": "mini", "ok": false, "error": "host mini is unreachable", "session_count": 0},
+        ])
+    );
+    assert_eq!(board["sessions"], json!([]));
+    assert_eq!(board["counts"]["working"], 0);
+
+    send_on(&control, Some(&fleet), "empty", "a", "hi").await.unwrap();
+    assert!(
+        matches!(control.ops().last(), Some((Some(host), AgentOp::Send { .. })) if host == "empty")
+    );
+    // An unreachable host is still a paired host: the action goes out and fails or not there.
+    interrupt_on(&control, Some(&fleet), "mini", "a").await.unwrap();
+    assert!(
+        matches!(control.ops().last(), Some((Some(host), AgentOp::Stop { .. })) if host == "mini")
+    );
 }
 
 #[tokio::test]
@@ -158,7 +192,7 @@ async fn board_actions_reach_the_pane_through_agent_control() {
 
     // A paired host the fleet watcher follows is a valid target.
     let fleet = PairedFleet::default();
-    fleet.hold(&[("mini", entry("b", "idle", None))]);
+    fleet.hold(&[("mini", false, vec![entry("b", "idle", None)])]);
     send_on(c, Some(&fleet), "mini", "b", "hi").await.unwrap();
     assert!(
         matches!(control.ops().last(), Some((Some(host), AgentOp::Send { .. })) if host == "mini")

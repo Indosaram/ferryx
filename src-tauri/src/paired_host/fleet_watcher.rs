@@ -34,6 +34,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use ferryx_hub::fleet::{merge_sessions, InventoryEntry};
+use ferryx_hub::sessions::live::PairedHost;
 use ferryx_hub::supervisor::panel_contract::{
     attention_group, AttentionActivity, AttentionCompletion, AttentionDemand, AttentionRead,
     FleetSession, SessionRef,
@@ -140,6 +141,8 @@ type Rows = BTreeMap<String, BTreeMap<String, FleetSession>>;
 /// The watched rows of every paired host and the change feed over them.
 pub struct PairedFleetWatcher {
     rows: parking_lot::Mutex<Rows>,
+    /// The hosts followed, sessions or not: true while contact with the host is lost.
+    followed: parking_lot::Mutex<BTreeMap<String, bool>>,
     changes: broadcast::Sender<FleetChange>,
     dirty: tokio::sync::Notify,
     writes: watch::Sender<u64>,
@@ -175,6 +178,7 @@ impl PairedFleetWatcher {
     fn new(backoff_jitter: fn() -> f64) -> Arc<Self> {
         Arc::new(Self {
             rows: parking_lot::Mutex::new(BTreeMap::new()),
+            followed: parking_lot::Mutex::new(BTreeMap::new()),
             changes: broadcast::channel(CHANGE_CAPACITY).0,
             dirty: tokio::sync::Notify::new(),
             writes: watch::channel(0).0,
@@ -215,6 +219,29 @@ impl PairedFleetWatcher {
             .values()
             .flat_map(|sessions| sessions.values().cloned())
             .collect()
+    }
+
+    /// Every host followed or still holding rows, in host id order, with its rows. A host is
+    /// stale while contact with it is lost, and while it only has rows restored from disk.
+    pub fn hosts(&self) -> Vec<PairedHost> {
+        let rows = self.rows.lock().clone();
+        let mut hosts: BTreeMap<String, PairedHost> = self
+            .followed
+            .lock()
+            .iter()
+            .map(|(host_id, stale)| {
+                let host = PairedHost { host_id: host_id.clone(), stale: *stale, sessions: Vec::new() };
+                (host_id.clone(), host)
+            })
+            .collect();
+        for (host_id, sessions) in rows {
+            let host = hosts
+                .entry(host_id.clone())
+                .or_insert_with(|| PairedHost { host_id, stale: true, sessions: Vec::new() });
+            host.stale |= sessions.values().any(|session| session.stale);
+            host.sessions = sessions.into_values().collect();
+        }
+        hosts.into_values().collect()
     }
 
     /// Changes from now on. A lagged receiver should read [`Self::snapshot`] again.
@@ -334,6 +361,9 @@ impl PairedFleetWatcher {
     }
 
     fn set_stale(&self, host_id: &str) {
+        if let Some(stale) = self.followed.lock().get_mut(host_id) {
+            *stale = true;
+        }
         let changed: Vec<FleetChange> = {
             let mut rows = self.rows.lock();
             let Some(sessions) = rows.get_mut(host_id) else { return };
@@ -347,6 +377,13 @@ impl PairedFleetWatcher {
                 .collect()
         };
         self.emit(changed);
+    }
+
+    /// The host answered: contact with it is no longer lost.
+    fn reached(&self, host_id: &str) {
+        if let Some(stale) = self.followed.lock().get_mut(host_id) {
+            *stale = false;
+        }
     }
 
     fn drop_host(&self, host_id: &str) {
@@ -380,6 +417,7 @@ impl PairedFleetWatcher {
         while alive() {
             if let Ok(Some(hosts)) = tokio::time::timeout(HOST_REFRESH, transport.hosts()).await {
                 let current: HashSet<String> = hosts.iter().map(|host| host.host_id.clone()).collect();
+                self.followed.lock().retain(|host_id, _| current.contains(host_id));
                 watched.retain(|host_id, (_, task)| {
                     let keep = current.contains(host_id);
                     if !keep {
@@ -402,6 +440,7 @@ impl PairedFleetWatcher {
                         continue;
                     }
                     let host_id = host.host_id.clone();
+                    self.followed.lock().insert(host_id.clone(), false);
                     let (sender, receiver) = watch::channel(host);
                     let task = tasks.spawn(
                         HostTask::new(Arc::clone(&self), Arc::clone(&transport), receiver).run(),
@@ -802,6 +841,7 @@ impl HostTask {
             return false;
         };
         self.watcher.replace_host(&host.host_id, rows_of(&host, sessions.clone()));
+        self.watcher.reached(&host.host_id);
         self.lost_at = None;
         self.stale = false;
         true
@@ -1087,14 +1127,10 @@ impl FleetTransport for DaemonTransport {
     async fn hosts(&self) -> Option<Vec<WatchedHost>> {
         // A fenced inventory says nothing about which hosts are gone: their rows stay and go
         // stale. Only a readable inventory without a host (a forget or revoke) drops its rows.
-        if !self.service.available().await {
-            tracing::debug!("the paired-host inventory is unavailable; paired rows are kept");
-            return None;
-        }
-        let hosts = match self.service.list().await {
+        let hosts = match self.service.list_unfenced().await {
             Ok(hosts) => hosts,
             Err(error) => {
-                tracing::warn!(code = %error.code, "the paired hosts were not listed; paired rows are kept");
+                tracing::debug!(code = %error.code, "the paired hosts were not listed; paired rows are kept");
                 return None;
             }
         };

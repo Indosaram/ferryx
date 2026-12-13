@@ -612,6 +612,36 @@ async fn a_forgotten_host_loses_its_rows() {
     assert!(watcher.snapshot().is_empty());
 }
 
+/// `hosts` lists every followed host, one with no session too: stale while it is offline, fresh
+/// once it answers again, gone once it is forgotten.
+#[tokio::test(start_paused = true)]
+async fn hosts_lists_every_followed_host_with_its_reachability() {
+    let fake = Fake::new(vec![entry("s1", "working", None)]);
+    let watcher = start(&fake);
+    let mut changes = connect(&fake, &watcher, &["s1"]).await;
+    let view = |watcher: &PairedFleetWatcher| -> Vec<(String, bool, usize)> {
+        watcher.hosts().into_iter().map(|host| (host.host_id, host.stale, host.sessions.len())).collect()
+    };
+    assert_eq!(view(&watcher), vec![(HOST.to_owned(), false, 1)]);
+
+    fake.set_online(false);
+    assert!(upserted(&mut changes).await.stale);
+    assert_eq!(view(&watcher), vec![(HOST.to_owned(), true, 1)]);
+
+    // Back online with no session left: the host is still followed, fresh and empty.
+    fake.sessions.lock().clear();
+    fake.set_online(true);
+    fake.attached(2).await;
+    fake.send(boundary(&[]));
+    assert_eq!(next(&mut changes).await, FleetChange::Removed(reference("s1")));
+    assert_eq!(view(&watcher), vec![(HOST.to_owned(), false, 0)]);
+
+    // The paused clock runs the next inventory refresh before this sleep returns.
+    *fake.hosts.lock() = Some(Vec::new());
+    tokio::time::sleep(HOST_REFRESH * 2).await;
+    assert!(watcher.hosts().is_empty(), "a forgotten host is not followed");
+}
+
 #[tokio::test(start_paused = true)]
 async fn touch_announces_a_held_row_again_and_nothing_for_an_unknown_one() {
     let fake = Fake::new(vec![entry("s1", "working", None)]);
@@ -1027,7 +1057,7 @@ impl FleetTransport for CountingHosts {
 
 /// A fenced inventory (another process wrote an invalid file) keeps the paired rows, stale,
 /// instead of removing every host and persisting an empty fleet.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_fenced_inventory_keeps_the_rows_stale() {
     let root = tempfile::tempdir().expect("temp dir");
     let host = cloud_box(root.path());

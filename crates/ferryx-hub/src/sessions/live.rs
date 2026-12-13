@@ -2,7 +2,6 @@
 //! `AgentControl`, and of every paired host the daemon's fleet watcher follows, read from its
 //! rows. `shape` is the board JSON omo-gateway served; send / interrupt / answer act on a pane
 //! through `AgentControl`. `/api/agent/sessions` serves both.
-use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -13,25 +12,37 @@ use uuid::Uuid;
 
 use crate::agent_control::{AgentControl, AgentOp};
 use crate::error::{HubError, Result};
-use crate::meta::mhc_supervisor::FleetSource;
 use crate::supervisor::panel_contract::FleetSession;
 
 pub const PREVIEW_CHARS: usize = 400;
 const LIST_TIMEOUT: Duration = Duration::from_secs(5);
 
 static CONTROL: OnceLock<Arc<dyn AgentControl>> = OnceLock::new();
-static PAIRED: OnceLock<Arc<dyn FleetSource>> = OnceLock::new();
+static PAIRED: OnceLock<Arc<dyn PairedHosts>> = OnceLock::new();
 
-/// Gives the sessions engine the hub's agent control and the paired hosts' sessions (the
-/// daemon's fleet watcher). Without them the board is empty, as omo's was with no hosts
-/// configured.
-pub fn install(control: Arc<dyn AgentControl>, paired: Arc<dyn FleetSource>) {
+/// A paired host the daemon's fleet watcher follows, with its sessions.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PairedHost {
+    pub host_id: String,
+    /// Contact with the host is lost: its sessions are the last ones heard from it.
+    pub stale: bool,
+    pub sessions: Vec<FleetSession>,
+}
+
+/// The paired hosts the daemon's fleet watcher follows, sessions or not, in host id order.
+pub trait PairedHosts: Send + Sync {
+    fn hosts(&self) -> Vec<PairedHost>;
+}
+
+/// Gives the sessions engine the hub's agent control and the paired hosts (the daemon's fleet
+/// watcher). Without them the board is empty, as omo's was with no hosts configured.
+pub fn install(control: Arc<dyn AgentControl>, paired: Arc<dyn PairedHosts>) {
     let _ = CONTROL.set(control);
     let _ = PAIRED.set(paired);
 }
 
-/// The paired hosts' sessions [`install`] gave the hub, if any.
-pub fn paired() -> Option<Arc<dyn FleetSource>> {
+/// The paired hosts [`install`] gave the hub, if any.
+pub fn paired() -> Option<Arc<dyn PairedHosts>> {
     PAIRED.get().cloned()
 }
 
@@ -129,11 +140,11 @@ fn last_local() -> &'static RwLock<Option<Vec<Snapshot>>> {
 }
 
 /// This machine's last listed sessions, or a fresh list through `control` when `refresh` is set
-/// or nothing was listed yet, followed by every paired host's rows in `paired`.
+/// or nothing was listed yet, followed by every paired host in `paired`.
 pub async fn snapshots_on(
     control: &dyn AgentControl,
     pool: &SqlitePool,
-    paired: Option<&dyn FleetSource>,
+    paired: Option<&dyn PairedHosts>,
     refresh: bool,
 ) -> Vec<Snapshot> {
     let cached = if refresh {
@@ -152,7 +163,7 @@ pub async fn snapshots_on(
             local
         }
     };
-    snapshots.extend(paired_snapshots(paired).await);
+    snapshots.extend(paired_snapshots(paired));
     snapshots
 }
 
@@ -167,33 +178,22 @@ fn remember(snapshots: &[Snapshot]) {
         .unwrap_or_else(|poison| poison.into_inner()) = Some(snapshots.to_vec());
 }
 
-/// The paired hosts' sessions in `paired`. A host the watcher no longer follows (forgotten or
-/// revoked) has none; an unreachable one keeps its last rows.
-async fn paired_sessions(paired: Option<&dyn FleetSource>) -> Vec<FleetSession> {
-    let Some(paired) = paired else {
-        return Vec::new();
-    };
-    match paired.list().await {
-        Ok(sessions) => sessions,
-        Err(error) => {
-            tracing::warn!(%error, "the paired sessions were not read");
-            Vec::new()
-        }
-    }
-}
-
-/// One snapshot per paired host that has a session, in host order.
-async fn paired_snapshots(paired: Option<&dyn FleetSource>) -> Vec<Snapshot> {
-    let mut hosts: BTreeMap<String, Vec<LiveSession>> = BTreeMap::new();
-    for session in paired_sessions(paired).await {
-        hosts
-            .entry(session.host_id.clone())
-            .or_default()
-            .push(LiveSession::from_fleet(&session));
-    }
-    hosts
+/// One snapshot per paired host the fleet watcher follows, in host order. A host it lost contact
+/// with is not an answer: like a hung local host, it reports why, rather than its last sessions
+/// as if they were live.
+fn paired_snapshots(paired: Option<&dyn PairedHosts>) -> Vec<Snapshot> {
+    paired
+        .map(PairedHosts::hosts)
+        .unwrap_or_default()
         .into_iter()
-        .map(|(host, sessions)| (host, Ok(sessions)))
+        .map(|host| {
+            let snapshot = if host.stale {
+                Err(format!("host {} is unreachable", host.host_id))
+            } else {
+                Ok(host.sessions.iter().map(LiveSession::from_fleet).collect())
+            };
+            (host.host_id, snapshot)
+        })
         .collect()
 }
 
@@ -282,16 +282,12 @@ pub fn shape(snapshots: &[Snapshot], now: DateTime<Utc>) -> Value {
     })
 }
 
-/// Which session a board action targets; a host the fleet watcher does not follow is refused.
-async fn target(paired: Option<&dyn FleetSource>, machine: &str) -> Result<Option<String>> {
+/// Which host a board action targets; a host the fleet watcher does not follow is refused.
+fn target(paired: Option<&dyn PairedHosts>, machine: &str) -> Result<Option<String>> {
     if machine == "local" {
         return Ok(None);
     }
-    if paired_sessions(paired)
-        .await
-        .iter()
-        .any(|session| session.host_id == machine)
-    {
+    if paired.is_some_and(|paired| paired.hosts().iter().any(|host| host.host_id == machine)) {
         Ok(Some(machine.to_owned()))
     } else {
         Err(HubError::message(format!(
@@ -302,7 +298,7 @@ async fn target(paired: Option<&dyn FleetSource>, machine: &str) -> Result<Optio
 
 pub(crate) async fn send_on(
     control: &dyn AgentControl,
-    paired: Option<&dyn FleetSource>,
+    paired: Option<&dyn PairedHosts>,
     machine: &str,
     session_id: &str,
     text: &str,
@@ -311,7 +307,7 @@ pub(crate) async fn send_on(
     if text.is_empty() {
         return Err(HubError::message("text is required"));
     }
-    let host = target(paired, machine).await?;
+    let host = target(paired, machine)?;
     control
         .execute(
             host.as_deref(),
@@ -326,11 +322,11 @@ pub(crate) async fn send_on(
 
 pub(crate) async fn interrupt_on(
     control: &dyn AgentControl,
-    paired: Option<&dyn FleetSource>,
+    paired: Option<&dyn PairedHosts>,
     machine: &str,
     session_id: &str,
 ) -> Result<Value> {
-    let host = target(paired, machine).await?;
+    let host = target(paired, machine)?;
     control
         .execute(
             host.as_deref(),
@@ -346,7 +342,7 @@ pub(crate) async fn interrupt_on(
 /// is typed as the answer, as omo's `answer` took free text.
 pub(crate) async fn answer_on(
     control: &dyn AgentControl,
-    paired: Option<&dyn FleetSource>,
+    paired: Option<&dyn PairedHosts>,
     machine: &str,
     session_id: &str,
     text: &str,
@@ -356,7 +352,7 @@ pub(crate) async fn answer_on(
     if text.is_empty() {
         return Err(HubError::message("text is required"));
     }
-    let host = target(paired, machine).await?;
+    let host = target(paired, machine)?;
     let read = control
         .execute(
             host.as_deref(),
