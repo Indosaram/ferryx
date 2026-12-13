@@ -605,7 +605,20 @@ pub(crate) async fn send_now(
     )
     .await
     {
-        Ok(()) => Ok(serde_json::json!({"status": "sent"}).to_string()),
+        Ok(()) => {
+            let mut recipients = to.clone();
+            recipients.extend(cc.iter().cloned());
+            recipients.extend(bcc.iter().cloned());
+            let _ = ctx.with_db(|conn| {
+                crate::ffi::gatekeeper_api::auto_approve_recipients(
+                    conn,
+                    &request.account_id,
+                    &recipients,
+                    true,
+                )
+            });
+            Ok(serde_json::json!({"status": "sent"}).to_string())
+        }
         Err(err) if use_xoauth2 && is_oauth_auth_error(&err) => {
             let _ = ctx.with_db(|conn| {
                 Ok(conn.execute(
@@ -620,9 +633,9 @@ pub(crate) async fn send_now(
                     refreshed_creds,
                     true,
                     from,
-                    to,
-                    cc,
-                    bcc,
+                    to.clone(),
+                    cc.clone(),
+                    bcc.clone(),
                     subject,
                     body_text,
                     body_html,
@@ -634,7 +647,20 @@ pub(crate) async fn send_now(
                 )
                 .await
                 {
-                    Ok(()) => Ok(serde_json::json!({"status": "sent"}).to_string()),
+                    Ok(()) => {
+                        let mut recipients = to;
+                        recipients.extend(cc);
+                        recipients.extend(bcc);
+                        let _ = ctx.with_db(|conn| {
+                            crate::ffi::gatekeeper_api::auto_approve_recipients(
+                                conn,
+                                &request.account_id,
+                                &recipients,
+                                true,
+                            )
+                        });
+                        Ok(serde_json::json!({"status": "sent"}).to_string())
+                    }
                     Err(MailFfiError::Core(ferryx_mail_core::error::AppError::DeliveryUncertain(error))) => {
                         ctx.with_db(|conn| queue_uncertain_delivery(conn, &request, &error))
                     }

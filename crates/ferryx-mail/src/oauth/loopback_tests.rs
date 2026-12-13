@@ -76,6 +76,7 @@ fn loopback_start_uses_generated_redirect_and_identity_binding() {
             login_hint: Some("bound.user+mail@example.com".to_string()),
             expected_google_sub: Some("google-subject-42".to_string()),
             reauthorize_account_id: None,
+            scope_profile: None,
         },
     )
     .unwrap();
@@ -115,6 +116,7 @@ fn accept_loop_exits_on_cancel() {
         redirect_uri: "http://localhost".to_string(),
         expected_google_sub: None,
         reauthorize_account_id: None,
+        scope_profile: None,
         created_at: std::time::Instant::now(),
     };
     crate::state::pending_pkce().insert(state.to_string(), entry);

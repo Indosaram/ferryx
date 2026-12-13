@@ -55,6 +55,14 @@ pub struct EmailSummary {
     pub is_starred: bool,
     pub is_draft: bool,
     pub has_attachments: bool,
+    #[serde(default)]
+    pub smart_category: Option<String>,
+    #[serde(default)]
+    pub is_pinned: bool,
+    #[serde(default)]
+    pub snoozed_until: Option<String>,
+    #[serde(default)]
+    pub reminder_at: Option<String>,
 }
 
 /// Full email detail including body and attachments (flat — kept for internal use).
@@ -106,6 +114,10 @@ mod tests {
             is_starred: true,
             is_draft: false,
             has_attachments: false,
+            smart_category: Some("personal".to_string()),
+            is_pinned: true,
+            snoozed_until: None,
+            reminder_at: None,
         };
 
         let json = serde_json::to_string(&summary).unwrap();

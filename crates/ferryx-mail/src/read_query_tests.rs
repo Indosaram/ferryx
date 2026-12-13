@@ -449,3 +449,44 @@ fn hub_cursor_walks_insert_order_without_losing_ties_or_late_mail() {
         ["em1", "em2"]
     );
 }
+
+#[test]
+fn hydrate_remote_search_envelopes_inserts_without_advancing_last_synced_uid() {
+    let ctx = fixture();
+    ctx.with_db(|conn| {
+        conn.execute("UPDATE folders SET last_synced_uid = 10 WHERE id = 'fold1'", [])?;
+        let env = ferryx_mail_core::imap_client::ImapEnvelope {
+            uid: 500,
+            message_id: "<remote-500@example.com>".to_string(),
+            in_reply_to: None,
+            subject: "Weekly digest from server".to_string(),
+            from_address: "newsletter@example.com".to_string(),
+            from_name: Some("Digest".to_string()),
+            to_addresses: vec!["user@example.com".to_string()],
+            cc_addresses: vec![],
+            date: "2023-05-01T12:00:00Z".to_string(),
+            flags: vec!["Seen".to_string()],
+            size: 1200,
+            has_attachments: false,
+            attachments: vec![],
+        };
+        let hydrated = hydrate_remote_search_envelopes(conn, "acc1", "fold1", &[env]).unwrap();
+        assert_eq!(hydrated, 1);
+
+        let last_uid: i64 = conn.query_row(
+            "SELECT last_synced_uid FROM folders WHERE id = 'fold1'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(last_uid, 10, "remote search hydration must not advance last_synced_uid");
+
+        let smart_cat: Option<String> = conn.query_row(
+            "SELECT smart_category FROM emails WHERE uid = 500",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(smart_cat.as_deref(), Some("newsletter"));
+        Ok(())
+    })
+    .unwrap();
+}

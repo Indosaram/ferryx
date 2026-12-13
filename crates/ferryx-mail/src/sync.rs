@@ -704,12 +704,13 @@ fn sync_envelopes_with_snapshots(
         let existing = existing_uids(&transaction, &folder.id, &merged)?;
         merged.retain(|env| !existing.contains(&env.uid));
     }
-    let (inserted, arrivals) = insert_envelopes_with_arrivals(
+    let (inserted, arrivals, pending_screened) = insert_envelopes_with_arrivals_inner(
         &transaction,
         account_id,
         &current_folder,
         &merged,
         server_uid_validity,
+        rebuilding_baseline,
     )?;
     if let Some(snapshot) = reconciliation {
         // The newest page covers the entire mailbox only when the mailbox's
@@ -744,7 +745,24 @@ fn sync_envelopes_with_snapshots(
     if let Some(snapshot) = flag_snapshot {
         reconciliation::apply(&transaction, folder, snapshot)?;
     }
+    let pending_count = if !pending_screened.is_empty() {
+        crate::ffi::gatekeeper_api::pending_count_for_account(&transaction, account_id)
+    } else {
+        0
+    };
     transaction.commit()?;
+    if !rebuilding_baseline {
+        for screened in pending_screened {
+            crate::ffi::emit_gatekeeper_pending_event(
+                account_id,
+                &screened.sender_email,
+                screened.sender_name.as_deref(),
+                &screened.email_id,
+                &screened.subject,
+                pending_count,
+            );
+        }
+    }
     Ok((
         inserted,
         if rebuilding_baseline {
@@ -774,6 +792,13 @@ fn insert_envelopes(
         .map(|(inserted, _)| inserted)
 }
 
+struct GatekeeperPendingArrival {
+    sender_email: String,
+    sender_name: Option<String>,
+    email_id: String,
+    subject: String,
+}
+
 fn insert_envelopes_with_arrivals(
     conn: &rusqlite::Connection,
     account_id: &str,
@@ -781,6 +806,27 @@ fn insert_envelopes_with_arrivals(
     envelopes: &[ImapEnvelope],
     server_uid_validity: u32,
 ) -> Result<(usize, Vec<NewMailArrival>)> {
+    let rebuilding_baseline = folder.uid_validity == 0
+        || (server_uid_validity != 0 && server_uid_validity != folder.uid_validity);
+    let (inserted, arrivals, _) = insert_envelopes_with_arrivals_inner(
+        conn,
+        account_id,
+        folder,
+        envelopes,
+        server_uid_validity,
+        rebuilding_baseline,
+    )?;
+    Ok((inserted, arrivals))
+}
+
+fn insert_envelopes_with_arrivals_inner(
+    conn: &rusqlite::Connection,
+    account_id: &str,
+    folder: &FolderSyncTarget,
+    envelopes: &[ImapEnvelope],
+    server_uid_validity: u32,
+    rebuilding_baseline: bool,
+) -> Result<(usize, Vec<NewMailArrival>, Vec<GatekeeperPendingArrival>)> {
     let reset_required = folder.uid_validity != 0
         && server_uid_validity != 0
         && server_uid_validity != folder.uid_validity;
@@ -800,6 +846,9 @@ fn insert_envelopes_with_arrivals(
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let mut inserted = 0usize;
     let mut arrivals = Vec::new();
+    let mut gatekeeper_pending = Vec::new();
+    let is_inbox_folder = folder.folder_type.eq_ignore_ascii_case("inbox");
+    let is_sent_folder = folder.folder_type.eq_ignore_ascii_case("sent");
     let mut max_uid = if reset_required {
         0
     } else {
@@ -827,12 +876,14 @@ fn insert_envelopes_with_arrivals(
         }
         let is_new_incoming = env.uid > folder.last_synced_uid;
         let email_id = Uuid::new_v4().to_string();
+        let smart_category =
+            crate::ffi::organize_api::heuristic_classify(&env.from_address, &env.subject);
         let inserted_rows = conn.execute(
             "INSERT OR IGNORE INTO emails
              (id, account_id, folder_id, uid, message_id, in_reply_to, subject,
               from_address, from_name, to_addresses, cc_addresses, date, snippet,
-              is_read, is_starred, is_draft, has_attachments, raw_size, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18)",
+              is_read, is_starred, is_draft, has_attachments, raw_size, created_at, smart_category)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19)",
             params![
                 email_id,
                 account_id,
@@ -856,6 +907,7 @@ fn insert_envelopes_with_arrivals(
                 env.has_attachments,
                 env.size as i64,
                 now,
+                smart_category,
             ],
         )?;
         if inserted_rows == 0 {
@@ -878,7 +930,33 @@ fn insert_envelopes_with_arrivals(
             )?;
         }
 
+        if is_sent_folder {
+            let mut recipients = env.to_addresses.clone();
+            recipients.extend(env.cc_addresses.iter().cloned());
+            let _ = crate::ffi::gatekeeper_api::auto_approve_recipients(
+                conn,
+                account_id,
+                &recipients,
+                false,
+            );
+        }
+
+        // During baseline bootstrap / UIDVALIDITY reset, auto-approve every historical Inbox
+        // sender (even when uid <= last_synced_uid) so enabling Gatekeeper never false-positives.
+        if is_inbox_folder && (rebuilding_baseline || reset_required) {
+            let _ = crate::ffi::gatekeeper_api::screen_incoming_sender(
+                conn,
+                account_id,
+                &env.from_address,
+                env.from_name.as_deref(),
+                env.in_reply_to.as_deref(),
+                &email_id,
+                true,
+            );
+        }
+
         if is_new_incoming {
+            // Explicit user mail rules always evaluate before Gatekeeper screening.
             crate::ffi::organize_api::evaluate_rules_for_email_in_tx(conn, account_id, &email_id)?;
             let email_status: Option<(bool, String)> = conn
                 .query_row(
@@ -889,23 +967,54 @@ fn insert_envelopes_with_arrivals(
                 .optional()?;
 
             if let Some((is_read, current_folder_id)) = email_status {
-                if current_folder_id == folder.id && !is_read {
-                    arrivals.push(NewMailArrival {
-                        email_id: email_id.clone(),
-                        message_id: if env.message_id.is_empty() {
-                            email_id.clone()
-                        } else {
-                            env.message_id.clone()
-                        },
-                        sender: env
-                            .from_name
-                            .clone()
-                            .filter(|name| !name.is_empty())
-                            .unwrap_or_else(|| env.from_address.clone()),
-                        subject: env.subject.clone(),
-                        cursor: u64::from(env.uid),
-                        epoch: u64::from(effective_uid_validity),
-                    });
+                if current_folder_id == folder.id {
+                    let screening_outcome = if is_inbox_folder {
+                        crate::ffi::gatekeeper_api::screen_incoming_sender(
+                            conn,
+                            account_id,
+                            &env.from_address,
+                            env.from_name.as_deref(),
+                            env.in_reply_to.as_deref(),
+                            &email_id,
+                            rebuilding_baseline || reset_required,
+                        )?
+                    } else {
+                        crate::ffi::gatekeeper_api::ScreeningOutcome::Approved
+                    };
+
+                    if screening_outcome == crate::ffi::gatekeeper_api::ScreeningOutcome::Pending {
+                        gatekeeper_pending.push(GatekeeperPendingArrival {
+                            sender_email: crate::ffi::gatekeeper_api::normalize_sender_email(
+                                &env.from_address,
+                            ),
+                            sender_name: env.from_name.clone(),
+                            email_id: email_id.clone(),
+                            subject: env.subject.clone(),
+                        });
+                        continue;
+                    }
+                    if screening_outcome == crate::ffi::gatekeeper_api::ScreeningOutcome::Blocked {
+                        continue;
+                    }
+
+                    if !is_read {
+                        arrivals.push(NewMailArrival {
+                            email_id: email_id.clone(),
+                            message_id: if env.message_id.is_empty() {
+                                email_id.clone()
+                            } else {
+                                env.message_id.clone()
+                            },
+                            sender: env
+                                .from_name
+                                .clone()
+                                .filter(|name| !name.is_empty())
+                                .unwrap_or_else(|| env.from_address.clone()),
+                            subject: env.subject.clone(),
+                            cursor: u64::from(env.uid),
+                            epoch: u64::from(effective_uid_validity),
+                        });
+                    }
                 }
             }
         }
@@ -916,7 +1025,7 @@ fn insert_envelopes_with_arrivals(
              last_synced_uid = ?2, uid_validity = ?3 WHERE id = ?1",
         params![folder.id, max_uid as i64, effective_uid_validity as i64],
     )?;
-    Ok((inserted, arrivals))
+    Ok((inserted, arrivals, gatekeeper_pending))
 }
 
 fn normalize_envelope_date(date: &str) -> String {

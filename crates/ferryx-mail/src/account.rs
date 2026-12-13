@@ -465,6 +465,130 @@ fn oauth_refresh_lock(account_id: &str) -> Arc<std::sync::Mutex<()>> {
     Arc::clone(locks.entry(account_id.to_string()).or_default())
 }
 
+pub const CALENDAR_REAUTH_REQUIRED: &str = "CALENDAR_REAUTH_REQUIRED";
+pub const MS_GRAPH_RESOURCE: &str = "ms_graph";
+pub const MS_GRAPH_TOKEN_CREDENTIAL: &str = "oauth2_access_token:ms_graph";
+pub const MS_GRAPH_CALENDAR_SCOPE: &str =
+    "https://graph.microsoft.com/Calendars.ReadWrite offline_access";
+
+/// Persist a Microsoft Graph access token obtained via incremental calendar consent
+/// (without disturbing the account's existing IMAP/SMTP access token).
+pub fn store_microsoft_graph_token(
+    conn: &Connection,
+    credential_key: &[u8; 32],
+    account_id: &str,
+    access_token: &str,
+    refresh_token: Option<&str>,
+    expires_at: Option<&str>,
+) -> Result<AccountResponse> {
+    let account = load_account(conn, account_id)?;
+    let tx = conn.unchecked_transaction()?;
+    store_encrypted_credential(
+        &tx,
+        credential_key,
+        account_id,
+        MS_GRAPH_TOKEN_CREDENTIAL,
+        access_token,
+    )?;
+    if let Some(rt) = refresh_token.filter(|v| !v.is_empty()) {
+        store_encrypted_credential(&tx, credential_key, account_id, "oauth2_refresh_token", rt)?;
+        tx.execute(
+            "UPDATE accounts SET oauth2_refresh_token = NULL, updated_at = datetime('now') WHERE id = ?1",
+            [account_id],
+        )?;
+    }
+    tx.execute(
+        "INSERT INTO account_oauth_tokens (account_id, resource, scopes, expires_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+         ON CONFLICT(account_id, resource) DO UPDATE SET
+             scopes = excluded.scopes,
+             expires_at = excluded.expires_at,
+             updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')",
+        rusqlite::params![account_id, MS_GRAPH_RESOURCE, MS_GRAPH_CALENDAR_SCOPE, expires_at],
+    )?;
+    tx.commit()?;
+    Ok(AccountResponse::from_account(&account))
+}
+
+/// Resolve a Microsoft Graph Calendar access token for an `oauth2_outlook` account.
+///
+/// Shares the account's [`oauth_refresh_lock`] so rotating Entra ID refresh tokens never race
+/// IMAP token refreshes. When the account has not yet consented to `Calendars.ReadWrite`, returns
+/// a `CALENDAR_REAUTH_REQUIRED` error so the UI prompts for one-click incremental consent.
+pub fn resolve_microsoft_graph_token_pooled(
+    pool: &ferryx_mail_core::db::SqlitePool,
+    credential_key: &[u8; 32],
+    account_id: &str,
+) -> Result<String> {
+    let lock = oauth_refresh_lock(account_id);
+    let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let (account, cached_token, cached_expires, plan) = {
+        let conn = pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
+        let account = load_account(&conn, account_id)?;
+        if account.auth_type != "oauth2_outlook" {
+            return Err(MailFfiError::InvalidRequest(
+                "Microsoft Graph calendar sync requires an Outlook OAuth2 account".into(),
+            ));
+        }
+        let cached_token = get_encrypted_credential(
+            &conn,
+            credential_key,
+            account_id,
+            MS_GRAPH_TOKEN_CREDENTIAL,
+        )?;
+        let cached_expires: Option<String> = conn
+            .query_row(
+                "SELECT expires_at FROM account_oauth_tokens WHERE account_id = ?1 AND resource = ?2",
+                rusqlite::params![account_id, MS_GRAPH_RESOURCE],
+                |row| row.get(0),
+            )
+            .ok()
+            .flatten();
+
+        if let Some(ref token) = cached_token {
+            let expired = cached_expires.as_deref().map(is_expired).unwrap_or(true);
+            if !expired && !token.is_empty() {
+                return Ok(token.clone());
+            }
+        }
+
+        let mut plan = prepare_oauth2_refresh(&conn, credential_key, &account)?;
+        plan.form.push(("scope", MS_GRAPH_CALENDAR_SCOPE.to_string()));
+        (account, cached_token, cached_expires, plan)
+    };
+
+    let _ = (&account, &cached_token, &cached_expires);
+    let refreshed = match execute_oauth2_refresh(&plan) {
+        Ok(r) => r,
+        Err(err) => {
+            let lower = err.to_string().to_ascii_lowercase();
+            if lower.contains("invalid_grant")
+                || lower.contains("interaction_required")
+                || lower.contains("consent_required")
+                || lower.contains("aadsts65001")
+                || lower.contains("invalid_scope")
+            {
+                return Err(MailFfiError::OAuth2Refresh(format!(
+                    "{CALENDAR_REAUTH_REQUIRED}: Microsoft Calendar consent required ({err})"
+                )));
+            }
+            return Err(err);
+        }
+    };
+
+    let conn = pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
+    store_microsoft_graph_token(
+        &conn,
+        credential_key,
+        account_id,
+        &refreshed.access_token,
+        refreshed.refresh_token.as_deref(),
+        refreshed.expires_at.as_deref(),
+    )?;
+    Ok(refreshed.access_token)
+}
+
 /// [`resolve_account_auth`] for callers that hold the shared pool rather than
 /// a connection: the store is read in one short lease, an OAuth2 refresh (an
 /// HTTP round trip of up to 30 s) runs with no lease held, and the rotated

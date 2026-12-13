@@ -245,6 +245,10 @@ impl DispatchError {
             Self::Failed(message) if message.contains(crate::read::ASSISTANT_EXCLUDED) => {
                 crate::read::ASSISTANT_EXCLUDED
             }
+            // Microsoft Graph calendar permission needs one-click incremental OAuth consent.
+            Self::Failed(message) if message.contains(crate::account::CALENDAR_REAUTH_REQUIRED) => {
+                crate::account::CALENDAR_REAUTH_REQUIRED
+            }
             Self::Failed(_) => "MAIL_FAILED",
         }
     }
@@ -295,9 +299,11 @@ pub fn owner_only_reason(method: &str, args: &Value) -> Option<&'static str> {
         | "RefreshOAuthToken" | "DeleteFolder" => Some("changes mail accounts"),
         "SetAppSetting" | "UpdateBehaviorSetting" | "SaveAiConfig" | "DeleteAiConfig"
         | "TestAiConnection" => Some("changes mail settings"),
-        "CreateMailRule" | "UpdateMailRule" | "DeleteMailRule" | "ReorderMailRules" => {
+        "CreateMailRule" | "UpdateMailRule" | "DeleteMailRule" | "ReorderMailRules"
+        | "ApproveSender" | "BlockSender" | "UnblockSender" | "SetGatekeeperEnabled" => {
             Some("changes mail rules")
         }
+        "ConfigureCaldav" => Some("changes mail accounts"),
         "ImportEmlContent" | "ImportMboxContent" => Some("imports mail into the store"),
         _ => None,
     }
@@ -311,6 +317,7 @@ pub const METHODS: &[&str] = &[
     "AgentGetEmail",
     "AgentListInbox",
     "AgentSearchEmails",
+    "ApproveSender",
     "AutoImportCalendarEvents",
     "BatchDelete",
     "BatchMarkRead",
@@ -318,12 +325,14 @@ pub const METHODS: &[&str] = &[
     "BatchMove",
     "BatchPermanentDelete",
     "BatchToggleStar",
+    "BlockSender",
     "CallBackend",
     "CancelScheduledSend",
     "CheckEventConflict",
     "ClassifyEmail",
     "CleanupSmimeForAccount",
     "ClearReminder",
+    "ConfigureCaldav",
     "CreateCalendarCategory",
     "CreateCalendarEvent",
     "CreateContactGroup",
@@ -391,6 +400,7 @@ pub const METHODS: &[&str] = &[
     "ListEmailLabels",
     "ListEmails",
     "ListFolders",
+    "ListGatekeeperPending",
     "ListLabels",
     "ListMailRules",
     "ListMutedThreads",
@@ -401,6 +411,7 @@ pub const METHODS: &[&str] = &[
     "ListReminders",
     "ListSavedSearches",
     "ListScheduledSends",
+    "ListScreenedSenders",
     "ListSignatures",
     "ListSmimeIdentities",
     "ListSnoozedEmails",
@@ -436,12 +447,14 @@ pub const METHODS: &[&str] = &[
     "SearchContactGroups",
     "SearchContacts",
     "SearchEmails",
+    "SearchEmailsRemote",
     "SendEmail",
     "SetAppSetting",
     "SetCalendarVisibility",
     "SetDefaultPgpKey",
     "SetDefaultSmimeIdentity",
     "SetEmailNote",
+    "SetGatekeeperEnabled",
     "SetReminder",
     "SignEmailPgp",
     "SignEmailSmime",
@@ -450,6 +463,7 @@ pub const METHODS: &[&str] = &[
     "StartScheduler",
     "StopScheduler",
     "SubscribeHolidayCalendar",
+    "SyncAccountCalendar",
     "SyncFolder",
     "SyncFolders",
     "SyncGoogleCalendar",
@@ -458,6 +472,7 @@ pub const METHODS: &[&str] = &[
     "ToggleStar",
     "ToggleVip",
     "TranslateText",
+    "UnblockSender",
     "UnmuteThread",
     "UnpinEmail",
     "UnsnoozeEmail",
@@ -648,6 +663,19 @@ pub async fn dispatch(method: &str, args: Value) -> Result<Value, DispatchError>
                 MahoMailAdjustTone(request_json.as_ptr(), cb, ud)
             })
         }
+        "ApproveSender" => {
+            let account_id = args.str(0, "account_id")?;
+            let sender_email = args.str(1, "sender_email")?;
+            let ctx = crate::state::ctx().map_err(|e| DispatchError::Failed(e.to_string()))?;
+            let approved = tokio::task::spawn_blocking(move || {
+                crate::ffi::gatekeeper_api::approve_sender(&ctx, &account_id, &sender_email)
+            })
+            .await
+            .map_err(|e| DispatchError::Failed(format!("ApproveSender join error: {e}")))?
+            .map_err(|e| DispatchError::Failed(e.to_string()))?;
+            return serde_json::to_value(approved)
+                .map_err(|e| DispatchError::Failed(e.to_string()));
+        }
         "AutoImportCalendarEvents" => {
             let account_id = cstr(args.str(0, "account_id")?)?;
             let email_id = cstr(args.str(1, "email_id")?)?;
@@ -669,6 +697,27 @@ pub async fn dispatch(method: &str, args: Value) -> Result<Value, DispatchError>
             call(method, |cb, ud| {
                 MahoMailBatchDelete(request_json.as_ptr(), cb, ud)
             })
+        }
+        "BlockSender" => {
+            let account_id = args.str(0, "account_id")?;
+            let sender_email = args.str(1, "sender_email")?;
+            let move_existing = match args.at(2) {
+                None | Some(Value::Null) => true,
+                _ => args.bool(2, "move_existing")?,
+            };
+            let ctx = crate::state::ctx().map_err(|e| DispatchError::Failed(e.to_string()))?;
+            let moved = tokio::task::spawn_blocking(move || {
+                crate::ffi::gatekeeper_api::block_sender(
+                    &ctx,
+                    &account_id,
+                    &sender_email,
+                    move_existing,
+                )
+            })
+            .await
+            .map_err(|e| DispatchError::Failed(format!("BlockSender join error: {e}")))?
+            .map_err(|e| DispatchError::Failed(e.to_string()))?;
+            return Ok(serde_json::json!({ "moved": moved }));
         }
         "BatchPermanentDelete" => {
             let request_json = cstr(args.str(0, "request_json")?)?;
@@ -740,6 +789,32 @@ pub async fn dispatch(method: &str, args: Value) -> Result<Value, DispatchError>
             call(method, |cb, ud| {
                 MahoMailClearReminder(email_id.as_ptr(), cb, ud)
             })
+        }
+        "ConfigureCaldav" => {
+            let account_id = args.str(0, "account_id")?;
+            let url = args.str(1, "url")?;
+            let username = args.str(2, "username")?;
+            let password = args.str(3, "password")?;
+            let password_opt = if password.is_empty() {
+                None
+            } else {
+                Some(password)
+            };
+            let ctx = crate::state::ctx().map_err(|e| DispatchError::Failed(e.to_string()))?;
+            let config = tokio::task::spawn_blocking(move || {
+                crate::ffi::calendar_providers::caldav::configure_caldav(
+                    &ctx,
+                    &account_id,
+                    &url,
+                    &username,
+                    password_opt.as_deref(),
+                )
+            })
+            .await
+            .map_err(|e| DispatchError::Failed(format!("ConfigureCaldav join error: {e}")))?
+            .map_err(|e| DispatchError::Failed(e.to_string()))?;
+            return serde_json::to_value(config)
+                .map_err(|e| DispatchError::Failed(e.to_string()));
         }
         "CreateCalendarCategory" => {
             let account_id = cstr(args.str(0, "account_id")?)?;
@@ -1242,6 +1317,23 @@ pub async fn dispatch(method: &str, args: Value) -> Result<Value, DispatchError>
                 MahoMailListFolders(account_id.as_ptr(), cb, ud)
             })
         }
+        "ListGatekeeperPending" => {
+            let account_id = args.str(0, "account_id")?;
+            let account_opt = if account_id.trim().is_empty() {
+                None
+            } else {
+                Some(account_id)
+            };
+            let ctx = crate::state::ctx().map_err(|e| DispatchError::Failed(e.to_string()))?;
+            let items = tokio::task::spawn_blocking(move || {
+                crate::ffi::gatekeeper_api::list_gatekeeper_pending(&ctx, account_opt.as_deref())
+            })
+            .await
+            .map_err(|e| DispatchError::Failed(format!("ListGatekeeperPending join error: {e}")))?
+            .map_err(|e| DispatchError::Failed(e.to_string()))?;
+            return serde_json::to_value(items)
+                .map_err(|e| DispatchError::Failed(e.to_string()));
+        }
         "ListLabels" => {
             let account_id = cstr(args.str(0, "account_id")?)?;
             call(method, |cb, ud| {
@@ -1301,6 +1393,33 @@ pub async fn dispatch(method: &str, args: Value) -> Result<Value, DispatchError>
             call(method, |cb, ud| {
                 MahoMailListScheduledSends(account_id.as_ptr(), cb, ud)
             })
+        }
+        "ListScreenedSenders" => {
+            let account_id = args.str(0, "account_id")?;
+            let status = args.str(1, "status")?;
+            let account_opt = if account_id.trim().is_empty() {
+                None
+            } else {
+                Some(account_id)
+            };
+            let status_opt = if status.trim().is_empty() {
+                None
+            } else {
+                Some(status)
+            };
+            let ctx = crate::state::ctx().map_err(|e| DispatchError::Failed(e.to_string()))?;
+            let items = tokio::task::spawn_blocking(move || {
+                crate::ffi::gatekeeper_api::list_screened_senders(
+                    &ctx,
+                    account_opt.as_deref(),
+                    status_opt.as_deref(),
+                )
+            })
+            .await
+            .map_err(|e| DispatchError::Failed(format!("ListScreenedSenders join error: {e}")))?
+            .map_err(|e| DispatchError::Failed(e.to_string()))?;
+            return serde_json::to_value(items)
+                .map_err(|e| DispatchError::Failed(e.to_string()));
         }
         "ListSignatures" => {
             let account_id = cstr(args.str(0, "account_id")?)?;
@@ -1520,6 +1639,20 @@ pub async fn dispatch(method: &str, args: Value) -> Result<Value, DispatchError>
                 MahoMailSearchEmails(query_json.as_ptr(), cb, ud)
             })
         }
+        "SearchEmailsRemote" => {
+            let query_json = args.str(0, "query_json")?;
+            let params: crate::read::SearchParams = serde_json::from_str(&query_json)
+                .map_err(|e| DispatchError::InvalidArgument {
+                    name: "query_json".into(),
+                    reason: e.to_string(),
+                })?;
+            let ctx = crate::state::ctx().map_err(|e| DispatchError::Failed(e.to_string()))?;
+            let result = crate::read::search_emails_remote(ctx, params)
+                .await
+                .map_err(|e| DispatchError::Failed(e.to_string()))?;
+            return serde_json::to_value(result)
+                .map_err(|e| DispatchError::Failed(e.to_string()));
+        }
         "SendEmail" => {
             let request_json = cstr(args.str(0, "request_json")?)?;
             call(method, |cb, ud| {
@@ -1553,6 +1686,17 @@ pub async fn dispatch(method: &str, args: Value) -> Result<Value, DispatchError>
             call(method, |cb, ud| {
                 MahoMailSetDefaultSmimeIdentity(account_id.as_ptr(), identity_id.as_ptr(), cb, ud)
             })
+        }
+        "SetGatekeeperEnabled" => {
+            let enabled = args.bool(0, "enabled")?;
+            let ctx = crate::state::ctx().map_err(|e| DispatchError::Failed(e.to_string()))?;
+            let value = tokio::task::spawn_blocking(move || {
+                crate::ffi::gatekeeper_api::set_gatekeeper_enabled(&ctx, enabled)
+            })
+            .await
+            .map_err(|e| DispatchError::Failed(format!("SetGatekeeperEnabled join error: {e}")))?
+            .map_err(|e| DispatchError::Failed(e.to_string()))?;
+            return Ok(serde_json::json!({ "enabled": value }));
         }
         "SetReminder" => {
             let email_id = cstr(args.str(0, "email_id")?)?;
@@ -1588,6 +1732,16 @@ pub async fn dispatch(method: &str, args: Value) -> Result<Value, DispatchError>
             call(method, |cb, ud| {
                 MahoMailSubscribeHolidayCalendar(account_id.as_ptr(), locale_code.as_ptr(), cb, ud)
             })
+        }
+        "SyncAccountCalendar" => {
+            let account_id = args.str(0, "account_id")?;
+            let ctx = crate::state::ctx().map_err(|e| DispatchError::Failed(e.to_string()))?;
+            let result =
+                crate::ffi::calendar_providers::sync_account_calendar(&ctx, &account_id)
+                    .await
+                    .map_err(|e| DispatchError::Failed(e.to_string()))?;
+            return serde_json::to_value(result)
+                .map_err(|e| DispatchError::Failed(e.to_string()));
         }
         "SyncFolder" => {
             let account_id = cstr(args.str(0, "account_id")?)?;
@@ -1646,6 +1800,18 @@ pub async fn dispatch(method: &str, args: Value) -> Result<Value, DispatchError>
                     ud,
                 )
             })
+        }
+        "UnblockSender" => {
+            let account_id = args.str(0, "account_id")?;
+            let sender_email = args.str(1, "sender_email")?;
+            let ctx = crate::state::ctx().map_err(|e| DispatchError::Failed(e.to_string()))?;
+            tokio::task::spawn_blocking(move || {
+                crate::ffi::gatekeeper_api::unblock_sender(&ctx, &account_id, &sender_email)
+            })
+            .await
+            .map_err(|e| DispatchError::Failed(format!("UnblockSender join error: {e}")))?
+            .map_err(|e| DispatchError::Failed(e.to_string()))?;
+            return Ok(serde_json::json!({}));
         }
         "UnmuteThread" => {
             let account_id = cstr(args.str(0, "account_id")?)?;

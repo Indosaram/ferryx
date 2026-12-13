@@ -14,9 +14,11 @@ use crate::sync::start_sync_worker;
 pub mod agent_send_delay;
 pub mod ai_api;
 pub mod calendar_api;
+pub mod calendar_providers;
 pub mod compose_api;
 pub mod crypto_api;
 pub mod data_api;
+pub mod gatekeeper_api;
 pub mod io_api;
 pub mod onboarding_api;
 pub mod organize_api;
@@ -418,6 +420,24 @@ pub fn emit_agent_stream_event(session_id: &str, event: &str, content: Option<&s
     })
     .to_string();
     emit_event("agentStream", session_id, event, &reason);
+}
+
+pub fn emit_gatekeeper_pending_event(
+    account_id: &str,
+    sender_email: &str,
+    sender_name: Option<&str>,
+    email_id: &str,
+    subject: &str,
+    pending_count: u32,
+) {
+    let reason = serde_json::json!({
+        "senderName": sender_name,
+        "emailId": email_id,
+        "subject": subject,
+        "pendingCount": pending_count,
+    })
+    .to_string();
+    emit_event("gatekeeperPending", account_id, sender_email, &reason);
 }
 
 pub fn emit_new_mail_event(
