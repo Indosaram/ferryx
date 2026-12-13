@@ -396,6 +396,8 @@ pub fn start_managed_pump_token<R: Runtime>(
         let epoch_str = epoch.to_string();
         let mut buffer = Vec::with_capacity(BATCH_MAX_BYTES);
         let mut last_seq: Option<u64> = None;
+        // One per stream task: a new pump (reattach) always emits its first remote status.
+        let mut remote_status = crate::terminal::remote_status_key::RemoteStatusDedup::default();
         // Fixed per batch: armed when the batch receives its first bytes, never pushed out by
         // later messages, so a steady trickle cannot postpone the 10 ms flush.
         let mut flush_deadline = tokio::time::Instant::now();
@@ -503,9 +505,14 @@ pub fn start_managed_pump_token<R: Runtime>(
                                 descriptor,
                                 ..
                             }) => {
-                                let payload = serde_json::json!({"sessionId":session_id_clone,"state":state,"generation":generation,"failure":failure,"replayGap":replay_gap,"descriptor":descriptor});
-                                crate::ipc::debug::record_webview_emit("terminal_remote_status", &payload);
-                                let _ = app.emit("terminal_remote_status", payload);
+                                let key = crate::terminal::remote_status_key::RemoteStatusKey::from_parts(
+                                    &state, generation, &failure, &replay_gap, &descriptor,
+                                );
+                                if remote_status.should_emit(&session_id_clone, key) {
+                                    let payload = serde_json::json!({"sessionId":session_id_clone,"state":state,"generation":generation,"failure":failure,"replayGap":replay_gap,"descriptor":descriptor});
+                                    crate::ipc::debug::record_webview_emit("terminal_remote_status", &payload);
+                                    let _ = app.emit("terminal_remote_status", payload);
+                                }
                             }
                             Ok(DaemonStreamMessage::AgentState { .. })
                             | Ok(DaemonStreamMessage::AgentScreen { .. })
@@ -589,9 +596,14 @@ pub fn start_managed_pump_token<R: Runtime>(
                     descriptor,
                     ..
                 }) => {
-                    let payload = serde_json::json!({"sessionId":session_id_clone,"state":state,"generation":generation,"failure":failure,"replayGap":replay_gap,"descriptor":descriptor});
-                    crate::ipc::debug::record_webview_emit("terminal_remote_status", &payload);
-                    let _ = app.emit("terminal_remote_status", payload);
+                    let key = crate::terminal::remote_status_key::RemoteStatusKey::from_parts(
+                        &state, generation, &failure, &replay_gap, &descriptor,
+                    );
+                    if remote_status.should_emit(&session_id_clone, key) {
+                        let payload = serde_json::json!({"sessionId":session_id_clone,"state":state,"generation":generation,"failure":failure,"replayGap":replay_gap,"descriptor":descriptor});
+                        crate::ipc::debug::record_webview_emit("terminal_remote_status", &payload);
+                        let _ = app.emit("terminal_remote_status", payload);
+                    }
                 }
                 Some(DaemonStreamMessage::AgentState { .. })
                 | Some(DaemonStreamMessage::AgentScreen { .. })
