@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useSyncExternalStore } from "react";
-import { backendSessionIdOf, groupOf } from "./attentionGroup";
+import { backendSessionIdOf, groupOf, sessionLeaseExpiresAtMs } from "./attentionGroup";
 import { subscribePairedHostReachability } from "./pairedHostReachability";
 import * as tauri from "./tauri";
 import type { AttentionGroup, Escalation, FleetSession, PanelEvent, PanelSnapshot } from "./supervisorPanel/contract";
@@ -21,7 +21,13 @@ export interface SessionStatusSnapshot extends PanelSnapshot {
 }
 
 export function isSessionLeaseStale(session: FleetSession, nowMs = Date.now()): boolean {
-  return session.leaseExpiresAtMs != null && nowMs > session.leaseExpiresAtMs;
+  const leaseExpiresAtMs = sessionLeaseExpiresAtMs(session);
+  return leaseExpiresAtMs != null && nowMs > leaseExpiresAtMs;
+}
+
+/** A paired session its host watcher can no longer reach: it keeps its last group, drawn as stale. */
+export function isPairedSessionStale(session: FleetSession): boolean {
+  return session.hostId !== "local" && session.stale;
 }
 
 export function effectiveSessionAttentionGroup(session: FleetSession, nowMs = Date.now()): AttentionGroup {
@@ -114,8 +120,9 @@ function createStore(source: SessionStatusSource = {}) {
     let soonest = Infinity;
     for (const session of raw.sessions) {
       const group = groupOf(session);
-      if ((group === "working" || group === "needsYou") && session.leaseExpiresAtMs != null
-        && session.leaseExpiresAtMs >= now) soonest = Math.min(soonest, session.leaseExpiresAtMs);
+      const leaseExpiresAtMs = sessionLeaseExpiresAtMs(session);
+      if ((group === "working" || group === "needsYou") && leaseExpiresAtMs != null
+        && leaseExpiresAtMs >= now) soonest = Math.min(soonest, leaseExpiresAtMs);
     }
     if (Number.isFinite(soonest)) leaseTimer = setTimeout(() => publish(), Math.min(soonest - now + 1, 2_147_483_647));
     for (const listener of [...listeners]) listener();

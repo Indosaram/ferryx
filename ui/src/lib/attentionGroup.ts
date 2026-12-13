@@ -130,12 +130,21 @@ export function backendSessionIdOf(sessionRef: string): string {
   return sessionRef.slice(at + 1);
 }
 
+/**
+ * The lease a surface may judge a session by. A paired host's clock may skew from ours, so only a
+ * local session's lease counts; a paired session follows its host watcher's `stale` flag instead.
+ */
+export function sessionLeaseExpiresAtMs(session: Pick<FleetSession, "hostId" | "leaseExpiresAtMs">): number | null | undefined {
+  return session.hostId === "local" ? session.leaseExpiresAtMs : undefined;
+}
+
 /** The judged sessions of a panel snapshot, keyed by backend session id. */
 export function attentionBySessionIdOf(sessions: readonly FleetSession[]): AttentionBySessionId {
   const result: Record<string, SessionAttention> = {};
   for (const session of sessions) {
     if (session.attention) {
-      const { episodeId, completedAtMs, lastSeenAtMs, leaseExpiresAtMs, outcome } = session;
+      const { episodeId, completedAtMs, lastSeenAtMs, outcome } = session;
+      const leaseExpiresAtMs = sessionLeaseExpiresAtMs(session);
       result[backendSessionIdOf(session.sessionRef)] = {
         group: session.attention.group,
         episodeId, completedAtMs, lastSeenAtMs, leaseExpiresAtMs, outcome,

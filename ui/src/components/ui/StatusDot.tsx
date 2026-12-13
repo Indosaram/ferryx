@@ -4,7 +4,7 @@ import { cn } from "../../lib/cn";
 import type { TerminalActivityState } from "../../lib/activity";
 import type { AgentState } from "../../lib/types";
 
-export type StatusDotState = AgentState | TerminalActivityState | "unread";
+export type StatusDotState = AgentState | TerminalActivityState | "unread" | "stale";
 
 type StatusDotProps = {
   state: StatusDotState;
@@ -48,6 +48,17 @@ export function StatusDot({ state, className }: StatusDotProps) {
         aria-hidden="true"
         data-status-state="unread"
         className={cn("size-2 shrink-0 rounded-full bg-primary", className)}
+      />
+    );
+  }
+
+  if (state === "stale") {
+    // The hollow muted ring an offline machine draws (SystemResourcesDialog MachineStatusDot).
+    return (
+      <span
+        aria-hidden="true"
+        data-status-state="stale"
+        className={cn("size-2 shrink-0 rounded-full border border-muted-foreground/70 bg-transparent", className)}
       />
     );
   }

@@ -25,6 +25,7 @@ export function sidebarActivityLabel(live: SidebarRowLive): string {
     case "failed": return "Failed";
     case "unread": return "Unread";
     case "done": return "Done";
+    case "stale": return "Stale";
     default: return "Idle";
   }
 }

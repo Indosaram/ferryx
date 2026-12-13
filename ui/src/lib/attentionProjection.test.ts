@@ -25,7 +25,7 @@ describe("unified attention projection", () => {
   it("uses canonical host identity across parked panes and fleet, and rejects seen and expired demand", () => {
     const waiting = panelSnapshotFixture.sessions[0]!;
     const snapshot = { ...emptyPanelSnapshot(), sessions: [waiting,
-      { ...waiting, sessionRef: "mac:expired", leaseExpiresAtMs: 1 },
+      { ...waiting, sessionRef: "local:expired", hostId: "local", leaseExpiresAtMs: 1 },
       { ...waiting, sessionRef: "mac:seen", state: "idle" as const, pendingPrompt: null,
         completedAtMs: 2, lastSeenAtMs: 3 },
     ] };

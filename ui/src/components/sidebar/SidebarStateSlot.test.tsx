@@ -62,6 +62,19 @@ describe("SidebarStateSlot", () => {
     expect(container.querySelector(`[data-status-state="${state === "failed" ? "failed" : "done"}"]`)).toBeInTheDocument();
   });
 
+  it("draws stale as the muted offline ring with only a screen-reader label", () => {
+    const { container } = render(<SidebarStateSlot state="stale" label="ignored" host="studio" data-testid="slot" />);
+    const slot = screen.getByTestId("slot");
+    expect(slot).toHaveAttribute("data-slot-state", "stale");
+    expect(slot).toHaveClass("text-muted-foreground");
+    expect(slot).not.toHaveClass("text-status-working");
+    expect(slot.querySelector(".sr-only")).toHaveTextContent(/^stale$/);
+    expect(slot.querySelector(":scope > span.truncate")).toBeNull();
+    const dot = container.querySelector('[data-status-state="stale"]');
+    expect(dot).toHaveClass("border-muted-foreground/70", "bg-transparent");
+    expect(container.querySelector('[data-status-state="working"]')).toBeNull();
+  });
+
   it("keeps the caller's label over the default and carries the outcome as data", () => {
     render(<SidebarStateSlot state="waiting" label="waiting on review" data-outcome="error" data-testid="slot" />);
     expect(screen.getByTestId("slot")).toHaveTextContent("waiting on review");

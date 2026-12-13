@@ -64,6 +64,8 @@ export type ActivitySummary = {
   agentType?: string;
   /** The outcome of the unseen completions (`error` wins over `done`); absent when none reported one. */
   outcome?: AgentOutcome;
+  /** Live paired sessions whose host can't be reached; counted nowhere else. Absent when none. */
+  hasStale?: boolean;
 };
 
 export type ActivityIndicatorState = TerminalActivityState | "failed" | "unread" | null;
@@ -148,6 +150,7 @@ export function combineActivitySummaries(
   let unread = hasUnread;
   let failedCount = 0;
   let hasFailed = false;
+  let hasStale = false;
   let bestRank = 0;
   let agentType: string | undefined = undefined;
   let outcome: AgentOutcome | undefined = undefined;
@@ -159,6 +162,7 @@ export function combineActivitySummaries(
     failedCount += summary.failedCount ?? 0;
     hasFailed ||= Boolean(summary.hasFailed) || (summary.failedCount ?? 0) > 0;
     unread ||= summary.hasUnread;
+    hasStale ||= Boolean(summary.hasStale);
     outcome = mergeOutcome(outcome, summary.outcome);
 
     if (summary.agentType !== undefined) {
@@ -183,6 +187,7 @@ export function combineActivitySummaries(
     hasFailed,
     agentType,
     ...(outcome ? { outcome } : {}),
+    ...(hasStale ? { hasStale } : {}),
   };
 }
 

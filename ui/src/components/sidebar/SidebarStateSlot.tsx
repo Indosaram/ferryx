@@ -4,7 +4,7 @@ import { StatusDot } from "../ui/StatusDot";
 import { MachinePlatformMark } from "./MachinePlatformMark";
 import type { SidebarDensity } from "./SidebarWorktreeRow";
 
-export type SidebarSlotState = "waiting" | "working" | "failed" | "unread" | "done" | null;
+export type SidebarSlotState = "waiting" | "working" | "failed" | "unread" | "done" | "stale" | null;
 
 export type SidebarStateSlotProps = {
   state: SidebarSlotState;
@@ -63,7 +63,8 @@ export function SidebarStateSlot({ state, label, host, hostPlatform, hideActivit
   const visibleText = activity
     ? (label ?? (hideActivityProse ? undefined : ACTIVITY_LABELS[activity]))
     : state === null ? label : undefined;
-  const srText = !visibleText && activity ? ACTIVITY_LABELS[activity] : undefined;
+  // A stale slot keeps the host's muted offline tone and says so only to assistive technology.
+  const srText = !visibleText && activity ? ACTIVITY_LABELS[activity] : state === "stale" ? "stale" : undefined;
   if (state === null && !host && !visibleText) return null;
 
   const content = (

@@ -9,7 +9,7 @@ import { usePanelAttention } from "./supervisorPanel/usePanelAttention";
 import { usePanelDecisionCount } from "./supervisorPanel/usePanelDecisionCount";
 import {
   applySessionStatusEvent, configureSessionStatusStoreSourceForTests,
-  effectiveSessionAttentionGroup, getSessionStatusSnapshot, isEpisodeOptimisticallyAcked,
+  effectiveSessionAttentionGroup, getSessionStatusSnapshot, isEpisodeOptimisticallyAcked, isPairedSessionStale,
   recordOptimisticAck, resetSessionStatusStoreForTests, startSessionStatusStore,
 } from "./sessionStatusStore";
 
@@ -132,7 +132,7 @@ describe("sessionStatusStore", () => {
     source();
     await startSessionStatusStore();
     applySessionStatusEvent({ type: "panel.session", session: session("local:s1", {
-      state: "working", leaseExpiresAtMs: 2000,
+      hostId: "local", state: "working", leaseExpiresAtMs: 2000,
       attention: { axes: { ...baseAxes, activity: "working" }, group: "working" },
     }) });
     expect(getSessionStatusSnapshot().sessions[0].attention?.group).toBe("working");
@@ -140,6 +140,49 @@ describe("sessionStatusStore", () => {
     await vi.advanceTimersByTimeAsync(1001);
     expect(getSessionStatusSnapshot().sessions[0].attention?.group).toBe("seen");
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("judges paired sessions by the watcher's stale flag only, local ones by their lease", () => {
+    const working = { axes: { ...baseAxes, activity: "working" as const }, group: "working" as const };
+    const pairedFresh = session("studio:s1", { hostId: "studio", state: "working", stale: false, attention: working });
+    const pairedStale = { ...pairedFresh, stale: true };
+    const pairedExpired = { ...pairedFresh, leaseExpiresAtMs: 1 };
+    const localExpired = session("local:s1", { hostId: "local", state: "working", leaseExpiresAtMs: 1, attention: working });
+
+    expect(effectiveSessionAttentionGroup(pairedFresh, 10_000)).toBe("working");
+    expect(isPairedSessionStale(pairedFresh)).toBe(false);
+    // Stale keeps the last group; the row draws it as stale.
+    expect(effectiveSessionAttentionGroup(pairedStale, 10_000)).toBe("working");
+    expect(isPairedSessionStale(pairedStale)).toBe(true);
+    // A paired host's clock may skew: its expired lease alone never ends the work.
+    expect(effectiveSessionAttentionGroup(pairedExpired, 10_000)).toBe("working");
+    expect(effectiveSessionAttentionGroup(localExpired, 10_000)).toBe("seen");
+    expect(isPairedSessionStale({ ...localExpired, stale: true })).toBe(false);
+  });
+
+  it("returns a stale paired session to live on its next fresh frame and ignores a late stale one", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(10_000);
+    source();
+    await startSessionStatusStore();
+    const working = { axes: { ...baseAxes, activity: "working" as const }, group: "working" as const };
+    const stale = session("studio:s1", {
+      hostId: "studio", state: "working", stale: true, leaseExpiresAtMs: 5_000, updatedAtMs: 100, attention: working,
+    });
+    applySessionStatusEvent({ type: "panel.session", session: stale });
+    const first = getSessionStatusSnapshot().sessionsByRef.get("studio:s1")!;
+    expect(first.attention?.group).toBe("working");
+    expect(isPairedSessionStale(first)).toBe(true);
+    // No lease timer for a paired session: its expiry is never read.
+    expect(vi.getTimerCount()).toBe(0);
+
+    applySessionStatusEvent({ type: "panel.session", session: { ...stale, stale: false, updatedAtMs: 200 } });
+    const fresh = getSessionStatusSnapshot().sessionsByRef.get("studio:s1")!;
+    expect(isPairedSessionStale(fresh)).toBe(false);
+    expect(effectiveSessionAttentionGroup(fresh)).toBe("working");
+
+    applySessionStatusEvent({ type: "panel.session", session: stale });
+    expect(isPairedSessionStale(getSessionStatusSnapshot().sessionsByRef.get("studio:s1")!)).toBe(false);
   });
 
   it("never suppresses a live working transition that retains the prior acknowledged episodeId (F2-B1)", async () => {

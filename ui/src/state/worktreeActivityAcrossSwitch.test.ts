@@ -4,6 +4,7 @@ import { resolveActivityIndicator, summarizeActivities } from "../lib/activity";
 import type { FleetSession } from "../lib/supervisorPanel/contract";
 import type { RegisteredProject, Worktree } from "../lib/types";
 import { worktreeActivityKey } from "../components/sidebar/sidebarModel";
+import { worktreeRowSlot } from "../components/sidebar/sidebarSlots";
 import {
   selectTabActivitySummaries,
   selectWorktreeActivitySummaries,
@@ -245,6 +246,33 @@ describe("unmounted daemon worktree projection", () => {
     });
     expect(result.worktreeActivity[alpha.path].workingCount).toBe(2);
     expect(result.worktreeActivityByKey[key].workingCount).toBe(2);
+  });
+
+  it("draws an unreachable paired session as stale and live again on its next fresh frame", () => {
+    const key = worktreeActivityKey(paired.workspaceId, alpha.path);
+    const pairedSession = daemonSession({
+      hostId: "host-a", sessionRef: "host-a:backend-cli", workspaceId: "remote-project", leaseExpiresAtMs: 0,
+    });
+    const slot = (session: FleetSession) => worktreeRowSlot({
+      activitySummary: mergeUnmountedDaemonWorktreeActivities({ ...input, daemonSessions: [session] }).worktreeActivityByKey[key],
+      unread: false, agentState: undefined,
+    });
+
+    const stale = mergeUnmountedDaemonWorktreeActivities({ ...input, daemonSessions: [{ ...pairedSession, stale: true }] });
+    expect(stale.worktreeActivityByKey[key]).toMatchObject({ hasStale: true, workingCount: 0, hasUnread: false });
+    expect(slot({ ...pairedSession, stale: true })).toBe("stale");
+    // An expired lease on a paired host is not evidence: the flag alone decides.
+    expect(slot(pairedSession)).toBe("working");
+    // Fresh work elsewhere on the row outranks the stale claim.
+    const live = summarizeActivities([{ state: "working", title: "", isAgent: true }]);
+    const mixed = mergeUnmountedDaemonWorktreeActivities({ ...input, scopedSummaries: { [key]: live },
+      daemonSessions: [{ ...pairedSession, stale: true }] });
+    expect(worktreeRowSlot({ activitySummary: mixed.worktreeActivityByKey[key], unread: false, agentState: undefined })).toBe("working");
+    // Local sessions keep the lease rule and ignore the flag.
+    expect(mergeUnmountedDaemonWorktreeActivities({ ...input,
+      daemonSessions: [daemonSession({ leaseExpiresAtMs: 0, stale: true })] }).worktreeActivity).toEqual({});
+    expect(resolveActivityIndicator(mergeUnmountedDaemonWorktreeActivities({ ...input,
+      daemonSessions: [daemonSession({ stale: true })] }).worktreeActivity[alpha.path])).toBe("working");
   });
 
   it("does not project stale leases or match a differently cased POSIX worktree", () => {
