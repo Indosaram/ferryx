@@ -294,4 +294,19 @@ describe("workspace projects auto-scope fetch", () => {
     expect(legacyResult.kind).toBe("ok");
     expect(legacyFetch.mock.calls.map(([path]) => path)).toContain("/api/v1/workspace/projects?scope=desktopLocal");
   });
+
+  it("loadRemoteSidebar does not retry unscoped projects on transient 5xx/429 errors", async () => {
+    for (const status of [500, 503, 429, 504]) {
+      const fetchLike = vi.fn(async (path: string) => {
+        if (path === "/api/v1/workspace/sidebar") return sidebarJson(404, { code: "NOT_FOUND" });
+        if (path === "/api/v1/workspace/projects?scope=auto") return sidebarJson(status, { error: { code: "OVERLOADED" } });
+        throw new Error(`Unexpected fallback request ${path} after status ${status}`);
+      });
+      await expect(loadRemoteSidebar(fetchLike)).rejects.toThrow(`Sidebar inventory request failed (${status})`);
+      expect(fetchLike.mock.calls.map(([path]) => path)).toEqual([
+        "/api/v1/workspace/sidebar",
+        "/api/v1/workspace/projects?scope=auto",
+      ]);
+    }
+  });
 });
