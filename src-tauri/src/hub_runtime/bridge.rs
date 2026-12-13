@@ -1,0 +1,691 @@
+use super::*;
+
+/// Maps a hub operation onto the daemon's agent-control request.
+/// The request id is the one the caller supplied. A lost answer is not given a new id.
+pub fn to_agent_control_op(op: &AgentOp) -> Result<AgentControlOp, String> {
+    Ok(match op {
+        AgentOp::List => AgentControlOp::List,
+        AgentOp::Read { session_id } => AgentControlOp::Read { session_id: session_id.clone() },
+        AgentOp::Send { session_id, text, request_id } => AgentControlOp::Send {
+            session_id: session_id.clone(),
+            text: text.clone(),
+            request_id: Some(request_id.clone()),
+        },
+        AgentOp::Answer { session_id, prompt_id, screen_revision, answer, request_id } => {
+            let answer: ReferencePromptAnswer = serde_json::from_value(answer.clone())
+                .map_err(|error| format!("answer: {error}"))?;
+            if !answer.is_single_choice() {
+                return Err("an answer must be exactly one of optionIndex, optionIndices, or customText".into());
+            }
+            AgentControlOp::Answer {
+                session_id: session_id.clone(),
+                prompt_id: prompt_id.clone(),
+                screen_revision: screen_revision.clone(),
+                answer,
+                request_id: Some(request_id.clone()),
+            }
+        }
+        AgentOp::Stop { session_id, request_id } => AgentControlOp::Stop {
+            session_id: session_id.clone(),
+            request_id: Some(request_id.clone()),
+        },
+        AgentOp::Wait { session_id, until, instance, after_revision, after, timeout_ms } => AgentControlOp::Wait {
+            session_id: session_id.clone(),
+            until: until.clone(),
+            instance: instance.clone(),
+            after_revision: after_revision.clone(),
+            after: *after,
+            timeout_ms: *timeout_ms,
+        },
+        AgentOp::Events { instance, after } => AgentControlOp::Events { instance: instance.clone(), after: *after },
+    })
+}
+
+/// Text lines from a ferryx transcript parser. Callers that only have a screen use the
+/// screen-revision diff in `ferryx_hub::sessions::external` instead.
+pub fn history_lines(agent: &str, transcript: &str) -> Vec<String> {
+    let turns = match agent {
+        "claude" => crate::remote::reference_chat::history_claude::parse_claude_transcript(transcript).unwrap_or_default(),
+        "codex" => crate::remote::reference_chat::history_parse::parse_codex_transcript(transcript),
+        "omo" => {
+            let mut titles = std::collections::HashMap::new();
+            crate::remote::reference_chat::history_omo::parse_omo_transcript(transcript, 40, false, &mut titles)
+        }
+        _ => Vec::new(),
+    };
+    lines_of(&turns)
+}
+
+pub(super) fn lines_of(turns: &[ReferenceTurn]) -> Vec<String> {
+    turns
+        .iter()
+        .flat_map(|turn| {
+            turn.parts.iter().filter_map(|part| match part {
+                ReferencePart::Text { text, .. } | ReferencePart::Thinking { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+        })
+        .filter(|text| !text.trim().is_empty())
+        .collect()
+}
+
+impl DaemonBridge {
+    /// A bridge outside any hub generation.
+    pub(super) fn new(client: DaemonClient, gateway: Option<Arc<crate::remote::RemoteGatewayState>>) -> Self {
+        Self { client, gateway, generation: None }
+    }
+
+    /// This bridge for the hub generation whose supervisor state is `runtime` over `pool`.
+    pub(super) fn for_generation(
+        &self,
+        runtime: &ferryx_hub::supervisor::SupervisorRuntime,
+        pool: ferryx_hub::goals::SqlitePool,
+    ) -> Self {
+        Self {
+            client: self.client.clone(),
+            gateway: self.gateway.clone(),
+            generation: Some(BridgeGeneration {
+                revocations: Arc::clone(runtime.revocations()),
+                pool,
+            }),
+        }
+    }
+}
+
+impl DaemonBridge {
+    /// The daemon workspace a pane in `cwd` launches into: the `FERRYX_HUB_WORKSPACE` override
+    /// when set, else a machine workspace registered for `cwd`'s own git top level, so a lane's
+    /// linked worktree is its own root and passes the daemon root jail.
+    pub(super) async fn lane_workspace(&self, cwd: &str) -> Result<String, HubError> {
+        let configured = ferryx_hub::hub_env::var("FERRYX_HUB_WORKSPACE").ok();
+        self.lane_workspace_with(configured, cwd).await
+    }
+
+    pub(super) async fn lane_workspace_with(
+        &self,
+        configured: Option<String>,
+        cwd: &str,
+    ) -> Result<String, HubError> {
+        if let Some(workspace) = configured.filter(|value| !value.trim().is_empty()) {
+            return Ok(workspace);
+        }
+        let Some(services) = self
+            .gateway
+            .as_ref()
+            .and_then(|gateway| gateway.machine_services.as_ref())
+        else {
+            return Err(HubError::config(
+                "FERRYX_HUB_WORKSPACE is unset and this hub runs outside the daemon, so it has no machine workspace to launch a pane in",
+            ));
+        };
+        let workspaces = Arc::clone(&services.workspaces);
+        let root = cwd.to_owned();
+        crate::ipc::run_blocking(move || {
+            workspaces
+                .register_machine(&root)
+                .map_err(crate::ipc::error::IpcError::internal)
+        })
+        .await
+        .map_err(|error| {
+            HubError::message(format!("could not register a workspace for lane {cwd}: {error}"))
+        })
+    }
+}
+
+pub(super) fn hub_send_outcome(outcome: crate::agent_control::delivery::SendOutcome) -> ferryx_hub::goals::SendOutcome {
+    use crate::agent_control::delivery::SendOutcome as Daemon;
+    use ferryx_hub::goals::SendOutcome as Hub;
+    match outcome {
+        Daemon::Started => Hub::Started,
+        Daemon::Uncertain { code } => Hub::Uncertain { code },
+        Daemon::Refused { code } => Hub::Refused { code },
+    }
+}
+
+#[async_trait]
+impl AgentControl for DaemonBridge {
+    async fn execute(&self, host_id: Option<&str>, op: AgentOp) -> Result<Value, HubError> {
+        let request = to_agent_control_op(&op).map_err(HubError::message)?;
+        let host_id = host_id
+            .filter(|host| *host != ferryx_hub::agent_control::LOCAL_HOST_ID && !host.is_empty())
+            .map(str::to_owned);
+        // A supervisor input carries this machine's lease fence, asked right before the send;
+        // a machine that is not the lease holder now sends nothing.
+        let (supervisor_fence, supervisor_account) = crate::agent_control::fence::wire(
+            crate::agent_control::fence::stamp_for(&request).map_err(|refusal| {
+                HubError::message(format!("{} {}", refusal.code(), refusal.message()))
+            })?,
+        );
+        let response = self
+            .client
+            .send_request(DaemonRequest::AgentControl {
+                request,
+                host_id,
+                supervisor_fence,
+                supervisor_account,
+            })
+            .await
+            .map_err(|error| HubError::message(error.to_string()))?;
+        match response {
+            DaemonResponse::AgentControlOk { result } => Ok(result),
+            DaemonResponse::Error { message, code, .. } => {
+                Err(HubError::message(format!("{} {message}", code.unwrap_or_default())))
+            }
+            _ => Err(HubError::message("the daemon returned an unexpected agent-control response")),
+        }
+    }
+
+    async fn send_confirmed(
+        &self,
+        host_id: Option<&str>,
+        session_id: &str,
+        text: &str,
+        request_id: &str,
+    ) -> ferryx_hub::goals::SendOutcome {
+        let local = host_id
+            .is_none_or(|host| host.is_empty() || host == ferryx_hub::agent_control::LOCAL_HOST_ID);
+        // A local send is confirmed only by the in-process observer. Without one (the
+        // standalone `ferryx-cli mcp` process) a raw send could never be confirmed, so it is
+        // not attempted and never reported as started.
+        if local && self.gateway.is_none() {
+            return ferryx_hub::goals::SendOutcome::Refused {
+                code: ferryx_hub::goals::loop_driver::OBSERVER_UNAVAILABLE.into(),
+            };
+        }
+        let Some(gateway) = self.gateway.as_ref().filter(|_| local) else {
+            // A paired host's send counts as started only from that host's own start receipt
+            // naming this request and session; its acceptance alone never does.
+            let send = ferryx_hub::agent_control::WorkerSend {
+                host_id: host_id.map(str::to_owned),
+                session_id: session_id.to_owned(),
+                text: text.to_owned(),
+                request_id: request_id.to_owned(),
+            };
+            return self.deliver(&send).await.send_outcome(&send);
+        };
+        if let Err(refusal) = crate::agent_control::fence::admit_stamped(gateway).await {
+            return ferryx_hub::goals::SendOutcome::Refused {
+                code: refusal.code().to_owned(),
+            };
+        }
+        hub_send_outcome(
+            crate::agent_control::delivery::send_confirmed(
+                gateway,
+                session_id,
+                text.to_owned(),
+                request_id.to_owned(),
+                crate::agent_control::delivery::turn_start_deadline(),
+            )
+            .await,
+        )
+    }
+
+    /// One supervisor dispatch with a causal start receipt. On this machine the in-process
+    /// observer attributes the start (`agent_control::delivery::deliver`); a paired host runs
+    /// the same delivery and answers with its own receipt, and a host without
+    /// `agentControlReceiptsV1` is never sent it. Without an observer nothing is sent.
+    async fn deliver(
+        &self,
+        send: &ferryx_hub::agent_control::WorkerSend,
+    ) -> ferryx_hub::agent_control::Delivery {
+        let delivery = self.deliver_once(send).await;
+        log_refusal(send, &delivery);
+        delivery
+    }
+}
+
+/// The delivery boundary's record of a refusal: the code and the target's own words, which
+/// the hub's hold detail alone never kept.
+pub(super) fn log_refusal(
+    send: &ferryx_hub::agent_control::WorkerSend,
+    delivery: &ferryx_hub::agent_control::Delivery,
+) {
+    if let ferryx_hub::agent_control::Delivery::Refused { code } = delivery {
+        tracing::warn!(
+            request_id = %send.request_id,
+            session_id = %send.session_id,
+            host = send.host_id.as_deref().unwrap_or(ferryx_hub::agent_control::LOCAL_HOST_ID),
+            code = %code,
+            message = code.message().unwrap_or("(the target gave no reason)"),
+            "a supervisor delivery was refused before anything was typed"
+        );
+    }
+}
+
+impl DaemonBridge {
+    /// [`AgentControl::deliver`] without its refusal log.
+    pub(super) async fn deliver_once(
+        &self,
+        send: &ferryx_hub::agent_control::WorkerSend,
+    ) -> ferryx_hub::agent_control::Delivery {
+        use ferryx_hub::agent_control::Delivery;
+        let deadline = crate::agent_control::delivery::turn_start_deadline();
+        let op = AgentControlOp::Deliver {
+            session_id: send.session_id.clone(),
+            text: send.text.clone(),
+            request_id: send.request_id.clone(),
+            observe_ms: u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX),
+        };
+        let remote = send
+            .host_id
+            .as_deref()
+            .filter(|host| !host.is_empty() && *host != ferryx_hub::agent_control::LOCAL_HOST_ID);
+        let Some(host_id) = remote else {
+            let Some(gateway) = self.gateway.as_ref() else {
+                return Delivery::Unsupported {
+                    code: ferryx_hub::goals::loop_driver::OBSERVER_UNAVAILABLE.into(),
+                };
+            };
+            // The supervisor's owner fence is asked inside the pane's input step, right before
+            // the first byte: a pause, cancel or correction that landed while the delivery
+            // waited for the pane refuses it with a code that proves nothing was typed. It is
+            // one-shot: once the first byte is allowed, the ask before Enter always passes.
+            // The lease fence is ratcheted on this machine's daemon before that.
+            if let Err(refusal) = crate::agent_control::fence::admit_stamped(gateway).await {
+                return Delivery::from_error(Some(refusal.code()), Some(refusal.message().as_str()));
+            }
+            let revocations = self.generation.as_ref().map_or_else(
+                || Arc::new(ferryx_hub::supervisor::delivery::Revocations::default()),
+                |generation| Arc::clone(&generation.revocations),
+            );
+            let fence = crate::agent_control::delivery::supervisor_fence(&revocations, &send.request_id);
+            return match crate::remote::server::agent_control_service::handle_as(
+                gateway,
+                op,
+                "owner",
+                Some(fence),
+            )
+            .await
+            {
+                Ok(result) => crate::agent_control::delivery::hub_delivery_from_reply(&result),
+                Err(error) => crate::agent_control::delivery::hub_delivery(Err(error)),
+            };
+        };
+        let (supervisor_fence, supervisor_account) =
+            match crate::agent_control::fence::stamp_for(&op) {
+                Ok(fence) => crate::agent_control::fence::wire(fence),
+                Err(refusal) => {
+                    return Delivery::from_error(Some(refusal.code()), Some(refusal.message().as_str()))
+                }
+            };
+        let request = DaemonRequest::AgentControl {
+            request: op,
+            host_id: Some(host_id.to_owned()),
+            supervisor_fence,
+            supervisor_account,
+        };
+        if let Some(refused) = self.paired_claim_moved(&send.request_id).await {
+            return refused;
+        }
+        match self.client.send_request(request).await {
+            Ok(DaemonResponse::AgentControlOk { result }) => {
+                crate::agent_control::delivery::hub_delivery_from_reply(&result)
+            }
+            Ok(DaemonResponse::Error { code, message, .. }) => {
+                Delivery::from_error(code.as_deref(), Some(message.as_str()))
+            }
+            // Whether the daemon forwarded the request cannot be known.
+            Ok(_) | Err(_) => Delivery::Uncertain {
+                accepted: false,
+                code: ferryx_hub::agent_control::SEND_FAILED.into(),
+            },
+        }
+    }
+}
+
+impl DaemonBridge {
+    /// A paired host has no typing fence of this hub's, so the claim is re-read from the store
+    /// right before the wire send, never after: an owner hold, correction or generation change
+    /// committed after the dispatcher confirmed the claim (here or by `ferryx-cli mcp`) sends
+    /// nothing. A moved claim is also revoked in the generation's fence, so the dispatcher
+    /// reads the refusal as a revocation and releases the claim; an unreadable one is refused
+    /// as a plain pre-write refusal. `None` when the send may go (or the bridge serves no
+    /// generation, which sends no supervisor dispatch).
+    pub(super) async fn paired_claim_moved(&self, request_id: &str) -> Option<ferryx_hub::agent_control::Delivery> {
+        let generation = self.generation.as_ref()?;
+        let error = match ferryx_hub::supervisor::claim_still_current(&generation.pool, request_id).await {
+            Ok(()) => return None,
+            // Not a supervisor dispatch (a lane oversight reminder, an owner send): nothing to
+            // re-check, it goes as it always did.
+            Err(ferryx_hub::supervisor::SupervisorError::NotFound { kind: "dispatch", .. }) => return None,
+            Err(error) => error,
+        };
+        if matches!(error, ferryx_hub::supervisor::SupervisorError::NotClaimable { .. }) {
+            generation.revocations.revoke([request_id]);
+        }
+        tracing::info!(request_id, %error, "a paired send was refused: its claim is no longer current");
+        Some(ferryx_hub::agent_control::Delivery::Refused {
+            code: ferryx_hub::agent_control::RefusalCode::new(ferryx_hub::supervisor::dispatcher::BUSY_PANE_REFUSAL)
+                .with_message(Some(&format!("{}: {error}", ferryx_hub::supervisor::delivery::SEND_REVOKED))),
+        })
+    }
+}
+
+impl DaemonBridge {
+    /// [`lane_launch::settle_new_pane`] against the in-process gateway. Nothing to settle
+    /// (no hub-created worktree for claude, no pinned model) needs no gateway; anything else
+    /// does, and a hub outside the daemon holds the pane instead.
+    pub(super) async fn settle_lane_pane(
+        &self,
+        agent: &str,
+        session_id: &str,
+        cwd: &str,
+        lane: &ferryx_hub::agent_control::LaneLaunch,
+    ) -> Result<(), String> {
+        let trust_step =
+            lane_launch::trust_dialog(agent).is_some() && lane.owned_worktree.is_some();
+        if !trust_step && lane.model.is_none() {
+            return Ok(());
+        }
+        let Some(gateway) = self.gateway.as_ref() else {
+            return Err("this hub runs outside the daemon, so it cannot watch the new lane pane".to_owned());
+        };
+        let agent_trusts = match (&lane.owned_worktree, trust_step) {
+            (Some(tree), true) => lane_launch::agent_trusts_repo(agent, &tree.repo).await,
+            _ => false,
+        };
+        let pane = lane_launch::GatewayPane {
+            state: Arc::clone(gateway),
+        };
+        lane_launch::settle_new_pane(&pane, agent, session_id, cwd, lane, agent_trusts).await
+    }
+}
+
+/// A git remote URL in a form two checkouts of one repository share.
+pub(crate) fn remote_key(url: &str) -> String {
+    let url = url.trim().trim_end_matches('/');
+    url.strip_suffix(".git").unwrap_or(url).to_ascii_lowercase()
+}
+
+impl DaemonBridge {
+    pub(super) async fn paired(
+        &self,
+        host: &crate::paired_host::inventory::HostView,
+        operation: crate::paired_host::client::Operation,
+    ) -> Result<crate::paired_host::client::OperationResult, HubError> {
+        let request = crate::paired_host::client::OperationRequest {
+            host_id: host.host_id.clone(),
+            generation: host.generation,
+            operation,
+        };
+        self.client
+            .paired_host_operation(request)
+            .await
+            .map(|response| response.result)
+            .map_err(|error| HubError::message(format!("{} paired host {}", error.code, host.host_id)))
+    }
+}
+
+/// The coding agents a supervisor lane may start, when the owner has not configured one, in
+/// preference order. These are registry ids, not command names: the engine's own agent CLI is
+/// `maho` (its command is `mhc`). A hub install has the engine far more often than a
+/// third-party CLI; `claude` is what the todo 12 journey used by hand.
+pub const LANE_AGENT_ORDER: &[&str] = &["claude", "codex", "maho", "opencode", "omo"];
+
+/// The agent a supervisor lane starts: the owner's configured one when it is installed, else
+/// the first of [`LANE_AGENT_ORDER`] that is. `None` when no candidate is installed, so the
+/// caller holds the goal instead of opening a shell for it.
+pub(crate) fn lane_agent(
+    configured: Option<&str>,
+    installed: impl Fn(&str) -> bool,
+) -> Option<&'static crate::agent_detect::registry::AgentSpec> {
+    use crate::agent_detect::registry::{self, AgentSpec};
+    let runnable = |spec: &AgentSpec| {
+        spec.command_names
+            .first()
+            .is_some_and(|command| installed(command))
+    };
+    // A configured agent that is not installed is not silently replaced: the launch would
+    // otherwise run a worker under an agent the owner did not choose.
+    if let Some(id) = configured.map(str::trim).filter(|id| !id.is_empty()) {
+        return registry::by_id(id).filter(|spec| runnable(spec));
+    }
+    LANE_AGENT_ORDER
+        .iter()
+        .find_map(|id| registry::by_id(id).filter(|spec| runnable(spec)))
+}
+
+#[async_trait]
+impl TaskLauncher for DaemonBridge {
+    /// Opens the lane pane through the owner's own agent launch (`ferryx-cli agents spawn`), so
+    /// the pane's foreground process is a coding agent, never a shell: a supervisor types its
+    /// worker instruction into this pane, and a shell would only reject it.
+    ///
+    /// The agent is the owner's configured one (`FERRYX_HUB_LANE_AGENT`) when it is installed,
+    /// else the first installed agent of [`LANE_AGENT_ORDER`]. Nothing installed means nothing
+    /// launched: the goal is held instead of being typed into a shell.
+    async fn launch_agent_pane(
+        &self,
+        cwd: &str,
+    ) -> Result<ferryx_hub::agent_control::LaunchedAgent, HubError> {
+        self.launch_lane_agent_pane(cwd, &ferryx_hub::agent_control::LaneLaunch::default())
+            .await
+    }
+
+    /// [`TaskLauncher::launch_agent_pane`] with the lane's context: a pinned lane model starts
+    /// the agent with its model flag (an agent without one is not started), and once the pane
+    /// exists it must pass [`lane_launch::settle_new_pane`] (the trust handshake for a
+    /// hub-created worktree, the model readback). A pane that does not is returned with its
+    /// hold reason, so the dispatcher binds it and sends nothing.
+    async fn launch_lane_agent_pane(
+        &self,
+        cwd: &str,
+        lane: &ferryx_hub::agent_control::LaneLaunch,
+    ) -> Result<ferryx_hub::agent_control::LaunchedAgent, HubError> {
+        use ferryx_hub::agent_control::{AGENT_LAUNCH_UNAVAILABLE, LANE_MODEL_UNVERIFIED};
+        let workspace = self.lane_workspace(cwd).await?;
+        let preferred = ferryx_hub::hub_env::var("FERRYX_HUB_LANE_AGENT").ok();
+        let Some(agent) = lane_agent(preferred.as_deref(), |command| {
+            crate::ipc::agents::resolve_binary(
+                command,
+                &crate::terminal::shell::legacy_search_paths(),
+            )
+            .is_some()
+        }) else {
+            return Err(HubError::message(format!(
+                "{AGENT_LAUNCH_UNAVAILABLE}: no coding agent of {} is installed on this machine, so lane {cwd} has no agent to run",
+                LANE_AGENT_ORDER.join(", ")
+            )));
+        };
+        let args = match &lane.model {
+            None => Vec::new(),
+            Some(model) => ferryx_hub::supervisor::lane_launch::model_args(agent.id, model)
+                .ok_or_else(|| {
+                    HubError::message(format!(
+                        "{LANE_MODEL_UNVERIFIED}: {} cannot be started on the pinned lane model {model}",
+                        agent.id
+                    ))
+                })?,
+        };
+        // The request shape `ferryx-cli agents spawn --agent <name> --cwd <dir>` sends, with no
+        // prompt: the supervisor's instruction is delivered afterwards under its own request id,
+        // so the turn it starts is attributed to that dispatch.
+        let request = AgentControlOp::Spawn {
+            agent: agent.id.to_owned(),
+            cwd: cwd.to_owned(),
+            workspace_id: Some(workspace),
+            parent_session_id: None,
+            name: None,
+            prompt: None,
+            command: None,
+            args,
+            request_id: hub_spawn_request_id(),
+        };
+        let (supervisor_fence, supervisor_account) = crate::agent_control::fence::wire(
+            crate::agent_control::fence::stamp_for(&request).map_err(|refusal| {
+                HubError::message(format!("{} {}", refusal.code(), refusal.message()))
+            })?,
+        );
+        let response = self
+            .client
+            .send_request(DaemonRequest::AgentControl {
+                request,
+                host_id: None,
+                supervisor_fence,
+                supervisor_account,
+            })
+            .await
+            .map_err(|error| HubError::message(error.to_string()))?;
+        match response {
+            DaemonResponse::AgentControlOk { result } => {
+                let session_id = result
+                    .get("session")
+                    .and_then(|session| session.get("sessionId"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| HubError::message("the daemon's agent spawn named no session"))?
+                    .to_owned();
+                let hold = self.settle_lane_pane(agent.id, &session_id, cwd, lane).await.err();
+                Ok(ferryx_hub::agent_control::LaunchedAgent {
+                    agent: agent.id.to_owned(),
+                    session_id,
+                    hold,
+                })
+            }
+            DaemonResponse::Error { message, code, .. } => Err(HubError::message(match code {
+                Some(code) => format!("{code} {message}"),
+                None => message,
+            })),
+            _ => Err(HubError::message(
+                "the daemon returned an unexpected answer to the lane's agent spawn",
+            )),
+        }
+    }
+
+    async fn remote_hosts(&self) -> Result<Vec<String>, HubError> {
+        use crate::paired_host::inventory::{AuthStatus, GrantScope};
+        let hosts = self
+            .client
+            .paired_host_list()
+            .await
+            .map_err(|error| HubError::message(error.message))?;
+        Ok(hosts
+            .into_iter()
+            .filter(|host| {
+                host.grant_scope == GrantScope::Machine
+                    && host.auth_status == AuthStatus::Paired
+                    && host.online
+                    && host.unavailable_reason.is_none()
+            })
+            .map(|host| host.host_id)
+            .collect())
+    }
+
+    async fn launch_remote_pane(
+        &self,
+        host_id: &str,
+        cwd: &str,
+        lane_key: &str,
+    ) -> Result<ferryx_hub::agent_control::RemotePane, HubError> {
+        use crate::paired_host::client::{Operation, OperationResult};
+        use crate::remote::machine_protocol as m;
+        let output = ferryx_hub::child_env::command("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(["config", "--get", "remote.origin.url"])
+            .output()
+            .await
+            .map_err(|error| HubError::message(error.to_string()))?;
+        let origin = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if !output.status.success() || origin.is_empty() {
+            return Err(HubError::message(format!("{cwd} has no origin remote to match on a paired host")));
+        }
+        let host = self
+            .client
+            .paired_host_list()
+            .await
+            .map_err(|error| HubError::message(error.message))?
+            .into_iter()
+            .find(|host| host.host_id == host_id)
+            .ok_or_else(|| HubError::message(format!("no paired host is named {host_id}")))?;
+        let OperationResult::Projects(projects) = self.paired(&host, Operation::Projects).await? else {
+            return Err(HubError::message("the paired host answered projects with another result"));
+        };
+        let wanted = remote_key(&origin);
+        let workspace_id = projects
+            .projects
+            .iter()
+            .find(|project| {
+                project.metadata.availability == m::Availability::Ready
+                    && project.metadata.git_remote.as_deref().is_some_and(|url| remote_key(url) == wanted)
+            })
+            .map(|project| project.remote_workspace_id.clone())
+            .ok_or_else(|| HubError::message(format!("{host_id} has no ready project for {origin}")))?;
+        let worktree = m::WorktreeIdentity { ws_id: workspace_id.clone(), slug: format!("lane-{lane_key}") };
+        let created = self
+            .paired(
+                &host,
+                Operation::CreateWorktree {
+                    request: m::CreateWorktreeRequest {
+                        request_id: uuid::Uuid::new_v4().to_string(),
+                        workspace_id: workspace_id.clone(),
+                        worktree: worktree.clone(),
+                        base_ref: None,
+                    },
+                },
+            )
+            .await;
+        // A lane relaunched after a failed start reuses the worktree it already has.
+        if let Err(error) = created {
+            if !error.to_string().starts_with("WORKTREE_EXISTS") {
+                return Err(error);
+            }
+        }
+        let OperationResult::CreateSession(session) = self
+            .paired(
+                &host,
+                Operation::CreateSession {
+                    request: m::CreateSessionRequest {
+                        request_id: uuid::Uuid::new_v4().to_string(),
+                        workspace_id,
+                        worktree: Some(worktree),
+                        worktree_path: None,
+                        cols: 100,
+                        rows: 32,
+                        inherit_from_session_id: None,
+                        cwd_relative: None,
+                        startup: m::Startup::Shell,
+                    },
+                },
+            )
+            .await?
+        else {
+            return Err(HubError::message("the paired host answered create session with another result"));
+        };
+        Ok(ferryx_hub::agent_control::RemotePane { session_id: session.target.session_id, cwd: session.cwd })
+    }
+
+    async fn launch_pane(&self, cwd: &str, command: &[String]) -> Result<String, HubError> {
+        let workspace = self.lane_workspace(cwd).await?;
+        let shell = if command.is_empty() {
+            None
+        } else {
+            Some(command.join(" "))
+        };
+        self.client
+            .spawn_terminal(
+                hub_spawn_request_id(),
+                workspace,
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None,
+                    cwd: Some(cwd.to_owned()),
+                    cols: 100,
+                    rows: 32,
+                    shell,
+                },
+            )
+            .await
+            .map_err(|error| HubError::message(error.to_string()))
+    }
+}
+
+/// A fresh daemon spawn request id for each pane the hub launches. The daemon treats a reused
+/// id as a retry of the same spawn (session_service `handle_spawn`): with the same options it
+/// returns the live pane it already made, with other options it refuses. One id per process
+/// therefore gave a second supervisor goal the first goal's pane, or refused its launch.
+pub(super) fn hub_spawn_request_id() -> String {
+    format!(
+        "hub-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    )
+}

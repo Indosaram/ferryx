@@ -32,7 +32,7 @@ use super::dispatcher::{OWNER_APPROVAL_REQUIRED, TURN_LIMIT};
 use super::{
     admit_request_bound, goal_of, identity_of, replayed_admission, AdmissionReceipt, AdmitRequest,
     AdmitTerms, BoundSession, ChannelProvider, ExecutionKind, ExecutionTarget, LegacyGoalRead,
-    RunState, SupervisorError, SupervisorIdentity, ADOPT_MESSAGE_PREFIX, ADOPT_SESSION_PREFIX,
+    RunState, SupervisorError, SupervisorIdentity, SupervisorRuntime, ADOPT_MESSAGE_PREFIX, ADOPT_SESSION_PREFIX,
     DEFAULT_TURN_LIMIT, LANE_KEY_PREFIX,
 };
 use crate::goals::contract::{contract_of, RequirementSpec};
@@ -168,7 +168,8 @@ pub struct AdoptWork {
     pub project_id: Option<String>,
     #[serde(default)]
     pub host_id: Option<String>,
-    /// Used only when the legacy lane has no goal contract of its own.
+    /// Used only when the legacy lane has no goal contract of its own. Empty there means the
+    /// lane's own done check is the one requirement ([`adopt_work`]).
     #[serde(default)]
     pub requirements: Vec<RequirementSpec>,
 }
@@ -379,6 +380,7 @@ pub fn is_ordinary_question(body: &str) -> bool {
 /// [`SUPERVISOR_GOAL_LIVE`]; without it the follow-up is admitted as new work.
 pub async fn handle_message(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     actor: &ActorContext,
     work: Option<&SubmitWork>,
     engine_corrects: bool,
@@ -387,7 +389,7 @@ pub async fn handle_message(
         None => Ok(SubmitOutcome::Conversational {
             reason: "a message without a work submission is conversation".into(),
         }),
-        Some(work) => submit_scoped(pool, actor, work, None, engine_corrects).await,
+        Some(work) => submit_scoped(pool, rt, actor, work, None, engine_corrects).await,
     }
 }
 
@@ -399,10 +401,11 @@ pub async fn handle_message(
 /// goal, and a changed body is `REQUEST_CONFLICT`, never a second launch.
 pub async fn submit_work(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     actor: &ActorContext,
     work: &SubmitWork,
 ) -> Result<SubmitOutcome, AdmissionError> {
-    submit_scoped(pool, actor, work, None, false).await
+    submit_scoped(pool, rt, actor, work, None, false).await
 }
 
 /// Like [`submit_work`], but a goal it admits is held in `awaiting_owner` with `reason` whatever
@@ -410,17 +413,19 @@ pub async fn submit_work(
 /// for his approval.
 pub async fn submit_work_held(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     actor: &ActorContext,
     work: &SubmitWork,
     reason: &str,
 ) -> Result<SubmitOutcome, AdmissionError> {
-    submit_scoped(pool, actor, work, Some(reason.to_owned()), false).await
+    submit_scoped(pool, rt, actor, work, Some(reason.to_owned()), false).await
 }
 
 /// `refuse_live_thread`: a submit in a thread whose goal still runs is refused
 /// [`SUPERVISOR_GOAL_LIVE`] ([`handle_message`]).
 async fn submit_scoped(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     actor: &ActorContext,
     work: &SubmitWork,
     owner_hold: Option<String>,
@@ -456,7 +461,7 @@ async fn submit_scoped(
             ),
         });
     }
-    admit_scoped(pool, &identity, actor, &source, work, owner_hold, None, None).await
+    admit_scoped(pool, rt, &identity, actor, &source, work, owner_hold, None, None).await
 }
 
 /// The newest goal of the actor's thread binding that is not `completed` or `cancelled`: one
@@ -494,6 +499,7 @@ async fn live_thread_goal(
 /// returns the goal it admitted.
 pub async fn submit_hub_work(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     actor: &ActorContext,
     work: &SubmitWork,
     goal_id: uuid::Uuid,
@@ -506,7 +512,7 @@ pub async fn submit_hub_work(
         message_id: actor.source_message_id.clone(),
         body: &actor.source_body,
     };
-    admit_scoped(pool, &identity, actor, &source, work, owner_hold, None, Some(goal_id)).await
+    admit_scoped(pool, rt, &identity, actor, &source, work, owner_hold, None, Some(goal_id)).await
 }
 
 /// Explicitly adopts one legacy lane as a new supervisor goal. The legacy lane itself is left
@@ -521,9 +527,8 @@ pub async fn submit_hub_work(
 /// it would start a second worker or lose its working directory. That check runs under the
 /// admission's write lock, together with a re-check that the legacy goal did not become
 /// stricter or change its adopted terms since it was read here ([`LEGACY_TERMS_CHANGED`],
-/// [`AdmitTerms::legacy_goal_read`]). The legacy runner attaches a launched pane, the legacy
-/// goal loop sends a committed proposal and a lane close removes a worktree only after a
-/// check that refuses an adopted lane ([`super::attach_legacy_pane`]), so of a racing
+/// [`AdmitTerms::legacy_goal_read`]). The legacy runner attaches a launched pane and a lane
+/// close removes a worktree only after a check that refuses an adopted lane ([`super::attach_legacy_pane`]), so of a racing
 /// adoption and any of them exactly one wins. A second adoption, from any adapter, returns the
 /// first one's goal, also when both race. Once adopted, the legacy lane is fenced from the
 /// legacy lane APIs ([`super::supervisor_owns_lane`]), and the legacy paths that reopen an
@@ -531,6 +536,7 @@ pub async fn submit_hub_work(
 /// statement itself ([`crate::lanes::state::reopen_unless_supervised`]).
 pub async fn adopt_work(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     actor: &ActorContext,
     adopt: &AdoptWork,
 ) -> Result<SubmitOutcome, AdmissionError> {
@@ -558,12 +564,12 @@ pub async fn adopt_work(
         ))
         .into());
     }
-    let lane: Option<(String, String)> =
-        sqlx::query_as("SELECT title, cwd FROM lanes WHERE key = ?")
+    let lane: Option<(String, String, String)> =
+        sqlx::query_as("SELECT title, cwd, done_signals FROM lanes WHERE key = ?")
             .bind(lane_key)
             .fetch_optional(pool)
             .await?;
-    let Some((title, cwd)) = lane else {
+    let Some((title, cwd, done_signals)) = lane else {
         return Err(SupervisorError::NotFound {
             kind: "lane",
             id: lane_key.to_owned(),
@@ -639,7 +645,11 @@ pub async fn adopt_work(
                 verifier: requirement.verifier.clone(),
             })
             .collect(),
-        _ => adopt.requirements.clone(),
+        _ if !adopt.requirements.is_empty() => adopt.requirements.clone(),
+        // A legacy lane without a goal contract (most of them: the legacy goal loop was opt-in)
+        // still has the done checks it was launched with; adopt-all names no requirements, so
+        // each check becomes one typed requirement, graded like an app-requested one.
+        _ => legacy_done_requirements(lane_key, &title, &done_signals)?,
     };
     let work = SubmitWork {
         project_id: adopt.project_id.clone(),
@@ -657,6 +667,7 @@ pub async fn adopt_work(
     };
     admit_scoped(
         pool,
+        rt,
         &identity,
         actor,
         &source,
@@ -666,6 +677,42 @@ pub async fn adopt_work(
         None,
     )
     .await
+}
+
+/// Rejection code of an adoption whose legacy lane has no done check Ferryx can run: none at
+/// all, one it cannot parse, or one admission refuses for every goal (a bare `file <path>`
+/// only proves the worker created it). The owner adopts it with requirements of his own.
+pub const LEGACY_DONE_CHECK_INVALID: &str = "LEGACY_DONE_CHECK_INVALID";
+
+/// The requirements of an adopted legacy lane that has no goal contract: one per done check
+/// the lane was launched with (`legacy-done-1`..`n`), each parsed with the done-signal parser,
+/// admitted by the same rules as every submitted check and stored in its canonical typed form
+/// ([`crate::lanes::checks::canonical`]), so the adopted lane keeps them as its done checks.
+pub(crate) fn legacy_done_requirements(
+    lane_key: &str,
+    title: &str,
+    done_signals: &str,
+) -> Result<Vec<RequirementSpec>, AdmissionError> {
+    let refuse = |why: String| AdmissionError::Refused {
+        code: LEGACY_DONE_CHECK_INVALID,
+        message: format!("legacy lane {lane_key} {why}; adopt it with requirements instead"),
+    };
+    let signals = crate::lanes::signals::parse_signals(done_signals)
+        .map_err(|error| refuse(format!("has no usable done check ({error})")))?;
+    let count = signals.len();
+    signals
+        .iter()
+        .enumerate()
+        .map(|(index, signal)| {
+            crate::lanes::checks::admit_check(signal)
+                .map_err(|reason| refuse(format!("has a done check Ferryx cannot run: {reason}")))?;
+            Ok(RequirementSpec {
+                id: format!("legacy-done-{}", index + 1),
+                text: format!("Done check {} of {count} of legacy lane {lane_key} ({}) passes", index + 1, title.trim()),
+                verifier: crate::lanes::checks::canonical(signal),
+            })
+        })
+        .collect()
 }
 
 /// The authorized history of an old channel session as untrusted context: its most recent
@@ -730,6 +777,7 @@ pub async fn adopted_history(
 /// only as fenced untrusted context after the owner's own instruction.
 pub async fn adopt_session(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     actor: &ActorContext,
     adopt: &AdoptSession,
 ) -> Result<SubmitOutcome, AdmissionError> {
@@ -779,7 +827,7 @@ pub async fn adopt_session(
         operations: adopt.operations.clone(),
         turn_limit: None,
     };
-    admit_scoped(pool, &identity, actor, &source, &work, None, None, None).await
+    admit_scoped(pool, rt, &identity, actor, &source, &work, None, None, None).await
 }
 
 /// The goal an earlier admission of this source message created. Checked before any scope is
@@ -812,6 +860,7 @@ async fn replay(
 #[allow(clippy::too_many_arguments)]
 async fn admit_scoped(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     identity: &SupervisorIdentity,
     actor: &ActorContext,
     source: &Source<'_>,
@@ -917,7 +966,7 @@ async fn admit_scoped(
         observed: false,
         goal_id,
     };
-    let admission = admit_request_bound(pool, &request, &terms, session.as_ref()).await?;
+    let admission = admit_request_bound(pool, rt, &request, &terms, session.as_ref()).await?;
     if admission.duplicate {
         // Admitted concurrently between the replay check and this transaction.
         return admitted(pool, admission.receipt, true).await;
@@ -936,7 +985,7 @@ async fn admit_scoped(
         tracing::warn!(%error, %subject, "turn lessons were not recorded");
     }
     if terms.owner_hold.is_none() {
-        super::dispatcher::poke();
+        rt.poke_dispatcher();
     }
     admitted(pool, admission.receipt, false).await
 }

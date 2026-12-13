@@ -187,6 +187,52 @@ pub fn session_alive(reply: &Value, session_id: &str) -> Result<bool> {
     Ok(false)
 }
 
+/// Clears the pane id of a queued or blocked lane whose recorded pane is gone: a legacy lane left
+/// blocked with the id of a pane that no longer runs is detached, not live, so it can be adopted.
+/// A pane the probe reports alive stays attached (an adoption keeps refusing it), and a probe
+/// that cannot answer changes nothing: an unknown identity is never read as lost. The clear is
+/// conditional on the pane id and status the probe saw, so a lane that moved meanwhile keeps its
+/// pane. Returns whether the pane id was cleared.
+pub async fn detach_dead_pane(pool: &SqlitePool, lane_key: &str, probe: &dyn LaneProbe) -> Result<bool> {
+    let lane: Option<(String, Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT status, host_id, omo_thread_id FROM lanes WHERE key = ?")
+            .bind(lane_key)
+            .fetch_optional(pool)
+            .await?;
+    let Some((status, host, Some(pane))) = lane else {
+        return Ok(false);
+    };
+    let detachable = status == LaneStatus::Queued.as_str() || status == LaneStatus::Blocked.as_str();
+    if !detachable || pane.trim().is_empty() {
+        return Ok(false);
+    }
+    let host = host.filter(|host| !host.is_empty());
+    match probe.alive(host.as_deref(), pane.trim()).await {
+        Ok(false) => {}
+        Ok(true) => return Ok(false),
+        Err(error) => {
+            tracing::warn!(lane = %lane_key, %error, "the lane's pane was not probed; it stays attached");
+            return Ok(false);
+        }
+    }
+    let cleared = sqlx::query(
+        "UPDATE lanes SET omo_thread_id = NULL, updated_at = ?
+          WHERE key = ? AND omo_thread_id = ? AND status = ?",
+    )
+    .bind(now_rfc3339())
+    .bind(lane_key)
+    .bind(&pane)
+    .bind(&status)
+    .execute(pool)
+    .await?
+    .rows_affected()
+        == 1;
+    if cleared {
+        tracing::info!(lane = %lane_key, pane = %pane, "a {status} lane's pane is gone; its pane id was cleared");
+    }
+    Ok(cleared)
+}
+
 /// What startup reconciliation did with each open lane.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReconcileReport {
@@ -299,12 +345,15 @@ async fn reconcile_one(
     if pause::is_paused(pool, &lane.key).await? {
         return Ok(Step::Parked);
     }
-    if lane.status == LaneStatus::DoneClaimed.as_str()
-        || lane.status == LaneStatus::NotDone.as_str()
-        || lane.status == LaneStatus::Blocked.as_str()
-    {
-        // A claim belongs to the settlement driver; a blocked lane may wait on the owner
-        // without any worker session, so neither is a startup failure.
+    if lane.status == LaneStatus::Blocked.as_str() {
+        // A blocked lane may wait on the owner without any worker session, so it is not a
+        // startup failure; a pane id it still records for a pane that is gone is cleared, so
+        // the lane reads as detached (and can be adopted).
+        detach_dead_pane(pool, &lane.key, probe).await?;
+        return Ok(Step::Left);
+    }
+    if lane.status == LaneStatus::DoneClaimed.as_str() || lane.status == LaneStatus::NotDone.as_str() {
+        // A claim belongs to the settlement driver.
         return Ok(Step::Left);
     }
     let session = lane
@@ -782,7 +831,7 @@ mod tests {
     async fn a_paused_lane_is_left_parked() {
         let pool = crate::storage::memory().await.unwrap();
         lane(&pool, "w-pause", "working", Some("s1"), "/work/pause").await;
-        pause::pause(&pool, "w-pause", "lead-1").await.unwrap();
+        pause::pause(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), "w-pause", "lead-1").await.unwrap();
         let report = reconcile_open_lanes(&pool, &FakeProbe::with_alive(&["s1"]), None)
             .await
             .unwrap();
@@ -814,6 +863,40 @@ mod tests {
             .unwrap();
         assert_eq!(report.left, 1);
         assert_eq!(status(&pool, "w-claim").await, "done_claimed");
+    }
+
+    /// A blocked lane stays blocked and gets no event, but a pane id it records for a pane that
+    /// is gone is cleared; an alive pane, or one the probe cannot answer for, is kept.
+    #[tokio::test]
+    async fn a_blocked_lane_keeps_its_status_and_loses_only_a_dead_pane_id() {
+        let pool = crate::storage::memory().await.unwrap();
+        lane(&pool, "w-stale", "blocked", Some("s-gone"), "/work/stale").await;
+        lane(&pool, "w-live", "blocked", Some("s-live"), "/work/live").await;
+        let report = reconcile_open_lanes(&pool, &FakeProbe::with_alive(&["s-live"]), None)
+            .await
+            .unwrap();
+        assert_eq!(report.left, 2);
+        let panes: Vec<(String, String, Option<String>)> =
+            sqlx::query_as("SELECT key, status, omo_thread_id FROM lanes ORDER BY key")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            panes,
+            [
+                ("w-live".to_owned(), "blocked".to_owned(), Some("s-live".to_owned())),
+                ("w-stale".to_owned(), "blocked".to_owned(), None),
+            ]
+        );
+        assert!(events(&pool, "w-stale").await.is_empty());
+
+        lane(&pool, "w-unknown", "blocked", Some("s1"), "/work/unknown").await;
+        assert!(!detach_dead_pane(&pool, "w-unknown", &FakeProbe::failing()).await.unwrap());
+        let kept: Option<String> = sqlx::query_scalar("SELECT omo_thread_id FROM lanes WHERE key = 'w-unknown'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(kept.as_deref(), Some("s1"), "an unanswered probe never reads as gone");
     }
 
     #[tokio::test]

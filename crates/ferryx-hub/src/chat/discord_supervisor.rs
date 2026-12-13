@@ -3,15 +3,14 @@
 //!
 //! - **Who.** Only the configured owner (`owner_discord_id`). Every other author keeps the
 //!   existing path (the meta pane, or the pane a profile names) and gets no obligation.
-//! - **Which messages.** Once the unified intake is open, the owner's DM, a channel or thread
+//! - **Which messages.** The owner's DM, a channel or thread
 //!   bound to the supervisor (`supervisor_channel_bindings`, provider `discord`), and an owner
 //!   message that mentions the bot in a channel (which binds that channel or thread on first
 //!   contact) are turns of the retained supervisor conversation in scope
 //!   `discord:<channel id>`. A Discord thread is a channel of its own, so a binding made in a
 //!   thread covers that thread only. A message a profile routes to a lane pane is addressed to
 //!   that lane and keeps its routing; the owner still gets an answer (where it went, or why it
-//!   did not get there) and an obligation. Before a cutover and after a rollback everything
-//!   keeps the legacy routing.
+//!   did not get there) and an obligation.
 //! - **Obligation.** A read receipt ("eyes" reaction) at once, an obligation whose holding and
 //!   progress lines go into the same channel, a failure reply in the same channel when the turn
 //!   fails or the channel could not be bound, and one continuation of the lead when the turn
@@ -42,7 +41,7 @@ const CHANNEL_PREFIX: &str = "discord:";
 /// The read receipt reaction.
 pub const READ_RECEIPT_EMOJI: &str = "\u{1F440}";
 
-/// The owner gets this when no ready supervisor engine can take his message after a cutover.
+/// The owner gets this when no ready supervisor engine can take his message.
 pub const ENGINE_UNAVAILABLE_NOTICE: &str = "MHC_NOT_RUNNING: the supervisor engine is not running on this hub, so new work cannot be started. Nothing was registered.";
 /// The owner gets this when his channel could not be bound to his supervisor.
 pub const BIND_FAILED_NOTICE: &str = "SUPERVISOR_BIND_FAILED: this channel could not be connected to your supervisor, so nothing was started. Ask again in a DM, or try again in a minute.";
@@ -136,7 +135,7 @@ pub enum Route {
     Supervisor { binding: Option<String> },
     /// The supervisor owns the message but the channel could not be bound: the owner is told.
     BindFailed,
-    /// The supervisor owns the message (after a cutover) but no ready engine can take it.
+    /// The supervisor owns the message but no ready engine can take it.
     Unavailable,
 }
 
@@ -209,17 +208,6 @@ pub async fn route(
     meta_session_id: &str,
     engine: &Engine,
 ) -> Route {
-    use crate::supervisor::cutover::LegacyIntake;
-    // Exactly one intake takes the owner's message: the supervisor once cut over, the legacy
-    // routing before a cutover and after a rollback.
-    let intake = match crate::supervisor::cutover::installation_intake(pool).await {
-        Ok(intake) if intake.unified_open => intake,
-        Ok(_) => return Route::Legacy,
-        Err(error) => {
-            tracing::warn!(%error, "the supervisor intake was not read; the Discord message keeps the legacy routing");
-            return Route::Legacy;
-        }
-    };
     let pane = super::router::inbound_pane(inbound, profiles, meta_session_id);
     if pane != meta_session_id {
         return Route::Lane { pane };
@@ -234,12 +222,9 @@ pub async fn route(
         return Route::Legacy;
     }
     if engine.resolve().is_none() {
-        // A hub without a ready engine keeps the legacy routing until a cutover stopped it.
-        return if intake.legacy == LegacyIntake::Stopped {
-            Route::Unavailable
-        } else {
-            Route::Legacy
-        };
+        // The owner's message is the supervisor's: without a ready engine the owner is told so,
+        // and no other model answers it.
+        return Route::Unavailable;
     }
     match bound {
         Some(binding) => Route::Supervisor { binding: Some(binding) },
@@ -590,7 +575,7 @@ async fn converse(
     } else {
         super::telegram::quote_forwarded("a Discord forward", &inbound.text)
     };
-    let guard = AppTurnGuard::begin_bound_for_question(channel, message_id, &inbound.text, binding, question);
+    let guard = AppTurnGuard::begin_bound_for_question(&engine.turns(), channel, message_id, &inbound.text, binding, question);
     let cause = crate::usage::CallCause::new("owner_message:discord")
         .events([format!("discord:{channel_id}/{message_id}")]);
     let reply = crate::usage::with_cause(cause, engine.converse(&scope, guard.token(), &turn_text)).await;
@@ -649,7 +634,7 @@ async fn continue_open_requests(pool: &SqlitePool, engine: &dyn Conversation, ch
     };
     let channel = quoted_channel(channel_id);
     let scope = channel.scope();
-    let guard = AppTurnGuard::begin_on(channel, &format!("{message_id}:continue"), &continuation.notice);
+    let guard = AppTurnGuard::begin_on(&engine.turns(), channel, &format!("{message_id}:continue"), &continuation.notice);
     let cause = crate::usage::CallCause::new("owner_continuation:discord")
         .events([format!("discord:{channel_id}/{message_id}")]);
     let reply = crate::usage::with_cause(cause, engine.converse(&scope, guard.token(), &continuation.notice)).await;

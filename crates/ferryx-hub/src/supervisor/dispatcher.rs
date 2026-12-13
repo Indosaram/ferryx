@@ -38,12 +38,13 @@
 //! The dispatcher never advances an execution generation: rebinding a worker is the
 //! reattach policy's job, not the first dispatch's.
 //!
-//! Wake: [`Dispatcher::run`] drains at start, which is the startup drain. It then waits on a
-//! [`Notify`] that it subscribes to before every drain, so a wake fired during a drain is
-//! never lost. Admissions inside the daemon call [`poke`]. Admissions committed by another
+//! Wake: [`Dispatcher::run`] drains at start, which is the startup drain. It then waits on its
+//! generation's wake ([`SupervisorRuntime::dispatch_wake`]), subscribed before every drain, so a
+//! wake fired during a drain is never lost. Admissions inside the daemon poke it
+//! ([`SupervisorRuntime::poke_dispatcher`]). Admissions committed by another
 //! process reach it through the durable ready intent and the bounded [`DISPATCH_RESCAN`].
 //! That rescan is a database query, never a model call.
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use sqlx::SqlitePool;
@@ -59,7 +60,7 @@ use super::{
     attach_session, claim_dispatch, confirm_claim_before_transmit, execution_binding_of, goal_of,
     hold_live_run, identity_of, ready_dispatches, reconcile_claims_after_restart, record_receipt,
     record_start, transition_goal, Dispatch, DispatchRow, ExecutionBinding, ExecutionKind, Receipt,
-    RunState, SupervisorError, SupervisorGoal, DISPATCH_COLUMNS,
+    RunState, SupervisorError, SupervisorGoal, SupervisorRuntime, DISPATCH_COLUMNS,
 };
 use super::lane_admission::{AdmissionLimits, ResourceProbe};
 use crate::agent_control::{
@@ -184,18 +185,6 @@ fn epoch_ms(at: chrono::DateTime<chrono::Utc>) -> i64 {
     at.timestamp_millis()
 }
 
-/// The daemon's dispatcher wake, shared by every in-process admission.
-pub fn dispatch_wake() -> Arc<Notify> {
-    static WAKE: OnceLock<Arc<Notify>> = OnceLock::new();
-    Arc::clone(WAKE.get_or_init(|| Arc::new(Notify::new())))
-}
-
-/// Wakes this process's dispatcher. In a process without one (`ferryx-cli mcp`) it does
-/// nothing; the daemon's rescan finds the durable intent instead.
-pub fn poke() {
-    dispatch_wake().notify_one();
-}
-
 /// What one drain did with one ready intent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DispatchResult {
@@ -246,6 +235,8 @@ enum Launch {
 
 pub struct Dispatcher {
     pool: SqlitePool,
+    /// The hub generation it dispatches for: its wake, typing fence and announcements.
+    runtime: Arc<SupervisorRuntime>,
     /// Agent control of this machine and paired hosts, for the restart census.
     control: Arc<dyn AgentControl>,
     /// How the census watches a paired-host run it re-arms.
@@ -282,13 +273,18 @@ pub struct Dispatcher {
 impl Dispatcher {
     pub fn new(
         pool: SqlitePool,
+        runtime: Arc<SupervisorRuntime>,
         control: Arc<dyn AgentControl>,
         launcher: Arc<dyn TaskLauncher>,
         local_host_id: impl Into<String>,
     ) -> Self {
         Self {
             pool,
-            pty: Arc::new(PtyWorker::new(Arc::clone(&control))),
+            pty: Arc::new(PtyWorker::new(
+                Arc::clone(&control),
+                Arc::clone(runtime.revocations()),
+            )),
+            runtime,
             control,
             settle_watch: SettleWatch::default(),
             mhc: None,
@@ -371,7 +367,8 @@ impl Dispatcher {
 
     /// Holds claims left by a dispatcher that stopped, then drains forever: at start, on every
     /// wake and on each rescan. Started once per hub generation, after the previous
-    /// generation's tasks were aborted, so no other dispatcher of this hub is running.
+    /// generation's tasks were aborted, so no other dispatcher of this hub is running. The wake
+    /// is its generation's ([`SupervisorRuntime::dispatch_wake`]).
     pub async fn run(self, wake: Arc<Notify>) {
         // A new holder term: no machine it reaches may accept the previous holder's fence.
         if let Some(gate) = &self.fence {
@@ -423,7 +420,7 @@ impl Dispatcher {
         };
         let mut requeued = Vec::new();
         for (goal_id, revision) in due {
-            match super::requeue_after_launch_failure(&self.pool, &goal_id, revision).await {
+            match super::requeue_after_launch_failure(&self.pool, &self.runtime, &goal_id, revision).await {
                 Ok(dispatch) => {
                     let reported = match super::auto_retry_count(&self.pool, &goal_id).await {
                         Ok(attempt) => {
@@ -477,7 +474,7 @@ impl Dispatcher {
             == 1;
         if noted {
             tracing::info!(goal_id = %goal.goal_id, host, reason, "a dispatch waits for its paired host");
-            super::changes::announce(&goal.goal_id);
+            self.runtime.changes().announce(&goal.goal_id);
         }
         Ok(())
     }
@@ -512,7 +509,7 @@ impl Dispatcher {
             }
             let outcome = match self.started_run(&goal_id).await {
                 Ok(Some(dispatch)) => self.rewatch(&goal_id, revision, &host, dispatch).await,
-                Ok(None) => super::requeue_after_host_return(&self.pool, &goal_id, revision)
+                Ok(None) => super::requeue_after_host_return(&self.pool, &self.runtime, &goal_id, revision)
                     .await
                     .map(|dispatch| {
                         tracing::info!(%goal_id, host, request_id = %dispatch.request_id, "a paired host answers again; the unsent dispatch goes out");
@@ -569,6 +566,7 @@ impl Dispatcher {
         };
         transition_goal(
             &self.pool,
+            &self.runtime,
             goal_id,
             revision,
             RunState::Degraded,
@@ -649,7 +647,7 @@ impl Dispatcher {
     async fn reconcile_at_start(&self) {
         let mut delay = RECONCILE_BACKOFF;
         for attempt in 1..=RECONCILE_ATTEMPTS {
-            match reconcile_claims_after_restart(&self.pool).await {
+            match reconcile_claims_after_restart(&self.pool, &self.runtime).await {
                 Ok(held) => {
                     if !held.is_empty() {
                         tracing::warn!(
@@ -785,6 +783,7 @@ impl Dispatcher {
                 format!("pane {session_id} is not a live session of this daemon after the restart");
             hold_unobserved(
                 &self.pool,
+                &self.runtime,
                 &dispatch.goal_id,
                 &dispatch.request_id,
                 &self.local_host_id,
@@ -846,17 +845,13 @@ impl Dispatcher {
         if self.refused_retry_waiting(&goal).await? {
             return Ok(skipped(request_id, SEND_REFUSED_RETRY));
         }
-        // An upgrade not cut over yet, or a rollback: nothing is held, launched or sent, and
-        // the intent stays `ready` for the next cutover (the claim refuses it as well).
-        if !super::cutover::unified_open_for(&self.pool, &goal.supervisor_id).await? {
-            return Ok(skipped(request_id, super::cutover::SUPERVISOR_INTAKE_CLOSED));
-        }
         let Some(binding) = execution_binding_of(&self.pool, &goal.goal_id).await? else {
             return Ok(skipped(request_id, "NOT_FOUND"));
         };
         if let Some((to, detail)) = self.grant_hold(&goal, &binding).await? {
             return match transition_goal(
                 &self.pool,
+                &self.runtime,
                 &goal.goal_id,
                 goal.revision,
                 RunState::Ready,
@@ -898,6 +893,7 @@ impl Dispatcher {
         }
         let claimed = match claim_dispatch(
             &self.pool,
+            &self.runtime,
             request_id,
             goal.revision,
             binding.generation,
@@ -925,7 +921,7 @@ impl Dispatcher {
                 .await
             }
         };
-        super::delivery::forget(request_id);
+        self.runtime.revocations().forget(request_id);
         result
     }
 
@@ -982,7 +978,7 @@ impl Dispatcher {
             request_id: request_id.to_owned(),
         };
         let (settle_tx, settle_rx) = oneshot::channel();
-        let sent = match confirm_claim_before_transmit(&self.pool, request_id).await {
+        let sent = match confirm_claim_before_transmit(&self.pool, &self.runtime, request_id).await {
             Ok(sent) => sent,
             Err(SupervisorError::Sql(error)) => return Err(SupervisorError::Sql(error)),
             Err(error) => return Ok(released(request_id, &error)),
@@ -993,9 +989,9 @@ impl Dispatcher {
         // before the first byte. A goal hold or correction moved the goal, so the confirm call
         // releases the claim; a lane pause did not, so the goal is held paused.
         if matches!(delivery, Delivery::Refused { .. })
-            && super::delivery::check_before_typing(request_id).is_err()
+            && self.runtime.revocations().check_before_typing(request_id).is_err()
         {
-            return match confirm_claim_before_transmit(&self.pool, request_id).await {
+            return match confirm_claim_before_transmit(&self.pool, &self.runtime, request_id).await {
                 Ok(_) => {
                     let detail = format!(
                         "{LANE_PAUSED}: the owner paused lane {} before {request_id} was typed",
@@ -1332,6 +1328,7 @@ impl Dispatcher {
     ) -> Result<DispatchResult, SupervisorError> {
         match transition_goal(
             &self.pool,
+            &self.runtime,
             &claimed.goal_id,
             claimed.goal_revision,
             RunState::Dispatching,
@@ -1346,7 +1343,7 @@ impl Dispatcher {
                 tracing::debug!(%error, request_id = %claimed.request_id, "goal moved before the dispatcher held it");
             }
         }
-        match confirm_claim_before_transmit(&self.pool, &claimed.request_id).await {
+        match confirm_claim_before_transmit(&self.pool, &self.runtime, &claimed.request_id).await {
             Ok(_) => {
                 tracing::warn!(request_id = %claimed.request_id, "a held dispatch is still claimed; it is not transmitted");
             }
@@ -1373,6 +1370,7 @@ impl Dispatcher {
         let mut tx = self.pool.begin_write().await?;
         let held = match super::transition_goal_in(
             &mut tx,
+            &self.runtime,
             &claimed.goal_id,
             claimed.goal_revision,
             RunState::Dispatching,
@@ -1400,10 +1398,10 @@ impl Dispatcher {
             }
         };
         if held {
-            super::changes::announce(&claimed.goal_id);
-            super::wakes::poke();
+            self.runtime.changes().announce(&claimed.goal_id);
+            self.runtime.poke_wakes();
         }
-        match confirm_claim_before_transmit(&self.pool, &claimed.request_id).await {
+        match confirm_claim_before_transmit(&self.pool, &self.runtime, &claimed.request_id).await {
             Ok(_) => {
                 tracing::warn!(request_id = %claimed.request_id, "a stale-fence dispatch is still claimed; it is not transmitted");
             }
@@ -1453,7 +1451,7 @@ impl Dispatcher {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        super::changes::announce(&claimed.goal_id);
+        self.runtime.changes().announce(&claimed.goal_id);
         tracing::info!(request_id = %claimed.request_id, "this machine does not hold the supervisor lease now; the dispatch waits");
         Ok(skipped(&claimed.request_id, SUPERVISOR_NOT_HOLDER))
     }
@@ -1576,7 +1574,7 @@ impl Dispatcher {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        super::changes::announce(&sent.goal_id);
+        self.runtime.changes().announce(&sent.goal_id);
         tracing::info!(
             request_id = %sent.request_id,
             resend = %resend.request_id,
@@ -1637,7 +1635,7 @@ impl Dispatcher {
             // request, so no pause, cancel or correction revoked it.
             Delivery::Refused { code }
                 if code == BUSY_PANE_REFUSAL
-                    && super::delivery::check_before_typing(&sent.request_id).is_ok() =>
+                    && self.runtime.revocations().check_before_typing(&sent.request_id).is_ok() =>
             {
                 self.retry_refused(sent, &code).await
             }
@@ -1701,6 +1699,7 @@ impl Dispatcher {
     ) -> Result<(), SupervisorError> {
         record_start(
             &self.pool,
+            &self.runtime,
             &sent.request_id,
             sent.generation,
             &receipt.run_id,
@@ -1742,6 +1741,7 @@ impl Dispatcher {
         };
         match record_pty_settle(
             &self.pool,
+            &self.runtime,
             &self.local_host_id,
             &receipt.session_id,
             &instance,
@@ -1766,7 +1766,7 @@ impl Dispatcher {
     async fn record_uncertain(&self, sent: &Dispatch, accepted: bool, code: String) -> DispatchResult {
         if accepted {
             if let Err(error) =
-                record_receipt(&self.pool, &sent.request_id, sent.generation, &Receipt::Accepted)
+                record_receipt(&self.pool, &self.runtime, &sent.request_id, sent.generation, &Receipt::Accepted)
                     .await
             {
                 tracing::warn!(%error, request_id = %sent.request_id, "accepted receipt was not recorded");
@@ -1774,7 +1774,7 @@ impl Dispatcher {
         }
         let receipt = Receipt::Uncertain { code: code.clone() };
         if let Err(error) =
-            record_receipt(&self.pool, &sent.request_id, sent.generation, &receipt).await
+            record_receipt(&self.pool, &self.runtime, &sent.request_id, sent.generation, &receipt).await
         {
             tracing::warn!(%error, request_id = %sent.request_id, "uncertain receipt was not recorded");
         }
@@ -1785,6 +1785,7 @@ impl Dispatcher {
         );
         if let Err(error) = transition_goal(
             &self.pool,
+            &self.runtime,
             &sent.goal_id,
             sent.goal_revision,
             RunState::Dispatching,
@@ -1824,6 +1825,7 @@ impl Dispatcher {
         let goal_id = sent.goal_id.clone();
         let generation = sent.generation;
         let probe = self.settled.clone();
+        let runtime = Arc::clone(&self.runtime);
         let paired = (host != self.local_host_id).then(crate::paired_lane::current);
         self.own_watch(async move {
             let Ok(report) = settle.await else {
@@ -1848,7 +1850,7 @@ impl Dispatcher {
                         },
                         None => (code, reason),
                     };
-                    hold_unobserved(&pool, &goal_id, &request_id, &host, &run, &code, &reason).await;
+                    hold_unobserved(&pool, &runtime, &goal_id, &request_id, &host, &run, &code, &reason).await;
                     if let Some(probe) = probe {
                         let _ = probe.send(request_id);
                     }
@@ -1863,7 +1865,7 @@ impl Dispatcher {
                 run_id: ended.run_id,
                 provider_session_id: ended.session_id,
             };
-            match record_receipt(&pool, &request_id, generation, &settled).await {
+            match record_receipt(&pool, &runtime, &request_id, generation, &settled).await {
                 Ok(_) => {
                     if let Some(probe) = probe {
                         let _ = probe.send(request_id);
@@ -1880,8 +1882,10 @@ impl Dispatcher {
 /// Holds the goal of a run whose end can no longer be observed: `degraded` with the code,
 /// while that run is still the goal's live run and the goal is still `running`. The dispatch
 /// stays started (in flight), so nothing is sent until the owner decides.
+#[allow(clippy::too_many_arguments)]
 async fn hold_unobserved(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     goal_id: &str,
     request_id: &str,
     host: &str,
@@ -1893,7 +1897,7 @@ async fn hold_unobserved(
         "{code}: {reason}; run {} of {request_id} may still be running on host {host}",
         run.run_id
     );
-    if let Err(error) = hold_live_run(pool, goal_id, request_id, &run.run_id, &detail).await {
+    if let Err(error) = hold_live_run(pool, rt, goal_id, request_id, &run.run_id, &detail).await {
         tracing::warn!(%error, request_id, "the goal of an unobserved run was not held");
     }
 }

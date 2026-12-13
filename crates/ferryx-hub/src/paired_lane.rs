@@ -220,6 +220,44 @@ pub fn install(host: Arc<dyn PairedLaneHost>) {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(host);
 }
 
+/// Removes the installed transport: the generation that installed it ended, and until the next
+/// one installs its own the hub reaches no paired host ([`Unwired`]).
+pub fn clear() {
+    *installed()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
+/// The installed transport, if any.
+pub fn installed_host() -> Option<Arc<dyn PairedLaneHost>> {
+    installed()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// [`clear`] only while `host` is still the installed transport: the generation that installed
+/// it ended, and a later generation's transport is kept.
+pub fn clear_if(host: &Arc<dyn PairedLaneHost>) {
+    let mut slot = installed()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if slot
+        .as_ref()
+        .is_some_and(|current| std::ptr::addr_eq(Arc::as_ptr(current), Arc::as_ptr(host)))
+    {
+        *slot = None;
+    }
+}
+
+/// Whether a transport is installed now (a test's scoped one aside).
+pub fn is_installed() -> bool {
+    installed()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some()
+}
+
 /// The transport the hub reaches paired hosts through: a test's scoped one, else the installed
 /// one, else [`Unwired`].
 pub fn current() -> Arc<dyn PairedLaneHost> {

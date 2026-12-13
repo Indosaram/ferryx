@@ -190,6 +190,7 @@ fn context(fixture: &Fixture, adapter: ChannelProvider) -> RequestContext {
         channel_binding_id: None,
         control: None,
         memory: Some(fixture.memory.clone() as Arc<dyn OwnerMemory>),
+        runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
     }
 }
 
@@ -628,7 +629,7 @@ mod import {
                 queued_decisions: 0,
             }),
         };
-        set_setup_flags(&fixture.pool, Some(true), Some(true)).await.unwrap();
+        set_setup_flags(&fixture.pool, Some(true)).await.unwrap();
         let before = setup_status(&fixture.pool, engine()).await.unwrap();
         assert_eq!(before.next_action, NextAction::ImportMemory);
 
@@ -675,7 +676,7 @@ mod import {
             operations: OperationClass::BASELINE.to_vec(),
             turn_limit: None,
         };
-        submit_work(&fixture.pool, &actor, &work).await.unwrap();
+        submit_work(&fixture.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor, &work).await.unwrap();
         assert!(hub_driven_session_ids(&fixture.pool).await.unwrap().contains("pane-driven"));
 
         let report = import_sessions(

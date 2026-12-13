@@ -9,21 +9,18 @@
 //! provenance is observe-only: no incident, no stop, no resume text. A typed stream that skipped
 //! a sequence is unknown until a snapshot resyncs it, and nothing is done to it meanwhile.
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::Mutex;
 
-use super::{LoopRetry, RecoveryDeps, RetryOutcome};
+use super::RecoveryDeps;
 use crate::lanes::oversight::{AgentEvent, AgentState, EventSupervision, StateSource};
-use crate::supervisor::health::reset_at_from_text;
 use crate::supervisor::panel_contract::{
     default_rules, resume_text, ActionEntry, ActionKind, Escalation, EvidenceRef, FleetSession,
     HealthKind, PendingPrompt, RuleKind, SessionRef, StandingRule, TypedReading,
 };
 
 mod card;
-mod goal;
 mod restore;
 mod tick;
 
@@ -43,9 +40,6 @@ const DEFAULT_MAX_RESTARTS: u64 = 1;
 /// Default quota resumes that hit the limit again before the incident escalates
 /// (`quotaResume` `maxAttempts`).
 const QUOTA_ATTEMPTS: u32 = 3;
-/// Default failed or re-limited goal-lane retries before the lane is given up on
-/// (`quotaResume` `maxGoalAttempts`).
-const GOAL_ATTEMPTS: u32 = 5;
 /// Prefix of a recovery card's prompt id; the rest is the incident key.
 pub const CARD_PREFIX: &str = "recovery:";
 
@@ -184,24 +178,10 @@ struct State {
     known: HashSet<SessionRef>,
 }
 
-struct GoalWait {
-    at_ms: i64,
-    started_ms: i64,
-    session: Option<SessionRef>,
-    /// Retries that failed or hit the limit again; bounded by `maxGoalAttempts` (L4).
-    attempts: u32,
-    /// The lane was reported again while its retry ran.
-    requeued: bool,
-    /// A retry of this lane is running right now.
-    in_flight: bool,
-}
-
 /// Drives recovery. `tick` is one deterministic pass; `run` repeats it.
 pub struct RecoveryScheduler {
     deps: RecoveryDeps,
     state: Mutex<State>,
-    goals: StdMutex<HashMap<String, GoalWait>>,
-    retry: StdMutex<Option<Arc<dyn LoopRetry>>>,
 }
 
 fn rule_param<'a>(
@@ -271,11 +251,6 @@ fn quota_attempts(rules: &[StandingRule]) -> u32 {
         .map_or(QUOTA_ATTEMPTS, |n| u32::try_from(n).unwrap_or(u32::MAX))
 }
 
-fn goal_attempts(rules: &[StandingRule]) -> u32 {
-    positive(rules, RuleKind::QuotaResume, "maxGoalAttempts")
-        .map_or(GOAL_ATTEMPTS, |n| u32::try_from(n).unwrap_or(u32::MAX))
-}
-
 /// The text sent to resume `agent`: a rule's `resumeText` when one sets it, else the agent's
 /// built-in text. `None` for an unknown agent: a rule never makes recovery guess.
 fn resume_text_for(rules: &[StandingRule], agent: &str) -> Option<String> {
@@ -321,14 +296,7 @@ impl RecoveryScheduler {
         Self {
             deps,
             state: Mutex::new(State::default()),
-            goals: StdMutex::new(HashMap::new()),
-            retry: StdMutex::new(None),
         }
-    }
-
-    /// Installs the goal-lane retry used for deferred supervisor quota faults.
-    pub fn set_loop_retry(&self, retry: Arc<dyn LoopRetry>) {
-        *self.retry.lock().unwrap_or_else(PoisonError::into_inner) = Some(retry);
     }
 
     /// Runs `tick` every `every` until the task is dropped.

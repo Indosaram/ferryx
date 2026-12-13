@@ -929,6 +929,10 @@ pub(crate) async fn delivery_tick(pool: &SqlitePool, owner_session: &str) {
     if let Err(error) = crate::supervisor::goal_report::reconcile_uncertain(pool).await {
         tracing::warn!(%error, "uncertain goal reports were not reconciled");
     }
+    // A supervisor role entering or leaving model failure is told to the owner once each way.
+    if let Err(error) = crate::supervisor::role_health::alert_owner(pool, owner_session).await {
+        tracing::warn!(%error, "supervisor role health alerts were not sent");
+    }
     // After the flush and reconcile: only notices still pending once delivery settled are
     // re-issued, so a line that was just sent is never replaced behind the owner's back.
     match reissuable_alerts(pool, Utc::now()).await {

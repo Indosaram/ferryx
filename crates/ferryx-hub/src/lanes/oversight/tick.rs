@@ -91,6 +91,8 @@ pub trait OversightEffects: Send + Sync {
 
 pub struct Oversight {
     pub pool: SqlitePool,
+    /// The hub generation it holds lanes in (a ceiling hold revokes claimed sends there).
+    pub runtime: Arc<crate::supervisor::SupervisorRuntime>,
     pub clock: Arc<dyn Clock>,
     pub states: Arc<dyn LaneStates>,
     pub effects: Arc<dyn OversightEffects>,
@@ -101,11 +103,12 @@ pub struct Oversight {
 impl Oversight {
     pub fn new(
         pool: SqlitePool,
+        runtime: Arc<crate::supervisor::SupervisorRuntime>,
         clock: Arc<dyn Clock>,
         states: Arc<dyn LaneStates>,
         effects: Arc<dyn OversightEffects>,
     ) -> Self {
-        Self { pool, clock, states, effects, streams: std::sync::Mutex::new(SupervisionTracker::new()) }
+        Self { pool, runtime, clock, states, effects, streams: std::sync::Mutex::new(SupervisionTracker::new()) }
     }
 
     /// The state a decision may rely on: typed, outside a sequence gap; anything else Unknown.
@@ -265,7 +268,7 @@ impl Oversight {
                 if !self.mark(lane, run, "ceiling_reported = 1").await? {
                     return Ok(());
                 }
-                let held = crate::supervisor::hold::hold_lane(&self.pool, &lane.key, "oversight:ceiling").await;
+                let held = crate::supervisor::hold::hold_lane(&self.pool, &self.runtime, &lane.key, "oversight:ceiling").await;
                 let body = match &held {
                     Ok(_) => format!("Lane {} stopped at its ceiling: {why}. The lane is held until the lead or owner continues it.", lane.key),
                     Err(error) => format!("Lane {} reached its ceiling ({why}) but is not held: {error}", lane.key),
@@ -452,10 +455,15 @@ pub(super) async fn remote_fingerprint(host: &str, cwd: &str) -> Option<String> 
 }
 
 /// The production pass over the live fleet with the system clock.
-pub async fn serve(pool: SqlitePool, control: Arc<dyn AgentControl>) {
+pub async fn serve(
+    pool: SqlitePool,
+    runtime: Arc<crate::supervisor::SupervisorRuntime>,
+    control: Arc<dyn AgentControl>,
+) {
     let clock: Arc<dyn Clock> = Arc::new(crate::supervisor::recovery::SystemClock);
     let oversight = Oversight::new(
         pool.clone(),
+        runtime,
         Arc::clone(&clock),
         Arc::new(FleetLaneStates { pool, control: Arc::clone(&control) }),
         Arc::new(PaneEffects { control, clock }),

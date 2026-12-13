@@ -353,7 +353,7 @@ pub(crate) async fn apply_frame_routed(
     }
     if let SlackFrame::Inbound(inbound) = &frame {
         // The owner's message a profile addresses to a lane pane keeps that routing, and the
-        // owner still gets an answer and an obligation once the unified intake is open.
+        // owner still gets an answer and an obligation.
         #[cfg(feature = "hub-slack")]
         let lane = match pool {
             Some(pool) if turns.is_some() => {
@@ -2366,7 +2366,8 @@ mod tests {
         }).await;
         let config: &'static SlackTurnConfig = Box::leak(Box::new(SlackTurnConfig {
             omo: OmoClientConfig::new(binary),
-            allowed_users: vec!["UOWNER".into()],
+            // UOWNER is the hub's owner (the first allowed user); UTEAM is an allowed teammate.
+            allowed_users: vec!["UOWNER".into(), "UTEAM".into()],
             free_channels: vec!["CHOME".into()],
             default_model: Some("model-x".into()),
             allowed_channels: Vec::new(),
@@ -2418,7 +2419,7 @@ mod tests {
             .scope(
                 (format!("http://127.0.0.1:{port}"), "xoxb-test".into()),
                 async {
-                    let first = frame("UOWNER", "100.1", None, "how are things?");
+                    let first = frame("UTEAM", "100.1", None, "how are things?");
                     apply_frame_routed(
                         &first,
                         "UOWNER",
@@ -2478,7 +2479,7 @@ mod tests {
                     .unwrap();
 
                     // A reply in the thread resumes the same engine thread.
-                    let follow = frame("UOWNER", "100.2", Some("100.1"), "and now?");
+                    let follow = frame("UTEAM", "100.2", Some("100.1"), "and now?");
                     apply_frame_routed(
                         &follow,
                         "UOWNER",
@@ -2492,11 +2493,38 @@ mod tests {
                     .await
                     .unwrap();
                     wait_posts(2).await;
+
+                    // The owner is never answered by an omo turn: with no supervisor owner set
+                    // up for him, his message gets the typed notice and nothing else.
+                    let owner = frame("UOWNER", "100.7", None, "start the release");
+                    apply_frame_routed(
+                        &owner,
+                        "UOWNER",
+                        "meta",
+                        &profiles,
+                        &control,
+                        Some(&pool),
+                        None,
+                        Some(config),
+                    )
+                    .await
+                    .unwrap();
+                    let mut changed = calls.1.subscribe();
+                    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                        while posts(&calls).len() < 3 {
+                            changed.changed().await.unwrap();
+                        }
+                    })
+                    .await
+                    .expect("the owner's notice arrived");
                 },
             )
             .await;
 
-        assert_eq!(posts(&calls).len(), 2);
+        let replies = posts(&calls);
+        assert_eq!(replies.len(), 3, "{replies:?}");
+        assert_eq!(replies[2]["text"], crate::chat::slack_supervisor::OWNER_NOT_SET_UP_NOTICE);
+        assert_eq!(replies[2]["thread_ts"], "100.7");
         assert!(
             control.ops().is_empty(),
             "no pane was used: {:?}",

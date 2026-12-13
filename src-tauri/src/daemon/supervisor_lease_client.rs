@@ -1533,7 +1533,7 @@ mod tests {
                 .await
                 .unwrap();
             assert!(!delivered, "a standby posts nothing");
-            let settle = ferryx_hub::supervisor::receipts::record_pty_settle(&pool, "local", "pane-1", "i1", 1).await;
+            let settle = ferryx_hub::supervisor::receipts::record_pty_settle(&pool, &ferryx_hub::supervisor::SupervisorRuntime::new(), "local", "pane-1", "i1", 1).await;
             (ferryx_hub::chat::reply::pending(&pool).await.unwrap(), settle)
         });
         let (queued, settle) = ferryx_hub::chat::reply::with_transport(transport.clone(), work).await;

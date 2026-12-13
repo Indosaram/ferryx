@@ -1232,7 +1232,7 @@ async fn work_tool_requests_reach_the_typed_handler_with_the_hub_scope() {
     let harness = Harness::new("work", all_capabilities());
     let supervisor = harness.supervisor();
     let handler = Arc::new(RecordingWork::default());
-    supervisor.set_work_handler(handler.clone());
+    supervisor.set_work_handler(handler.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
     let scope = ConversationScope {
         project_id: Some("p-1".to_owned()),
         channel_key: "slack:T1:B1:C1:1700.1".to_owned(),
@@ -1280,7 +1280,7 @@ async fn a_work_request_carries_its_turn_and_one_from_an_ended_turn_is_refused()
     let harness = Harness::new("work-turns", all_capabilities());
     let supervisor = harness.supervisor();
     let handler = Arc::new(RecordingWork::default());
-    supervisor.set_work_handler(handler.clone());
+    supervisor.set_work_handler(handler.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
     let scope = ConversationScope {
         project_id: None,
         channel_key: "slack:T1:B1:D9:".to_owned(),
@@ -1362,7 +1362,7 @@ async fn an_earlier_turns_request_handled_while_the_next_turn_is_live_is_stale()
         release: tokio::sync::Semaphore::new(0),
         calls: Mutex::new(Vec::new()),
     });
-    supervisor.set_work_handler(handler.clone());
+    supervisor.set_work_handler(handler.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
     let scope = ConversationScope {
         project_id: None,
         channel_key: "slack:T1:B1:D10:".to_owned(),
@@ -2033,7 +2033,7 @@ async fn a_tool_call_of_the_prompts_own_turn_read_before_started_is_executed() {
     let harness = Harness::new("work-early", all_capabilities());
     let supervisor = harness.supervisor();
     let handler = Arc::new(RecordingWork::default());
-    supervisor.set_work_handler(handler.clone());
+    supervisor.set_work_handler(handler.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
     let scope = ConversationScope {
         project_id: None,
         channel_key: "slack:T1:B1:C9".to_owned(),
@@ -2563,7 +2563,7 @@ async fn every_engine_turn_is_metered_with_its_cause_and_unknown_usage_stays_unk
 
     // Setting the sink flushes what was kept into supervisor_model_calls.
     let pool = crate::storage::memory().await.unwrap();
-    supervisor.set_usage_sink(pool.clone()).await;
+    supervisor.set_usage_sink(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread()).await;
     assert!(supervisor.unrecorded_calls().is_empty());
     let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM supervisor_model_calls")
         .fetch_one(&pool)
@@ -2998,9 +2998,11 @@ async fn an_app_turn_reaches_submit_and_the_session_tools_through_the_engine() {
     let (_, sessions, fleet) = session_tools();
     let harness = Harness::new("app-work", all_capabilities());
     let supervisor = harness.supervisor();
-    supervisor.set_work_handler(Arc::new(
-        AppWorkTools::new(pool.clone()).with_sessions(Arc::new(sessions)),
-    ));
+    let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+    supervisor.set_work_handler(
+        Arc::new(AppWorkTools::new(pool.clone(), Arc::clone(&runtime)).with_sessions(Arc::new(sessions))),
+        Arc::clone(&runtime),
+    );
 
     // The engine's submit call reaches admission for the installation owner: no Slack turn is
     // registered, and the app scope still gets its goal.
@@ -3079,7 +3081,7 @@ async fn a_pinned_model_mismatch_aborts_the_turn() {
     let harness = Harness::new("pin-mismatch", all_capabilities());
     let supervisor = harness.supervisor();
     let pool = crate::storage::memory().await.unwrap();
-    supervisor.set_usage_sink(pool.clone()).await;
+    supervisor.set_usage_sink(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread()).await;
     let lane = "pinned-lane";
     crate::lanes::state::insert_lane(&pool, lane, "pinned", "lead", "/tmp", "done")
         .await.unwrap();
@@ -3521,6 +3523,7 @@ mod lead_sleep {
         let admission = admitted_goal(&pool, &identity).await;
         let wake = crate::supervisor::wakes::report(
             &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
             &admission.goal_id,
             "evt-1",
             chrono::Utc::now(),
@@ -3592,7 +3595,7 @@ mod lead_sleep {
             turn_limit: DEFAULT_TURN_LIMIT,
             operation_grant: Vec::new(),
         };
-        admit_request(pool, &request).await.unwrap().receipt
+        admit_request(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request).await.unwrap().receipt
     }
 
     #[tokio::test(start_paused = true)]
@@ -3650,4 +3653,19 @@ async fn an_exhausted_background_model_is_skipped_without_a_prompt_until_its_win
             assert_eq!(supervisor.decide("USAGE").await.unwrap(), "metered");
         })
         .await;
+}
+
+/// A turn's task that dies without answering (a panic) is a lost call its caller backs off
+/// from, never the cancellation a caller does not count as a failure.
+#[tokio::test]
+async fn a_turn_task_that_dies_without_answering_is_lost_not_cancelled() {
+    let (sender, receiver) = tokio::sync::oneshot::channel::<TurnResult>();
+    let task = tokio::spawn(async move {
+        let _sender = sender;
+        panic!("the turn's task died");
+    });
+    assert!(task.await.unwrap_err().is_panic());
+    let outcome = turn_outcome(receiver.await);
+    assert!(matches!(&outcome, Err(SupervisorFault::TaskLost { .. })), "{outcome:?}");
+    assert_eq!(outcome.unwrap_err().code(), "MHC_TASK_LOST");
 }

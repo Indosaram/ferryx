@@ -90,7 +90,7 @@ const agentComposer = Boolean(chatId?.startsWith('slack:')) && slackView.mode ==
 The wake scheduler no longer fires only for goals the supervisor dispatched. A pane the owner
 already runs can become a goal in two ways, and both feed the same wake path:
 
-- **Adoption.** A legacy lane that the cutover adopts is bound to a goal, and every lane event of
+- **Adoption.** A legacy lane that the owner adopts is bound to a goal, and every lane event of
   a supervisor-owned lane goes to `wakes::report` keyed by the lane event id, so a re-run after a
   crash is the same wake (`lanes/dispatch.rs`, `hand_to_supervisor`).
 - **Handover.** The owner hands a running pane over instead of asking for a new one. In the app
@@ -108,14 +108,14 @@ it does not own its transport.
 
 ## Who decides nudge, stall and turn limit
 
-`supervisor/ownership.rs` is the single decision point for an owned session, and it is pure: it
-reads a snapshot (`OwnedSessionView`) and returns one action — nothing, nudge, escalate the
-stall, continue, or stop because the turn budget is spent. It sends nothing and changes nothing;
-whoever owns the pane transport acts on the answer. A paused pane, an unknown state or a pending
-prompt is left alone. Silence is measured against `FERRYX_HUB_NUDGE_AFTER_MIN` (default 15
-minutes): one nudge, then a stall escalation if another full threshold passes without a report.
-A fresh report after a nudge means the pane is alive again, so the supervisor asks it to
-continue.
+Silence of an owned session is watched by one system only: lane oversight
+(`lanes/oversight.rs`). It measures quiet from the run's last new evidence, never from a pane's
+state changes or screen, and has no environment variable: an idle worker is reminded at 10 and
+20 quiet minutes (at most two reminders, `REMINDER_MINUTES`), the lead gets one stall alert at
+40 (`STALL_MINUTES`), and the stuck rule and per-run ceilings apply. Exhausted quota silences
+all of it. `supervisor/ownership.rs` keeps only the owner's per-goal pause, which oversight reads
+before reminding or alerting, and the legacy keys of the retired nudge loop. The turn budget is
+the goal's own.
 
 ## Every settled goal reports back where it was asked
 

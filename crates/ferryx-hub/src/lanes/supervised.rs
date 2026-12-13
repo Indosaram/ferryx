@@ -197,6 +197,7 @@ mod tests {
     #[tokio::test]
     async fn live_lanes_carry_their_pane_goal_and_pause() {
         let pool = crate::storage::memory().await.unwrap();
+        let rt = crate::supervisor::SupervisorRuntime::of_test_thread();
         insert_lane(&pool, "ledger", "Ledger", "lead", "/repo", "file marker")
             .await
             .unwrap();
@@ -230,7 +231,7 @@ mod tests {
         assert_eq!(lanes[0].last_reason.as_deref(), Some("launched"));
         assert!(!session_paused(&pool, "pane-1").await.unwrap());
 
-        assert!(pause(&pool, "ledger", "desktop").await.unwrap());
+        assert!(pause(&pool, &rt, "ledger", "desktop").await.unwrap());
         let paused = &supervised_lanes(&pool).await.unwrap()[0];
         assert!(paused.paused);
         assert_eq!(paused.last_reason.as_deref(), Some("paused"));

@@ -55,7 +55,11 @@ pub enum SupervisorFault {
     /// The role's model is marked unavailable by the availability breaker
     /// ([`crate::model_health`]): its account pool reported exhaustion. Nothing was sent.
     ModelUnavailable { detail: String },
-    /// The owner cancelled the decision, or its caller went away.
+    /// The turn's own task ended without delivering an outcome (it panicked or was dropped).
+    /// A failure of the call, unlike [`Self::Cancelled`].
+    TaskLost { detail: String },
+    /// The decision was cancelled (the hub stopping the engine moves its cancel epoch), or its
+    /// caller went away.
     Cancelled,
 }
 
@@ -78,6 +82,7 @@ impl SupervisorFault {
             Self::Budget { .. } => "MHC_BUDGET",
             Self::ProfileBusy { .. } => "MHC_PROFILE_BUSY",
             Self::ModelUnavailable { .. } => crate::model_health::MODEL_UNAVAILABLE,
+            Self::TaskLost { .. } => "MHC_TASK_LOST",
             Self::Cancelled => "MHC_CANCELLED",
         }
     }
@@ -160,6 +165,12 @@ impl SupervisorFault {
         }
     }
 
+    pub fn task_lost(detail: &str) -> Self {
+        Self::TaskLost {
+            detail: redact(detail),
+        }
+    }
+
     pub fn profile_busy(detail: &str) -> Self {
         Self::ProfileBusy {
             detail: redact(detail),
@@ -202,7 +213,8 @@ impl SupervisorFault {
             | Self::NotRunning { detail }
             | Self::Budget { detail }
             | Self::ProfileBusy { detail }
-            | Self::ModelUnavailable { detail } => detail.clone(),
+            | Self::ModelUnavailable { detail }
+            | Self::TaskLost { detail } => detail.clone(),
             Self::SessionClosed { reason } => format!("session closed: {reason}"),
             Self::SessionMismatch {
                 role,

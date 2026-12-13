@@ -618,6 +618,7 @@ fn learning_context(
         channel_binding_id: None,
         control: None,
         memory: Some(Arc::clone(memory) as Arc<dyn OwnerMemory>),
+        runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
     }
 }
 

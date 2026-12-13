@@ -34,12 +34,12 @@ use crate::supervisor::answers::{
     PromptSource, WorkerPrompt,
 };
 use crate::supervisor::completion::{
-    CompletionDriver, CompletionHandler, RunEvidence, Verification, GRANT_EXCEEDED,
-    JUDGE_UNAVAILABLE, OWNER_CONFIRMS, PANE_NOT_IDLE, REMOTE_CHECK_UNAVAILABLE,
+    judge_failing_key, judge_recovered_key, CompletionDriver, CompletionHandler, RunEvidence,
+    Verification, GRANT_EXCEEDED, JUDGE_ALERT_AFTER, JUDGE_ALERT_FAILURES, JUDGE_CANCELLED,
+    JUDGE_RETRY, JUDGE_UNAVAILABLE, OWNER_CONFIRMS, PANE_NOT_IDLE, REMOTE_CHECK_UNAVAILABLE,
     REPORT_INCOMPLETE, RETRY_NOT_DUE, REVISION_CONFLICT, SETTLE_PENDING, SETTLE_REFUSED,
-    VERIFIED, VERIFIER_FAILED, VERIFIER_NOT_RUNNABLE, WORKER_BLOCKED,
+    SUPERVISOR_DEGRADED, VERIFIED, VERIFIER_FAILED, VERIFIER_NOT_RUNNABLE, WORKER_BLOCKED,
 };
-use crate::supervisor::delivery::check_before_typing;
 use crate::supervisor::dispatcher::{DispatchResult, Dispatcher, LANE_PAUSED, TURN_LIMIT};
 use crate::supervisor::receipts::{record_pty_settle, PtySettle};
 use crate::supervisor::wakes::WakeScheduler;
@@ -171,7 +171,7 @@ pub(super) async fn admit(
         operations: OperationClass::BASELINE.to_vec(),
         turn_limit,
     };
-    match submit_work(pool, &actor(message_id), &work).await.unwrap() {
+    match submit_work(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor(message_id), &work).await.unwrap() {
         SubmitOutcome::Admitted(admitted) => {
             let goal_id = admitted.receipt.goal_id;
             let lane = goal_of(pool, &goal_id).await.unwrap().unwrap().lane_key;
@@ -332,7 +332,7 @@ pub(super) fn dispatcher(
     pane: &str,
 ) -> Dispatcher {
     Dispatcher::new(
-        pool.clone(),
+        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
         control,
         Arc::new(FixedLauncher::new(pane)),
         HOST,
@@ -386,7 +386,7 @@ pub(super) async fn close_claims(pool: &SqlitePool) -> Vec<crate::lanes::settle:
     for (key, cwd) in lanes {
         settled.push(
             crate::lanes::settle::settle_claim(
-                pool,
+                pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
                 crate::lanes::settle::SettleTarget { key: &key, cwd: &cwd },
                 after,
             )
@@ -454,7 +454,7 @@ pub(super) async fn worker_reports(pool: &SqlitePool, host: &str, pane: &str, te
 
 /// The hub observer's idle reading of `pane` that ends its live run, with no report filed.
 pub(super) async fn settle_quietly(pool: &SqlitePool, pane: &str, sequence: u64) {
-    let settled = record_pty_settle(pool, HOST, pane, EPOCH, sequence)
+    let settled = record_pty_settle(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), HOST, pane, EPOCH, sequence)
         .await
         .unwrap();
     assert!(matches!(settled, PtySettle::Settled(_)), "{settled:?}");
@@ -471,9 +471,9 @@ pub(super) fn completion_scheduler(
     model: Arc<ScriptedModel>,
     control: Arc<dyn AgentControl>,
 ) -> WakeScheduler {
-    let driver = CompletionDriver::new(pool.clone(), judge(pool, model), control, HOST);
+    let driver = CompletionDriver::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), judge(pool, model), control, HOST);
     WakeScheduler::new(
-        pool.clone(),
+        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
         Arc::new(CompletionHandler::new(pool.clone(), driver)),
     )
 }
@@ -643,7 +643,7 @@ async fn a_verifier_missing_from_the_admitted_revision_waits_for_the_owner() {
     settle(&pool, PANE, 1_000).await;
     let running = goal_of(&pool, &goal).await.unwrap().unwrap();
     transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal,
         running.revision,
         RunState::Running,
@@ -653,7 +653,7 @@ async fn a_verifier_missing_from_the_admitted_revision_waits_for_the_owner() {
     .await
     .unwrap();
     let model = ScriptedModel::new(&[ASSESS_COMPLETE, CONVERGED]);
-    let driver = CompletionDriver::new(pool.clone(), judge(&pool, model.clone()), control, HOST);
+    let driver = CompletionDriver::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), judge(&pool, model.clone()), control, HOST);
     let held = driver.verify(&goal).await.unwrap();
     assert!(
         matches!(&held, Verification::Held { state: RunState::AwaitingOwner, detail } if detail.starts_with(VERIFIER_UNPINNED)),
@@ -1137,7 +1137,7 @@ async fn a_run_that_outlived_a_pause_is_still_graded() {
     let _repo = use_clean_repo(&pool, &lane, "READY").await;
     let running = goal_of(&pool, &goal).await.unwrap().unwrap();
     let paused = transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal,
         running.revision,
         RunState::Running,
@@ -1147,7 +1147,7 @@ async fn a_run_that_outlived_a_pause_is_still_graded() {
     .await
     .unwrap();
     transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal,
         paused.revision,
         RunState::Paused,
@@ -1165,7 +1165,7 @@ async fn a_run_that_outlived_a_pause_is_still_graded() {
         "the hold bumped the revision"
     );
     transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal,
         resumed.revision,
         RunState::Running,
@@ -1174,7 +1174,7 @@ async fn a_run_that_outlived_a_pause_is_still_graded() {
     )
     .await
     .unwrap();
-    let driver = CompletionDriver::new(pool.clone(), judge(&pool, model.clone()), control, HOST);
+    let driver = CompletionDriver::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), judge(&pool, model.clone()), control, HOST);
     let graded = driver.verify(&goal).await.unwrap();
     assert!(matches!(graded, Verification::Claimed { .. }), "{graded:?}");
     close_claims(&pool).await;
@@ -1199,7 +1199,7 @@ async fn an_approved_verify_time_hold_grades_the_settled_run() {
     settle(&pool, PANE, 1_000).await;
     let running = goal_of(&pool, &goal).await.unwrap().unwrap();
     let verifying = transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal,
         running.revision,
         RunState::Running,
@@ -1209,7 +1209,7 @@ async fn an_approved_verify_time_hold_grades_the_settled_run() {
     .await
     .unwrap();
     let held = transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal,
         verifying.revision,
         RunState::Verifying,
@@ -1236,7 +1236,7 @@ async fn an_approved_verify_time_hold_grades_the_settled_run() {
 
     let model = ScriptedModel::new(&[ASSESS_COMPLETE, CONVERGED]);
     let driver = CompletionDriver::new(
-        pool.clone(),
+        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
         judge(&pool, model.clone()),
         control.clone(),
         HOST,
@@ -1267,7 +1267,7 @@ async fn a_lane_pause_during_grading_writes_nothing() {
     settle(&pool, PANE, 1_000).await;
     let running = goal_of(&pool, &goal).await.unwrap().unwrap();
     transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal,
         running.revision,
         RunState::Running,
@@ -1284,7 +1284,7 @@ async fn a_lane_pause_during_grading_writes_nothing() {
         Some((entered_tx, gate.clone())),
     ));
     let driver = Arc::new(CompletionDriver::new(
-        pool.clone(),
+        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
         judge(&pool, model),
         control,
         HOST,
@@ -1298,7 +1298,7 @@ async fn a_lane_pause_during_grading_writes_nothing() {
         .await
         .expect("the judge was asked")
         .unwrap();
-    assert!(crate::lanes::pause::pause(&pool, &lane, "owner")
+    assert!(crate::lanes::pause::pause(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &lane, "owner")
         .await
         .unwrap());
     gate.notify_one();
@@ -1328,7 +1328,7 @@ async fn a_lane_pause_during_a_correction_decision_writes_nothing() {
     settle(&pool, PANE, 1_000).await;
     let running = goal_of(&pool, &goal).await.unwrap().unwrap();
     transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal,
         running.revision,
         RunState::Running,
@@ -1345,7 +1345,7 @@ async fn a_lane_pause_during_a_correction_decision_writes_nothing() {
         Some((entered_tx, gate.clone())),
     ));
     let driver = Arc::new(CompletionDriver::new(
-        pool.clone(),
+        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
         judge(&pool, model),
         control.clone(),
         HOST,
@@ -1359,7 +1359,7 @@ async fn a_lane_pause_during_a_correction_decision_writes_nothing() {
         .await
         .expect("the judge was asked")
         .unwrap();
-    assert!(crate::lanes::pause::pause(&pool, &lane, "owner")
+    assert!(crate::lanes::pause::pause(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &lane, "owner")
         .await
         .unwrap());
     gate.notify_one();
@@ -1391,7 +1391,7 @@ async fn a_run_of_an_old_generation_never_completes_the_goal() {
     settle(&pool, PANE, 1_000).await;
     let running = goal_of(&pool, &goal).await.unwrap().unwrap();
     transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal,
         running.revision,
         RunState::Running,
@@ -1408,7 +1408,7 @@ async fn a_run_of_an_old_generation_never_completes_the_goal() {
         Some((entered_tx, gate.clone())),
     ));
     let driver = Arc::new(CompletionDriver::new(
-        pool.clone(),
+        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
         judge(&pool, model),
         control,
         HOST,
@@ -1460,7 +1460,7 @@ async fn a_requirement_without_a_runnable_check_waits_for_the_owner() {
     settle(&pool, PANE, 1_000).await;
     let running = goal_of(&pool, &goal).await.unwrap().unwrap();
     transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal,
         running.revision,
         RunState::Running,
@@ -1470,7 +1470,7 @@ async fn a_requirement_without_a_runnable_check_waits_for_the_owner() {
     .await
     .unwrap();
     let model = ScriptedModel::new(&[ASSESS_COMPLETE, CONVERGED]);
-    let driver = CompletionDriver::new(pool.clone(), judge(&pool, model.clone()), control, HOST);
+    let driver = CompletionDriver::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), judge(&pool, model.clone()), control, HOST);
     let held = driver.verify(&goal).await.unwrap();
     assert!(
         matches!(&held, Verification::Held { state: RunState::AwaitingOwner, detail } if detail.starts_with(VERIFIER_NOT_RUNNABLE)),
@@ -1495,7 +1495,7 @@ async fn a_remote_run_is_never_checked_against_the_local_checkout() {
     settle(&pool, PANE, 1_000).await;
     let running = goal_of(&pool, &goal).await.unwrap().unwrap();
     transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal,
         running.revision,
         RunState::Running,
@@ -1507,7 +1507,7 @@ async fn a_remote_run_is_never_checked_against_the_local_checkout() {
     // This driver is on another machine than the binding's host.
     let model = ScriptedModel::new(&[ASSESS_COMPLETE, CONVERGED]);
     let driver = CompletionDriver::new(
-        pool.clone(),
+        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
         judge(&pool, model.clone()),
         control,
         "hub-other",
@@ -1588,7 +1588,7 @@ async fn a_paired_host_run_is_checked_on_its_host_and_graded() {
     .unwrap();
     settle(&pool, PANE, 1_000).await;
     let running = goal_of(&pool, &goal).await.unwrap().unwrap();
-    transition_goal(&pool, &goal, running.revision, RunState::Running, RunState::Verifying, None)
+    transition_goal(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal, running.revision, RunState::Running, RunState::Verifying, None)
         .await
         .unwrap();
     let host = Arc::new(FakeHost::default());
@@ -1604,7 +1604,7 @@ async fn a_paired_host_run_is_checked_on_its_host_and_graded() {
     host.answer("sh verify.sh", 0, "READY");
     let model = ScriptedModel::new(&[ASSESS_COMPLETE, CONVERGED]);
     // This driver is on another machine than the binding's host.
-    let driver = CompletionDriver::new(pool.clone(), judge(&pool, model.clone()), control, "hub-other");
+    let driver = CompletionDriver::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), judge(&pool, model.clone()), control, "hub-other");
     let graded = scoped(host.clone(), driver.verify(&goal)).await.unwrap();
     assert!(matches!(graded, Verification::Claimed { .. }), "{graded:?}");
     assert_eq!(model.prompts().len(), 2, "graded on the host's checks");
@@ -1640,7 +1640,7 @@ async fn an_early_settle_on_a_busy_pane_is_not_graded() {
     settle(&pool, PANE, 1_000).await;
     let running = goal_of(&pool, &goal).await.unwrap().unwrap();
     transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal,
         running.revision,
         RunState::Running,
@@ -1651,7 +1651,7 @@ async fn an_early_settle_on_a_busy_pane_is_not_graded() {
     .unwrap();
     *control.result.lock().unwrap() = json!({"session": {"state": "working"}});
     let model = ScriptedModel::new(&[]);
-    let driver = CompletionDriver::new(pool.clone(), judge(&pool, model.clone()), control, HOST);
+    let driver = CompletionDriver::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), judge(&pool, model.clone()), control, HOST);
     assert_eq!(
         driver.verify(&goal).await.unwrap(),
         Verification::Skipped {
@@ -1732,12 +1732,12 @@ async fn a_blocked_worker_waits_for_the_owner_and_is_reported_once() {
     // A retried wake, a second verification pass and the settle hook again: nothing new.
     let later = epoch() + chrono::Duration::minutes(5);
     scheduler.tick(later).await.unwrap();
-    let driver = CompletionDriver::new(pool.clone(), judge(&pool, model.clone()), control, HOST);
+    let driver = CompletionDriver::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), judge(&pool, model.clone()), control, HOST);
     assert!(matches!(
         driver.verify(&goal).await.unwrap(),
         Verification::Skipped { .. }
     ));
-    crate::supervisor::after_settle(&pool, &goal, RunState::AwaitingOwner).await;
+    crate::supervisor::after_settle(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal, RunState::AwaitingOwner).await;
     assert_eq!(reports_of(&pool, &goal).await, reports, "asked once per revision");
     let transcript_rows: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM supervisor_app_transcript WHERE request_id LIKE 'goal-report:%'",
@@ -1945,7 +1945,7 @@ async fn a_judge_failure_backs_off_instead_of_retrying_every_tick() {
     settle(&pool, PANE, 1_000).await;
     let running = goal_of(&pool, &goal).await.unwrap().unwrap();
     transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal,
         running.revision,
         RunState::Running,
@@ -1956,7 +1956,7 @@ async fn a_judge_failure_backs_off_instead_of_retrying_every_tick() {
     .unwrap();
     // No scripted answers: every judge turn fails, twice per assessment (one retry).
     let model = ScriptedModel::new(&[]);
-    let driver = CompletionDriver::new(pool.clone(), judge(&pool, model.clone()), control, HOST);
+    let driver = CompletionDriver::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), judge(&pool, model.clone()), control, HOST);
     assert_eq!(
         driver.verify(&goal).await.unwrap(),
         Verification::Skipped {
@@ -1981,6 +1981,426 @@ async fn a_judge_failure_backs_off_instead_of_retrying_every_tick() {
     );
 }
 
+/// A goal whose settled run waits to be graded, its pane idle and its report filed. Keep the
+/// returned guard alive for the test.
+async fn verifying_goal() -> (SqlitePool, String, Arc<RecordingControl>, TempRepo) {
+    let pool = owner_pool().await;
+    let (goal, lane) = admit(&pool, "m-1", None).await;
+    let control = idle_control();
+    dispatcher(&pool, control.clone(), PANE).drain().await;
+    let repo = use_clean_repo(&pool, &lane, "READY").await;
+    settle(&pool, PANE, 1_000).await;
+    let running = goal_of(&pool, &goal).await.unwrap().unwrap();
+    transition_goal(
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &goal,
+        running.revision,
+        RunState::Running,
+        RunState::Verifying,
+        None,
+    )
+    .await
+    .unwrap();
+    (pool, goal, control, repo)
+}
+
+/// `(failures, retry_at_ms, first_failed_at_ms, alerted_at_ms)` of the goal's judge streak.
+async fn judge_streak(
+    pool: &SqlitePool,
+    goal: &str,
+) -> (i64, Option<i64>, Option<i64>, Option<i64>) {
+    sqlx::query_as(
+        "SELECT verify_judge_failures, verify_judge_retry_at_ms, verify_judge_first_failed_at_ms,
+                verify_judge_alerted_at_ms
+           FROM supervisor_goals WHERE goal_id = ?",
+    )
+    .bind(goal)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// The persisted retry time has passed, as it would once the backoff ran out.
+async fn retry_due_now(pool: &SqlitePool, goal: &str) {
+    sqlx::query("UPDATE supervisor_goals SET verify_judge_retry_at_ms = 0 WHERE goal_id = ?")
+        .bind(goal)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// `(request id, text)` of every judge-health line the goal's conversation (here the app
+/// transcript) holds, oldest first.
+async fn judge_lines(pool: &SqlitePool) -> Vec<(String, String)> {
+    sqlx::query_as(
+        "SELECT request_id, text FROM supervisor_app_transcript
+          WHERE request_id LIKE 'goal-judge-%' ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// One grading by a freshly built driver (a restarted hub has nothing in memory).
+async fn grade(
+    pool: &SqlitePool,
+    goal: &str,
+    model: &Arc<ScriptedModel>,
+    control: &Arc<RecordingControl>,
+) -> Verification {
+    CompletionDriver::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), judge(pool, model.clone()), control.clone(), HOST)
+        .verify(goal)
+        .await
+        .unwrap()
+}
+
+fn skip(code: &str) -> Verification {
+    Verification::Skipped { code: code.into() }
+}
+
+/// The backoff is on the goal row: a driver built after the failure (a restarted hub) still
+/// waits for it and asks the judge nothing.
+#[tokio::test]
+async fn a_judge_backoff_survives_a_new_driver() {
+    let (pool, goal, control, _repo) = verifying_goal().await;
+    let failing = ScriptedModel::new(&[]);
+    assert_eq!(grade(&pool, &goal, &failing, &control).await, skip(JUDGE_UNAVAILABLE));
+    let (failures, retry_at, first, alerted) = judge_streak(&pool, &goal).await;
+    assert_eq!((failures, alerted), (1, None));
+    let first = first.expect("the streak's start is recorded");
+    assert_eq!(retry_at, Some(first + JUDGE_RETRY.as_millis() as i64));
+
+    let fresh = ScriptedModel::new(&[ASSESS_COMPLETE, CONVERGED]);
+    assert_eq!(grade(&pool, &goal, &fresh, &control).await, skip(RETRY_NOT_DUE));
+    assert!(fresh.prompts().is_empty(), "no judge call before the retry is due");
+}
+
+/// An assessment that answers does not end the streak when the blind convergence check then
+/// fails: the count accumulates and the delay doubles. The grading that answers in full clears
+/// all four columns.
+#[tokio::test]
+async fn a_failing_convergence_after_an_answered_assessment_keeps_counting() {
+    let (pool, goal, control, _repo) = verifying_goal().await;
+    for round in 1..=3_i64 {
+        retry_due_now(&pool, &goal).await;
+        let model = ScriptedModel::new(&[ASSESS_COMPLETE]);
+        let before = crate::supervisor::transcript::now_ms();
+        assert_eq!(grade(&pool, &goal, &model, &control).await, skip(JUDGE_UNAVAILABLE));
+        let after = crate::supervisor::transcript::now_ms();
+        assert_eq!(
+            model.prompts().len(),
+            2,
+            "the assessment answered, the convergence check failed"
+        );
+        let (failures, retry_at, _, _) = judge_streak(&pool, &goal).await;
+        assert_eq!(failures, round);
+        let delay = (JUDGE_RETRY.as_millis() as i64) << (round - 1);
+        let retry_at = retry_at.unwrap();
+        assert!(
+            retry_at - after <= delay && delay <= retry_at - before,
+            "round {round}: the retry waits {delay} ms"
+        );
+    }
+
+    retry_due_now(&pool, &goal).await;
+    let model = ScriptedModel::new(&[ASSESS_COMPLETE, CONVERGED]);
+    let graded = grade(&pool, &goal, &model, &control).await;
+    assert!(matches!(graded, Verification::Claimed { .. }), "{graded:?}");
+    assert_eq!(judge_streak(&pool, &goal).await, (0, None, None, None));
+    assert!(judge_lines(&pool).await.is_empty(), "no alert went out, so no recovery either");
+}
+
+/// The goal's conversation hears nothing before the threshold, one line at the fifth failure,
+/// nothing more after a restart, and one recovery line when grading answers again. The goal
+/// stays verifying throughout.
+#[tokio::test]
+async fn the_owner_hears_a_failing_grading_once_and_its_recovery_once() {
+    let (pool, goal, control, _repo) = verifying_goal().await;
+    let failing = ScriptedModel::new(&[]);
+    for failure in 1..JUDGE_ALERT_FAILURES {
+        retry_due_now(&pool, &goal).await;
+        assert_eq!(grade(&pool, &goal, &failing, &control).await, skip(JUDGE_UNAVAILABLE));
+        assert!(judge_lines(&pool).await.is_empty(), "no alert after {failure} failures");
+    }
+    retry_due_now(&pool, &goal).await;
+    assert_eq!(grade(&pool, &goal, &failing, &control).await, skip(JUDGE_UNAVAILABLE));
+    let (failures, _, first, alerted) = judge_streak(&pool, &goal).await;
+    let first = first.unwrap();
+    assert_eq!(failures, JUDGE_ALERT_FAILURES);
+    assert!(alerted.is_some());
+    let lines = judge_lines(&pool).await;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0].0, judge_failing_key(&goal, first));
+    assert_eq!(goal_state(&pool, &goal).await.0, RunState::Verifying);
+
+    // A restarted hub fails again on the same streak: the line is not repeated.
+    retry_due_now(&pool, &goal).await;
+    assert_eq!(grade(&pool, &goal, &failing, &control).await, skip(JUDGE_UNAVAILABLE));
+    assert_eq!(judge_lines(&pool).await.len(), 1);
+    assert_eq!(goal_state(&pool, &goal).await.0, RunState::Verifying);
+
+    retry_due_now(&pool, &goal).await;
+    let model = ScriptedModel::new(&[ASSESS_COMPLETE, CONVERGED]);
+    let graded = grade(&pool, &goal, &model, &control).await;
+    assert!(matches!(graded, Verification::Claimed { .. }), "{graded:?}");
+    let lines = judge_lines(&pool).await;
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[1].0, judge_recovered_key(&goal, first));
+    assert_eq!(judge_streak(&pool, &goal).await, (0, None, None, None));
+}
+
+/// Fifteen minutes after a streak began, the owner hears about it however few failures it
+/// had.
+#[tokio::test]
+async fn a_grading_failing_for_fifteen_minutes_alerts_before_five_failures() {
+    let (pool, goal, control, _repo) = verifying_goal().await;
+    let failing = ScriptedModel::new(&[]);
+    assert_eq!(grade(&pool, &goal, &failing, &control).await, skip(JUDGE_UNAVAILABLE));
+    assert!(judge_lines(&pool).await.is_empty());
+    let began =
+        crate::supervisor::transcript::now_ms() - JUDGE_ALERT_AFTER.as_millis() as i64 - 60_000;
+    sqlx::query(
+        "UPDATE supervisor_goals
+            SET verify_judge_first_failed_at_ms = ?, verify_judge_retry_at_ms = 0
+          WHERE goal_id = ?",
+    )
+    .bind(began)
+    .bind(&goal)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    assert_eq!(grade(&pool, &goal, &failing, &control).await, skip(JUDGE_UNAVAILABLE));
+    let (failures, _, first, alerted) = judge_streak(&pool, &goal).await;
+    assert_eq!((failures, first), (2, Some(began)));
+    assert!(alerted.is_some());
+    let lines = judge_lines(&pool).await;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0].0, judge_failing_key(&goal, began));
+}
+
+/// A judge turn the owner (or the hub) cancelled.
+struct CancelledModel;
+
+#[async_trait]
+impl ModelTurn for CancelledModel {
+    async fn complete(&self, _prompt: &str) -> Result<String> {
+        Err(HubError::message("cancelled"))
+    }
+
+    async fn complete_typed(
+        &self,
+        _prompt: &str,
+        _context: crate::meta::mhc_fault::TurnContext,
+    ) -> std::result::Result<String, crate::meta::mhc_fault::TurnFault> {
+        Err(crate::meta::mhc_fault::TurnFault::Supervisor(
+            crate::meta::mhc_fault::SupervisorFault::Cancelled,
+        ))
+    }
+}
+
+/// An owner cancellation is not a judge failure: it neither starts, counts nor ends a streak,
+/// and leaves the visible reason alone.
+#[tokio::test]
+async fn an_owner_cancellation_is_not_a_judge_failure() {
+    let (pool, goal, control, _repo) = verifying_goal().await;
+    let cancelled = || {
+        let judge = Judge::bare()
+            .with_pool(pool.clone())
+            .with_fallback(Arc::new(CancelledModel));
+        CompletionDriver::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), Arc::new(judge), control.clone(), HOST)
+    };
+    let before = goal_state(&pool, &goal).await;
+    assert_eq!(cancelled().verify(&goal).await.unwrap(), skip(JUDGE_CANCELLED));
+    assert_eq!(judge_streak(&pool, &goal).await, (0, None, None, None));
+    assert_eq!(goal_state(&pool, &goal).await, before);
+
+    let failing = ScriptedModel::new(&[]);
+    assert_eq!(grade(&pool, &goal, &failing, &control).await, skip(JUDGE_UNAVAILABLE));
+    retry_due_now(&pool, &goal).await;
+    let streak = judge_streak(&pool, &goal).await;
+    assert_eq!(cancelled().verify(&goal).await.unwrap(), skip(JUDGE_CANCELLED));
+    assert_eq!(judge_streak(&pool, &goal).await, streak, "neither counted nor reset");
+    assert!(judge_lines(&pool).await.is_empty());
+}
+
+/// Fails the goal's gradings until its conversation was told the grading keeps failing.
+async fn announced_streak(
+    pool: &SqlitePool,
+    goal: &str,
+    control: &Arc<RecordingControl>,
+) -> i64 {
+    let failing = ScriptedModel::new(&[]);
+    for _ in 0..JUDGE_ALERT_FAILURES {
+        retry_due_now(pool, goal).await;
+        assert_eq!(grade(pool, goal, &failing, control).await, skip(JUDGE_UNAVAILABLE));
+    }
+    let (_, _, first, alerted) = judge_streak(pool, goal).await;
+    assert!(alerted.is_some(), "the streak was announced");
+    first.unwrap()
+}
+
+/// A streak belongs to one revision in `verifying`: an owner correction, or the goal leaving
+/// `verifying`, clears it, so the next run neither waits out the old retry time, starts from the
+/// old count nor is kept silent by the old alert.
+#[tokio::test]
+async fn an_owner_correction_or_leaving_verifying_ends_a_judge_streak() {
+    let (pool, goal, control, _repo) = verifying_goal().await;
+    announced_streak(&pool, &goal, &control).await;
+    let verifying = goal_of(&pool, &goal).await.unwrap().unwrap();
+    revise_goal(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal, verifying.revision).await.unwrap();
+    assert_eq!(judge_streak(&pool, &goal).await, (0, None, None, None), "an owner correction");
+
+    let failing = ScriptedModel::new(&[]);
+    assert_eq!(grade(&pool, &goal, &failing, &control).await, skip(JUDGE_UNAVAILABLE));
+    assert!(!failing.prompts().is_empty(), "the old retry time is not waited out");
+    let (failures, _, _, alerted) = judge_streak(&pool, &goal).await;
+    assert_eq!((failures, alerted), (1, None), "a fresh streak, not yet announced");
+
+    sqlx::query("UPDATE supervisor_goals SET run_state = 'awaiting_owner' WHERE goal_id = ?")
+        .bind(&goal)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(judge_streak(&pool, &goal).await, (0, None, None, None), "leaving verifying");
+}
+
+/// A recovery line that cannot be sent never undoes the grading: the streak is cleared and
+/// the verdict applied, and no paid regrading follows.
+#[tokio::test]
+async fn a_recovery_line_that_cannot_be_sent_keeps_the_grading() {
+    let (pool, goal, control, _repo) = verifying_goal().await;
+    announced_streak(&pool, &goal, &control).await;
+    sqlx::query(
+        "CREATE TRIGGER test_refuse_recovered_line BEFORE INSERT ON supervisor_app_transcript
+         WHEN NEW.request_id LIKE 'goal-judge-recovered:%'
+         BEGIN SELECT RAISE(ABORT, 'the line cannot be sent'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    retry_due_now(&pool, &goal).await;
+    let model = ScriptedModel::new(&[ASSESS_COMPLETE, CONVERGED]);
+    let graded = grade(&pool, &goal, &model, &control).await;
+    assert!(matches!(graded, Verification::Claimed { .. }), "{graded:?}");
+    assert_eq!(judge_streak(&pool, &goal).await, (0, None, None, None));
+    assert_eq!(judge_lines(&pool).await.len(), 1, "only the failing line went out");
+}
+
+/// A judge call whose task was lost (not the hub's cancellation) is a failure that backs off.
+struct LostTaskModel;
+
+#[async_trait]
+impl ModelTurn for LostTaskModel {
+    async fn complete(&self, _prompt: &str) -> Result<String> {
+        Err(HubError::message("lost"))
+    }
+
+    async fn complete_typed(
+        &self,
+        _prompt: &str,
+        _context: crate::meta::mhc_fault::TurnContext,
+    ) -> std::result::Result<String, crate::meta::mhc_fault::TurnFault> {
+        Err(crate::meta::mhc_fault::TurnFault::Supervisor(
+            crate::meta::mhc_fault::SupervisorFault::task_lost("the turn's task ended"),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn a_lost_judge_task_backs_off_like_a_failure() {
+    let (pool, goal, control, _repo) = verifying_goal().await;
+    let judge = Judge::bare()
+        .with_pool(pool.clone())
+        .with_fallback(Arc::new(LostTaskModel));
+    let driver = CompletionDriver::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), Arc::new(judge), control.clone(), HOST);
+    assert_eq!(driver.verify(&goal).await.unwrap(), skip(SUPERVISOR_DEGRADED));
+    let (failures, retry_at, _, _) = judge_streak(&pool, &goal).await;
+    assert_eq!(failures, 1);
+    assert!(retry_at.is_some());
+    assert_eq!(driver.verify(&goal).await.unwrap(), skip(RETRY_NOT_DUE));
+}
+
+/// A retry time further ahead than the longest backoff was written before the wall clock was
+/// set back: it is due, so the goal does not stall for the size of the skew.
+#[tokio::test]
+async fn a_retry_time_beyond_the_longest_backoff_is_due() {
+    let (pool, goal, control, _repo) = verifying_goal().await;
+    let failing = ScriptedModel::new(&[]);
+    assert_eq!(grade(&pool, &goal, &failing, &control).await, skip(JUDGE_UNAVAILABLE));
+    let ahead = crate::supervisor::transcript::now_ms() + 2 * 60 * 60 * 1000;
+    sqlx::query("UPDATE supervisor_goals SET verify_judge_retry_at_ms = ? WHERE goal_id = ?")
+        .bind(ahead)
+        .bind(&goal)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let again = ScriptedModel::new(&[]);
+    assert_eq!(grade(&pool, &goal, &again, &control).await, skip(JUDGE_UNAVAILABLE));
+    assert!(!again.prompts().is_empty(), "the judge was asked");
+    assert_eq!(judge_streak(&pool, &goal).await.0, 2);
+}
+
+/// The fifteen-minute rule needs no further failure: an offer of the goal while its backoff
+/// still runs announces a streak that began fifteen minutes ago, once, and asks no judge.
+#[tokio::test]
+async fn a_streak_fifteen_minutes_old_is_announced_without_another_failure() {
+    let (pool, goal, control, _repo) = verifying_goal().await;
+    let failing = ScriptedModel::new(&[]);
+    assert_eq!(grade(&pool, &goal, &failing, &control).await, skip(JUDGE_UNAVAILABLE));
+    let began =
+        crate::supervisor::transcript::now_ms() - JUDGE_ALERT_AFTER.as_millis() as i64 - 60_000;
+    sqlx::query("UPDATE supervisor_goals SET verify_judge_first_failed_at_ms = ? WHERE goal_id = ?")
+        .bind(began)
+        .bind(&goal)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let idle = ScriptedModel::new(&[]);
+    for _ in 0..2 {
+        assert_eq!(grade(&pool, &goal, &idle, &control).await, skip(RETRY_NOT_DUE));
+    }
+    assert!(idle.prompts().is_empty(), "no judge call before the retry is due");
+    let (failures, _, first, alerted) = judge_streak(&pool, &goal).await;
+    assert_eq!((failures, first), (1, Some(began)));
+    assert!(alerted.is_some());
+    let lines = judge_lines(&pool).await;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0].0, judge_failing_key(&goal, began));
+}
+
+/// A grading that fails after the owner moved the goal records no backoff on the new revision
+/// and answers a conflict, so the moved goal is read again.
+#[tokio::test]
+async fn a_failure_after_the_goal_moved_is_a_revision_conflict() {
+    let (pool, goal, control, _repo) = verifying_goal().await;
+    let (entered_tx, mut entered) = mpsc::unbounded_channel();
+    let gate = Arc::new(Notify::new());
+    let model = Arc::new(ScriptedModel::with(&[], Some((entered_tx, gate.clone()))));
+    let driver = Arc::new(CompletionDriver::new(
+        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
+        judge(&pool, model.clone()),
+        control.clone(),
+        HOST,
+    ));
+    let grading = {
+        let driver = driver.clone();
+        let goal = goal.clone();
+        tokio::spawn(async move { driver.verify(&goal).await })
+    };
+    timeout(DEADLINE, entered.recv())
+        .await
+        .expect("the judge was asked")
+        .unwrap();
+    let verifying = goal_of(&pool, &goal).await.unwrap().unwrap();
+    revise_goal(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal, verifying.revision).await.unwrap();
+    gate.notify_one();
+    let failed = timeout(DEADLINE, grading).await.unwrap().unwrap().unwrap();
+    assert_eq!(failed, skip(REVISION_CONFLICT));
+    assert_eq!(judge_streak(&pool, &goal).await, (0, None, None, None));
+}
+
 #[tokio::test]
 async fn a_stale_decision_cannot_overwrite_an_owner_correction() {
     let pool = owner_pool().await;
@@ -1991,7 +2411,7 @@ async fn a_stale_decision_cannot_overwrite_an_owner_correction() {
     settle(&pool, PANE, 1_000).await;
     let running = goal_of(&pool, &goal).await.unwrap().unwrap();
     transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal,
         running.revision,
         RunState::Running,
@@ -2008,7 +2428,7 @@ async fn a_stale_decision_cannot_overwrite_an_owner_correction() {
         Some((entered_tx, gate.clone())),
     ));
     let driver = Arc::new(CompletionDriver::new(
-        pool.clone(),
+        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
         judge(&pool, model.clone()),
         control.clone(),
         HOST,
@@ -2025,8 +2445,8 @@ async fn a_stale_decision_cannot_overwrite_an_owner_correction() {
 
     // The owner corrects while the judge is deciding.
     let verifying = goal_of(&pool, &goal).await.unwrap().unwrap();
-    let corrected = revise_goal(&pool, &goal, verifying.revision).await.unwrap();
-    let instruction = enqueue_dispatch(&pool, &goal, corrected.revision, "Write DONE instead.")
+    let corrected = revise_goal(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal, verifying.revision).await.unwrap();
+    let instruction = enqueue_dispatch(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal, corrected.revision, "Write DONE instead.")
         .await
         .unwrap();
     gate.notify_one();
@@ -2119,6 +2539,11 @@ async fn independent_goals_complete_independently_with_attached_evidence() {
         .is_some());
 }
 
+/// The typing fence of the runtime this test thread's dispatcher runs under.
+fn check_before_typing(request_id: &str) -> std::result::Result<(), &'static str> {
+    crate::supervisor::SupervisorRuntime::of_test_thread().revocations().check_before_typing(request_id)
+}
+
 /// A local target that waits for its pane after the claim was confirmed, then asks the typing
 /// fence inside its input step, as the daemon's delivery does.
 struct PaneWait {
@@ -2190,7 +2615,7 @@ async fn an_owner_pause_stops_a_claimed_send_that_waits_for_its_pane() {
     let claimed = goal_of(&pool, &goal).await.unwrap().unwrap();
     assert_eq!(claimed.run_state, RunState::Dispatching);
     transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal,
         claimed.revision,
         RunState::Dispatching,
@@ -2222,7 +2647,7 @@ async fn a_lane_pause_stops_a_claimed_send_that_waits_for_its_pane() {
     let pool = owner_pool().await;
     let (goal, lane) = admit(&pool, "m-1", None).await;
     let (control, ready, request_id, drain) = claimed_send_waiting_for_its_pane(&pool).await;
-    assert!(crate::lanes::pause::pause(&pool, &lane, "owner")
+    assert!(crate::lanes::pause::pause(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &lane, "owner")
         .await
         .unwrap());
     ready.notify_one();
@@ -2253,7 +2678,7 @@ async fn cancel_is_not_pause() {
     // Pause gates new sends and decisions; the running worker is left alone and resumes.
     let running = goal_of(&pool, &paused).await.unwrap().unwrap();
     let held = transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &paused,
         running.revision,
         RunState::Running,
@@ -2276,7 +2701,7 @@ async fn cancel_is_not_pause() {
         "a pause never stops a worker"
     );
     transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &paused,
         held.revision,
         RunState::Paused,
@@ -2291,7 +2716,7 @@ async fn cancel_is_not_pause() {
     let resumed = goal_of(&pool, &paused).await.unwrap().unwrap();
     settle(&pool, PANE, 1_000).await;
     transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &paused,
         resumed.revision,
         RunState::Running,
@@ -2300,12 +2725,12 @@ async fn cancel_is_not_pause() {
     )
     .await
     .unwrap();
-    crate::lanes::pause::pause(&pool, &paused_lane, "owner")
+    crate::lanes::pause::pause(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &paused_lane, "owner")
         .await
         .unwrap();
     let model = ScriptedModel::new(&[]);
     let driver = CompletionDriver::new(
-        pool.clone(),
+        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
         judge(&pool, model.clone()),
         control.clone(),
         HOST,
@@ -2321,7 +2746,7 @@ async fn cancel_is_not_pause() {
     // Cancel is terminal: it never resumes and is never graded.
     let live = goal_of(&pool, &cancelled).await.unwrap().unwrap();
     let ended = transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &cancelled,
         live.revision,
         RunState::Running,
@@ -2331,7 +2756,7 @@ async fn cancel_is_not_pause() {
     .await
     .unwrap();
     let resume = transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &cancelled,
         ended.revision,
         RunState::Cancelled,
@@ -2483,7 +2908,7 @@ async fn assert_settling_turn_outcome(completed: bool) {
     let dispatch = dispatcher(&pool, control.clone(), PANE);
     // An unrelated held goal's turn must remain open.
     transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &other,
         1,
         RunState::Ready,
@@ -2690,7 +3115,7 @@ async fn a_crash_after_the_claim_completes_resumes_the_recorded_close() {
         .unwrap();
 
     // The settlement's commit, then the crash: nothing after it ran.
-    let closed = crate::supervisor::settlement::complete_claim(&pool, &lane, Utc::now())
+    let closed = crate::supervisor::settlement::complete_claim(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &lane, Utc::now())
         .await
         .unwrap();
     assert_eq!(closed, crate::supervisor::settlement::ClaimClose::Completed);
@@ -2814,7 +3239,7 @@ async fn an_owner_confirms_requirement_waits_for_the_owner() {
         operations: OperationClass::BASELINE.to_vec(),
         turn_limit: None,
     };
-    let goal = match submit_work(&pool, &actor("m-1"), &work).await.unwrap() {
+    let goal = match submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-1"), &work).await.unwrap() {
         SubmitOutcome::Admitted(admitted) => admitted.receipt.goal_id,
         other => panic!("expected an admitted goal, got {other:?}"),
     };
