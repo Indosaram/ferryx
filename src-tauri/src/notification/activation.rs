@@ -113,11 +113,11 @@ pub(crate) fn route_activation(
         return false;
     };
     match serde_json::from_str::<NotificationTarget>(raw) {
-        Ok(target) => {
+        Ok(target) if target.is_valid() => {
             queue.push(target);
             true
         }
-        Err(_) => false,
+        _ => false,
     }
 }
 
@@ -131,6 +131,7 @@ mod tests {
         NotificationTarget {
             workspace_id: "ws".into(),
             session_id: session.into(),
+            mail: None,
         }
     }
 
@@ -245,7 +246,28 @@ mod tests {
             ActivationAction::Default,
             Some(r#"{"workspaceId":"ws"}"#)
         ));
+        assert!(!route_activation(
+            &queue,
+            ActivationAction::Default,
+            Some(r#"{"mail":{"accountId":"","emailId":""}}"#)
+        ));
         assert_eq!(queue.len(), 0);
+    }
+
+    #[test]
+    fn route_default_action_with_valid_mail_target_enqueues() {
+        let queue = NotificationActivations::new();
+        let json = r#"{"mail":{"accountId":"acc-1","emailId":"msg-9"}}"#;
+        assert!(route_activation(
+            &queue,
+            ActivationAction::Default,
+            Some(json)
+        ));
+        let drained = queue.drain();
+        assert_eq!(drained.len(), 1);
+        let mail = drained[0].mail.as_ref().expect("mail target");
+        assert_eq!(mail.account_id, "acc-1");
+        assert_eq!(mail.email_id, "msg-9");
     }
 
     #[test]

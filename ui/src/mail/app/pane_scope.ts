@@ -29,3 +29,19 @@ export const MailToasterIdContext = createContext<string>("ferryx-mail");
 export function useMailToasterId(): string {
   return useContext(MailToasterIdContext);
 }
+
+/**
+ * Host surface hosting this mail client. Controls titlebar drag-region ownership and compact/touch affordances.
+ */
+export type MailHostKind =
+  | "desktop-mode"
+  | "desktop-split"
+  | "popout"
+  | "remote-phone"
+  | "remote-web";
+
+export const MailHostContext = createContext<MailHostKind>("desktop-mode");
+
+export function useMailHost(): MailHostKind {
+  return useContext(MailHostContext);
+}

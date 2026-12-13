@@ -8,6 +8,8 @@ import { fetchWithDeadline, remoteApiUrl, remoteSocketUrl, SocketTicketError } f
 export const REPAIR_REQUIRED = "REPAIR_REQUIRED";
 /** The relay's refusal of a plaintext proxy request (HTTP 426). */
 export const E2E_REQUIRED = "E2E_REQUIRED";
+/** Client-side refusal when an E2E-only request has no registered encrypted relay tunnel. */
+export const E2E_CHANNEL_REQUIRED = "E2E_CHANNEL_REQUIRED";
 
 export const RELAY_REPAIR_MESSAGE =
   "This device was paired with a PIN, so relay traffic to this machine is not end-to-end encrypted. Re-pair it through your Ferryx account to encrypt it.";
@@ -163,6 +165,17 @@ export async function remoteFetch(baseUrl: string, path: string, init: RequestIn
   const response = await fetchWithDeadline(url, isRelayHostUrl(url) ? { ...init, headers: withClientBuild(init.headers) } : init);
   await throwIfE2ERequired(response);
   return response;
+}
+
+/**
+ * Like [`remoteFetch`], but refuses to fall back to plaintext HTTP when no Noise IK tunnel is
+ * registered for `baseUrl` (used by E2E-only endpoints such as Mail).
+ */
+export async function remoteFetchE2E(baseUrl: string, path: string, init: RequestInit = {}): Promise<Response> {
+  if (!relayE2EFor(baseUrl)) {
+    throw new RelayE2EError(E2E_CHANNEL_REQUIRED, "This request is only sent over an end-to-end encrypted channel.");
+  }
+  return remoteFetch(baseUrl, path, init);
 }
 
 /**

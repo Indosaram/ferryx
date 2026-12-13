@@ -1,4 +1,4 @@
-import { Bot, FolderGit2 } from "lucide-react";
+import { Bot, FolderGit2, Mail } from "lucide-react";
 import type { ReactNode } from "react";
 
 import { cn } from "../../lib/cn";
@@ -12,26 +12,41 @@ export type PhoneHomeViewProps = {
   readonly destination: PhoneDestination;
   readonly onSelectTab: (destination: PhoneDestination) => void;
   readonly worktrees: ReactNode;
+  /** The Mail destination (owner's mail store); omitted when the host does not advertise `mailV1`. */
+  readonly mail?: ReactNode;
+  readonly mailUnreadCount?: number;
   readonly onRefresh?: (destination: PhoneDestination) => Promise<unknown> | void;
 };
 
-export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, onRefresh }: PhoneHomeViewProps) {
+export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, mail, mailUnreadCount = 0, onRefresh }: PhoneHomeViewProps) {
+  const showMail = destination === "mail" && mail !== undefined;
   const refresh = onRefresh ? () => onRefresh(destination) : undefined;
   const badgeCount =
     panel.state.kind === "ready" && !panel.state.snapshot.setupRequired
       ? needsYouCount(buildPanelView(panel.state.snapshot, { nowMs: panel.now }))
       : 0;
+  const tabs: PhoneDestination[] = ["supervisor", "worktrees"];
+  if (mail !== undefined) tabs.push("mail");
+  const currentTab: PhoneDestination | null =
+    destination === "supervisor" || destination === "worktrees"
+      ? destination
+      : showMail
+        ? "mail"
+        : null;
+  const currentTabIndex = currentTab ? tabs.indexOf(currentTab) : -1;
 
   return (
     <div
       data-testid="mobile-home"
       data-destination={destination}
-      data-home={destination === "worktrees" ? "panel-start" : "panel"}
+      data-home={destination === "worktrees" ? "panel-start" : showMail ? "mail" : "panel"}
       className="flex min-h-0 min-w-0 flex-1 flex-col bg-chat-screen pt-[env(safe-area-inset-top)] px-safe"
     >
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         {destination === "worktrees" ? (
           <PullToRefreshContext.Provider value={refresh}>{worktrees}</PullToRefreshContext.Provider>
+        ) : showMail ? (
+          mail
         ) : (
           <PhoneSupervisorHome {...panel} />
         )}
@@ -39,15 +54,27 @@ export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, onRe
       <nav
         data-testid="phone-home-nav"
         aria-label="Primary tabs"
-        className="flex shrink-0 items-center justify-around border-t border-chat-border bg-chat-header pb-[max(0.5rem,env(safe-area-inset-bottom))] pt-1.5"
+        className="relative flex shrink-0 items-center justify-around border-t border-chat-border bg-chat-header pb-[max(0.5rem,env(safe-area-inset-bottom))] pt-1.5"
       >
+        {/* transitions.dev tabs-sliding: one marker glides to the selected tab (transform only).
+            Tab changes never run the push/pop view transition, so the two slides cannot overlap. */}
+        {currentTabIndex >= 0 ? (
+          <span
+            aria-hidden="true"
+            data-testid="phone-home-nav-indicator"
+            className="pointer-events-none absolute left-0 top-0 flex justify-center transition-transform duration-[250ms] ease-out-quart motion-reduce:transition-none"
+            style={{ width: `${100 / tabs.length}%`, transform: `translateX(${currentTabIndex * 100}%)` }}
+          >
+            <span className="h-0.5 w-8 rounded-full bg-chat-link" />
+          </span>
+        ) : null}
         <button
           type="button"
           data-testid="phone-home-nav-supervisor"
           aria-current={destination === "supervisor" ? "page" : undefined}
           onClick={() => onSelectTab("supervisor")}
           className={cn(
-            "relative flex min-h-11 min-w-[96px] flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+            "relative flex min-h-11 min-w-[72px] flex-1 flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
             destination === "supervisor" ? "text-chat-link" : "text-chat-foreground-tertiary",
           )}
         >
@@ -68,13 +95,36 @@ export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, onRe
           aria-current={destination === "worktrees" ? "page" : undefined}
           onClick={() => onSelectTab("worktrees")}
           className={cn(
-            "flex min-h-11 min-w-[96px] flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+            "flex min-h-11 min-w-[72px] flex-1 flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
             destination === "worktrees" ? "text-chat-link" : "text-chat-foreground-tertiary",
           )}
         >
           <FolderGit2 aria-hidden className="size-6" />
           <span>Worktrees</span>
         </button>
+        {mail !== undefined ? (
+          <button
+            type="button"
+            data-testid="phone-home-nav-mail"
+            aria-current={showMail ? "page" : undefined}
+            onClick={() => onSelectTab("mail")}
+            className={cn(
+              "relative flex min-h-11 min-w-[72px] flex-1 flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+              showMail ? "text-chat-link" : "text-chat-foreground-tertiary",
+            )}
+          >
+            <Mail aria-hidden className="size-6" />
+            <span>Mail</span>
+            {mailUnreadCount > 0 ? (
+              <span
+                data-testid="phone-home-nav-mail-badge"
+                className="absolute left-[calc(50%+6px)] top-0 grid h-[18px] min-w-[18px] place-items-center rounded-full bg-chat-danger px-1 text-[11px] font-semibold tabular-nums text-white"
+              >
+                {mailUnreadCount > 99 ? "99+" : mailUnreadCount}
+              </span>
+            ) : null}
+          </button>
+        ) : null}
       </nav>
     </div>
   );

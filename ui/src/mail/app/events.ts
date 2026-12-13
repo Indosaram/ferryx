@@ -101,7 +101,12 @@ async function realListen<T>(eventName: string, handler: EventCallback<T>): Prom
     };
   }
 
-  if (eventName === 'backfill-started' || eventName === 'backfill-completed' || eventName === 'backfill-error') {
+  if (
+    eventName === 'backfill-started' ||
+    eventName === 'backfill-progress' ||
+    eventName === 'backfill-completed' ||
+    eventName === 'backfill-error'
+  ) {
     const listenerId = callbackRouter.onBackfillEvent.addListener((eventType: string, payload: string) => {
       if (eventType === eventName) {
         dispatchEvent(handler, eventName, safeParseJson(payload));
@@ -161,7 +166,7 @@ async function realListen<T>(eventName: string, handler: EventCallback<T>): Prom
     };
   }
 
-  if (eventName === 'outbox-queued' || eventName === 'outbox-flushed') {
+  if (eventName === 'outbox-queued' || eventName === 'outbox-flushed' || eventName === 'outbox-failed') {
     const listenerId = callbackRouter.onOutbox.addListener((_accountId: string, payload: string) => {
       const p = safeParseJsonObject(payload);
       if (p.event === eventName) {
@@ -295,6 +300,19 @@ async function realListen<T>(eventName: string, handler: EventCallback<T>): Prom
       if (p.event === eventName) {
         dispatchEvent(handler, eventName, p.data);
       }
+    });
+    return () => {
+      callbackRouter.removeListener(listenerId);
+    };
+  }
+
+  if (eventName === 'gatekeeper-pending') {
+    const channel = callbackRouter.onGatekeeperPending;
+    if (!channel || typeof channel.addListener !== 'function') {
+      return () => {};
+    }
+    const listenerId = channel.addListener((_accountId: string, payload: string) => {
+      dispatchEvent(handler, eventName, safeParseJsonObject(payload));
     });
     return () => {
       callbackRouter.removeListener(listenerId);

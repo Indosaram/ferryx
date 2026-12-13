@@ -178,6 +178,7 @@ code, pre, kbd {
 ::-webkit-scrollbar-thumb {
   background: var(--scrollbar-thumb);
   border-radius: 4px;
+  transition: background 150ms ease-out;
 }
 
 ::-webkit-scrollbar-thumb:hover {

@@ -232,7 +232,8 @@ pub fn search_emails(
     let select_sql = format!(
         "SELECT e.id, e.account_id, e.folder_id, e.uid, e.message_id, e.subject, e.from_address,
                 e.from_name, e.date, e.snippet, e.is_read, e.is_starred,
-                e.is_draft, e.has_attachments
+                e.is_draft, e.has_attachments, e.smart_category, e.is_pinned,
+                e.snoozed_until, e.reminder_at
          FROM emails e
          {join_clause} {where_sql}",
     );

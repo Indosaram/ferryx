@@ -2231,7 +2231,7 @@ async fn send_agent_message_impl(
             )));
         }
 
-        let reply = call_provider(
+        let reply = match call_provider(
             &provider_str,
             &model,
             base_url.as_deref(),
@@ -2239,7 +2239,18 @@ async fn send_agent_message_impl(
             &prompt,
             1024,
         )
-        .await?;
+        .await
+        {
+            Ok(text) => {
+                crate::ffi::emit_agent_stream_event(&session_id, "chunk", Some(&text), None);
+                crate::ffi::emit_agent_stream_event(&session_id, "complete", Some(&text), None);
+                text
+            }
+            Err(err) => {
+                crate::ffi::emit_agent_stream_event(&session_id, "error", None, Some(&err.to_string()));
+                return Err(err);
+            }
+        };
 
         if cancel_token.load(Ordering::Relaxed) {
             return Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Validation(

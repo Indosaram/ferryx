@@ -314,8 +314,13 @@ fn to_i64(value: Option<u64>) -> Option<i64> {
     value.map(|value| i64::try_from(value).unwrap_or(i64::MAX))
 }
 
-/// Persists one supervisor engine call.
-pub async fn record_call(pool: &SqlitePool, call: &ModelCall) -> Result<()> {
+/// Persists one supervisor engine call and observes its role's health against `roles`, the
+/// observations of the hub generation that records it.
+pub async fn record_call(
+    pool: &SqlitePool,
+    roles: &crate::supervisor::role_health::RoleObservations,
+    call: &ModelCall,
+) -> Result<()> {
     let merged = serde_json::to_string(&call.cause.merged_event_ids)
         .map_err(|error| HubError::message(error.to_string()))?;
     let size = |value: usize| i64::try_from(value).unwrap_or(i64::MAX);
@@ -348,8 +353,9 @@ pub async fn record_call(pool: &SqlitePool, call: &ModelCall) -> Result<()> {
     .bind(chrono::Utc::now().to_rfc3339())
     .execute(pool)
     .await?;
-    // A role entering or leaving model failure is logged once (status only, no owner notice).
-    crate::supervisor::role_health::observe(pool, &call.role).await;
+    // A role entering or leaving model failure is logged once; the owner alert delivery tick
+    // tells the owner (`role_health::alert_owner`).
+    crate::supervisor::role_health::observe(pool, roles, &call.role).await;
     Ok(())
 }
 
@@ -534,7 +540,8 @@ mod tests {
         known.provider = Some("anthropic".into());
         known.model = Some("claude".into());
         known.outcome = "ok".into();
-        record_call(&pool, &known).await.unwrap();
+        let roles = crate::supervisor::role_health::RoleObservations::default();
+        record_call(&pool, &roles, &known).await.unwrap();
         // A provider that reported nothing: every count unknown, not zero.
         let mut silent = with_cause(cause, async {
             ModelCall::start("decision", "no marker", current_cause())
@@ -544,7 +551,7 @@ mod tests {
             .usage
             .add_engine_usage(&serde_json::json!({"input": 0, "output": 0}));
         silent.outcome = "ok".into();
-        record_call(&pool, &silent).await.unwrap();
+        record_call(&pool, &roles, &silent).await.unwrap();
         let unattributed = ModelCall::start("conversation", "x", None);
         assert_eq!(unattributed.cause.cause, UNATTRIBUTED);
 

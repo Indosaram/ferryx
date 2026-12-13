@@ -1,5 +1,5 @@
-//! The Discord owner conversation: routing, the reply obligation on every path, question
-//! binding by reply reference, and rollback keeping the legacy routing.
+//! The Discord owner conversation: routing, the reply obligation on every path, and question
+//! binding by reply reference.
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -68,6 +68,10 @@ impl Conversation for Scripted {
             .push((scope.channel_key.clone(), message.to_owned()));
         self.reply.clone()
     }
+
+    fn turns(&self) -> Arc<crate::supervisor::app_work::TurnRegistry> {
+        crate::supervisor::app_work::TurnRegistry::unbound()
+    }
 }
 
 fn inbound(guild: Option<&str>, channel: &str, message_id: &str, text: &str) -> Inbound {
@@ -119,7 +123,7 @@ async fn obligation(pool: &SqlitePool, source: &str) -> (bool, String, String) {
 
 #[tokio::test]
 async fn an_owner_dm_is_a_supervisor_turn_answered_in_the_dm_with_its_obligation_closed() {
-    let pool = owner_pool(Some(("stopped", "open"))).await;
+    let pool = owner_pool().await;
     let engine = Scripted::new(Ok("all quiet"));
     let (handled, posted, control) = run(
         &pool,
@@ -156,7 +160,7 @@ async fn an_owner_dm_is_a_supervisor_turn_answered_in_the_dm_with_its_obligation
 
 #[tokio::test]
 async fn a_failed_turn_tells_the_owner_its_code_in_the_same_channel() {
-    let pool = owner_pool(Some(("stopped", "open"))).await;
+    let pool = owner_pool().await;
     let (handled, posted, _) = run(
         &pool,
         &inbound(None, "901", "m2", "fix the build"),
@@ -175,7 +179,7 @@ async fn a_failed_turn_tells_the_owner_its_code_in_the_same_channel() {
 
 #[tokio::test]
 async fn a_channel_message_is_the_supervisors_only_when_it_mentions_the_bot_or_is_bound() {
-    let pool = owner_pool(Some(("stopped", "open"))).await;
+    let pool = owner_pool().await;
     let engine = Scripted::new(Ok("noted"));
     let profiles = ProfileRouter::default();
     // Unaddressed in an unbound channel: the legacy routing keeps it, no obligation.
@@ -209,10 +213,12 @@ async fn a_channel_message_is_the_supervisors_only_when_it_mentions_the_bot_or_i
 }
 
 #[tokio::test]
-async fn after_a_rollback_the_owner_keeps_the_legacy_routing() {
-    let pool = owner_pool(Some(("open", "closed"))).await;
-    let engine = Scripted::new(Ok("never"));
-    let (handled, posted, _) = run(
+async fn an_upgraded_hub_routes_the_owner_to_the_supervisor_not_the_legacy_path() {
+    // Legacy history (an omo import) once kept the owner on the legacy routing until a cutover.
+    let pool = owner_pool().await;
+    crate::supervisor::cutover::note_import(&pool).await.unwrap();
+    let engine = Scripted::new(Ok("on it"));
+    let (handled, _, _) = run(
         &pool,
         &inbound(None, "903", "m6", "status?"),
         MessageFacts::default(),
@@ -220,28 +226,28 @@ async fn after_a_rollback_the_owner_keeps_the_legacy_routing() {
         Engine::Fixed(engine.clone()),
     )
     .await;
-    assert_eq!(handled, Handled::Legacy);
-    assert!(posted.is_empty());
-    assert_eq!(engine.turns.load(Ordering::SeqCst), 0);
+    assert_eq!(handled, Handled::Conversed { posted: true });
+    assert_eq!(engine.turns.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
-async fn after_a_cutover_without_an_engine_the_owner_is_told_and_on_a_fresh_hub_legacy_keeps_it() {
+async fn without_an_engine_the_owner_is_told_on_every_hub_and_nothing_else_answers() {
     // No mhc engine is installed in this test process.
-    let cut_over = owner_pool(Some(("stopped", "open"))).await;
-    let (handled, posted, _) = run(&cut_over, &inbound(None, "904", "m7", "hi"), MessageFacts::default(), &ProfileRouter::default(), Engine::Installed).await;
+    let fresh = owner_pool().await;
+    let (handled, posted, _) = run(&fresh, &inbound(None, "904", "m7", "hi"), MessageFacts::default(), &ProfileRouter::default(), Engine::Installed).await;
     assert_eq!(handled, Handled::Refused);
     assert_eq!(posted, [("904".to_owned(), ENGINE_UNAVAILABLE_NOTICE.to_owned())]);
-    assert!(obligation(&cut_over, "discord:904:m7").await.0);
-    let fresh = owner_pool(None).await;
-    let (handled, posted, _) = run(&fresh, &inbound(None, "904", "m8", "hi"), MessageFacts::default(), &ProfileRouter::default(), Engine::Installed).await;
-    assert_eq!(handled, Handled::Legacy);
-    assert!(posted.is_empty());
+    assert!(obligation(&fresh, "discord:904:m7").await.0);
+    let upgraded = owner_pool().await;
+    crate::supervisor::cutover::note_import(&upgraded).await.unwrap();
+    let (handled, posted, _) = run(&upgraded, &inbound(None, "904", "m8", "hi"), MessageFacts::default(), &ProfileRouter::default(), Engine::Installed).await;
+    assert_eq!(handled, Handled::Refused);
+    assert_eq!(posted, [("904".to_owned(), ENGINE_UNAVAILABLE_NOTICE.to_owned())]);
 }
 
 #[tokio::test]
 async fn a_message_addressed_to_a_lane_pane_keeps_its_routing_and_is_answered_with_where_it_went() {
-    let pool = owner_pool(Some(("stopped", "open"))).await;
+    let pool = owner_pool().await;
     let profiles = ProfileRouter::from_json(r#"[{"name":"lane","channel":"905","pane_session_id":"pane-lane"}]"#);
     let engine = Scripted::new(Ok("never"));
     let (handled, posted, control) = run(
@@ -269,7 +275,7 @@ async fn a_message_addressed_to_a_lane_pane_keeps_its_routing_and_is_answered_wi
 
 #[tokio::test]
 async fn a_forwarded_message_runs_as_a_quoted_turn() {
-    let pool = owner_pool(Some(("stopped", "open"))).await;
+    let pool = owner_pool().await;
     let engine = Scripted::new(Ok("read it"));
     let forwarded = MessageFacts { mentions_bot: false, forwarded: true };
     run(&pool, &inbound(None, "906", "m10", "[Forwarded]\nship it now"), forwarded, &ProfileRouter::default(), Engine::Fixed(engine.clone())).await;
@@ -279,7 +285,7 @@ async fn a_forwarded_message_runs_as_a_quoted_turn() {
 
 #[tokio::test]
 async fn an_empty_turn_continues_once_with_the_open_request_and_its_answer_closes_it() {
-    let pool = owner_pool(Some(("stopped", "open"))).await;
+    let pool = owner_pool().await;
     // The first turn answers nothing; the continuation the hub starts answers.
     struct EmptyThenAnswer(AtomicUsize, Mutex<Vec<String>>);
     #[async_trait]
@@ -287,6 +293,9 @@ async fn an_empty_turn_continues_once_with_the_open_request_and_its_answer_close
         async fn converse(&self, _scope: &ConversationScope, _turn: u64, message: &str) -> std::result::Result<String, String> {
             self.1.lock().unwrap().push(message.to_owned());
             Ok(if self.0.fetch_add(1, Ordering::SeqCst) == 0 { String::new() } else { "Here is the answer.".to_owned() })
+        }
+        fn turns(&self) -> Arc<crate::supervisor::app_work::TurnRegistry> {
+            crate::supervisor::app_work::TurnRegistry::unbound()
         }
     }
     let engine = Arc::new(EmptyThenAnswer(AtomicUsize::new(0), Mutex::new(Vec::new())));
@@ -304,7 +313,7 @@ async fn an_empty_turn_continues_once_with_the_open_request_and_its_answer_close
 
 #[tokio::test]
 async fn a_reply_to_the_question_message_answers_that_question() {
-    let pool = owner_pool(Some(("stopped", "open"))).await;
+    let pool = owner_pool().await;
     let supervisor_id: String = sqlx::query_scalar("SELECT supervisor_id FROM supervisor_identity")
         .fetch_one(&pool)
         .await

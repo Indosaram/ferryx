@@ -19,6 +19,10 @@ pub enum HubError {
     Lane(#[from] LaneTransitionError),
     #[error("{0}")]
     Io(#[from] std::io::Error),
+    /// A drive, reopen or send refused because the lane is legacy history; the message names
+    /// the lane and points to adoption. Its wire code is [`HubError::code`].
+    #[error("LEGACY_LANE_HISTORICAL: {0}")]
+    LegacyLaneHistorical(String),
 }
 
 pub type Result<T> = std::result::Result<T, HubError>;
@@ -30,5 +34,13 @@ impl HubError {
 
     pub fn message(message: impl Into<String>) -> Self {
         Self::Message(message.into())
+    }
+
+    /// The stable wire code of a typed refusal; `None` for every other failure.
+    pub fn code(&self) -> Option<&'static str> {
+        match self {
+            Self::LegacyLaneHistorical(_) => Some(crate::lanes::runner::LEGACY_LANE_HISTORICAL),
+            _ => None,
+        }
     }
 }

@@ -6,7 +6,6 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use ferryx_hub::goals::loop_driver::{on_turn_settled_with, QuotaRecovery};
 use ferryx_hub::supervisor::adapters::{HostDirectory, PairedHost, RemoteFleetSource, SupervisorAgentControl};
 use ferryx_hub::supervisor::autonomy::{Autonomy, PanelPublisher};
 use ferryx_hub::supervisor::health::SessionHealthClassifier;
@@ -15,8 +14,8 @@ use ferryx_hub::supervisor::panel_contract::{
     ActionEntry, Escalation, FleetSession, SessionControl, SessionRef, StandingRule,
 };
 use ferryx_hub::supervisor::recovery::{
-    CardError, Clock, LoopRetry, PauseGate, RecoveryDeps, RecoveryEscalations, RecoveryScheduler,
-    RetryOutcome, SystemClock, CARD_PREFIX,
+    CardError, Clock, PauseGate, RecoveryDeps, RecoveryEscalations, RecoveryScheduler, SystemClock,
+    CARD_PREFIX,
 };
 use ferryx_hub::supervisor::Admission;
 
@@ -195,7 +194,7 @@ async fn hand_over(
         host_id: host_id.to_owned(),
         session_id: session_id.to_owned(),
     };
-    handover::handover(pool, request, bound, is_shell, hub_dispatched)
+    handover::handover(pool, &super::generation_runtime(), request, bound, is_shell, hub_dispatched)
         .await
         .map_err(AdmissionError::Store)
 }
@@ -266,94 +265,6 @@ pub async fn answer_recovery_card(prompt_id: &str, option_index: Option<u32>) ->
         return Some(Err(CardError::BadOption));
     };
     Some(scheduler.answer_card(prompt_id, option).await)
-}
-
-/// Hands a goal lane's quota fault (the supervisor's own model is out of quota) to recovery,
-/// which schedules the retry instead of the loop stopping the lane.
-struct GoalQuota {
-    scheduler: Arc<RecoveryScheduler>,
-}
-
-#[async_trait]
-impl QuotaRecovery for GoalQuota {
-    async fn quota_fault(&self, lane_key: &str, session_id: &str, detail: &str) -> bool {
-        let session_ref = SessionRef::new(
-            &crate::remote::reference_chat::files::reference_host_id(),
-            session_id,
-        );
-        self.scheduler
-            .report_goal_quota(lane_key, Some(session_ref), detail)
-            .await;
-        true
-    }
-}
-
-/// The goal loop's quota recovery, when the recovery scheduler is installed.
-pub fn quota_recovery() -> Option<Arc<dyn QuotaRecovery>> {
-    let scheduler = recovery()?;
-    let quota: Arc<dyn QuotaRecovery> = Arc::new(GoalQuota { scheduler });
-    Some(quota)
-}
-
-/// Re-runs the goal loop for a lane whose quota fault recovery waited out.
-pub(super) struct GoalRetry {
-    pool: ferryx_hub::goals::SqlitePool,
-    bridge: Arc<super::DaemonBridge>,
-    quota: Arc<dyn QuotaRecovery>,
-}
-
-impl GoalRetry {
-    pub(super) fn new(
-        pool: ferryx_hub::goals::SqlitePool,
-        bridge: Arc<super::DaemonBridge>,
-        quota: Arc<dyn QuotaRecovery>,
-    ) -> Self {
-        Self { pool, bridge, quota }
-    }
-}
-
-#[async_trait]
-impl LoopRetry for GoalRetry {
-    async fn retry(&self, lane_key: &str) -> ferryx_hub::error::Result<()> {
-        self.retry_outcome(lane_key).await.map(|_| ())
-    }
-
-    /// `Ok(None)` from the goal loop means the lane has no goal to run: nothing was resumed.
-    async fn retry_outcome(&self, lane_key: &str) -> ferryx_hub::error::Result<RetryOutcome> {
-        let judge = ferryx_hub::judge::Judge::from_config(ferryx_hub::judge::typesafe_from_env());
-        let outcome = on_turn_settled_with(
-            &self.pool,
-            &judge,
-            self.bridge.as_ref(),
-            lane_key,
-            true,
-            Some(self.quota.as_ref()),
-        )
-        .await
-        .map_err(|error| ferryx_hub::error::HubError::message(error.to_string()))?;
-        Ok(retry_outcome_of(outcome.as_ref()))
-    }
-
-    /// The lane's bounded retries ran out: the loop's own stop path blocks it as degraded.
-    async fn give_up(&self, lane_key: &str, detail: &str) -> ferryx_hub::error::Result<()> {
-        ferryx_hub::goals::loop_driver::stop_degraded(&self.pool, lane_key, detail)
-            .await
-            .map(|_| ())
-            .map_err(|error| ferryx_hub::error::HubError::message(error.to_string()))
-    }
-}
-
-/// What a goal-loop pass means for recovery: only a pass that left the lane running is a
-/// resume. `None` is a lane with no goal; a pass that stopped the lane (degraded supervisor,
-/// unavailable judge, any stop rule) resumed nothing.
-fn retry_outcome_of(outcome: Option<&ferryx_hub::goals::loop_driver::LoopOutcome>) -> RetryOutcome {
-    match outcome {
-        None => RetryOutcome::NothingToResume,
-        Some(outcome) => match outcome.stop_reason {
-            Some(reason) => RetryOutcome::Stopped(reason.to_string()),
-            None => RetryOutcome::Resumed,
-        },
-    }
 }
 
 /// Publishes through the daemon's owner event channel (`panel.decision|action|rules`). With
@@ -1234,28 +1145,6 @@ pub(crate) mod tests {
         assert_eq!(snapshot["goals"].as_array().unwrap().len(), 0, "nothing was admitted");
     }
 
-    /// Only a pass that left the lane running is a resume; a stop of any kind is not.
-    #[test]
-    fn a_goal_pass_that_stopped_the_lane_is_not_a_resume() {
-        use ferryx_hub::goals::loop_driver::LoopOutcome;
-        use ferryx_hub::goals::StopReason;
-        let outcome = |stop_reason| LoopOutcome {
-            lane_key: "lane".to_owned(),
-            stop_reason,
-            awaiting_approval: false,
-            sent: false,
-        };
-        assert_eq!(retry_outcome_of(None), RetryOutcome::NothingToResume);
-        assert_eq!(retry_outcome_of(Some(&outcome(None))), RetryOutcome::Resumed);
-        for reason in [StopReason::SupervisorDegraded, StopReason::JudgeUnavailable] {
-            assert_eq!(
-                retry_outcome_of(Some(&outcome(Some(reason)))),
-                RetryOutcome::Stopped(reason.to_string()),
-                "{reason}"
-            );
-        }
-    }
-
     /// A clock only the test moves.
     struct FakeClock {
         now_ms: std::sync::atomic::AtomicI64,
@@ -1427,22 +1316,6 @@ pub(crate) mod tests {
         let rows = fixture.autonomy.action_log().list_today(0).await.unwrap();
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert!(rows[0].live, "{rows:?}");
-    }
-
-    /// A goal loop's quota fault is taken over by recovery: the report is accepted and the
-    /// deferral shows as one live row.
-    #[tokio::test]
-    async fn a_goal_quota_fault_is_taken_over_and_logged_as_a_live_recovery_row() {
-        let fixture = recovery_fixture().await;
-        let quota = GoalQuota { scheduler: Arc::clone(&fixture.scheduler) };
-
-        assert!(quota.quota_fault("lane-1", "s5", "429 usage limit reached").await);
-
-        let rows = fixture.autonomy.action_log().list_today(0).await.unwrap();
-        assert_eq!(rows.len(), 1, "{rows:?}");
-        assert_eq!(rows[0].incident_key, "recovery:goalquota:lane-1");
-        assert!(rows[0].live, "{rows:?}");
-        assert!(fixture.control.sends().is_empty());
     }
 
     #[test]

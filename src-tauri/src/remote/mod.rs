@@ -24,6 +24,7 @@ pub mod machine_agent_state;
 pub mod machine_events;
 pub mod machine_operation_journal;
 pub mod machine_protocol;
+pub mod mail_api;
 pub mod mirror;
 pub mod protocol;
 pub mod push;

@@ -20,6 +20,7 @@ vi.mock("../../../api", () => ({
   createCalendarEvent: vi.fn().mockResolvedValue(undefined),
   updateCalendarEvent: vi.fn().mockResolvedValue(undefined),
   syncGoogleCalendar: vi.fn().mockResolvedValue({ events_upserted: 1, events_deleted: 0 }),
+  syncAccountCalendar: vi.fn().mockResolvedValue({ events_upserted: 1, events_deleted: 0 }),
 }));
 vi.mock("react-big-calendar", () => ({
   dateFnsLocalizer: vi.fn(),
@@ -84,7 +85,7 @@ it.each(["local refresh", "Gmail refresh", "duplicate", "quick add"])(
         await result.current.handleQuickAdd({ preventDefault: vi.fn() } as unknown as React.FormEvent);
       } else await result.current.handleRefresh();
     });
-    if (operation === "Gmail refresh") expect(api.syncGoogleCalendar).toHaveBeenCalledWith("acc");
+    if (operation === "Gmail refresh") expect(api.syncAccountCalendar).toHaveBeenCalledWith("acc");
     if (operation === "duplicate") expect(api.duplicateCalendarEvent).toHaveBeenCalledWith("one");
     if (operation === "quick add") expect(api.createCalendarEvent).toHaveBeenCalledWith(
       expect.objectContaining({ account_id: "acc", dtstart: expect.any(String) }));

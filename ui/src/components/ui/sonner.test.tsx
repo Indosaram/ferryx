@@ -145,6 +145,21 @@ describe("sonner Toaster and useToastTheme", () => {
     }
   });
 
+  it("marks success toasts with the drawn success check in the success token", async () => {
+    const { container } = render(<Toaster />);
+    act(() => {
+      toast.success("Saved", { duration: Infinity });
+    });
+    const icon = await waitFor(() => {
+      const el = container.querySelector("[data-sonner-toast][data-type='success'] [data-testid='success-check']");
+      if (!el) throw new Error("success check not rendered");
+      return el;
+    });
+    expect(icon).toHaveAttribute("data-animate", "true");
+    expect(icon).toHaveClass("text-status-success");
+    expect(icon.querySelector("path")).toHaveClass("success-check-draw");
+  });
+
   it("has sonner styles imported in index.css", async () => {
     const fs = await import("node:fs");
     const path = await import("node:path");

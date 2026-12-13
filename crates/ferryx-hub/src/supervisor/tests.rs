@@ -1,5 +1,5 @@
 //! Supervisor storage tests. `schema` covers migration 0020 and the store's dedupe, revision,
-//! rollback and concurrency guarantees.
+//! transaction rollback and concurrency guarantees.
 //! `admission` covers work admission and the initial dispatcher.
 //! `receipts` covers causal worker receipts: accepted, started and settled per transport.
 //! `wakes` covers dependency waits, the state-event cursor and batched goal wakes (0021).
@@ -10,7 +10,7 @@
 //! `request` covers the shared request service behind every adapter (todo 13).
 //! `recovery` crashes the hub at every effect boundary and restarts it (todo 12).
 //! `memory` covers native owner memory: teach, forget, correct, provenance and learning (todo 15).
-//! `cutover` covers reversible legacy adoption and cutover (todo 16).
+//! `cutover` covers the startup conversion from the legacy intake and legacy adoption (B2).
 //! `transcript` covers the app conversation transcript (todo 7).
 //! `auto_retry` covers the automatic retry of configuration launch failures (plan todo 4).
 //! `lifecycle` covers migration 0067: `lanes.status` as the one lifecycle authority, the

@@ -76,12 +76,17 @@ pub struct CommandRun {
     /// `None` when the program ended by a signal.
     pub exit_code: Option<i32>,
     pub stdout: String,
+    pub stderr: String,
 }
 
 /// The paired-host side of a supervisor lane. See the module docs.
 #[async_trait]
 pub trait PairedLaneHost: Send + Sync {
     async fn reach(&self, host_id: &str) -> HostReach;
+
+    /// The paired host `name` names (its host id, machine id or display label), or `None` when
+    /// it names this machine. A name no usable paired host answers to is refused.
+    async fn resolve_host(&self, name: &str) -> Result<Option<String>, HostRefusal>;
 
     /// The host's own readings for a launch in `cwd` (a host path). A reading it cannot give is
     /// `None`, which holds the launch; a host that gives none at all refuses.
@@ -145,6 +150,13 @@ impl PairedLaneHost for Unwired {
         HostReach::Unknown("this hub has no paired-host lane transport".to_owned())
     }
 
+    async fn resolve_host(&self, name: &str) -> Result<Option<String>, HostRefusal> {
+        if name == crate::agent_control::LOCAL_HOST_ID {
+            return Ok(None);
+        }
+        Err(unwired())
+    }
+
     async fn readings(&self, _host_id: &str, _cwd: &str) -> Result<HostReadings, HostRefusal> {
         Err(unwired())
     }
@@ -206,6 +218,44 @@ pub fn install(host: Arc<dyn PairedLaneHost>) {
     *installed()
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(host);
+}
+
+/// Removes the installed transport: the generation that installed it ended, and until the next
+/// one installs its own the hub reaches no paired host ([`Unwired`]).
+pub fn clear() {
+    *installed()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
+/// The installed transport, if any.
+pub fn installed_host() -> Option<Arc<dyn PairedLaneHost>> {
+    installed()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// [`clear`] only while `host` is still the installed transport: the generation that installed
+/// it ended, and a later generation's transport is kept.
+pub fn clear_if(host: &Arc<dyn PairedLaneHost>) {
+    let mut slot = installed()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if slot
+        .as_ref()
+        .is_some_and(|current| std::ptr::addr_eq(Arc::as_ptr(current), Arc::as_ptr(host)))
+    {
+        *slot = None;
+    }
+}
+
+/// Whether a transport is installed now (a test's scoped one aside).
+pub fn is_installed() -> bool {
+    installed()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some()
 }
 
 /// The transport the hub reaches paired hosts through: a test's scoped one, else the installed
@@ -284,6 +334,7 @@ pub(crate) mod fake {
                 CommandRun {
                     exit_code: Some(exit_code),
                     stdout: stdout.to_owned(),
+                    stderr: String::new(),
                 },
             );
         }
@@ -307,6 +358,15 @@ pub(crate) mod fake {
                 Some(reason) => HostReach::Unreachable(reason.clone()),
                 None => HostReach::Reachable,
             }
+        }
+
+        /// `local` names this machine; any other name is the host id itself.
+        async fn resolve_host(&self, name: &str) -> Result<Option<String>, HostRefusal> {
+            if name == crate::agent_control::LOCAL_HOST_ID {
+                return Ok(None);
+            }
+            self.gate(name)?;
+            Ok(Some(name.to_owned()))
         }
 
         async fn readings(&self, host_id: &str, cwd: &str) -> Result<HostReadings, HostRefusal> {
@@ -377,6 +437,7 @@ pub(crate) mod fake {
                 .unwrap_or(CommandRun {
                     exit_code: Some(1),
                     stdout: String::new(),
+                    stderr: String::new(),
                 }))
         }
 

@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { cn } from "../../lib/cn";
 import { useDragDismiss } from "../useDragDismiss";
+import "../remoteMotion.css";
 
 /**
  * Bottom-sheet primitive for the phone remote client. Structure follows the in-repo drawer
@@ -269,7 +270,7 @@ export function MobileSheet({
         data-testid={testId ? `${testId}-backdrop` : undefined}
         onClick={() => onOpenChange(false)}
         className={cn(
-          "absolute inset-0 bg-chat-screen/80 motion-reduce:animate-none",
+          "remote-sheet-scrim absolute inset-0 bg-chat-screen/80 motion-reduce:animate-none",
           isClosing ? "animate-fade-out" : "animate-fade-in",
         )}
       />
@@ -283,7 +284,7 @@ export function MobileSheet({
         onAnimationEnd={handleAnimationEnd}
         {...dragHandlers}
         className={cn(
-          "relative z-10 flex max-h-[80dvh] min-w-0 flex-col overflow-hidden rounded-t-2xl border-t border-chat-border bg-chat-surface focus:outline-none",
+          "remote-sheet-panel relative z-10 flex max-h-[80dvh] min-w-0 flex-col overflow-hidden rounded-t-2xl border-t border-chat-border bg-chat-surface focus:outline-none",
           isClosing ? "animate-sheet-out" : "animate-sheet-in",
         )}
       >

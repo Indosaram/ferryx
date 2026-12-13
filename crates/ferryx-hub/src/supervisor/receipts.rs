@@ -111,13 +111,16 @@ impl Default for SettleWatch {
 /// Terminal agents on this machine or a paired host.
 pub struct PtyWorker {
     control: Arc<dyn AgentControl>,
+    /// The typing fence of the hub generation it delivers for.
+    revocations: Arc<super::delivery::Revocations>,
     watch: SettleWatch,
 }
 
 impl PtyWorker {
-    pub fn new(control: Arc<dyn AgentControl>) -> Self {
+    pub fn new(control: Arc<dyn AgentControl>, revocations: Arc<super::delivery::Revocations>) -> Self {
         Self {
             control,
+            revocations,
             watch: SettleWatch::default(),
         }
     }
@@ -132,7 +135,7 @@ impl PtyWorker {
 impl WorkerTransport for PtyWorker {
     async fn deliver(&self, send: &WorkerSend, settled: SettleNotice) -> Delivery {
         // An owner hold or correction may have landed since the claim was confirmed.
-        if let Err(code) = super::delivery::check_before_typing(&send.request_id) {
+        if let Err(code) = self.revocations.check_before_typing(&send.request_id) {
             return Delivery::Refused { code: code.into() };
         }
         let delivery = self.control.deliver(send).await;
@@ -474,6 +477,7 @@ pub enum PtySettle {
 /// settle and is ignored.
 pub async fn record_pty_settle(
     pool: &SqlitePool,
+    rt: &super::SupervisorRuntime,
     host_id: &str,
     session_id: &str,
     instance: &str,
@@ -514,7 +518,7 @@ pub async fn record_pty_settle(
         run_id,
         provider_session_id: session_id.to_owned(),
     };
-    record_receipt(pool, &request_id, generation, &settled)
+    record_receipt(pool, rt, &request_id, generation, &settled)
         .await
         .map(|dispatch| PtySettle::Settled(Box::new(dispatch)))
 }
@@ -536,13 +540,14 @@ pub async fn record_pty_settle(
 /// arrives as ordinary progress.
 pub async fn record_pty_settle_across_restart(
     pool: &SqlitePool,
+    rt: &super::SupervisorRuntime,
     host_id: &str,
     session_id: &str,
     instance: &str,
     sequence: u64,
 ) -> Result<PtySettle, SupervisorError> {
     let (request_id, run_id) =
-        match record_pty_settle(pool, host_id, session_id, instance, sequence).await? {
+        match record_pty_settle(pool, rt, host_id, session_id, instance, sequence).await? {
             PtySettle::OtherEpoch { request_id, run_id } => (request_id, run_id),
             other => return Ok(other),
         };
@@ -561,7 +566,7 @@ pub async fn record_pty_settle_across_restart(
         run_id,
         provider_session_id: session_id.to_owned(),
     };
-    record_receipt(pool, &request_id, generation, &settled)
+    record_receipt(pool, rt, &request_id, generation, &settled)
         .await
         .map(|dispatch| PtySettle::Settled(Box::new(dispatch)))
 }

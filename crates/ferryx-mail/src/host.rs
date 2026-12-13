@@ -94,6 +94,70 @@ pub enum MailEvent {
         summary: String,
         error: Option<String>,
     },
+    /// Total unread inbox message count changed (after sync, read/unread, delete, move, snooze).
+    #[serde(rename_all = "camelCase")]
+    UnreadChanged { total_unread: u64 },
+    /// A recent unread inbox message carried a one-time verification code (subject or backfilled body).
+    #[serde(rename_all = "camelCase")]
+    OtpDetected {
+        account_id: String,
+        email_id: String,
+        sender: String,
+        subject: String,
+        code: String,
+        expires_at_ms: i64,
+    },
+    /// Background body-backfill progress: `state` is `started`, `progress`, `completed`, or `error`.
+    #[serde(rename_all = "camelCase")]
+    Backfill {
+        account_id: String,
+        state: String,
+        completed: u32,
+        total: u32,
+        error: Option<String>,
+    },
+    /// SMTP send outbox transition: `state` is `queued`, `flushed`, or `failed`.
+    #[serde(rename_all = "camelCase")]
+    Outbox {
+        account_id: String,
+        state: String,
+        count: u32,
+        error: Option<String>,
+    },
+    /// EML/MBOX/migration import progress: `state` is `started`, `progress`, `completed`, or `error`.
+    #[serde(rename_all = "camelCase")]
+    ImportProgress {
+        account_id: String,
+        state: String,
+        processed: u32,
+        total: u32,
+        imported: u32,
+        error: Option<String>,
+    },
+    /// `mail_behavior_prefs` or a `mail.*` app setting changed, so other windows/shell refresh.
+    #[serde(rename_all = "camelCase")]
+    BehaviorPrefsChanged,
+    /// Mail backend lifecycle transition (`ready`, `stopped`, `failed`).
+    #[serde(rename_all = "camelCase")]
+    Lifecycle { state: String, generation: u64 },
+    /// Streaming AI agent output (`chunk`, `complete`, `error`).
+    #[serde(rename_all = "camelCase")]
+    AgentStream {
+        session_id: String,
+        event: String,
+        content: Option<String>,
+        error: Option<String>,
+    },
+    /// A first-time sender arrived in Inbox and is waiting for Gatekeeper screening.
+    #[serde(rename_all = "camelCase")]
+    GatekeeperPending {
+        account_id: String,
+        sender_email: String,
+        sender_name: Option<String>,
+        email_id: String,
+        subject: String,
+        pending_count: u32,
+    },
 }
 
 pub type EventSender = tokio::sync::broadcast::Sender<MailEvent>;
@@ -232,6 +296,13 @@ pub fn open(data_dir: &Path, credential_key: [u8; 32]) -> Result<EventSender> {
         log::error!("mail sync did not start for the stored accounts");
     }
     let _ = OPENED.set(events.clone());
+    send(MailEvent::Lifecycle {
+        state: "ready".into(),
+        generation: 1,
+    });
+    if let Ok(total_unread) = crate::read::total_inbox_unread(&ctx) {
+        send(MailEvent::UnreadChanged { total_unread });
+    }
     Ok(events)
 }
 
@@ -337,6 +408,90 @@ fn map_event(event_type: &str, account_id: String, provider: String, reason: Str
                 event_id: field("eventId").unwrap_or_default(),
                 summary: field("summary").unwrap_or_default(),
                 error: field("error"),
+            }
+        }
+        "unreadChanged" => MailEvent::UnreadChanged {
+            total_unread: provider.parse().unwrap_or_default(),
+        },
+        "otpDetected" => {
+            let detail: serde_json::Value = serde_json::from_str(&reason).unwrap_or_default();
+            let field = |name: &str| detail.get(name).and_then(|value| value.as_str()).map(str::to_owned);
+            MailEvent::OtpDetected {
+                account_id,
+                email_id: field("emailId").unwrap_or_default(),
+                sender: field("sender").unwrap_or_default(),
+                subject: field("subject").unwrap_or_default(),
+                code: provider,
+                expires_at_ms: detail.get("expiresAtMs").and_then(|v| v.as_i64()).unwrap_or_default(),
+            }
+        }
+        "backfill" => {
+            let detail: serde_json::Value = serde_json::from_str(&reason).unwrap_or_default();
+            MailEvent::Backfill {
+                account_id,
+                state: provider,
+                completed: detail.get("completed").and_then(|v| v.as_u64()).unwrap_or_default() as u32,
+                total: detail.get("total").and_then(|v| v.as_u64()).unwrap_or_default() as u32,
+                error: detail.get("error").and_then(|v| v.as_str()).map(str::to_owned),
+            }
+        }
+        "outbox" => {
+            let detail: serde_json::Value = serde_json::from_str(&reason).unwrap_or_default();
+            MailEvent::Outbox {
+                account_id,
+                state: provider,
+                count: detail.get("count").and_then(|v| v.as_u64()).unwrap_or_default() as u32,
+                error: detail.get("error").and_then(|v| v.as_str()).map(str::to_owned),
+            }
+        }
+        "importProgress" => {
+            let detail: serde_json::Value = serde_json::from_str(&reason).unwrap_or_default();
+            MailEvent::ImportProgress {
+                account_id,
+                state: provider,
+                processed: detail.get("processed").and_then(|v| v.as_u64()).unwrap_or_default() as u32,
+                total: detail.get("total").and_then(|v| v.as_u64()).unwrap_or_default() as u32,
+                imported: detail.get("imported").and_then(|v| v.as_u64()).unwrap_or_default() as u32,
+                error: detail.get("error").and_then(|v| v.as_str()).map(str::to_owned),
+            }
+        }
+        "behaviorPrefsChanged" => MailEvent::BehaviorPrefsChanged,
+        "lifecycle" => MailEvent::Lifecycle {
+            state: provider,
+            generation: reason.parse().unwrap_or(1),
+        },
+        "agentStream" => {
+            let detail: serde_json::Value = serde_json::from_str(&reason).unwrap_or_default();
+            MailEvent::AgentStream {
+                session_id: account_id,
+                event: provider,
+                content: detail.get("content").and_then(|v| v.as_str()).map(str::to_owned),
+                error: detail.get("error").and_then(|v| v.as_str()).map(str::to_owned),
+            }
+        }
+        "gatekeeperPending" => {
+            let detail: serde_json::Value = serde_json::from_str(&reason).unwrap_or_default();
+            MailEvent::GatekeeperPending {
+                account_id,
+                sender_email: provider,
+                sender_name: detail
+                    .get("senderName")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
+                email_id: detail
+                    .get("emailId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                subject: detail
+                    .get("subject")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                pending_count: detail
+                    .get("pendingCount")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or_default() as u32,
             }
         }
         other => {
@@ -497,6 +652,46 @@ mod tests {
             })
         );
         assert_eq!(wire("rsvpReply", "drained", r#"{"eventId":"ev1","summary":"","error":null}"#)["error"], serde_json::Value::Null);
+        assert_eq!(
+            wire("unreadChanged", "7", ""),
+            serde_json::json!({"kind": "unreadChanged", "totalUnread": 7})
+        );
+        assert_eq!(
+            wire("otpDetected", "482910", r#"{"emailId":"e1","sender":"auth@acme.test","subject":"Code","expiresAtMs":1700000000000}"#),
+            serde_json::json!({
+                "kind": "otpDetected",
+                "accountId": "a",
+                "emailId": "e1",
+                "sender": "auth@acme.test",
+                "subject": "Code",
+                "code": "482910",
+                "expiresAtMs": 1700000000000i64,
+            })
+        );
+        assert_eq!(
+            wire("backfill", "progress", r#"{"completed":10,"total":25,"error":null}"#),
+            serde_json::json!({"kind": "backfill", "accountId": "a", "state": "progress", "completed": 10, "total": 25, "error": null})
+        );
+        assert_eq!(
+            wire("outbox", "flushed", r#"{"count":2,"error":null}"#),
+            serde_json::json!({"kind": "outbox", "accountId": "a", "state": "flushed", "count": 2, "error": null})
+        );
+        assert_eq!(
+            wire("importProgress", "completed", r#"{"processed":5,"total":5,"imported":4,"error":null}"#),
+            serde_json::json!({"kind": "importProgress", "accountId": "a", "state": "completed", "processed": 5, "total": 5, "imported": 4, "error": null})
+        );
+        assert_eq!(
+            wire("behaviorPrefsChanged", "", ""),
+            serde_json::json!({"kind": "behaviorPrefsChanged"})
+        );
+        assert_eq!(
+            wire("lifecycle", "ready", "2"),
+            serde_json::json!({"kind": "lifecycle", "state": "ready", "generation": 2})
+        );
+        assert_eq!(
+            wire("agentStream", "chunk", r#"{"content":"hello","error":null}"#),
+            serde_json::json!({"kind": "agentStream", "sessionId": "a", "event": "chunk", "content": "hello", "error": null})
+        );
     }
 
     #[cfg(unix)]

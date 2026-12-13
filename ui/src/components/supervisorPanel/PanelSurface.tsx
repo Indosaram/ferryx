@@ -26,7 +26,7 @@ import type { TranscriptSource } from '../../lib/supervisorPanel/useTranscript';
 import { toComposerResult } from './composerResult';
 import { SUPERVISOR_COPY, undoneNotice } from './copy';
 import { FeedbackLine, useSupervisorControls } from './controls';
-import { clockTime } from '../../lib/supervisorPanel/timeFormat';
+import { clockTime, elapsedLabel } from '../../lib/supervisorPanel/timeFormat';
 import { needsYouCount as countNeedsYou } from '../../lib/supervisorPanel/model';
 import type { ActionLogLine, GlyphState, MentionOption } from './types';
 
@@ -72,11 +72,15 @@ const SESSION_GLYPH: Record<SessionGlyph, GlyphState> = {
 /** Local wall-clock time in the owner's locale, never UTC. */
 export const localTimeLabel = clockTime;
 
-function logLine(entry: ActionView): ActionLogLine {
+/** One supervisor action as a timeline line, aged against `nowMs`. Shared by every surface. */
+export function logLine(entry: ActionView, nowMs: number): ActionLogLine {
+  const age = nowMs - entry.createdAtMs;
   return {
     id: entry.id,
+    kind: entry.kind,
     summary: entry.summary,
     timeLabel: localTimeLabel(entry.createdAtMs),
+    ageLabel: age < 60_000 ? 'just now' : `${elapsedLabel(age)} ago`,
     basis: entry.basis,
     unverified: entry.unverified,
     undoable: entry.undoable,
@@ -240,7 +244,7 @@ export function PanelSurface({ snapshot, actions, touch, nowMs, health, goals, c
       {view.log.total > 0 ? (
         <ActionLog
           touch={touch}
-          entries={view.log.all.map(logLine)}
+          entries={view.log.all.map((entry) => logLine(entry, nowMs))}
           onUndo={(id) => {
             const entry = view.log.all.find((line) => line.id === id);
             void report(actions.undo(id), entry ? undoneNotice(entry.summary) : undefined);

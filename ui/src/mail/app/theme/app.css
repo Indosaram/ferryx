@@ -300,6 +300,16 @@
   font-size: var(--mail-base-font-size, 14px);
 }
 
+/* Scoped mail density overrides — never touch documentElement/global app density. */
+.mail-root[data-mail-density="compact"] {
+  --mail-row-py: 0.375rem;
+}
+
+.mail-root[data-mail-density="compact"] .mail-row {
+  padding-top: 0.375rem;
+  padding-bottom: 0.375rem;
+}
+
 /* Context menu */
 .mail-root .context-menu-item,
 .mail-portal .context-menu-item {

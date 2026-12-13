@@ -127,3 +127,40 @@ fn otp_ffi_matching_callback_is_array() {
         {"field": "code", "name": "one-time-code", "value": "123456"}
     ]));
 }
+
+#[test]
+fn maybe_emit_otp_dedupes_and_honors_excluded_accounts() {
+    assert!(record_emitted_otp("dedup-email-1", "654321"));
+    assert!(
+        !record_emitted_otp("dedup-email-1", "654321"),
+        "identical (email_id, code) must be suppressed on second emit"
+    );
+    assert!(
+        record_emitted_otp("dedup-email-1", "999888"),
+        "a different code on the same email is still allowed"
+    );
+
+    let pool = crate::test_support::pool_with_seeded_data();
+    pool.get()
+        .unwrap()
+        .execute(
+            "UPDATE emails SET subject = 'Your login code is 777888', date = ?1, is_read = 0 WHERE id = 'em1'",
+            [Utc::now().to_rfc3339()],
+        )
+        .unwrap();
+    pool.get()
+        .unwrap()
+        .execute(
+            "INSERT INTO app_settings (key, value) VALUES (?1, '[\"acc1\"]')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [crate::read::AI_EXCLUDED_KEY],
+        )
+        .unwrap();
+    let ctx = crate::test_support::ctx_arc(pool);
+    // Excluded account must not record/emit an OTP.
+    maybe_emit_otp_for_email(&ctx, "acc1", "em1");
+    assert!(
+        record_emitted_otp("em1", "777888"),
+        "excluded account must not have recorded the OTP"
+    );
+}

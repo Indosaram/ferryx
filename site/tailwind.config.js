@@ -125,10 +125,22 @@ export default {
           "0%, 100%": { transform: "translateY(0)" },
           "50%": { transform: "translateY(-4px)" },
         },
+        // transitions.dev menu-dropdown. Animates the individual `scale` property rather than
+        // `transform`, so it composes with the panel's -translate-x-1/2 centring on narrow screens.
+        "menu-in": {
+          from: { opacity: "0", scale: "0.97" },
+          to: { opacity: "1", scale: "1" },
+        },
+        "menu-out": {
+          from: { opacity: "1", scale: "1" },
+          to: { opacity: "0", scale: "0.97" },
+        },
       },
       animation: {
         "pulse-subtle": "pulse-subtle 4s ease-in-out infinite",
         float: "float 6s ease-in-out infinite",
+        "menu-in": "menu-in 250ms cubic-bezier(0.22, 1, 0.36, 1)",
+        "menu-out": "menu-out 150ms cubic-bezier(0.22, 1, 0.36, 1) forwards",
       },
     },
   },

@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from "react";
 import {
-  CircleCheckIcon,
   InfoIcon,
   ListXIcon,
   Loader2Icon,
@@ -15,6 +14,32 @@ import {
   type AppearanceTheme,
   loadAppearanceSettings,
 } from "../../lib/appearanceSettings";
+import { cn } from "../../lib/cn";
+import "./sonner.css";
+
+/**
+ * Lucide's circle-check with a drawable tick. With `animate` the tick draws once on mount
+ * (`success-check-draw` in sonner.css); under reduced motion it renders fully drawn.
+ */
+export function SuccessCheck({ animate = false, className }: { animate?: boolean; className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      data-testid="success-check"
+      data-animate={animate ? "true" : undefined}
+      className={cn("shrink-0", className)}
+    >
+      <circle cx="12" cy="12" r="10" />
+      <path d="m9 12 2 2 4-4" pathLength={1} className={animate ? "success-check-draw" : undefined} />
+    </svg>
+  );
+}
 
 function mapToastTheme(theme: AppearanceTheme | string | undefined): ToasterProps["theme"] {
   if (theme === "light") return "light";
@@ -86,7 +111,7 @@ const Toaster = ({ ...props }: ToasterProps) => {
   const hasToasts = toasts.length > 0;
 
   return (
-    <div data-native-terminal-yield="off" className="selectable">
+    <div data-native-terminal-yield="off" className="selectable ferryx-toaster">
       <Sonner
         theme={theme}
         position={phone ? "top-center" : "bottom-right"}
@@ -103,7 +128,7 @@ const Toaster = ({ ...props }: ToasterProps) => {
         toastOptions={{ className: "font-sans text-sm", ...props.toastOptions }}
         className="toaster group"
         icons={{
-          success: <CircleCheckIcon className="size-4" />,
+          success: <SuccessCheck animate className="size-4 text-status-success" />,
           info: <InfoIcon className="size-4" />,
           warning: <TriangleAlertIcon className="size-4" />,
           error: <OctagonXIcon className="size-4" />,

@@ -58,6 +58,13 @@ fn map_email_summary(row: &rusqlite::Row) -> rusqlite::Result<EmailSummary> {
         is_starred: row.get("is_starred")?,
         is_draft: row.get("is_draft")?,
         has_attachments: row.get("has_attachments")?,
+        smart_category: row.get("smart_category").ok().flatten(),
+        is_pinned: row
+            .get::<_, i64>("is_pinned")
+            .map(|value| value != 0)
+            .unwrap_or(false),
+        snoozed_until: row.get("snoozed_until").ok().flatten(),
+        reminder_at: row.get("reminder_at").ok().flatten(),
     })
 }
 
@@ -141,7 +148,8 @@ pub extern "C" fn MahoMailListSnoozedEmails(
                 if let Some(ref aid) = account_id {
                     let mut s = conn.prepare(
                         "SELECT id, account_id, folder_id, uid, message_id, subject, from_address, from_name,
-                                date, snippet, is_read, is_starred, is_draft, has_attachments
+                                date, snippet, is_read, is_starred, is_draft, has_attachments,
+                                smart_category, is_pinned, snoozed_until, reminder_at
                          FROM emails
                          WHERE snoozed_until IS NOT NULL AND account_id = ?1
                          ORDER BY snoozed_until ASC",
@@ -153,7 +161,8 @@ pub extern "C" fn MahoMailListSnoozedEmails(
                 } else {
                     let mut s = conn.prepare(
                         "SELECT id, account_id, folder_id, uid, message_id, subject, from_address, from_name,
-                                date, snippet, is_read, is_starred, is_draft, has_attachments
+                                date, snippet, is_read, is_starred, is_draft, has_attachments,
+                                smart_category, is_pinned, snoozed_until, reminder_at
                          FROM emails
                          WHERE snoozed_until IS NOT NULL
                          ORDER BY snoozed_until ASC",
@@ -248,7 +257,8 @@ pub extern "C" fn MahoMailListReminders(
                 if let Some(ref aid) = account_id {
                     let mut s = conn.prepare(
                         "SELECT id, account_id, folder_id, uid, message_id, subject, from_address, from_name,
-                                date, snippet, is_read, is_starred, is_draft, has_attachments
+                                date, snippet, is_read, is_starred, is_draft, has_attachments,
+                                smart_category, is_pinned, snoozed_until, reminder_at
                          FROM emails
                          WHERE reminder_at IS NOT NULL AND account_id = ?1
                          ORDER BY reminder_at ASC",
@@ -260,7 +270,8 @@ pub extern "C" fn MahoMailListReminders(
                 } else {
                     let mut s = conn.prepare(
                         "SELECT id, account_id, folder_id, uid, message_id, subject, from_address, from_name,
-                                date, snippet, is_read, is_starred, is_draft, has_attachments
+                                date, snippet, is_read, is_starred, is_draft, has_attachments,
+                                smart_category, is_pinned, snoozed_until, reminder_at
                          FROM emails
                          WHERE reminder_at IS NOT NULL
                          ORDER BY reminder_at ASC",
@@ -618,7 +629,8 @@ pub extern "C" fn MahoMailListPinnedEmails(
                 if let Some(ref aid) = account_id {
                     let mut s = conn.prepare(
                         "SELECT id, account_id, folder_id, uid, message_id, subject, from_address, from_name,
-                                date, snippet, is_read, is_starred, is_draft, has_attachments
+                                date, snippet, is_read, is_starred, is_draft, has_attachments,
+                                smart_category, is_pinned, snoozed_until, reminder_at
                          FROM emails
                          WHERE is_pinned = 1 AND account_id = ?1
                          ORDER BY date DESC",
@@ -630,7 +642,8 @@ pub extern "C" fn MahoMailListPinnedEmails(
                 } else {
                     let mut s = conn.prepare(
                         "SELECT id, account_id, folder_id, uid, message_id, subject, from_address, from_name,
-                                date, snippet, is_read, is_starred, is_draft, has_attachments
+                                date, snippet, is_read, is_starred, is_draft, has_attachments,
+                                smart_category, is_pinned, snoozed_until, reminder_at
                          FROM emails
                          WHERE is_pinned = 1
                          ORDER by date DESC",
@@ -2270,7 +2283,7 @@ async fn try_ai_classify_impl(
     Ok(results)
 }
 
-fn heuristic_classify(from_address: &str, subject: &str) -> &'static str {
+pub(crate) fn heuristic_classify(from_address: &str, subject: &str) -> &'static str {
     let from_lower = from_address.to_lowercase();
     let subj_lower = subject.to_lowercase();
 
@@ -2346,7 +2359,8 @@ pub extern "C" fn MahoMailListBySmartCategory(
                     .map_err(|e| MailFfiError::Pool(e.to_string()))?;
 
                 let mut sql = "SELECT id, account_id, folder_id, uid, message_id, subject, from_address, from_name,
-                                      date, snippet, is_read, is_starred, is_draft, has_attachments
+                                      date, snippet, is_read, is_starred, is_draft, has_attachments,
+                                      smart_category, is_pinned, snoozed_until, reminder_at
                                FROM emails
                                WHERE smart_category = ?1".to_string();
 

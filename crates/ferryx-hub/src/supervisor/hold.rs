@@ -32,6 +32,7 @@ pub async fn thread_has_active_lane(
 /// Owner command over every working lane rooted in one Slack thread.
 pub async fn slack_thread_command(
     pool: &SqlitePool,
+    rt: &super::SupervisorRuntime,
     channel: &str,
     thread_ts: &str,
     owner: &str,
@@ -43,7 +44,7 @@ pub async fn slack_thread_command(
     ).bind(&thread).fetch_all(&mut *tx).await.map_err(|error| RequestFailure::new("STORAGE", error.to_string()))?;
     let mut changed = Vec::new();
     for (key, _status, lead) in lanes {
-        if crate::lanes::pause::pause_in(&mut tx, &key, owner).await.map_err(|error| RequestFailure::new(HOLD_UNCONFIRMED, format!("not held: {error}")))? {
+        if crate::lanes::pause::pause_in(&mut tx, rt, &key, owner).await.map_err(|error| RequestFailure::new(HOLD_UNCONFIRMED, format!("not held: {error}")))? {
             changed.push(format!("{key}:{lead}"));
         }
     }
@@ -55,13 +56,13 @@ pub async fn slack_thread_command(
 /// same transaction ([`crate::lanes::pause::pause_in`]); a failed read-back is `HOLD_UNCONFIRMED`
 /// and changes nothing. `Ok(false)` when the lane was already held. Only an explicit continue
 /// releases it.
-pub async fn hold_lane(pool: &SqlitePool, lane: &str, by: &str) -> Result<bool, RequestFailure> {
+pub async fn hold_lane(pool: &SqlitePool, rt: &super::SupervisorRuntime, lane: &str, by: &str) -> Result<bool, RequestFailure> {
     let mut tx = pool.begin_write().await?;
-    let changed = crate::lanes::pause::pause_in(&mut tx, lane, by)
+    let changed = crate::lanes::pause::pause_in(&mut tx, rt, lane, by)
         .await
         .map_err(|error| RequestFailure::new(HOLD_UNCONFIRMED, format!("not held: {error}")))?;
     tx.commit().await?;
-    super::wakes::poke();
+    rt.poke_wakes();
     Ok(changed)
 }
 
@@ -82,11 +83,11 @@ pub async fn confirm(
         }
     }
     let mut tx = pool.begin_write().await?;
-    if let Err(error) = crate::lanes::pause::pause_in(&mut tx, &goal.lane_key, context.adapter.as_str()).await {
+    if let Err(error) = crate::lanes::pause::pause_in(&mut tx, &context.runtime, &goal.lane_key, context.adapter.as_str()).await {
         return Err(RequestFailure::new(HOLD_UNCONFIRMED, format!("not held: {error}")));
     }
     super::transition_goal_in(
-        &mut tx, &goal.goal_id, goal.revision, goal.run_state, RunState::Paused,
+        &mut tx, &context.runtime, &goal.goal_id, goal.revision, goal.run_state, RunState::Paused,
         Some(super::request::OWNER_PAUSED),
     ).await?;
     sqlx::query("UPDATE supervisor_goals SET held_from = ?, held_detail = ? WHERE goal_id = ?")
@@ -105,7 +106,7 @@ pub async fn confirm(
             }
         }
     }
-    super::wakes::poke();
+    context.runtime.poke_wakes();
     Ok(())
 }
 

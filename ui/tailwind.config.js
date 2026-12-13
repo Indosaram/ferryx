@@ -130,6 +130,12 @@ export default {
         md: "calc(var(--radius) - 2px)",
         sm: "calc(var(--radius) - 4px)",
       },
+      transitionDuration: {
+        // Also become `animate-in`/`animate-out` durations through tailwindcss-animate.
+        quick: "var(--motion-duration-quick)",
+        fast: "var(--motion-duration-fast)",
+        base: "var(--motion-duration-base)",
+      },
       transitionTimingFunction: {
         "out-quart": "var(--ease-out-quart)",
         "out-expo": "var(--ease-out-expo)",
@@ -163,11 +169,11 @@ export default {
       },
       animation: {
         enter: "enter 140ms ease-out",
-        "sheet-in": "sheet-in 220ms cubic-bezier(.2,.8,.2,1)",
-        "sheet-out": "sheet-out 200ms cubic-bezier(.2,.8,.2,1)",
-        "drawer-in": "drawer-in 260ms cubic-bezier(.2,.8,.2,1)",
-        "fade-in": "fade-in 200ms ease-out",
-        "fade-out": "fade-out 200ms ease-out",
+        "sheet-in": "sheet-in 220ms var(--motion-ease-sheet)",
+        "sheet-out": "sheet-out var(--motion-duration-fast) var(--motion-ease-sheet)",
+        "drawer-in": "drawer-in 260ms var(--motion-ease-sheet)",
+        "fade-in": "fade-in var(--motion-duration-fast) var(--motion-ease-out)",
+        "fade-out": "fade-out var(--motion-duration-fast) var(--motion-ease-out)",
       },
     },
   },

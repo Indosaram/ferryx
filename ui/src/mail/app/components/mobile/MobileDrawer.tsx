@@ -90,8 +90,8 @@ export function MobileDrawer({ isOpen, onClose, children }: MobileDrawerProps) {
   return (
     <div
       className={cn(
-        // Inside the mail pane, so the drawer opens at the pane's edge rather than the window's.
-        "absolute inset-0 z-50 md:hidden",
+        // Inside the mail pane, so the drawer opens at the pane's edge even in narrow split panes on wide windows.
+        "absolute inset-0 z-50",
         isOpen ? "pointer-events-auto" : "pointer-events-none",
       )}
       aria-hidden={!isOpen}

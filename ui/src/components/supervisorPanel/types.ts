@@ -2,6 +2,7 @@
 // ui/src/lib/supervisorPanel/contract.ts but carry only display-ready strings, so the
 // components stay independent of the reducer (todo 10) that produces them.
 import type { PanelActionResult } from '../../lib/supervisorPanel/actions';
+import type { ActionKind } from '../../lib/supervisorPanel/contract';
 import type { VoiceConversationProps } from '../supervisor/VoiceConversationButton';
 import type { ActionFeedback } from './controls';
 
@@ -76,8 +77,13 @@ export interface SessionGoalProps {
 
 export interface ActionLogLine {
   id: number;
+  /** What the supervisor did; picks the timeline icon. */
+  kind: ActionKind;
   summary: string;
+  /** Wall-clock time, for example "14:04". */
   timeLabel: string;
+  /** How long ago, for example "5 min ago". */
+  ageLabel: string;
   /** Why the supervisor acted, in words. */
   basis: string;
   /** Claim without evidence refs (D9). */

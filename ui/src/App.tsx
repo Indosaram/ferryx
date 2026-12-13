@@ -21,6 +21,7 @@ import { SupervisorPanelHost } from "./components/supervisorPanel/SupervisorPane
 import { ShortcutHints } from "./components/ShortcutHints";
 import { TerminalSplitView, type RenderChatPane } from "./components/TerminalSplitView";
 import { LocalChatPane } from "./components/LocalChatPane";
+import { MailPane } from "./components/MailPane";
 import { RestartPaneDialog } from "./components/RestartPaneDialog";
 import { agentDisplayNameForType } from "./lib/agentTitle";
 import { TERMINAL_COPY_MODE_EVENT, type TerminalCopyModeEventDetail } from "./components/TerminalCopyMode";
@@ -98,6 +99,7 @@ import { listenForNativeQaTabActivation } from "./lib/nativeQaReceipts";
 import { PRIMARY_WINDOW_LABEL, currentWindowLabel, isPrimaryWindow, windowScopedStorageKey } from "./lib/windowIdentity";
 import {
   forwardNotificationTarget,
+  raiseThisWindow,
   routeNotificationTarget,
   subscribeForwardedNotificationTargets,
 } from "./lib/notificationForwarding";
@@ -313,6 +315,9 @@ import { layoutSyncHostTransport, useLayoutSync, usePairedLayoutAdapter } from "
 import { publishPersistedLayouts } from "./state/layoutSync";
 import { listPairedProjectWorktrees } from "./state/pairedProjectWorktrees";
 import { useMailUnreadCount } from "./mail/unreadStore";
+import { useMailShellMonitor } from "./mail/useMailShellMonitor";
+import { requestOpenMailEmail, type MailOpenTarget } from "./mail/shellTransport";
+import { MailOtpBanner } from "./components/MailOtpBanner";
 import { getCloseBatchTabIds, getTabById, getTabLayoutById, getTabSessionIds, hasNavigableSession, selectNotificationWorkspaceLabel, selectSessionActivity, selectWorktreeActivitySummaries, setLocalRecoveryPersistence, wakeLocalSessionRecovery, useWorkspaceStore, useWorkspaceActivity, LANE_LIFECYCLE_UNDO_MS, pendingLaneLifecycleState, type LaneLifecycleAction, type PendingLaneLifecycle, type WorkspaceActivitySource, type WorkspaceActivityViews, type WorkspaceState } from "./state/workspaceStore";
 import { useExternalSelector } from "./state/workspaceStateStore";
 import { activityStateOfGroup, groupOf, type AttentionBySessionId } from "./lib/attentionGroup";
@@ -1784,7 +1789,6 @@ function WorkspaceApp({
     createBrowserTab,
     openFilePreviewTab,
     openChangesTab,
-    openMailTab,
     adoptBrowserSession,
     adoptBackendSession,
     releaseTabsForMove,
@@ -3551,6 +3555,12 @@ function WorkspaceApp({
   // Read by the long-lived native shortcut subscription, which must not resubscribe per mode.
   const activityModeRef = useRef(activityMode);
   activityModeRef.current = activityMode;
+  // Mount Mail mode on first visit (or immediately when restored into it), then keep it mounted
+  // hidden across mode switches so drafts, scroll position, and unread badges survive.
+  const [mailModeMounted, setMailModeMounted] = useState(() => activityMode === "mail");
+  useEffect(() => {
+    if (activityMode === "mail") setMailModeMounted(true);
+  }, [activityMode]);
   // Each mode's drawer remembers its own width. The Browser and Remote Desktop drawers own their
   // resize handles; these read the same keys so their width survives that work.
 
@@ -3572,16 +3582,21 @@ function WorkspaceApp({
       persistSidebarOpen(true);
     }
   }, [isSidebarOpen]);
-  // Mail is a tab on the workspace surface, not an Activity Mode of its own. From Browser or
-  // Remote Desktop mode that surface is hidden, so the rail button must bring it back first or the
-  // tab it activates is painted somewhere the user cannot see.
+  // Mail is its own Activity Mode (peer to Browser and Remote Desktop), so opening it from the
+  // command palette switches directly to Mail mode instead of adding a Worktrees tab.
   const handleOpenMail = useCallback(() => {
-    if (activityMode !== "worktrees") {
-      setActivityMode("worktrees");
-      saveActivityMode("worktrees");
-    }
-    openMailTab();
-  }, [activityMode, openMailTab]);
+    selectActivityMode("mail");
+  }, [selectActivityMode]);
+  const handleOpenMailTarget = useCallback((target: MailOpenTarget) => {
+    selectActivityMode("mail");
+    requestOpenMailEmail(target);
+    raiseThisWindow();
+  }, [selectActivityMode]);
+  const mailShell = useMailShellMonitor({
+    enabled: isNativeRuntime,
+    isPrimary,
+    onOpenEmail: handleOpenMailTarget,
+  });
   const [revealGroupRequest, setRevealGroupRequest] = useState<{ groupId: string; id: number } | null>(null);
   const revealGroupRequestIdRef = useRef(0);
   const [deleteTarget, setDeleteTarget] = useState<Worktree | null>(null);
@@ -4070,7 +4085,12 @@ function WorkspaceApp({
 
   const handleNotificationTarget = useCallback(
     (target: NotificationTarget) => {
-      if (!target || !target.workspaceId || !target.sessionId) return;
+      if (!target) return;
+      if (target.mail?.emailId) {
+        handleOpenMailTarget(target.mail);
+        return;
+      }
+      if (!target.workspaceId || !target.sessionId) return;
       const project = projectsRef.current.find((candidate) => candidate.workspaceId === target.workspaceId);
       // An unregistered/removed project is stale: never navigate or fall back to another pane.
       if (!project) return;
@@ -4096,7 +4116,7 @@ function WorkspaceApp({
       handleSelectProject(project);
       setPendingNotificationTarget(target);
     },
-    [dispatchWorkspaceAction, handleSelectProject],
+    [dispatchWorkspaceAction, handleOpenMailTarget, handleSelectProject],
   );
 
   // A Supervisor panel row names a session by `<hostId>:<backendSessionId>`; focus the pane that
@@ -4270,13 +4290,14 @@ function WorkspaceApp({
   // This window's store holds the clicked session: same checks as handleNotificationTarget, so a
   // click is only ever navigated by the window that can actually focus it.
   const ownsNotificationTarget = useCallback((target: NotificationTarget) => {
+    if (target?.mail?.emailId) return isPrimary;
     if (!target?.workspaceId || !target.sessionId) return false;
     if (!projectsRef.current.some((candidate) => candidate.workspaceId === target.workspaceId)) return false;
     const live = target.workspaceId === activeProjectRef.current.workspaceId
       ? stateRef.current
       : getHmrWorkspaceState(target.workspaceId) ?? getWorkspaceSnapshot(target.workspaceId);
     return Boolean(live && hasNavigableSession(live, target.sessionId));
-  }, []);
+  }, [isPrimary]);
   // The activation queue is app-global and draining consumes it, so only the primary window
   // drains (exactly once). It navigates the clicks it owns and forwards the rest to the other
   // windows, where the owner navigates and raises itself; a secondary window never drains.
@@ -4312,6 +4333,8 @@ function WorkspaceApp({
   }, []);
 
   const handleAddTerminalTab = useCallback((shell?: string) => {
+    // Mail mode hides the worktree layout, so a terminal-tab shortcut must not mutate it invisibly.
+    if (activityModeRef.current === "mail") return;
     // Every refusal below used to return silently, so a click on "New Terminal" could do nothing
     // with no trace. Say why, and record it so a release log shows which guard fired.
     if (activeRemoteHostRef.current) {
@@ -4754,7 +4777,7 @@ function WorkspaceApp({
   );
 
   const handleCloseActiveSurface = useCallback(() => {
-    if (activeRemoteHostRef.current) return;
+    if (activeRemoteHostRef.current || activityModeRef.current === "mail") return;
     const currentState = stateRef.current;
     const activeTabId = currentState.layout.activeTabId;
     if (!activeTabId) return;
@@ -4821,7 +4844,7 @@ function WorkspaceApp({
 
   const handleCycleTab = useCallback(
     (offset: number) => {
-      if (activeRemoteHostRef.current) return;
+      if (activeRemoteHostRef.current || activityModeRef.current === "mail") return;
       const currentState = stateRef.current;
       const focusedGroup = currentState.layout.focusedGroupId
         ? currentState.layout.tabGroups?.[currentState.layout.focusedGroupId]
@@ -4840,6 +4863,7 @@ function WorkspaceApp({
 
   const handleSplitActive = useCallback(
     (direction: PaneDirection) => {
+      if (activityModeRef.current === "mail") return;
       if (activeRemoteHostRef.current) {
         switchDebug("split.active.refused.remote-host", { reason: `direction=${direction}` });
         return;
@@ -4977,8 +5001,8 @@ function WorkspaceApp({
         target: describeLadderRow(target),
       });
       if (!target) return;
-      // The worktree opens in Worktrees mode; selected from Browser mode it would stay hidden.
-      if (activityModeRef.current === "browser") selectActivityMode("worktrees");
+      // The worktree opens in Worktrees mode; selected from another Activity Mode it would stay hidden.
+      if (activityModeRef.current !== "worktrees") selectActivityMode("worktrees");
       handleSelectWorktree(target);
     },
     [handleSelectWorktree, selectActivityMode],
@@ -5007,7 +5031,7 @@ function WorkspaceApp({
 
   const handleSelectTerminalTabByIndex = useCallback(
     (index: number) => {
-      if (activeRemoteHostRef.current) return;
+      if (activeRemoteHostRef.current || activityModeRef.current === "mail") return;
       const currentState = stateRef.current;
       const focusedGroup = currentState.layout.focusedGroupId
         ? currentState.layout.tabGroups?.[currentState.layout.focusedGroupId]
@@ -6334,8 +6358,8 @@ function WorkspaceApp({
       );
       if (resolved.target === "split") {
         // Only a worktree layout shows this browser (Browser mode has no row for it), and that
-        // layout is hidden behind Browser mode; selected from there it would stay hidden.
-        if (activityModeRef.current === "browser") selectActivityMode("worktrees");
+        // layout is hidden outside Worktrees mode; selected from there it would stay hidden.
+        if (activityModeRef.current !== "worktrees") selectActivityMode("worktrees");
         handleSelectTerminalTab(resolved.tabId);
         if (resolved.leafId) handleContinuityFocusPane(resolved.tabId, resolved.leafId);
         return;
@@ -6874,6 +6898,7 @@ function WorkspaceApp({
         "activity.mode2": () => selectActivityMode("worktrees"),
         "activity.mode3": () => selectActivityMode("browser"),
         "activity.mode4": () => selectActivityMode("remoteDesktop"),
+        "activity.mode5": () => selectActivityMode("mail"),
       };
     },
     [
@@ -7198,7 +7223,6 @@ function WorkspaceApp({
             sidebarOpen={isSidebarOpen}
             onToggleSidebar={toggleSidebar}
             onOpenResources={() => setIsResourcesOpen(true)}
-            onOpenMail={handleOpenMail}
             mailBadge={mailUnreadCount > 0 ? mailUnreadCount : null}
             onOpenSettings={handleOpenSettings}
             isMac={isMacPlatform}
@@ -7491,6 +7515,25 @@ function WorkspaceApp({
         onSelectHost={setRemoteDesktopHostId}
         onOpenBesideTerminal={handleOpenRemoteDesktopBeside}
       />
+      {/* Mounted once Mail mode is visited and kept alive while hidden so drafts, scroll position,
+          and unread counts survive switches to other Activity Modes. */}
+      {mailModeMounted || activityMode === "mail" ? (
+        <section
+          data-testid="activity-canvas-mail"
+          data-active={activityMode === "mail" ? "true" : "false"}
+          aria-label="Mail"
+          hidden={activityMode !== "mail"}
+          className={cn(
+            "h-full min-w-0 flex-1 overflow-hidden bg-background",
+            activityMode === "mail" ? "flex" : "hidden",
+          )}
+        >
+          <MailPane
+            visible={activityMode === "mail"}
+            trafficLightClearancePx={isMacPlatform ? MAC_TRAFFIC_LIGHT_OVERHANG : 0}
+          />
+        </section>
+      ) : null}
 
       {isCommandPaletteOpen && !activeRemoteHost ? (
         <CommandPalette
@@ -7532,6 +7575,11 @@ function WorkspaceApp({
         </Suspense>
       ) : null}
       <RemoteDesktopConsentDialog />
+      <MailOtpBanner
+        otp={mailShell.activeOtp}
+        onDismiss={mailShell.dismissOtp}
+        onOpenEmail={mailShell.openOtpEmail}
+      />
       {!activeRemoteHost && onboardingSteps && onboardingSteps.length > 0 ? (
         <Suspense fallback={null}>
           <WelcomeWizard

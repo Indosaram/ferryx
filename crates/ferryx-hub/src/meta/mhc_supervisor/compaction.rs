@@ -57,7 +57,7 @@ impl Inner {
     pub(super) async fn meter_import(&self, call: crate::usage::ModelCall) -> Result<(), SupervisorFault> {
         let pool = self.usage.read().unwrap_or_else(PoisonError::into_inner).clone();
         match pool {
-            Some(pool) => crate::usage::record_call(&pool, &call).await.map_err(|error| {
+            Some((pool, runtime)) => crate::usage::record_call(&pool, runtime.roles(), &call).await.map_err(|error| {
                 tracing::warn!(%error, "memory import usage was not persisted; admission stops");
                 SupervisorFault::budget("memory import usage was not persisted")
             }),

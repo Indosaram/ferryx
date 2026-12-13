@@ -2619,7 +2619,7 @@ const memoryUsageDeps = Object.freeze({
 });
 const loadMemoryUsage = async () => import('./memory-usage.mjs');
 
-// The legacy scenario (task 16, legacy.mjs) reuses these helpers.
+// The legacy scenario (hardening plan B2, legacy.mjs) reuses these helpers.
 const legacyDeps = Object.freeze({
   supervisedHub,
   hubControl,
@@ -2987,13 +2987,13 @@ export const SCENARIOS = Object.freeze({
   }),
   legacy: Object.freeze({
     implemented: true,
-    task: '16',
-    summary: 'Upgrade from an omo snapshot with historical closed/failed/blocked lanes, a legacy Slack session and cron jobs: nothing runs and new work is unavailable; cutover without an mhc capability is refused while the old conversation stays readable; cutover adopts one safe lane once (retry is duplicate); a rollback stops new scheduling and keeps receipts and panes; a second cutover recovers; cron jobs never change',
+    task: 'B2',
+    summary: 'Upgrade from an omo snapshot with historical closed/failed/blocked lanes, a stale-pane blocked lane, a legacy Slack session and cron jobs: the hub generation converts the legacy intake once at startup (legacy stop before unified open) without reviving a lane, admitting or starting anything, even with the engine missing a capability, and the old conversation stays readable; a restart converts nothing twice; one explicit adoption starts the safe lane once (retry is duplicate) and the stale-pane lane is detached and adopted; historical lanes and cron jobs never change',
     deadlineMs: 15 * 60_000,
     requiredAssertions: LEGACY_REQUIRED_ASSERTIONS,
     notCovered: [
       { clause: 'session-adoption-untrusted-context', reason: 'the fixture worker does not show what it was told beyond the owner request line, so the fenced history is asserted on the stored dispatch instruction in the hub test', coveredBy: 'crates/ferryx-hub/src/supervisor/tests/cutover.rs adopting_a_legacy_lane_or_session_happens_once_and_a_retry_is_a_duplicate' },
-      { clause: 'legacy-goal-loop-after-cutover', reason: 'a legacy goal turn needs a live legacy pane and a judge answer; the runner has no product surface that starts a legacy lane', coveredBy: 'crates/ferryx-hub/src/supervisor/tests/cutover.rs a_cutover_stops_the_legacy_intake_before_the_unified_intake_opens' },
+      { clause: 'legacy-turn-in-flight-at-startup', reason: 'a legacy goal turn in flight needs a live legacy pane, and no product surface starts one any more', coveredBy: 'crates/ferryx-hub/src/supervisor/tests/cutover.rs a_running_legacy_turn_is_awaited_and_no_new_legacy_turn_starts, a_committed_but_unsent_legacy_turn_is_marked_uncertain_and_never_sent' },
     ],
     run: (ctx) => loadLegacy().then((module) => module.runLegacy(ctx, legacyDeps)),
   }),

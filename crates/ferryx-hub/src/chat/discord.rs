@@ -440,7 +440,7 @@ pub async fn apply_dispatch(
                     return Ok(parsed);
                 }
             }
-            // The owner's message is the supervisor's once the unified intake is open: his DM,
+            // The owner's message is the supervisor's: his DM,
             // a bound channel or thread, a mention of the bot, or (with an answer and an
             // obligation) a message a profile addresses to a lane pane. Everything else, and
             // every other author, keeps the routing below.

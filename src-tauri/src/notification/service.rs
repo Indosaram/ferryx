@@ -57,7 +57,7 @@ const FENCE_CAPACITY: usize = 1024;
 type TargetKey = (String, String);
 
 fn target_key(target: &NotificationTarget) -> TargetKey {
-    (target.workspace_id.clone(), target.session_id.clone())
+    target.fence_key()
 }
 
 /// Highest sequence this fence has settled for one pane target.
@@ -816,6 +816,7 @@ mod tests {
             target: Some(NotificationTarget {
                 workspace_id: workspace_id.into(),
                 session_id: session_id.into(),
+                mail: None,
             }),
             ..Default::default()
         }
@@ -825,6 +826,7 @@ mod tests {
         NotificationTarget {
             workspace_id: workspace_id.into(),
             session_id: session_id.into(),
+            mail: None,
         }
     }
 

@@ -7,6 +7,7 @@
 //! row without saying anything twice. An occurrence handled [`super::LATE_SKIP`] or more after
 //! it was due is not run: the owner gets a note that it was skipped instead.
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, NaiveDateTime, TimeDelta, TimeZone, Utc};
@@ -35,14 +36,18 @@ pub const AWAY_JOB: &str = "brief-away";
 
 /// Runs the timer with the wall clock until the task is aborted. `home_session` is the owner's
 /// home conversation (the brief's home target).
-pub async fn serve(pool: SqlitePool, home_session: Option<String>) {
+pub async fn serve(
+    pool: SqlitePool,
+    runtime: Arc<crate::supervisor::SupervisorRuntime>,
+    home_session: Option<String>,
+) {
     loop {
         let now = Utc::now();
         let settings = super::settings(&pool).await;
         let tz = super::owner_timezone();
         if settings.enabled {
             let deps = super::installed();
-            if let Err(error) = tick(&pool, home_session.as_deref(), &settings, &deps, now, tz).await {
+            if let Err(error) = tick(&pool, &runtime, home_session.as_deref(), &settings, &deps, now, tz).await {
                 tracing::warn!(%error, "secretary timer pass failed");
             }
         }
@@ -94,6 +99,7 @@ pub fn morning_due(now: DateTime<Utc>, settings: &Settings, tz: Tz) -> DateTime<
 /// One pass: every due job, the morning brief, the away digest.
 pub async fn tick(
     pool: &SqlitePool,
+    rt: &crate::supervisor::SupervisorRuntime,
     home_session: Option<&str>,
     settings: &Settings,
     deps: &Deps,
@@ -101,7 +107,7 @@ pub async fn tick(
     tz: Tz,
 ) -> Result<()> {
     for job in store::due(pool, now).await? {
-        if let Err(error) = run_job(pool, &job, deps, now, tz).await {
+        if let Err(error) = run_job(pool, rt, &job, deps, now, tz).await {
             tracing::warn!(%error, job = %job.job_id, "secretary job pass failed");
         }
     }
@@ -158,7 +164,7 @@ fn moved(state: &str, next_at: Option<DateTime<Utc>>, job: &JobRow) -> Advance {
     }
 }
 
-async fn run_job(pool: &SqlitePool, job: &JobRow, deps: &Deps, now: DateTime<Utc>, tz: Tz) -> Result<()> {
+async fn run_job(pool: &SqlitePool, rt: &crate::supervisor::SupervisorRuntime, job: &JobRow, deps: &Deps, now: DateTime<Utc>, tz: Tz) -> Result<()> {
     let Some(due) = job.next_at() else {
         return Ok(());
     };
@@ -187,7 +193,7 @@ async fn run_job(pool: &SqlitePool, job: &JobRow, deps: &Deps, now: DateTime<Utc
             done.fired = true;
             store::advance(pool, job, &done, now).await?;
         }
-        Some(JobKind::Schedule) => run_schedule(pool, job, &spec, due, late, now, tz).await?,
+        Some(JobKind::Schedule) => run_schedule(pool, rt, job, &spec, due, late, now, tz).await?,
         Some(JobKind::Watch) => run_watch(pool, job, &spec, &due_at, deps, now).await?,
         Some(JobKind::CalendarProposal) => {
             let message = say(
@@ -207,8 +213,10 @@ async fn run_job(pool: &SqlitePool, job: &JobRow, deps: &Deps, now: DateTime<Utc
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_schedule(
     pool: &SqlitePool,
+    rt: &crate::supervisor::SupervisorRuntime,
     job: &JobRow,
     spec: &Value,
     due: DateTime<Utc>,
@@ -246,7 +254,7 @@ async fn run_schedule(
                 title,
                 requirements,
                 project,
-            }) => admit_goal(pool, job, &due_at, &title, &requirements, project.as_deref(), now).await?,
+            }) => admit_goal(pool, rt, job, &due_at, &title, &requirements, project.as_deref(), now).await?,
             None => {
                 store::advance(pool, job, &moved("failed", None, job), now).await?;
                 return Ok(());
@@ -264,8 +272,10 @@ async fn run_schedule(
 
 /// Admits the scheduled goal as if the owner had asked for it in the job's conversation. The
 /// source message id names the occurrence, so a restart re-admitting it finds the same request.
+#[allow(clippy::too_many_arguments)]
 async fn admit_goal(
     pool: &SqlitePool,
+    rt: &crate::supervisor::SupervisorRuntime,
     job: &JobRow,
     due_at: &str,
     title: &str,
@@ -303,7 +313,7 @@ async fn admit_goal(
                     Err(error) => tracing::warn!(%error, job = %job.job_id, "scheduled goal project hint was not resolved"),
                 }
             }
-            match admission::handle_message(pool, &actor, Some(&work), false).await {
+            match admission::handle_message(pool, rt, &actor, Some(&work), false).await {
                 Ok(SubmitOutcome::Admitted(_) | SubmitOutcome::AwaitingOwner(_)) => None,
                 Ok(SubmitOutcome::NeedsChoice { missing, detail }) => Some(format!("{missing}: {detail}")),
                 Ok(SubmitOutcome::Conversational { reason }) => Some(reason),
@@ -622,11 +632,11 @@ mod tests {
         let id = stored(
             &pool, "remind", json!({ "text": "stretch", "inSeconds": 300 }), "app:1", t0, &deps).await;
         // Not yet due.
-        tick(&pool, None, &quiet(), &deps, t0 + TimeDelta::seconds(299), seoul()).await.unwrap();
+        tick(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), None, &quiet(), &deps, t0 + TimeDelta::seconds(299), seoul()).await.unwrap();
         assert!(app_texts(&pool).await.is_empty());
         // Due: delivered once, then done.
         let due = t0 + TimeDelta::seconds(300);
-        tick(&pool, None, &quiet(), &deps, due + TimeDelta::seconds(5), seoul()).await.unwrap();
+        tick(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), None, &quiet(), &deps, due + TimeDelta::seconds(5), seoul()).await.unwrap();
         assert_eq!(app_texts(&pool).await, vec!["리마인더: stretch".to_owned()]);
         let row = store::get(&pool, &id).await.unwrap().unwrap();
         assert_eq!((row.state.as_str(), row.fired_count), ("done", 1));
@@ -637,7 +647,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        tick(&pool, None, &quiet(), &deps, due + TimeDelta::seconds(10), seoul()).await.unwrap();
+        tick(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), None, &quiet(), &deps, due + TimeDelta::seconds(10), seoul()).await.unwrap();
         assert_eq!(app_texts(&pool).await.len(), 1);
         assert_eq!(store::get(&pool, &id).await.unwrap().unwrap().state, "done");
     }
@@ -650,7 +660,7 @@ mod tests {
         let id = stored(
             &pool, "remind", json!({ "text": "stretch", "inSeconds": 300 }), "app:1", t0, &deps).await;
         let due = t0 + TimeDelta::seconds(300);
-        tick(&pool, None, &quiet(), &deps, due + LATE_SKIP, seoul()).await.unwrap();
+        tick(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), None, &quiet(), &deps, due + LATE_SKIP, seoul()).await.unwrap();
         assert_eq!(app_texts(&pool).await, vec!["늦게 확인한 리마인더 (09:05 예정): stretch".to_owned()]);
         assert_eq!(
             store::occurrence_outcome(&pool, &id, &stamp(due)).await.unwrap().as_deref(),
@@ -669,7 +679,7 @@ mod tests {
         let first = store::get(&pool, &sched).await.unwrap().unwrap().next_at().unwrap();
         assert_eq!(first, at("2026-12-11T00:00:00Z"));
         let three_days_late = first + TimeDelta::days(3) + TimeDelta::hours(1);
-        tick(&pool, None, &quiet(), &deps, three_days_late, seoul()).await.unwrap();
+        tick(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), None, &quiet(), &deps, three_days_late, seoul()).await.unwrap();
         let texts = app_texts(&pool).await;
         assert_eq!(texts.last().unwrap(), "예약 작업 \u{201c}standup\u{201d}의 09:00 실행을 늦게 확인해서 건너뛰었어요.");
         let row = store::get(&pool, &sched).await.unwrap().unwrap();
@@ -693,7 +703,7 @@ mod tests {
         .await;
         for hour in 1..=2 {
             let due = t0 + TimeDelta::hours(hour);
-            tick(&pool, None, &quiet(), &deps, due, seoul()).await.unwrap();
+            tick(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), None, &quiet(), &deps, due, seoul()).await.unwrap();
         }
         assert_eq!(app_texts(&pool).await, vec!["[water] drink water".to_owned(); 2]);
         let row = store::get(&pool, &id).await.unwrap().unwrap();
@@ -720,7 +730,7 @@ mod tests {
         )
         .await;
         let due = t0 + TimeDelta::hours(1);
-        tick(&pool, None, &quiet(), &deps, due, seoul()).await.unwrap();
+        tick(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), None, &quiet(), &deps, due, seoul()).await.unwrap();
         let outcome = store::occurrence_outcome(&pool, &id, &stamp(due)).await.unwrap();
         assert!(matches!(outcome.as_deref(), Some("admitted" | "failed")), "{outcome:?}");
         let requests: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM supervisor_requests")
@@ -734,7 +744,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        tick(&pool, None, &quiet(), &deps, due + TimeDelta::seconds(1), seoul()).await.unwrap();
+        tick(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), None, &quiet(), &deps, due + TimeDelta::seconds(1), seoul()).await.unwrap();
         let again: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM supervisor_requests")
             .fetch_one(&pool)
             .await
@@ -764,15 +774,15 @@ mod tests {
             title: "Release".into(),
         };
         *probe.pr.lock().unwrap() = Some(Ok(snapshot("OPEN")));
-        tick(&pool, None, &quiet(), &deps, t0, seoul()).await.unwrap();
+        tick(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), None, &quiet(), &deps, t0, seoul()).await.unwrap();
         assert!(app_texts(&pool).await.is_empty());
         let row = store::get(&pool, &id).await.unwrap().unwrap();
         assert_eq!(row.next_at().unwrap(), t0 + TimeDelta::seconds(60));
         *probe.pr.lock().unwrap() = Some(Ok(snapshot("MERGED")));
-        tick(&pool, None, &quiet(), &deps, t0 + TimeDelta::seconds(60), seoul()).await.unwrap();
+        tick(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), None, &quiet(), &deps, t0 + TimeDelta::seconds(60), seoul()).await.unwrap();
         assert_eq!(app_texts(&pool).await, vec!["감시 \u{201c}release PR\u{201d}: acme/app#7 Release 머지됐어요".to_owned()]);
         assert_eq!(store::get(&pool, &id).await.unwrap().unwrap().state, "done");
-        tick(&pool, None, &quiet(), &deps, t0 + TimeDelta::seconds(120), seoul()).await.unwrap();
+        tick(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), None, &quiet(), &deps, t0 + TimeDelta::seconds(120), seoul()).await.unwrap();
         assert_eq!(probe.calls.lock().unwrap().len(), 2);
     }
 
@@ -793,7 +803,7 @@ mod tests {
         )
         .await;
         for minute in 0..watch::MAX_ERRORS {
-            tick(&pool, None, &quiet(), &deps, t0 + TimeDelta::minutes(minute), seoul()).await.unwrap();
+            tick(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), None, &quiet(), &deps, t0 + TimeDelta::minutes(minute), seoul()).await.unwrap();
         }
         let row = store::get(&pool, &id).await.unwrap().unwrap();
         assert_eq!(row.state, "failed");
@@ -814,7 +824,7 @@ mod tests {
         .unwrap();
         let job = tools::plan(&call, "app:1", t0, seoul()).unwrap().unwrap();
         let (row, _) = store::insert(&pool, &job, &store::Origin::of_actor(&actor("app:1")), t0).await.unwrap();
-        tick(&pool, None, &quiet(), &deps, t0 + tools::PROPOSAL_TTL, seoul()).await.unwrap();
+        tick(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), None, &quiet(), &deps, t0 + tools::PROPOSAL_TTL, seoul()).await.unwrap();
         assert_eq!(store::get(&pool, &row.job_id).await.unwrap().unwrap().state, "expired");
         assert!(app_texts(&pool).await[0].contains("Dentist"));
     }
@@ -831,16 +841,16 @@ mod tests {
         // 08:30 KST on 12/10 is 23:30Z on 12/09.
         let due = at("2026-12-09T23:30:00Z");
         assert_eq!(morning_due(due, &settings, seoul()), due);
-        tick(&pool, None, &settings, &deps, due - TimeDelta::seconds(1), seoul()).await.unwrap();
+        tick(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), None, &settings, &deps, due - TimeDelta::seconds(1), seoul()).await.unwrap();
         assert!(app_texts(&pool).await.is_empty());
-        tick(&pool, None, &settings, &deps, due + TimeDelta::seconds(2), seoul()).await.unwrap();
-        tick(&pool, None, &settings, &deps, due + TimeDelta::seconds(30), seoul()).await.unwrap();
+        tick(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), None, &settings, &deps, due + TimeDelta::seconds(2), seoul()).await.unwrap();
+        tick(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), None, &settings, &deps, due + TimeDelta::seconds(30), seoul()).await.unwrap();
         let texts = app_texts(&pool).await;
         assert_eq!(texts.len(), 1);
         assert!(texts[0].starts_with("아침 브리핑 — 12/10"), "{texts:?}");
         // The next day the hub starts an hour after brief time: skipped, nothing sent.
         let tomorrow = due + TimeDelta::days(1);
-        tick(&pool, None, &settings, &deps, tomorrow + TimeDelta::hours(1), seoul()).await.unwrap();
+        tick(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), None, &settings, &deps, tomorrow + TimeDelta::hours(1), seoul()).await.unwrap();
         assert_eq!(app_texts(&pool).await.len(), 1);
         assert_eq!(
             store::occurrence_outcome(&pool, "brief-morning-app", &stamp(tomorrow)).await.unwrap().as_deref(),
@@ -879,16 +889,16 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        tick(&pool, None, &settings, &deps, t0, seoul()).await.unwrap();
+        tick(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), None, &settings, &deps, t0, seoul()).await.unwrap();
         // Back after two hours: no digest.
         owner_said(&pool, "m2", t0 + TimeDelta::hours(2)).await;
-        tick(&pool, None, &settings, &deps, t0 + TimeDelta::hours(2), seoul()).await.unwrap();
+        tick(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), None, &settings, &deps, t0 + TimeDelta::hours(2), seoul()).await.unwrap();
         assert!(app_texts(&pool).await.is_empty());
         // Back after three more hours: one digest.
         let back = t0 + TimeDelta::hours(5) + TimeDelta::minutes(10);
         owner_said(&pool, "m3", back).await;
-        tick(&pool, None, &settings, &deps, back, seoul()).await.unwrap();
-        tick(&pool, None, &settings, &deps, back + TimeDelta::minutes(1), seoul()).await.unwrap();
+        tick(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), None, &settings, &deps, back, seoul()).await.unwrap();
+        tick(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), None, &settings, &deps, back + TimeDelta::minutes(1), seoul()).await.unwrap();
         let texts = app_texts(&pool).await;
         assert_eq!(texts.len(), 1);
         assert!(texts[0].starts_with("자리 비운 동안 (3시간 10분)"), "{texts:?}");
@@ -910,7 +920,7 @@ mod tests {
         // Sleeps until the reminder instead of polling past it, and a pass at that instant says it.
         let wake = next_wake(&pool, &settings, now, seoul()).await;
         assert_eq!(wake, due);
-        tick(&pool, None, &settings, &Deps::default(), wake, seoul()).await.unwrap();
+        tick(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), None, &settings, &Deps::default(), wake, seoul()).await.unwrap();
         assert_eq!(app_texts(&pool).await, vec!["리마인더: tea".to_owned()]);
     }
 }

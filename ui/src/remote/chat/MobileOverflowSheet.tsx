@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Bell, GitBranch, Globe, LogOut, Plus, Server } from "lucide-react";
+import { Bell, GitBranch, Globe, LogOut, Mail, Plus, Server } from "lucide-react";
 import { MobileSheet, MobileSheetItem } from "./MobileSheet";
 
 /**
@@ -15,6 +15,8 @@ export interface MobileOverflowSheetProps {
   onNewWorktree?: () => void;
   onOpenMachines?: () => void;
   onOpenBrowser?: () => void;
+  onOpenMail?: () => void;
+  mailUnreadCount?: number;
   onOpenPhoneAlerts?: () => void;
   onSignOut?: () => void;
   connectionLabel?: string;
@@ -29,6 +31,8 @@ export function MobileOverflowSheet({
   onNewWorktree,
   onOpenMachines,
   onOpenBrowser,
+  onOpenMail,
+  mailUnreadCount,
   onOpenPhoneAlerts,
   onSignOut,
   connectionLabel,
@@ -97,6 +101,22 @@ export function MobileOverflowSheet({
             changeOpen(false);
           }}
           testId="overflow-action-open-browser"
+        />
+      ) : null}
+
+      {onOpenMail ? (
+        <MobileSheetItem
+          icon={Mail}
+          label={
+            mailUnreadCount && mailUnreadCount > 0
+              ? `Open mail (${mailUnreadCount > 99 ? "99+" : mailUnreadCount})`
+              : "Open mail"
+          }
+          onSelect={() => {
+            onOpenMail();
+            changeOpen(false);
+          }}
+          testId="overflow-action-open-mail"
         />
       ) : null}
 

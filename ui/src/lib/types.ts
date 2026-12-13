@@ -929,6 +929,9 @@ export type NotificationSource =
   | "system"
   | "agentTaskComplete"
   | "terminalBell"
+  | "mailArrival"
+  | "mailReminder"
+  | "mailSnooze"
   | "test";
 export type NotificationAuthorization = "not-determined" | "denied" | "authorized" | "provisional" | "unknown";
 export type NotificationPlatform = "macos" | "windows" | "linux" | "unknown";
@@ -952,13 +955,20 @@ export interface NotificationPermissionRequest {
   error?: string | null;
 }
 
+export interface MailNotificationTarget {
+  accountId: string;
+  emailId: string;
+}
+
 /**
  * Where an OS notification click should navigate. `sessionId` is the FRONTEND-local
- * session id (the pane/tab identity), never a backend/leaf PTY id.
+ * session id (the pane/tab identity), never a backend/leaf PTY id. When `mail` is
+ * set, clicking opens that email in Mail mode.
  */
 export interface NotificationTarget {
   workspaceId: string;
   sessionId: string;
+  mail?: MailNotificationTarget;
 }
 
 export interface DispatchNotificationArgs {
@@ -974,6 +984,10 @@ export interface DispatchNotificationArgs {
   worktreeLabel?: string;
   terminalTitle?: string;
   agentLabel?: string;
+  mailSender?: string;
+  mailSubject?: string;
+  mailSnippet?: string;
+  mailPreview?: "full" | "sender_subject" | "sender_only" | "none";
 }
 
 export interface DispatchNotificationResult {

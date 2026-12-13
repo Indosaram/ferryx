@@ -87,15 +87,36 @@ release_claim() {
   esac
   return 0
 }
+# A cloud box is this run's own machine: deleting it ends the remote command, so the
+# claim can be released instead of held as a lease.
+cloud_box=""; cloud_lease=""; fx_cli=${FERRYX_CLI:-ferryx-cli}
+cloud_cleanup() {
+  [ -n "$cloud_box" ] || return 0
+  local box=$cloud_box
+  cloud_box=""
+  if "$fx_cli" cloud release "$box" ${cloud_lease:+--lease "$cloud_lease"} --delete >/dev/null 2>&1 \
+    || "$fx_cli" cloud delete "$box" >/dev/null 2>&1; then
+    echo "build-remote: cloud box $box deleted" >&2
+  else
+    echo "build-remote: could not delete cloud box $box; run: "$fx_cli" cloud delete $box" >&2
+  fi
+}
 on_signal() {
+  if [ -n "$cloud_box" ]; then
+    cloud_cleanup
+    exit 1
+  fi
   hold_claim
   exit 1
 }
-trap 'release_claim' EXIT
+trap 'cloud_cleanup; release_claim' EXIT
 trap 'on_signal' INT TERM HUP
 
 roster=${FERRYX_BUILD_HOSTS_FILE:-$HOME/.config/ferryx/build-hosts}
-read -r transport target _ < <(awk -v h="$host" '$1==h && $2 !~ /^#/ {print $2, $3; exit}' "$roster")
+read -r transport target extra < <(awk -v h="$host" '$1==h && $2 !~ /^#/ {$1=""; print; exit}' "$roster")
+for tok in ${extra:-}; do
+  case "$tok" in cli=?*) [ -n "${FERRYX_CLI:-}" ] || fx_cli=${tok#cli=} ;; esac
+done
 [ -n "${transport:-}" ] || { echo "build-remote: host $host is not in the roster" >&2; exit 1; }
 [ -n "${target:-}" ] || { echo "build-remote: host $host has no target in the roster" >&2; exit 1; }
 
@@ -416,6 +437,85 @@ PY
     LC_ALL=C sed '/^__FERRYX_EXIT__[0-9][0-9]*$/d' "$out"
     rm -f "$out"
     report_status "$marker"
+    ;;
+  cloud)
+    # The target is a `"$fx_cli" cloud` provider (daytona, e2b, blaxel, ... or auto). Each
+    # run gets a fresh box: acquire, provision at a pushed revision, run, delete. `cloud
+    # exec` is capped at 600 s per call, so the job runs detached on the box and this side
+    # polls its log and exit file. The clone sits at ~/code/ferryx and the command starts
+    # in ~, the same layout as the ssh-unix hosts.
+    repo_dir=$(cd "$HERE/.." && pwd)
+    repo_url=${FERRYX_BUILD_REPO_URL:-https://github.com/Indosaram/ferryx.git}
+    rev=$(git -C "$repo_dir" rev-parse "${FERRYX_BUILD_REV:-HEAD}" 2>/dev/null) || rev=""
+    stage=$(mktemp -d) || exit 1
+    if [ -z "$rev" ] || [ -z "$(git -C "$repo_dir" branch -r --contains "$rev" 2>/dev/null | head -1)" ]; then
+      echo "build-remote: ${rev:-${FERRYX_BUILD_REV:-HEAD}} is on no pushed branch; a cloud box clones $repo_url, so push it or set FERRYX_BUILD_REV to a pushed revision" >&2
+      status=1
+    elif ! acq=$("$fx_cli" cloud acquire --provider "$target" --owner-pid "$owner" --json 2>"$stage/acquire.err"); then
+      echo "build-remote: cloud acquire on $target failed:" >&2
+      grep -v -e '^reconcile:' -e '^This API operation' "$stage/acquire.err" | tail -5 >&2
+      status=1
+    else
+      cloud_box=$(printf '%s' "$acq" | sed -n 's/.*"machine":"\([^"]*\)".*/\1/p')
+      cloud_lease=$(printf '%s' "$acq" | sed -n 's/.*"leaseId":"\([^"]*\)".*/\1/p')
+      echo "build-remote: cloud box $cloud_box on $target, revision $rev" >&2
+      mkdir -p "$stage/job"
+      cp "$HERE/lib/linux-build-provision.sh" "$stage/job/provision.sh"
+      printf '%s\n' "$quoted" >"$stage/job/cmd.sh"
+      cat >"$stage/job/job.sh" <<JOB
+cd "\$HOME"
+{
+  echo '== provision $rev'
+  bash "\$HOME/fxjob/provision.sh" '$repo_url' '$rev' "\$HOME/code/ferryx" &&
+  { echo '== command'; . "\$HOME/.cargo/env"; export PATH="\$HOME/.bun/bin:\$PATH"; cd "\$HOME"; bash "\$HOME/fxjob/cmd.sh"; }
+} >"\$HOME/fxjob/log" 2>&1
+echo \$? >"\$HOME/fxjob/rc.tmp" && mv "\$HOME/fxjob/rc.tmp" "\$HOME/fxjob/rc"
+JOB
+      # Uploaded in 60 KB pieces: one exec is one shell argument, and Linux caps a single
+      # argument at 128 KB, which a command carrying an inline patch can exceed.
+      { tar -czf - -C "$stage/job" . | base64 | tr -d '\n' | fold -w 61440; echo; } >"$stage/payload"
+      cloud_ok=1
+      "$fx_cli" cloud exec "$cloud_box" -- 'rm -rf "$HOME/fxjob" && mkdir -p "$HOME/fxjob"' >/dev/null 2>>"$stage/exec.err" || cloud_ok=0
+      while [ "$cloud_ok" = 1 ] && IFS= read -r piece; do
+        "$fx_cli" cloud exec "$cloud_box" -- "printf %s $piece >>\"\$HOME/fxjob/payload\"" >/dev/null 2>>"$stage/exec.err" || cloud_ok=0
+      done <"$stage/payload"
+      [ "$cloud_ok" = 1 ] && "$fx_cli" cloud exec "$cloud_box" -- 'cd "$HOME/fxjob" && base64 -d payload | tar -xzf - && { nohup setsid bash job.sh >/dev/null 2>&1 </dev/null & } && echo started' >/dev/null 2>>"$stage/exec.err" || cloud_ok=0
+      if [ "$cloud_ok" = 0 ]; then
+        echo "build-remote: could not start the job on $cloud_box:" >&2
+        grep -v -e '^reconcile:' -e '^This API operation' -e 'plaintext file' "$stage/exec.err" | tail -5 >&2
+        status=1
+      else
+        # Each poll drains the log from the byte offset already shown, in base64 so the
+        # count is exact whatever the bytes are, then reads the exit file. A box that stops
+        # answering (E2B ends every box after one hour) fails the run after 5 misses.
+        off=0; misses=0; status=""
+        while [ -z "$status" ]; do
+          if "$fx_cli" cloud exec "$cloud_box" -- "cat \"\$HOME/fxjob/rc\" 2>/dev/null; echo; tail -c +$((off + 1)) \"\$HOME/fxjob/log\" 2>/dev/null | head -c 1048576 | base64 | tr -d '\\n'" >"$stage/poll" 2>>"$stage/exec.err"; then
+            misses=0
+            rc_line=$(sed -n 1p "$stage/poll")
+            sed -n 2p "$stage/poll" | base64 -d >"$stage/chunk" 2>/dev/null || : >"$stage/chunk"
+            got=$(wc -c <"$stage/chunk" | tr -d ' ')
+            cat "$stage/chunk"
+            off=$((off + got))
+            case "$rc_line" in
+              ''|*[!0-9]*) [ "$got" -gt 0 ] || sleep 15 ;;
+              *) [ "$got" -gt 0 ] || status=$rc_line ;;
+            esac
+          else
+            misses=$((misses + 1))
+            if [ "$misses" -ge 5 ]; then
+              echo "build-remote: cloud box $cloud_box stopped answering; treating as failed" >&2
+              grep -v -e '^reconcile:' -e '^This API operation' -e 'plaintext file' "$stage/exec.err" | tail -5 >&2
+              status=1
+            else
+              sleep 15
+            fi
+          fi
+        done
+      fi
+    fi
+    cloud_cleanup
+    rm -rf "$stage"
     ;;
   salad)
     echo "build-remote: $host is not an execution target" >&2

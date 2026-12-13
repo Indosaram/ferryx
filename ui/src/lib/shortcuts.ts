@@ -70,7 +70,8 @@ export type ShortcutActionId =
   | "activity.mode1"
   | "activity.mode2"
   | "activity.mode3"
-  | "activity.mode4";
+  | "activity.mode4"
+  | "activity.mode5";
 
 export type ShortcutBinding = {
   key: string;
@@ -568,6 +569,13 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = [
     binding: { key: "4", mod: true, control: true, nonMac: { mod: false, alt: true, shift: true } },
     source: "ferryx",
   },
+  {
+    id: "activity.mode5",
+    title: "Switch to Mail mode",
+    group: "Global",
+    binding: { key: "5", mod: true, control: true, nonMac: { mod: false, alt: true, shift: true } },
+    source: "ferryx",
+  },
 ] as const;
 
 /** Sparse user remaps: a binding replaces the primary chord and drops aliases; `null` unbinds. */
@@ -924,7 +932,7 @@ export function isMacShortcutPlatform() {
 }
 
 /** Activity Bar modes, mirrored from `sidebarPersistence.ActivityMode` so this module stays React-free. */
-export type ShortcutActivityMode = "supervisor" | "worktrees" | "browser" | "remoteDesktop";
+export type ShortcutActivityMode = "supervisor" | "worktrees" | "browser" | "remoteDesktop" | "mail";
 
 /** The Maho browser actions a mode-scoped chord can address. */
 export type MahoBrowserShortcutAction =

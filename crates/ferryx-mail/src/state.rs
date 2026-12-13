@@ -358,6 +358,7 @@ pub struct PkceEntry {
     pub redirect_uri: String,
     pub expected_google_sub: Option<String>,
     pub reauthorize_account_id: Option<String>,
+    pub scope_profile: Option<String>,
     pub created_at: Instant,
 }
 
@@ -642,6 +643,7 @@ mod pkce_tests {
             redirect_uri: "http://localhost".to_string(),
             expected_google_sub: None,
             reauthorize_account_id: None,
+            scope_profile: None,
             created_at: Instant::now(),
         }
     }

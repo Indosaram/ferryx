@@ -117,6 +117,8 @@ describe("InboxPopover", () => {
     const popup = await screen.findByTestId("inbox-popover");
     await waitFor(() => expect(within(popup).getByTestId("inbox-empty")).toBeInTheDocument());
     expect(within(popup).getByTestId("inbox-empty")).toHaveTextContent("Nothing is waiting on you.");
+    // Opened already empty: the static state, no celebratory check.
+    expect(within(popup).queryByTestId("success-check")).toBeNull();
     expect(within(popup).queryAllByTestId("decision-card")).toHaveLength(0);
 
   });
@@ -223,6 +225,9 @@ describe("InboxPopover", () => {
     expect(focus).toHaveBeenCalledWith(items.find((item) => item.title === "Waiting"));
     fireEvent.click(within(popup).getByRole("button", { name: "Mark all read" }));
     expect(within(popup).getByTestId("inbox-empty")).toBeInTheDocument();
+    // Clearing the last item while open draws the check once.
+    expect(within(within(popup).getByTestId("inbox-empty")).getByTestId("success-check")).toHaveAttribute("data-animate", "true");
+    expect(within(popup).getByText("All caught up")).toBeInTheDocument();
     expect(acknowledgeAll).toHaveBeenCalledOnce();
   });
 

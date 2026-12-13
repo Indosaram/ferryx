@@ -797,7 +797,7 @@ describe("Remote UI Components", () => {
   });
 
   it("PairingPage renders the Ferryx Desktop PIN flow", () => {
-    render(<PairingPage onPaired={vi.fn()} />);
+    render(<PairingPage onPaired={vi.fn()} onContinue={vi.fn()} />);
 
     const input = screen.getByLabelText("Pairing code");
     expect(input).toHaveAttribute("maxLength", "6");

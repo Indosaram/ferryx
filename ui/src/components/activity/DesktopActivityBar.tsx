@@ -24,14 +24,12 @@ export type DesktopActivityBarProps = {
   browserBadge?: ActivityBadge;
   /** Remote Desktop sessions currently connected. */
   remoteDesktopBadge?: ActivityBadge;
+  /** Unread inbox mail across every account. */
+  mailBadge?: ActivityBadge;
   /** Drawer state, so the rail's toggle names the action it performs. */
   sidebarOpen?: boolean;
   onToggleSidebar?: () => void;
   onOpenResources?: () => void;
-  /** Opens (or focuses) the mail client tab. */
-  onOpenMail?: () => void;
-  /** Unread inbox mail across every account. */
-  mailBadge?: ActivityBadge;
   onOpenSettings?: () => void;
   /** macOS draws its traffic lights inside the top-left titlebar band (72px wide x 36px tall).
    * The rail clears that 36px vertical band so mode buttons sit cleanly beneath the lights, while
@@ -47,7 +45,7 @@ export type DesktopActivityBarProps = {
 };
 
 /** The rail order. Fixed, because the modes are physical positions a user learns. */
-export const ACTIVITY_BAR_MODES: readonly ActivityMode[] = ["supervisor", "worktrees", "browser", "remoteDesktop"];
+export const ACTIVITY_BAR_MODES: readonly ActivityMode[] = ["supervisor", "worktrees", "browser", "remoteDesktop", "mail"];
 
 /** Horizontal span of the macOS window traffic lights from the window's left edge. */
 export const MAC_TRAFFIC_LIGHT_WIDTH = 72;
@@ -67,6 +65,7 @@ export const ACTIVITY_MODE_META: Record<ActivityMode, ModeMeta> = {
   worktrees: { label: "Worktrees", icon: FolderGit2, shortcut: "activity.mode2" },
   browser: { label: "Browser", icon: Globe, shortcut: "activity.mode3" },
   remoteDesktop: { label: "Remote Desktop", icon: Monitor, shortcut: "activity.mode4" },
+  mail: { label: "Mail", icon: Mail, shortcut: "activity.mode5" },
 };
 
 function tooltipWithShortcut(label: string, shortcut: string, description?: string | null): string {
@@ -111,9 +110,9 @@ function RailBadge({ badge, testId }: { readonly badge: ActivityBadge; readonly 
 }
 
 /**
- * The desktop shell's fixed left rail: four activity modes and Mail at the top, then Resources,
- * Settings and the drawer toggle at the bottom. It sits OUTSIDE `SidebarView` so the remote/mobile sidebar keeps its own tree,
- * and it stays visible when `Cmd+B` hides the drawer next to it.
+ * The desktop shell's fixed left rail: five activity modes at the top, then Resources, Settings
+ * and the drawer toggle at the bottom. It sits OUTSIDE `SidebarView` so the remote/mobile sidebar
+ * keeps its own tree, and it stays visible when `Cmd+B` hides the drawer next to it.
  */
 export function DesktopActivityBar({
   mode,
@@ -122,11 +121,10 @@ export function DesktopActivityBar({
   worktreesBadge,
   browserBadge,
   remoteDesktopBadge,
+  mailBadge,
   sidebarOpen = true,
   onToggleSidebar,
   onOpenResources,
-  onOpenMail,
-  mailBadge,
   onOpenSettings,
   isMac = false,
   supervisorBadgeTestId,
@@ -143,6 +141,7 @@ export function DesktopActivityBar({
     worktrees: worktreesBadge,
     browser: browserBadge,
     remoteDesktop: remoteDesktopBadge,
+    mail: mailBadge,
   };
 
   // Automatic activation: an arrow key both moves focus and selects, which is the WAI-ARIA
@@ -246,24 +245,6 @@ export function DesktopActivityBar({
           );
         })}
       </div>
-
-      {onOpenMail ? (
-        // Mail opens a tab on the Worktrees surface instead of switching the mode, so it sits
-        // with the modes but outside their tablist and its arrow-key cycle.
-        <div className="flex w-full flex-col items-center px-1.5 pb-1">
-          <button
-            type="button"
-            aria-label="Mail"
-            title="Mail"
-            data-testid="activity-mail"
-            onClick={onOpenMail}
-            className="no-drag relative inline-flex size-9 items-center justify-center rounded-md transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-          >
-            <Mail className="size-4" aria-hidden="true" />
-            {mailBadge ? <RailBadge badge={mailBadge} testId="activity-mail-badge" /> : null}
-          </button>
-        </div>
-      ) : null}
 
       <div className="mt-auto flex w-full flex-col items-center gap-1 px-1.5 pb-2 pt-1">
         {onOpenResources ? (

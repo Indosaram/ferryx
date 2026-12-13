@@ -6,7 +6,7 @@ import type { ProjectMemoryActions } from "../../lib/projectMemory";
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import { buildAllSessionsList, type SessionFilter, type UnifiedSessionItem } from "../../lib/supervisorPanel/allSessions";
 import type { PanelSnapshot, PrLane, WorkOrigin } from "../../lib/supervisorPanel/contract";
-import { buildPanelView, needsYouCount } from "../../lib/supervisorPanel/model";
+import { buildPanelView, needsYouCount, type DecisionView } from "../../lib/supervisorPanel/model";
 import { buildPrLaneView, type WorktreeOnBranch } from "../../lib/supervisorPanel/prLane";
 import { elapsedLabel } from "../../lib/supervisorPanel/timeFormat";
 import type { TranscriptSource } from "../../lib/supervisorPanel/useTranscript";
@@ -15,6 +15,7 @@ import type { VoiceCallPort } from "../../lib/voiceCall";
 import { ProjectMemorySwitches } from "../supervisor/ProjectMemorySwitches";
 import { SupervisorCallButton } from "../supervisor/SupervisorCallButton";
 import type { VoiceConversationProps } from "../supervisor/VoiceConversationButton";
+import { Button } from "../ui/button";
 import { ActionLog } from "./ActionLog";
 import { BlockerSummary } from "./BlockerSummary";
 import { Composer } from "./Composer";
@@ -22,7 +23,7 @@ import { toComposerResult } from "./composerResult";
 import { SUPERVISOR_COPY, supervisorSummary, undoneNotice } from "./copy";
 import { FeedbackLine, OverflowMenu, StopControl, useSupervisorControls } from "./controls";
 import { LiveDecision } from "./LiveDecision";
-import { localTimeLabel } from "./PanelSurface";
+import { logLine } from "./PanelSurface";
 import { PrSection } from "./PrSection";
 import { SetupCard } from "./SetupCard";
 import { StatusGlyph } from "./StatusGlyph";
@@ -75,6 +76,59 @@ const FOLD_LEFT_PX = 860;
 const PRIMARY = "text-[13px]";
 const SECONDARY = "text-xs";
 const SECTION_HEADING = "flex items-center justify-between px-0.5 text-xs font-medium uppercase tracking-wide text-muted-foreground";
+
+/** How long an answered question stays as a confirmation, then how long it takes to fade out. */
+const CONFIRM_HOLD_MS = 1600;
+const CONFIRM_EXIT_MS = 150;
+
+interface AnsweredDecision {
+  readonly promptId: string;
+  readonly sessionTitle: string;
+  readonly label: string;
+}
+
+function prefersReducedMotion(): boolean {
+  return typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
+/**
+ * A question the owner just answered, once the hub has dropped it: a short confirmation in its
+ * place, then a 150ms fade and scale out (never a height change). Reduced motion removes it
+ * without a transition.
+ */
+function ConfirmedDecision({ entry, onDone }: { entry: AnsweredDecision; onDone: () => void }) {
+  const [leaving, setLeaving] = useState(false);
+  const done = useRef(onDone);
+  done.current = onDone;
+  useEffect(() => {
+    const hold = window.setTimeout(() => {
+      if (prefersReducedMotion()) done.current();
+      else setLeaving(true);
+    }, CONFIRM_HOLD_MS);
+    return () => window.clearTimeout(hold);
+  }, []);
+  useEffect(() => {
+    if (!leaving) return;
+    const exit = window.setTimeout(() => done.current(), CONFIRM_EXIT_MS);
+    return () => window.clearTimeout(exit);
+  }, [leaving]);
+  return (
+    <div
+      role="status"
+      data-testid="decision-confirmed"
+      className={cn(
+        "flex items-center gap-2.5 rounded-xl border border-border bg-card px-3.5 py-3 transition-[opacity,transform] duration-150 ease-in motion-reduce:transition-none",
+        leaving && "scale-[0.97] opacity-0",
+      )}
+    >
+      <StatusGlyph state="done" />
+      <p className={cn("min-w-0 flex-1 truncate text-muted-foreground", PRIMARY)}>
+        <span className="font-medium text-foreground">{`Answered ${entry.sessionTitle}`}</span>
+        {entry.label ? ` · ${entry.label}` : ""}
+      </p>
+    </div>
+  );
+}
 
 export interface SupervisorConnection {
   /** When the panel last heard from the supervisor; null before the first read. */
@@ -168,6 +222,22 @@ export function DesktopSupervisorWorkspace({
     () => (prLane ? buildPrLaneView(prLane, worktrees ?? []) : null),
     [prLane, worktrees],
   );
+  const [answered, setAnswered] = useState<readonly AnsweredDecision[]>([]);
+  // The answer route is unchanged; an accepted answer is only remembered for its confirmation.
+  const confirmingActions = (decision: DecisionView): PanelActions => ({
+    ...actions,
+    answer: async (target, optionIndex) => {
+      const result = await actions.answer(target, optionIndex);
+      if (result.ok) {
+        const label = decision.options.find((option) => option.index === optionIndex)?.label ?? "";
+        const entry = { promptId: decision.promptId, sessionTitle: decision.sessionTitle, label };
+        setAnswered((list) => [...list.filter((item) => item.promptId !== entry.promptId), entry]);
+      }
+      return result;
+    },
+  });
+  const dismissAnswered = (promptId: string) => setAnswered((list) => list.filter((item) => item.promptId !== promptId));
+  const confirmed = view ? answered.filter((item) => !view.decisions.some((d) => d.promptId === item.promptId)) : [];
   const mentions = useMemo(
     () => (snapshot?.sessions ?? []).map((s) => ({ sessionRef: s.sessionRef, title: s.title, computer: s.hostLabel })),
     [snapshot],
@@ -256,14 +326,7 @@ export function DesktopSupervisorWorkspace({
           </section>
         ) : (
             <ActionLog
-              entries={view.log.all.map((entry) => ({
-                id: entry.id,
-                summary: entry.summary,
-                timeLabel: localTimeLabel(entry.createdAtMs),
-                basis: entry.basis,
-                unverified: entry.unverified,
-                undoable: entry.undoable,
-              }))}
+              entries={view.log.all.map((entry) => logLine(entry, nowMs))}
               onUndo={(id) => {
                 const entry = view.log.all.find((line) => line.id === id);
                 void feedback.report(actions.undo(id), entry ? undoneNotice(entry.summary) : undefined);
@@ -528,37 +591,50 @@ export function DesktopSupervisorWorkspace({
                     // The selected session's question is shown in its details above, not twice.
                     .filter((decision) => decision.sessionRef !== selectedDecision?.sessionRef)
                     .map((decision) => (
-                      <LiveDecision key={decision.sessionRef} decision={decision} actions={actions} showShortcuts />
+                      <LiveDecision
+                        key={decision.sessionRef}
+                        decision={decision}
+                        actions={confirmingActions(decision)}
+                        showShortcuts
+                      />
                     ))}
+                  {confirmed.map((entry) => (
+                    <ConfirmedDecision key={entry.promptId} entry={entry} onDone={() => dismissAnswered(entry.promptId)} />
+                  ))}
                   {view.sessions
                     .filter((row) => row.glyph === "needsYou" || row.glyph === "failed")
                     .map((row) => (
-                      <div
+                      <article
                         key={row.sessionRef}
                         data-testid="waiting-row"
-                        className="flex items-start gap-2.5 rounded-[10px] border border-border bg-card px-3 py-2.5"
+                        aria-label={`${row.title} is waiting`}
+                        className="flex flex-col gap-2.5 rounded-xl border border-border bg-card p-3.5"
                       >
-                        <StatusGlyph state={row.glyph === "failed" ? "failed" : "needs"} className="mt-0.5" />
-                        <div className="min-w-0 flex-1">
-                          <p className={cn("truncate font-medium text-foreground", PRIMARY)}>
+                        <div className="flex items-center gap-1.5">
+                          <StatusGlyph state={row.glyph === "failed" ? "failed" : "needs"} />
+                          <p className={cn("min-w-0 flex-1 truncate font-medium text-foreground", SECONDARY)}>
                             {row.title}
                             {row.hostLabel ? <span className="font-normal text-muted-foreground">{` · ${row.hostLabel}`}</span> : null}
                           </p>
-                          <p className={cn("truncate text-muted-foreground", SECONDARY)}>
-                            {[row.reason ?? row.why, row.age].filter(Boolean).join(" · ")}
-                          </p>
+                          {row.age ? <span className={cn("shrink-0 tabular-nums text-muted-foreground", SECONDARY)}>{row.age}</span> : null}
                         </div>
-                        <button
-                          type="button"
-                          aria-label={`Open ${row.title} terminal`}
-                          onClick={() => actions.openSession(row.sessionRef)}
-                          className="inline-flex h-7 shrink-0 items-center rounded-md bg-secondary px-3 text-xs font-semibold text-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                        >
-                          {SUPERVISOR_COPY.openTerminal}
-                        </button>
-                      </div>
+                        {(row.reason ?? row.why) ? (
+                          <p className={cn("leading-snug text-foreground", PRIMARY)}>{row.reason ?? row.why}</p>
+                        ) : null}
+                        <div className="flex items-center gap-2">
+                          <Button
+                            type="button"
+                            size="sm"
+                            aria-label={`Open ${row.title} terminal`}
+                            onClick={() => actions.openSession(row.sessionRef)}
+                            className="h-7 flex-1 font-semibold"
+                          >
+                            {SUPERVISOR_COPY.openTerminal}
+                          </Button>
+                        </div>
+                      </article>
                     ))}
-                  {needsYouCount(view) === 0 ? (
+                  {needsYouCount(view) === 0 && confirmed.length === 0 ? (
                     <div className="flex flex-col items-center gap-1.5 rounded-xl border border-border bg-card px-5 py-7 text-center">
                       <StatusGlyph state="done" className="size-6" />
                       <p className="text-sm font-semibold text-foreground">{SUPERVISOR_COPY.nothingNeedsYou}</p>

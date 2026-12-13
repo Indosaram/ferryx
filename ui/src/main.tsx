@@ -61,6 +61,18 @@ async function boot() {
   const el = document.getElementById("root");
   if (!el) return;
 
+  if (isTauriApp && new URLSearchParams(window.location.search).has("popout")) {
+    void bootTrace("mail.popout.import.start");
+    const { MailPopoutShell } = await import("./mail/MailPopoutShell");
+    ReactDOM.createRoot(el).render(
+      <React.StrictMode>
+        <MailPopoutShell />
+      </React.StrictMode>,
+    );
+    void bootTrace("mail.popout.render.done");
+    return;
+  }
+
   if (isTauriApp) {
     void bootTrace("app.import.start");
     // Resolve the new-vs-existing install default before App can persist any workspace state.

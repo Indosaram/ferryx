@@ -1,4 +1,15 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import {
+  Suspense,
+  lazy,
+  memo,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import {
   Activity,
   AlertCircle,
@@ -43,6 +54,10 @@ import { remoteHostStore, type HostEndpoint } from "../state/remoteHostStore";
 import { cn } from "../lib/cn";
 import { floatingSurface } from "../lib/surface";
 import { IconButton } from "./ui/IconButton";
+
+// Recharts stays out of the initial bundle: it loads the first time a history view is opened.
+const ResourceHistoryChart = lazy(() => import("./charts/ResourceHistoryChart"));
+const HISTORY_CHART_HEIGHT = 140;
 
 const LOCAL_KEY = "local";
 /** SSH samples share the pane with paired ones, so their keys are namespaced apart. */
@@ -105,7 +120,7 @@ function Meter({ label, detail, ratio }: { label: string; detail: string; ratio:
       <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-muted">
         <div
           className={cn(
-            "h-full w-full origin-left rounded-full transition-transform duration-300 motion-reduce:transition-none",
+            "h-full w-full origin-left rounded-full transition-transform duration-base ease-out-expo motion-reduce:transition-none",
             meterFillClass(ratio),
           )}
           style={{ transform: `scaleX(${clamped / 100})` }}
@@ -327,6 +342,8 @@ const MachineSection = memo(function MachineSection({
   onToggle: (key: string) => void;
 }) {
   const isCollapsed = collapsed.has(machineKey);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const historyId = useId();
   const groups = useMemo(
     () => (snapshot ? groupSessionsByWorktree(snapshot.sessions, sort) : []),
     [snapshot, sort],
@@ -354,7 +371,7 @@ const MachineSection = memo(function MachineSection({
       <div
         className={cn(
           "flex flex-wrap items-center gap-x-3 gap-y-2 bg-muted/35 px-4 py-3",
-          !isCollapsed && "border-b border-border",
+          (!isCollapsed || (history && historyOpen)) && "border-b border-border",
         )}
       >
         <button
@@ -390,7 +407,14 @@ const MachineSection = memo(function MachineSection({
         </button>
 
         {history ? (
-          <span className="ml-auto flex shrink-0 items-center gap-3.5">
+          <button
+            type="button"
+            onClick={() => setHistoryOpen((open) => !open)}
+            aria-expanded={historyOpen}
+            aria-controls={historyId}
+            aria-label={`${historyOpen ? "Hide" : "Show"} CPU and memory history for ${title}`}
+            className="ml-auto flex min-h-7 shrink-0 items-center gap-3.5 rounded-md px-1 transition-colors hover:bg-surface-hover/40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          >
             <Sparkline
               label="CPU"
               samples={history.cpu}
@@ -403,9 +427,41 @@ const MachineSection = memo(function MachineSection({
               tone="memory"
               valueText={snapshot ? formatPercent(memRatio) : undefined}
             />
-          </span>
+          </button>
         ) : null}
       </div>
+
+      {history && historyOpen ? (
+        <div
+          id={historyId}
+          role="region"
+          aria-label={`${title} CPU and memory history`}
+          data-testid="resource-history"
+          className={cn(
+            "animate-enter bg-background/40 px-4 py-3 motion-reduce:animate-none",
+            !isCollapsed && "border-b border-border",
+          )}
+        >
+          <div className="mb-2 flex items-center gap-3 text-[10.5px] text-muted-foreground">
+            <span className="flex items-center gap-1.5">
+              <span aria-hidden="true" className="h-0.5 w-3 rounded-full bg-status-working" />
+              CPU
+            </span>
+            <span className="flex items-center gap-1.5">
+              <span aria-hidden="true" className="h-0.5 w-3 rounded-full bg-status-success" />
+              Memory
+            </span>
+            <span className="ml-auto tabular-nums">
+              Last {history.cpu.length} {history.cpu.length === 1 ? "sample" : "samples"}
+            </span>
+          </div>
+          <div style={{ height: HISTORY_CHART_HEIGHT }}>
+            <Suspense fallback={null}>
+              <ResourceHistoryChart history={history} height={HISTORY_CHART_HEIGHT} />
+            </Suspense>
+          </div>
+        </div>
+      ) : null}
 
       {isCollapsed ? null : (
         <div>
@@ -624,6 +680,24 @@ export function SystemResourcesDialog({
   const [killing, setKilling] = useState(false);
   const [killError, setKillError] = useState<string | null>(null);
   const alive = useRef(true);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  // The dialog plays its exit animation before the parent unmounts it. With no running
+  // animation (reduced motion, or an environment without the Web Animations API) it closes at once.
+  const [closing, setClosing] = useState(false);
+  const requestClose = useCallback(() => {
+    const dialog = dialogRef.current;
+    const animates =
+      dialog !== null &&
+      typeof dialog.getAnimations === "function" &&
+      !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    if (animates) setClosing(true);
+    else onClose();
+  }, [onClose]);
+  useEffect(() => {
+    if (!closing) return;
+    const dialog = dialogRef.current;
+    if (!dialog || dialog.getAnimations().length === 0) onClose();
+  }, [closing, onClose]);
 
   const hostMap = useSyncExternalStore(remoteHostStore.subscribe, () => remoteHostStore.getState().hosts);
   const hosts = resourceHosts(hostMap);
@@ -888,11 +962,11 @@ export function SystemResourcesDialog({
         if (!killing) setKillTarget(null);
         return;
       }
-      onClose();
+      requestClose();
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [onClose, killTarget, killing]);
+  }, [requestClose, killTarget, killing]);
 
   const machines: MachineEntry[] = [
     {
@@ -998,18 +1072,32 @@ export function SystemResourcesDialog({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
-      onMouseDown={onClose}
+      className={cn(
+        "fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4",
+        closing
+          ? "pointer-events-none animate-out fade-out-0 fill-mode-forwards duration-quick motion-reduce:animate-none"
+          : "animate-in fade-in-0 duration-base ease-out-expo motion-reduce:animate-none",
+      )}
+      onMouseDown={requestClose}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label="System resources"
         data-testid="system-resources-dialog"
         className={floatingSurface(
-          "relative flex h-[82vh] max-h-[760px] w-full max-w-5xl animate-enter flex-col overflow-hidden rounded-xl motion-reduce:animate-none",
+          cn(
+            "relative flex h-[82vh] max-h-[760px] w-full max-w-5xl flex-col overflow-hidden rounded-xl motion-reduce:animate-none",
+            closing
+              ? "animate-out fade-out-0 zoom-out-[0.96] fill-mode-forwards duration-quick ease-out-expo"
+              : "animate-in fade-in-0 zoom-in-[0.96] duration-base ease-out-expo",
+          ),
         )}
         onMouseDown={(event) => event.stopPropagation()}
+        onAnimationEnd={(event) => {
+          if (closing && event.target === event.currentTarget) onClose();
+        }}
       >
         <header className="flex shrink-0 items-center gap-2.5 border-b border-border bg-card px-4 py-3">
           <Activity aria-hidden="true" className="size-4 shrink-0 text-status-success" />
@@ -1021,7 +1109,7 @@ export function SystemResourcesDialog({
             <IconButton label="Refresh now" size="sm" onClick={refreshAll}>
               <RefreshCw className="size-3.5" />
             </IconButton>
-            <IconButton label="Close system resources" size="sm" onClick={onClose}>
+            <IconButton label="Close system resources" size="sm" onClick={requestClose}>
               <X className="size-3.5" />
             </IconButton>
           </span>

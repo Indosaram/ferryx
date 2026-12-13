@@ -16,7 +16,7 @@ use tokio::time::timeout;
 use crate::goals::contract::RequirementSpec;
 use crate::goals::types::GoalMode;
 use crate::supervisor::wakes::{
-    add_dependency, report, schedule_deadline, wake_signal, Deferral, DependencyError,
+    add_dependency, report, schedule_deadline, Deferral, DependencyError,
     StateHandler, WakeAck, WakeClock, WakeHandler, WakeJudge, WakeScheduler, WakeTurn,
     DEADLINE_PASSED, DEPENDENCIES_MET, DEPENDENCY_FAILED, STALE_SETTLE, WAKE_LIMIT,
 };
@@ -104,7 +104,7 @@ async fn admit(fixture: &Fixture, message_id: &str) -> String {
         turn_limit: DEFAULT_TURN_LIMIT,
         operation_grant: Vec::new(),
     };
-    admit_request(&fixture.pool, &request)
+    admit_request(&fixture.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request)
         .await
         .unwrap()
         .receipt
@@ -129,24 +129,24 @@ async fn start_run(pool: &SqlitePool, goal_id: &str, run_id: &str) -> String {
     attach_session(pool, goal_id, 1, &session_of(run_id))
         .await
         .unwrap();
-    claim_dispatch(pool, &request_id, goal.revision, 1)
+    claim_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id, goal.revision, 1)
         .await
         .unwrap();
-    confirm_claim_before_transmit(pool, &request_id)
+    confirm_claim_before_transmit(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id)
         .await
         .unwrap();
-    record_receipt(pool, &request_id, 1, &Receipt::Accepted)
+    record_receipt(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id, 1, &Receipt::Accepted)
         .await
         .unwrap();
     let started = Receipt::Started {
         run_id: run_id.into(),
         provider_session_id: session_of(run_id),
     };
-    record_receipt(pool, &request_id, 1, &started)
+    record_receipt(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id, 1, &started)
         .await
         .unwrap();
     transition_goal(
-        pool,
+        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         goal_id,
         goal.revision,
         RunState::Dispatching,
@@ -164,7 +164,7 @@ async fn settle_run(pool: &SqlitePool, request_id: &str, run_id: &str) {
         run_id: run_id.into(),
         provider_session_id: session_of(run_id),
     };
-    record_receipt(pool, request_id, 1, &settled).await.unwrap();
+    record_receipt(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), request_id, 1, &settled).await.unwrap();
 }
 
 /// Verified completion of a goal whose run has settled.
@@ -172,7 +172,7 @@ async fn complete(pool: &SqlitePool, goal_id: &str) {
     let goal = goal_of(pool, goal_id).await.unwrap().unwrap();
     if goal.run_state != RunState::Verifying {
         transition_goal(
-            pool,
+            pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
             goal_id,
             goal.revision,
             goal.run_state,
@@ -183,7 +183,7 @@ async fn complete(pool: &SqlitePool, goal_id: &str) {
         .unwrap();
     }
     transition_goal(
-        pool,
+        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         goal_id,
         goal.revision,
         RunState::Verifying,
@@ -197,7 +197,7 @@ async fn complete(pool: &SqlitePool, goal_id: &str) {
 async fn cancel(pool: &SqlitePool, goal_id: &str) {
     let goal = goal_of(pool, goal_id).await.unwrap().unwrap();
     transition_goal(
-        pool,
+        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         goal_id,
         goal.revision,
         goal.run_state,
@@ -211,7 +211,7 @@ async fn cancel(pool: &SqlitePool, goal_id: &str) {
 async fn pause(pool: &SqlitePool, goal_id: &str) {
     let goal = goal_of(pool, goal_id).await.unwrap().unwrap();
     transition_goal(
-        pool,
+        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         goal_id,
         goal.revision,
         goal.run_state,
@@ -273,7 +273,7 @@ impl Recorder {
     }
 
     fn applying(pool: &SqlitePool) -> Arc<Self> {
-        Arc::new(Self::new(Some(StateHandler::new(pool.clone())), 0))
+        Arc::new(Self::new(Some(StateHandler::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread())), 0))
     }
 
     fn turns(&self) -> Vec<WakeTurn> {
@@ -387,7 +387,7 @@ async fn reports_batch_on_the_oldest_and_an_owner_pause_skips_the_window() {
     settle_run(pool, &request, "run-1").await;
     let handler = Recorder::plain();
     let judge = CountingJudge::new(0.9);
-    let scheduler = WakeScheduler::new(pool.clone(), handler.clone()).with_judge(judge.clone());
+    let scheduler = WakeScheduler::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), handler.clone()).with_judge(judge.clone());
     let setup = scheduler.tick(epoch()).await.unwrap();
     assert_eq!(
         setup.delivered.len(),
@@ -408,7 +408,7 @@ async fn reports_batch_on_the_oldest_and_an_owner_pause_skips_the_window() {
     let t0 = epoch() + secs(100);
     for (offset, event_id) in [(0, "rep-0"), (1, "rep-1"), (2, "rep-2"), (3, "rep-3")] {
         let at = t0 + secs(offset);
-        report(pool, &goal, event_id, at).await.unwrap();
+        report(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal, event_id, at).await.unwrap();
         let tick = scheduler.tick(at).await.unwrap();
         assert!(tick.delivered.is_empty(), "{event_id}: inside the window");
         assert_eq!(tick.deferred, vec![(goal.clone(), Deferral::Batching)]);
@@ -463,7 +463,7 @@ async fn reports_batch_on_the_oldest_and_an_owner_pause_skips_the_window() {
     );
 
     let t1 = t0 + secs(60);
-    report(pool, &goal, "rep-4", t1).await.unwrap();
+    report(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal, "rep-4", t1).await.unwrap();
     pause(pool, &goal).await;
     let paused = scheduler.tick(t1).await.unwrap();
     assert_eq!(paused.delivered.len(), 1, "the pause has zero batch delay");
@@ -493,11 +493,11 @@ async fn a_report_batch_is_judged_once_per_event_set_revision_and_generation() {
     settle_run(pool, &request, "run-1").await;
     let handler = Arc::new(Recorder::new(None, 0));
     let judge = CountingJudge::new(0.8);
-    let scheduler = WakeScheduler::new(pool.clone(), handler.clone()).with_judge(judge.clone());
+    let scheduler = WakeScheduler::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), handler.clone()).with_judge(judge.clone());
     scheduler.tick(epoch()).await.unwrap();
 
     let t0 = epoch() + secs(100);
-    report(pool, &goal, "rep-a", t0).await.unwrap();
+    report(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal, "rep-a", t0).await.unwrap();
     handler.busy_left.store(1, Ordering::SeqCst);
     let busy = scheduler.tick(t0 + secs(30)).await.unwrap();
     assert!(busy.delivered.is_empty());
@@ -518,9 +518,9 @@ async fn a_report_batch_is_judged_once_per_event_set_revision_and_generation() {
 
     let low = CountingJudge::new(0.1);
     let quiet = Recorder::plain();
-    let skipping = WakeScheduler::new(pool.clone(), quiet.clone()).with_judge(low.clone());
+    let skipping = WakeScheduler::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), quiet.clone()).with_judge(low.clone());
     let t1 = t0 + secs(200);
-    report(pool, &goal, "rep-b", t1).await.unwrap();
+    report(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal, "rep-b", t1).await.unwrap();
     let skipped = skipping.tick(t1 + secs(30)).await.unwrap();
     assert_eq!(skipped.skipped.len(), 1);
     assert!(
@@ -548,15 +548,15 @@ async fn a_parent_waits_without_decisions_and_resumes_once_when_its_children_fin
     let parent = admit(&fixture, "parent").await;
     let a = admit(&fixture, "child-a").await;
     let b = admit(&fixture, "child-b").await;
-    add_dependency(pool, &parent, &WaitTarget::ChildGoal(a.clone()))
+    add_dependency(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &parent, &WaitTarget::ChildGoal(a.clone()))
         .await
         .unwrap();
-    add_dependency(pool, &parent, &WaitTarget::ChildGoal(b.clone()))
+    add_dependency(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &parent, &WaitTarget::ChildGoal(b.clone()))
         .await
         .unwrap();
     let handler = Recorder::applying(pool);
     let judge = CountingJudge::new(0.9);
-    let scheduler = WakeScheduler::new(pool.clone(), handler.clone()).with_judge(judge.clone());
+    let scheduler = WakeScheduler::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), handler.clone()).with_judge(judge.clone());
 
     let parent_run = start_run(pool, &parent, "run-p").await;
     let a_run = start_run(pool, &a, "run-a").await;
@@ -571,7 +571,7 @@ async fn a_parent_waits_without_decisions_and_resumes_once_when_its_children_fin
         .contains(&(parent.clone(), Deferral::Dependencies)));
     assert!(handler.turns_for(&parent).is_empty());
 
-    report(pool, &parent, "progress-1", now).await.unwrap();
+    report(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &parent, "progress-1", now).await.unwrap();
     for minute in 1..=3 {
         let tick = scheduler.tick(now + secs(60 * minute)).await.unwrap();
         assert!(tick
@@ -636,12 +636,12 @@ async fn a_failed_child_releases_its_parent_once_and_is_not_success() {
     let a = admit(&fixture, "child-a").await;
     let b = admit(&fixture, "child-b").await;
     for child in [&a, &b] {
-        add_dependency(pool, &parent, &WaitTarget::ChildGoal(child.clone()))
+        add_dependency(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &parent, &WaitTarget::ChildGoal(child.clone()))
             .await
             .unwrap();
     }
     let handler = Recorder::applying(pool);
-    let scheduler = WakeScheduler::new(pool.clone(), handler.clone());
+    let scheduler = WakeScheduler::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), handler.clone());
     let parent_run = start_run(pool, &parent, "run-p").await;
     let a_run = start_run(pool, &a, "run-a").await;
     start_run(pool, &b, "run-b").await;
@@ -678,12 +678,12 @@ async fn duplicate_and_out_of_order_child_reports_do_not_unblock_twice() {
     let a = admit(&fixture, "child-a").await;
     let b = admit(&fixture, "child-b").await;
     for child in [&a, &b] {
-        add_dependency(pool, &parent, &WaitTarget::ChildGoal(child.clone()))
+        add_dependency(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &parent, &WaitTarget::ChildGoal(child.clone()))
             .await
             .unwrap();
     }
     let handler = Recorder::plain();
-    let scheduler = WakeScheduler::new(pool.clone(), handler.clone());
+    let scheduler = WakeScheduler::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), handler.clone());
     let parent_run = start_run(pool, &parent, "run-p").await;
     let a_run = start_run(pool, &a, "run-a").await;
     let b_run = start_run(pool, &b, "run-b").await;
@@ -706,7 +706,7 @@ async fn duplicate_and_out_of_order_child_reports_do_not_unblock_twice() {
     assert_eq!(count(pool, wait_events).await, recorded);
 
     let duplicate = record_wait_event(
-        pool,
+        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &a_wait,
         &format!("goal:{a}:completed"),
         WaitOutcome::Satisfied,
@@ -719,7 +719,7 @@ async fn duplicate_and_out_of_order_child_reports_do_not_unblock_twice() {
         ("late-progress", WaitOutcome::Progress),
         ("late-failure", WaitOutcome::Failed),
     ] {
-        let late = record_wait_event(pool, &a_wait, event_id, outcome, &[])
+        let late = record_wait_event(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &a_wait, event_id, outcome, &[])
             .await
             .unwrap();
         assert!(late.inserted);
@@ -759,7 +759,7 @@ async fn duplicate_and_out_of_order_child_reports_do_not_unblock_twice() {
     let done_run = start_run(pool, &done, "run-d").await;
     settle_run(pool, &done_run, "run-d").await;
     complete(pool, &done).await;
-    add_dependency(pool, &late_parent, &WaitTarget::ChildGoal(done.clone()))
+    add_dependency(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &late_parent, &WaitTarget::ChildGoal(done.clone()))
         .await
         .unwrap();
     let waits = waits_of(pool, &late_parent).await.unwrap();
@@ -786,20 +786,20 @@ async fn a_cycle_a_self_dependency_and_a_cross_owner_link_are_refused_as_400() {
     let c = admit(&fixture, "c").await;
     let waits = "SELECT COUNT(*) FROM supervisor_waits";
 
-    let own = add_dependency(pool, &a, &WaitTarget::ChildGoal(a.clone()))
+    let own = add_dependency(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &a, &WaitTarget::ChildGoal(a.clone()))
         .await
         .unwrap_err();
     assert!(matches!(own, DependencyError::SelfDependency(_)), "{own}");
     assert_eq!((own.code(), own.http_status()), ("WAIT_CYCLE", 400));
 
-    add_dependency(pool, &a, &WaitTarget::ChildGoal(b.clone()))
+    add_dependency(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &a, &WaitTarget::ChildGoal(b.clone()))
         .await
         .unwrap();
-    add_dependency(pool, &b, &WaitTarget::ChildGoal(c.clone()))
+    add_dependency(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &b, &WaitTarget::ChildGoal(c.clone()))
         .await
         .unwrap();
     let before = count(pool, waits).await;
-    let cycle = add_dependency(pool, &c, &WaitTarget::ChildGoal(a.clone()))
+    let cycle = add_dependency(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &c, &WaitTarget::ChildGoal(a.clone()))
         .await
         .unwrap_err();
     assert!(matches!(cycle, DependencyError::Cycle { .. }), "{cycle}");
@@ -808,12 +808,12 @@ async fn a_cycle_a_self_dependency_and_a_cross_owner_link_are_refused_as_400() {
 
     let stranger = owner_on(pool.clone(), STRANGER, "github.com/example/theirs").await;
     let theirs = admit(&stranger, "theirs").await;
-    let cross = add_dependency(pool, &a, &WaitTarget::ChildGoal(theirs.clone()))
+    let cross = add_dependency(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &a, &WaitTarget::ChildGoal(theirs.clone()))
         .await
         .unwrap_err();
     assert!(matches!(cross, DependencyError::CrossOwner(_)), "{cross}");
     assert_eq!((cross.code(), cross.http_status()), ("CROSS_OWNER", 400));
-    let reverse = add_dependency(pool, &theirs, &WaitTarget::ChildGoal(a.clone()))
+    let reverse = add_dependency(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &theirs, &WaitTarget::ChildGoal(a.clone()))
         .await
         .unwrap_err();
     assert_eq!(reverse.http_status(), 400);
@@ -832,7 +832,7 @@ async fn a_restart_recovers_pending_ready_events_from_the_durable_cursor() {
     let pool = &fixture.pool;
     let parent = admit(&fixture, "parent").await;
     let child = admit(&fixture, "child").await;
-    add_dependency(pool, &parent, &WaitTarget::ChildGoal(child.clone()))
+    add_dependency(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &parent, &WaitTarget::ChildGoal(child.clone()))
         .await
         .unwrap();
     let parent_run = start_run(pool, &parent, "run-p").await;
@@ -853,7 +853,7 @@ async fn a_restart_recovers_pending_ready_events_from_the_durable_cursor() {
     // First start: the hub stops before the handler acknowledges.
     let pool = file_pool(&path).await;
     let stopping = Arc::new(Recorder::new(None, 1));
-    let first = WakeScheduler::new(pool.clone(), stopping.clone())
+    let first = WakeScheduler::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), stopping.clone())
         .tick(epoch())
         .await
         .unwrap();
@@ -879,7 +879,7 @@ async fn a_restart_recovers_pending_ready_events_from_the_durable_cursor() {
     // Second start: the same turn is delivered once.
     let pool = file_pool(&path).await;
     let handler = Recorder::applying(&pool);
-    let scheduler = WakeScheduler::new(pool.clone(), handler.clone());
+    let scheduler = WakeScheduler::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), handler.clone());
     let second = scheduler.tick(epoch() + secs(5)).await.unwrap();
     assert_eq!(second.delivered, vec![pending_turn]);
     let turn = handler.last();
@@ -902,9 +902,9 @@ async fn a_deadline_waits_for_a_busy_worker_and_is_delivered_when_it_goes_idle()
     let goal = admit(&fixture, "deadline").await;
     let request = start_run(pool, &goal, "run-1").await;
     let handler = Recorder::applying(pool);
-    let scheduler = WakeScheduler::new(pool.clone(), handler.clone());
+    let scheduler = WakeScheduler::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), handler.clone());
     let t0 = epoch();
-    schedule_deadline(pool, &goal, "deadline-1", t0 + secs(10))
+    schedule_deadline(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal, "deadline-1", t0 + secs(10))
         .await
         .unwrap();
 
@@ -947,7 +947,7 @@ async fn the_loop_recovers_at_start_and_delivers_an_owner_pause_without_delay() 
     let (probe, mut ticks) = mpsc::unbounded_channel();
     let clock = Arc::new(ManualClock(Mutex::new(epoch())));
     let wake = Arc::new(Notify::new());
-    let scheduler = WakeScheduler::new(pool.clone(), handler.clone())
+    let scheduler = WakeScheduler::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), handler.clone())
         .with_clock(clock.clone())
         .with_rescan(Duration::from_secs(3600))
         .with_tick_probe(probe);
@@ -958,7 +958,7 @@ async fn the_loop_recovers_at_start_and_delivers_an_owner_pause_without_delay() 
     let start = timeout(DEADLINE, ticks.recv()).await.unwrap().unwrap();
     assert_eq!(start.delivered, vec![first.turn_id]);
 
-    report(pool, &goal, "rep-0", epoch()).await.unwrap();
+    report(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal, "rep-0", epoch()).await.unwrap();
     wake.notify_one();
     let batching = timeout(DEADLINE, ticks.recv()).await.unwrap().unwrap();
     assert!(batching.delivered.is_empty());
@@ -1005,7 +1005,7 @@ async fn a_settle_held_by_a_pause_stays_pending_when_the_goal_resumes_to_ready()
     let goal = admit(&fixture, "paused-settle").await;
     let request = start_run(pool, &goal, "run-1").await;
     let handler = Recorder::applying(pool);
-    let scheduler = WakeScheduler::new(pool.clone(), handler.clone());
+    let scheduler = WakeScheduler::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), handler.clone());
     pause(pool, &goal).await;
     settle_run(pool, &request, "run-1").await;
     let held = scheduler.tick(epoch()).await.unwrap();
@@ -1015,7 +1015,7 @@ async fn a_settle_held_by_a_pause_stays_pending_when_the_goal_resumes_to_ready()
 
     let paused = goal_of(pool, &goal).await.unwrap().unwrap();
     transition_goal(
-        pool,
+        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal,
         paused.revision,
         RunState::Paused,
@@ -1055,7 +1055,7 @@ async fn a_settle_held_by_a_pause_stays_pending_when_the_goal_resumes_to_ready()
 
     // The next intent at the current revision makes the ready goal busy: the settle waits.
     let ready = goal_of(pool, &goal).await.unwrap().unwrap();
-    enqueue_dispatch(pool, &goal, ready.revision, "Continue part paused-settle.")
+    enqueue_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal, ready.revision, "Continue part paused-settle.")
         .await
         .unwrap();
     let busy = scheduler.tick(epoch() + secs(3)).await.unwrap();
@@ -1073,10 +1073,10 @@ async fn a_correction_queued_while_running_does_not_hold_a_settled_goal_busy() {
     let goal = admit(&fixture, "corrected").await;
     let request = start_run(pool, &goal, "run-1").await;
     let handler = Recorder::applying(pool);
-    let scheduler = WakeScheduler::new(pool.clone(), handler.clone());
+    let scheduler = WakeScheduler::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), handler.clone());
     let running = goal_of(pool, &goal).await.unwrap().unwrap();
-    let revised = revise_goal(pool, &goal, running.revision).await.unwrap();
-    enqueue_dispatch(pool, &goal, revised.revision, "Do the corrected part.")
+    let revised = revise_goal(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal, running.revision).await.unwrap();
+    enqueue_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal, revised.revision, "Do the corrected part.")
         .await
         .unwrap();
     settle_run(pool, &request, "run-1").await;
@@ -1097,7 +1097,7 @@ async fn a_correction_queued_while_running_does_not_hold_a_settled_goal_busy() {
     assert_eq!(unconsumed(pool, &goal, "turn_settled").await, 0);
 
     transition_goal(
-        pool,
+        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal,
         verifying.revision,
         RunState::Verifying,
@@ -1143,7 +1143,7 @@ async fn a_report_backlog_on_one_goal_never_starves_an_owner_pause_on_another() 
     .unwrap();
     pause(pool, &paused).await;
     let handler = Recorder::plain();
-    let scheduler = WakeScheduler::new(pool.clone(), handler.clone());
+    let scheduler = WakeScheduler::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), handler.clone());
 
     let tick = scheduler.tick(epoch() + secs(60)).await.unwrap();
     let turns = handler.turns_for(&paused);
@@ -1197,7 +1197,7 @@ async fn a_settle_from_a_fenced_generation_wakes_nothing() {
     .unwrap();
     settle_run(pool, &current_run, "run-c").await;
     let handler = Recorder::plain();
-    let scheduler = WakeScheduler::new(pool.clone(), handler.clone());
+    let scheduler = WakeScheduler::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), handler.clone());
     let tick = scheduler.tick(epoch()).await.unwrap();
     assert!(tick.events > 0);
     let settles = |goal: &str| {
@@ -1231,13 +1231,13 @@ async fn a_child_end_applied_before_its_wait_existed_is_reconciled_by_the_sweep(
     let child_run = start_run(pool, &child, "run-c").await;
     settle_run(pool, &child_run, "run-c").await;
     complete(pool, &child).await;
-    let scheduler = WakeScheduler::new(pool.clone(), Recorder::plain());
+    let scheduler = WakeScheduler::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), Recorder::plain());
     let before = scheduler.tick(epoch()).await.unwrap();
     assert!(before.events > 0);
     assert_eq!(before.resolved_waits, 0, "no wait existed yet");
 
     // `add_wait` is the bare store write; `add_dependency` would reconcile the wait itself.
-    add_wait(pool, &parent, &WaitTarget::ChildGoal(child.clone()))
+    add_wait(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &parent, &WaitTarget::ChildGoal(child.clone()))
         .await
         .unwrap();
     let swept = scheduler.tick(epoch() + secs(1)).await.unwrap();
@@ -1258,7 +1258,7 @@ async fn applied_state_events_are_pruned_only_past_retention() {
     let pool = &fixture.pool;
     let goal = admit(&fixture, "pruned").await;
     start_run(pool, &goal, "run-1").await;
-    let scheduler = WakeScheduler::new(pool.clone(), Recorder::plain());
+    let scheduler = WakeScheduler::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), Recorder::plain());
     scheduler.tick(epoch()).await.unwrap();
     let first = count(pool, "SELECT MIN(seq) FROM supervisor_state_events").await;
     let logged = count(pool, "SELECT COUNT(*) FROM supervisor_state_events").await;
@@ -1348,14 +1348,14 @@ async fn a_failing_judge_keeps_doubling_backoff_across_restarts() {
         clock: Arc::clone(&clock),
     });
     let calls = || judge.calls.load(Ordering::SeqCst);
-    let scheduler = WakeScheduler::new(pool.clone(), handler.clone())
+    let scheduler = WakeScheduler::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), handler.clone())
         .with_judge(judge.clone())
         .with_clock(clock.clone());
     scheduler.tick(epoch()).await.unwrap();
     assert_eq!(calls(), 0, "a settle is never judged");
 
     let t0 = epoch() + secs(100);
-    report(pool, &goal, "rep-0", t0).await.unwrap();
+    report(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal, "rep-0", t0).await.unwrap();
     clock.set(t0 + secs(30));
     let failed = scheduler.tick(clock.now()).await.unwrap();
     assert_eq!(
@@ -1367,7 +1367,7 @@ async fn a_failing_judge_keeps_doubling_backoff_across_restarts() {
     drop(scheduler);
     fixture.pool.close().await;
     let pool = file_pool(&path).await;
-    let scheduler = WakeScheduler::new(pool.clone(), handler.clone())
+    let scheduler = WakeScheduler::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), handler.clone())
         .with_judge(judge.clone())
         .with_clock(clock.clone());
     clock.set(t0 + secs(90));
@@ -1386,7 +1386,7 @@ async fn a_failing_judge_keeps_doubling_backoff_across_restarts() {
     drop(scheduler);
     pool.close().await;
     let pool = file_pool(&path).await;
-    let scheduler = WakeScheduler::new(pool.clone(), handler.clone())
+    let scheduler = WakeScheduler::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), handler.clone())
         .with_judge(judge.clone())
         .with_clock(clock.clone());
     clock.set(t0 + secs(180));
@@ -1427,11 +1427,11 @@ async fn an_owner_pause_reaches_the_loop_through_the_store_poke() {
         ..Recorder::new(None, 0)
     });
     let (probe, mut ticks) = mpsc::unbounded_channel();
-    let scheduler = WakeScheduler::new(pool.clone(), handler.clone())
+    let scheduler = WakeScheduler::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), handler.clone())
         .with_clock(Arc::new(ManualClock(Mutex::new(epoch()))))
         .with_rescan(Duration::from_secs(3600))
         .with_tick_probe(probe);
-    let task = tokio::spawn(scheduler.run(wake_signal()));
+    let task = tokio::spawn(scheduler.run(crate::supervisor::SupervisorRuntime::of_test_thread().wake_signal()));
     // The start tick has run: the loop now sleeps on the signal or the hour.
     timeout(DEADLINE, ticks.recv()).await.unwrap().unwrap();
 
@@ -1472,11 +1472,11 @@ async fn a_wake_turns_model_call_carries_its_cause_and_merged_event_ids() {
     settle_run(pool, &request, "run-1").await;
     let handler = Recorder::plain();
     let judge = Arc::new(CauseJudge(Mutex::new(Vec::new())));
-    let scheduler = WakeScheduler::new(pool.clone(), handler.clone()).with_judge(judge.clone());
+    let scheduler = WakeScheduler::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), handler.clone()).with_judge(judge.clone());
     scheduler.tick(epoch()).await.unwrap();
     let t0 = epoch() + secs(100);
     for (offset, event_id) in [(0, "rep-a"), (1, "rep-b")] {
-        report(pool, &goal, event_id, t0 + secs(offset)).await.unwrap();
+        report(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal, event_id, t0 + secs(offset)).await.unwrap();
     }
     let due = scheduler.tick(t0 + secs(30)).await.unwrap();
     assert_eq!(due.delivered.len(), 1);
@@ -1509,7 +1509,7 @@ async fn busy_wake_retry_ticks_write_zero_wal_bytes() {
     let request = start_run(&pool, &goal, "run-1").await;
     settle_run(&pool, &request, "run-1").await;
     let handler = Arc::new(Recorder::new(None, 60));
-    let scheduler = WakeScheduler::new(pool.clone(), handler.clone());
+    let scheduler = WakeScheduler::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), handler.clone());
 
     // First tick applies the settle event and opens the pending turn.
     scheduler.tick(epoch()).await.unwrap();

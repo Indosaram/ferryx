@@ -34,6 +34,7 @@ pub(super) fn insert_pending(state_token: &str, provider: &str) {
             redirect_uri: "http://localhost".to_string(),
             expected_google_sub: None,
             reauthorize_account_id: None,
+            scope_profile: None,
             created_at: Instant::now(),
         },
     );
@@ -50,6 +51,7 @@ fn insert_pending_reauthorization(state_token: &str, account_id: &str) {
             redirect_uri: "http://localhost".to_string(),
             expected_google_sub: None,
             reauthorize_account_id: Some(account_id.to_string()),
+            scope_profile: None,
             created_at: Instant::now(),
         },
     );
@@ -145,6 +147,7 @@ fn gmail_authorization_url_supports_encoded_login_hint_and_incremental_grants() 
             login_hint: Some("person+mail@example.com".to_string()),
             expected_google_sub: Some("main-google-sub".to_string()),
             reauthorize_account_id: None,
+            scope_profile: None,
         },
     )
     .unwrap();
@@ -173,6 +176,7 @@ fn outlook_authorization_url_omits_google_incremental_grants() {
             login_hint: Some("person@example.com".to_string()),
             expected_google_sub: None,
             reauthorize_account_id: None,
+            scope_profile: None,
         },
     )
     .unwrap();
@@ -237,6 +241,7 @@ fn start_rejects_whitespace_only_expected_google_subject() {
             login_hint: None,
             expected_google_sub: Some(" \t\n ".to_string()),
             reauthorize_account_id: None,
+            scope_profile: None,
         },
     );
     assert!(
@@ -254,6 +259,7 @@ fn start_trims_surrounding_expected_google_subject_before_capture() {
             login_hint: None,
             expected_google_sub: Some("  google-subject-1\t".to_string()),
             reauthorize_account_id: None,
+            scope_profile: None,
         },
     )
     .unwrap();
@@ -393,6 +399,7 @@ fn complete_same_google_subject_creates_account_and_stores_only_mail_credentials
             login_hint: Some("newuser@gmail.com".to_string()),
             expected_google_sub: Some("google-subject-1".to_string()),
             reauthorize_account_id: None,
+            scope_profile: None,
         },
     )
     .unwrap();

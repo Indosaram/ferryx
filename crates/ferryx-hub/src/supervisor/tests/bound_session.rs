@@ -69,7 +69,7 @@ fn work() -> SubmitWork {
 }
 
 async fn admit(pool: &SqlitePool, message_id: &str, choices: OwnerChoices) -> (String, String) {
-    match submit_work(pool, &actor(OWNER, message_id, choices), &work()).await.unwrap() {
+    match submit_work(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor(OWNER, message_id, choices), &work()).await.unwrap() {
         SubmitOutcome::Admitted(work) => (work.receipt.goal_id, work.receipt.dispatch_request_id),
         other => panic!("expected an admitted goal, got {other:?}"),
     }
@@ -81,7 +81,7 @@ async fn count(pool: &SqlitePool, sql: &str) -> i64 {
 
 /// The dispatcher of a hub on another machine: `PAIRED` is a paired host to it.
 fn dispatcher(pool: &SqlitePool, control: Arc<RecordingControl>) -> Dispatcher {
-    Dispatcher::new(pool.clone(), control, Arc::new(FixedLauncher::new("never-launched")), LOCAL_HOST_ID)
+    Dispatcher::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), control, Arc::new(FixedLauncher::new("never-launched")), LOCAL_HOST_ID)
 }
 
 #[tokio::test]
@@ -163,7 +163,7 @@ async fn a_paired_pane_that_accepts_without_a_start_receipt_stays_uncertain_and_
 #[tokio::test]
 async fn only_the_owner_can_choose_a_pane() {
     let pool = owner_pool().await;
-    let refused = submit_work(&pool, &actor("slack:T1:U-stranger", "m-1", pane_choice(PANE)), &work())
+    let refused = submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("slack:T1:U-stranger", "m-1", pane_choice(PANE)), &work())
         .await
         .unwrap_err();
     assert_eq!(refused.code(), "UNAUTHORIZED", "{refused}");
@@ -174,7 +174,7 @@ async fn only_the_owner_can_choose_a_pane() {
     assert!(smuggled.is_err(), "SubmitWork must not accept a session from the model");
     // A pane choice without its host, or on another host than the goal's, is refused.
     let hostless = OwnerChoices { session_id: Some(PANE.into()), ..OwnerChoices::default() };
-    let error = submit_work(&pool, &actor(OWNER, "m-2", hostless), &work()).await.unwrap_err();
+    let error = submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor(OWNER, "m-2", hostless), &work()).await.unwrap_err();
     assert_eq!(error.code(), "INVALID_REQUEST", "{error}");
     for table in ["supervisor_goals", "supervisor_execution_bindings", "supervisor_dispatches"] {
         assert_eq!(count(&pool, &format!("SELECT COUNT(*) FROM {table}")).await, 0, "{table}");
@@ -185,18 +185,18 @@ async fn only_the_owner_can_choose_a_pane() {
 async fn a_pane_bound_to_an_open_goal_is_not_bound_twice() {
     let pool = owner_pool().await;
     let (first, _) = admit(&pool, "m-1", pane_choice(PANE)).await;
-    let error = submit_work(&pool, &actor(OWNER, "m-2", pane_choice(PANE)), &work())
+    let error = submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor(OWNER, "m-2", pane_choice(PANE)), &work())
         .await
         .unwrap_err();
     assert_eq!(error.code(), SESSION_ALREADY_BOUND, "{error}");
     assert!(error.to_string().contains(&first), "{error}");
     assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 1);
     // A replay of the first admission is still answered, not refused.
-    let replay = submit_work(&pool, &actor(OWNER, "m-1", pane_choice(PANE)), &work()).await.unwrap();
+    let replay = submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor(OWNER, "m-1", pane_choice(PANE)), &work()).await.unwrap();
     assert!(matches!(replay, SubmitOutcome::Admitted(work) if work.duplicate && work.receipt.goal_id == first));
     // Once the first goal is cancelled the pane is free again.
     let goal = goal_of(&pool, &first).await.unwrap().unwrap();
-    transition_goal(&pool, &first, goal.revision, goal.run_state, RunState::Cancelled, Some("owner cancel"))
+    transition_goal(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &first, goal.revision, goal.run_state, RunState::Cancelled, Some("owner cancel"))
         .await
         .unwrap();
     let (second, _) = admit(&pool, "m-3", pane_choice(PANE)).await;
@@ -208,27 +208,27 @@ async fn a_pane_is_released_when_its_goal_completes() {
     let pool = owner_pool().await;
     let (first, request_id) = admit(&pool, "m-1", pane_choice(PANE)).await;
     let goal = goal_of(&pool, &first).await.unwrap().unwrap();
-    claim_dispatch(&pool, &request_id, goal.revision, 1).await.unwrap();
-    confirm_claim_before_transmit(&pool, &request_id).await.unwrap();
-    record_receipt(&pool, &request_id, 1, &Receipt::Accepted).await.unwrap();
+    claim_dispatch(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id, goal.revision, 1).await.unwrap();
+    confirm_claim_before_transmit(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id).await.unwrap();
+    record_receipt(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id, 1, &Receipt::Accepted).await.unwrap();
     let run_id = pty_run_id(PANE, RecordingControl::EPOCH, 1);
     let started = Receipt::Started { run_id: run_id.clone(), provider_session_id: PANE.into() };
-    record_receipt(&pool, &request_id, 1, &started).await.unwrap();
-    transition_goal(&pool, &first, goal.revision, RunState::Dispatching, RunState::Running, None)
+    record_receipt(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id, 1, &started).await.unwrap();
+    transition_goal(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &first, goal.revision, RunState::Dispatching, RunState::Running, None)
         .await
         .unwrap();
     // While the goal runs (and while it is verified) the pane stays bound to it.
-    let refused = submit_work(&pool, &actor(OWNER, "m-2", pane_choice(PANE)), &work()).await.unwrap_err();
+    let refused = submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor(OWNER, "m-2", pane_choice(PANE)), &work()).await.unwrap_err();
     assert_eq!(refused.code(), SESSION_ALREADY_BOUND, "{refused}");
     let settled = Receipt::Settled { run_id, provider_session_id: PANE.into() };
-    record_receipt(&pool, &request_id, 1, &settled).await.unwrap();
+    record_receipt(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id, 1, &settled).await.unwrap();
     let goal = goal_of(&pool, &first).await.unwrap().unwrap();
-    transition_goal(&pool, &first, goal.revision, goal.run_state, RunState::Verifying, None)
+    transition_goal(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &first, goal.revision, goal.run_state, RunState::Verifying, None)
         .await
         .unwrap();
-    let refused = submit_work(&pool, &actor(OWNER, "m-3", pane_choice(PANE)), &work()).await.unwrap_err();
+    let refused = submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor(OWNER, "m-3", pane_choice(PANE)), &work()).await.unwrap_err();
     assert_eq!(refused.code(), SESSION_ALREADY_BOUND, "{refused}");
-    transition_goal(&pool, &first, goal.revision, RunState::Verifying, RunState::Completed, Some("verified"))
+    transition_goal(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &first, goal.revision, RunState::Verifying, RunState::Completed, Some("verified"))
         .await
         .unwrap();
     let (second, _) = admit(&pool, "m-4", pane_choice(PANE)).await;

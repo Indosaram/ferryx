@@ -32,7 +32,12 @@ pub struct LegacyPeer {
     known_sessions: Arc<RwLock<Vec<String>>>,
     protocol_version: Arc<RwLock<u32>>,
     manifest_path: Option<PathBuf>,
+    /// One predecessor attach per session, shared by every recovery reader. See
+    /// [`LegacyPeer::recovery_subscription`].
+    recovery_feeds: Arc<parking_lot::Mutex<std::collections::HashMap<String, std::sync::Weak<RecoveryFeed>>>>,
 }
+
+type RecoveryFeed = tokio::sync::watch::Sender<Option<crate::remote::backend::RemoteRecoveryStatus>>;
 
 #[cfg(unix)]
 type LegacyReadHalf = tokio::net::unix::OwnedReadHalf;
@@ -62,6 +67,7 @@ impl LegacyPeer {
             known_sessions: Arc::new(RwLock::new(initial_sessions)),
             protocol_version: Arc::new(RwLock::new(DAEMON_PROTOCOL_VERSION)),
             manifest_path: None,
+            recovery_feeds: Arc::default(),
         }
     }
 
@@ -744,7 +750,6 @@ impl LegacyPeer {
         &self,
         id: &str,
     ) -> Result<Option<crate::remote::backend::RecoveryStream>, String> {
-        use crate::remote::backend::RemoteRecoveryStatus;
         let details = match self
             .send_request(&DaemonRequest::RemoteSessionDetails {
                 session_id: id.into(),
@@ -759,61 +764,109 @@ impl LegacyPeer {
         if details.is_none() {
             return Ok(None);
         }
-        let (mut reader, mut write) = self.connect_and_handshake().await?;
+        self.recovery_subscription(id).await.map(Some)
+    }
 
-        let request = DaemonRequest::Attach {
-            session_id: id.into(),
-            after_sequence: None,
-            control_only: false,
-            binary_output: false,
-        };
-        let mut wire = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
-        wire.push(b'\n');
-        write.write_all(&wire).await.map_err(|e| e.to_string())?;
-        let mut line = String::new();
-        tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line))
-            .await
-            .map_err(|_| "Recovery attach timed out")?
-            .map_err(|e| e.to_string())?;
-        let response: DaemonResponse = serde_json::from_str(&line).map_err(|e| e.to_string())?;
-        if !matches!(response, DaemonResponse::AttachOk { .. }) {
-            return Err("Recovery attach rejected".into());
-        }
-        // The attach stream supplies its own initial status, avoiding a stale
-        // independent Describe snapshot racing the subscription. Own both halves
-        // in the stream so socket cancellation closes the daemon subscription.
-        // A predecessor re-sends its status with every output read; only a new (state,
-        // generation) pair is yielded, and the first one always is.
-        Ok(Some(Box::pin(futures_util::stream::unfold(
-            (reader, write, None::<RemoteRecoveryStatus>),
-            |(mut reader, write, last)| async move {
-                loop {
-                    let mut line = String::new();
-                    match reader.read_line(&mut line).await {
-                        Ok(0) | Err(_) => return None,
-                        Ok(_) => {}
-                    }
-                    match serde_json::from_str::<DaemonStreamMessage<'_>>(&line) {
-                        Ok(DaemonStreamMessage::RemoteStatus {
-                            state, generation, ..
-                        }) => {
-                            let status = RemoteRecoveryStatus { state, generation };
-                            if last.as_ref() == Some(&status) {
-                                crate::daemon::perf_counters::increment(crate::daemon::perf_counters::Counter::LegacyStatusSuppressed);
-                                continue;
-                            }
-                            crate::daemon::perf_counters::increment(crate::daemon::perf_counters::Counter::LegacyStatusForwarded);
-                            return Some((
-                                status.clone(),
-                                (reader, write, Some(status)),
-                            ));
-                        }
-                        Ok(DaemonStreamMessage::Exit { .. }) | Err(_) => return None,
-                        _ => {}
-                    }
+    /// The recovery status of `id`, fed by a single attach to the predecessor that every caller
+    /// shares.
+    ///
+    /// Each caller used to open its own attach connection and hold it for as long as its stream
+    /// lived, so a caller that never dropped its stream (a gateway socket whose close was never
+    /// observed) kept a descriptor open for good. Measured on 2026-12-13: a daemon accumulated
+    /// ~10,800 such connections at ~90 a minute, passed OPEN_MAX, and every later process spawn
+    /// (`ssh` included) failed with EBADF. Sharing one connection per session bounds the
+    /// descriptors to the sessions still routed to a predecessor. The connection ends when the
+    /// predecessor ends the stream or the last reader drops; the registry holds only a weak
+    /// reference, so it never keeps a feed alive by itself.
+    async fn recovery_subscription(
+        &self,
+        id: &str,
+    ) -> Result<crate::remote::backend::RecoveryStream, String> {
+        let shared = self.recovery_feeds.lock().get(id).and_then(std::sync::Weak::upgrade);
+        let receiver = match shared {
+            Some(feed) => feed.subscribe(),
+            None => {
+                let (mut reader, mut write) = self.connect_and_handshake().await?;
+                let request = DaemonRequest::Attach {
+                    session_id: id.into(),
+                    after_sequence: None,
+                    control_only: false,
+                    binary_output: false,
+                };
+                let mut wire = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
+                wire.push(b'\n');
+                write.write_all(&wire).await.map_err(|e| e.to_string())?;
+                let mut line = String::new();
+                tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line))
+                    .await
+                    .map_err(|_| "Recovery attach timed out")?
+                    .map_err(|e| e.to_string())?;
+                let response: DaemonResponse =
+                    serde_json::from_str(&line).map_err(|e| e.to_string())?;
+                if !matches!(response, DaemonResponse::AttachOk { .. }) {
+                    return Err("Recovery attach rejected".into());
                 }
+                let (feed, receiver) = tokio::sync::watch::channel(None);
+                let feed = Arc::new(feed);
+                let mut feeds = self.recovery_feeds.lock();
+                feeds.retain(|_, feed| feed.strong_count() > 0);
+                feeds.insert(id.to_owned(), Arc::downgrade(&feed));
+                drop(feeds);
+                // The attach stream supplies its own initial status, avoiding a stale independent
+                // Describe snapshot racing the subscription. The task owns both halves, so the
+                // predecessor subscription closes as soon as the task ends.
+                tokio::spawn(async move {
+                    let _write = write;
+                    loop {
+                        let mut line = String::new();
+                        tokio::select! {
+                            _ = feed.closed() => return,
+                            read = reader.read_line(&mut line) => match read {
+                                Ok(0) | Err(_) => return,
+                                Ok(_) => {}
+                            },
+                        }
+                        match serde_json::from_str::<DaemonStreamMessage<'_>>(&line) {
+                            Ok(DaemonStreamMessage::RemoteStatus {
+                                state, generation, ..
+                            }) => {
+                                // A predecessor re-sends its status with every output read; only a
+                                // new (state, generation) pair wakes the readers.
+                                let status = crate::remote::backend::RemoteRecoveryStatus {
+                                    state,
+                                    generation,
+                                };
+                                let forwarded = feed.send_if_modified(|last| {
+                                    if last.as_ref() == Some(&status) {
+                                        return false;
+                                    }
+                                    *last = Some(status);
+                                    true
+                                });
+                                crate::daemon::perf_counters::increment(if forwarded {
+                                    crate::daemon::perf_counters::Counter::LegacyStatusForwarded
+                                } else {
+                                    crate::daemon::perf_counters::Counter::LegacyStatusSuppressed
+                                });
+                            }
+                            Ok(DaemonStreamMessage::Exit { .. }) | Err(_) => return,
+                            _ => {}
+                        }
+                    }
+                });
+                receiver
+            }
+        };
+        Ok(Box::pin(futures_util::stream::unfold(
+            (receiver, true),
+            |(mut receiver, first)| async move {
+                if !first && receiver.changed().await.is_err() {
+                    return None;
+                }
+                let status = receiver.wait_for(Option::is_some).await.ok()?.clone()?;
+                Some((status, (receiver, false)))
             },
-        ))))
+        )))
     }
 }
 
@@ -1666,13 +1719,15 @@ mod legacy_recovery_tests {
             tokio::time::timeout(Duration::from_secs(10), stream.collect())
                 .await
                 .expect("the recovery stream must end at the exit frame");
+        // The shared feed is a watch channel, so a reader may skip an intermediate transition, but
+        // it must never see the same status twice in a row and must end on the last one.
+        assert!(
+            statuses.windows(2).all(|pair| pair[0] != pair[1]),
+            "a repeated status reached the reader: {statuses:?}"
+        );
         assert_eq!(
-            statuses,
-            vec![
-                RemoteRecoveryStatus { state: S::Connected, generation: 1 },
-                RemoteRecoveryStatus { state: S::Reconnecting, generation: 1 },
-                RemoteRecoveryStatus { state: S::Reconnecting, generation: 2 },
-            ]
+            statuses.last(),
+            Some(&RemoteRecoveryStatus { state: S::Reconnecting, generation: 2 })
         );
         predecessor.abort();
     }

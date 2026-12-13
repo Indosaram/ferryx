@@ -1,47 +1,47 @@
-// Scenario `legacy` (plan todo 16): reversible legacy adoption and cutover against an isolated
-// daemon whose hub was upgraded from an omo snapshot.
+// Scenario `legacy` (hardening plan B2): an isolated daemon whose hub was upgraded from an omo
+// snapshot converts the legacy intake once at startup, keeps unadopted legacy lanes as history,
+// and brings their work back only through an explicit adoption.
 //
 // Fixture: a runner-owned omo database holding historical closed, failed and blocked lanes, one
-// safe lane (blocked, no pane), a legacy Slack session with its transcript, and two cron jobs.
-// `ferryx-cli hub migrate --from-omo` imports it into the isolated hub database before the
+// safe lane (blocked, no pane), one lane in the device's leftover shape (blocked, the id of a pane
+// that no longer runs, no legacy goal), a legacy Slack session with its transcript, and two cron
+// jobs. `ferryx-cli hub migrate --from-omo` imports it into the isolated hub database before the
 // daemon starts (the upgrade). The hub's mhc engine is a runner-owned wrapper that hides one
-// required capability while `drop-capability` names it, so the missing-capability case and the
-// happy path run on one daemon; only the hub generation restarts (`hub stop`/`hub start`), never
-// the daemon, so every PTY survives.
+// required capability while `drop-capability` names it; only the hub generation restarts
+// (`hub stop`/`hub start`), never the daemon, so every PTY survives.
 //
-// 1. Upgrade: the legacy intake is open, nothing is admitted, no lane is revived, no worker
-//    starts, and a new submit is SUPERVISOR_INTAKE_CLOSED (503).
-// 2. Missing capability: `hub cutover` is refused with MHC_CAPABILITY_MISSING and changes
-//    nothing; the legacy transcript stays readable over the hub's HTTP API.
-// 3. Cutover: the engine is restored; `hub cutover` commits the legacy stop, then the unified
-//    intake. One explicit adoption of the safe lane starts one worker; a retry is the same goal.
-// 4. Rollback: new scheduling stops (a submit is refused, nothing new is dispatched), the
-//    adopted run's receipt and its pane are unchanged, the legacy intake is reopened.
-// 5. Recovery: `hub cutover` again; the refused submit is admitted and starts.
+// 1. Startup conversion: the hub generation records the legacy stop, then the unified open, once,
+//    with the engine missing a capability (the conversion needs no engine). No lane is revived,
+//    nothing is admitted and no worker starts. The legacy transcript stays readable.
+// 2. Restart: the engine is restored by a hub generation restart; the new generation's
+//    conversion records nothing more.
+// 3. Adoption: one explicit adoption of the safe lane starts one worker; a retry is the same
+//    goal. The stale-pane lane is adopted too: its dead pane is probed and detached, so it is not
+//    refused as live. Historical lanes stay as they were.
 // Cron jobs keep their row (payload, schedule, enabled) through every step. The hub database is
-// only read, read-only.
+// only read, read-only. Legacy turns in flight at startup (pending, sent) need a live legacy pane
+// and are covered by the hub tests (`supervisor::tests::cutover`).
 import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { HarnessError, POSIX } from './harness.mjs';
 
 export const LEGACY_REQUIRED_ASSERTIONS = Object.freeze([
   'omo-snapshot-imported', 'setup-created-identity-project-and-host', 'workspace-registered', 'engine-degraded-missing-capability',
-  'upgrade-keeps-legacy-intake-open', 'upgrade-revived-no-lane', 'upgrade-started-no-worker', 'upgrade-admitted-nothing',
-  'new-autonomy-unavailable-before-cutover',
-  'cutover-refused-missing-capability', 'refused-cutover-changed-nothing', 'old-conversation-readable-without-capability',
-  'engine-ready-after-restore', 'cutover-stopped-legacy-before-enabling-unified',
+  'startup-converted-once', 'conversion-revived-no-lane', 'conversion-started-no-worker', 'conversion-admitted-nothing',
+  'old-conversation-readable-without-capability',
+  'engine-ready-after-restore', 'restart-converted-nothing-twice',
   'adoption-admitted-one-goal', 'adopted-worker-started-once', 'adoption-retry-is-duplicate', 'adoption-retry-started-nothing',
-  'historical-lanes-not-revived', 'old-transcript-not-learned',
-  'rollback-closed-unified-then-reopened-legacy', 'rollback-refuses-new-work', 'rollback-scheduled-nothing',
-  'rollback-preserved-receipts', 'rollback-preserved-panes',
-  'recutover-enabled-unified', 'recovered-request-admitted-and-started',
+  'stale-pane-lane-adopted', 'historical-lanes-not-revived', 'old-transcript-not-learned',
   'cron-jobs-untouched',
 ]);
 
 const SAFE_LANE = 'qa-legacy-safe';
+const STALE_LANE = 'qa-legacy-stale-pane';
+const STALE_PANE = 'qa-legacy-pane-gone';
 const HISTORY = Object.freeze([['qa-legacy-closed', 'closed'], ['qa-legacy-failed', 'failed'], ['qa-legacy-blocked', 'blocked']]);
 const SESSION_KEY = 'slack:CQALEGACY:1700000000.000100';
 const REQUIREMENTS = Object.freeze([{ id: 'r1', text: 'result.txt contains exactly READY', verifier: 'verify.sh exits 0' }]);
+const CONVERTED = Object.freeze(['legacy_intake_stopped', 'unified_intake_enabled']);
 
 /** The runner-owned omo snapshot: legacy lanes, one Slack session with its transcript, cron. */
 async function writeOmoSnapshot(path, { cwd, marker, transcriptMarker }) {
@@ -56,9 +56,11 @@ async function writeOmoSnapshot(path, { cwd, marker, transcriptMarker }) {
       CREATE TABLE sessions (session_key TEXT PRIMARY KEY, platform TEXT, guild_id TEXT, channel_id TEXT, thread_id TEXT, user_id TEXT, state_json TEXT, created_at TEXT, updated_at TEXT);
       CREATE TABLE messages (id TEXT PRIMARY KEY, session_key TEXT, role TEXT, content TEXT, metadata_json TEXT, created_at TEXT, sequence INTEGER);
       CREATE TABLE cron_jobs (id TEXT, session_key TEXT, expression TEXT, payload_json TEXT, enabled INTEGER, next_run_at TEXT, created_at TEXT);`);
-    const lane = db.prepare('INSERT INTO lanes VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, NULL, 3, ?)');
-    for (const [key, status] of HISTORY) lane.run(key, `History ${key}`, 'meta', cwd, '', 'meta', status, 'file marker', '2026-10-01T00:00:00Z');
-    lane.run(SAFE_LANE, `Safe fixture ${marker}`, 'meta', cwd, '', 'meta', 'blocked', 'file marker', '2026-10-01T00:00:00Z');
+    const lane = db.prepare('INSERT INTO lanes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 3, ?)');
+    for (const [key, status] of HISTORY) lane.run(key, `History ${key}`, 'meta', cwd, '', 'meta', null, status, 'file marker', '2026-10-01T00:00:00Z');
+    lane.run(SAFE_LANE, `Safe fixture ${marker}`, 'meta', cwd, '', 'meta', null, 'blocked', 'file marker', '2026-10-01T00:00:00Z');
+    // The device's real leftover shape: blocked, the id of a pane that no longer runs, no goal.
+    lane.run(STALE_LANE, `Stale pane fixture ${marker}`, 'meta', cwd, '', 'meta', STALE_PANE, 'blocked', 'file marker', '2026-10-01T00:00:00Z');
     db.prepare('INSERT INTO sessions VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?)').run(SESSION_KEY, 'slack', 'CQALEGACY', '1700000000.000100', 'UQAOWNER', '{}', '2026-10-01T00:00:00Z', '2026-10-01T00:00:00Z');
     const message = db.prepare('INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?)');
     message.run('qa-legacy-m1', SESSION_KEY, 'user', `Keep the ledger reconciled. ${transcriptMarker}`, '{}', '2026-10-01T00:00:00Z', 1);
@@ -80,7 +82,7 @@ export async function runLegacy(ctx, deps) {
   const note = (line) => {
     const stamped = `${new Date().toISOString()} ${line}`;
     transcriptLines.push(stamped);
-    ctx.evidence.appendText('task-16-cutover.log', `${stamped}\n`);
+    ctx.evidence.appendText('b2-conversion.log', `${stamped}\n`);
     ctx.log(line);
   };
   const marker = `QA_LEGACY_SAFE_${ctx.runId}`;
@@ -123,7 +125,7 @@ export async function runLegacy(ctx, deps) {
         // the daemon (and with it the hub) starts.
         const imported = await ctx.cli(['hub', 'migrate', '--from-omo', snapshot], { label: 'legacy-import', env, deadlineMs: 60_000 });
         const lanes = /^lanes (\d+)$/m.exec(imported.stdout ?? '')?.[1];
-        ctx.assert('omo-snapshot-imported', imported.code === 0 && Number(lanes) === HISTORY.length + 1, { code: imported.code, stdout: imported.stdout, stderr: imported.stderr });
+        ctx.assert('omo-snapshot-imported', imported.code === 0 && Number(lanes) === HISTORY.length + 2, { code: imported.code, stdout: imported.stdout, stderr: imported.stderr });
         note(`hub migrate --from-omo exited ${imported.code}; lanes ${lanes}`);
         return env;
       },
@@ -136,17 +138,7 @@ export async function runLegacy(ctx, deps) {
     const lanesBefore = laneRows();
     ctx.evidence.writeJson('legacy/imported.json', { cron: cronBefore, lanes: lanesBefore });
     const cronSnapshots = [{ step: 'imported', rows: cronBefore }];
-    const intake = async (step) => {
-      const result = await ctx.cli(['hub', 'intake'], { label: `legacy-intake-${step}`, env });
-      ctx.evidence.appendJsonl('legacy/intake.jsonl', { step, code: result.code, json: result.json, at: new Date().toISOString() });
-      return result.json?.intake ?? null;
-    };
-    const hubOp = async (op, step) => {
-      const result = await ctx.cli(['hub', op], { label: `legacy-${op}-${step}`, env });
-      ctx.evidence.appendJsonl('legacy/control.jsonl', { step, op, code: result.code, json: result.json, at: new Date().toISOString() });
-      note(`hub ${op} (${step}): exit ${result.code} ${JSON.stringify(result.json?.code ? { code: result.json.code } : { steps: result.json?.steps, intake: result.json?.intake })}`);
-      return result;
-    };
+    const conversionLog = () => hub.all('SELECT step FROM supervisor_cutover_log ORDER BY id').map((row) => row.step);
     let requestSeq = 0;
     const request = async (label, envelope) => {
       requestSeq += 1;
@@ -160,26 +152,24 @@ export async function runLegacy(ctx, deps) {
     };
     const projectId = hub.one('SELECT project_id FROM supervisor_projects LIMIT 1')?.project_id ?? null;
 
-    // 1. Upgrade, with the engine missing a capability.
+    // 1. Startup conversion, with the engine missing a capability.
     const degraded = await mhc.awaitEngine(ctx, env, 'legacy-degraded', (json) => json?.engine?.state === 'degraded' && json?.hubOpen === true, 120_000);
     ctx.assert('engine-degraded-missing-capability', degraded?.engine?.faultCode === 'MHC_CAPABILITY_MISSING', degraded?.engine ?? null);
-    const upgraded = await intake('upgrade');
-    ctx.assert('upgrade-keeps-legacy-intake-open', upgraded?.legacy === 'open' && upgraded?.unifiedOpen === false && upgraded?.legacyHistory === true, upgraded);
-    ctx.assert('upgrade-revived-no-lane', JSON.stringify(laneRows()) === JSON.stringify(lanesBefore)
-      && lanesBefore.every((row) => row.omo_thread_id === null), { lanes: laneRows() });
-    const submitEnvelope = { requestId: `qa-legacy-new-${ctx.runId}`, projectId, action: 'submit', payload: { request: deps.work.instruction, work: deps.work } };
-    const early = await request('submit-before-cutover', submitEnvelope);
-    ctx.assert('new-autonomy-unavailable-before-cutover', early.code !== 0 && early.json?.code === 'SUPERVISOR_INTAKE_CLOSED' && early.json?.status === 503, early.json);
-    ctx.assert('upgrade-admitted-nothing', hub.count('SELECT COUNT(*) AS n FROM supervisor_goals') === 0
+    const converted = await deps.waitForChange(ctx, 'startup conversion recorded', hubDir, () => {
+      const log = conversionLog();
+      return { done: log.length >= CONVERTED.length, log };
+    }, 120_000);
+    ctx.evidence.writeJson('legacy/conversion.json', converted);
+    ctx.assert('startup-converted-once', JSON.stringify(converted.log) === JSON.stringify(CONVERTED)
+      && hub.count("SELECT COUNT(*) AS n FROM supervisor_cutover WHERE legacy_intake = 'stopped' AND unified_intake = 'open'") === 1, converted);
+    note(`startup conversion recorded: ${converted.log.join(', ')}`);
+    // Startup reconciliation may clear the stale lane's dead pane id (it detaches, never revives):
+    // statuses never change, and no other lane's pane does either.
+    const shape = (rows) => JSON.stringify(rows.map((row) => [row.key, row.status, row.key === STALE_LANE ? null : row.omo_thread_id]));
+    ctx.assert('conversion-revived-no-lane', shape(laneRows()) === shape(lanesBefore), { before: lanesBefore, after: laneRows() });
+    ctx.assert('conversion-admitted-nothing', hub.count('SELECT COUNT(*) AS n FROM supervisor_goals') === 0
       && hub.count('SELECT COUNT(*) AS n FROM supervisor_dispatches') === 0, {});
-    ctx.assert('upgrade-started-no-worker', deps.readWorkerLogs(h.workerLogs).length === 0, {});
-
-    // 2. Missing capability: the cutover is refused and nothing changes.
-    const refused = await hubOp('cutover', 'missing-capability');
-    ctx.assert('cutover-refused-missing-capability', refused.code !== 0 && refused.json?.status === 'failed' && refused.json?.code === 'MHC_CAPABILITY_MISSING', refused.json);
-    const afterRefusal = await intake('after-refused-cutover');
-    ctx.assert('refused-cutover-changed-nothing', afterRefusal?.legacy === 'open' && afterRefusal?.unifiedOpen === false
-      && hub.count('SELECT COUNT(*) AS n FROM supervisor_cutover_log') === 0, afterRefusal);
+    ctx.assert('conversion-started-no-worker', deps.readWorkerLogs(h.workerLogs).length === 0, {});
     // The hub's HTTP listener binds asynchronously after the hub opens.
     const bound = await deps.hubStatusUntil(ctx, env, 'legacy-http', { accept: (result) => result.code === 0 && result.json?.http?.bound === true });
     if (!bound.ok) throw new HarnessError('HUB_HTTP_UNBOUND', 'the hub HTTP listener did not bind', bound.result?.json ?? null);
@@ -192,23 +182,20 @@ export async function runLegacy(ctx, deps) {
     ctx.evidence.writeJson('legacy/old-conversation.json', transcript);
     ctx.assert('old-conversation-readable-without-capability', transcript?.status === 200 && transcript.body?.total === 2
       && transcript.body.items?.[0]?.content?.includes(transcriptMarker), transcript);
+    cronSnapshots.push({ step: 'converted', rows: cronRows() });
 
-    // 3. Engine restored (hub generation restart only), then cutover and one adoption.
+    // 2. Engine restored by a hub generation restart; the new generation converts nothing twice.
     writeFileSync(dropFile, '');
-    const childrenBefore = await h.children('before-restore');
     if (!await deps.hubControl(ctx, env, 'stop', 'legacy-restore')) throw new HarnessError('HUB_CONTROL_FAILED', 'hub stop failed');
     if (!await deps.hubControl(ctx, env, 'start', 'legacy-restore')) throw new HarnessError('HUB_CONTROL_FAILED', 'hub start failed');
     const ready = await mhc.awaitEngine(ctx, env, 'legacy-ready', (json) => json?.engine?.state === 'ready' && json?.hubOpen === true, 120_000);
     ctx.assert('engine-ready-after-restore', ready?.engine?.state === 'ready', ready?.engine ?? null);
-    const cut = await hubOp('cutover', 'first');
-    const firstLog = hub.all('SELECT step FROM supervisor_cutover_log ORDER BY id').map((row) => row.step);
-    ctx.assert('cutover-stopped-legacy-before-enabling-unified', cut.code === 0 && JSON.stringify(cut.json?.steps) === JSON.stringify(['legacy_intake_stopped', 'unified_intake_enabled'])
-      && JSON.stringify(firstLog) === JSON.stringify(['legacy_intake_stopped', 'unified_intake_enabled'])
-      && cut.json?.intake?.legacy === 'stopped' && cut.json?.intake?.unifiedOpen === true, { reply: cut.json, log: firstLog });
-    cronSnapshots.push({ step: 'cutover', rows: cronRows() });
+    ctx.assert('restart-converted-nothing-twice', JSON.stringify(conversionLog()) === JSON.stringify(CONVERTED), { log: conversionLog() });
+    cronSnapshots.push({ step: 'restarted', rows: cronRows() });
 
-    const adoptEnvelope = (requestId) => ({ requestId, projectId, action: 'adopt', payload: { laneKey: SAFE_LANE, requirements: REQUIREMENTS } });
-    const adopted = await request('adopt', adoptEnvelope(`qa-legacy-adopt-${ctx.runId}`));
+    // 3. Explicit adoption: the safe lane once, then the stale-pane lane.
+    const adoptEnvelope = (requestId, laneKey) => ({ requestId, projectId, action: 'adopt', payload: { laneKey, requirements: REQUIREMENTS } });
+    const adopted = await request('adopt', adoptEnvelope(`qa-legacy-adopt-${ctx.runId}`, SAFE_LANE));
     const goalId = adopted.json?.receipt?.receipt?.goal_id ?? null;
     ctx.assert('adoption-admitted-one-goal', adopted.code === 0 && adopted.json?.receipt?.outcome === 'admitted' && adopted.json?.receipt?.duplicate === false
       && typeof goalId === 'string' && hub.count('SELECT COUNT(*) AS n FROM supervisor_goals') === 1, adopted.json);
@@ -221,54 +208,21 @@ export async function runLegacy(ctx, deps) {
     const deliveredOnce = deps.inputsWith(h.workerLogs, marker);
     ctx.assert('adopted-worker-started-once', started.goal?.run_state === 'running' && started.dispatches.length === 1
       && deliveredOnce.length === 1, { started, deliveredOnce });
-    const retried = await request('adopt-retry', adoptEnvelope(`qa-legacy-adopt-retry-${ctx.runId}`));
+    const retried = await request('adopt-retry', adoptEnvelope(`qa-legacy-adopt-retry-${ctx.runId}`, SAFE_LANE));
     ctx.assert('adoption-retry-is-duplicate', retried.code === 0 && retried.json?.receipt?.duplicate === true
       && retried.json?.receipt?.receipt?.goal_id === goalId, retried.json);
     ctx.assert('adoption-retry-started-nothing', hub.count('SELECT COUNT(*) AS n FROM supervisor_goals') === 1
       && hub.count('SELECT COUNT(*) AS n FROM supervisor_dispatches') === 1 && deps.inputsWith(h.workerLogs, marker).length === 1, {});
+    const stale = await request('adopt-stale-pane', adoptEnvelope(`qa-legacy-adopt-stale-${ctx.runId}`, STALE_LANE));
+    const staleRow = laneRows().find((row) => row.key === STALE_LANE) ?? null;
+    ctx.assert('stale-pane-lane-adopted', stale.code === 0 && stale.json?.receipt?.outcome === 'admitted'
+      && hub.count('SELECT COUNT(*) AS n FROM supervisor_goals WHERE lane_key = ?', STALE_LANE) === 1
+      && staleRow?.omo_thread_id !== STALE_PANE, { reply: stale.json, lane: staleRow });
     const historical = laneRows().filter((row) => HISTORY.some(([key]) => key === row.key));
     ctx.assert('historical-lanes-not-revived', HISTORY.every(([key, status]) => historical.some((row) => row.key === key && row.status === status && row.omo_thread_id === null)), { historical });
     const learned = hub.count("SELECT COUNT(*) AS n FROM supervisor_memory_sources WHERE body LIKE ?", `%${transcriptMarker}%`);
     ctx.assert('old-transcript-not-learned', learned === 0, { learned });
-
-    // 4. Rollback: new scheduling stops; receipts and panes stay.
-    const panesBefore = await h.panes('before-rollback');
-    const receiptsBefore = deps.goalRows(hub, goalId).dispatches;
-    const childrenRollback = await h.children('before-rollback');
-    const rolled = await hubOp('rollback', 'toggle');
-    const rollLog = hub.all('SELECT step FROM supervisor_cutover_log ORDER BY id').map((row) => row.step).slice(2);
-    ctx.assert('rollback-closed-unified-then-reopened-legacy', rolled.code === 0 && JSON.stringify(rolled.json?.steps) === JSON.stringify(['unified_intake_closed', 'legacy_intake_reopened'])
-      && JSON.stringify(rollLog) === JSON.stringify(['unified_intake_closed', 'legacy_intake_reopened'])
-      && rolled.json?.intake?.legacy === 'open' && rolled.json?.intake?.unifiedOpen === false, { reply: rolled.json, log: rollLog });
-    cronSnapshots.push({ step: 'rollback', rows: cronRows() });
-    const blocked = await request('submit-after-rollback', submitEnvelope);
-    ctx.assert('rollback-refuses-new-work', blocked.code !== 0 && blocked.json?.code === 'SUPERVISOR_INTAKE_CLOSED' && blocked.json?.status === 503, blocked.json);
-    ctx.assert('rollback-scheduled-nothing', hub.count('SELECT COUNT(*) AS n FROM supervisor_goals') === 1
-      && hub.count('SELECT COUNT(*) AS n FROM supervisor_dispatches') === 1 && deps.readWorkerLogs(h.workerLogs).length === 1, {});
-    const receiptsAfter = deps.goalRows(hub, goalId).dispatches;
-    ctx.assert('rollback-preserved-receipts', JSON.stringify(receiptsAfter) === JSON.stringify(receiptsBefore)
-      && deps.goalRows(hub, goalId).goal?.run_state === 'running', { receiptsBefore, receiptsAfter });
-    const panesAfter = await h.panes('after-rollback');
-    const childrenAfter = await h.children('after-rollback');
-    ctx.assert('rollback-preserved-panes', panesBefore.length >= 1 && panesBefore.every((id) => panesAfter.includes(id))
-      && deps.survived(childrenRollback, childrenAfter) && deps.survived(childrenBefore, childrenAfter), { panesBefore, panesAfter });
-
-    // 5. Recovery: cut over again; the refused request is admitted and starts.
-    const again = await hubOp('cutover', 'recovery');
-    ctx.assert('recutover-enabled-unified', again.code === 0 && again.json?.intake?.unifiedOpen === true && again.json?.intake?.legacy === 'stopped', again.json);
-    cronSnapshots.push({ step: 'recutover', rows: cronRows() });
-    const recovered = await request('submit-after-recutover', submitEnvelope);
-    const recoveredGoal = recovered.json?.receipt?.receipt?.goal_id ?? null;
-    let recoveredRows = null;
-    if (recoveredGoal) {
-      recoveredRows = await deps.waitForChange(ctx, 'recovered run started', hubDir, () => {
-        const rows = deps.goalRows(hub, recoveredGoal);
-        return { done: rows.dispatches.some((row) => row.state === 'started') || deps.heldStates.has(rows.goal?.run_state), ...rows };
-      }, 120_000);
-    }
-    ctx.evidence.writeJson('legacy/recovered-goal.json', { reply: recovered.json, rows: recoveredRows });
-    ctx.assert('recovered-request-admitted-and-started', recovered.code === 0 && recovered.json?.receipt?.outcome === 'admitted'
-      && recoveredRows?.goal?.run_state === 'running', { reply: recovered.json, rows: recoveredRows });
+    cronSnapshots.push({ step: 'adopted', rows: cronRows() });
 
     ctx.evidence.writeJson('legacy/cron.json', cronSnapshots);
     ctx.assert('cron-jobs-untouched', cronBefore.length === 2

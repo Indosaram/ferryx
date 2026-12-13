@@ -25,7 +25,7 @@ use super::completion::{
 use super::dispatcher::LANE_PAUSED;
 use super::{
     check_revision, goal_of, require_binding, require_goal, require_holder, transition_goal_in,
-    wakes, RunState, SupervisorError, SupervisorGoal,
+    RunState, SupervisorError, SupervisorGoal, SupervisorRuntime,
 };
 use crate::goals::types::RequirementStatus;
 use crate::lanes::signals::DoneSignal;
@@ -100,6 +100,7 @@ pub async fn claim_open(pool: &SqlitePool, goal: &SupervisorGoal) -> Result<bool
 /// it closes.
 pub async fn record_claim(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     goal: &SupervisorGoal,
     claim: &ClaimRecord,
     evidence: &str,
@@ -148,6 +149,7 @@ pub async fn record_claim(
     }
     let opened = crate::lanes::settle::claim_done(
         pool,
+        rt,
         crate::lanes::settle::ClaimRequest {
             target: crate::lanes::settle::SettleTarget {
                 key: &goal.lane_key,
@@ -174,7 +176,7 @@ pub async fn record_claim(
     .bind(goal.revision)
     .execute(pool)
     .await?;
-    super::changes::announce(&goal.goal_id);
+    rt.changes().announce(&goal.goal_id);
     Ok(Claimed::Open {
         close_at: opened.close_at,
     })
@@ -217,6 +219,7 @@ pub async fn contract_checks(
 /// after the commit resumes the close from that intent.
 pub async fn complete_claim(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     lane: &str,
     close_at: DateTime<Utc>,
 ) -> crate::error::Result<ClaimClose> {
@@ -242,25 +245,26 @@ pub async fn complete_claim(
             record.goal_id
         )));
     }
-    match complete_in_tx(pool, lane, &record, close_at).await {
+    match complete_in_tx(pool, rt, lane, &record, close_at).await {
         Ok(None) => {}
         Ok(Some(reason)) => return Ok(ClaimClose::Stale(reason)),
         Err(error) => return Err(to_hub(error)),
     }
-    super::after_settle(pool, &goal_id, RunState::Completed).await;
-    super::changes::announce(&goal_id);
+    super::after_settle(pool, rt, &goal_id, RunState::Completed).await;
+    rt.changes().announce(&goal_id);
     if let Err(error) =
         super::lessons::goal_completed(pool, &goal_id, Some(&record.run.request_id)).await
     {
         tracing::warn!(%error, goal = %goal_id, "injected lessons were not marked helped");
     }
-    wakes::poke();
+    rt.poke_wakes();
     Ok(ClaimClose::Completed)
 }
 
 /// `Ok(Some(reason))`: refused, nothing written.
 async fn complete_in_tx(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     lane: &str,
     record: &ClaimRecord,
     close_at: DateTime<Utc>,
@@ -309,6 +313,7 @@ async fn complete_in_tx(
     );
     transition_goal_in(
         &mut tx,
+        rt,
         &goal.goal_id,
         goal.revision,
         RunState::Verifying,
@@ -344,6 +349,7 @@ pub fn refusal_key(goal_id: &str, claim_at: &str) -> String {
 /// conversation the goal came from. Returns what the goal did, `None` without a claim record.
 pub async fn reject_claim(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     lane: &str,
     reasons: &[String],
 ) -> Result<Option<Verification>, SupervisorError> {
@@ -386,7 +392,7 @@ pub async fn reject_claim(
     let instruction = format!(
         "Your done claim was refused when Ferryx re-checked the work: {detail}. Fix each reason (commit any unsent work), run every done check again, and report."
     );
-    correct_goal(pool, None, &goal, &instruction, unmet, SETTLE_REFUSED)
+    correct_goal(pool, rt, None, &goal, &instruction, unmet, SETTLE_REFUSED)
         .await
         .map(Some)
 }

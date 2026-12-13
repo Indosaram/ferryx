@@ -34,6 +34,19 @@
   --ease-out-quart: cubic-bezier(0.165, 0.84, 0.44, 1);
   --ease-out-expo: cubic-bezier(0.19, 1, 0.22, 1);
   --spring: cubic-bezier(0.32, 0.72, 0, 1);
+  /* Motion durations (transitions.dev scale). quick = a close or reduced-motion fade, fast = a
+     sheet/fade exit, base = a dialog or menu open. The long ones are single-purpose: an
+     attention flash (and its reduced-motion step) and the working-status pulse. */
+  --motion-duration-quick: 150ms;
+  --motion-duration-fast: 200ms;
+  --motion-duration-base: 250ms;
+  --motion-duration-flash: 1400ms;
+  --motion-duration-flash-reduced: 900ms;
+  --motion-duration-pulse: 1.6s;
+  --motion-ease-out: ease-out;
+  --motion-ease-in-out: ease-in-out;
+  /* Bottom sheets and drawers settle on this curve. */
+  --motion-ease-sheet: cubic-bezier(0.2, 0.8, 0.2, 1);
   --surface-hairline: #00000012;
   --surface-highlight: #ffffffbf;
 
@@ -389,7 +402,7 @@ body {
   }
 
   .animate-sheet-out {
-    animation: sheet-out 200ms cubic-bezier(.2,.8,.2,1);
+    animation: sheet-out var(--motion-duration-fast) var(--motion-ease-sheet);
   }
 
   @keyframes drawer-in {
@@ -408,22 +421,22 @@ body {
   }
 
   .animate-fade-in {
-    animation: sheet-fade-in 200ms ease-out;
+    animation: sheet-fade-in var(--motion-duration-fast) var(--motion-ease-out);
   }
 
   .animate-fade-out {
-    animation: sheet-fade-out 200ms ease-out;
+    animation: sheet-fade-out var(--motion-duration-fast) var(--motion-ease-out);
   }
 
   @media (prefers-reduced-motion: reduce) {
     .animate-sheet-in,
     .animate-drawer-in {
-      animation: sheet-fade-in 150ms ease-out !important;
+      animation: sheet-fade-in var(--motion-duration-quick) var(--motion-ease-out) !important;
       transform: none !important;
     }
 
     .animate-sheet-out {
-      animation: sheet-fade-out 150ms ease-out !important;
+      animation: sheet-fade-out var(--motion-duration-quick) var(--motion-ease-out) !important;
       transform: none !important;
     }
   }
@@ -633,12 +646,12 @@ html.platform-macos [data-testid="remote-desktop-pane"][data-rd-native="true"][d
 
 .pane-inbox-flash {
   box-shadow: inset 0 0 0 2px rgb(var(--status-warning-rgb) / 0.95), inset 0 0 18px rgb(var(--status-warning-rgb) / 0.35);
-  animation: pane-inbox-flash 1400ms ease-out forwards;
+  animation: pane-inbox-flash var(--motion-duration-flash) var(--motion-ease-out) forwards;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .pane-inbox-flash {
-    animation-duration: 900ms;
+    animation-duration: var(--motion-duration-flash-reduced);
     animation-timing-function: step-end;
   }
 }
@@ -654,7 +667,7 @@ html.platform-macos [data-testid="remote-desktop-pane"][data-rd-native="true"][d
 
 @media (prefers-reduced-motion: no-preference) {
   .work-shimmer-text {
-    animation: work-pulse 1.6s ease-in-out infinite;
+    animation: work-pulse var(--motion-duration-pulse) var(--motion-ease-in-out) infinite;
   }
 }
 

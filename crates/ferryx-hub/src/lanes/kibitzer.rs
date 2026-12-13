@@ -274,9 +274,6 @@ async fn evaluate_with(
     directives: impl std::future::Future<Output = Result<Option<crate::owner_directives::Projection>>>,
 ) -> Result<bool> {
     ensure_lead(pool, lead).await?;
-    // Before a cutover a wake becomes a lead turn (a legacy intake). After it the legacy turn
-    // is closed, so the same heartbeat reaches the owner as a gated notice instead of stopping.
-    let legacy = crate::supervisor::cutover::legacy_intake_runs(pool).await?;
     let state = load_arm(pool, lead, now).await?;
     if next_due(now, &state).is_none_or(|due| due > now) {
         return Ok(false);
@@ -341,18 +338,17 @@ async fn evaluate_with(
     let body = format!("[report_state={state}] {}",
         serde_json::to_string(&decision).map_err(|error| HubError::message(error.to_string()))?);
     let start = day_start(now);
-    // After a cutover the event is recorded already delivered: it counts toward the daily cap
-    // and the lane dispatcher never turns it into a legacy lead turn.
-    let delivered = (!legacy).then(|| now.to_rfc3339());
+    // The event is recorded already delivered: it counts toward the daily cap, and the lane
+    // dispatcher never turns it into a lead turn (the legacy kibitzer lead wake is gone).
+    let delivered = now.to_rfc3339();
     let inserted = sqlx::query(
         "INSERT INTO lane_events(lane_key, lead_session_key, kind, body, created_at, delivered_at, delivery_reason, subject_id, state_id, wake_policy)
-         SELECT NULL, ?, 'kibitzer', ?, ?, ?, CASE WHEN ? IS NULL THEN NULL ELSE 'owner_notice' END, ?, ?, 'wake'
+         SELECT NULL, ?, 'kibitzer', ?, ?, ?, 'owner_notice', ?, ?, 'wake'
          WHERE (SELECT count(*) FROM lane_events WHERE kind = 'kibitzer' AND lead_session_key = ? AND julianday(created_at) >= julianday(?) AND julianday(created_at) < julianday(?)) < 6",
     )
     .bind(lead)
     .bind(body)
     .bind(now.to_rfc3339())
-    .bind(&delivered)
     .bind(&delivered)
     .bind(format!("kibitzer:{lead}"))
     .bind(&state)
@@ -364,19 +360,17 @@ async fn evaluate_with(
     if inserted.rows_affected() != 1 {
         return Ok(false);
     }
-    if !legacy {
-        // The same topic and state identity the lead-turn path uses, so an unchanged reminder
-        // is not repeated. It is an open-items summary, not a request: it rides the digest.
-        let report = crate::report_gate::Report::new(
-            uuid::Uuid::new_v4().to_string(),
-            "kibitzer",
-            format!("kibitzer:open-items:{lead}"),
-            crate::report_gate::Salience::Fyi,
-            decision.suggested,
-        )
-        .with_state(&state);
-        crate::owner_alert::notify_report(pool, lead, &report).await?;
-    }
+    // The same topic and state identity as the wake event, so an unchanged reminder is not
+    // repeated. It is an open-items summary, not a request: it rides the digest.
+    let report = crate::report_gate::Report::new(
+        uuid::Uuid::new_v4().to_string(),
+        "kibitzer",
+        format!("kibitzer:open-items:{lead}"),
+        crate::report_gate::Salience::Fyi,
+        decision.suggested,
+    )
+    .with_state(&state);
+    crate::owner_alert::notify_report(pool, lead, &report).await?;
     Ok(true)
 }
 
@@ -742,10 +736,10 @@ mod tests {
 
 
 
-    /// After a cutover the legacy lead turn is closed; the heartbeat reaches the owner as a
-    /// daily-digest topic, never as an outbox notice or a pending lane event.
+    /// The legacy lead turn is gone: a wake reaches the owner as a daily-digest topic, never as
+    /// an outbox notice or a pending lane event, with no intake record at all.
     #[tokio::test]
-    async fn after_a_cutover_a_wake_becomes_a_digest_topic_not_a_lead_turn_or_owner_notice() {
+    async fn a_wake_becomes_a_digest_topic_not_a_lead_turn_or_owner_notice() {
         let pool = crate::storage::memory().await.unwrap();
         ensure_schema(&pool).await.unwrap();
         let lead = crate::chat::session::SessionKey::new(
@@ -761,9 +755,6 @@ mod tests {
         let supervisor = "00000000-0000-4000-8000-000000000001";
         sqlx::query("INSERT INTO supervisor_identity(supervisor_id, owner_principal, created_at) VALUES(?, 'slack:T1:UOWNR', '2026-10-21T00:00:00Z')")
             .bind(supervisor).execute(&pool).await.unwrap();
-        sqlx::query("INSERT INTO supervisor_cutover(supervisor_id, legacy_intake, unified_intake, origin, updated_at) VALUES(?, 'stopped', 'open', 'cutover', '2026-10-21T00:00:00Z')")
-            .bind(supervisor).execute(&pool).await.unwrap();
-        assert!(!crate::supervisor::cutover::legacy_intake_runs(&pool).await.unwrap());
         sqlx::query(
             "INSERT INTO inbox_items(id, source, source_ref, snippet, received_at, raw_hash, collected_at) VALUES('i1','mail','r1','please sign today','2026-10-21T02:00:00Z','h','2026-10-21T02:00:00Z')",
         )

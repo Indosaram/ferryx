@@ -379,7 +379,7 @@ async fn admit_goal(pool: &SqlitePool, source_message_id: &str, run_state: &str)
         &actor,
     )
     .unwrap();
-    let outcome = crate::supervisor::admission::handle_message(pool, &actor, Some(&work), false).await.unwrap();
+    let outcome = crate::supervisor::admission::handle_message(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor, Some(&work), false).await.unwrap();
     let goal_id = match outcome {
         crate::supervisor::admission::SubmitOutcome::Admitted(work) | crate::supervisor::admission::SubmitOutcome::AwaitingOwner(work) => work.receipt.goal_id,
         other => panic!("not admitted: {other:?}"),

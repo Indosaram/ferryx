@@ -31,7 +31,7 @@ function activityTabs() {
 }
 
 describe("DesktopActivityBar", () => {
-  it("is a fixed 48px vertical Activity tablist with the four modes in rail order", () => {
+  it("is a fixed 48px vertical Activity tablist with the five modes in rail order", () => {
     render(<Harness />);
 
     const tablist = screen.getByRole("tablist", { name: "Activity" });
@@ -41,24 +41,23 @@ describe("DesktopActivityBar", () => {
       "Worktrees",
       "Browser",
       "Remote Desktop",
+      "Mail",
     ]);
     expect(screen.getByTestId("desktop-activity-bar")).toHaveStyle({ width: `${ACTIVITY_BAR_WIDTH}px` });
   });
 
-  it("puts Mail right under the modes, outside the tablist, ahead of the bottom controls", () => {
-    const onOpenMail = vi.fn();
-    render(<Harness onOpenMail={onOpenMail} mailBadge={3} onOpenResources={vi.fn()} onOpenSettings={vi.fn()} />);
+  it("includes Mail as a first-class mode tab in the Activity tablist with its badge", () => {
+    render(<Harness mailBadge={3} onOpenResources={vi.fn()} onOpenSettings={vi.fn()} />);
 
-    const mail = screen.getByTestId("activity-mail");
+    const mail = screen.getByTestId("activity-mode-mail");
     const tablist = screen.getByRole("tablist", { name: "Activity" });
-    expect(tablist).not.toContainElement(mail);
-    expect(tablist.nextElementSibling).toContainElement(mail);
+    expect(tablist).toContainElement(mail);
     expect(mail.compareDocumentPosition(screen.getByTestId("activity-resources")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(screen.getByTestId("activity-mail-badge")).toHaveTextContent("3");
+    expect(screen.getByTestId("activity-mode-mail-badge")).toHaveTextContent("3");
 
     fireEvent.click(mail);
-    expect(onOpenMail).toHaveBeenCalledTimes(1);
-    expect(screen.getByTestId("mode")).toHaveTextContent("worktrees");
+    expect(screen.getByTestId("mode")).toHaveTextContent("mail");
+    expect(mail).toHaveAttribute("aria-selected", "true");
   });
 
   it("selects a mode on click and marks exactly one tab selected", () => {
@@ -84,12 +83,12 @@ describe("DesktopActivityBar", () => {
     fireEvent.keyDown(document.activeElement!, { key: "ArrowUp" });
     expect(screen.getByTestId("mode")).toHaveTextContent("supervisor");
     fireEvent.keyDown(document.activeElement!, { key: "ArrowUp" });
-    expect(screen.getByTestId("mode")).toHaveTextContent("remoteDesktop");
+    expect(screen.getByTestId("mode")).toHaveTextContent("mail");
 
     fireEvent.keyDown(document.activeElement!, { key: "Home" });
     expect(screen.getByTestId("mode")).toHaveTextContent("supervisor");
     fireEvent.keyDown(document.activeElement!, { key: "End" });
-    expect(screen.getByTestId("mode")).toHaveTextContent("remoteDesktop");
+    expect(screen.getByTestId("mode")).toHaveTextContent("mail");
   });
 
   it("selects with Enter and Space, and keeps one roving tab stop", () => {
@@ -157,6 +156,7 @@ describe("DesktopActivityBar", () => {
     expect(screen.getByTestId("activity-mode-worktrees")).toHaveAttribute("data-shortcut", "activity.mode2");
     expect(screen.getByTestId("activity-mode-browser")).toHaveAttribute("data-shortcut", "activity.mode3");
     expect(screen.getByTestId("activity-mode-remoteDesktop")).toHaveAttribute("data-shortcut", "activity.mode4");
+    expect(screen.getByTestId("activity-mode-mail")).toHaveAttribute("data-shortcut", "activity.mode5");
     expect(screen.getByTestId("activity-settings")).toHaveAttribute("data-shortcut", "settings.toggle");
     expect(screen.getByTestId("activity-drawer-toggle")).toHaveAttribute("data-shortcut", "sidebar.left.toggle");
 
@@ -164,6 +164,7 @@ describe("DesktopActivityBar", () => {
     expect(screen.getByTestId("activity-mode-worktrees")).toHaveAttribute("title", "Worktrees (⌘⌃2)");
     expect(screen.getByTestId("activity-mode-browser")).toHaveAttribute("title", "Browser (⌘⌃3)");
     expect(screen.getByTestId("activity-mode-remoteDesktop")).toHaveAttribute("title", "Remote Desktop (⌘⌃4)");
+    expect(screen.getByTestId("activity-mode-mail")).toHaveAttribute("title", "Mail (⌘⌃5)");
     expect(screen.getByTestId("activity-settings")).toHaveAttribute("title", "Settings (⌘,)");
     expect(screen.getByTestId("activity-drawer-toggle")).toHaveAttribute("title", "Collapse sidebar (⌘B)");
 
@@ -176,6 +177,7 @@ describe("DesktopActivityBar", () => {
       />,
     );
     expect(screen.getByTestId("activity-mode-supervisor")).toHaveAttribute("title", "Supervisor (Ctrl+Alt+Shift+1)");
+    expect(screen.getByTestId("activity-mode-mail")).toHaveAttribute("title", "Mail (Ctrl+Alt+Shift+5)");
     expect(screen.getByTestId("activity-settings")).toHaveAttribute("title", "Settings (Ctrl+,)");
     expect(screen.getByTestId("activity-drawer-toggle")).toHaveAttribute("title", "Show sidebar (Ctrl+B)");
   });

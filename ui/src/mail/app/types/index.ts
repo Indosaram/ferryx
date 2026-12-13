@@ -143,6 +143,10 @@ export interface EmailSummary {
   is_starred: boolean;
   is_draft: boolean;
   has_attachments: boolean;
+  smart_category?: SmartCategory | string | null;
+  is_pinned?: boolean;
+  snoozed_until?: string | null;
+  reminder_at?: string | null;
 }
 
 export interface EmailDetail {
@@ -214,6 +218,32 @@ export interface SearchResult {
   emails: EmailSummary[];
   total_count: number;
   query: string;
+}
+
+export interface RemoteSearchResult extends SearchResult {
+  remote_matched: number;
+  hydrated_count: number;
+}
+
+export interface ScreenedSender {
+  account_id: string;
+  sender_email: string;
+  sender_name: string | null;
+  status: "pending" | "approved" | "blocked";
+  first_email_id: string | null;
+  first_seen_at: string;
+  decided_at: string | null;
+  email_count: number;
+  latest_subject: string | null;
+  latest_date: string | null;
+  latest_email_id: string | null;
+}
+
+export interface CaldavConfig {
+  account_id: string;
+  url: string;
+  username: string;
+  has_password: boolean;
 }
 
 // AI types
@@ -765,6 +795,8 @@ export interface GoogleCalendarEntry {
   is_primary: boolean;
   access_role: string | null;
   visible: boolean;
+  provider?: "google" | "microsoft" | "caldav" | string;
+  can_edit?: boolean;
 }
 
 export interface CalendarCategory {

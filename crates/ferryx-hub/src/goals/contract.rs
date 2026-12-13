@@ -399,29 +399,6 @@ pub async fn set_proposal(
     require_written(pool, lane_key, updated.rows_affected()).await
 }
 
-/// Atomically claims the lane's awaiting proposal for sending: moves it from
-/// `awaiting_approval` to `pending` in one statement. At most one approver (across processes)
-/// wins; a proposal left `pending` by a crash mid-send is never approved again, and the next
-/// settle stops the lane as `delivery_uncertain` instead of resending.
-pub async fn claim_approval(pool: &SqlitePool, lane_key: &str) -> Result<(), GoalError> {
-    let updated = sqlx::query(
-        "UPDATE lane_goal SET proposal_state = 'pending', updated_at = ?
-         WHERE lane_key = ? AND proposal_state = 'awaiting_approval'",
-    )
-    .bind(now_rfc3339())
-    .bind(lane_key)
-    .execute(pool)
-    .await?;
-    require_written(pool, lane_key, updated.rows_affected()).await?;
-    if updated.rows_affected() == 1 {
-        Ok(())
-    } else {
-        Err(GoalError::InvalidContract(format!(
-            "lane {lane_key} has no proposal awaiting approval"
-        )))
-    }
-}
-
 /// Moves the proposal to `state`. With `from`, only a proposal currently in one of those
 /// states moves. Returns whether it moved.
 pub async fn set_proposal_state(
@@ -514,46 +491,6 @@ pub async fn bump_turns(pool: &SqlitePool, lane_key: &str) -> Result<u32, GoalEr
         }),
         None => Err(GoalError::NoContract(lane_key.to_owned())),
     }
-}
-
-/// Forgets the lane's proposal: its turn settled, or the goal converged.
-pub async fn clear_proposal(pool: &SqlitePool, lane_key: &str) -> Result<(), GoalError> {
-    let updated = sqlx::query(
-        "UPDATE lane_goal SET proposal_text = NULL, proposal_gap_ids = NULL, proposal_state = NULL,
-                proposal_request_id = NULL, proposal_at = NULL, updated_at = ?
-         WHERE lane_key = ?",
-    )
-    .bind(now_rfc3339())
-    .bind(lane_key)
-    .execute(pool)
-    .await?;
-    require_written(pool, lane_key, updated.rows_affected()).await
-}
-
-/// Counts one more `complete` the convergence check refused and returns the streak.
-pub async fn note_divergence(pool: &SqlitePool, lane_key: &str) -> Result<u32, GoalError> {
-    let misses: Option<i64> = sqlx::query_scalar(
-        "UPDATE lane_goal SET converge_misses = converge_misses + 1, updated_at = ?
-         WHERE lane_key = ? RETURNING converge_misses",
-    )
-    .bind(now_rfc3339())
-    .bind(lane_key)
-    .fetch_optional(pool)
-    .await?;
-    misses
-        .map(|misses| u32::try_from(misses).unwrap_or(u32::MAX))
-        .ok_or_else(|| GoalError::NoContract(lane_key.to_owned()))
-}
-
-/// Ends a refused-`complete` streak: the lane made any other decision.
-pub async fn reset_divergence(pool: &SqlitePool, lane_key: &str) -> Result<(), GoalError> {
-    sqlx::query(
-        "UPDATE lane_goal SET converge_misses = 0 WHERE lane_key = ? AND converge_misses <> 0",
-    )
-    .bind(lane_key)
-    .execute(pool)
-    .await?;
-    Ok(())
 }
 
 #[cfg(test)]

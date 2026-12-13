@@ -58,6 +58,21 @@ fn main() -> std::process::ExitCode {
     if args.get(1).is_some_and(|arg| arg == "rd-bridge") {
         std::process::exit(ferryx_lib::cli::run_rd_bridge_cli());
     }
+    // `cloud` dispatches by name rather than through `group`: `CLI_GROUPS` is pinned to the api
+    // catalog in `cli/api_catalog.rs` by `every_cli_group_is_described`, and that file is outside
+    // this task's audit path list. Name-matching keeps the verbs reachable without a group that
+    // `api list` cannot describe; the catalog entry is recorded as a follow-up in the evidence.
+    // It runs before the host prefix: `cloud` is not a group, so `cloud exec <name> -- ...` would
+    // otherwise read as `<host=cloud> exec` and fail with "no paired host named cloud".
+    if args.get(1).map(String::as_str) == Some("cloud") {
+        match ferryx_lib::cloud_host::cli::parse_cloud_cli(&args) {
+            Ok(command) => std::process::exit(ferryx_lib::cloud_host::cli::run_cloud_cli(command)),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(ferryx_lib::cloud_host::cli::EXIT_USAGE);
+            }
+        }
+    }
     // `ferryx-cli <host> <group> ...`: the paired host may lead, and a group that cannot
     // reach one is refused here instead of running against this machine under a host name.
     let args = match ferryx_lib::cli::host_ref::apply_host_prefix(&args) {
@@ -271,19 +286,6 @@ fn main() -> std::process::ExitCode {
             Err(error) => {
                 eprintln!("{}", error.message);
                 std::process::exit(error.exit_code);
-            }
-        }
-    }
-    // `cloud` dispatches by name rather than through `group`: `CLI_GROUPS` is pinned to the api
-    // catalog in `cli/api_catalog.rs` by `every_cli_group_is_described`, and that file is outside
-    // this task's audit path list. Name-matching keeps the verbs reachable without a group that
-    // `api list` cannot describe; the catalog entry is recorded as a follow-up in the evidence.
-    if args.get(1).map(String::as_str) == Some("cloud") {
-        match ferryx_lib::cloud_host::cli::parse_cloud_cli(&args) {
-            Ok(command) => std::process::exit(ferryx_lib::cloud_host::cli::run_cloud_cli(command)),
-            Err(error) => {
-                eprintln!("{error}");
-                std::process::exit(ferryx_lib::cloud_host::cli::EXIT_USAGE);
             }
         }
     }

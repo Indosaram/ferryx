@@ -82,11 +82,12 @@ const TAB_SELECT: [&str; 9] = [
     "tab-select-9",
 ];
 #[cfg(test)]
-const ACTIVITY_MODE: [&str; 4] = [
+const ACTIVITY_MODE: [&str; 5] = [
     "activity-mode-1",
     "activity-mode-2",
     "activity-mode-3",
     "activity-mode-4",
+    "activity-mode-5",
 ];
 
 /// A user binding as the UI shortcut registry stores it (ui/src/lib/shortcutOverrides.ts):
@@ -176,7 +177,7 @@ fn with_native_overrides<T>(read: impl FnOnce(Option<&NativeOverrides>) -> T) ->
 /// Order matters: the first id whose chord matches wins, so `browser.bookmarkPage` (Mod+D on a
 /// focused browser guest) precedes `terminal.splitRight`. Page zoom follows the
 /// `browser.zoom*` bindings, not the terminal font zoom (`zoom.*`) that shares their chords.
-pub const BROWSER_ACTION_IDS: [(&str, &str); 39] = [
+pub const BROWSER_ACTION_IDS: [(&str, &str); 40] = [
     ("tab.newBrowser", "tab-new-browser"),
     ("tab.close", "tab-close"),
     ("commandPalette.open", "command-palette"),
@@ -216,11 +217,12 @@ pub const BROWSER_ACTION_IDS: [(&str, &str); 39] = [
     ("activity.mode2", "activity-mode-2"),
     ("activity.mode3", "activity-mode-3"),
     ("activity.mode4", "activity-mode-4"),
+    ("activity.mode5", "activity-mode-5"),
 ];
 
 /// TS action id -> the shortcut_dispatch event (and digit payload) the macOS key monitor
 /// emits. Order is the legacy predicate order, which decides ties between candidate keys.
-pub const MONITOR_ACTION_IDS: [(&str, &str, Option<u8>); 31] = [
+pub const MONITOR_ACTION_IDS: [(&str, &str, Option<u8>); 32] = [
     ("tab.close", "menu_close_tab", None),
     ("workspace.select1", "menu_select_worktree", Some(1)),
     ("workspace.select2", "menu_select_worktree", Some(2)),
@@ -252,6 +254,7 @@ pub const MONITOR_ACTION_IDS: [(&str, &str, Option<u8>); 31] = [
     ("activity.mode2", "menu_select_activity_mode", Some(2)),
     ("activity.mode3", "menu_select_activity_mode", Some(3)),
     ("activity.mode4", "menu_select_activity_mode", Some(4)),
+    ("activity.mode5", "menu_select_activity_mode", Some(5)),
 ];
 
 /// Guest action a native key source emits when Control is released while a browser guest owns
@@ -323,7 +326,7 @@ fn default_chords(consumer: NativeConsumer, id: &str, platform: KeyPlatform) -> 
         return vec![ctrl_chord(Digit(digit), false)];
     }
     if let Some(digit) = select_digit(id, "activity.mode") {
-        if (1..=4).contains(&digit) {
+        if (1..=5).contains(&digit) {
             let mac = platform == KeyPlatform::Mac;
             return vec![Chord {
                 key: Digit(digit),
@@ -589,7 +592,7 @@ fn legacy_chord_to_action(chord: Chord, platform: KeyPlatform) -> Option<&'stati
         if ctrl && !meta && !alt && !shift {
             return Some(TAB_SELECT[index]);
         }
-        if digit <= 4 {
+        if digit <= 5 {
             let activity_mod = if mac {
                 ctrl && meta && !alt && !shift
             } else {
@@ -1057,7 +1060,7 @@ mod tests {
 
     #[test]
     fn activity_mode_chords_follow_platform_and_overrides() {
-        for digit in 1..=4u8 {
+        for digit in 1..=5u8 {
             let expected_action = format!("activity-mode-{digit}");
             let mac_chord = chord(KeyId::Digit(digit), true, true, false, false);
             assert_eq!(
