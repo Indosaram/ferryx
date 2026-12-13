@@ -438,7 +438,7 @@ async fn blocked_legacy_lanes_with_a_dead_pane_are_adopted_and_adopt_all_drains(
     assert_eq!(crate::supervisor::setup::adoptable_lanes(&pool).await.unwrap(), 3);
 
     // Without a probe the stale pane reads as a live worker.
-    let refused = adopt_work(&pool, &actor("m-blind", "adopt it"), &AdoptWork {
+    let refused = adopt_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-blind", "adopt it"), &AdoptWork {
         lane_key: "slack-mobile-qa".into(),
         project_id: None,
         host_id: None,
@@ -457,6 +457,7 @@ async fn blocked_legacy_lanes_with_a_dead_pane_are_adopted_and_adopt_all_drains(
         channel_binding_id: None,
         control: Some(control.clone()),
         memory: None,
+        runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
     };
     for lane in crate::supervisor::setup::adoptable_lane_keys(&pool).await.unwrap() {
         let answer = request::handle(&pool, &context, serde_json::json!({

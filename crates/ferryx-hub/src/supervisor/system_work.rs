@@ -32,7 +32,7 @@ use sqlx::SqlitePool;
 
 use super::admission::{self, AdmissionError, SubmitOutcome, SubmitWork};
 use super::app_work::{AppTurnGuard, AppWorkTools, OwnerChannel};
-use super::ChannelProvider;
+use super::{ChannelProvider, SupervisorRuntime};
 use crate::chat::session::SessionKey;
 use crate::meta::mhc_profile::ConversationScope;
 use crate::meta::mhc_supervisor::{
@@ -326,10 +326,11 @@ const NO_ENGINE: (&str, &str) = (
 /// take stays queued for the next tick. Returns the batches delivered.
 pub async fn relay_without_engine(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     lead: &str,
     now: chrono::DateTime<chrono::Utc>,
 ) -> crate::Result<usize> {
-    crate::lanes::dispatch::dispatch_tick(pool, now, |key, text| async move {
+    crate::lanes::dispatch::dispatch_tick(pool, rt, now, |key, text| async move {
         let urgent = key.storage_key() == lead;
         match report_unhandled(pool, &key, &text, urgent, NO_ENGINE).await {
             Ok(_) => true,
@@ -343,12 +344,12 @@ pub async fn relay_without_engine(
 }
 
 /// The lane-event loop of a hub without an engine: every 5 s one [`relay_without_engine`].
-pub async fn serve_without_engine(pool: SqlitePool, lead: String) {
+pub async fn serve_without_engine(pool: SqlitePool, rt: Arc<SupervisorRuntime>, lead: String) {
     let mut ticks = tokio::time::interval(std::time::Duration::from_secs(5));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         ticks.tick().await;
-        if let Err(error) = relay_without_engine(&pool, &lead, chrono::Utc::now()).await {
+        if let Err(error) = relay_without_engine(&pool, &rt, &lead, chrono::Utc::now()).await {
             tracing::warn!(%error, "lane event relay tick failed; events remain queued");
         }
     }
@@ -506,7 +507,7 @@ pub(crate) mod tests {
         let routine = "nightly build retried";
         queue_event(&pool, &dm(), "cron_problem", urgent).await;
         queue_event(&pool, &home(), "action_loop", routine).await;
-        assert_eq!(relay_without_engine(&pool, &dm(), chrono::Utc::now()).await.unwrap(), 2);
+        assert_eq!(relay_without_engine(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &dm(), chrono::Utc::now()).await.unwrap(), 2);
         let outbox: Vec<(String, String)> = sqlx::query_as("SELECT session_key, text FROM chat_outbox")
             .fetch_all(&pool)
             .await
@@ -523,7 +524,7 @@ pub(crate) mod tests {
         assert_eq!(digested.len(), 1, "{digested:?}");
         assert!(digested[0].contains(routine), "{digested:?}");
         assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL").await, 0);
-        assert_eq!(relay_without_engine(&pool, &dm(), chrono::Utc::now()).await.unwrap(), 0, "delivered once");
+        assert_eq!(relay_without_engine(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &dm(), chrono::Utc::now()).await.unwrap(), 0, "delivered once");
         assert_eq!(count(&pool, "SELECT COUNT(*) FROM report_suppressions").await, 2);
     }
 

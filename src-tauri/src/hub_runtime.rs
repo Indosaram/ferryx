@@ -6715,11 +6715,12 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
         let pool = launch.hub.pool.clone();
         let (owner, fallback) = (lead_owner.clone(), lead_fallback.clone());
         let engine = mhc_supervisor.clone();
+        let relay_supervisor = Arc::clone(&supervisor);
         tasks.push(tokio::spawn(async move {
             let lead = ferryx_hub::lanes::lead::resolve(&pool, &owner, &fallback).await;
             match engine {
                 Some(engine) => ferryx_hub::supervisor::system_work::serve(pool, engine, lead).await,
-                None => ferryx_hub::supervisor::system_work::serve_without_engine(pool, lead).await,
+                None => ferryx_hub::supervisor::system_work::serve_without_engine(pool, relay_supervisor, lead).await,
             }
         }));
     }

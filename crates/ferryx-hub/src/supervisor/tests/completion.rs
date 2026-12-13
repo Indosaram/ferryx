@@ -2248,7 +2248,7 @@ async fn an_owner_correction_or_leaving_verifying_ends_a_judge_streak() {
     let (pool, goal, control, _repo) = verifying_goal().await;
     announced_streak(&pool, &goal, &control).await;
     let verifying = goal_of(&pool, &goal).await.unwrap().unwrap();
-    revise_goal(&pool, &goal, verifying.revision).await.unwrap();
+    revise_goal(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal, verifying.revision).await.unwrap();
     assert_eq!(judge_streak(&pool, &goal).await, (0, None, None, None), "an owner correction");
 
     let failing = ScriptedModel::new(&[]);
@@ -2313,7 +2313,7 @@ async fn a_lost_judge_task_backs_off_like_a_failure() {
     let judge = Judge::bare()
         .with_pool(pool.clone())
         .with_fallback(Arc::new(LostTaskModel));
-    let driver = CompletionDriver::new(pool.clone(), Arc::new(judge), control.clone(), HOST);
+    let driver = CompletionDriver::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), Arc::new(judge), control.clone(), HOST);
     assert_eq!(driver.verify(&goal).await.unwrap(), skip(SUPERVISOR_DEGRADED));
     let (failures, retry_at, _, _) = judge_streak(&pool, &goal).await;
     assert_eq!(failures, 1);
@@ -2379,7 +2379,7 @@ async fn a_failure_after_the_goal_moved_is_a_revision_conflict() {
     let gate = Arc::new(Notify::new());
     let model = Arc::new(ScriptedModel::with(&[], Some((entered_tx, gate.clone()))));
     let driver = Arc::new(CompletionDriver::new(
-        pool.clone(),
+        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
         judge(&pool, model.clone()),
         control.clone(),
         HOST,
@@ -2394,7 +2394,7 @@ async fn a_failure_after_the_goal_moved_is_a_revision_conflict() {
         .expect("the judge was asked")
         .unwrap();
     let verifying = goal_of(&pool, &goal).await.unwrap().unwrap();
-    revise_goal(&pool, &goal, verifying.revision).await.unwrap();
+    revise_goal(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal, verifying.revision).await.unwrap();
     gate.notify_one();
     let failed = timeout(DEADLINE, grading).await.unwrap().unwrap().unwrap();
     assert_eq!(failed, skip(REVISION_CONFLICT));

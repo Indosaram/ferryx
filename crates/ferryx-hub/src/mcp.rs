@@ -928,6 +928,7 @@ mod tests {
             .unwrap();
         let launcher = Arc::new(FixedLauncher::new("pane"));
         let context = McpContext {
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
             control: control.clone(),
             launcher: launcher.clone(),
             pool: pool.clone(),

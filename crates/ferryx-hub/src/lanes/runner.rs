@@ -603,6 +603,7 @@ mod tests {
         *control.result.lock().unwrap() = json!({"session": {"screen": {"text": "", "revision": "1"}}});
         let runner = LaneRunner {
             pool: pool.clone(),
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
             control: control.clone(),
             launcher: Arc::new(FixedLauncher::new("pane-x")),
             load: HostLoad { load: 0.1, mem_free_pct: 50, disk_free_gb: 100, active_lanes: 0 },
