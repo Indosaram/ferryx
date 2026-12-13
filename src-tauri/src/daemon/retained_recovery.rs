@@ -1,13 +1,13 @@
 use super::{DaemonSessionService, DurableRemoteSession};
 use crate::daemon::protocol::{DaemonRequest, DaemonResponse};
 
-enum RetainedSource {
+pub(super) enum RetainedSource {
     Paired(crate::terminal::paired_daemon::Descriptor),
     Ssh(DurableRemoteSession),
 }
 
 impl DaemonSessionService {
-    async fn load_retained_source(&self, id: &str) -> Result<RetainedSource, String> {
+    pub(super) async fn load_retained_source(&self, id: &str) -> Result<RetainedSource, String> {
         if crate::terminal::paired_runtime::Runtime::owns(id) {
             let descriptor = self
                 .terminal_service
@@ -148,6 +148,16 @@ impl DaemonSessionService {
             return Ok(false);
         }
         let _recovery = self.session_router.recovery_lock.lock().await;
+        self.drain_retained_session_locked(id, paired_hosts).await
+    }
+
+    /// [`Self::drain_retained_session`] while the caller already holds
+    /// `self.session_router.recovery_lock`.
+    pub(crate) async fn drain_retained_session_locked(
+        &self,
+        id: &str,
+        paired_hosts: &crate::paired_host::service::PairedHostService,
+    ) -> Result<bool, String> {
         let Some(peer) = self.session_router.find_legacy_peer_for_session(id) else {
             return Ok(false);
         };

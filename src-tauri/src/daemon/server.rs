@@ -5456,6 +5456,9 @@ impl DaemonServer {
         capabilities.push(crate::hub_runtime::SUPERVISOR_CONVERSE_CAPABILITY.into());
         capabilities.push(crate::hub_runtime::SUPERVISOR_SETUP_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::PASTE_CANCEL_CAPABILITY.into());
+        capabilities.extend(
+            super::session_service::predecessor_retire::capability(is_local).map(str::to_owned),
+        );
         capabilities.push(crate::hub_runtime::SUPERVISOR_ENGINE_CAPABILITY.into());
         capabilities.push(crate::hub_runtime::SUPERVISOR_CONTROL_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::AGENT_PROMPT_CAPABILITY.into());
@@ -8850,6 +8853,17 @@ impl DaemonServer {
                         Ok(detail) => DaemonResponse::MachineSessionDetailOk { detail },
                         Err(message) => daemon_error(message),
                     }
+                }
+                Ok(DaemonRequest::ListPredecessors) => self.session_service.list_predecessors().await,
+                Ok(DaemonRequest::RetirePredecessor { .. }) if !is_local => DaemonResponse::Error {
+                    message: "Retiring an older daemon generation is available only over the local owner socket".into(),
+                    code: Some("PREDECESSOR_RETIRE_LOCAL_ONLY".into()),
+                    details: None,
+                },
+                Ok(DaemonRequest::RetirePredecessor { pid, start, confirm_sessions }) => {
+                    self.session_service
+                        .retire_predecessor(pid, start, confirm_sessions, &self.paired_hosts)
+                        .await
                 }
                 Ok(DaemonRequest::RetryRemoteSession { session_id }) => {
                     // Retry must reach the daemon that owns the controller: during a rolling
