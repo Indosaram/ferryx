@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useSyncExternalStore } from "react";
-import { backendSessionIdOf, groupOf, isLocalHostId, sessionLeaseExpiresAtMs } from "./attentionGroup";
+import { backendSessionIdOf, groupOf, sessionLeaseExpiresAtMs } from "./attentionGroup";
 import { subscribePairedHostReachability } from "./pairedHostReachability";
 import * as tauri from "./tauri";
 import type { AttentionGroup, Escalation, FleetSession, PanelEvent, PanelSnapshot } from "./supervisorPanel/contract";
@@ -23,11 +23,6 @@ export interface SessionStatusSnapshot extends PanelSnapshot {
 export function isSessionLeaseStale(session: FleetSession, nowMs = Date.now()): boolean {
   const leaseExpiresAtMs = sessionLeaseExpiresAtMs(session);
   return leaseExpiresAtMs != null && nowMs > leaseExpiresAtMs;
-}
-
-/** A paired session its host watcher can no longer reach: it keeps its last group, drawn as stale. */
-export function isPairedSessionStale(session: FleetSession): boolean {
-  return !isLocalHostId(session.hostId) && session.stale;
 }
 
 export function effectiveSessionAttentionGroup(session: FleetSession, nowMs = Date.now()): AttentionGroup {
