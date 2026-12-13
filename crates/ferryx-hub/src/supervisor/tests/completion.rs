@@ -38,7 +38,7 @@ use crate::supervisor::completion::{
     Verification, GRANT_EXCEEDED, JUDGE_ALERT_AFTER, JUDGE_ALERT_FAILURES, JUDGE_CANCELLED,
     JUDGE_RETRY, JUDGE_UNAVAILABLE, OWNER_CONFIRMS, PANE_NOT_IDLE, REMOTE_CHECK_UNAVAILABLE,
     REPORT_INCOMPLETE, RETRY_NOT_DUE, REVISION_CONFLICT, SETTLE_PENDING, SETTLE_REFUSED,
-    VERIFIED, VERIFIER_FAILED, VERIFIER_NOT_RUNNABLE, WORKER_BLOCKED,
+    SUPERVISOR_DEGRADED, VERIFIED, VERIFIER_FAILED, VERIFIER_NOT_RUNNABLE, WORKER_BLOCKED,
 };
 use crate::supervisor::delivery::check_before_typing;
 use crate::supervisor::dispatcher::{DispatchResult, Dispatcher, LANE_PAUSED, TURN_LIMIT};
@@ -2223,6 +2223,183 @@ async fn an_owner_cancellation_is_not_a_judge_failure() {
     assert_eq!(cancelled().verify(&goal).await.unwrap(), skip(JUDGE_CANCELLED));
     assert_eq!(judge_streak(&pool, &goal).await, streak, "neither counted nor reset");
     assert!(judge_lines(&pool).await.is_empty());
+}
+
+/// Fails the goal's gradings until its conversation was told the grading keeps failing.
+async fn announced_streak(
+    pool: &SqlitePool,
+    goal: &str,
+    control: &Arc<RecordingControl>,
+) -> i64 {
+    let failing = ScriptedModel::new(&[]);
+    for _ in 0..JUDGE_ALERT_FAILURES {
+        retry_due_now(pool, goal).await;
+        assert_eq!(grade(pool, goal, &failing, control).await, skip(JUDGE_UNAVAILABLE));
+    }
+    let (_, _, first, alerted) = judge_streak(pool, goal).await;
+    assert!(alerted.is_some(), "the streak was announced");
+    first.unwrap()
+}
+
+/// A streak belongs to one revision in `verifying`: an owner correction, or the goal leaving
+/// `verifying`, clears it, so the next run neither waits out the old retry time, starts from the
+/// old count nor is kept silent by the old alert.
+#[tokio::test]
+async fn an_owner_correction_or_leaving_verifying_ends_a_judge_streak() {
+    let (pool, goal, control, _repo) = verifying_goal().await;
+    announced_streak(&pool, &goal, &control).await;
+    let verifying = goal_of(&pool, &goal).await.unwrap().unwrap();
+    revise_goal(&pool, &goal, verifying.revision).await.unwrap();
+    assert_eq!(judge_streak(&pool, &goal).await, (0, None, None, None), "an owner correction");
+
+    let failing = ScriptedModel::new(&[]);
+    assert_eq!(grade(&pool, &goal, &failing, &control).await, skip(JUDGE_UNAVAILABLE));
+    assert!(!failing.prompts().is_empty(), "the old retry time is not waited out");
+    let (failures, _, _, alerted) = judge_streak(&pool, &goal).await;
+    assert_eq!((failures, alerted), (1, None), "a fresh streak, not yet announced");
+
+    sqlx::query("UPDATE supervisor_goals SET run_state = 'awaiting_owner' WHERE goal_id = ?")
+        .bind(&goal)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(judge_streak(&pool, &goal).await, (0, None, None, None), "leaving verifying");
+}
+
+/// A recovery line that cannot be sent never undoes the grading: the streak is cleared and
+/// the verdict applied, and no paid regrading follows.
+#[tokio::test]
+async fn a_recovery_line_that_cannot_be_sent_keeps_the_grading() {
+    let (pool, goal, control, _repo) = verifying_goal().await;
+    announced_streak(&pool, &goal, &control).await;
+    sqlx::query(
+        "CREATE TRIGGER test_refuse_recovered_line BEFORE INSERT ON supervisor_app_transcript
+         WHEN NEW.request_id LIKE 'goal-judge-recovered:%'
+         BEGIN SELECT RAISE(ABORT, 'the line cannot be sent'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    retry_due_now(&pool, &goal).await;
+    let model = ScriptedModel::new(&[ASSESS_COMPLETE, CONVERGED]);
+    let graded = grade(&pool, &goal, &model, &control).await;
+    assert!(matches!(graded, Verification::Claimed { .. }), "{graded:?}");
+    assert_eq!(judge_streak(&pool, &goal).await, (0, None, None, None));
+    assert_eq!(judge_lines(&pool).await.len(), 1, "only the failing line went out");
+}
+
+/// A judge call whose task was lost (not the hub's cancellation) is a failure that backs off.
+struct LostTaskModel;
+
+#[async_trait]
+impl ModelTurn for LostTaskModel {
+    async fn complete(&self, _prompt: &str) -> Result<String> {
+        Err(HubError::message("lost"))
+    }
+
+    async fn complete_typed(
+        &self,
+        _prompt: &str,
+        _context: crate::meta::mhc_fault::TurnContext,
+    ) -> std::result::Result<String, crate::meta::mhc_fault::TurnFault> {
+        Err(crate::meta::mhc_fault::TurnFault::Supervisor(
+            crate::meta::mhc_fault::SupervisorFault::task_lost("the turn's task ended"),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn a_lost_judge_task_backs_off_like_a_failure() {
+    let (pool, goal, control, _repo) = verifying_goal().await;
+    let judge = Judge::bare()
+        .with_pool(pool.clone())
+        .with_fallback(Arc::new(LostTaskModel));
+    let driver = CompletionDriver::new(pool.clone(), Arc::new(judge), control.clone(), HOST);
+    assert_eq!(driver.verify(&goal).await.unwrap(), skip(SUPERVISOR_DEGRADED));
+    let (failures, retry_at, _, _) = judge_streak(&pool, &goal).await;
+    assert_eq!(failures, 1);
+    assert!(retry_at.is_some());
+    assert_eq!(driver.verify(&goal).await.unwrap(), skip(RETRY_NOT_DUE));
+}
+
+/// A retry time further ahead than the longest backoff was written before the wall clock was
+/// set back: it is due, so the goal does not stall for the size of the skew.
+#[tokio::test]
+async fn a_retry_time_beyond_the_longest_backoff_is_due() {
+    let (pool, goal, control, _repo) = verifying_goal().await;
+    let failing = ScriptedModel::new(&[]);
+    assert_eq!(grade(&pool, &goal, &failing, &control).await, skip(JUDGE_UNAVAILABLE));
+    let ahead = crate::supervisor::transcript::now_ms() + 2 * 60 * 60 * 1000;
+    sqlx::query("UPDATE supervisor_goals SET verify_judge_retry_at_ms = ? WHERE goal_id = ?")
+        .bind(ahead)
+        .bind(&goal)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let again = ScriptedModel::new(&[]);
+    assert_eq!(grade(&pool, &goal, &again, &control).await, skip(JUDGE_UNAVAILABLE));
+    assert!(!again.prompts().is_empty(), "the judge was asked");
+    assert_eq!(judge_streak(&pool, &goal).await.0, 2);
+}
+
+/// The fifteen-minute rule needs no further failure: an offer of the goal while its backoff
+/// still runs announces a streak that began fifteen minutes ago, once, and asks no judge.
+#[tokio::test]
+async fn a_streak_fifteen_minutes_old_is_announced_without_another_failure() {
+    let (pool, goal, control, _repo) = verifying_goal().await;
+    let failing = ScriptedModel::new(&[]);
+    assert_eq!(grade(&pool, &goal, &failing, &control).await, skip(JUDGE_UNAVAILABLE));
+    let began =
+        crate::supervisor::transcript::now_ms() - JUDGE_ALERT_AFTER.as_millis() as i64 - 60_000;
+    sqlx::query("UPDATE supervisor_goals SET verify_judge_first_failed_at_ms = ? WHERE goal_id = ?")
+        .bind(began)
+        .bind(&goal)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let idle = ScriptedModel::new(&[]);
+    for _ in 0..2 {
+        assert_eq!(grade(&pool, &goal, &idle, &control).await, skip(RETRY_NOT_DUE));
+    }
+    assert!(idle.prompts().is_empty(), "no judge call before the retry is due");
+    let (failures, _, first, alerted) = judge_streak(&pool, &goal).await;
+    assert_eq!((failures, first), (1, Some(began)));
+    assert!(alerted.is_some());
+    let lines = judge_lines(&pool).await;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0].0, judge_failing_key(&goal, began));
+}
+
+/// A grading that fails after the owner moved the goal records no backoff on the new revision
+/// and answers a conflict, so the moved goal is read again.
+#[tokio::test]
+async fn a_failure_after_the_goal_moved_is_a_revision_conflict() {
+    let (pool, goal, control, _repo) = verifying_goal().await;
+    let (entered_tx, mut entered) = mpsc::unbounded_channel();
+    let gate = Arc::new(Notify::new());
+    let model = Arc::new(ScriptedModel::with(&[], Some((entered_tx, gate.clone()))));
+    let driver = Arc::new(CompletionDriver::new(
+        pool.clone(),
+        judge(&pool, model.clone()),
+        control.clone(),
+        HOST,
+    ));
+    let grading = {
+        let driver = driver.clone();
+        let goal = goal.clone();
+        tokio::spawn(async move { driver.verify(&goal).await })
+    };
+    timeout(DEADLINE, entered.recv())
+        .await
+        .expect("the judge was asked")
+        .unwrap();
+    let verifying = goal_of(&pool, &goal).await.unwrap().unwrap();
+    revise_goal(&pool, &goal, verifying.revision).await.unwrap();
+    gate.notify_one();
+    let failed = timeout(DEADLINE, grading).await.unwrap().unwrap().unwrap();
+    assert_eq!(failed, skip(REVISION_CONFLICT));
+    assert_eq!(judge_streak(&pool, &goal).await, (0, None, None, None));
 }
 
 #[tokio::test]

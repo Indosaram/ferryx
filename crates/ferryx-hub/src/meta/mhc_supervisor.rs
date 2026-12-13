@@ -1436,6 +1436,14 @@ impl Drop for LiveGuard {
 
 type TurnResult = Result<String, SupervisorFault>;
 
+/// What a caller gets from its turn's task. A task that ended without sending (it panicked, or
+/// was dropped) is [`SupervisorFault::TaskLost`]: a failed call that its caller backs off from,
+/// never the hub's cancellation.
+fn turn_outcome(received: Result<TurnResult, oneshot::error::RecvError>) -> TurnResult {
+    const LOST: &str = "the turn's task ended without an outcome";
+    received.unwrap_or_else(|_| Err(SupervisorFault::task_lost(LOST)))
+}
+
 /// Counts one decision as queued for a slot until dropped.
 struct Queued<'a> {
     inner: &'a Inner,
@@ -2349,7 +2357,7 @@ impl Inner {
                 }
             }
         });
-        receiver.await.unwrap_or(Err(SupervisorFault::Cancelled))
+        turn_outcome(receiver.await)
     }
 
     async fn execute(

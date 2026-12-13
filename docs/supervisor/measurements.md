@@ -111,12 +111,17 @@ for anything that parses them.
 A failing role adds a `SUPERVISOR_ROLE_FAILING: ...` line to `warnings` and turns
 `supervisorHealthy` false; `healthy` and `--check` are unchanged. Following acard todo 10 (the
 judge-breaker rule), entering and leaving failure is logged once each way (`warn`, then `info`)
-when the call is recorded. The owner is told too, once on entry and once on recovery, through
-the owner alert path (`role_health::alert_owner`, run every minute by the owner alert delivery
-tick). What he was last told per role is kept in `hub_meta` under
-`supervisor_role_alert:<role>` (`failing:<failingSince>` or `ok`), so a restart never rings
-either alert again and a new failure episode (a new `failingSince`) is told afresh. This is
-status only: the model availability breaker that skips an unavailable model is separate
+when the call is recorded. The owner is told too, through the owner alert path
+(`role_health::alert_owner`, run every minute by the owner alert delivery tick): once when a role
+enters failure, and once when it has kept answering for 5 minutes (`RECOVERY_SETTLE`). A role
+that flaps (three failures, one answer, again) is one episode: while the owner knows it as
+failing he hears no new failing line, and a flap back into failure inside the 5 minutes starts
+the window over, whether a pass saw it failing or it happened between two passes. After a
+recovery line, a new failure of the same role is told only once 1 hour has passed
+(`REALERT_COOLDOWN`) and it still fails. What he was last told per role is kept in `hub_meta`
+under `supervisor_role_alert:<role>` (`failing:<failingSince>`, with `;healthyAt=<ms>` while
+the settle window runs, or `ok:<ms>`; a plain `ok` from an older build has no cooldown), so a
+restart neither repeats nor loses a line. This is status only: the model availability breaker that skips an unavailable model is separate
 (`model_health`).
 
 `ownerMemory` carries the owner-memory row counts per kind, the queued owner messages and the
@@ -153,12 +158,24 @@ after a backoff of 30 seconds, doubled per consecutive failure and capped at 30 
 | `verify_judge_alerted_at_ms` | when the goal's conversation was told about the streak |
 
 The streak ends only after the whole grading answered, so an assessment that answers followed
-by a failing convergence check keeps counting. A grading the owner or the hub cancelled
-(`MHC_CANCELLED`) neither counts nor ends it. After 5 consecutive failures, or 15 minutes after
-the first, the conversation the goal came from gets one line (`goal_report::report_line`: the
-owner alert outbox for a chat origin, the app transcript otherwise), keyed
-`goal-judge-failing:<goal>:<first failed ms>`; the first grading that answers after it sends one
-recovery line (`goal-judge-recovered:<goal>:<first failed ms>`) and clears all four columns.
+by a failing convergence check keeps counting. A grading the hub cancelled by stopping the engine
+(`MHC_CANCELLED`) neither counts nor ends it; a judge call whose task died without an answer
+(`MHC_TASK_LOST`) is a failure and backs off. A retry time more than 30 minutes ahead (the wall
+clock was set back since it was written) is due at once. A failure that lands after the goal's
+revision or state moved records nothing and answers `REVISION_CONFLICT`, so the moved goal is
+read again. The streak belongs to one revision in `verifying`: an owner correction or the goal
+leaving `verifying` clears all four columns (trigger of migration
+`0084_supervisor_verify_judge_reset.sql`), so the next run neither waits out the old retry time,
+starts from the old count nor is kept silent by the old alert.
+
+After 5 consecutive failures, or 15 minutes after the first, the conversation the goal came from
+gets one line (`goal_report::report_line`: the owner alert outbox for a chat origin, the app
+transcript otherwise), keyed `goal-judge-failing:<goal>:<first failed ms>`. The 15-minute rule
+does not wait for another failure: the wake scheduler re-offers a verifying goal every rescan (5
+seconds) while its backoff runs, its pane is busy or its lane is paused, and each offer checks
+it. The first grading that answers after the alert clears all four columns, applies its verdict
+and then sends one recovery line (`goal-judge-recovered:<goal>:<first failed ms>`), best
+effort: a line that cannot be sent is logged and never undoes the grading.
 The goal's run state never changes because of the alert. The columns are unrelated to the
 report-only wake judge's `wake_judge_*` (migration 0060), and writing them is no state event
 (the 0023 trigger fires on `run_state` and `revision` only).

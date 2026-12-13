@@ -38,15 +38,25 @@
 //!   it, but the judge is asked again only after [`JUDGE_RETRY`] (doubled per consecutive
 //!   failure, capped at [`JUDGE_RETRY_MAX`]). Never completed, never a model call per tick.
 //!   The streak lives on the goal row (`verify_judge_*`, migration 0083), so a restart keeps
-//!   the backoff. A grading fails when the assessment or the blind convergence check fails,
-//!   and the streak ends only once the whole grading answered: an assessment that answers
-//!   followed by a failing convergence check keeps counting. A cancelled grading (the owner
-//!   or the hub ended the turn, [`JUDGE_CANCELLED`]) neither counts nor ends the streak.
+//!   the backoff. A retry time further ahead than [`JUDGE_RETRY_MAX`] (a wall clock set back
+//!   since it was written) is due at once. A grading fails when the assessment or the blind
+//!   convergence check fails, and the streak ends only once the whole grading answered: an
+//!   assessment that answers followed by a failing convergence check keeps counting. A
+//!   cancelled grading (the hub stopped the engine, [`JUDGE_CANCELLED`]) neither counts nor
+//!   ends the streak; a judge call whose task was lost (`MHC_TASK_LOST`) is a failure and backs
+//!   off. A failure that lands after the goal moved records nothing and is a
+//!   [`REVISION_CONFLICT`], so the moved goal is read again. The streak belongs to one revision
+//!   in `verifying`: an owner correction or the goal leaving `verifying` clears it (the
+//!   migration 0084 trigger), so a later run starts without the old delay, count or alert.
 //! - After [`JUDGE_ALERT_FAILURES`] consecutive failures, or [`JUDGE_ALERT_AFTER`] since the
 //!   first, the conversation the goal came from hears one line
-//!   ([`super::goal_report::report_line`], keyed [`judge_failing_key`]); the first grading that
-//!   answers after it is told once more ([`judge_recovered_key`]). The goal stays `verifying`
-//!   throughout: the alert changes no run state.
+//!   ([`super::goal_report::report_line`], keyed [`judge_failing_key`]). The time rule does not
+//!   wait for another failure: every offer of the goal (the wake scheduler re-offers it each
+//!   rescan while it backs off, its pane is busy or its lane is paused) checks it. The first
+//!   grading that answers after the alert clears the streak and then tells the conversation
+//!   once more ([`judge_recovered_key`]), best effort: a line that cannot be sent is logged
+//!   and never undoes the grading. The goal stays `verifying` throughout: the alert changes
+//!   no run state.
 //! - A run whose instruction carried the final-report contract
 //!   ([`super::admission::REPORT_CONTRACT`]) is graded only once its worker filed the typed
 //!   final report (a `lane_report` of kind `finished`, [`crate::lanes::evidence::finished_report`])
@@ -136,8 +146,9 @@ pub const JUDGE_ALERT_FAILURES: i64 = 5;
 /// Time since a goal's first judge failure after which its conversation is told, once, however
 /// few failures there were.
 pub const JUDGE_ALERT_AFTER: Duration = Duration::from_secs(15 * 60);
-/// Skip code of a grading the owner or the hub cancelled: not a judge failure, so nothing is
-/// counted or written and the wake stays pending.
+/// Skip code of a grading the hub cancelled by stopping the engine: not a judge failure, so
+/// nothing is counted or written and the wake stays pending. A judge call whose task was lost
+/// (`MHC_TASK_LOST`) is a failure instead.
 pub const JUDGE_CANCELLED: &str = "JUDGE_CANCELLED";
 
 /// The key of the line telling a goal's conversation that its grading keeps failing: one per
@@ -273,7 +284,8 @@ impl CompletionDriver {
     }
 
     /// Whether the goal may be graded: it has no failure streak, or the streak's persisted
-    /// retry time has passed.
+    /// retry time has passed. A retry time more than [`JUDGE_RETRY_MAX`] ahead was written
+    /// against a wall clock that has since been set back, so it is due too.
     async fn retry_due(&self, goal_id: &str) -> Result<bool, SupervisorError> {
         let retry_at = sqlx::query_scalar::<_, Option<i64>>(
             "SELECT verify_judge_retry_at_ms FROM supervisor_goals WHERE goal_id = ?",
@@ -282,7 +294,38 @@ impl CompletionDriver {
         .fetch_optional(&self.pool)
         .await?
         .flatten();
-        Ok(retry_at.is_none_or(|due| super::transcript::now_ms() >= due))
+        let now = super::transcript::now_ms();
+        let skewed = |due: i64| due.saturating_sub(now) > millis(JUDGE_RETRY_MAX);
+        Ok(retry_at.is_none_or(|due| now >= due || skewed(due)))
+    }
+
+    /// Announces a failure streak that has run for [`JUDGE_ALERT_AFTER`] without waiting for
+    /// another failure: called on every offer of a verifying goal. Only the lease holder
+    /// writes; a line that cannot be sent is logged and tried again on the next offer.
+    async fn alert_overdue(&self, goal: &SupervisorGoal) -> Result<(), SupervisorError> {
+        let streak: Option<(i64, Option<i64>, Option<i64>)> = sqlx::query_as(
+            "SELECT verify_judge_failures, verify_judge_first_failed_at_ms,
+                    verify_judge_alerted_at_ms
+               FROM supervisor_goals
+              WHERE goal_id = ? AND revision = ? AND run_state = 'verifying'",
+        )
+        .bind(&goal.goal_id)
+        .bind(goal.revision)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((failures, Some(first_failed_at_ms), None)) = streak else {
+            return Ok(());
+        };
+        if super::require_holder(&goal.goal_id).is_err() {
+            return Ok(());
+        }
+        let code = match goal.state_detail.as_deref() {
+            Some(detail) if detail.starts_with(SUPERVISOR_DEGRADED) => SUPERVISOR_DEGRADED,
+            _ => JUDGE_UNAVAILABLE,
+        };
+        let now = super::transcript::now_ms();
+        self.alert_if_due(goal, failures, first_failed_at_ms, now, code).await;
+        Ok(())
     }
 
     /// Grades the goal's settled run once, if the goal is `verifying` (or `degraded` by an
@@ -305,6 +348,7 @@ impl CompletionDriver {
         if super::settlement::claim_open(&self.pool, &goal).await? {
             return Ok(skipped(SETTLE_PENDING));
         }
+        self.alert_overdue(&goal).await?;
         if !self.retry_due(goal_id).await? {
             return Ok(skipped(RETRY_NOT_DUE));
         }
@@ -680,8 +724,10 @@ impl CompletionDriver {
     /// Records one failed grading on the goal row: the visible reason, the failure count, the
     /// streak's start and the next retry time (doubling from [`JUDGE_RETRY`] up to
     /// [`JUDGE_RETRY_MAX`]), fenced on the decision's revision and `verifying`. A cancelled
-    /// grading is not a failure and writes nothing. Past an alert threshold the goal's
-    /// conversation is told once ([`Self::alert_judge_failing`]).
+    /// grading is not a failure and writes nothing. A goal that moved meanwhile records
+    /// nothing either and answers [`REVISION_CONFLICT`], so the new revision is read before
+    /// the judge is asked again. Past an alert threshold the goal's conversation is told once
+    /// ([`Self::alert_judge_failing`]).
     async fn judge_failed(
         &self,
         goal: &SupervisorGoal,
@@ -730,14 +776,37 @@ impl CompletionDriver {
         .bind(goal.revision)
         .fetch_optional(&self.pool)
         .await?;
-        if let Some((failures, first_failed_at_ms, None)) = streak {
-            if failures >= JUDGE_ALERT_FAILURES
-                || now.saturating_sub(first_failed_at_ms) >= millis(JUDGE_ALERT_AFTER)
-            {
-                self.alert_judge_failing(goal, failures, first_failed_at_ms, code).await?;
-            }
+        let Some((failures, first_failed_at_ms, alerted)) = streak else {
+            return Ok(skipped(REVISION_CONFLICT));
+        };
+        if alerted.is_none() {
+            self.alert_if_due(goal, failures, first_failed_at_ms, now, code).await;
         }
         Ok(skipped(code))
+    }
+
+    /// Announces an unannounced streak once it crossed [`JUDGE_ALERT_FAILURES`] or
+    /// [`JUDGE_ALERT_AFTER`]. A line that cannot be sent is logged; the streak stays
+    /// unannounced, so the next failure or offer tries again under the same key.
+    async fn alert_if_due(
+        &self,
+        goal: &SupervisorGoal,
+        failures: i64,
+        first_failed_at_ms: i64,
+        now: i64,
+        code: &str,
+    ) {
+        if failures < JUDGE_ALERT_FAILURES
+            && now.saturating_sub(first_failed_at_ms) < millis(JUDGE_ALERT_AFTER)
+        {
+            return;
+        }
+        if let Err(error) = self
+            .alert_judge_failing(goal, failures, first_failed_at_ms, code)
+            .await
+        {
+            tracing::warn!(%error, goal = %goal.goal_id, "a goal's failing grading was not announced; it is tried again");
+        }
     }
 
     /// Tells the goal's conversation once that its grading keeps failing, then records the
@@ -774,8 +843,10 @@ impl CompletionDriver {
     }
 
     /// The whole grading answered: the goal's failure streak ends and all four `verify_judge_*`
-    /// columns are cleared. When the streak was announced, its conversation is told once that
-    /// grading works again ([`judge_recovered_key`]) before the streak is cleared.
+    /// columns are cleared first, so the grading is applied whatever happens to the line. When
+    /// the cleared streak was announced, its conversation is then told once that grading works
+    /// again ([`judge_recovered_key`]), best effort: only the caller that cleared the streak
+    /// sends, and the key keeps a repeat out. A line that cannot be sent is logged.
     async fn judge_answered(&self, goal: &SupervisorGoal) -> Result<(), SupervisorError> {
         let streak: Option<(Option<i64>, Option<i64>)> = sqlx::query_as(
             "SELECT verify_judge_first_failed_at_ms, verify_judge_alerted_at_ms
@@ -788,17 +859,7 @@ impl CompletionDriver {
             return Ok(());
         };
         super::require_holder(&goal.goal_id)?;
-        if alerted.is_some() {
-            let title = self.lane_title(goal).await?;
-            let body = crate::locale::text(
-                &format!("\"{title}\" 채점이 다시 정상으로 돌아왔습니다. 목표는 계속 진행됩니다."),
-                &format!("Grading of \"{title}\" works again; the goal continues."),
-            );
-            let key = judge_recovered_key(&goal.goal_id, first_failed_at_ms);
-            super::goal_report::report_line(&self.pool, &goal.goal_id, &key, &body).await?;
-            tracing::info!(goal = %goal.goal_id, "a goal's grading recovered; its conversation was told");
-        }
-        sqlx::query(
+        let cleared = sqlx::query(
             "UPDATE supervisor_goals
                 SET verify_judge_failures = 0, verify_judge_retry_at_ms = NULL,
                     verify_judge_first_failed_at_ms = NULL, verify_judge_alerted_at_ms = NULL
@@ -808,6 +869,30 @@ impl CompletionDriver {
         .bind(first_failed_at_ms)
         .execute(&self.pool)
         .await?;
+        if cleared.rows_affected() == 1 && alerted.is_some() {
+            if let Err(error) = self.report_recovered(goal, first_failed_at_ms).await {
+                tracing::warn!(%error, goal = %goal.goal_id, "a goal's grading recovered but its conversation was not told");
+            } else {
+                tracing::info!(goal = %goal.goal_id, "a goal's grading recovered; its conversation was told");
+            }
+        }
+        Ok(())
+    }
+
+    /// The line telling a goal's conversation that grading works again after the announced
+    /// streak that began at `first_failed_at_ms`.
+    async fn report_recovered(
+        &self,
+        goal: &SupervisorGoal,
+        first_failed_at_ms: i64,
+    ) -> Result<(), SupervisorError> {
+        let title = self.lane_title(goal).await?;
+        let body = crate::locale::text(
+            &format!("\"{title}\" 채점이 다시 정상으로 돌아왔습니다. 목표는 계속 진행됩니다."),
+            &format!("Grading of \"{title}\" works again; the goal continues."),
+        );
+        let key = judge_recovered_key(&goal.goal_id, first_failed_at_ms);
+        super::goal_report::report_line(&self.pool, &goal.goal_id, &key, &body).await?;
         Ok(())
     }
 

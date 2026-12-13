@@ -3651,3 +3651,18 @@ async fn an_exhausted_background_model_is_skipped_without_a_prompt_until_its_win
         })
         .await;
 }
+
+/// A turn's task that dies without answering (a panic) is a lost call its caller backs off
+/// from, never the cancellation a caller does not count as a failure.
+#[tokio::test]
+async fn a_turn_task_that_dies_without_answering_is_lost_not_cancelled() {
+    let (sender, receiver) = tokio::sync::oneshot::channel::<TurnResult>();
+    let task = tokio::spawn(async move {
+        let _sender = sender;
+        panic!("the turn's task died");
+    });
+    assert!(task.await.unwrap_err().is_panic());
+    let outcome = turn_outcome(receiver.await);
+    assert!(matches!(&outcome, Err(SupervisorFault::TaskLost { .. })), "{outcome:?}");
+    assert_eq!(outcome.unwrap_err().code(), "MHC_TASK_LOST");
+}
