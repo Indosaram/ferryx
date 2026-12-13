@@ -5114,7 +5114,15 @@ mod tests {
         let encoded = encode_daemon_stream_frame(&frame).unwrap();
         let value: serde_json::Value = serde_json::from_str(encoded.trim()).unwrap();
         assert_eq!(value["lastAction"], "Edited auth.rs");
-        assert_eq!(decode_daemon_stream_frame(&encoded).unwrap(), frame);
+        // A protocol report travels as the wire-default origin plus `stateSource`; the consumer
+        // restores it with `from_wire` (see the round-trip test above).
+        let DaemonStreamMessage::AgentState { origin, state_source, last_action, .. } =
+            decode_daemon_stream_frame(&encoded).unwrap()
+        else {
+            panic!("an agentState frame decodes as one");
+        };
+        assert_eq!(AgentStateOrigin::from_wire(origin, state_source), AgentStateOrigin::Protocol);
+        assert_eq!(last_action.as_deref(), Some("Edited auth.rs"));
         let PreProtocolStreamMessage::AgentState { state, .. } =
             serde_json::from_str(encoded.trim()).expect("older peer ignores lastAction");
         assert_eq!(state, "working");
