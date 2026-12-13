@@ -11,7 +11,7 @@ import {
   type PlanLimitState,
 } from "./accountSession";
 import { getOrCreateAttachKey, type AttachKeyPair } from "./accountAttach";
-import { TunnelError, type TunnelTransport } from "./attachTunnel";
+import { TunnelError, type TunnelResponse, type TunnelTransport } from "./attachTunnel";
 import { suggestDeviceName } from "./deviceIdentity";
 import { userFacingCode, userFacingError } from "./userFacingError";
 import { getOrCreateInstallationId } from "../lib/storageKeys";
@@ -30,6 +30,40 @@ import {
   type RemoteSessionInventory,
   type SessionActivityObservation,
 } from "./remoteSessionInventory";
+
+const autoScopeUnsupportedFetch = new WeakSet<object>();
+
+export function isAutoScopeUnsupported(transport: Pick<TunnelTransport, "fetchLike">): boolean {
+  return autoScopeUnsupportedFetch.has(transport.fetchLike);
+}
+
+export function markAutoScopeUnsupported(transport: Pick<TunnelTransport, "fetchLike">): void {
+  autoScopeUnsupportedFetch.add(transport.fetchLike);
+}
+
+/**
+ * Requests `/api/v1/workspace/projects?scope=auto` so newer daemons return the desktop-local
+ * catalog in one round trip. Older daemons reject unknown `scope` values with 400 (and legacy
+ * test mocks return 404), in which case we remember that on the transport's `fetchLike` and fall
+ * back to the unscoped route so callers can follow up with `?scope=desktopLocal` when advertised
+ * without paying a wasted probe RTT on every subsequent workspace refresh.
+ */
+export async function fetchWorkspaceProjects(
+  transport: Pick<TunnelTransport, "fetchLike">,
+  headers: Record<string, string>,
+): Promise<{ response: TunnelResponse; autoScoped: boolean }> {
+  if (isAutoScopeUnsupported(transport)) {
+    const fallbackRes = await transport.fetchLike("/api/v1/workspace/projects", { headers });
+    return { response: fallbackRes, autoScoped: false };
+  }
+  const autoRes = await transport.fetchLike("/api/v1/workspace/projects?scope=auto", { headers });
+  if (autoRes.status === 400 || autoRes.status === 404) {
+    markAutoScopeUnsupported(transport);
+    const fallbackRes = await transport.fetchLike("/api/v1/workspace/projects", { headers });
+    return { response: fallbackRes, autoScoped: false };
+  }
+  return { response: autoRes, autoScoped: autoRes.status >= 200 && autoRes.status < 300 };
+}
 
 export interface AccountWorktreeOption extends RemoteContextOption {
   machineId: string;
@@ -428,8 +462,8 @@ export function useAccountWorktrees(
         if (!link) return;
         localTunnel = link.tunnel;
 
-        let projRes = await localTunnel.transport.fetchLike("/api/v1/workspace/projects", {
-          headers: { Authorization: `Bearer ${link.deviceToken}` },
+        let { response: projRes, autoScoped } = await fetchWorkspaceProjects(localTunnel.transport, {
+          Authorization: `Bearer ${link.deviceToken}`,
         });
         if (link.reused && isDeviceAuthFailure(projRes)) {
           // The cached device token was revoked: pair once more on a fresh tunnel.
@@ -440,9 +474,9 @@ export function useAccountWorktrees(
           link = await linkMachine(machine, attachKey, isGenerationAlive, true);
           if (!link) return;
           localTunnel = link.tunnel;
-          projRes = await localTunnel.transport.fetchLike("/api/v1/workspace/projects", {
-            headers: { Authorization: `Bearer ${link.deviceToken}` },
-          });
+          ({ response: projRes, autoScoped } = await fetchWorkspaceProjects(localTunnel.transport, {
+            Authorization: `Bearer ${link.deviceToken}`,
+          }));
         }
         if (!isGenerationAlive()) return;
         const pair = { token: link.deviceToken };
@@ -475,7 +509,7 @@ export function useAccountWorktrees(
           throw new Error("Machine projects query returned invalid JSON");
         }
         const desktopLocalSnapshotExists = projsData.desktopLocalSnapshotExists === true;
-        if (desktopLocalSnapshotExists) {
+        if (!autoScoped && desktopLocalSnapshotExists) {
           const scoped = await localTunnel.transport.fetchLike("/api/v1/workspace/projects?scope=desktopLocal", {
             headers: { Authorization: `Bearer ${pair.token}` },
           });

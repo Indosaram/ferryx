@@ -39,7 +39,7 @@ pub(crate) async fn http_observe(
     headers: HeaderMap,
     body: Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let device = match agent_control_service::http_machine_peer(&state, &headers, true) {
+    let device = match agent_control_service::http_machine_peer_async(&state, &headers, true).await {
         Ok(device) => device,
         Err(response) => return *response,
     };
@@ -72,7 +72,7 @@ pub(crate) async fn http_lane_lifecycle(
     headers: HeaderMap,
     body: Result<Json<LaneLifecycleBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    if let Err(response) = agent_control_service::http_machine_peer(&state, &headers, true) {
+    if let Err(response) = agent_control_service::http_machine_peer_async(&state, &headers, true).await {
         return *response;
     }
     let Ok(Json(request)) = body else {
@@ -102,7 +102,7 @@ pub(crate) async fn http_snapshot(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(response) = agent_control_service::http_device(&state, &headers, false) {
+    if let Err(response) = agent_control_service::http_device_async(&state, &headers, false).await {
         return response;
     }
     (
@@ -119,7 +119,7 @@ pub(crate) async fn http_panel(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(response) = agent_control_service::http_device(&state, &headers, true) {
+    if let Err(response) = agent_control_service::http_device_async(&state, &headers, true).await {
         return response;
     }
     no_store(serde_json::json!(crate::hub_runtime::supervisor_panel(&state).await))
@@ -134,7 +134,7 @@ pub(crate) async fn http_prs(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(response) = agent_control_service::http_device(&state, &headers, true) {
+    if let Err(response) = agent_control_service::http_device_async(&state, &headers, true).await {
         return response;
     }
     let lane = crate::hub_runtime::supervisor_prs().unwrap_or(ferryx_hub::supervisor::pr_lane::PrLane {
@@ -152,7 +152,7 @@ pub(crate) async fn http_fleet_sessions(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(response) = agent_control_service::http_device(&state, &headers, true) {
+    if let Err(response) = agent_control_service::http_device_async(&state, &headers, true).await {
         return response;
     }
     no_store(serde_json::json!({ "sessions": crate::hub_runtime::panel_autonomy::fleet_sessions(&state).await }))
@@ -163,7 +163,7 @@ pub(crate) async fn http_pause(
     headers: HeaderMap,
     body: Result<Json<PauseBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let device = match agent_control_service::http_device(&state, &headers, true) {
+    let device = match agent_control_service::http_device_async(&state, &headers, true).await {
         Ok(device) => device,
         Err(response) => return response,
     };
@@ -219,7 +219,7 @@ pub(crate) async fn http_action_undo(
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    let device = match agent_control_service::http_device(&state, &headers, true) {
+    let device = match agent_control_service::http_device_async(&state, &headers, true).await {
         Ok(device) => device,
         Err(response) => return response,
     };
@@ -255,7 +255,7 @@ pub(crate) async fn http_start(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
 ) -> Response {
-    let device = match agent_control_service::http_device(&state, &headers, true) {
+    let device = match agent_control_service::http_device_async(&state, &headers, true).await {
         Ok(device) => device,
         Err(response) => return response,
     };
@@ -311,7 +311,7 @@ pub(crate) async fn http_setup_status(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(response) = agent_control_service::http_device(&state, &headers, false) {
+    if let Err(response) = agent_control_service::http_device_async(&state, &headers, false).await {
         return response;
     }
     match crate::hub_runtime::supervisor_setup_status(&state).await {
@@ -328,7 +328,7 @@ pub(crate) async fn http_setup_run(
     headers: HeaderMap,
     body: Result<Json<crate::hub_runtime::SetupRunRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    if let Err(response) = agent_control_service::http_device(&state, &headers, true) {
+    if let Err(response) = agent_control_service::http_device_async(&state, &headers, true).await {
         return response;
     }
     let Ok(Json(request)) = body else {
@@ -349,7 +349,7 @@ pub(crate) async fn http_adopt_all(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
 ) -> Response {
-    let device = match agent_control_service::http_device(&state, &headers, true) {
+    let device = match agent_control_service::http_device_async(&state, &headers, true).await {
         Ok(device) => device,
         Err(response) => return response,
     };
@@ -395,7 +395,7 @@ pub(crate) async fn http_request(
     headers: HeaderMap,
     body: Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let device = match agent_control_service::http_machine_peer(&state, &headers, true) {
+    let device = match agent_control_service::http_machine_peer_async(&state, &headers, true).await {
         Ok(device) => device,
         Err(response) => return *response,
     };
@@ -431,7 +431,7 @@ pub(crate) async fn http_conversation(
         axum::extract::rejection::QueryRejection,
     >,
 ) -> Response {
-    let device = match agent_control_service::http_device(&state, &headers, false) {
+    let device = match agent_control_service::http_device_async(&state, &headers, false).await {
         Ok(device) => device,
         Err(response) => return response,
     };
@@ -468,7 +468,7 @@ pub(crate) async fn http_converse(
         axum::extract::rejection::JsonRejection,
     >,
 ) -> Response {
-    let device = match agent_control_service::http_device(&state, &headers, true) {
+    let device = match agent_control_service::http_device_async(&state, &headers, true).await {
         Ok(device) => device,
         Err(response) => return response,
     };
@@ -503,7 +503,7 @@ pub(crate) async fn http_transcript(
         axum::extract::rejection::QueryRejection,
     >,
 ) -> Response {
-    if let Err(response) = agent_control_service::http_device(&state, &headers, false) {
+    if let Err(response) = agent_control_service::http_device_async(&state, &headers, false).await {
         return response;
     }
     let Ok(axum::extract::Query(query)) = query else {
@@ -521,7 +521,7 @@ pub(crate) async fn http_memory(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
 ) -> Response {
-    let device = match agent_control_service::http_device(&state, &headers, false) {
+    let device = match agent_control_service::http_device_async(&state, &headers, false).await {
         Ok(device) => device,
         Err(response) => return response,
     };
@@ -540,7 +540,7 @@ pub(crate) async fn http_memory_post(
     headers: HeaderMap,
     body: Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let device = match agent_control_service::http_device(&state, &headers, true) {
+    let device = match agent_control_service::http_device_async(&state, &headers, true).await {
         Ok(device) => device,
         Err(response) => return response,
     };
@@ -599,7 +599,7 @@ pub(crate) async fn http_move(
     headers: HeaderMap,
     body: Result<Json<MoveBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let device = match agent_control_service::http_device(&state, &headers, true) {
+    let device = match agent_control_service::http_device_async(&state, &headers, true).await {
         Ok(device) => device,
         Err(response) => return response,
     };
@@ -636,7 +636,7 @@ pub(crate) async fn http_adopt_archived(
     headers: HeaderMap,
     body: Result<Json<AdoptArchivedBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let device = match agent_control_service::http_device(&state, &headers, true) {
+    let device = match agent_control_service::http_device_async(&state, &headers, true).await {
         Ok(device) => device,
         Err(response) => return response,
     };
@@ -705,7 +705,7 @@ pub(crate) async fn http_release_to(
     headers: HeaderMap,
     body: Result<Json<ReleaseToBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    if let Err(response) = agent_control_service::http_machine_peer(&state, &headers, true) {
+    if let Err(response) = agent_control_service::http_machine_peer_async(&state, &headers, true).await {
         return *response;
     }
     let Ok(Json(body)) = body else {
@@ -726,7 +726,7 @@ pub(crate) async fn http_checkpoint(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(response) = agent_control_service::http_machine_peer(&state, &headers, true) {
+    if let Err(response) = agent_control_service::http_machine_peer_async(&state, &headers, true).await {
         return *response;
     }
     let Some(dir) = crate::supervisor_checkpoint::checkpoint_dir() else {

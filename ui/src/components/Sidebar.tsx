@@ -523,6 +523,10 @@ export function Sidebar({
     }
     return props;
   };
+  const typingPathsKey = useMemo(() => [...new Set(model.projects.flatMap((project) =>
+    project.worktrees.filter((row) => supervisorTypingIn(supervisorSnapshot, supervisorNow, row.path)).map((row) => row.path),
+  ))].sort().join("\u0000"), [model, supervisorSnapshot, supervisorNow]);
+  const typingPaths = useMemo(() => new Set(typingPathsKey ? typingPathsKey.split("\u0000") : []), [typingPathsKey]);
   const live = useMemo(() => sidebarLiveState(model, {
     activityByWorktreePath,
     activityByWorktreeKey,
@@ -530,8 +534,8 @@ export function Sidebar({
     ...sidebarSessionSignals(model, { activityByWorktreePath, activityByWorktreeKey, unreadWorktreePaths, agentStateByPath: agentStatesByPath(agentsByPath) }),
     activeWorkspaceId: activeProjectId,
     activePath,
-    isSupervisorTyping: (path) => supervisorTypingIn(supervisorSnapshot, supervisorNow, path),
-  }, filterQuery), [activePath, activeProjectId, activityByWorktreeKey, activityByWorktreePath, agentsByPath, filterQuery, model, supervisorNow, supervisorSnapshot, unreadWorktreePaths]);
+    isSupervisorTyping: (path) => typingPaths.has(path),
+  }, filterQuery), [activePath, activeProjectId, activityByWorktreeKey, activityByWorktreePath, agentsByPath, filterQuery, model, typingPaths, unreadWorktreePaths]);
   const canCreateWorktree = (project: RegisteredProject) => project.gitRoot !== null && project.target?.kind !== "ssh";
 
   const projectChrome = (node: SidebarProjectNode) => {

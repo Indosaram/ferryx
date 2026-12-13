@@ -431,10 +431,7 @@ pub async fn fleet_sessions(state: &Arc<RemoteGatewayState>) -> Vec<FleetSession
     // The hub's handling entries and decisions decide who acts next on every session.
     let sources = panel_sources();
     let since_ms = super::unix_ms() - super::PANEL_LOG_WINDOW_MS;
-    let mut overlaid = Vec::with_capacity(sessions.len());
-    for session in sessions {
-        overlaid.push(ferryx_hub::fleet::overlay_attention_from_sources(session, &sources, since_ms).await);
-    }
+    let mut overlaid = ferryx_hub::fleet::overlay_attention_all(sessions, &sources, since_ms).await;
     // Opt-in rolling summaries (T24): only written summary rows, only with the switch on. The
     // switch is read fresh from the hub env file, so off the runtime.
     if let Some(installed) = current() {

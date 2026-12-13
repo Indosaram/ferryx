@@ -15,6 +15,11 @@ vi.mock("../../../api", async () => {
     moveEmail: vi.fn().mockResolvedValue(undefined),
     listMailRules: vi.fn().mockResolvedValue([]),
     createMailRule: vi.fn().mockResolvedValue({}),
+    blockSender: vi.fn().mockResolvedValue({ moved: 2 }),
+    listGatekeeperPending: vi.fn().mockResolvedValue([]),
+    searchEmailsRemote: vi.fn().mockResolvedValue({ emails: [], total_count: 0, query: "", remote_matched: 0, hydrated_count: 0 }),
+    unsnoozeEmail: vi.fn().mockResolvedValue(undefined),
+    clearReminder: vi.fn().mockResolvedValue(undefined),
     markRead: vi.fn().mockResolvedValue(undefined),
     markUnread: vi.fn().mockResolvedValue(undefined),
     batchMarkRead: vi.fn().mockResolvedValue(undefined),
@@ -93,7 +98,7 @@ describe("EmailList", () => {
     await waitFor(() => expect(document.querySelectorAll("[data-account-label]")).toHaveLength(0));
   });
 
-  it("blocks a sender with a Spam rule and files their listed mail in Spam", async () => {
+  it("blocks a sender via Gatekeeper BlockSender RPC and removes their listed mail", async () => {
     const onEmailsRemoved = vi.fn();
     const emails = [
       createMockEmail({ id: "e1", account_id: "a1", folder_id: "inbox", subject: "Buy now", from_address: "Spam@Ads.example" }),
@@ -117,16 +122,8 @@ describe("EmailList", () => {
     fireEvent.click(await screen.findByRole("menuitem", { name: "Block Spam@Ads.example" }));
     fireEvent.click(await screen.findByRole("button", { name: "Block" }));
     await waitFor(() => expect(onEmailsRemoved).toHaveBeenCalledWith(["e1", "e2"]));
-    expect(api.createMailRule).toHaveBeenCalledWith({
-      account_id: "a1",
-      name: "Block spam@ads.example",
-      conditions: [{ field: "from", operator: "equals", value: "spam@ads.example" }],
-      actions: [{ type: "move_to_folder", value: "Junk" }],
-      stop_processing: true,
-    });
-    expect(api.moveEmail).toHaveBeenCalledWith("e1", "spam1");
-    expect(api.moveEmail).toHaveBeenCalledWith("e2", "spam1");
-    expect(api.moveEmail).not.toHaveBeenCalledWith("e3", "spam1");
+    expect(api.blockSender).toHaveBeenCalledWith("a1", "spam@ads.example", true);
+    expect(api.createMailRule).not.toHaveBeenCalled();
   });
 
   it("highlights selected email", async () => {

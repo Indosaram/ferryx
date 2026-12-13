@@ -775,31 +775,110 @@ pub(super) async fn run_integration_script(
 /// Printed last by every integration install script, including when the target is absent.
 pub(crate) const INTEGRATION_DONE_MARKER: &str = "FERRYX_INTEGRATION_DONE";
 
+/// Maximum concurrent SSH exec channels used when installing or removing remote agent integrations.
+const INTEGRATION_CONCURRENCY: usize = 4;
+
+async fn prepare_integration_targets_with<F, Fut>(
+    platform: RemotePlatform,
+    run: F,
+) -> Result<(), IpcError>
+where
+    F: Fn(RemoteTarget, String, Vec<u8>) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>, IpcError>>,
+{
+    use futures_util::stream::{self, StreamExt};
+
+    let targets = remote_targets();
+    let split = targets
+        .iter()
+        .position(|target| matches!(target, RemoteTarget::Senpi))
+        .unwrap_or(targets.len());
+    let (extensions, rest) = targets.split_at(split);
+
+    // Run EXTENSION_AGENTS concurrently first so Senpi's shared-directory check sees
+    // every extension directory they just wrote, then run Senpi and plugins concurrently.
+    for phase in [extensions, rest] {
+        let jobs: Vec<(RemoteTarget, String, Vec<u8>)> = phase
+            .iter()
+            .copied()
+            .map(|target| Ok((target, target.install_script(platform), target.payload()?)))
+            .collect::<Result<_, IpcError>>()?;
+        let run_ref = &run;
+        let mut results = stream::iter(jobs)
+            .map(|(target, script, bytes)| run_ref(target, script, bytes))
+            .buffered(INTEGRATION_CONCURRENCY);
+        while let Some(output) = results.next().await {
+            let output = output?;
+            // Some SSH servers report every command as exit 0, so only the script's own last word
+            // proves the install ran to the end.
+            if !String::from_utf8_lossy(&output)
+                .lines()
+                .any(|line| line.trim() == INTEGRATION_DONE_MARKER)
+            {
+                return Err(error(
+                    IpcErrorCode::IoError,
+                    "integration",
+                    "The remote agent integration install did not confirm success",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Installs each target's own payload wherever that target's directory already exists on the host:
 /// the [`EXTENSION_AGENTS`] directories, senpi's directory and each plugin agent's config directory.
 pub async fn prepare_integration(
     host: &SshHost,
     environment: &RemoteEnvironment,
 ) -> Result<(), IpcError> {
-    for target in remote_targets() {
-        let script = target.install_script(environment.platform);
-        let output =
-            run_integration_script(host, environment, &script, target.payload()?, "integration")
-                .await?;
-        // Some SSH servers report every command as exit 0, so only the script's own last word
-        // proves the install ran to the end.
-        if !String::from_utf8_lossy(&output)
-            .lines()
-            .any(|line| line.trim() == INTEGRATION_DONE_MARKER)
-        {
-            return Err(error(
-                IpcErrorCode::IoError,
-                "integration",
-                "The remote agent integration install did not confirm success",
-            ));
+    prepare_integration_targets_with(environment.platform, |_target, script, bytes| async move {
+        run_integration_script(host, environment, &script, bytes, "integration").await
+    })
+    .await?;
+    super::remote_hooks::install(host, environment).await
+}
+
+async fn remove_integration_targets_with<F, Fut>(
+    platform: RemotePlatform,
+    report: &mut RemoteRemovalReport,
+    run: F,
+) -> Result<(), IpcError>
+where
+    F: Fn(RemoteTarget, String, Vec<u8>) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>, IpcError>>,
+{
+    use futures_util::stream::{self, StreamExt};
+
+    let targets = remote_targets();
+    let split = targets
+        .iter()
+        .position(|target| matches!(target, RemoteTarget::Senpi))
+        .unwrap_or(targets.len());
+    let (extensions, rest) = targets.split_at(split);
+
+    for phase in [extensions, rest] {
+        let jobs: Vec<(RemoteTarget, String, Vec<u8>)> = phase
+            .iter()
+            .copied()
+            .map(|target| {
+                let (script, bytes) = target.removal(platform)?;
+                Ok((target, script, bytes))
+            })
+            .collect::<Result<_, IpcError>>()?;
+        let run_ref = &run;
+        let mut results = stream::iter(jobs)
+            .map(|(target, script, bytes)| async move {
+                let output = run_ref(target, script, bytes).await?;
+                Ok::<_, IpcError>((target.label(), output))
+            })
+            .buffered(INTEGRATION_CONCURRENCY);
+        while let Some(item) = results.next().await {
+            let (label, output) = item?;
+            report.record(label, &output)?;
         }
     }
-    super::remote_hooks::install(host, environment).await
+    Ok(())
 }
 
 /// Deletes each target's file where it is still exactly a payload Ferryx wrote.
@@ -808,13 +887,14 @@ pub async fn remove_integration(
     environment: &RemoteEnvironment,
 ) -> Result<RemoteRemovalReport, IpcError> {
     let mut report = RemoteRemovalReport::default();
-    for target in remote_targets() {
-        let (script, bytes) = target.removal(environment.platform)?;
-        let output =
-            run_integration_script(host, environment, &script, bytes, "integration_removal")
-                .await?;
-        report.record(target.label(), &output)?;
-    }
+    remove_integration_targets_with(
+        environment.platform,
+        &mut report,
+        |_target, script, bytes| async move {
+            run_integration_script(host, environment, &script, bytes, "integration_removal").await
+        },
+    )
+    .await?;
     super::remote_hooks::remove(host, environment, &mut report).await?;
     Ok(report)
 }
@@ -1572,4 +1652,121 @@ pub async fn git(
             }
             err
         })
+}
+
+#[cfg(test)]
+mod integration_concurrency_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::sync::{Barrier, Notify};
+
+    #[tokio::test]
+    async fn prepare_integration_runs_targets_concurrently_and_orders_senpi_after_extensions() {
+        let ext_count = EXTENSION_AGENTS.len();
+        let ext_parallel = ext_count.min(INTEGRATION_CONCURRENCY);
+        let ext_barrier = Arc::new(Barrier::new(ext_parallel));
+        let ext_started = Arc::new(AtomicUsize::new(0));
+        let ext_completed = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let senpi_saw_all_extensions = Arc::new(AtomicBool::new(false));
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            prepare_integration_targets_with(RemotePlatform::Posix, |target, _script, _bytes| {
+                let ext_barrier = Arc::clone(&ext_barrier);
+                let ext_started = Arc::clone(&ext_started);
+                let ext_completed = Arc::clone(&ext_completed);
+                let in_flight = Arc::clone(&in_flight);
+                let max_in_flight = Arc::clone(&max_in_flight);
+                let senpi_saw_all_extensions = Arc::clone(&senpi_saw_all_extensions);
+                async move {
+                    let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_in_flight.fetch_max(current, Ordering::SeqCst);
+
+                    match target {
+                        RemoteTarget::Extension { .. } => {
+                            let idx = ext_started.fetch_add(1, Ordering::SeqCst);
+                            if idx < ext_parallel {
+                                ext_barrier.wait().await;
+                            }
+                            ext_completed.fetch_add(1, Ordering::SeqCst);
+                        }
+                        RemoteTarget::Senpi => {
+                            if ext_completed.load(Ordering::SeqCst) == ext_count {
+                                senpi_saw_all_extensions.store(true, Ordering::SeqCst);
+                            }
+                        }
+                        RemoteTarget::Plugin { .. } => {}
+                    }
+
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    Ok(format!("{INTEGRATION_DONE_MARKER}\n").into_bytes())
+                }
+            }),
+        )
+        .await
+        .expect("concurrent extension targets must satisfy the barrier without stalling");
+
+        assert!(result.is_ok(), "prepare_integration failed: {result:?}");
+        assert!(
+            senpi_saw_all_extensions.load(Ordering::SeqCst),
+            "Senpi must run after all EXTENSION_AGENTS targets complete"
+        );
+        let peak = max_in_flight.load(Ordering::SeqCst);
+        assert!(
+            peak >= ext_parallel && peak <= INTEGRATION_CONCURRENCY,
+            "expected peak concurrency in [{ext_parallel}, {INTEGRATION_CONCURRENCY}], got {peak}"
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_integration_preserves_deterministic_report_order_under_out_of_order_completion()
+    {
+        let targets = remote_targets();
+        let expected_order: Vec<String> = targets.iter().map(|t| t.label().to_string()).collect();
+        let ext_len = targets
+            .iter()
+            .position(|t| matches!(t, RemoteTarget::Senpi))
+            .unwrap_or(targets.len());
+        let reverse_k = ext_len.min(INTEGRATION_CONCURRENCY);
+        let notifies: Arc<Vec<Notify>> = Arc::new((0..reverse_k).map(|_| Notify::new()).collect());
+        let ext_idx = Arc::new(AtomicUsize::new(0));
+
+        let mut report = RemoteRemovalReport::default();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            remove_integration_targets_with(
+                RemotePlatform::Posix,
+                &mut report,
+                |target, _script, _bytes| {
+                    let notifies = Arc::clone(&notifies);
+                    let ext_idx = Arc::clone(&ext_idx);
+                    async move {
+                        if matches!(target, RemoteTarget::Extension { .. }) {
+                            let i = ext_idx.fetch_add(1, Ordering::SeqCst);
+                            if i < reverse_k {
+                                // Complete in reverse order: (reverse_k - 1) -> ... -> 0.
+                                if i + 1 < reverse_k {
+                                    notifies[i].notified().await;
+                                }
+                                if i > 0 {
+                                    notifies[i - 1].notify_one();
+                                }
+                            }
+                        }
+                        Ok(format!("removed {}\n", target.label()).into_bytes())
+                    }
+                },
+            ),
+        )
+        .await
+        .expect("out-of-order removal notifications must complete without stalling");
+
+        assert!(result.is_ok(), "remove_integration failed: {result:?}");
+        assert_eq!(report.removed, expected_order);
+        assert!(report.kept_modified.is_empty());
+        assert!(report.absent.is_empty());
+    }
 }

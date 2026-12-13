@@ -1,4 +1,4 @@
-import { Bot, FolderGit2, Server } from "lucide-react";
+import { Bot, FolderGit2, Mail, Server } from "lucide-react";
 import type { ReactNode } from "react";
 
 import { cn } from "../../lib/cn";
@@ -14,11 +14,15 @@ export type PhoneHomeViewProps = {
   readonly worktrees: ReactNode;
   /** The Fleet destination (every paired computer); without it the tab is not offered. */
   readonly fleet?: ReactNode;
+  /** The Mail destination (owner's mail store); omitted when the host does not advertise `mailV1`. */
+  readonly mail?: ReactNode;
+  readonly mailUnreadCount?: number;
   readonly onRefresh?: (destination: PhoneDestination) => Promise<unknown> | void;
 };
 
-export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, fleet, onRefresh }: PhoneHomeViewProps) {
+export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, fleet, mail, mailUnreadCount = 0, onRefresh }: PhoneHomeViewProps) {
   const showFleet = destination === "fleet" && fleet !== undefined;
+  const showMail = destination === "mail" && mail !== undefined;
   const refresh = onRefresh ? () => onRefresh(destination) : undefined;
   const badgeCount =
     panel.state.kind === "ready" && !panel.state.snapshot.setupRequired
@@ -29,7 +33,7 @@ export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, flee
     <div
       data-testid="mobile-home"
       data-destination={destination}
-      data-home={destination === "worktrees" ? "panel-start" : showFleet ? "fleet" : "panel"}
+      data-home={destination === "worktrees" ? "panel-start" : showFleet ? "fleet" : showMail ? "mail" : "panel"}
       className="flex min-h-0 min-w-0 flex-1 flex-col bg-chat-screen pt-[env(safe-area-inset-top)] px-safe"
     >
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
@@ -37,6 +41,8 @@ export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, flee
           <PullToRefreshContext.Provider value={refresh}>{worktrees}</PullToRefreshContext.Provider>
         ) : showFleet ? (
           fleet
+        ) : showMail ? (
+          mail
         ) : (
           <PhoneSupervisorHome {...panel} />
         )}
@@ -52,7 +58,7 @@ export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, flee
           aria-current={destination === "supervisor" ? "page" : undefined}
           onClick={() => onSelectTab("supervisor")}
           className={cn(
-            "relative flex min-h-11 min-w-[96px] flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+            "relative flex min-h-11 min-w-[72px] flex-1 flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
             destination === "supervisor" ? "text-chat-link" : "text-chat-foreground-tertiary",
           )}
         >
@@ -73,7 +79,7 @@ export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, flee
           aria-current={destination === "worktrees" ? "page" : undefined}
           onClick={() => onSelectTab("worktrees")}
           className={cn(
-            "flex min-h-11 min-w-[96px] flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+            "flex min-h-11 min-w-[72px] flex-1 flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
             destination === "worktrees" ? "text-chat-link" : "text-chat-foreground-tertiary",
           )}
         >
@@ -87,12 +93,35 @@ export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, flee
             aria-current={showFleet ? "page" : undefined}
             onClick={() => onSelectTab("fleet")}
             className={cn(
-              "flex min-h-11 min-w-[96px] flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+              "flex min-h-11 min-w-[72px] flex-1 flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
               showFleet ? "text-chat-link" : "text-chat-foreground-tertiary",
             )}
           >
             <Server aria-hidden className="size-6" />
             <span>Fleet</span>
+          </button>
+        ) : null}
+        {mail !== undefined ? (
+          <button
+            type="button"
+            data-testid="phone-home-nav-mail"
+            aria-current={showMail ? "page" : undefined}
+            onClick={() => onSelectTab("mail")}
+            className={cn(
+              "relative flex min-h-11 min-w-[72px] flex-1 flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+              showMail ? "text-chat-link" : "text-chat-foreground-tertiary",
+            )}
+          >
+            <Mail aria-hidden className="size-6" />
+            <span>Mail</span>
+            {mailUnreadCount > 0 ? (
+              <span
+                data-testid="phone-home-nav-mail-badge"
+                className="absolute left-[calc(50%+6px)] top-0 grid h-[18px] min-w-[18px] place-items-center rounded-full bg-chat-danger px-1 text-[11px] font-semibold tabular-nums text-white"
+              >
+                {mailUnreadCount > 99 ? "99+" : mailUnreadCount}
+              </span>
+            ) : null}
           </button>
         ) : null}
       </nav>

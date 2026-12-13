@@ -75,27 +75,48 @@ fn queue_intent(
             rusqlite::params![account_id, folder_path, uid, opposite],
         )?;
     }
-    ferryx_mail_core::services::offline_queue::queue_mutation_with_payload(
-        conn, account_id, uid, folder_path, kind, target_path, extra,
-    )?;
-    ferryx_mail_core::services::offline_queue::list_pending_mutations(conn, account_id)?
-        .into_iter()
-        .find(|row| {
-            row.folder_path.as_deref() == Some(folder_path)
-                && row.email_uid == Some(uid)
-                && row.mutation_type == kind
-        })
-        .ok_or_else(|| MailFfiError::Internal("queued mutation missing".into()))
+    Ok(
+        ferryx_mail_core::services::offline_queue::queue_mutation_with_payload_returning(
+            conn, account_id, uid, folder_path, kind, target_path, extra,
+        )?,
+    )
 }
 
 /// Delivers intents queued by a committed transaction. Runs with no lease
-/// held; whatever does not go through stays queued for the next flush.
-fn deliver_queued(ctx: &crate::state::AppCtx, queued: &[ferryx_mail_core::services::offline_queue::PendingMutation]) {
+/// held, opening one IMAP session per account; whatever does not go through
+/// stays queued for the next flush.
+fn deliver_queued(
+    ctx: &crate::state::AppCtx,
+    queued: &[ferryx_mail_core::services::offline_queue::PendingMutation],
+) {
+    if queued.is_empty() {
+        return;
+    }
     let mut retained = std::collections::BTreeSet::new();
-    for pending in queued {
-        if let Err(error) = mail_replay::deliver_and_ack(&ctx.pool, &ctx.credential_key, pending) {
-            log::warn!("{} retained for retry ({}): {error}", pending.mutation_type, pending.id);
-            retained.insert(pending.account_id.as_str());
+    match mail_replay::deliver_batch(&ctx.pool, &ctx.credential_key, queued) {
+        Ok(outcomes) => {
+            for (pending, outcome) in queued.iter().zip(outcomes) {
+                match outcome {
+                    mail_replay::Outcome::Delivered | mail_replay::Outcome::Discarded(_) => {}
+                    mail_replay::Outcome::Unreachable(error)
+                    | mail_replay::Outcome::Retained(error) => {
+                        log::warn!(
+                            "{} retained for retry ({}): {error}",
+                            pending.mutation_type,
+                            pending.id
+                        );
+                        retained.insert(pending.account_id.as_str());
+                    }
+                }
+            }
+        }
+        Err(error) => {
+            log::warn!(
+                "batched mail delivery store error; mutations retained for retry: {error}"
+            );
+            for pending in queued {
+                retained.insert(pending.account_id.as_str());
+            }
         }
     }
     for account_id in retained {
@@ -125,6 +146,7 @@ fn apply_flag_change(
         queued
     };
     deliver_queued(ctx, &queued);
+    crate::ffi::emit_unread_changed_for_ctx(ctx);
     Ok(())
 }
 
@@ -414,15 +436,18 @@ fn batch_mark_read_impl(
             .pool
             .get()
             .map_err(|e| MailFfiError::Pool(e.to_string()))?;
+        let tx = conn.unchecked_transaction()?;
         for account_id in &succeeded_accounts {
             if let Some(ids) = outbox_ids_by_account.get(account_id) {
                 for id in ids {
-                    ferryx_mail_core::services::offline_queue::remove_mutation(&conn, id)?;
+                    ferryx_mail_core::services::offline_queue::remove_mutation(&tx, id)?;
                 }
             }
         }
+        tx.commit()?;
     }
 
+    crate::ffi::emit_unread_changed_for_ctx(ctx);
     Ok(json!({ "batched": true }))
 }
 
@@ -542,15 +567,99 @@ enum Relocation<'a> {
     PermanentDelete,
 }
 
-/// Refuses a plain delete of any of `email_ids` that would turn into a
-/// permanent one, before anything is changed.
-fn ensure_trash_for_all(ctx: &crate::state::AppCtx, email_ids: &[String]) -> Result<()> {
-    let conn = lease(ctx)?;
+fn ensure_trash_for_all_in_tx(conn: &rusqlite::Connection, email_ids: &[String]) -> Result<()> {
     for email_id in email_ids {
-        if delete_target(&conn, email_id)? == DeleteTarget::NoTrash {
+        if delete_target(conn, email_id)? == DeleteTarget::NoTrash {
             return Err(no_trash_error());
         }
     }
+    Ok(())
+}
+
+/// Refuses a plain delete of any of `email_ids` that would turn into a
+/// permanent one, before anything is changed.
+#[cfg(test)]
+fn ensure_trash_for_all(ctx: &crate::state::AppCtx, email_ids: &[String]) -> Result<()> {
+    let conn = lease(ctx)?;
+    ensure_trash_for_all_in_tx(&conn, email_ids)
+}
+
+fn stage_location_mutation(
+    tx: &rusqlite::Connection,
+    email_id: &str,
+    relocation: Relocation<'_>,
+) -> Result<Option<ferryx_mail_core::services::offline_queue::PendingMutation>> {
+    let location = get_email_location(tx, email_id)?;
+    let target = match relocation {
+        Relocation::MoveTo(id) => Some(id.to_string()),
+        Relocation::PermanentDelete => None,
+        Relocation::Delete => match delete_target(tx, email_id)? {
+            DeleteTarget::Trash(id) => Some(id),
+            DeleteTarget::AlreadyInTrash => None,
+            DeleteTarget::NoTrash => return Err(no_trash_error()),
+        },
+    };
+    let target_path = target
+        .as_deref()
+        .map(|id| {
+            tx.query_row("SELECT path FROM folders WHERE id=?1", [id], |r| {
+                r.get::<_, String>(0)
+            })
+        })
+        .transpose()?;
+    let kind = if target.is_some() { "move" } else { "delete" };
+    let pending = if let Some((account, folder, uid, message_id)) = location {
+        let extra = message_id
+            .as_deref()
+            .map(|value| json!({ "message_id": value }));
+        Some(queue_intent(
+            tx,
+            &account,
+            uid,
+            &folder,
+            kind,
+            target_path.as_deref(),
+            extra.as_ref(),
+        )?)
+    } else {
+        None
+    };
+    if let Some(target) = target {
+        ferryx_mail_core::services::email::move_email(tx, email_id, &target)?;
+    } else {
+        ferryx_mail_core::services::email::delete_email(tx, email_id)?;
+    }
+    Ok(pending)
+}
+
+fn mutate_locations(
+    ctx: &crate::state::AppCtx,
+    email_ids: &[String],
+    relocation: Relocation<'_>,
+) -> Result<()> {
+    if email_ids.is_empty() {
+        return Ok(());
+    }
+    let queued = {
+        let conn = lease(ctx)?;
+        let tx = conn.unchecked_transaction()?;
+        if matches!(relocation, Relocation::Delete) {
+            ensure_trash_for_all_in_tx(&tx, email_ids)?;
+        }
+        let mut queued = Vec::with_capacity(email_ids.len());
+        for email_id in email_ids {
+            if let Some(pending) = stage_location_mutation(&tx, email_id, relocation)? {
+                queued.push(pending);
+            }
+        }
+        tx.commit()?;
+        queued
+    };
+    // The lease is released: delivery resolves credentials and talks IMAP once per account.
+    if !queued.is_empty() {
+        deliver_queued(ctx, &queued);
+    }
+    crate::ffi::emit_unread_changed_for_ctx(ctx);
     Ok(())
 }
 
@@ -559,38 +668,7 @@ fn mutate_location(
     email_id: &str,
     relocation: Relocation<'_>,
 ) -> Result<()> {
-    let pending = {
-        let conn = lease(ctx)?;
-        let tx = conn.unchecked_transaction()?;
-        let location = get_email_location(&tx, email_id)?;
-        let target = match relocation {
-            Relocation::MoveTo(id) => Some(id.to_string()),
-            Relocation::PermanentDelete => None,
-            Relocation::Delete => match delete_target(&tx, email_id)? {
-                DeleteTarget::Trash(id) => Some(id),
-                DeleteTarget::AlreadyInTrash => None,
-                DeleteTarget::NoTrash => return Err(no_trash_error()),
-            },
-        };
-        let target_path = target.as_deref().map(|id| tx.query_row("SELECT path FROM folders WHERE id=?1", [id], |r| r.get::<_, String>(0))).transpose()?;
-        let kind = if target.is_some() { "move" } else { "delete" };
-        let pending = if let Some((account, folder, uid, message_id)) = location {
-            let extra = message_id.as_deref().map(|value| json!({ "message_id": value }));
-            Some(queue_intent(&tx, &account, uid, &folder, kind, target_path.as_deref(), extra.as_ref())?)
-        } else { None };
-        if let Some(target) = target {
-            ferryx_mail_core::services::email::move_email(&tx, email_id, &target)?;
-        } else {
-            ferryx_mail_core::services::email::delete_email(&tx, email_id)?;
-        }
-        tx.commit()?;
-        pending
-    };
-    // The lease is released: delivery resolves credentials and talks IMAP.
-    if let Some(pending) = pending {
-        deliver_queued(ctx, std::slice::from_ref(&pending));
-    }
-    Ok(())
+    mutate_locations(ctx, &[email_id.to_string()], relocation)
 }
 
 /// Moves the message to Trash. When the account has no Trash folder the call
@@ -707,8 +785,7 @@ pub extern "C" fn MahoMailBatchDelete(
         };
         accept_read(callback, user_data, move |ctx| {
             blocking_json(move || {
-                ensure_trash_for_all(&ctx, &req.email_ids)?;
-                for id in &req.email_ids { mutate_location(&ctx, id, Relocation::Delete)?; }
+                mutate_locations(&ctx, &req.email_ids, Relocation::Delete)?;
                 Ok("{}".to_string())
             })
         })
@@ -735,7 +812,7 @@ pub extern "C" fn MahoMailBatchPermanentDelete(
         };
         accept_read(callback, user_data, move |ctx| {
             blocking_json(move || {
-                for id in &req.email_ids { mutate_location(&ctx, id, Relocation::PermanentDelete)?; }
+                mutate_locations(&ctx, &req.email_ids, Relocation::PermanentDelete)?;
                 Ok("{}".to_string())
             })
         })
@@ -762,7 +839,7 @@ pub extern "C" fn MahoMailBatchMove(
         };
         accept_read(callback, user_data, move |ctx| {
             blocking_json(move || {
-                for id in &req.email_ids { mutate_location(&ctx, id, Relocation::MoveTo(&req.target_folder_id))?; }
+                mutate_locations(&ctx, &req.email_ids, Relocation::MoveTo(&req.target_folder_id))?;
                 Ok("{}".to_string())
             })
         })
@@ -1082,4 +1159,624 @@ pub extern "C" fn MahoMailListPendingMutations(
             })
         })
     })
+}
+
+#[cfg(test)]
+mod batch_delivery_tests {
+    use super::*;
+    use crate::test_support::{ctx, global_ctx_guard, pool_with_seeded_data};
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct BatchStats {
+        connections: usize,
+        capability_commands: usize,
+        select_commands: Vec<String>,
+        store_commands: Vec<String>,
+        move_commands: Vec<String>,
+        expunge_commands: Vec<String>,
+        search_commands: Vec<String>,
+        all_commands: Vec<String>,
+        logouts: usize,
+    }
+
+    type ReplyFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+    type DropFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+    struct BatchImapFixture {
+        port: u16,
+        stats: Arc<Mutex<BatchStats>>,
+        shutdown: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl BatchImapFixture {
+        fn new(custom: Option<ReplyFn>) -> Self {
+            Self::new_with_drop(custom, None)
+        }
+
+        fn new_with_drop(custom: Option<ReplyFn>, drop_on: Option<DropFn>) -> Self {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            let cert = rustls::pki_types::CertificateDer::from(
+                include_bytes!("../../../ferryx-mail-core/src/imap_review_fixtures/localhost.der")
+                    .to_vec(),
+            );
+            let key = rustls::pki_types::PrivatePkcs8KeyDer::from(
+                include_bytes!(
+                    "../../../ferryx-mail-core/src/imap_review_fixtures/localhost-key.der"
+                )
+                .to_vec(),
+            );
+            let server_config = Arc::new(
+                rustls::ServerConfig::builder()
+                    .with_no_client_auth()
+                    .with_single_cert(vec![cert.clone()], key.into())
+                    .expect("valid TLS fixture config"),
+            );
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(cert).expect("add localhost cert");
+            ferryx_mail_core::imap_client::set_test_root_certs_for_fixture(Some(roots));
+
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback IMAP");
+            let port = listener.local_addr().unwrap().port();
+            let stats = Arc::new(Mutex::new(BatchStats::default()));
+            let stats_clone = Arc::clone(&stats);
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let shutdown_clone = Arc::clone(&shutdown);
+
+            let handle = std::thread::spawn(move || {
+                while !shutdown_clone.load(Ordering::Relaxed) {
+                    let Ok((socket, _)) = listener.accept() else {
+                        break;
+                    };
+                    if shutdown_clone.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    stats_clone.lock().unwrap().connections += 1;
+                    let Ok(conn) = rustls::ServerConnection::new(Arc::clone(&server_config)) else {
+                        continue;
+                    };
+                    let mut wire = BufReader::new(rustls::StreamOwned::new(conn, socket));
+                    if wire
+                        .get_mut()
+                        .write_all(b"* OK IMAP4rev1 server ready\r\n")
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    let _ = wire.get_mut().flush();
+
+                    for _ in 0..256 {
+                        let mut line = String::new();
+                        if wire.read_line(&mut line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let trimmed = line.trim_end();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let (tag, command) = trimmed.split_once(' ').unwrap_or((trimmed, ""));
+                        let upper = command.to_uppercase();
+                        {
+                            let mut s = stats_clone.lock().unwrap();
+                            s.all_commands.push(command.to_string());
+                            if upper.starts_with("SELECT ") {
+                                s.select_commands.push(command.to_string());
+                            } else if upper.starts_with("CAPABILITY") {
+                                s.capability_commands += 1;
+                            } else if upper.starts_with("UID STORE ") {
+                                s.store_commands.push(command.to_string());
+                            } else if upper.starts_with("UID MOVE ") {
+                                s.move_commands.push(command.to_string());
+                            } else if upper.starts_with("UID EXPUNGE ") {
+                                s.expunge_commands.push(command.to_string());
+                            } else if upper.starts_with("UID SEARCH ") {
+                                s.search_commands.push(command.to_string());
+                            } else if upper == "LOGOUT" {
+                                s.logouts += 1;
+                            }
+                        }
+
+                        if let Some(ref should_drop) = drop_on {
+                            if should_drop(command) {
+                                let _ = wire.get_ref().sock.shutdown(std::net::Shutdown::Both);
+                                break;
+                            }
+                        }
+
+                        let response = if let Some(ref f) = custom {
+                            if let Some(reply) = f(command) {
+                                format!("{tag} {reply}")
+                            } else {
+                                default_reply(tag, &upper)
+                            }
+                        } else {
+                            default_reply(tag, &upper)
+                        };
+                        let _ = wire.get_mut().write_all(response.as_bytes());
+                        let _ = wire.get_mut().flush();
+                        if upper == "LOGOUT" {
+                            break;
+                        }
+                    }
+                }
+            });
+
+            Self {
+                port,
+                stats,
+                shutdown,
+                handle: Some(handle),
+            }
+        }
+    }
+
+    fn default_reply(tag: &str, upper: &str) -> String {
+        if upper.starts_with("SELECT ") {
+            format!(
+                "* 100 EXISTS\r\n* OK [UIDVALIDITY 1234] epoch\r\n* OK [UIDNEXT 1000] next\r\n{tag} OK [READ-WRITE] complete\r\n"
+            )
+        } else if upper.starts_with("CAPABILITY") {
+            format!("* CAPABILITY IMAP4rev1 MOVE UIDPLUS\r\n{tag} OK complete\r\n")
+        } else if upper.starts_with("UID SEARCH ") {
+            let uid = if upper.contains("MSG1") {
+                501
+            } else if upper.contains("MSG2") {
+                502
+            } else {
+                503
+            };
+            format!("* SEARCH {uid}\r\n{tag} OK complete\r\n")
+        } else if upper == "LOGOUT" {
+            format!("* BYE done\r\n{tag} OK complete\r\n")
+        } else {
+            format!("{tag} OK complete\r\n")
+        }
+    }
+
+    impl Drop for BatchImapFixture {
+        fn drop(&mut self) {
+            self.shutdown.store(true, Ordering::Relaxed);
+            let _ = TcpStream::connect(("127.0.0.1", self.port));
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+            ferryx_mail_core::imap_client::set_test_root_certs_for_fixture(None);
+        }
+    }
+
+    fn seed_third_email(ctx: &crate::state::AppCtx) {
+        let conn = ctx.pool.get().unwrap();
+        conn.execute(
+            "INSERT INTO emails (id, account_id, folder_id, uid, message_id, subject, from_address, to_addresses, date, snippet, is_read, is_starred, is_draft, has_attachments, raw_size)
+             VALUES ('em3', 'acc1', 'fold1', 3, '<msg3@example.com>', 'Third', 'sender@example.com', '[\"user@example.com\"]', '2024-01-15T12:00:00Z', 'third', 0, 0, 0, 0, 512)",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn batch_star_uses_one_imap_session_and_one_bulk_uid_store() {
+        let _guard = global_ctx_guard();
+        let server = BatchImapFixture::new(None);
+        let ctx = ctx(pool_with_seeded_data());
+        seed_third_email(&ctx);
+        {
+            let conn = ctx.pool.get().unwrap();
+            conn.execute(
+                "UPDATE accounts SET imap_host='localhost', imap_port=?1 WHERE id='acc1'",
+                [server.port],
+            )
+            .unwrap();
+            conn.execute("UPDATE folders SET uid_validity=1234", []).unwrap();
+            conn.execute("UPDATE emails SET is_starred=0", []).unwrap();
+        }
+
+        let ids = vec!["em1".to_string(), "em2".to_string(), "em3".to_string()];
+        apply_flag_change(&ctx, &ids, toggle_star_change).expect("batch star succeeds");
+
+        let stats = server.stats.lock().unwrap();
+        assert_eq!(stats.connections, 1, "must reuse one IMAP connection for the whole batch");
+        assert_eq!(stats.logouts, 1, "must log out once per account");
+        assert_eq!(
+            stats.store_commands.len(),
+            1,
+            "contiguous star mutations must coalesce into one bulk UID STORE: {:?}",
+            stats.store_commands
+        );
+        assert!(
+            stats.store_commands[0].contains("1,2,3"),
+            "bulk UID STORE must cover all 3 UIDs: {:?}",
+            stats.store_commands
+        );
+        drop(stats);
+
+        let conn = ctx.pool.get().unwrap();
+        assert!(
+            ferryx_mail_core::services::offline_queue::list_pending_mutations(&conn, "acc1")
+                .unwrap()
+                .is_empty(),
+            "all delivered star mutations must be acknowledged"
+        );
+    }
+
+    #[test]
+    fn batch_move_commits_one_tx_uses_one_imap_session_and_groups_target_selects() {
+        let _guard = global_ctx_guard();
+        let server = BatchImapFixture::new(None);
+        let ctx = ctx(pool_with_seeded_data());
+        seed_third_email(&ctx);
+        {
+            let conn = ctx.pool.get().unwrap();
+            conn.execute(
+                "UPDATE accounts SET imap_host='localhost', imap_port=?1 WHERE id='acc1'",
+                [server.port],
+            )
+            .unwrap();
+            conn.execute("UPDATE folders SET uid_validity=1234", []).unwrap();
+        }
+
+        let ids = vec!["em1".to_string(), "em2".to_string(), "em3".to_string()];
+        mutate_locations(&ctx, &ids, Relocation::MoveTo("fold2")).expect("batch move succeeds");
+
+        let stats = server.stats.lock().unwrap();
+        assert_eq!(stats.connections, 1, "batch move must open only one IMAP connection");
+        assert_eq!(stats.logouts, 1, "batch move must log out once");
+        assert_eq!(
+            stats.capability_commands, 1,
+            "CAPABILITY must be queried at most once per session"
+        );
+        assert_eq!(
+            stats.move_commands.len(),
+            1,
+            "contiguous same-target moves must coalesce into one bulk UID MOVE: {:?}",
+            stats.move_commands
+        );
+        assert!(
+            stats.move_commands[0].contains("1,2,3"),
+            "bulk UID MOVE must cover all 3 UIDs: {:?}",
+            stats.move_commands
+        );
+        assert_eq!(
+            stats.select_commands.len(),
+            2,
+            "must select INBOX once and Sent once without ping-ponging: {:?}",
+            stats.select_commands
+        );
+        drop(stats);
+
+        let conn = ctx.pool.get().unwrap();
+        assert!(
+            ferryx_mail_core::services::offline_queue::list_pending_mutations(&conn, "acc1")
+                .unwrap()
+                .is_empty(),
+            "all moved mutations must be acknowledged"
+        );
+    }
+
+    #[test]
+    fn batch_partial_failure_acknowledges_successes_and_retains_only_failed_item() {
+        let _guard = global_ctx_guard();
+        let custom: ReplyFn = Arc::new(|command| {
+            (command.starts_with("UID STORE 1,2,3 ") || command.starts_with("UID STORE 2 "))
+                .then(|| "NO temporary failure\r\n".to_string())
+        });
+        let server = BatchImapFixture::new(Some(custom));
+        let ctx = ctx(pool_with_seeded_data());
+        seed_third_email(&ctx);
+        {
+            let conn = ctx.pool.get().unwrap();
+            conn.execute(
+                "UPDATE accounts SET imap_host='localhost', imap_port=?1 WHERE id='acc1'",
+                [server.port],
+            )
+            .unwrap();
+            conn.execute("UPDATE folders SET uid_validity=1234", []).unwrap();
+            conn.execute("UPDATE emails SET is_read=1", []).unwrap();
+        }
+
+        let ids = vec!["em1".to_string(), "em2".to_string(), "em3".to_string()];
+        apply_flag_change(&ctx, &ids, mark_unread_change).expect("local update succeeds");
+
+        let stats = server.stats.lock().unwrap();
+        assert_eq!(stats.connections, 1, "partial failure batch must still use one IMAP session");
+        assert_eq!(stats.logouts, 1);
+        drop(stats);
+
+        let conn = ctx.pool.get().unwrap();
+        let remaining =
+            ferryx_mail_core::services::offline_queue::list_pending_mutations(&conn, "acc1")
+                .unwrap();
+        assert_eq!(remaining.len(), 1, "only the failed UID must stay queued");
+        assert_eq!(remaining[0].email_uid, Some(2));
+        assert_eq!(remaining[0].attempts(), 1);
+    }
+
+    #[test]
+    fn batch_delete_without_trash_rolls_back_atomically() {
+        let ctx = ctx(pool_with_seeded_data());
+        seed_third_email(&ctx);
+        let ids = vec!["em1".to_string(), "em2".to_string(), "em3".to_string()];
+
+        let err = mutate_locations(&ctx, &ids, Relocation::Delete)
+            .expect_err("batch delete without Trash must fail");
+        assert!(err.to_string().contains(MAIL_NO_TRASH));
+
+        let conn = ctx.pool.get().unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM emails WHERE folder_id='fold1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 3, "no email may be modified when preflight fails");
+        assert!(
+            ferryx_mail_core::services::offline_queue::list_pending_mutations(&conn, "acc1")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn fifo_causal_order_executes_inbox_move_before_archive_mutation() {
+        let _guard = global_ctx_guard();
+        let server = BatchImapFixture::new(None);
+        let ctx = ctx(pool_with_seeded_data());
+        let batch = {
+            let conn = ctx.pool.get().unwrap();
+            conn.execute(
+                "UPDATE accounts SET imap_host='localhost', imap_port=?1 WHERE id='acc1'",
+                [server.port],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO folders (id, account_id, name, path, folder_type, uid_validity)
+                 VALUES ('fold-archive', 'acc1', 'Archive', 'Archive', 'archive', 1234)",
+                [],
+            )
+            .unwrap();
+            conn.execute("UPDATE folders SET uid_validity=1234", []).unwrap();
+            // Simulate local move parking a negative placeholder UID in Archive.
+            ferryx_mail_core::services::email::move_email(&conn, "em1", "fold-archive").unwrap();
+
+            // "Archive" sorts lexicographically BEFORE "INBOX"; FIFO causal order must
+            // still execute the INBOX -> Archive move BEFORE the Archive star mutation.
+            let m_move =
+                ferryx_mail_core::services::offline_queue::queue_mutation_with_payload_returning(
+                    &conn,
+                    "acc1",
+                    1,
+                    "INBOX",
+                    "move",
+                    Some("Archive"),
+                    Some(&json!({ "message_id": "<msg1@example.com>" })),
+                )
+                .unwrap();
+            let m_star =
+                ferryx_mail_core::services::offline_queue::queue_mutation_with_payload_returning(
+                    &conn,
+                    "acc1",
+                    -1,
+                    "Archive",
+                    "star",
+                    None,
+                    Some(&json!({ "message_id": "<msg1@example.com>" })),
+                )
+                .unwrap();
+            vec![m_move, m_star]
+        };
+
+        let outcomes =
+            mail_replay::deliver_batch(&ctx.pool, &ctx.credential_key, &batch).unwrap();
+        assert_eq!(outcomes.len(), 2);
+        assert!(matches!(outcomes[0], mail_replay::Outcome::Delivered));
+        assert!(matches!(outcomes[1], mail_replay::Outcome::Delivered));
+
+        let stats = server.stats.lock().unwrap();
+        let move_pos = stats
+            .all_commands
+            .iter()
+            .position(|c| c.starts_with("UID MOVE 1 "))
+            .expect("INBOX move command must run");
+        let star_pos = stats
+            .all_commands
+            .iter()
+            .position(|c| c.starts_with("UID STORE 501 "))
+            .expect("Archive star must resolve adopted UID 501");
+        assert!(
+            move_pos < star_pos,
+            "INBOX move must execute BEFORE Archive follow-up mutation: {:?}",
+            stats.all_commands
+        );
+        assert_eq!(
+            stats.search_commands.len(),
+            1,
+            "adopted UID must be reused immediately without a second UID SEARCH: {:?}",
+            stats.search_commands
+        );
+        drop(stats);
+
+        let conn = ctx.pool.get().unwrap();
+        assert!(
+            ferryx_mail_core::services::offline_queue::list_pending_mutations(&conn, "acc1")
+                .unwrap()
+                .is_empty(),
+            "both FIFO mutations must be acknowledged"
+        );
+        let adopted_uid: i64 = conn
+            .query_row("SELECT uid FROM emails WHERE id='em1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(adopted_uid, 501);
+    }
+
+    #[test]
+    fn mid_batch_transport_drop_acknowledges_completed_and_leaves_rest_uncounted() {
+        let _guard = global_ctx_guard();
+        let drop_on: DropFn = Arc::new(|command| command.starts_with("UID STORE 2 "));
+        let server = BatchImapFixture::new_with_drop(None, Some(drop_on));
+        let ctx = ctx(pool_with_seeded_data());
+        seed_third_email(&ctx);
+        let batch = {
+            let conn = ctx.pool.get().unwrap();
+            conn.execute(
+                "UPDATE accounts SET imap_host='localhost', imap_port=?1 WHERE id='acc1'",
+                [server.port],
+            )
+            .unwrap();
+            conn.execute("UPDATE folders SET uid_validity=1234", []).unwrap();
+
+            let m1 =
+                ferryx_mail_core::services::offline_queue::queue_mutation_with_payload_returning(
+                    &conn, "acc1", 1, "INBOX", "mark_read", None, None,
+                )
+                .unwrap();
+            let m2 =
+                ferryx_mail_core::services::offline_queue::queue_mutation_with_payload_returning(
+                    &conn, "acc1", 2, "INBOX", "star", None, None,
+                )
+                .unwrap();
+            let m3 =
+                ferryx_mail_core::services::offline_queue::queue_mutation_with_payload_returning(
+                    &conn, "acc1", 3, "INBOX", "mark_unread", None, None,
+                )
+                .unwrap();
+            vec![m1, m2, m3]
+        };
+
+        let outcomes =
+            mail_replay::deliver_batch(&ctx.pool, &ctx.credential_key, &batch).unwrap();
+        assert_eq!(outcomes.len(), 3);
+        assert!(
+            matches!(outcomes[0], mail_replay::Outcome::Delivered),
+            "mutation #1 completed before drop must be Delivered: {:?}",
+            outcomes[0]
+        );
+        assert!(
+            matches!(outcomes[1], mail_replay::Outcome::Unreachable(_)),
+            "dropped mutation #2 must be Unreachable (uncounted): {:?}",
+            outcomes[1]
+        );
+        assert!(
+            matches!(outcomes[2], mail_replay::Outcome::Unreachable(_)),
+            "unattempted mutation #3 must be Unreachable (uncounted): {:?}",
+            outcomes[2]
+        );
+
+        let stats = server.stats.lock().unwrap();
+        assert!(
+            !stats.all_commands.iter().any(|c| c.starts_with("UID STORE 3 ")),
+            "mutation #3 must not be sent onto a dead socket: {:?}",
+            stats.all_commands
+        );
+        drop(stats);
+
+        let conn = ctx.pool.get().unwrap();
+        let remaining =
+            ferryx_mail_core::services::offline_queue::list_pending_mutations(&conn, "acc1")
+                .unwrap();
+        assert_eq!(remaining.len(), 2, "only mutations #2 and #3 must remain queued");
+        assert_eq!(remaining[0].email_uid, Some(2));
+        assert_eq!(remaining[0].attempts(), 0);
+        assert!(!remaining[0].is_dead_letter());
+        assert_eq!(remaining[1].email_uid, Some(3));
+        assert_eq!(remaining[1].attempts(), 0);
+        assert!(!remaining[1].is_dead_letter());
+    }
+
+    #[test]
+    fn batch_replay_coalesces_unread_unstar_move_and_permanent_delete_with_single_capability() {
+        let _guard = global_ctx_guard();
+        let server = BatchImapFixture::new(None);
+        let ctx = ctx(pool_with_seeded_data());
+        seed_third_email(&ctx);
+        let batch = {
+            let conn = ctx.pool.get().unwrap();
+            conn.execute(
+                "INSERT INTO emails (id, account_id, folder_id, uid, message_id, subject, from_address, to_addresses, date, snippet, is_read, is_starred, is_draft, has_attachments, raw_size)
+                 VALUES ('em4', 'acc1', 'fold1', 4, '<msg4@example.com>', 'Fourth', 'sender@example.com', '[\"user@example.com\"]', '2024-01-15T13:00:00Z', 'fourth', 0, 0, 0, 0, 512)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE accounts SET imap_host='localhost', imap_port=?1 WHERE id='acc1'",
+                [server.port],
+            )
+            .unwrap();
+            conn.execute("UPDATE folders SET uid_validity=1234", []).unwrap();
+
+            let mut rows = Vec::new();
+            for uid in [1, 2] {
+                rows.push(
+                    ferryx_mail_core::services::offline_queue::queue_mutation_with_payload_returning(
+                        &conn, "acc1", uid, "INBOX", "mark_unread", None, None,
+                    )
+                    .unwrap(),
+                );
+            }
+            for uid in [1, 2] {
+                rows.push(
+                    ferryx_mail_core::services::offline_queue::queue_mutation_with_payload_returning(
+                        &conn, "acc1", uid, "INBOX", "unstar", None, None,
+                    )
+                    .unwrap(),
+                );
+            }
+            for uid in [1, 2] {
+                rows.push(
+                    ferryx_mail_core::services::offline_queue::queue_mutation_with_payload_returning(
+                        &conn, "acc1", uid, "INBOX", "move", Some("Sent"), None,
+                    )
+                    .unwrap(),
+                );
+            }
+            for uid in [3, 4] {
+                rows.push(
+                    ferryx_mail_core::services::offline_queue::queue_mutation_with_payload_returning(
+                        &conn, "acc1", uid, "INBOX", "delete", None, None,
+                    )
+                    .unwrap(),
+                );
+            }
+            rows
+        };
+
+        let outcomes =
+            mail_replay::deliver_batch(&ctx.pool, &ctx.credential_key, &batch).unwrap();
+        assert_eq!(outcomes.len(), 8);
+        assert!(outcomes
+            .iter()
+            .all(|o| matches!(o, mail_replay::Outcome::Delivered)));
+
+        let stats = server.stats.lock().unwrap();
+        assert_eq!(stats.connections, 1);
+        assert_eq!(
+            stats.capability_commands, 1,
+            "CAPABILITY must be queried at most once across move and delete bulk commands"
+        );
+        assert_eq!(
+            stats.store_commands,
+            vec![
+                "UID STORE 1,2 -FLAGS.SILENT (\\Seen)".to_string(),
+                "UID STORE 1,2 -FLAGS.SILENT (\\Flagged)".to_string(),
+                "UID STORE 3,4 +FLAGS.SILENT (\\Deleted)".to_string(),
+            ]
+        );
+        assert_eq!(stats.move_commands.len(), 1);
+        assert!(
+            stats.move_commands[0].starts_with("UID MOVE 1,2 "),
+            "{:?}",
+            stats.move_commands
+        );
+        assert_eq!(stats.expunge_commands, vec!["UID EXPUNGE 3,4".to_string()]);
+        drop(stats);
+
+        let conn = ctx.pool.get().unwrap();
+        assert!(
+            ferryx_mail_core::services::offline_queue::list_pending_mutations(&conn, "acc1")
+                .unwrap()
+                .is_empty()
+        );
+    }
 }

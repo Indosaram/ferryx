@@ -20,29 +20,69 @@ pub const MAX_AUDIO_FILE_BYTES: u64 = 20 * 1024 * 1024;
 pub const SUPPORTED_AUDIO_EXTENSIONS: &[&str] =
     &["wav", "mp3", "flac", "ogg", "oga", "m4a", "mp4", "aac"];
 
-/// Frontend pane a notification originated from.
-///
-/// Both IDs are the frontend's own identifiers (the workspace and the frontend
-/// session id), never a backend/leaf id. They travel unchanged from dispatch,
-/// through the OS payload, and back on click so the UI can re-select the exact
-/// originating pane instead of guessing the most recent one.
+/// Mail message target for a notification click.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct NotificationTarget {
-    pub workspace_id: String,
-    pub session_id: String,
+pub struct MailNotificationTarget {
+    pub account_id: String,
+    pub email_id: String,
 }
 
-/// Stable macOS notification identifier for one pane target.
+/// Frontend destination a notification originated from: either a workspace/session
+/// pane (`mail: None`) or a mail message (`mail: Some(...)`).
+///
+/// IDs travel unchanged from dispatch, through the OS payload, and back on click
+/// so the UI can re-select the exact originating pane or email.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationTarget {
+    #[serde(default)]
+    pub workspace_id: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail: Option<MailNotificationTarget>,
+}
+
+impl NotificationTarget {
+    /// Whether this target identifies a routable destination: either a non-empty
+    /// `(workspace_id, session_id)` terminal pane or a non-empty `(account_id, email_id)` mail item.
+    pub fn is_valid(&self) -> bool {
+        if let Some(mail) = &self.mail {
+            !mail.account_id.trim().is_empty() && !mail.email_id.trim().is_empty()
+        } else {
+            !self.workspace_id.trim().is_empty() && !self.session_id.trim().is_empty()
+        }
+    }
+
+    /// Stable per-target key used by the ordering fence and Linux click-waiter registry.
+    pub fn fence_key(&self) -> (String, String) {
+        if let Some(mail) = &self.mail {
+            (format!("mail:{}", mail.account_id), mail.email_id.clone())
+        } else {
+            (self.workspace_id.clone(), self.session_id.clone())
+        }
+    }
+}
+
+/// Stable macOS notification identifier for one notification target.
 ///
 /// `UNUserNotificationCenter` replaces a delivered notification when a new
-/// request reuses its identifier, so keying the identifier by the pane lets a
-/// later prompt for that pane supersede the earlier banner instead of stacking
-/// duplicates, and lets a withdrawal name exactly the banner to remove.
+/// request reuses its identifier, so keying the identifier by the target lets a
+/// later prompt supersede the earlier banner instead of stacking duplicates,
+/// and lets a withdrawal name exactly the banner to remove.
 ///
-/// The workspace length prefix keeps the encoding injective: without it
+/// The prefix length keeps the encoding injective: without it
 /// `("a.b", "c")` and `("a", "b.c")` would render identically.
 pub fn notification_identifier_for_target(target: &NotificationTarget) -> String {
+    if let Some(mail) = &target.mail {
+        return format!(
+            "ferryx.m.{}:{}.{}",
+            mail.account_id.len(),
+            mail.account_id,
+            mail.email_id
+        );
+    }
     format!(
         "ferryx.s.{}:{}.{}",
         target.workspace_id.len(),
@@ -59,6 +99,12 @@ pub enum NotificationSource {
     AgentTaskComplete,
     #[serde(alias = "terminal-bell")]
     TerminalBell,
+    #[serde(alias = "mail-arrival")]
+    MailArrival,
+    #[serde(alias = "mail-reminder")]
+    MailReminder,
+    #[serde(alias = "mail-snooze")]
+    MailSnooze,
     #[default]
     Test,
 }
@@ -108,7 +154,17 @@ pub struct DispatchNotificationRequest {
     pub terminal_title: Option<String>,
     #[serde(default)]
     pub agent_label: Option<String>,
-    /// Pane to re-select when the user clicks the delivered notification.
+    #[serde(default)]
+    pub mail_sender: Option<String>,
+    #[serde(default)]
+    pub mail_subject: Option<String>,
+    #[serde(default)]
+    pub mail_snippet: Option<String>,
+    /// Controls what mail text appears in the OS banner: `"full"`, `"sender_subject"`,
+    /// `"sender_only"`, or `"none"`.
+    #[serde(default)]
+    pub mail_preview: Option<String>,
+    /// Pane or mail message to re-select when the user clicks the delivered notification.
     ///
     /// `None` for test and id-less notifications, which must not route focus.
     #[serde(default)]
@@ -460,6 +516,58 @@ pub fn format_notification(request: &DispatchNotificationRequest) -> Notificatio
             };
             (title, body)
         }
+        NotificationSource::MailArrival
+        | NotificationSource::MailReminder
+        | NotificationSource::MailSnooze => {
+            let sender = clean_field(request.mail_sender.as_deref());
+            let subject = clean_field(request.mail_subject.as_deref());
+            let snippet = clean_field(request.mail_snippet.as_deref());
+            let preview = request
+                .mail_preview
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("sender_subject");
+            let prefix = match request.source {
+                NotificationSource::MailReminder => "Reminder",
+                NotificationSource::MailSnooze => "Snoozed email",
+                _ => "New email",
+            };
+            match preview {
+                "none" => (prefix.to_string(), "You have a message in Ferryx Mail".to_string()),
+                "sender_only" => (
+                    sender.unwrap_or_else(|| prefix.to_string()),
+                    match request.source {
+                        NotificationSource::MailReminder => "Email reminder due".to_string(),
+                        NotificationSource::MailSnooze => "Snoozed email returned".to_string(),
+                        _ => "New email received".to_string(),
+                    },
+                ),
+                "full" => {
+                    let title = sender.unwrap_or_else(|| prefix.to_string());
+                    let body = match (subject, snippet) {
+                        (Some(subj), Some(snip)) => format!("{subj} — {snip}"),
+                        (Some(subj), None) => subj,
+                        (None, Some(snip)) => snip,
+                        (None, None) => prefix.to_string(),
+                    };
+                    (title, body)
+                }
+                _ => {
+                    // Default: sender_subject
+                    let title = match request.source {
+                        NotificationSource::MailReminder => sender
+                            .map(|s| format!("Reminder · {s}"))
+                            .unwrap_or_else(|| "Email reminder".to_string()),
+                        NotificationSource::MailSnooze => sender
+                            .map(|s| format!("Snoozed · {s}"))
+                            .unwrap_or_else(|| "Snoozed email".to_string()),
+                        _ => sender.unwrap_or_else(|| "New email".to_string()),
+                    };
+                    let body = subject.unwrap_or_else(|| "(No subject)".to_string());
+                    (title, body)
+                }
+            }
+        }
         NotificationSource::Test => (
             "Ferryx notifications are working".to_string(),
             "Test notification".to_string(),
@@ -543,6 +651,7 @@ mod target_tests {
         let target = NotificationTarget {
             workspace_id: "ws-1".into(),
             session_id: "fe-session-7".into(),
+            mail: None,
         };
         let wire = serde_json::to_value(&target).unwrap();
         assert_eq!(
@@ -552,6 +661,59 @@ mod target_tests {
 
         let decoded: NotificationTarget = serde_json::from_value(wire).unwrap();
         assert_eq!(decoded, target);
+    }
+
+    #[test]
+    fn mail_notification_target_round_trips_and_formats_distinct_identifier() {
+        let target = NotificationTarget {
+            workspace_id: String::new(),
+            session_id: String::new(),
+            mail: Some(MailNotificationTarget {
+                account_id: "acc-1".into(),
+                email_id: "msg-42".into(),
+            }),
+        };
+        let wire = serde_json::to_value(&target).unwrap();
+        assert_eq!(
+            wire["mail"],
+            json!({ "accountId": "acc-1", "emailId": "msg-42" })
+        );
+        let decoded: NotificationTarget = serde_json::from_value(wire).unwrap();
+        assert_eq!(decoded, target);
+        assert_eq!(
+            notification_identifier_for_target(&target),
+            "ferryx.m.5:acc-1.msg-42"
+        );
+        assert_eq!(target.fence_key(), ("mail:acc-1".into(), "msg-42".into()));
+    }
+
+    #[test]
+    fn format_notification_handles_mail_preview_modes() {
+        let req = DispatchNotificationRequest {
+            source: NotificationSource::MailArrival,
+            mail_sender: Some("Alice <alice@example.com>".into()),
+            mail_subject: Some("Q4 Plan".into()),
+            mail_snippet: Some("Please review".into()),
+            mail_preview: Some("none".into()),
+            ..Default::default()
+        };
+        let hidden = format_notification(&req);
+        assert_eq!(hidden.title, "New email");
+        assert!(!hidden.body.contains("Q4"));
+
+        let full = format_notification(&DispatchNotificationRequest {
+            mail_preview: Some("full".into()),
+            ..req.clone()
+        });
+        assert_eq!(full.title, "Alice <alice@example.com>");
+        assert_eq!(full.body, "Q4 Plan — Please review");
+
+        let sender_only = format_notification(&DispatchNotificationRequest {
+            mail_preview: Some("sender_only".into()),
+            ..req
+        });
+        assert_eq!(sender_only.title, "Alice <alice@example.com>");
+        assert_eq!(sender_only.body, "New email received");
     }
 
     #[test]
@@ -577,6 +739,7 @@ mod target_tests {
             Some(NotificationTarget {
                 workspace_id: "ws-9".into(),
                 session_id: "fe-42".into(),
+                mail: None,
             })
         );
     }
@@ -589,6 +752,7 @@ mod target_tests {
             target: Some(NotificationTarget {
                 workspace_id: "ws-3".into(),
                 session_id: "fe-99".into(),
+                mail: None,
             }),
             ..Default::default()
         };
@@ -609,6 +773,7 @@ mod target_tests {
         NotificationTarget {
             workspace_id: workspace_id.into(),
             session_id: session_id.into(),
+            mail: None,
         }
     }
 

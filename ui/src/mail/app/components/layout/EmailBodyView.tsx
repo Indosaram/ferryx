@@ -235,7 +235,7 @@ export function EmailBodyView({
           );
         })()
       ) : translatedText && !showOriginalBody ? (
-        <div className="whitespace-pre-wrap px-6 py-3 text-sm leading-relaxed text-foreground">
+        <div className="max-w-[72ch] whitespace-pre-wrap py-3 text-[15px] leading-7 text-foreground">
           {translatedText}
         </div>
       ) : email.body_html ? (
@@ -269,7 +269,7 @@ export function EmailBodyView({
           );
         })()
       ) : (
-        <div className="whitespace-pre-wrap text-sm leading-relaxed text-muted-foreground">
+        <div className="max-w-[72ch] whitespace-pre-wrap text-[15px] leading-7 text-foreground">
           {email.body_text ?? email.snippet}
         </div>
       )}

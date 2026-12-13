@@ -115,18 +115,16 @@ describe("AddressPopover", () => {
     expect(mockToast).toHaveBeenCalledWith("info", "Coming soon", expect.any(String));
   });
 
-  it("asks for confirmation before creating an exact-match block rule", async () => {
-    const createRule = vi.spyOn(api, "createMailRule").mockResolvedValue({} as Awaited<ReturnType<typeof api.createMailRule>>);
+  it("asks for confirmation before blocking the sender via Gatekeeper", async () => {
+    const blockSender = vi.spyOn(api, "blockSender").mockResolvedValue({ moved: 1 });
     vi.spyOn(api, "searchContacts").mockResolvedValue([]);
     renderPopover({ address: "zap@example.com", accountId: "acc-1" });
     fireEvent.click(screen.getByTestId("trigger"));
     fireEvent.click(await screen.findByRole("button", { name: /block sender/i }));
     const dialog = await screen.findByRole("alertdialog");
-    expect(createRule).not.toHaveBeenCalled();
+    expect(blockSender).not.toHaveBeenCalled();
     fireEvent.click(within(dialog).getByRole("button", { name: /block sender/i }));
-    await waitFor(() => expect(createRule).toHaveBeenCalledWith(expect.objectContaining({
-      conditions: [{ field: "from", operator: "equals", value: "zap@example.com" }],
-    })));
+    await waitFor(() => expect(blockSender).toHaveBeenCalledWith("acc-1", "zap@example.com", true));
   });
 
   it("renders all six stub action rows (Group / Priority / Show in Primary / Notifications / Block / Category)", async () => {

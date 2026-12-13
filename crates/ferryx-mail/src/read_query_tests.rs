@@ -325,6 +325,33 @@ fn body_text_reads_a_stored_body_or_none() {
     assert_eq!(body_text(&ctx, "missing").unwrap(), None);
 }
 
+#[test]
+fn unread_summary_counts_inbox_unread_only_and_excludes_snoozed() {
+    let ctx = fixture();
+    ctx.with_db(|conn| {
+        // Seeded fold1 is inbox with em1 (unread) and em2 (read).
+        conn.execute("UPDATE emails SET is_read = 0 WHERE id IN ('em1', 'em2')", [])?;
+        conn.execute("UPDATE emails SET snoozed_until = '2999-01-01T00:00:00Z' WHERE id = 'em2'", [])?;
+        conn.execute(
+            "INSERT INTO folders (id, account_id, name, path, folder_type) VALUES ('fold-trash', 'acc1', 'Trash', 'Trash', 'trash')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO emails (id, account_id, folder_id, uid, message_id, subject, from_address, to_addresses, date, snippet, is_read, is_starred, is_draft, has_attachments, raw_size)
+             VALUES ('em-trash', 'acc1', 'fold-trash', 99, '<t@x>', 'Junk', 'j@x', '[]', '2024-01-15T10:00:00Z', 'j', 0, 0, 0, 0, 1)",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let summary = get_unread_summary(&ctx).unwrap();
+    assert_eq!(summary.total_unread, 1);
+    assert_eq!(summary.by_account.len(), 1);
+    assert_eq!(summary.by_account[0].account_id, "acc1");
+    assert_eq!(summary.by_account[0].unread, 1);
+}
+
 fn exclude(ctx: &AppCtx, accounts: &str) {
     ctx.with_db(|conn| {
         conn.execute(
@@ -421,4 +448,45 @@ fn hub_cursor_walks_insert_order_without_losing_ties_or_late_mail() {
         inbox_after_seq(&ctx, 0, None, 10).unwrap().iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
         ["em1", "em2"]
     );
+}
+
+#[test]
+fn hydrate_remote_search_envelopes_inserts_without_advancing_last_synced_uid() {
+    let ctx = fixture();
+    ctx.with_db(|conn| {
+        conn.execute("UPDATE folders SET last_synced_uid = 10 WHERE id = 'fold1'", [])?;
+        let env = ferryx_mail_core::imap_client::ImapEnvelope {
+            uid: 500,
+            message_id: "<remote-500@example.com>".to_string(),
+            in_reply_to: None,
+            subject: "Weekly digest from server".to_string(),
+            from_address: "newsletter@example.com".to_string(),
+            from_name: Some("Digest".to_string()),
+            to_addresses: vec!["user@example.com".to_string()],
+            cc_addresses: vec![],
+            date: "2023-05-01T12:00:00Z".to_string(),
+            flags: vec!["Seen".to_string()],
+            size: 1200,
+            has_attachments: false,
+            attachments: vec![],
+        };
+        let hydrated = hydrate_remote_search_envelopes(conn, "acc1", "fold1", &[env]).unwrap();
+        assert_eq!(hydrated, 1);
+
+        let last_uid: i64 = conn.query_row(
+            "SELECT last_synced_uid FROM folders WHERE id = 'fold1'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(last_uid, 10, "remote search hydration must not advance last_synced_uid");
+
+        let smart_cat: Option<String> = conn.query_row(
+            "SELECT smart_category FROM emails WHERE uid = 500",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(smart_cat.as_deref(), Some("newsletter"));
+        Ok(())
+    })
+    .unwrap();
 }

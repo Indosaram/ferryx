@@ -160,6 +160,7 @@ describe("per-mode sidebar width persistence", () => {
     expect(loadSidebarWidthForMode("worktrees")).toBe(SIDEBAR_RANGE_BY_MODE.worktrees.initial);
     expect(loadSidebarWidthForMode("browser")).toBe(300);
     expect(loadSidebarWidthForMode("remoteDesktop")).toBe(280);
+    expect(loadSidebarWidthForMode("mail")).toBe(240);
     expect(window.localStorage.getItem(sidebarWidthStorageKey("browser"))).toBeNull();
     window.localStorage.clear();
   });

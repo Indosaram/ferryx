@@ -465,6 +465,130 @@ fn oauth_refresh_lock(account_id: &str) -> Arc<std::sync::Mutex<()>> {
     Arc::clone(locks.entry(account_id.to_string()).or_default())
 }
 
+pub const CALENDAR_REAUTH_REQUIRED: &str = "CALENDAR_REAUTH_REQUIRED";
+pub const MS_GRAPH_RESOURCE: &str = "ms_graph";
+pub const MS_GRAPH_TOKEN_CREDENTIAL: &str = "oauth2_access_token:ms_graph";
+pub const MS_GRAPH_CALENDAR_SCOPE: &str =
+    "https://graph.microsoft.com/Calendars.ReadWrite offline_access";
+
+/// Persist a Microsoft Graph access token obtained via incremental calendar consent
+/// (without disturbing the account's existing IMAP/SMTP access token).
+pub fn store_microsoft_graph_token(
+    conn: &Connection,
+    credential_key: &[u8; 32],
+    account_id: &str,
+    access_token: &str,
+    refresh_token: Option<&str>,
+    expires_at: Option<&str>,
+) -> Result<AccountResponse> {
+    let account = load_account(conn, account_id)?;
+    let tx = conn.unchecked_transaction()?;
+    store_encrypted_credential(
+        &tx,
+        credential_key,
+        account_id,
+        MS_GRAPH_TOKEN_CREDENTIAL,
+        access_token,
+    )?;
+    if let Some(rt) = refresh_token.filter(|v| !v.is_empty()) {
+        store_encrypted_credential(&tx, credential_key, account_id, "oauth2_refresh_token", rt)?;
+        tx.execute(
+            "UPDATE accounts SET oauth2_refresh_token = NULL, updated_at = datetime('now') WHERE id = ?1",
+            [account_id],
+        )?;
+    }
+    tx.execute(
+        "INSERT INTO account_oauth_tokens (account_id, resource, scopes, expires_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+         ON CONFLICT(account_id, resource) DO UPDATE SET
+             scopes = excluded.scopes,
+             expires_at = excluded.expires_at,
+             updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')",
+        rusqlite::params![account_id, MS_GRAPH_RESOURCE, MS_GRAPH_CALENDAR_SCOPE, expires_at],
+    )?;
+    tx.commit()?;
+    Ok(AccountResponse::from_account(&account))
+}
+
+/// Resolve a Microsoft Graph Calendar access token for an `oauth2_outlook` account.
+///
+/// Shares the account's [`oauth_refresh_lock`] so rotating Entra ID refresh tokens never race
+/// IMAP token refreshes. When the account has not yet consented to `Calendars.ReadWrite`, returns
+/// a `CALENDAR_REAUTH_REQUIRED` error so the UI prompts for one-click incremental consent.
+pub fn resolve_microsoft_graph_token_pooled(
+    pool: &ferryx_mail_core::db::SqlitePool,
+    credential_key: &[u8; 32],
+    account_id: &str,
+) -> Result<String> {
+    let lock = oauth_refresh_lock(account_id);
+    let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let (account, cached_token, cached_expires, plan) = {
+        let conn = pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
+        let account = load_account(&conn, account_id)?;
+        if account.auth_type != "oauth2_outlook" {
+            return Err(MailFfiError::InvalidRequest(
+                "Microsoft Graph calendar sync requires an Outlook OAuth2 account".into(),
+            ));
+        }
+        let cached_token = get_encrypted_credential(
+            &conn,
+            credential_key,
+            account_id,
+            MS_GRAPH_TOKEN_CREDENTIAL,
+        )?;
+        let cached_expires: Option<String> = conn
+            .query_row(
+                "SELECT expires_at FROM account_oauth_tokens WHERE account_id = ?1 AND resource = ?2",
+                rusqlite::params![account_id, MS_GRAPH_RESOURCE],
+                |row| row.get(0),
+            )
+            .ok()
+            .flatten();
+
+        if let Some(ref token) = cached_token {
+            let expired = cached_expires.as_deref().map(is_expired).unwrap_or(true);
+            if !expired && !token.is_empty() {
+                return Ok(token.clone());
+            }
+        }
+
+        let mut plan = prepare_oauth2_refresh(&conn, credential_key, &account)?;
+        plan.form.push(("scope", MS_GRAPH_CALENDAR_SCOPE.to_string()));
+        (account, cached_token, cached_expires, plan)
+    };
+
+    let _ = (&account, &cached_token, &cached_expires);
+    let refreshed = match execute_oauth2_refresh(&plan) {
+        Ok(r) => r,
+        Err(err) => {
+            let lower = err.to_string().to_ascii_lowercase();
+            if lower.contains("invalid_grant")
+                || lower.contains("interaction_required")
+                || lower.contains("consent_required")
+                || lower.contains("aadsts65001")
+                || lower.contains("invalid_scope")
+            {
+                return Err(MailFfiError::OAuth2Refresh(format!(
+                    "{CALENDAR_REAUTH_REQUIRED}: Microsoft Calendar consent required ({err})"
+                )));
+            }
+            return Err(err);
+        }
+    };
+
+    let conn = pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
+    store_microsoft_graph_token(
+        &conn,
+        credential_key,
+        account_id,
+        &refreshed.access_token,
+        refreshed.refresh_token.as_deref(),
+        refreshed.expires_at.as_deref(),
+    )?;
+    Ok(refreshed.access_token)
+}
+
 /// [`resolve_account_auth`] for callers that hold the shared pool rather than
 /// a connection: the store is read in one short lease, an OAuth2 refresh (an
 /// HTTP round trip of up to 30 s) runs with no lease held, and the rotated
@@ -878,11 +1002,7 @@ pub fn reconnect_account_with_runtime(
     rt: Option<&tokio::runtime::Runtime>,
 ) -> Result<()> {
     crate::state::registry().stop_account(account_id);
-    let conn = ctx
-        .pool
-        .get()
-        .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-    resolve_account_auth(&conn, &ctx.credential_key, account_id)?;
+    resolve_account_auth_pooled(&ctx.pool, &ctx.credential_key, account_id)?;
     let rt = rt.ok_or(MailFfiError::NotInitialized)?;
     crate::state::start_account_workers(rt, ctx, account_id);
     crate::ffi::emit_accounts_changed_event(account_id);
@@ -1475,6 +1595,102 @@ mod tests {
         );
 
         crate::state::registry().stop_account(&response.id);
+    }
+
+    #[test]
+    fn reconnect_account_releases_db_pool_lock_during_oauth_refresh() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let token_url = format!("http://{}", listener.local_addr().unwrap());
+        let (arrived_tx, arrived_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+
+        let token_server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut wire = BufReader::new(socket);
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                assert!(wire.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(len) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_len = len.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            wire.read_exact(&mut body).unwrap();
+            let _ = arrived_tx.send(());
+            release_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("main thread must acquire pool lock while HTTP refresh is in flight");
+            let payload =
+                r#"{"access_token":"reconnected-access","refresh_token":"rotated-refresh","expires_in":3600}"#;
+            write!(
+                wire.get_mut(),
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            )
+            .unwrap();
+        });
+
+        let pool = crate::test_support::pool_with_seeded_data();
+        let ctx = crate::test_support::ctx_arc(pool);
+        {
+            let conn = ctx.pool.get().unwrap();
+            conn.execute(
+                "UPDATE accounts SET smtp_host=?1, auth_type='oauth2_gmail', oauth2_client_id='review-loopback', \
+                 oauth2_refresh_token='old-refresh', oauth2_access_token=NULL, oauth2_expires_at='2000-01-01T00:00:00Z' \
+                 WHERE id='acc1'",
+                [&token_url],
+            )
+            .unwrap();
+        }
+
+        let ctx_bg = Arc::clone(&ctx);
+        let worker =
+            std::thread::spawn(move || reconnect_account_with_runtime(&ctx_bg, "acc1", None));
+
+        arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reconnect must initiate OAuth2 token refresh");
+        {
+            let conn = ctx
+                .pool
+                .get()
+                .expect("pool lock must not be held during OAuth2 HTTP refresh");
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM accounts", [], |row| row.get(0))
+                .unwrap();
+            assert!(count >= 1);
+        }
+        let _ = release_tx.send(());
+
+        let result = worker.join().unwrap();
+        token_server.join().unwrap();
+        assert!(matches!(result, Err(MailFfiError::NotInitialized)));
+
+        let conn = ctx.pool.get().unwrap();
+        assert_eq!(
+            crate::credentials::get_encrypted_credential(
+                &conn,
+                &ctx.credential_key,
+                "acc1",
+                "oauth2_access_token"
+            )
+            .unwrap()
+            .as_deref(),
+            Some("reconnected-access")
+        );
     }
 }
 

@@ -1092,16 +1092,25 @@ pub(crate) fn resolve_paired_spawn_target(
         // to the worktree root itself. cwd_relative must only carry subdirectories
         // relative to the worktree root, NOT relative to repo_root.
         let sub_rel = if let Some(cwd_path) = target_cwd {
-            let cwd_norm = cwd_path.to_string_lossy().replace('\\', "/");
-            let repo_norm = effective_repo_root.to_string_lossy().replace('\\', "/");
+            let cwd_str = cwd_path.to_string_lossy();
+            let cwd_norm = cwd_str.replace('\\', "/");
+            let repo_root_str = effective_repo_root.to_string_lossy();
             // Only the part below the repo root is matched, so a managed dir name further up the
-            // repo path itself is never mistaken for this worktree.
-            let rel = if !repo_norm.is_empty() && cwd_norm.starts_with(&repo_norm) {
-                cwd_norm[repo_norm.len()..].trim_start_matches('/')
-            } else {
-                cwd_norm.as_str()
+            // repo path itself is never mistaken for this worktree. Reject `..` segments and
+            // external absolute paths instead of leaking unstripped paths into `managed_worktree_subdir`.
+            let rel_owned = strip_paired_remote_prefix(&cwd_str, &repo_root_str);
+            let rel = match &rel_owned {
+                Some(Some(sub)) => Some(sub.as_str()),
+                Some(None) => Some(""),
+                None if (repo_root_str.is_empty()
+                    || (!is_paired_remote_absolute_path(cwd_path) && !cwd_norm.starts_with('/')))
+                    && !cwd_norm.split('/').any(|seg| seg == "..") =>
+                {
+                    Some(cwd_norm.as_str())
+                }
+                None => None,
             };
-            crate::worktree::naming::managed_worktree_subdir(rel, slug).flatten()
+            rel.and_then(|r| crate::worktree::naming::managed_worktree_subdir(r, slug).flatten())
         } else {
             None
         };
@@ -1111,20 +1120,12 @@ pub(crate) fn resolve_paired_spawn_target(
             sub_rel,
         )
     } else if let Some(cwd_path) = target_cwd {
-        let cwd_norm = cwd_path.to_string_lossy().replace('\\', "/");
-        let repo_norm = effective_repo_root.to_string_lossy().replace('\\', "/");
-        if !repo_norm.is_empty() && cwd_norm == repo_norm {
-            (remote_workspace_id.to_string(), None, None)
-        } else if !repo_norm.is_empty() && cwd_norm.starts_with(&repo_norm) {
-            let rel = cwd_norm[repo_norm.len()..].trim_start_matches('/');
-            if !rel.is_empty() && !rel.contains("..") {
-                (remote_workspace_id.to_string(), None, Some(rel.to_string()))
-            } else {
-                (remote_workspace_id.to_string(), None, None)
-            }
-        } else {
-            (remote_workspace_id.to_string(), None, None)
-        }
+        let rel = strip_paired_remote_prefix(
+            &cwd_path.to_string_lossy(),
+            &effective_repo_root.to_string_lossy(),
+        )
+        .flatten();
+        (remote_workspace_id.to_string(), None, rel)
     } else {
         (remote_workspace_id.to_string(), None, None)
     }
@@ -1138,6 +1139,235 @@ pub(crate) fn is_retryable_paired_transport_error(code: &str) -> bool {
         code,
         "PAIRED_HOST_INVALID_RESPONSE" | "TIMEOUT" | "HOST_UNAVAILABLE"
     )
+}
+
+/// Returns true when `path` is a Windows remote absolute path: a drive-letter path
+/// (`C:\...` or `C:/...`) or a UNC share path (`\\server\share...` or `//server/share...`).
+pub(crate) fn is_windows_remote_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let is_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\');
+    let is_unc = (path.starts_with("\\\\") && !path.starts_with("\\\\\\"))
+        || (path.starts_with("//") && !path.starts_with("///"));
+    is_drive || is_unc
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PairedRemoteRoot {
+    Unix,
+    Drive(u8),
+    Unc(String, String),
+}
+
+fn parse_paired_remote_path(raw: &str) -> Option<(PairedRemoteRoot, Vec<String>)> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let norm = raw.replace('\\', "/");
+    let bytes = norm.as_bytes();
+    let (root, rest) = if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes[2] == b'/'
+    {
+        (
+            PairedRemoteRoot::Drive(bytes[0].to_ascii_uppercase()),
+            &norm[3..],
+        )
+    } else if (raw.starts_with("\\\\") && !raw.starts_with("\\\\\\"))
+        || (norm.starts_with("//") && !norm.starts_with("///"))
+    {
+        let mut parts = norm[2..].split('/').filter(|s| !s.is_empty());
+        let server = parts.next()?;
+        let share = parts.next()?;
+        if matches!(server, "." | "..") || matches!(share, "." | "..") {
+            return None;
+        }
+        let mut segments = Vec::new();
+        for seg in parts {
+            if seg == ".." {
+                return None;
+            }
+            if seg != "." {
+                segments.push(seg.to_owned());
+            }
+        }
+        return Some((
+            PairedRemoteRoot::Unc(server.to_ascii_lowercase(), share.to_ascii_lowercase()),
+            segments,
+        ));
+    } else if norm.starts_with('/') {
+        (PairedRemoteRoot::Unix, norm.trim_start_matches('/'))
+    } else {
+        return None;
+    };
+
+    let mut segments = Vec::new();
+    for seg in rest.split('/').filter(|s| !s.is_empty()) {
+        if seg == ".." {
+            return None;
+        }
+        if seg != "." {
+            segments.push(seg.to_owned());
+        }
+    }
+    Some((root, segments))
+}
+
+/// Cross-platform paired-host containment and relative-path stripping.
+///
+/// Returns `Some(None)` when `target_cwd` equals `repo_root`, `Some(Some(rel))` with a
+/// `/`-normalized relative path (free of `..` traversal segments) when `target_cwd` is strictly
+/// inside `repo_root`, and `None` when outside `repo_root`, relative, empty, or containing `..`.
+pub(crate) fn strip_paired_remote_prefix(
+    target_cwd: &str,
+    repo_root: &str,
+) -> Option<Option<String>> {
+    let (target_root, target_segments) = parse_paired_remote_path(target_cwd)?;
+    let (repo_root_kind, repo_segments) = parse_paired_remote_path(repo_root)?;
+    if target_root != repo_root_kind || target_segments.len() < repo_segments.len() {
+        return None;
+    }
+    let case_insensitive =
+        is_windows_remote_path(repo_root) || is_windows_remote_path(target_cwd);
+    let matches_prefix = target_segments
+        .iter()
+        .zip(repo_segments.iter())
+        .all(|(t, r)| {
+            if case_insensitive {
+                t.eq_ignore_ascii_case(r)
+            } else {
+                t == r
+            }
+        });
+    if !matches_prefix {
+        return None;
+    }
+    let rel = &target_segments[repo_segments.len()..];
+    if rel.is_empty() {
+        Some(None)
+    } else {
+        Some(Some(rel.join("/")))
+    }
+}
+
+pub(crate) fn is_paired_remote_absolute_path(path: &std::path::Path) -> bool {
+    let s = path.to_string_lossy();
+    path.is_absolute() || s.starts_with(['/', '\\']) || is_windows_remote_path(&s)
+}
+
+/// Whether paired-host `cmd_terminal_spawn` must fetch `Operation::Projects` before
+/// issuing `CreateSession`. Only an external absolute `cwd` outside `effective_repo_root`
+/// (with no managed worktree slug) needs the remote project list up front to match an
+/// already-registered workspace before calling `RegisterProject`. Common spawns (workspace
+/// root, managed worktree, subdir of `effective_repo_root`, or relative cwd) skip the
+/// pre-flight WAN RTT and lazily recover a rotated workspace id only if `CreateSession`
+/// rejects the stored id.
+pub(crate) fn paired_spawn_needs_preflight_projects(
+    effective_repo_root: &std::path::Path,
+    target_cwd: Option<&std::path::Path>,
+    worktree_slug: Option<&str>,
+) -> bool {
+    if worktree_slug.is_some() {
+        return false;
+    }
+    let Some(cwd_path) = target_cwd else {
+        return false;
+    };
+    let repo_root_str = effective_repo_root.to_string_lossy();
+    let cwd_str = cwd_path.to_string_lossy();
+    if strip_paired_remote_prefix(&cwd_str, &repo_root_str).is_some() {
+        return false;
+    }
+    is_paired_remote_absolute_path(cwd_path)
+}
+
+/// Whether a failed paired-host `CreateSession` should lazily fetch `Operation::Projects`
+/// to recover a rotated `remote_workspace_id` and retry once.
+pub(crate) fn should_attempt_paired_workspace_recovery(
+    preflight_projects_fetched: bool,
+    repo_root: &std::path::Path,
+    effective_repo_root: &std::path::Path,
+    ambiguous: bool,
+    error_code: &str,
+) -> bool {
+    !preflight_projects_fetched
+        && (!repo_root.as_os_str().is_empty() || !effective_repo_root.as_os_str().is_empty())
+        && !ambiguous
+        && matches!(
+            error_code,
+            "PROJECT_NOT_FOUND"
+                | "WORKSPACE_NOT_FOUND"
+                | "WORKSPACE_ID_MISMATCH"
+                | "INVALID_WORKSPACE"
+                | "NOT_FOUND"
+        )
+}
+
+/// Updates a paired-host `CreateSessionRequest` with a lazily recovered remote workspace id
+/// and a fresh request id (keeping `worktree.ws_id` aligned with `workspace_id`).
+pub(crate) fn apply_recovered_paired_workspace_id(
+    request: &mut crate::remote::machine_protocol::CreateSessionRequest,
+    new_workspace_id: &str,
+    new_request_id: String,
+) {
+    request.request_id = new_request_id;
+    request.workspace_id = new_workspace_id.to_owned();
+    if let Some(ref mut wt) = request.worktree {
+        wt.ws_id = new_workspace_id.to_owned();
+    }
+}
+
+#[cfg(feature = "desktop")]
+async fn send_paired_create_session(
+    daemon_client: &DaemonClient,
+    host_id: &str,
+    generation: crate::scoped_contracts::Epoch,
+    request: &crate::remote::machine_protocol::CreateSessionRequest,
+) -> Result<
+    crate::paired_host::client::OperationResponse,
+    crate::paired_host::client::ClientError,
+> {
+    let mut op_resp = daemon_client
+        .paired_host_operation(crate::paired_host::client::OperationRequest {
+            host_id: host_id.to_owned(),
+            generation,
+            operation: crate::paired_host::client::Operation::CreateSession {
+                request: request.clone(),
+            },
+        })
+        .await;
+
+    // Bounded transport retry: PAIRED_HOST_INVALID_RESPONSE / TIMEOUT / HOST_UNAVAILABLE
+    // mean the response was lost or malformed, not that the request was rejected.
+    // The host journal dedups by request id, so resubmitting the same id is
+    // idempotent; without this, a transient tunnel hiccup surfaces as a failed
+    // user action.
+    let mut resubmits = 0;
+    loop {
+        let retryable = match &op_resp {
+            Err(e) => is_retryable_paired_transport_error(&e.code),
+            Ok(_) => false,
+        };
+        if !retryable || resubmits >= 2 {
+            break;
+        }
+        resubmits += 1;
+        tokio::time::sleep(std::time::Duration::from_millis(300 * resubmits)).await;
+        op_resp = daemon_client
+            .paired_host_operation(crate::paired_host::client::OperationRequest {
+                host_id: host_id.to_owned(),
+                generation,
+                operation: crate::paired_host::client::Operation::CreateSession {
+                    request: request.clone(),
+                },
+            })
+            .await;
+    }
+
+    op_resp
 }
 
 /// A create response that never arrived intact is not proof the request was
@@ -4554,17 +4784,17 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
                         .unwrap_or_default();
                     (host_id.clone(), remote_workspace_id.clone(), repo_root)
                 }
-                _ => match stored_project {
-                    Some(stored) => match stored.target {
+                _ => match &stored_project {
+                    Some(stored) => match &stored.target {
                         crate::scoped_contracts::RunTarget::PairedDaemon { host_id } => (
-                            host_id,
-                            stored.remote_workspace_id,
-                            std::path::PathBuf::from(stored.metadata.repo_root),
+                            host_id.clone(),
+                            stored.remote_workspace_id.clone(),
+                            std::path::PathBuf::from(&stored.metadata.repo_root),
                         ),
                         _ => (
                             stored.remote_workspace_id.clone(),
-                            stored.remote_workspace_id,
-                            std::path::PathBuf::from(stored.metadata.repo_root),
+                            stored.remote_workspace_id.clone(),
+                            std::path::PathBuf::from(&stored.metadata.repo_root),
                         ),
                     },
                     None => {
@@ -4592,23 +4822,6 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
             ));
         }
 
-        let inventory = daemon_client
-            .paired_host_operation(crate::paired_host::client::OperationRequest {
-                host_id: host_id.clone(),
-                generation: host.generation,
-                operation: crate::paired_host::client::Operation::Projects,
-            })
-            .await
-            .map_err(|e| map_client_error(&e, Some(&host_id), Some(host.generation)))?;
-        let crate::paired_host::client::OperationResult::Projects(projects) = inventory.result else {
-            return Err(IpcError::internal("Unexpected paired project inventory response"));
-        };
-        if let Some(current_id) = crate::paired_host::projects::recover_remote_id(
-            &projects, &host_id, &remote_workspace_id, &repo_root.to_string_lossy(),
-        ) {
-            remote_workspace_id = current_id.to_owned();
-        }
-
         // The paired host journal only accepts bare hyphenated UUIDs as request
         // ids, while local flows carry descriptive ids such as
         // `shell-replacement-<uuid>` or `restart-<session>-<uuid>`. Normalize at
@@ -4621,6 +4834,7 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
         let target_cwd = request.cwd.as_deref();
         let effective_repo_root = effective_paired_repo_root(&repo_root, target_cwd);
         let worktree_slug = infer_worktree_slug(request.worktree.as_ref(), target_cwd);
+        let mut preflight_projects_fetched = false;
 
         let (target_workspace_id, create_worktree, cwd_relative): (
             String,
@@ -4635,38 +4849,40 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
             )
         } else if let Some(cwd_path) = target_cwd {
             let cwd_str = cwd_path.to_string_lossy();
-            let is_absolute = cwd_path.is_absolute()
-                || cwd_str.starts_with('/')
-                || cwd_str.starts_with("\\\\")
-                || (cwd_str.len() >= 3
-                    && cwd_str.as_bytes()[1] == b':'
-                    && matches!(cwd_str.as_bytes()[2], b'/' | b'\\'));
+            let repo_root_str = effective_repo_root.to_string_lossy();
 
-            if !effective_repo_root.as_os_str().is_empty() && cwd_path == effective_repo_root {
-                (remote_workspace_id.clone(), None, None)
-            } else if !effective_repo_root.as_os_str().is_empty()
-                && cwd_path.starts_with(&effective_repo_root)
-            {
-                if let Ok(rel) = cwd_path.strip_prefix(&effective_repo_root) {
-                    if rel.components().all(|c| {
-                        matches!(
-                            c,
-                            std::path::Component::Normal(_) | std::path::Component::CurDir
-                        )
-                    }) && !rel.as_os_str().is_empty()
-                    {
-                        (
-                            remote_workspace_id.clone(),
-                            None,
-                            Some(rel.to_string_lossy().to_string()),
-                        )
-                    } else {
-                        (remote_workspace_id.clone(), None, None)
-                    }
-                } else {
-                    (remote_workspace_id.clone(), None, None)
+            if let Some(rel) = strip_paired_remote_prefix(&cwd_str, &repo_root_str) {
+                (remote_workspace_id.clone(), None, rel)
+            } else if paired_spawn_needs_preflight_projects(
+                &effective_repo_root,
+                target_cwd,
+                worktree_slug.as_deref(),
+            ) {
+                let inventory = daemon_client
+                    .paired_host_operation(crate::paired_host::client::OperationRequest {
+                        host_id: host_id.clone(),
+                        generation: host.generation,
+                        operation: crate::paired_host::client::Operation::Projects,
+                    })
+                    .await
+                    .map_err(|e| map_client_error(&e, Some(&host_id), Some(host.generation)))?;
+                let crate::paired_host::client::OperationResult::Projects(projects) =
+                    inventory.result
+                else {
+                    return Err(IpcError::internal(
+                        "Unexpected paired project inventory response",
+                    ));
+                };
+                preflight_projects_fetched = true;
+                if let Some(current_id) = crate::paired_host::projects::recover_remote_id(
+                    &projects,
+                    &host_id,
+                    &remote_workspace_id,
+                    &repo_root.to_string_lossy(),
+                ) {
+                    remote_workspace_id = current_id.to_owned();
                 }
-            } else if is_absolute {
+
                 let cached_id = projects.projects.iter().find(|p| {
                     p.metadata.repo_root == cwd_str
                         && p.metadata.availability == crate::remote::machine_protocol::Availability::Ready
@@ -4797,7 +5013,7 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
             cwd_relative.clone()
         };
 
-        let create_request = crate::remote::machine_protocol::CreateSessionRequest {
+        let mut create_request = crate::remote::machine_protocol::CreateSessionRequest {
             request_id: client_request_id.clone(),
             workspace_id: target_workspace_id.clone(),
             worktree: create_worktree.clone(),
@@ -4811,42 +5027,106 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
 
         let mut active_request_id = client_request_id.clone();
 
-        let mut op_resp = daemon_client
-            .paired_host_operation(crate::paired_host::client::OperationRequest {
-                host_id: host_id.clone(),
-                generation: host.generation,
-                operation: crate::paired_host::client::Operation::CreateSession {
-                    request: create_request.clone(),
-                },
-            })
-            .await;
+        let mut op_resp = send_paired_create_session(
+            &daemon_client,
+            &host_id,
+            host.generation,
+            &create_request,
+        )
+        .await;
 
-        // Bounded transport retry: PAIRED_HOST_INVALID_RESPONSE / TIMEOUT / HOST_UNAVAILABLE
-        // mean the response was lost or malformed, not that the request was rejected.
-        // The host journal dedups by request id, so resubmitting the same id is
-        // idempotent; without this, a transient tunnel hiccup surfaces as a failed
-        // user action.
-        {
-            let mut resubmits = 0;
-            loop {
-                let retryable = match &op_resp {
-                    Err(e) => is_retryable_paired_transport_error(&e.code),
-                    Ok(_) => false,
-                };
-                if !retryable || resubmits >= 2 {
-                    break;
-                }
-                resubmits += 1;
-                tokio::time::sleep(std::time::Duration::from_millis(300 * resubmits)).await;
-                op_resp = daemon_client
+        if let Err(ref e) = op_resp {
+            if should_attempt_paired_workspace_recovery(
+                preflight_projects_fetched,
+                &repo_root,
+                &effective_repo_root,
+                e.ambiguous,
+                &e.code,
+            ) {
+                match daemon_client
                     .paired_host_operation(crate::paired_host::client::OperationRequest {
                         host_id: host_id.clone(),
                         generation: host.generation,
-                        operation: crate::paired_host::client::Operation::CreateSession {
-                            request: create_request.clone(),
-                        },
+                        operation: crate::paired_host::client::Operation::Projects,
                     })
-                    .await;
+                    .await
+                {
+                    Ok(crate::paired_host::client::OperationResponse {
+                        result: crate::paired_host::client::OperationResult::Projects(projects),
+                        ..
+                    }) => {
+                        let recovered = crate::paired_host::projects::recover_remote_id(
+                            &projects,
+                            &host_id,
+                            &remote_workspace_id,
+                            &repo_root.to_string_lossy(),
+                        )
+                        .or_else(|| {
+                            (effective_repo_root != repo_root)
+                                .then(|| {
+                                    crate::paired_host::projects::recover_remote_id(
+                                        &projects,
+                                        &host_id,
+                                        &remote_workspace_id,
+                                        &effective_repo_root.to_string_lossy(),
+                                    )
+                                })
+                                .flatten()
+                        })
+                        .map(str::to_owned);
+
+                        if let Some(current_id) = recovered {
+                            tracing::info!(
+                                host_id = %host_id,
+                                stale_remote_ws = %remote_workspace_id,
+                                recovered_remote_ws = %current_id,
+                                error = %e.code,
+                                "Lazily recovered rotated paired workspace id; retrying CreateSession"
+                            );
+                            remote_workspace_id = current_id.clone();
+                            if let Some(mut updated_project) = stored_project.clone() {
+                                updated_project.remote_workspace_id = current_id.clone();
+                                let dir = data_dir.clone();
+                                let _ = run_blocking(move || {
+                                    let _ = crate::paired_host::projects::save_stored_project(
+                                        &dir,
+                                        updated_project,
+                                    );
+                                    Ok::<_, IpcError>(())
+                                })
+                                .await;
+                            }
+                            let recovery_request_id = uuid::Uuid::new_v4().to_string();
+                            active_request_id = recovery_request_id.clone();
+                            apply_recovered_paired_workspace_id(
+                                &mut create_request,
+                                &current_id,
+                                recovery_request_id,
+                            );
+                            op_resp = send_paired_create_session(
+                                &daemon_client,
+                                &host_id,
+                                host.generation,
+                                &create_request,
+                            )
+                            .await;
+                        }
+                    }
+                    Ok(other) => {
+                        tracing::warn!(
+                            host_id = %host_id,
+                            response = ?other,
+                            "Unexpected response while lazily fetching paired projects for workspace recovery"
+                        );
+                    }
+                    Err(proj_err) => {
+                        tracing::warn!(
+                            host_id = %host_id,
+                            error = %proj_err.code,
+                            "Failed to lazily fetch paired projects for workspace recovery"
+                        );
+                    }
+                }
             }
         }
 
@@ -5275,8 +5555,9 @@ pub struct SpawnTerminalBatchEntry {
 
 #[cfg(feature = "desktop")]
 /// Batch spawn for workspace restore/recovery: collapses N per-session spawn
-/// invocations into one IPC round trip. Each entry spawns independently and
-/// reports its own failure without aborting the rest of the batch.
+/// invocations into one IPC round trip. Each entry spawns independently with
+/// bounded concurrency and reports its own failure without aborting the rest of
+/// the batch, returning entries strictly ordered by their original index.
 #[tauri::command]
 pub async fn cmd_terminal_spawn_batch<R: Runtime>(
     app: AppHandle<R>,
@@ -5284,22 +5565,34 @@ pub async fn cmd_terminal_spawn_batch<R: Runtime>(
     registry: State<'_, WorkspaceRegistry>,
     request: SpawnTerminalBatchRequest,
 ) -> Result<Vec<SpawnTerminalBatchEntry>, IpcError> {
-    let mut entries = Vec::with_capacity(request.spawns.len());
-    for (index, spawn) in request.spawns.into_iter().enumerate() {
-        match cmd_terminal_spawn(app.clone(), daemon_client.clone(), registry.clone(), spawn).await
-        {
-            Ok(response) => entries.push(SpawnTerminalBatchEntry {
-                index,
-                session_id: Some(response.session_id),
-                error: None,
-            }),
-            Err(err) => entries.push(SpawnTerminalBatchEntry {
-                index,
-                session_id: None,
-                error: Some(err.message),
-            }),
-        }
-    }
+    use futures_util::stream::{self, StreamExt};
+    const SPAWN_BATCH_CONCURRENCY: usize = 6;
+
+    let mut entries: Vec<SpawnTerminalBatchEntry> =
+        stream::iter(request.spawns.into_iter().enumerate())
+            .map(|(index, spawn)| {
+                let app = app.clone();
+                let daemon_client = daemon_client.clone();
+                let registry = registry.clone();
+                async move {
+                    match cmd_terminal_spawn(app, daemon_client, registry, spawn).await {
+                        Ok(response) => SpawnTerminalBatchEntry {
+                            index,
+                            session_id: Some(response.session_id),
+                            error: None,
+                        },
+                        Err(err) => SpawnTerminalBatchEntry {
+                            index,
+                            session_id: None,
+                            error: Some(err.message),
+                        },
+                    }
+                }
+            })
+            .buffer_unordered(SPAWN_BATCH_CONCURRENCY)
+            .collect()
+            .await;
+    entries.sort_by_key(|entry| entry.index);
     Ok(entries)
 }
 
@@ -5879,6 +6172,15 @@ pub async fn cmd_terminal_list(
     daemon_client: State<'_, Arc<DaemonClient>>,
 ) -> Result<Vec<TerminalSessionSummary>, IpcError> {
     use futures_util::stream::{self, StreamExt};
+    if let Some(entries) = daemon_client.list_session_summaries().await? {
+        return Ok(entries.into_iter().map(|entry| TerminalSessionSummary {
+            session_id: entry.session_id,
+            worktree_path: entry.cwd.map(PathBuf::from),
+            running: entry.running,
+            daemon_epoch: entry.daemon_epoch,
+            incarnation: entry.incarnation,
+        }).collect());
+    }
     const DESCRIBE_CONCURRENCY: usize = 8;
     let session_ids = daemon_client.list_sessions().await?;
     let client = daemon_client.inner();
@@ -6147,74 +6449,147 @@ mod tests {
 
     #[tokio::test]
     async fn owner_identity_terminal_list_preserves_owner_and_unknown_legacy() {
-        use crate::daemon::protocol::{DaemonRequest, DaemonResponse, DaemonSessionDetails, DAEMON_PROTOCOL_VERSION};
+        use crate::daemon::protocol::{DaemonRequest, DaemonResponse, DaemonSessionDetails, SessionSummaryEntry, DAEMON_PROTOCOL_VERSION, LIST_SESSION_SUMMARIES_CAPABILITY};
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("owner-list");
-        #[cfg(unix)]
-        let listener = tokio::net::UnixListener::bind(&path).unwrap();
-        #[cfg(not(unix))]
-        let listener = {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            std::fs::write(&path, listener.local_addr().unwrap().port().to_string()).unwrap();
-            // The daemon publishes daemon.token beside its port, and a client bound to this
-            // endpoint presents the token found beside it (read_transport_token_for). This fake
-            // daemon does not check it, but without one the client refuses the pair as stale.
-            std::fs::write(path.with_file_name("daemon.token"), "fixture-transport-token").unwrap();
-            listener
-        };
-        let peer = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let (read, mut write) = stream.into_split();
-            let mut lines = BufReader::new(read).lines();
-            for step in 0..4 {
-                let request: DaemonRequest = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-                let mut details = DaemonSessionDetails::new(crate::daemon::protocol::DaemonSessionDetailsParams {
-                    session_id: "owned".into(),
-                    workspace_id: None,
-                    worktree: None,
-                    cwd: None,
-                    cols: 80,
-                    rows: 24,
-                    running: true,
-                    start_sequence: None,
-                    end_sequence: None,
-                    last_output_age_ms: None,
-                    suspended: false,
-                });
-                details.incarnation = Some("owner-incarnation".into());
-                let response = match (step, request) {
-                    (0, DaemonRequest::Handshake { .. }) => DaemonResponse::HandshakeOk {
-                        version: DAEMON_PROTOCOL_VERSION, pid: std::process::id(), epoch: 41,
-                        binary_path: None, binary_mtime_ms: None, daemon_version: None,
-                        capabilities: Vec::new(), admission_time_unix_ms: None,
-                    },
-                    (1, DaemonRequest::ListSessions) => DaemonResponse::ListSessionsOk {
-                        epoch: 41, sessions: vec!["owned".into(), "legacy".into()],
-                    },
-                    (2, DaemonRequest::DescribeSession { session_id }) if session_id == "owned" =>
-                        DaemonResponse::DescribeSessionOk { session: details,
-                            daemon_epoch: Some("9007199254740993".into()) },
-                    (3, DaemonRequest::DescribeSession { session_id }) if session_id == "legacy" => {
-                        details.session_id = session_id;
-                        details.incarnation = Some("legacy-incarnation".into());
-                        DaemonResponse::DescribeSessionOk { session: details, daemon_epoch: None }
-                    }
-                    other => panic!("unexpected exchange: {other:?}"),
-                };
-                write.write_all(format!("{}\n", serde_json::to_string(&response).unwrap()).as_bytes()).await.unwrap();
+        for batched in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("owner-list");
+            #[cfg(unix)]
+            let listener = tokio::net::UnixListener::bind(&path).unwrap();
+            #[cfg(not(unix))]
+            let listener = {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                std::fs::write(&path, listener.local_addr().unwrap().port().to_string()).unwrap();
+                // The daemon publishes daemon.token beside its port, and a client bound to this
+                // endpoint presents the token found beside it (read_transport_token_for). This fake
+                // daemon does not check it, but without one the client refuses the pair as stale.
+                std::fs::write(path.with_file_name("daemon.token"), "fixture-transport-token").unwrap();
+                listener
+            };
+            let peer = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut lines = BufReader::new(read).lines();
+                for step in 0..if batched { 2 } else { 4 } {
+                    let request: DaemonRequest = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                    let mut details = DaemonSessionDetails::new(crate::daemon::protocol::DaemonSessionDetailsParams {
+                        session_id: "owned".into(),
+                        workspace_id: None,
+                        worktree: None,
+                        cwd: None,
+                        cols: 80,
+                        rows: 24,
+                        running: true,
+                        start_sequence: None,
+                        end_sequence: None,
+                        last_output_age_ms: None,
+                        suspended: false,
+                    });
+                    details.incarnation = Some("owner-incarnation".into());
+                    let response = match (step, request) {
+                        (0, DaemonRequest::Handshake { .. }) => DaemonResponse::HandshakeOk {
+                            version: DAEMON_PROTOCOL_VERSION, pid: std::process::id(), epoch: 41,
+                            binary_path: None, binary_mtime_ms: None, daemon_version: None,
+                            capabilities: if batched { vec![LIST_SESSION_SUMMARIES_CAPABILITY.into()] } else { Vec::new() }, admission_time_unix_ms: None,
+                        },
+                        (1, DaemonRequest::ListSessionSummaries) if batched => DaemonResponse::ListSessionSummariesOk {
+                            epoch: 41, sessions: vec![
+                                SessionSummaryEntry {
+                                    session_id: "owned".into(), cwd: Some("/workspace".into()), running: true,
+                                    daemon_epoch: Some("9007199254740993".into()), incarnation: Some("owner-incarnation".into()),
+                                },
+                                SessionSummaryEntry {
+                                    session_id: "legacy".into(), cwd: None, running: false,
+                                    daemon_epoch: None, incarnation: Some("legacy-incarnation".into()),
+                                },
+                            ],
+                        },
+                        (1, DaemonRequest::ListSessions) => DaemonResponse::ListSessionsOk {
+                            epoch: 41, sessions: vec!["owned".into(), "legacy".into()],
+                        },
+                        (2, DaemonRequest::DescribeSession { session_id }) if session_id == "owned" =>
+                            DaemonResponse::DescribeSessionOk { session: details,
+                                daemon_epoch: Some("9007199254740993".into()) },
+                        (3, DaemonRequest::DescribeSession { session_id }) if session_id == "legacy" => {
+                            details.session_id = session_id;
+                            details.incarnation = Some("legacy-incarnation".into());
+                            DaemonResponse::DescribeSessionOk { session: details, daemon_epoch: None }
+                        }
+                        other => panic!("unexpected exchange: {other:?}"),
+                    };
+                    write.write_all(format!("{}\n", serde_json::to_string(&response).unwrap()).as_bytes()).await.unwrap();
+                }
+            });
+            let app = tauri::test::mock_builder().manage(Arc::new(DaemonClient::new_with_socket(path)))
+                .build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap();
+            let summaries = tokio::time::timeout(Duration::from_secs(10),
+                cmd_terminal_list(app.state::<Arc<DaemonClient>>())).await.unwrap().unwrap();
+            assert_eq!(summaries[0].daemon_epoch.as_deref(), Some("9007199254740993"));
+            assert_eq!(summaries[0].incarnation.as_deref(), Some("owner-incarnation"));
+            assert_eq!(summaries[1].daemon_epoch, None);
+            assert_eq!(summaries[1].incarnation.as_deref(), Some("legacy-incarnation"));
+            assert_eq!(serde_json::to_value(&summaries).unwrap()[0]["daemonEpoch"], "9007199254740993");
+            assert_eq!(summaries[0].session_id, "owned");
+            assert!(summaries[0].running);
+            if batched {
+                assert_eq!(summaries[0].worktree_path, Some(PathBuf::from("/workspace")));
+                assert!(!summaries[1].running);
+                assert_eq!(summaries[1].worktree_path, None);
             }
-        });
-        let app = tauri::test::mock_builder().manage(Arc::new(DaemonClient::new_with_socket(path)))
-            .build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap();
-        let summaries = tokio::time::timeout(Duration::from_secs(10),
-            cmd_terminal_list(app.state::<Arc<DaemonClient>>())).await.unwrap().unwrap();
-        assert_eq!(summaries[0].daemon_epoch.as_deref(), Some("9007199254740993"));
-        assert_eq!(summaries[0].incarnation.as_deref(), Some("owner-incarnation"));
-        assert_eq!(summaries[1].daemon_epoch, None);
-        assert_eq!(summaries[1].incarnation.as_deref(), Some("legacy-incarnation"));
-        assert_eq!(serde_json::to_value(&summaries).unwrap()[0]["daemonEpoch"], "9007199254740993");
-        peer.await.unwrap();
+            peer.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn spawn_batch_runs_independently_and_preserves_index_order() {
+        let root = tempfile::tempdir().unwrap();
+        let app = tauri::test::mock_builder()
+            .manage(Arc::new(DaemonClient::new_with_socket(
+                root.path().join("unused.sock"),
+            )))
+            .manage(WorkspaceRegistry::new())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let spawns: Vec<SpawnTerminalRequest> = (0..8)
+            .map(|i| {
+                if i % 2 == 0 {
+                    serde_json::from_value(serde_json::json!({
+                        "workspaceId": format!("ws-{i}"),
+                        "worktree": null,
+                        "createOnly": true,
+                    }))
+                    .unwrap()
+                } else {
+                    serde_json::from_value(serde_json::json!({
+                        "workspaceId": format!("unregistered-ws-{i}"),
+                        "worktree": null,
+                    }))
+                    .unwrap()
+                }
+            })
+            .collect();
+        let entries = cmd_terminal_spawn_batch(
+            app.handle().clone(),
+            app.state(),
+            app.state(),
+            SpawnTerminalBatchRequest { spawns },
+        )
+        .await
+        .unwrap();
+        assert_eq!(entries.len(), 8);
+        for (i, entry) in entries.iter().enumerate() {
+            assert_eq!(entry.index, i);
+            assert!(entry.session_id.is_none());
+            let err = entry.error.as_deref().expect("each invalid entry reports its own error");
+            if i % 2 == 0 {
+                assert_eq!(err, "Create-only requires preparedLocalSplit");
+            } else {
+                assert!(
+                    err.contains(&format!("unregistered-ws-{i}")),
+                    "expected workspace id in error for index {i}, got: {err}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -6898,5 +7273,305 @@ mod tests {
         )
         .expect_err("an existing cwd outside the worktree must be rejected");
         assert_eq!(err.code, IpcErrorCode::PathOutsideWorkspace);
+    }
+
+    #[test]
+    fn paired_spawn_common_paths_skip_preflight_projects_and_external_paths_require_it() {
+        let repo_root = PathBuf::from("/home/indo/ferryx");
+        let subdir = PathBuf::from("/home/indo/ferryx/src-tauri");
+        let managed_wt = PathBuf::from("/home/indo/ferryx/.ferryx-worktrees/ws-1/feat-a");
+        let relative = PathBuf::from("src-tauri/src");
+        let external_unix = PathBuf::from("/home/indo/other-repo");
+        let external_win = PathBuf::from(r"D:\work\other-repo");
+        let external_unc = PathBuf::from(r"\\server\share\repo");
+
+        // Common paths: no pre-flight Operation::Projects WAN RTT.
+        assert!(!paired_spawn_needs_preflight_projects(&repo_root, None, None));
+        assert!(!paired_spawn_needs_preflight_projects(&repo_root, Some(&repo_root), None));
+        assert!(!paired_spawn_needs_preflight_projects(&repo_root, Some(&subdir), None));
+        assert!(!paired_spawn_needs_preflight_projects(&repo_root, Some(&relative), None));
+        assert!(!paired_spawn_needs_preflight_projects(&repo_root, None, Some("feat-a")));
+        assert!(!paired_spawn_needs_preflight_projects(
+            &repo_root,
+            Some(&managed_wt),
+            Some("feat-a"),
+        ));
+
+        // External absolute paths outside repo_root still fetch Operation::Projects up front.
+        assert!(paired_spawn_needs_preflight_projects(
+            &repo_root,
+            Some(&external_unix),
+            None,
+        ));
+        assert!(paired_spawn_needs_preflight_projects(
+            &repo_root,
+            Some(&external_win),
+            None,
+        ));
+        assert!(paired_spawn_needs_preflight_projects(
+            &repo_root,
+            Some(&external_unc),
+            None,
+        ));
+        assert!(paired_spawn_needs_preflight_projects(
+            std::path::Path::new(""),
+            Some(&external_unix),
+            None,
+        ));
+    }
+
+    #[test]
+    fn paired_spawn_lazy_workspace_recovery_triggers_only_on_unfetched_missing_workspace_errors() {
+        let repo_root = PathBuf::from("/home/indo/ferryx");
+        let empty = PathBuf::new();
+
+        for code in [
+            "PROJECT_NOT_FOUND",
+            "WORKSPACE_NOT_FOUND",
+            "WORKSPACE_ID_MISMATCH",
+            "INVALID_WORKSPACE",
+            "NOT_FOUND",
+        ] {
+            assert!(
+                should_attempt_paired_workspace_recovery(false, &repo_root, &repo_root, false, code),
+                "expected lazy recovery for {code}"
+            );
+            assert!(
+                !should_attempt_paired_workspace_recovery(true, &repo_root, &repo_root, false, code),
+                "must not refetch projects when already fetched for {code}"
+            );
+            assert!(
+                !should_attempt_paired_workspace_recovery(false, &repo_root, &repo_root, true, code),
+                "must not recover on ambiguous error {code}"
+            );
+            assert!(
+                !should_attempt_paired_workspace_recovery(false, &empty, &empty, false, code),
+                "must not recover without any repo_root for {code}"
+            );
+        }
+
+        // Empty stored repo_root can still recover when effective_repo_root was inferred.
+        assert!(should_attempt_paired_workspace_recovery(
+            false,
+            &empty,
+            &repo_root,
+            false,
+            "PROJECT_NOT_FOUND",
+        ));
+
+        // Unrelated errors must not trigger Operation::Projects recovery.
+        for code in [
+            "SESSION_NOT_FOUND",
+            "WORKTREE_NOT_FOUND",
+            "TIMEOUT",
+            "UNAUTHORIZED",
+            "CAPACITY_EXCEEDED",
+        ] {
+            assert!(
+                !should_attempt_paired_workspace_recovery(false, &repo_root, &repo_root, false, code),
+                "unexpected lazy recovery for {code}"
+            );
+        }
+
+        let mut req = crate::remote::machine_protocol::CreateSessionRequest {
+            request_id: "old-req-id".into(),
+            workspace_id: "stale-ws-id".into(),
+            worktree: Some(crate::remote::machine_protocol::WorktreeIdentity {
+                ws_id: "stale-ws-id".into(),
+                slug: "feat-a".into(),
+            }),
+            worktree_path: None,
+            cols: 120,
+            rows: 40,
+            inherit_from_session_id: None,
+            cwd_relative: Some("sub".into()),
+            startup: crate::remote::machine_protocol::Startup::Shell,
+        };
+        apply_recovered_paired_workspace_id(&mut req, "fresh-ws-id", "new-req-id".into());
+        assert_eq!(req.request_id, "new-req-id");
+        assert_eq!(req.workspace_id, "fresh-ws-id");
+        let wt = req.worktree.expect("worktree preserved");
+        assert_eq!(wt.ws_id, "fresh-ws-id");
+        assert_eq!(wt.slug, "feat-a");
+    }
+
+    #[test]
+    fn strip_paired_remote_prefix_handles_windows_and_unix_paths_cross_platform() {
+        // Windows backslash root, trailing slash, mixed slashes, and drive-letter case.
+        assert_eq!(
+            strip_paired_remote_prefix(r"C:\Users\sook\ferryx", r"C:\Users\sook\ferryx"),
+            Some(None)
+        );
+        assert_eq!(
+            strip_paired_remote_prefix(r"C:\Users\sook\ferryx\", r"C:\Users\sook\ferryx"),
+            Some(None)
+        );
+        assert_eq!(
+            strip_paired_remote_prefix(r"c:/Users/sook/ferryx/", r"C:\Users\sook\ferryx\"),
+            Some(None)
+        );
+        assert_eq!(
+            strip_paired_remote_prefix(
+                r"C:\Users\sook\ferryx\src-tauri",
+                r"C:\Users\sook\ferryx"
+            ),
+            Some(Some("src-tauri".to_string()))
+        );
+        assert_eq!(
+            strip_paired_remote_prefix(
+                r"c:/Users/sook/ferryx/src-tauri\src/",
+                r"C:\Users\sook\ferryx\"
+            ),
+            Some(Some("src-tauri/src".to_string()))
+        );
+        // Drive root containment.
+        assert_eq!(
+            strip_paired_remote_prefix(r"C:\src-tauri", r"C:\"),
+            Some(Some("src-tauri".to_string()))
+        );
+        assert_eq!(strip_paired_remote_prefix(r"c:/", r"C:\"), Some(None));
+
+        // Non-matching sibling and different drive must never match.
+        assert_eq!(
+            strip_paired_remote_prefix(r"C:\Users\sook\ferryx-other", r"C:\Users\sook\ferryx"),
+            None
+        );
+        assert_eq!(
+            strip_paired_remote_prefix(
+                r"C:\Users\sook\ferryx-other\src-tauri",
+                r"C:\Users\sook\ferryx"
+            ),
+            None
+        );
+        assert_eq!(
+            strip_paired_remote_prefix(
+                r"D:\Users\sook\ferryx\src-tauri",
+                r"C:\Users\sook\ferryx"
+            ),
+            None
+        );
+
+        // Traversal segments are rejected.
+        assert_eq!(
+            strip_paired_remote_prefix(
+                r"C:\Users\sook\ferryx\..\ferryx-other",
+                r"C:\Users\sook\ferryx"
+            ),
+            None
+        );
+        assert_eq!(
+            strip_paired_remote_prefix("/home/indo/ferryx/../other", "/home/indo/ferryx"),
+            None
+        );
+
+        // UNC paths.
+        assert_eq!(
+            strip_paired_remote_prefix(
+                r"\\server\share\ferryx\src-tauri",
+                r"\\SERVER\Share\ferryx"
+            ),
+            Some(Some("src-tauri".to_string()))
+        );
+        assert_eq!(
+            strip_paired_remote_prefix(
+                r"\\server\share\ferryx-other",
+                r"\\server\share\ferryx"
+            ),
+            None
+        );
+
+        // Unix paths stay case-sensitive and enforce segment boundaries.
+        assert_eq!(
+            strip_paired_remote_prefix("/home/indo/ferryx/src-tauri/", "/home/indo/ferryx"),
+            Some(Some("src-tauri".to_string()))
+        );
+        assert_eq!(
+            strip_paired_remote_prefix("/home/indo/ferryx-other", "/home/indo/ferryx"),
+            None
+        );
+        assert_eq!(
+            strip_paired_remote_prefix("/home/indo/Ferryx/src-tauri", "/home/indo/ferryx"),
+            None
+        );
+        assert_eq!(
+            strip_paired_remote_prefix("/src-tauri", "/"),
+            Some(Some("src-tauri".to_string()))
+        );
+        assert_eq!(strip_paired_remote_prefix("/", "/"), Some(None));
+        assert_eq!(
+            strip_paired_remote_prefix("src-tauri", "/home/indo/ferryx"),
+            None
+        );
+    }
+
+    #[test]
+    fn paired_spawn_windows_paths_skip_preflight_inside_repo_and_require_it_for_siblings() {
+        let win_repo = PathBuf::from(r"C:\Users\sook\ferryx");
+        let win_repo_slash = PathBuf::from(r"C:\Users\sook\ferryx\");
+        let win_subdir = PathBuf::from(r"C:\Users\sook\ferryx\src-tauri");
+        let win_mixed = PathBuf::from(r"c:/Users/sook/ferryx/src-tauri/src/");
+        let win_sibling = PathBuf::from(r"C:\Users\sook\ferryx-other");
+        let win_traversal = PathBuf::from(r"C:\Users\sook\ferryx\..\ferryx-other");
+
+        assert!(!paired_spawn_needs_preflight_projects(
+            &win_repo,
+            Some(&win_repo),
+            None
+        ));
+        assert!(!paired_spawn_needs_preflight_projects(
+            &win_repo,
+            Some(&win_repo_slash),
+            None
+        ));
+        assert!(!paired_spawn_needs_preflight_projects(
+            &win_repo,
+            Some(&win_subdir),
+            None
+        ));
+        assert!(!paired_spawn_needs_preflight_projects(
+            &win_repo_slash,
+            Some(&win_mixed),
+            None
+        ));
+        assert!(paired_spawn_needs_preflight_projects(
+            &win_repo,
+            Some(&win_sibling),
+            None
+        ));
+        assert!(paired_spawn_needs_preflight_projects(
+            &win_repo,
+            Some(&win_traversal),
+            None
+        ));
+    }
+
+    #[test]
+    fn resolve_paired_spawn_target_rejects_traversal_and_external_worktree_paths() {
+        let win_repo = PathBuf::from(r"C:\Users\sook\ferryx");
+        let traversal = PathBuf::from(r"C:\Users\sook\ferryx\.ferryx-worktrees\ws\feat-a\..\other");
+        let (_, _, sub_rel) =
+            resolve_paired_spawn_target("ws", &win_repo, Some(&traversal), Some("feat-a"));
+        assert_eq!(sub_rel, None);
+
+        let unix_repo = PathBuf::from("/home/.ferryx-worktrees/ws/feat-a/repo");
+        let external = PathBuf::from("/home/.ferryx-worktrees/ws/feat-a/other/sub");
+        let (_, _, external_sub) =
+            resolve_paired_spawn_target("ws", &unix_repo, Some(&external), Some("feat-a"));
+        assert_eq!(external_sub, None);
+
+        let bs_rooted = PathBuf::from(r"\other\.ferryx-worktrees\ws\feat-a\sub");
+        let (_, _, bs_sub) =
+            resolve_paired_spawn_target("ws", &win_repo, Some(&bs_rooted), Some("feat-a"));
+        assert_eq!(bs_sub, None);
+
+        let triple_bs = PathBuf::from(r"\\\other\.ferryx-worktrees\ws\feat-a\sub");
+        let (_, _, triple_sub) =
+            resolve_paired_spawn_target("ws", &win_repo, Some(&triple_bs), Some("feat-a"));
+        assert_eq!(triple_sub, None);
+
+        let valid = PathBuf::from(r"C:\Users\sook\ferryx\.ferryx-worktrees\ws\feat-a\src-tauri");
+        let (_, _, valid_sub) =
+            resolve_paired_spawn_target("ws", &win_repo, Some(&valid), Some("feat-a"));
+        assert_eq!(valid_sub.as_deref(), Some("src-tauri"));
     }
 }

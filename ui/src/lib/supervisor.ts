@@ -2,7 +2,7 @@
 // daemon emits `supervisor_changed`. Never polls; a short timer only expires the "acting" glow.
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { EMPTY_SNAPSHOT, nextSupervisionExpiry, normalizeSnapshot, type SupervisorSnapshot } from "./supervisorModel";
 import { moveRefusal, type SupervisorCallResult, type SupervisorMoveResult, type UnifiedSupervisorClient, type UnifiedSupervisorView } from "./unifiedSupervisor";
 
@@ -214,21 +214,51 @@ export function resetLastUnifiedSupervisorForTest() {
   lastUnified = null;
 }
 
+/**
+ * Whether a snapshot change needs to advance the rendered clock `now`: either an action is
+ * currently active, the previous snapshot had an active window to clear, or the rendered clock is
+ * stale enough that an already-expired action still looks active under `renderedNow`.
+ */
+export function shouldRefreshSupervisorClock(
+  current: SupervisorSnapshot,
+  renderedNow: number,
+  currentNow: number,
+  hadActiveExpiry: boolean,
+): boolean {
+  const hasActiveExpiry = nextSupervisionExpiry(current, currentNow) !== null;
+  const staleClockShowsActive =
+    nextSupervisionExpiry(current, renderedNow) !== null ||
+    (renderedNow < currentNow && nextSupervisionExpiry(current, renderedNow - 1) !== null);
+  return hasActiveExpiry || hadActiveExpiry || staleClockShowsActive;
+}
+
 /** The live snapshot, the last unified view seen, and a clock that ticks only when a derived state expires. */
 export function useSupervisor(): { snapshot: SupervisorSnapshot; now: number; lastUnified: UnifiedSupervisorView | null } {
   const current = useSyncExternalStore(subscribe, () => snapshot, () => snapshot);
   const [now, setNow] = useState(() => Date.now());
+  const nowRef = useRef(now);
+  nowRef.current = now;
+  const hadActiveExpiryRef = useRef(false);
   useEffect(() => {
     void startSupervisorFeed();
   }, []);
   useEffect(() => {
-    // A new snapshot restarts the clock once; the expiry timer below only advances it.
-    setNow(Date.now());
+    const currentNow = Date.now();
+    const hasActiveExpiry = nextSupervisionExpiry(current, currentNow) !== null;
+    if (shouldRefreshSupervisorClock(current, nowRef.current, currentNow, hadActiveExpiryRef.current)) {
+      setNow(currentNow);
+    }
+    hadActiveExpiryRef.current = hasActiveExpiry;
   }, [current]);
   useEffect(() => {
-    const expiry = nextSupervisionExpiry(current, now);
+    const currentNow = Date.now();
+    const expiry = nextSupervisionExpiry(current, currentNow);
     if (expiry === null) return;
-    const timer = setTimeout(() => setNow(Date.now()), expiry - now + 16);
+    const timer = setTimeout(() => {
+      const expiredNow = Date.now();
+      hadActiveExpiryRef.current = nextSupervisionExpiry(current, expiredNow) !== null;
+      setNow(expiredNow);
+    }, expiry - currentNow + 16);
     return () => clearTimeout(timer);
   }, [current, now]);
   return { snapshot: current, now, lastUnified };

@@ -21,6 +21,7 @@ import { SupervisorPanelHost } from "./components/supervisorPanel/SupervisorPane
 import { ShortcutHints } from "./components/ShortcutHints";
 import { TerminalSplitView, type RenderChatPane } from "./components/TerminalSplitView";
 import { LocalChatPane } from "./components/LocalChatPane";
+import { MailPane } from "./components/MailPane";
 import { RestartPaneDialog } from "./components/RestartPaneDialog";
 import { agentDisplayNameForType } from "./lib/agentTitle";
 import { TERMINAL_COPY_MODE_EVENT, type TerminalCopyModeEventDetail } from "./components/TerminalCopyMode";
@@ -98,6 +99,7 @@ import { listenForNativeQaTabActivation } from "./lib/nativeQaReceipts";
 import { PRIMARY_WINDOW_LABEL, currentWindowLabel, isPrimaryWindow, windowScopedStorageKey } from "./lib/windowIdentity";
 import {
   forwardNotificationTarget,
+  raiseThisWindow,
   routeNotificationTarget,
   subscribeForwardedNotificationTargets,
 } from "./lib/notificationForwarding";
@@ -325,6 +327,9 @@ import { layoutSyncHostTransport, useLayoutSync, usePairedLayoutAdapter } from "
 import { publishPersistedLayouts } from "./state/layoutSync";
 import { listPairedProjectWorktrees } from "./state/pairedProjectWorktrees";
 import { useMailUnreadCount } from "./mail/unreadStore";
+import { useMailShellMonitor } from "./mail/useMailShellMonitor";
+import { requestOpenMailEmail, type MailOpenTarget } from "./mail/shellTransport";
+import { MailOtpBanner } from "./components/MailOtpBanner";
 import { getCloseBatchTabIds, getTabById, getTabLayoutById, getTabSessionIds, hasNavigableSession, selectNotificationWorkspaceLabel, selectSessionActivity, selectWorktreeActivitySummaries, setLocalRecoveryPersistence, wakeLocalSessionRecovery, useWorkspaceStore, useWorkspaceActivity, LANE_LIFECYCLE_UNDO_MS, pendingLaneLifecycleState, type LaneLifecycleAction, type PendingLaneLifecycle, type WorkspaceActivitySource, type WorkspaceActivityViews, type WorkspaceState } from "./state/workspaceStore";
 import { useExternalSelector } from "./state/workspaceStateStore";
 import { activityStateOfGroup, groupOf, LOCAL_HOST_ID, type AttentionBySessionId } from "./lib/attentionGroup";
@@ -516,9 +521,8 @@ export function reportLocalRegistrationFailure(project: RegisteredProject, error
   });
 }
 
-// Restored workspace tabs spawn as soon as the shell mounts, so every stored local project
-// must be registered before the bootstrap is published; otherwise the spawn races the
-// registration and fails with WORKSPACE_NOT_FOUND.
+// Restored workspace tabs spawn as soon as the shell mounts. Boot awaits the active project
+// before publishing the bootstrap, then heals the inactive projects in the background.
 export async function ensureLocalProjectsRegistered(projects: RegisteredProject[]): Promise<void> {
   if (!isTauriRuntime()) return;
   const pending = projects.filter(
@@ -831,13 +835,14 @@ export function App() {
       ]);
       return loadSession().catch(() => null);
     };
+    const savedSessionPromise = loadSessionAfterSubscription();
     void bootTrace("initial.start");
     void withTimeout(getInitialProject(), STARTUP_TIMEOUT_MS, "cmd_project_initial")
       .then(async (startup) => {
         void bootTrace("initial.ok");
         const storedBootstrap = loadProjectBootstrap();
         // loadSession is window-scoped by the backend: a secondary window reads only its own file.
-        const savedSession = await loadSessionAfterSubscription();
+        const savedSession = await savedSessionPromise;
         const recovered = recoverProjectBootstrap(savedSession);
         const prepared = isPrimary
           ? canonicalizeProjectBootstrap(
@@ -851,7 +856,7 @@ export function App() {
         }
         await preloadWorkspaceSnapshots(
           prepared.projects.map((project) => project.workspaceId),
-          async () => savedSession,
+          savedSession,
         ).catch(
           (error) => {
             console.warn("Workspace session preload skipped:", error);
@@ -859,26 +864,29 @@ export function App() {
         );
         triggerSshRegistrationHeal(prepared.projects);
         await withTimeout(
-          ensureLocalProjectsRegistered(prepared.projects),
+          ensureLocalProjectsRegistered(prepared.projects.filter((project) => project.workspaceId === prepared.activeProjectId)),
           STARTUP_TIMEOUT_MS,
           "local workspace registration heal",
         ).catch((error) => {
           console.warn("Local workspace registration heal skipped:", error);
         });
-        if (!cancelled) setBootstrap(prepared);
+        if (!cancelled) {
+          setBootstrap(prepared);
+          void ensureLocalProjectsRegistered(prepared.projects.filter((project) => project.workspaceId !== prepared.activeProjectId));
+        }
       })
       .catch(async (error) => {
         const errorMsg = (error as { message?: string } | null)?.message ?? String(error);
         void bootTrace("initial.error", { message: String(errorMsg).slice(0, 200), details: error });
         if (!cancelled) {
           const storedBootstrap = loadProjectBootstrap();
-          const savedSession = await loadSessionAfterSubscription();
+          const savedSession = await savedSessionPromise;
           const recovered = recoverProjectBootstrap(savedSession);
           if (!isPrimary) {
             const prepared = secondaryWindowBootstrap(storedBootstrap, recovered);
             await preloadWorkspaceSnapshots(
               prepared.projects.map((project) => project.workspaceId),
-              async () => savedSession,
+              savedSession,
             ).catch((preloadError) => {
               console.warn("Workspace session preload fallback skipped:", preloadError);
             });
@@ -907,19 +915,22 @@ export function App() {
             : { projects: [], activeProjectId: "" };
           await preloadWorkspaceSnapshots(
             prepared.projects.map((project) => project.workspaceId),
-            async () => savedSession,
+            savedSession,
           ).catch((preloadError) => {
             console.warn("Workspace session preload fallback skipped:", preloadError);
           });
           triggerSshRegistrationHeal(prepared.projects);
           await withTimeout(
-            ensureLocalProjectsRegistered(prepared.projects),
+            ensureLocalProjectsRegistered(prepared.projects.filter((project) => project.workspaceId === prepared.activeProjectId)),
             STARTUP_TIMEOUT_MS,
             "local workspace registration heal",
           ).catch((error) => {
             console.warn("Local workspace registration heal skipped:", error);
           });
-          if (!cancelled) setBootstrap(prepared);
+          if (!cancelled) {
+            setBootstrap(prepared);
+            void ensureLocalProjectsRegistered(prepared.projects.filter((project) => project.workspaceId !== prepared.activeProjectId));
+          }
         }
       });
     return () => {
@@ -1111,8 +1122,34 @@ function sameStrings(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((value, index) => value === b[index]);
 }
 
-function sameJson(a: unknown, b: unknown): boolean {
-  return a === b || JSON.stringify(a) === JSON.stringify(b);
+function sameOptionalItems<T>(a: readonly T[] | undefined, b: readonly T[] | undefined, equal: (left: T, right: T) => boolean): boolean {
+  return a === b || (a !== undefined && b !== undefined && a.length === b.length && a.every((value, index) => {
+    const other = b[index];
+    return other !== undefined && equal(value, other);
+  }));
+}
+
+function sameTerminalTab(a: NonNullable<FocusedTerminalPayload["tabs"]>[number], b: NonNullable<FocusedTerminalPayload["tabs"]>[number]): boolean {
+  return a === b || (
+    a.id === b.id && a.label === b.label && a.activityState === b.activityState &&
+    a.agentType === b.agentType && a.worktreeSlug === b.worktreeSlug &&
+    a.worktreeLabel === b.worktreeLabel && a.sessionId === b.sessionId && a.running === b.running &&
+    a.providerSession?.key === b.providerSession?.key && a.providerSession?.id === b.providerSession?.id &&
+    a.providerSession?.transcriptPath === b.providerSession?.transcriptPath &&
+    a.providerSession?.launcher === b.providerSession?.launcher
+  );
+}
+
+export function sameFocusedTerminalPayload(a: FocusedTerminalPayload | null, b: FocusedTerminalPayload | null): boolean {
+  if (a === b) return true;
+  if (a === null || b === null) return false;
+  return a.workspaceId === b.workspaceId && a.worktreeSlug === b.worktreeSlug &&
+    a.worktreeLabel === b.worktreeLabel && a.backendSessionId === b.backendSessionId &&
+    a.activeTabId === b.activeTabId && a.tabId === b.tabId &&
+    sameOptionalItems(a.attentionInventory, b.attentionInventory, sameShallow) &&
+    sameOptionalItems(a.sessionAttention, b.sessionAttention, sameShallow) &&
+    sameOptionalItems(a.tabs, b.tabs, sameTerminalTab) &&
+    (a.tabs === a.terminalTabs && b.tabs === b.terminalTabs || sameOptionalItems(a.terminalTabs, b.terminalTabs, sameTerminalTab));
 }
 
 /** The live state when it is the rendered workspace's, else the rendered state of a switch in flight. */
@@ -1120,17 +1157,20 @@ function liveStateOf(views: WorkspaceActivityViews, rendered: WorkspaceState): W
   return views.state.workspaceId === rendered.workspaceId ? views.state : rendered;
 }
 
-const focusedTerminalCache = new WeakMap<WorkspaceActivityViews, {
+const focusedTerminalCache = new WeakMap<WorkspaceState, {
+  parkedSnapshots: WorkspaceActivityViews["parkedSnapshots"];
+  attentionBySessionId: WorkspaceActivityViews["attentionBySessionId"];
   workspaceId: string;
   rendered: WorkspaceState;
   payload: FocusedTerminalPayload | null;
 }>();
 
-function focusedTerminalOf(views: WorkspaceActivityViews, workspaceId: string, rendered: WorkspaceState): FocusedTerminalPayload | null {
-  const cached = focusedTerminalCache.get(views);
-  if (cached && cached.workspaceId === workspaceId && cached.rendered === rendered) return cached.payload;
+export function focusedTerminalOf(views: WorkspaceActivityViews, workspaceId: string, rendered: WorkspaceState): FocusedTerminalPayload | null {
+  const cached = focusedTerminalCache.get(views.state);
+  if (cached && cached.workspaceId === workspaceId && cached.rendered === rendered &&
+    cached.parkedSnapshots === views.parkedSnapshots && cached.attentionBySessionId === views.attentionBySessionId) return cached.payload;
   const payload = deriveFocusedTerminal(workspaceId, liveStateOf(views, rendered), views.parkedSnapshots, views.attentionBySessionId);
-  focusedTerminalCache.set(views, { workspaceId, rendered, payload });
+  focusedTerminalCache.set(views.state, { workspaceId, rendered, parkedSnapshots: views.parkedSnapshots, attentionBySessionId: views.attentionBySessionId, payload });
   return payload;
 }
 
@@ -1392,30 +1432,37 @@ function FocusedTerminalPublisher({
   windowStateVersion: number;
   reportRuntimeError: (error: unknown) => void;
 }): null {
-  const focusedTerminalPayload = useWorkspaceActivity(activity, (views) => focusedTerminalOf(views, workspaceId, state), sameJson);
-  const publishedTerminalPayloadKey = useRef<string | null>(null);
+  const focusedTerminalPayload = useWorkspaceActivity(activity, (views) => focusedTerminalOf(views, workspaceId, state), sameFocusedTerminalPayload);
+  const publishedTerminalPayloadRef = useRef<FocusedTerminalPayload | null>(null);
+  const hasPublishedRef = useRef(false);
+  const retryDelayRef = useRef(100);
   const [focusedTerminalRetry, setFocusedTerminalRetry] = useState(0);
 
   useEffect(() => {
     // One active-desktop selection per app: the focused window publishes it, else the primary.
     if (!isAppStateLeader()) {
-      publishedTerminalPayloadKey.current = null;
+      hasPublishedRef.current = false;
       return;
     }
-    const key = JSON.stringify(focusedTerminalPayload);
-    if (publishedTerminalPayloadKey.current === key) return;
-    publishedTerminalPayloadKey.current = key;
+    if (hasPublishedRef.current && sameFocusedTerminalPayload(publishedTerminalPayloadRef.current, focusedTerminalPayload)) return;
+    publishedTerminalPayloadRef.current = focusedTerminalPayload;
+    hasPublishedRef.current = true;
     let retry: ReturnType<typeof setTimeout> | undefined;
     let settled = false;
-    void Promise.resolve(publishFocusedTerminal(focusedTerminalPayload)).catch((error: unknown) => {
+    void Promise.resolve(publishFocusedTerminal(focusedTerminalPayload)).then(() => {
+      if (!settled) retryDelayRef.current = 100;
+    }).catch((error: unknown) => {
       // An unpublished selection must not count as published, or the remote view keeps the old
       // one until the focus moves again.
-      if (publishedTerminalPayloadKey.current === key) publishedTerminalPayloadKey.current = null;
+      if (publishedTerminalPayloadRef.current === focusedTerminalPayload) hasPublishedRef.current = false;
       const code = toIpcError(error).code;
       // A daemon handing over to its successor answers busy for a moment; the selection is
       // published again once it settles instead of surfacing an error.
       if (code === "DAEMON_BUSY" || code === "HANDOVER_BUSY") {
-        if (!settled) retry = setTimeout(() => setFocusedTerminalRetry((value) => value + 1), 1000);
+        if (!settled) {
+          retry = setTimeout(() => setFocusedTerminalRetry((value) => value + 1), retryDelayRef.current);
+          retryDelayRef.current = Math.min(retryDelayRef.current * 2, 1000);
+        }
         return;
       }
       reportRuntimeError(error);
@@ -1779,7 +1826,6 @@ function WorkspaceApp({
     createBrowserTab,
     openFilePreviewTab,
     openChangesTab,
-    openMailTab,
     adoptBrowserSession,
     adoptBackendSession,
     releaseTabsForMove,
@@ -3545,6 +3591,12 @@ function WorkspaceApp({
   // Read by the long-lived native shortcut subscription, which must not resubscribe per mode.
   const activityModeRef = useRef(activityMode);
   activityModeRef.current = activityMode;
+  // Mount Mail mode on first visit (or immediately when restored into it), then keep it mounted
+  // hidden across mode switches so drafts, scroll position, and unread badges survive.
+  const [mailModeMounted, setMailModeMounted] = useState(() => activityMode === "mail");
+  useEffect(() => {
+    if (activityMode === "mail") setMailModeMounted(true);
+  }, [activityMode]);
   // Each mode's drawer remembers its own width. The Browser and Remote Desktop drawers own their
   // resize handles; these read the same keys so their width survives that work.
 
@@ -3566,16 +3618,21 @@ function WorkspaceApp({
       persistSidebarOpen(true);
     }
   }, [isSidebarOpen]);
-  // Mail is a tab on the workspace surface, not an Activity Mode of its own. From Browser or
-  // Remote Desktop mode that surface is hidden, so the rail button must bring it back first or the
-  // tab it activates is painted somewhere the user cannot see.
+  // Mail is its own Activity Mode (peer to Browser and Remote Desktop), so opening it from the
+  // command palette switches directly to Mail mode instead of adding a Worktrees tab.
   const handleOpenMail = useCallback(() => {
-    if (activityMode !== "worktrees") {
-      setActivityMode("worktrees");
-      saveActivityMode("worktrees");
-    }
-    openMailTab();
-  }, [activityMode, openMailTab]);
+    selectActivityMode("mail");
+  }, [selectActivityMode]);
+  const handleOpenMailTarget = useCallback((target: MailOpenTarget) => {
+    selectActivityMode("mail");
+    requestOpenMailEmail(target);
+    raiseThisWindow();
+  }, [selectActivityMode]);
+  const mailShell = useMailShellMonitor({
+    enabled: isNativeRuntime,
+    isPrimary,
+    onOpenEmail: handleOpenMailTarget,
+  });
   const [revealGroupRequest, setRevealGroupRequest] = useState<{ groupId: string; id: number } | null>(null);
   const revealGroupRequestIdRef = useRef(0);
   const [deleteTarget, setDeleteTarget] = useState<Worktree | null>(null);
@@ -4064,7 +4121,12 @@ function WorkspaceApp({
 
   const handleNotificationTarget = useCallback(
     (target: NotificationTarget) => {
-      if (!target || !target.workspaceId || !target.sessionId) return;
+      if (!target) return;
+      if (target.mail?.emailId) {
+        handleOpenMailTarget(target.mail);
+        return;
+      }
+      if (!target.workspaceId || !target.sessionId) return;
       const project = projectsRef.current.find((candidate) => candidate.workspaceId === target.workspaceId);
       // An unregistered/removed project is stale: never navigate or fall back to another pane.
       if (!project) return;
@@ -4090,7 +4152,7 @@ function WorkspaceApp({
       handleSelectProject(project);
       setPendingNotificationTarget(target);
     },
-    [dispatchWorkspaceAction, handleSelectProject],
+    [dispatchWorkspaceAction, handleOpenMailTarget, handleSelectProject],
   );
 
   // A Supervisor panel row names a session by `<hostId>:<backendSessionId>`; focus the pane that
@@ -4264,13 +4326,14 @@ function WorkspaceApp({
   // This window's store holds the clicked session: same checks as handleNotificationTarget, so a
   // click is only ever navigated by the window that can actually focus it.
   const ownsNotificationTarget = useCallback((target: NotificationTarget) => {
+    if (target?.mail?.emailId) return isPrimary;
     if (!target?.workspaceId || !target.sessionId) return false;
     if (!projectsRef.current.some((candidate) => candidate.workspaceId === target.workspaceId)) return false;
     const live = target.workspaceId === activeProjectRef.current.workspaceId
       ? stateRef.current
       : getHmrWorkspaceState(target.workspaceId) ?? getWorkspaceSnapshot(target.workspaceId);
     return Boolean(live && hasNavigableSession(live, target.sessionId));
-  }, []);
+  }, [isPrimary]);
   // The activation queue is app-global and draining consumes it, so only the primary window
   // drains (exactly once). It navigates the clicks it owns and forwards the rest to the other
   // windows, where the owner navigates and raises itself; a secondary window never drains.
@@ -4306,6 +4369,8 @@ function WorkspaceApp({
   }, []);
 
   const handleAddTerminalTab = useCallback((shell?: string) => {
+    // Mail mode hides the worktree layout, so a terminal-tab shortcut must not mutate it invisibly.
+    if (activityModeRef.current === "mail") return;
     // Every refusal below used to return silently, so a click on "New Terminal" could do nothing
     // with no trace. Say why, and record it so a release log shows which guard fired.
     if (activeRemoteHostRef.current) {
@@ -4760,7 +4825,7 @@ function WorkspaceApp({
   );
 
   const handleCloseActiveSurface = useCallback(() => {
-    if (activeRemoteHostRef.current) return;
+    if (activeRemoteHostRef.current || activityModeRef.current === "mail") return;
     const currentState = stateRef.current;
     const activeTabId = currentState.layout.activeTabId;
     if (!activeTabId) return;
@@ -4827,7 +4892,7 @@ function WorkspaceApp({
 
   const handleCycleTab = useCallback(
     (offset: number) => {
-      if (activeRemoteHostRef.current) return;
+      if (activeRemoteHostRef.current || activityModeRef.current === "mail") return;
       const currentState = stateRef.current;
       const focusedGroup = currentState.layout.focusedGroupId
         ? currentState.layout.tabGroups?.[currentState.layout.focusedGroupId]
@@ -4846,6 +4911,7 @@ function WorkspaceApp({
 
   const handleSplitActive = useCallback(
     (direction: PaneDirection) => {
+      if (activityModeRef.current === "mail") return;
       if (activeRemoteHostRef.current) {
         switchDebug("split.active.refused.remote-host", { reason: `direction=${direction}` });
         return;
@@ -4983,8 +5049,8 @@ function WorkspaceApp({
         target: describeLadderRow(target),
       });
       if (!target) return;
-      // The worktree opens in Worktrees mode; selected from Browser mode it would stay hidden.
-      if (activityModeRef.current === "browser") selectActivityMode("worktrees");
+      // The worktree opens in Worktrees mode; selected from another Activity Mode it would stay hidden.
+      if (activityModeRef.current !== "worktrees") selectActivityMode("worktrees");
       handleSelectWorktree(target);
     },
     [handleSelectWorktree, selectActivityMode],
@@ -5013,7 +5079,7 @@ function WorkspaceApp({
 
   const handleSelectTerminalTabByIndex = useCallback(
     (index: number) => {
-      if (activeRemoteHostRef.current) return;
+      if (activeRemoteHostRef.current || activityModeRef.current === "mail") return;
       const currentState = stateRef.current;
       const focusedGroup = currentState.layout.focusedGroupId
         ? currentState.layout.tabGroups?.[currentState.layout.focusedGroupId]
@@ -6359,8 +6425,8 @@ function WorkspaceApp({
       );
       if (resolved.target === "split") {
         // Only a worktree layout shows this browser (Browser mode has no row for it), and that
-        // layout is hidden behind Browser mode; selected from there it would stay hidden.
-        if (activityModeRef.current === "browser") selectActivityMode("worktrees");
+        // layout is hidden outside Worktrees mode; selected from there it would stay hidden.
+        if (activityModeRef.current !== "worktrees") selectActivityMode("worktrees");
         handleSelectTerminalTab(resolved.tabId);
         if (resolved.leafId) handleContinuityFocusPane(resolved.tabId, resolved.leafId);
         return;
@@ -6899,6 +6965,7 @@ function WorkspaceApp({
         "activity.mode2": () => selectActivityMode("worktrees"),
         "activity.mode3": () => selectActivityMode("browser"),
         "activity.mode4": () => selectActivityMode("remoteDesktop"),
+        "activity.mode5": () => selectActivityMode("mail"),
         "help.showShortcuts": () => setIsShortcutsHelpOpen(true),
       };
     },
@@ -7323,7 +7390,6 @@ function WorkspaceApp({
             sidebarOpen={isSidebarOpen}
             onToggleSidebar={toggleSidebar}
             onOpenResources={() => setIsResourcesOpen(true)}
-            onOpenMail={handleOpenMail}
             mailBadge={mailUnreadCount > 0 ? mailUnreadCount : null}
             onOpenSettings={handleOpenSettings}
             isMac={isMacPlatform}
@@ -7628,6 +7694,25 @@ function WorkspaceApp({
         onSelectHost={setRemoteDesktopHostId}
         onOpenBesideTerminal={handleOpenRemoteDesktopBeside}
       />
+      {/* Mounted once Mail mode is visited and kept alive while hidden so drafts, scroll position,
+          and unread counts survive switches to other Activity Modes. */}
+      {mailModeMounted || activityMode === "mail" ? (
+        <section
+          data-testid="activity-canvas-mail"
+          data-active={activityMode === "mail" ? "true" : "false"}
+          aria-label="Mail"
+          hidden={activityMode !== "mail"}
+          className={cn(
+            "h-full min-w-0 flex-1 overflow-hidden bg-background",
+            activityMode === "mail" ? "flex" : "hidden",
+          )}
+        >
+          <MailPane
+            visible={activityMode === "mail"}
+            trafficLightClearancePx={isMacPlatform ? MAC_TRAFFIC_LIGHT_OVERHANG : 0}
+          />
+        </section>
+      ) : null}
 
       {isCommandPaletteOpen && !activeRemoteHost ? (
         <CommandPalette
@@ -7688,6 +7773,11 @@ function WorkspaceApp({
         </Suspense>
       ) : null}
       <RemoteDesktopConsentDialog />
+      <MailOtpBanner
+        otp={mailShell.activeOtp}
+        onDismiss={mailShell.dismissOtp}
+        onOpenEmail={mailShell.openOtpEmail}
+      />
       {!activeRemoteHost && onboardingSteps && onboardingSteps.length > 0 ? (
         <Suspense fallback={null}>
           <WelcomeWizard

@@ -390,63 +390,49 @@ pub async fn cmd_project_refs(
 
 #[cfg(feature = "desktop")]
 fn project_refs(repo_root: &Path) -> Result<ProjectRefs, IpcError> {
-    Ok(ProjectRefs {
-        branches: local_branches(repo_root)?,
-        tags: local_tags(repo_root)?,
-    })
-}
-
-#[cfg(feature = "desktop")]
-fn local_branches(repo_root: &Path) -> Result<Vec<LocalBranch>, IpcError> {
-    // Full refnames avoid the "heads/<name>" disambiguation %(refname:short) emits
-    // when a tag shares the branch's name.
-    let branch_output = run_git(
-        repo_root,
-        &[
-            "for-each-ref",
-            "--sort=refname",
-            "--format=%(refname)",
-            "refs/heads/",
-        ],
-    )
-    .map_err(IpcError::from)?;
-    let current_output =
-        run_git(repo_root, &["branch", "--show-current"]).map_err(IpcError::from)?;
-    let current = current_output.trim();
-
-    let mut branches = branch_output
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("refs/heads/"))
-        .filter(|name| !name.is_empty())
-        .map(|name| LocalBranch {
-            name: name.to_string(),
-            is_current: !current.is_empty() && name == current,
-        })
-        .collect::<Vec<_>>();
-    branches.sort_by(|left, right| left.name.cmp(&right.name));
-    Ok(branches)
-}
-
-#[cfg(feature = "desktop")]
-fn local_tags(repo_root: &Path) -> Result<Vec<String>, IpcError> {
-    // Full refnames avoid the "tags/<name>" disambiguation %(refname:short) emits
-    // when a branch shares the tag's name.
+    // Full refnames avoid the "heads/<name>" / "tags/<name>" disambiguation
+    // %(refname:short) emits when a branch and tag share a name. Combining
+    // %(HEAD), refs/heads/, and refs/tags/ into one git invocation avoids two
+    // extra subprocess spawns per workspace ref refresh.
     let output = run_git(
         repo_root,
         &[
             "for-each-ref",
             "--sort=refname",
-            "--format=%(refname)",
+            "--format=%(HEAD)%09%(refname)",
+            "refs/heads/",
             "refs/tags/",
         ],
     )
     .map_err(IpcError::from)?;
-    Ok(output
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("refs/tags/"))
-        .filter(|name| !name.is_empty())
-        .map(str::to_string)
-        .collect())
+    Ok(parse_project_refs(&output))
+}
+
+#[cfg(feature = "desktop")]
+fn parse_project_refs(output: &str) -> ProjectRefs {
+    let mut branches = Vec::new();
+    let mut tags = Vec::new();
+    for raw_line in output.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let Some((head_marker, refname)) = line.split_once('\t') else {
+            continue;
+        };
+        let refname = refname.trim();
+        if let Some(name) = refname.strip_prefix("refs/heads/") {
+            if !name.is_empty() {
+                branches.push(LocalBranch {
+                    name: name.to_string(),
+                    is_current: head_marker.trim() == "*",
+                });
+            }
+        } else if let Some(name) = refname.strip_prefix("refs/tags/") {
+            if !name.is_empty() {
+                tags.push(name.to_string());
+            }
+        }
+    }
+    branches.sort_by(|left, right| left.name.cmp(&right.name));
+    ProjectRefs { branches, tags }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -639,6 +625,38 @@ mod project_refs_tests {
 
         assert_eq!(branch_names(&refs), vec!["b1", "main"]);
         assert!(refs.tags.is_empty());
+    }
+
+    #[test]
+    fn project_refs_detached_head_marks_no_branch_as_current() {
+        let repo = repository();
+        run_git(repo.path(), &["checkout", "--detach", "HEAD"]).unwrap();
+
+        let refs = project_refs(repo.path()).unwrap();
+
+        assert_eq!(branch_names(&refs), vec!["b1", "main"]);
+        assert!(refs.branches.iter().all(|branch| !branch.is_current));
+    }
+
+    #[test]
+    fn parse_project_refs_handles_crlf_and_mixed_refs() {
+        let raw = " \trefs/heads/zeta\r\n*\trefs/heads/alpha\r\n \trefs/tags/v1.0\r\n \trefs/tags/alpha\r\n";
+        let refs = parse_project_refs(raw);
+
+        assert_eq!(
+            refs.branches,
+            vec![
+                LocalBranch {
+                    name: "alpha".to_string(),
+                    is_current: true,
+                },
+                LocalBranch {
+                    name: "zeta".to_string(),
+                    is_current: false,
+                },
+            ]
+        );
+        assert_eq!(refs.tags, vec!["v1.0".to_string(), "alpha".to_string()]);
     }
 }
 

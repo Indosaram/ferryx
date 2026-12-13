@@ -10,10 +10,13 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use super::service::{PairedHostService, RedeemGrantRequest, Secret};
+
+const RECONCILE_CONCURRENCY: usize = 4;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -229,44 +232,66 @@ impl PairedHostService {
             .await
             .ok()
             .flatten();
-        for machine in machines {
-            if Some(machine.machine_id.as_str()) == local.as_deref() {
-                continue;
-            }
-            if self.reconcile_state.is_parked(&machine.machine_id).await {
-                continue;
-            }
-            let current = machine.epoch();
-            // A matching epoch only proves the host did not re-enroll. A host that refused this
-            // client's attach key dropped the binding without changing its epoch, so it is
-            // re-paired even though the inventory row still looks current.
-            let key_refused = super::attach::attach_key_refused(&machine.machine_id);
-            if !key_refused && self.account_machine_already_usable(&machine, &paired).await {
-                report.already_usable.push(machine.machine_id);
-                continue;
-            }
-            let Some(claim) = self.reconcile_state.claim(&machine.machine_id).await else {
-                // Another pass is pairing this machine right now.
-                continue;
-            };
-            let result = self.redeem_machine(&credential, &machine).await;
-            drop(claim);
-            match result {
-                Ok(host_id) => {
-                    super::attach::clear_attach_key_refused(&machine.machine_id);
-                    self.seed_account_platform(&machine).await;
-                    report.paired.push(host_id);
+        self.reconcile_machine_batch(&credential, machines, &paired, local.as_deref())
+            .await
+    }
+
+    async fn reconcile_machine_batch(
+        &self,
+        credential: &Credential,
+        machines: Vec<AccountMachine>,
+        paired: &std::collections::BTreeMap<String, String>,
+        local: Option<&str>,
+    ) -> ReconcileReport {
+        let mut report = ReconcileReport::default();
+        let outcomes = stream::iter(machines).map(|machine| {
+            async move {
+                let mut report = ReconcileReport::default();
+                if Some(machine.machine_id.as_str()) == local {
+                    return report;
                 }
-                Err(code) => {
-                    if classify(&code) == Class::Terminal {
-                        self.reconcile_state.park(&machine.machine_id).await;
+                if self.reconcile_state.is_parked(&machine.machine_id).await {
+                    return report;
+                }
+                // A matching epoch only proves the host did not re-enroll. A host that refused this
+                // client's attach key dropped the binding without changing its epoch, so it is
+                // re-paired even though the inventory row still looks current.
+                let key_refused = super::attach::attach_key_refused(&machine.machine_id);
+                if !key_refused && self.account_machine_already_usable(&machine, paired).await {
+                    report.already_usable.push(machine.machine_id);
+                    return report;
+                }
+                let Some(claim) = self.reconcile_state.claim(&machine.machine_id).await else {
+                    // Another pass is pairing this machine right now.
+                    return report;
+                };
+                let result = self.redeem_machine(credential, &machine).await;
+                drop(claim);
+                match result {
+                    Ok(host_id) => {
+                        super::attach::clear_attach_key_refused(&machine.machine_id);
+                        self.seed_account_platform(&machine).await;
+                        report.paired.push(host_id);
                     }
-                    report.skipped.push(ReconcileSkip {
-                        machine_id: machine.machine_id,
-                        code,
-                    });
+                    Err(code) => {
+                        if classify(&code) == Class::Terminal {
+                            self.reconcile_state.park(&machine.machine_id).await;
+                        }
+                        report.skipped.push(ReconcileSkip {
+                            machine_id: machine.machine_id,
+                            code,
+                        });
+                    }
                 }
+                report
             }
+        });
+        let outcomes = outcomes.buffered(RECONCILE_CONCURRENCY);
+        tokio::pin!(outcomes);
+        while let Some(outcome) = outcomes.next().await {
+            report.paired.extend(outcome.paired);
+            report.already_usable.extend(outcome.already_usable);
+            report.skipped.extend(outcome.skipped);
         }
         report
     }
@@ -487,6 +512,54 @@ impl PairedHostService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn machine_batch_preserves_report_order_and_skip_semantics() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = PairedHostService::open(directory.path().to_owned());
+        let credential = Credential {
+            origin: String::new(),
+            token: String::new(),
+        };
+        let machines = machines_of(&serde_json::json!([
+            { "machineId": "local" },
+            { "machineId": "parked" },
+            { "machineId": "usable-a", "enrollmentEpoch": 1 },
+            { "machineId": "missing-a" },
+            { "machineId": "busy" },
+            { "machineId": "missing-b" },
+            { "machineId": "usable-b", "enrollmentEpoch": 2 },
+            { "machineId": "missing-c" }
+        ]));
+        let paired = std::collections::BTreeMap::from([
+            ("usable-a".to_owned(), "1".to_owned()),
+            ("usable-b".to_owned(), "2".to_owned()),
+        ]);
+        service.reconcile_state.park("parked").await;
+        let _busy = service.reconcile_state.claim("busy").await.unwrap();
+
+        let report = service
+            .reconcile_machine_batch(&credential, machines, &paired, Some("local"))
+            .await;
+
+        assert_eq!(
+            report,
+            ReconcileReport {
+                already_usable: vec!["usable-a".into(), "usable-b".into()],
+                skipped: ["missing-a", "missing-b", "missing-c"]
+                    .into_iter()
+                    .map(|machine_id| ReconcileSkip {
+                        machine_id: machine_id.to_owned(),
+                        code: "MACHINE_RECORD_MISSING".into(),
+                    })
+                    .collect(),
+                ..ReconcileReport::default()
+            }
+        );
+        for machine_id in ["missing-a", "missing-b", "missing-c"] {
+            assert!(service.reconcile_state.is_parked(machine_id).await);
+        }
+    }
 
     #[test]
     fn report_wire_shape_matches_the_ui_mirror() {

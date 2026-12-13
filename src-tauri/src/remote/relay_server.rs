@@ -3617,7 +3617,16 @@ pub const E2E_ONLY_ROUTES: &[(&str, &[&str])] = &[
     ("POST", &["web-login", "logout"]),
 ];
 
-/// Plaintext proxy allowlist; routes in [`E2E_ONLY_ROUTES`] must stay excluded.
+/// Mail routes exclusive to authenticated Noise IK transports (never plaintext relay).
+pub const MAIL_E2E_ONLY_ROUTES: &[(&str, &[&str])] = &[
+    ("POST", &["mail", "call"]),
+    ("GET", &["mail", "status"]),
+    ("GET", &["mail", "events"]),
+    ("GET", &["mail", "attachments", "download"]),
+];
+
+/// Plaintext proxy allowlist; routes in [`E2E_ONLY_ROUTES`] and [`MAIL_E2E_ONLY_ROUTES`] must
+/// stay excluded.
 pub(super) fn allowed_http_route(method: &Method, path: &str) -> bool {
     let parts: Vec<_> = path.split('/').collect();
     // Only the session ref of a direct stop or a decision tap may carry %XX escapes: a paired
@@ -6410,6 +6419,16 @@ mod tests {
         }
         assert!(!outcome_unknown_mutation(&Method::POST, "/api/v1/worktrees/status"));
         assert!(!outcome_unknown_mutation(&Method::POST, "/api/v1/github/pr/list"));
+    }
+
+    #[test]
+    fn test_mail_routes_denied_on_plaintext_relay() {
+        assert_eq!(MAIL_E2E_ONLY_ROUTES.len(), 4);
+        for &(method, parts) in MAIL_E2E_ONLY_ROUTES {
+            let method = Method::from_bytes(method.as_bytes()).unwrap();
+            let path = parts.join("/");
+            assert!(!allowed_http_route(&method, &path), "{method} {path}");
+        }
     }
 
     #[test]

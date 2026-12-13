@@ -85,7 +85,7 @@ pub(super) async fn ws_exec_handler(
         query.ticket.as_deref(),
         query.token.as_deref(),
         EXEC_SOCKET_TARGET,
-    )?;
+    ).await?;
     if device.access_scope != DeviceAccessScope::Machine
         || device.permission != DevicePermission::Control
     {

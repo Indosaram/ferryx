@@ -14,6 +14,22 @@ use std::path::PathBuf;
 
 /// Local owner sockets serve `SubscribeGrid` frames from the daemon's shared screen mirror.
 pub const GRID_FRAMES_CAPABILITY: &str = "gridFramesV1";
+/// Batched terminal identities for listing without per-session requests.
+pub const LIST_SESSION_SUMMARIES_CAPABILITY: &str = "listSessionSummariesV1";
+/// Advertised in `HandshakeOk.capabilities` (and `GetCapabilities`) by a daemon whose
+/// handshake already carries its full capability list, so clients skip a follow-up
+/// `GetCapabilities` round trip when a capability is absent.
+pub const HANDSHAKE_FULL_CAPABILITIES_V1: &str = "handshakeFullCapabilitiesV1";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSummaryEntry {
+    pub session_id: String,
+    pub cwd: Option<String>,
+    pub running: bool,
+    pub daemon_epoch: Option<String>,
+    pub incarnation: Option<String>,
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1051,6 +1067,7 @@ mod tunnel_wire_tests {
     fn capability_constant_and_protocol_version_pinned() {
         assert_eq!(SSH_TUNNEL_CAPABILITY, "sshTunnelV1");
         assert_eq!(BINARY_STREAM_CAPABILITY, "binaryStreamV1");
+        assert_eq!(HANDSHAKE_FULL_CAPABILITIES_V1, "handshakeFullCapabilitiesV1");
         // This base already advanced to v6 (QA v7); tunnels must NOT bump it.
         #[cfg(not(feature = "qa-protocol-bump"))]
         assert_eq!(DAEMON_PROTOCOL_VERSION, 6);
@@ -1573,6 +1590,7 @@ pub enum DaemonRequest {
         rows: u16,
     },
     ListSessions,
+    ListSessionSummaries,
     /// Read-only live identity of every session: local PTY child pid and start time,
     /// host-scoped remote pid, reader and connection state. ListSessions is unchanged.
     DescribeLiveSessions,
@@ -1967,6 +1985,13 @@ pub enum DaemonRequest {
     SubscribeMail,
     #[serde(rename_all = "camelCase")]
     SubscribeGrid { session_id: String, cols: u16, rows: u16 },
+    /// Reports whether the local mail store exists on disk and whether it is currently open,
+    /// without creating `mail.db` or prompting the OS keystore. Local owner socket only.
+    MailStatus,
+    /// Passively subscribes to mail events: opens an existing `mail.db` if present, otherwise
+    /// waits silently without creating `mail.db` or prompting the OS keystore until mail opens.
+    /// Local owner socket only. Gated by `mailV1`.
+    SubscribeMailPassive,
     /// One-time import of a decrypted Maho Mail store before this machine's mail store exists.
     /// Local owner socket only, never from inside a Ferryx pane. Gated by `mailV1`.
     /// `plain_copy` must be the CLI's `ferryx-maho-import-*/plain.db` temporary copy; any other
@@ -2628,6 +2653,11 @@ pub enum DaemonResponse {
         sessions: Vec<String>,
     },
     #[serde(rename_all = "camelCase")]
+    ListSessionSummariesOk {
+        epoch: u64,
+        sessions: Vec<SessionSummaryEntry>,
+    },
+    #[serde(rename_all = "camelCase")]
     DescribeLiveSessionsOk {
         epoch: u64,
         sessions: Vec<LiveSessionInfo>,
@@ -2818,6 +2848,8 @@ pub enum DaemonResponse {
     MailOk { value: serde_json::Value },
     SubscribeMailOk,
     SubscribeGridOk,
+    #[serde(rename_all = "camelCase")]
+    MailStatusOk { configured: bool, opened: bool },
     /// Read-only broker readiness of this daemon generation.
     #[serde(rename_all = "camelCase")]
     VaultStatusV1Ok {
@@ -3815,6 +3847,38 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn list_session_summaries_request_and_response_roundtrip() {
+        let request = serde_json::to_string(&DaemonRequest::ListSessionSummaries).unwrap();
+        assert_eq!(request, r#"{"type":"listSessionSummaries"}"#);
+        assert!(matches!(
+            serde_json::from_str::<DaemonRequest>(&request).unwrap(),
+            DaemonRequest::ListSessionSummaries
+        ));
+        let sessions = vec![
+            SessionSummaryEntry {
+                session_id: "local".into(), cwd: Some("/workspace".into()), running: true,
+                daemon_epoch: Some("7".into()), incarnation: Some("inc-1".into()),
+            },
+            SessionSummaryEntry {
+                session_id: "legacy".into(), cwd: None, running: false,
+                daemon_epoch: None, incarnation: None,
+            },
+        ];
+        let response = serde_json::to_string(&DaemonResponse::ListSessionSummariesOk {
+            epoch: 9, sessions: sessions.clone(),
+        }).unwrap();
+        assert!(response.contains("\"daemonEpoch\":\"7\""));
+        assert!(response.contains("\"sessionId\":\"local\""));
+        match serde_json::from_str::<DaemonResponse>(&response).unwrap() {
+            DaemonResponse::ListSessionSummariesOk { epoch, sessions: decoded } => {
+                assert_eq!(epoch, 9);
+                assert_eq!(decoded, sessions);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+    }
 
     #[test]
     fn describe_live_sessions_request_is_additive_and_roundtrips() {

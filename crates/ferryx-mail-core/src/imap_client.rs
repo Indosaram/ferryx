@@ -104,10 +104,24 @@ pub struct ImapAttachmentMeta {
 /// Per-UID (uid, seen, flagged) flags plus the folder's UIDVALIDITY epoch.
 pub type UidFlagsSnapshot = (Vec<(u32, bool, bool)>, u32);
 
+/// Maximum number of UIDs sent in a single bulk IMAP UID-set command.
+const BULK_UID_CHUNK: usize = 500;
+
+fn format_uid_set(uids: &[u32]) -> String {
+    uids.iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 pub struct ImapClient {
     session: Option<Session<ImapTlsStream>>,
     /// Track the currently selected folder to avoid redundant SELECT calls
     selected_folder: Option<String>,
+    /// Per-session cached `(has_uidplus, has_move)` from `CAPABILITY`, cleared on logout/drop.
+    cached_capabilities: Option<(bool, bool)>,
+    /// Set when the underlying stream hits an I/O or EOF drop (`imap::Error::Io` / `ConnectionLost`).
+    connection_broken: bool,
     /// When true, Drop will NOT auto-logout (session was moved to pool).
     pooled: bool,
 }
@@ -230,15 +244,158 @@ pub fn set_test_root_certs_for_fixture(roots: Option<rustls::RootCertStore>) {
     }
 }
 
+/// Structured server-side IMAP `UID SEARCH` criteria (RFC 3501 §6.4.4).
+#[derive(Debug, Clone, Default)]
+pub struct ImapSearchCriteria {
+    pub text: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub subject: Option<String>,
+    pub since: Option<String>,
+    pub before: Option<String>,
+    pub is_unread: Option<bool>,
+    pub is_starred: Option<bool>,
+}
+
+fn escape_imap_quoted(value: &str) -> String {
+    let cleaned: String = value
+        .chars()
+        .filter(|ch| !matches!(ch, '\r' | '\n' | '\0'))
+        .collect();
+    let escaped = cleaned.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+fn format_imap_date(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let date = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
+        .ok()
+        .or_else(|| {
+            chrono::DateTime::parse_from_rfc3339(trimmed)
+                .ok()
+                .map(|dt| dt.date_naive())
+        })?;
+    Some(date.format("%d-%b-%Y").to_string())
+}
+
+/// Build an RFC 3501 SEARCH query string from structured criteria.
+/// Returns `None` when no criteria were provided.
+pub fn build_imap_search_query(criteria: &ImapSearchCriteria) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(from) = criteria.from.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("FROM {}", escape_imap_quoted(from)));
+    }
+    if let Some(to) = criteria.to.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("TO {}", escape_imap_quoted(to)));
+    }
+    if let Some(subject) = criteria.subject.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("SUBJECT {}", escape_imap_quoted(subject)));
+    }
+    if let Some(since) = criteria.since.as_deref().and_then(format_imap_date) {
+        parts.push(format!("SINCE {since}"));
+    }
+    if let Some(before) = criteria.before.as_deref().and_then(format_imap_date) {
+        parts.push(format!("BEFORE {before}"));
+    }
+    match criteria.is_unread {
+        Some(true) => parts.push("UNSEEN".to_string()),
+        Some(false) => parts.push("SEEN".to_string()),
+        None => {}
+    }
+    if criteria.is_starred == Some(true) {
+        parts.push("FLAGGED".to_string());
+    }
+    if let Some(text) = criteria.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("TEXT {}", escape_imap_quoted(text)));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
+fn parse_fetch_envelope(msg: &imap::types::Fetch) -> Option<ImapEnvelope> {
+    let envelope = msg.envelope()?;
+    let attachments = msg
+        .bodystructure()
+        .map(|body| collect_attachments(body, &[]))
+        .unwrap_or_default();
+    Some(ImapEnvelope {
+        uid: msg.uid.unwrap_or(0),
+        message_id: envelope
+            .message_id
+            .as_ref()
+            .map(|m| String::from_utf8_lossy(m).to_string())
+            .unwrap_or_default(),
+        in_reply_to: envelope
+            .in_reply_to
+            .as_ref()
+            .map(|m| String::from_utf8_lossy(m).to_string()),
+        subject: envelope
+            .subject
+            .as_ref()
+            .map(|s| decode_rfc2047_header(s))
+            .unwrap_or_default(),
+        from_address: extract_first_address(&envelope.from),
+        from_name: extract_first_name(&envelope.from),
+        to_addresses: extract_addresses(&envelope.to),
+        cc_addresses: extract_addresses(&envelope.cc),
+        date: envelope
+            .date
+            .as_ref()
+            .map(|d| String::from_utf8_lossy(d).to_string())
+            .unwrap_or_default(),
+        flags: msg.flags().iter().map(|f| format!("{:?}", f)).collect(),
+        size: msg.size.unwrap_or(0),
+        has_attachments: !attachments.is_empty(),
+        attachments,
+    })
+}
+
 impl ImapClient {
+    /// Returns true once the underlying TCP/TLS stream has hit an I/O or EOF drop
+    /// and cannot safely carry further IMAP commands.
+    pub fn is_connection_broken(&self) -> bool {
+        self.connection_broken
+    }
+
+    fn map_imap_err(&mut self, error: imap::Error) -> AppError {
+        if matches!(error, imap::Error::Io(_) | imap::Error::ConnectionLost) {
+            self.connection_broken = true;
+            self.selected_folder = None;
+            self.cached_capabilities = None;
+        }
+        AppError::Network(error.to_string())
+    }
+
+    fn map_imap_err_with_prefix(&mut self, prefix: &str, error: imap::Error) -> AppError {
+        if matches!(error, imap::Error::Io(_) | imap::Error::ConnectionLost) {
+            self.connection_broken = true;
+            self.selected_folder = None;
+            self.cached_capabilities = None;
+        }
+        AppError::Network(format!("{prefix}: {error}"))
+    }
+
+    fn cached_capabilities(&mut self) -> Result<(bool, bool), AppError> {
+        if let Some(caps) = self.cached_capabilities {
+            return Ok(caps);
+        }
+        let res = self.session().capabilities();
+        let capabilities = res.map_err(|e| self.map_imap_err(e))?;
+        let caps = (capabilities.has_str("UIDPLUS"), capabilities.has_str("MOVE"));
+        self.cached_capabilities = Some(caps);
+        Ok(caps)
+    }
+
     /// Select a folder only if it's not already selected.
     /// This avoids redundant IMAP SELECT calls when fetching multiple bodies
     /// from the same folder on the same connection.
     fn select_folder_if_needed(&mut self, folder: &str) -> Result<(), AppError> {
         if self.selected_folder.as_deref() != Some(folder) {
-            self.session()
-                .select(folder)
-                .map_err(|e| AppError::Network(e.to_string()))?;
+            let res = self.session().select(folder);
+            res.map_err(|e| self.map_imap_err(e))?;
             self.selected_folder = Some(folder.to_string());
         }
         Ok(())
@@ -290,6 +447,8 @@ impl ImapClient {
         Ok(Self {
             session: Some(session),
             selected_folder: None,
+            cached_capabilities: None,
+            connection_broken: false,
             pooled: false,
         })
     }
@@ -308,7 +467,13 @@ impl ImapClient {
         let session = imap::Client::new(ImapTlsStream(tls))
             .login(username, password)
             .map_err(|e| AppError::Auth(e.0.to_string()))?;
-        Ok(Self { session: Some(session), selected_folder: None, pooled: false })
+        Ok(Self {
+            session: Some(session),
+            selected_folder: None,
+            cached_capabilities: None,
+            connection_broken: false,
+            pooled: false,
+        })
     }
 
     pub fn connect_oauth2(
@@ -363,6 +528,8 @@ impl ImapClient {
         Ok(Self {
             session: Some(session),
             selected_folder: None,
+            cached_capabilities: None,
+            connection_broken: false,
             pooled: false,
         })
     }
@@ -424,46 +591,101 @@ impl ImapClient {
 
         let mut envelopes = Vec::new();
         for msg in messages.iter() {
-            if let Some(envelope) = msg.envelope() {
-                let attachments = msg
-                    .bodystructure()
-                    .map(|body| collect_attachments(body, &[]))
-                    .unwrap_or_default();
-
-                envelopes.push(ImapEnvelope {
-                    uid: msg.uid.unwrap_or(0),
-                    message_id: envelope
-                        .message_id
-                        .as_ref()
-                        .map(|m| String::from_utf8_lossy(m).to_string())
-                        .unwrap_or_default(),
-                    in_reply_to: envelope
-                        .in_reply_to
-                        .as_ref()
-                        .map(|m| String::from_utf8_lossy(m).to_string()),
-                    subject: envelope
-                        .subject
-                        .as_ref()
-                        .map(|s| decode_rfc2047_header(s))
-                        .unwrap_or_default(),
-                    from_address: extract_first_address(&envelope.from),
-                    from_name: extract_first_name(&envelope.from),
-                    to_addresses: extract_addresses(&envelope.to),
-                    cc_addresses: extract_addresses(&envelope.cc),
-                    date: envelope
-                        .date
-                        .as_ref()
-                        .map(|d| String::from_utf8_lossy(d).to_string())
-                        .unwrap_or_default(),
-                    flags: msg.flags().iter().map(|f| format!("{:?}", f)).collect(),
-                    size: msg.size.unwrap_or(0),
-                    has_attachments: !attachments.is_empty(),
-                    attachments,
-                });
+            if let Some(env) = parse_fetch_envelope(msg) {
+                envelopes.push(env);
             }
         }
 
         envelopes.reverse();
+        Ok(envelopes)
+    }
+
+    /// Read-only server-side `UID SEARCH` via `EXAMINE` (never mutates `\Seen` or mailbox state).
+    /// Returns matching UIDs sorted descending (newest first), capped at `limit`, along with UIDVALIDITY.
+    pub fn uid_search_folder(
+        &mut self,
+        folder: &str,
+        criteria: &ImapSearchCriteria,
+        limit: usize,
+    ) -> Result<(Vec<u32>, u32), AppError> {
+        let Some(query) = build_imap_search_query(criteria) else {
+            return Ok((Vec::new(), 0));
+        };
+        let mailbox = self
+            .session()
+            .examine(folder)
+            .map_err(|e| AppError::Network(format!("Failed to examine folder {folder}: {e}")))?;
+        // EXAMINE opens read-only; force subsequent write paths to re-SELECT.
+        self.selected_folder = None;
+        let uid_validity = mailbox.uid_validity.unwrap_or(0);
+        if mailbox.exists == 0 {
+            return Ok((Vec::new(), uid_validity));
+        }
+
+        let has_non_ascii = !query.is_ascii();
+        let uids = if has_non_ascii {
+            let utf8_query = format!("CHARSET UTF-8 {query}");
+            match self.session().uid_search(&utf8_query) {
+                Ok(found) => found,
+                Err(_) => {
+                    // Fallback for servers that reject CHARSET UTF-8: retry ASCII-only query if possible.
+                    let ascii_query: String = query.chars().filter(char::is_ascii).collect();
+                    let ascii_trimmed = ascii_query.trim();
+                    if ascii_trimmed.is_empty() {
+                        return Ok((Vec::new(), uid_validity));
+                    }
+                    self.session()
+                        .uid_search(ascii_trimmed)
+                        .map_err(|e| AppError::Network(format!("UID SEARCH failed: {e}")))?
+                }
+            }
+        } else {
+            self.session()
+                .uid_search(&query)
+                .map_err(|e| AppError::Network(format!("UID SEARCH failed: {e}")))?
+        };
+
+        let mut sorted: Vec<u32> = uids.into_iter().filter(|&u| u > 0).collect();
+        sorted.sort_unstable_by(|a, b| b.cmp(a));
+        if limit > 0 && sorted.len() > limit {
+            sorted.truncate(limit);
+        }
+        Ok((sorted, uid_validity))
+    }
+
+    /// Fetch envelopes for an explicit list of UIDs in read-only mode (`EXAMINE`),
+    /// chunked into batches of 100 to respect IMAP command length limits.
+    pub fn fetch_envelopes_by_uids(
+        &mut self,
+        folder: &str,
+        uids: &[u32],
+    ) -> Result<Vec<ImapEnvelope>, AppError> {
+        if uids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.session()
+            .examine(folder)
+            .map_err(|e| AppError::Network(format!("Failed to examine folder {folder}: {e}")))?;
+        self.selected_folder = None;
+
+        let mut envelopes = Vec::with_capacity(uids.len());
+        for chunk in uids.chunks(100) {
+            let uid_set = chunk
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let fetches = self
+                .session()
+                .uid_fetch(&uid_set, "(UID FLAGS ENVELOPE RFC822.SIZE BODYSTRUCTURE)")
+                .map_err(|e| AppError::Network(format!("UID FETCH by uids failed: {e}")))?;
+            for msg in fetches.iter() {
+                if let Some(env) = parse_fetch_envelope(msg) {
+                    envelopes.push(env);
+                }
+            }
+        }
+        envelopes.sort_by(|a, b| b.uid.cmp(&a.uid));
         Ok(envelopes)
     }
 
@@ -504,42 +726,8 @@ impl ImapClient {
             if uid <= since_uid {
                 continue;
             }
-            if let Some(envelope) = msg.envelope() {
-                let attachments = msg
-                    .bodystructure()
-                    .map(|body| collect_attachments(body, &[]))
-                    .unwrap_or_default();
-
-                envelopes.push(ImapEnvelope {
-                    uid,
-                    message_id: envelope
-                        .message_id
-                        .as_ref()
-                        .map(|m| String::from_utf8_lossy(m).to_string())
-                        .unwrap_or_default(),
-                    in_reply_to: envelope
-                        .in_reply_to
-                        .as_ref()
-                        .map(|m| String::from_utf8_lossy(m).to_string()),
-                    subject: envelope
-                        .subject
-                        .as_ref()
-                        .map(|s| decode_rfc2047_header(s))
-                        .unwrap_or_default(),
-                    from_address: extract_first_address(&envelope.from),
-                    from_name: extract_first_name(&envelope.from),
-                    to_addresses: extract_addresses(&envelope.to),
-                    cc_addresses: extract_addresses(&envelope.cc),
-                    date: envelope
-                        .date
-                        .as_ref()
-                        .map(|d| String::from_utf8_lossy(d).to_string())
-                        .unwrap_or_default(),
-                    flags: msg.flags().iter().map(|f| format!("{:?}", f)).collect(),
-                    size: msg.size.unwrap_or(0),
-                    has_attachments: !attachments.is_empty(),
-                    attachments,
-                });
+            if let Some(env) = parse_fetch_envelope(msg) {
+                envelopes.push(env);
             }
         }
 
@@ -636,42 +824,8 @@ impl ImapClient {
 
         let mut envelopes = Vec::new();
         for msg in messages.iter() {
-            if let Some(envelope) = msg.envelope() {
-                let attachments = msg
-                    .bodystructure()
-                    .map(|body| collect_attachments(body, &[]))
-                    .unwrap_or_default();
-
-                envelopes.push(ImapEnvelope {
-                    uid: msg.uid.unwrap_or(0),
-                    message_id: envelope
-                        .message_id
-                        .as_ref()
-                        .map(|m| String::from_utf8_lossy(m).to_string())
-                        .unwrap_or_default(),
-                    in_reply_to: envelope
-                        .in_reply_to
-                        .as_ref()
-                        .map(|m| String::from_utf8_lossy(m).to_string()),
-                    subject: envelope
-                        .subject
-                        .as_ref()
-                        .map(|s| decode_rfc2047_header(s))
-                        .unwrap_or_default(),
-                    from_address: extract_first_address(&envelope.from),
-                    from_name: extract_first_name(&envelope.from),
-                    to_addresses: extract_addresses(&envelope.to),
-                    cc_addresses: extract_addresses(&envelope.cc),
-                    date: envelope
-                        .date
-                        .as_ref()
-                        .map(|d| String::from_utf8_lossy(d).to_string())
-                        .unwrap_or_default(),
-                    flags: msg.flags().iter().map(|f| format!("{:?}", f)).collect(),
-                    size: msg.size.unwrap_or(0),
-                    has_attachments: !attachments.is_empty(),
-                    attachments,
-                });
+            if let Some(env) = parse_fetch_envelope(msg) {
+                envelopes.push(env);
             }
         }
 
@@ -684,10 +838,8 @@ impl ImapClient {
 
     #[allow(dead_code)]
     pub fn get_uid_validity(&mut self, folder: &str) -> Result<u32, AppError> {
-        let mailbox = self
-            .session()
-            .select(folder)
-            .map_err(|e| AppError::Network(format!("Failed to select folder: {}", e)))?;
+        let res = self.session().select(folder);
+        let mailbox = res.map_err(|e| self.map_imap_err_with_prefix("Failed to select folder", e))?;
         self.selected_folder = Some(folder.to_string());
         Ok(mailbox.uid_validity.unwrap_or(0))
     }
@@ -762,17 +914,17 @@ impl ImapClient {
         target_folder: &str,
     ) -> Result<(), AppError> {
         self.select_folder_if_needed(folder)?;
-        self.session()
-            .uid_copy(uid.to_string(), target_folder)
-            .map_err(|e| AppError::Network(e.to_string()))?;
+        let res = self.session().uid_copy(uid.to_string(), target_folder);
+        res.map_err(|e| self.map_imap_err(e))?;
         Ok(())
     }
 
     pub fn set_flags(&mut self, folder: &str, uid: u32, flags: &str) -> Result<(), AppError> {
         self.select_folder_if_needed(folder)?;
-        self.session()
-            .uid_store(uid.to_string(), format!("+FLAGS ({})", flags))
-            .map_err(|e| AppError::Network(e.to_string()))?;
+        let res = self
+            .session()
+            .uid_store(uid.to_string(), format!("+FLAGS ({})", flags));
+        res.map_err(|e| self.map_imap_err(e))?;
         Ok(())
     }
 
@@ -790,16 +942,16 @@ impl ImapClient {
         if sanitized.is_empty() {
             return Ok(None);
         }
-        let uids = self
+        let res = self
             .session()
-            .uid_search(format!("HEADER Message-ID \"{}\"", sanitized))
-            .map_err(|e| AppError::Network(e.to_string()))?;
+            .uid_search(format!("HEADER Message-ID \"{}\"", sanitized));
+        let uids = res.map_err(|e| self.map_imap_err(e))?;
         Ok(uids.into_iter().max())
     }
 
     /// Apply a flag change to a whole UID set (RFC 3501 sequence-set, e.g.
-    // "1,2,3") with one UID STORE command so batch flag mutations cost one
-    // roundtrip per chunk instead of one per message.
+    /// "1,2,3") with one UID STORE command so batch flag mutations cost one
+    /// roundtrip per chunk instead of one per message.
     pub fn set_flags_bulk(
         &mut self,
         folder: &str,
@@ -807,28 +959,79 @@ impl ImapClient {
         flags: &str,
     ) -> Result<(), AppError> {
         self.select_folder_if_needed(folder)?;
-        self.session()
-            .uid_store(uid_set, format!("+FLAGS ({})", flags))
-            .map_err(|e| AppError::Network(e.to_string()))?;
+        let res = self
+            .session()
+            .uid_store(uid_set, format!("+FLAGS ({})", flags));
+        res.map_err(|e| self.map_imap_err(e))?;
         Ok(())
     }
 
     pub fn remove_flags(&mut self, folder: &str, uid: u32, flags: &str) -> Result<(), AppError> {
         self.select_folder_if_needed(folder)?;
-        self.session()
-            .uid_store(uid.to_string(), format!("-FLAGS ({})", flags))
-            .map_err(|e| AppError::Network(e.to_string()))?;
+        let res = self
+            .session()
+            .uid_store(uid.to_string(), format!("-FLAGS ({})", flags));
+        res.map_err(|e| self.map_imap_err(e))?;
+        Ok(())
+    }
+
+    /// Remove a flag from a slice of UIDs using chunked `UID STORE <uid_set> -FLAGS.SILENT (<flag>)`.
+    pub fn remove_flags_bulk(
+        &mut self,
+        folder: &str,
+        uids: &[u32],
+        flags: &str,
+    ) -> Result<(), AppError> {
+        if uids.is_empty() {
+            return Ok(());
+        }
+        self.select_folder_if_needed(folder)?;
+        let query = format!("-FLAGS.SILENT ({})", flags);
+        for chunk in uids.chunks(BULK_UID_CHUNK) {
+            let uid_set = format_uid_set(chunk);
+            let res = self.session().uid_store(&uid_set, &query);
+            res.map_err(|e| self.map_imap_err(e))?;
+        }
         Ok(())
     }
 
     pub fn delete_email(&mut self, folder: &str, uid: u32) -> Result<(), AppError> {
         self.select_folder_if_needed(folder)?;
-        let capabilities = self.session().capabilities().map_err(|e| AppError::Network(e.to_string()))?;
-        if !capabilities.has_str("UIDPLUS") {
-            return Err(AppError::Validation("Server does not support UID-scoped expunge".into()));
+        let (has_uidplus, _) = self.cached_capabilities()?;
+        if !has_uidplus {
+            return Err(AppError::Validation(
+                "Server does not support UID-scoped expunge".into(),
+            ));
         }
         self.set_flags(folder, uid, "\\Deleted")?;
-        self.session().uid_expunge(uid.to_string()).map_err(|e| AppError::Network(e.to_string()))?;
+        let res = self.session().uid_expunge(uid.to_string());
+        res.map_err(|e| self.map_imap_err(e))?;
+        Ok(())
+    }
+
+    /// Permanently delete a slice of UIDs using chunked `UID STORE <uid_set> +FLAGS.SILENT (\Deleted)`
+    /// followed by `UID EXPUNGE <uid_set>`. Fails closed when the server does not advertise `UIDPLUS`
+    /// so unrelated `\Deleted` messages are never expunged.
+    pub fn delete_emails_bulk(&mut self, folder: &str, uids: &[u32]) -> Result<(), AppError> {
+        if uids.is_empty() {
+            return Ok(());
+        }
+        self.select_folder_if_needed(folder)?;
+        let (has_uidplus, _) = self.cached_capabilities()?;
+        if !has_uidplus {
+            return Err(AppError::Validation(
+                "Server does not support UID-scoped expunge".into(),
+            ));
+        }
+        for chunk in uids.chunks(BULK_UID_CHUNK) {
+            let uid_set = format_uid_set(chunk);
+            let store_res = self
+                .session()
+                .uid_store(&uid_set, "+FLAGS.SILENT (\\Deleted)");
+            store_res.map_err(|e| self.map_imap_err(e))?;
+            let expunge_res = self.session().uid_expunge(&uid_set);
+            expunge_res.map_err(|e| self.map_imap_err(e))?;
+        }
         Ok(())
     }
 
@@ -845,16 +1048,40 @@ impl ImapClient {
         target_folder: &str,
     ) -> Result<(), AppError> {
         self.select_folder_if_needed(folder)?;
-        let capabilities = self.session().capabilities()
-            .map_err(|e| AppError::Network(e.to_string()))?;
-        if !capabilities.has_str("MOVE") {
+        let (_, has_move) = self.cached_capabilities()?;
+        if !has_move {
             return Err(AppError::Validation(
                 "Server does not support safe message moves".to_string(),
             ));
         }
-        self.session()
-            .uid_mv(uid.to_string(), target_folder)
-            .map_err(|e| AppError::Network(e.to_string()))?;
+        let res = self.session().uid_mv(uid.to_string(), target_folder);
+        res.map_err(|e| self.map_imap_err(e))?;
+        Ok(())
+    }
+
+    /// Atomically move a slice of UIDs into `target_folder` using chunked `UID MOVE`.
+    /// Fails closed when the server does not advertise `MOVE`.
+    pub fn move_emails_bulk(
+        &mut self,
+        folder: &str,
+        uids: &[u32],
+        target_folder: &str,
+    ) -> Result<(), AppError> {
+        if uids.is_empty() {
+            return Ok(());
+        }
+        self.select_folder_if_needed(folder)?;
+        let (_, has_move) = self.cached_capabilities()?;
+        if !has_move {
+            return Err(AppError::Validation(
+                "Server does not support safe message moves".to_string(),
+            ));
+        }
+        for chunk in uids.chunks(BULK_UID_CHUNK) {
+            let uid_set = format_uid_set(chunk);
+            let res = self.session().uid_mv(&uid_set, target_folder);
+            res.map_err(|e| self.map_imap_err(e))?;
+        }
         Ok(())
     }
 
@@ -957,7 +1184,12 @@ impl ImapClient {
     }
 
     pub fn logout(&mut self) -> Result<(), AppError> {
+        self.selected_folder = None;
+        self.cached_capabilities = None;
         if let Some(mut session) = self.session.take() {
+            if self.connection_broken {
+                return Ok(());
+            }
             session
                 .logout()
                 .map_err(|e| AppError::Network(e.to_string()))?;
@@ -966,9 +1198,8 @@ impl ImapClient {
     }
 
     pub fn noop(&mut self) -> Result<(), AppError> {
-        self.session()
-            .noop()
-            .map_err(|e| AppError::Network(e.to_string()))?;
+        let res = self.session().noop();
+        res.map_err(|e| self.map_imap_err(e))?;
         Ok(())
     }
 
@@ -984,6 +1215,8 @@ impl ImapClient {
     /// Used by the IDLE worker which needs direct session access for `wait_while`.
     pub fn take_session(mut self) -> Option<Session<ImapTlsStream>> {
         self.pooled = true; // prevent Drop from logging out
+        self.selected_folder = None;
+        self.cached_capabilities = None;
         self.session.take()
     }
 
@@ -1012,7 +1245,8 @@ impl ImapClient {
 
 impl Drop for ImapClient {
     fn drop(&mut self) {
-        if self.pooled {
+        if self.pooled || self.connection_broken {
+            self.session = None;
             return;
         }
         if let Some(mut session) = self.session.take() {
@@ -1459,5 +1693,208 @@ mod tests {
     fn test_decode_rfc2047_unescape_then_rfc2047_decode() {
         let input = br#"=?UTF-8?Q?Re:?= \"Quoted\""#;
         assert_eq!(decode_rfc2047_header(input), r#"Re: "Quoted""#);
+    }
+
+    fn loopback_tls_client(
+        mut handler: impl FnMut(&str, &str) -> Option<String> + Send + 'static,
+    ) -> (
+        ImapClient,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::{Shutdown, TcpListener, TcpStream};
+        use std::sync::{Arc, Mutex};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let cert = rustls::pki_types::CertificateDer::from(
+            include_bytes!("imap_review_fixtures/localhost.der").to_vec(),
+        );
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(
+            include_bytes!("imap_review_fixtures/localhost-key.der").to_vec(),
+        );
+        let server_config = Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.clone()], key.into())
+                .expect("valid TLS server config"),
+        );
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert).expect("add localhost cert");
+        let client_config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&commands);
+
+        let server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().expect("accept client");
+            let _ = socket.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = socket.set_write_timeout(Some(Duration::from_secs(5)));
+            let conn = rustls::ServerConnection::new(server_config).unwrap();
+            let mut wire = BufReader::new(rustls::StreamOwned::new(conn, socket));
+            let _ = wire.get_mut().write_all(b"* OK IMAP4rev1 server ready\r\n");
+            let _ = wire.get_mut().flush();
+
+            for _ in 0..128 {
+                let mut line = String::new();
+                if wire.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let trimmed = line.trim_end();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let (tag, command) = trimmed.split_once(' ').unwrap_or((trimmed, ""));
+                recorded.lock().unwrap().push(command.to_string());
+                match handler(tag, command) {
+                    Some(reply) => {
+                        if wire.get_mut().write_all(reply.as_bytes()).is_err() {
+                            break;
+                        }
+                        let _ = wire.get_mut().flush();
+                        if command.eq_ignore_ascii_case("LOGOUT") {
+                            break;
+                        }
+                    }
+                    None => {
+                        let _ = wire.get_ref().sock.shutdown(Shutdown::Both);
+                        break;
+                    }
+                }
+            }
+        });
+
+        let tcp = TcpStream::connect(addr).expect("connect loopback");
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+        let client = ImapClient::login_tls(tcp, "localhost", "user", "pass", client_config)
+            .expect("TLS login");
+        (client, commands, server)
+    }
+
+    #[test]
+    fn capability_cached_and_bulk_commands_use_single_uid_set() {
+        let (mut client, commands, server) = loopback_tls_client(|tag, command| {
+            let upper = command.to_uppercase();
+            if upper.starts_with("SELECT ") {
+                Some(format!(
+                    "* 10 EXISTS\r\n* OK [UIDVALIDITY 1234] epoch\r\n{tag} OK [READ-WRITE] complete\r\n"
+                ))
+            } else if upper == "CAPABILITY" {
+                Some(format!(
+                    "* CAPABILITY IMAP4rev1 MOVE UIDPLUS\r\n{tag} OK complete\r\n"
+                ))
+            } else if upper == "LOGOUT" {
+                Some(format!("* BYE done\r\n{tag} OK complete\r\n"))
+            } else {
+                Some(format!("{tag} OK complete\r\n"))
+            }
+        });
+
+        client
+            .remove_flags_bulk("INBOX", &[1, 2, 3], "\\Seen")
+            .unwrap();
+        client
+            .remove_flags_bulk("INBOX", &[4, 5], "\\Flagged")
+            .unwrap();
+        client.move_emails_bulk("INBOX", &[1, 2], "Archive").unwrap();
+        client.delete_emails_bulk("INBOX", &[3, 4]).unwrap();
+        client.move_email("INBOX", 6, "Archive").unwrap();
+        client.delete_email("INBOX", 7).unwrap();
+        assert!(!client.is_connection_broken());
+        client.logout().unwrap();
+        server.join().unwrap();
+
+        let cmds = commands.lock().unwrap();
+        let cap_count = cmds
+            .iter()
+            .filter(|c| c.eq_ignore_ascii_case("CAPABILITY"))
+            .count();
+        assert_eq!(
+            cap_count, 1,
+            "CAPABILITY must be queried at most once per session: {cmds:?}"
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| c == "UID STORE 1,2,3 -FLAGS.SILENT (\\Seen)"),
+            "{cmds:?}"
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| c == "UID STORE 4,5 -FLAGS.SILENT (\\Flagged)"),
+            "{cmds:?}"
+        );
+        assert!(
+            cmds.iter().any(|c| c.starts_with("UID MOVE 1,2 ")),
+            "{cmds:?}"
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| c == "UID STORE 3,4 +FLAGS.SILENT (\\Deleted)"),
+            "{cmds:?}"
+        );
+        assert!(cmds.iter().any(|c| c == "UID EXPUNGE 3,4"), "{cmds:?}");
+    }
+
+    #[test]
+    fn connection_broken_distinguishes_eof_from_no_refusal() {
+        let (mut client, _commands, server) = loopback_tls_client(|tag, command| {
+            let upper = command.to_uppercase();
+            if upper.starts_with("SELECT ") {
+                Some(format!(
+                    "* 10 EXISTS\r\n* OK [UIDVALIDITY 1234] epoch\r\n{tag} OK [READ-WRITE] complete\r\n"
+                ))
+            } else if upper.starts_with("UID STORE 1 ") {
+                Some(format!("{tag} NO store refused\r\n"))
+            } else if upper.starts_with("UID STORE 2 ") {
+                // Drop TCP connection without replying to simulate a transport drop.
+                None
+            } else {
+                Some(format!("{tag} OK complete\r\n"))
+            }
+        });
+
+        let refusal = client.set_flags("INBOX", 1, "\\Seen");
+        assert!(refusal.is_err());
+        assert!(
+            !client.is_connection_broken(),
+            "IMAP NO refusal must not mark connection broken"
+        );
+
+        let drop_err = client.set_flags("INBOX", 2, "\\Seen");
+        assert!(drop_err.is_err());
+        assert!(
+            client.is_connection_broken(),
+            "TCP EOF/drop must mark connection broken"
+        );
+
+        // Logout on a broken connection must settle immediately without blocking.
+        client.logout().unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn test_build_imap_search_query_formats_and_escapes_criteria() {
+        assert_eq!(build_imap_search_query(&ImapSearchCriteria::default()), None);
+
+        let criteria = ImapSearchCriteria {
+            text: Some("quarterly \"report\"".to_string()),
+            from: Some("alice@example.com".to_string()),
+            to: Some("team@example.com".to_string()),
+            subject: Some("Q4\\Summary\r\n".to_string()),
+            since: Some("2026-01-15".to_string()),
+            before: Some("2026-12-31T23:59:59Z".to_string()),
+            is_unread: Some(true),
+            is_starred: Some(true),
+        };
+        let q = build_imap_search_query(&criteria).unwrap();
+        assert_eq!(
+            q,
+            "FROM \"alice@example.com\" TO \"team@example.com\" SUBJECT \"Q4\\\\Summary\" SINCE 15-Jan-2026 BEFORE 31-Dec-2026 UNSEEN FLAGGED TEXT \"quarterly \\\"report\\\"\""
+        );
     }
 }

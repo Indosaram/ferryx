@@ -155,26 +155,46 @@ fn refuse_if_human_typing_at(
     Ok(())
 }
 
+type AsyncAuthorizer = Arc<dyn reference_input::ReferenceAuthorizer>;
+
+tokio::task_local! {
+    /// Carries an async authorizer through `delivery::deliver` (which forwards a sync
+    /// callback slot into `send_text`) without blocking Tokio workers.
+    static DELIVER_ASYNC_AUTHORIZE: AsyncAuthorizer;
+}
+
+fn wrap_sync_authorize(
+    authorize: Option<Arc<dyn Fn() -> Result<(), ScopeError> + Send + Sync>>,
+) -> Option<AsyncAuthorizer> {
+    authorize.map(|check| {
+        Arc::new(move || -> Result<(), ScopeError> { check() }) as AsyncAuthorizer
+    })
+}
+
 fn mutation_authorize(
     session_id: String,
-    extra: Option<Arc<dyn Fn() -> Result<(), ScopeError> + Send + Sync>>,
-) -> Box<dyn Fn() -> Result<(), ScopeError> + Send + Sync> {
-    Box::new(move || {
-        if let Some(extra) = &extra {
-            extra()?;
-        } else {
-            // The owner socket has no device token. The uid check on connect is the authorization.
-            owner_authorized()()?;
+    extra: Option<AsyncAuthorizer>,
+) -> AsyncAuthorizer {
+    Arc::new(reference_input::AsyncReferenceAuthorizer(move || {
+        let session_id = session_id.clone();
+        let extra = extra.clone();
+        async move {
+            if let Some(extra) = extra {
+                extra.authorize().await?;
+            } else {
+                // The owner socket has no device token. The uid check on connect is the authorization.
+                owner_authorized().authorize().await?;
+            }
+            refuse_if_human_typing(&session_id)
         }
-        refuse_if_human_typing(&session_id)
-    })
+    }))
 }
 
 /// How many sessions a list reconstructs at once.
 const LIST_CONCURRENCY: usize = 8;
 
-fn owner_authorized() -> Box<dyn Fn() -> Result<(), ScopeError> + Send + Sync> {
-    Box::new(|| Ok(()))
+fn owner_authorized() -> AsyncAuthorizer {
+    Arc::new(|| -> Result<(), ScopeError> { Ok(()) })
 }
 
 fn control_target(state: &RemoteGatewayState, session_id: &str) -> reference_types::ReferenceTargetRef {
@@ -912,6 +932,15 @@ pub(crate) async fn handle_as(
     actor: &str,
     authorize: Option<Arc<dyn Fn() -> Result<(), ScopeError> + Send + Sync>>,
 ) -> Result<serde_json::Value, ScopeError> {
+    handle_as_async(state, op, actor, wrap_sync_authorize(authorize)).await
+}
+
+async fn handle_as_async(
+    state: &Arc<RemoteGatewayState>,
+    op: AgentControlOp,
+    actor: &str,
+    authorize: Option<AsyncAuthorizer>,
+) -> Result<serde_json::Value, ScopeError> {
     // An answer the owner types (a card tap, the phone, Slack, the terminal helper) joins the
     // answer history once it went through; the supervisor's own answers never do.
     if let Some(handled) = recovery_card_answer(&op).await {
@@ -991,7 +1020,7 @@ async fn dispatch(
     state: &Arc<RemoteGatewayState>,
     op: AgentControlOp,
     actor: &str,
-    authorize: Option<Arc<dyn Fn() -> Result<(), ScopeError> + Send + Sync>>,
+    authorize: Option<AsyncAuthorizer>,
 ) -> Result<serde_json::Value, ScopeError> {
     // A scheduled send types later, from the queue: the row keeps the device that queued it, so
     // its drain re-checks that device and the switch instead of trusting this moment's check.
@@ -1005,7 +1034,7 @@ async fn dispatch(
 async fn dispatch_with_runtime(
     state: &Arc<RemoteGatewayState>,
     op: AgentControlOp,
-    authorize: Option<Arc<dyn Fn() -> Result<(), ScopeError> + Send + Sync>>,
+    authorize: Option<AsyncAuthorizer>,
     runtime: &'static ReferenceChatRuntime,
 ) -> Result<serde_json::Value, ScopeError> {
     match op {
@@ -1048,7 +1077,7 @@ async fn dispatch_with_runtime(
             Ok(serde_json::json!({ "session": entry }))
         }
         AgentControlOp::Send { session_id, text, request_id } => {
-            send_text(state, session_id, text, request_id, authorize, None).await
+            send_text_async(state, session_id, text, request_id, authorize, None).await
         }
         AgentControlOp::Answer { session_id, prompt_id, screen_revision, answer, request_id } => {
             live(state, &session_id).await?;
@@ -1086,10 +1115,24 @@ async fn dispatch_with_runtime(
                 ));
             }
             let deadline = crate::agent_control::delivery::observe_deadline(observe_ms);
-            let report = crate::agent_control::delivery::deliver(
-                state, &session_id, text, request_id, deadline, authorize,
-            )
-            .await?;
+            let report = match authorize {
+                Some(authorize) => {
+                    DELIVER_ASYNC_AUTHORIZE
+                        .scope(
+                            authorize,
+                            crate::agent_control::delivery::deliver(
+                                state, &session_id, text, request_id, deadline, None,
+                            ),
+                        )
+                        .await?
+                }
+                None => {
+                    crate::agent_control::delivery::deliver(
+                        state, &session_id, text, request_id, deadline, None,
+                    )
+                    .await?
+                }
+            };
             Ok(serde_json::json!({ "delivery": report }))
         }
         AgentControlOp::Wait {
@@ -1190,7 +1233,7 @@ async fn stop_pane(
     state: &Arc<RemoteGatewayState>,
     session_id: String,
     request_id: Option<String>,
-    authorize: Option<Arc<dyn Fn() -> Result<(), ScopeError> + Send + Sync>>,
+    authorize: Option<AsyncAuthorizer>,
 ) -> Result<serde_json::Value, ScopeError> {
     live(state, &session_id).await?;
     refuse_if_human_typing(&session_id)?;
@@ -1205,7 +1248,7 @@ async fn stop_pane(
         target: &target,
         request_id: &request_id,
         payload: &payload,
-        authorize: &*authorize,
+        authorize: authorize.as_ref(),
         alive: &alive,
     };
     let writer = reference_input::ReferenceSessionWriter::new(
@@ -1246,7 +1289,7 @@ fn spawn_admission() -> &'static tokio::sync::Mutex<()> {
 async fn spawn_agent(
     state: &Arc<RemoteGatewayState>,
     request: SpawnRequest,
-    authorize: Option<Arc<dyn Fn() -> Result<(), ScopeError> + Send + Sync>>,
+    authorize: Option<AsyncAuthorizer>,
 ) -> Result<serde_json::Value, ScopeError> {
     let SpawnRequest { agent, cwd, workspace_id, parent_session_id, name, prompt, command, args, request_id } = request;
     if request_id.trim().is_empty() {
@@ -1278,7 +1321,7 @@ async fn spawn_agent(
     };
     let sessions = Arc::clone(&services.sessions);
     if let Some(authorize) = &authorize {
-        authorize()?;
+        authorize.authorize().await?;
     }
     let admission = spawn_admission().lock().await;
     // A retry of a spawn that already created its pane answers with that pane, not a new one.
@@ -1426,7 +1469,7 @@ async fn deliver_spawn_prompt(
     session_id: &str,
     prompt: String,
     request_id: String,
-    authorize: Option<Arc<dyn Fn() -> Result<(), ScopeError> + Send + Sync>>,
+    authorize: Option<AsyncAuthorizer>,
 ) {
     let idle = events::wait_for(&state.agent_events, session_id, "idle", 0, None, SPAWN_PROMPT_IDLE_WAIT).await;
     if idle.is_none() {
@@ -1442,8 +1485,24 @@ async fn deliver_spawn_prompt(
         observe_ms: 0,
     };
     let deadline = crate::agent_control::delivery::observe_deadline(0);
-    let result =
-        crate::agent_control::delivery::deliver(state, session_id, prompt, request_id, deadline, authorize).await;
+    let result = match authorize {
+        Some(authorize) => {
+            DELIVER_ASYNC_AUTHORIZE
+                .scope(
+                    authorize,
+                    crate::agent_control::delivery::deliver(
+                        state, session_id, prompt, request_id, deadline, None,
+                    ),
+                )
+                .await
+        }
+        None => {
+            crate::agent_control::delivery::deliver(
+                state, session_id, prompt, request_id, deadline, None,
+            )
+            .await
+        }
+    };
     let outcome = match &result {
         Ok(_) => "OK".to_string(),
         Err(error) => control_wire_code(error).to_string(),
@@ -2222,6 +2281,21 @@ pub(crate) async fn send_text(
     authorize: Option<Arc<dyn Fn() -> Result<(), ScopeError> + Send + Sync>>,
     ready: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 ) -> Result<serde_json::Value, ScopeError> {
+    let authorize = match wrap_sync_authorize(authorize) {
+        Some(authorize) => Some(authorize),
+        None => DELIVER_ASYNC_AUTHORIZE.try_with(Arc::clone).ok(),
+    };
+    send_text_async(state, session_id, text, request_id, authorize, ready).await
+}
+
+async fn send_text_async(
+    state: &Arc<RemoteGatewayState>,
+    session_id: String,
+    text: String,
+    request_id: Option<String>,
+    authorize: Option<AsyncAuthorizer>,
+    ready: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+) -> Result<serde_json::Value, ScopeError> {
     if text.trim().is_empty() || text.contains('\0') {
         return Err(reference_chat_scope(ScopeErrorCode::InvalidRequest, "text must not be empty or contain NUL"));
     }
@@ -2260,7 +2334,7 @@ pub(crate) async fn send_text(
             blocked_prompt: None,
             arrived_at_ms: clock.now_ms(),
             last_typed_at_ms: None,
-            authorize: &*authorize,
+            authorize: authorize.as_ref(),
         };
         let probe = || async {
             let seen = reference_chat_blocked_prompt(&state, &target, agent.as_deref()).await;
@@ -2565,7 +2639,102 @@ struct DurableAnswer {
     answer: reference_types::ReferencePromptAnswer,
     request_id: String,
     agent: Option<String>,
-    authorize: Box<dyn Fn() -> Result<(), ScopeError> + Send + Sync>,
+    authorize: AsyncAuthorizer,
+}
+
+/// Bridges an [`AsyncAuthorizer`] into `reference_prompts::ReferenceAnswerRequest`'s sync
+/// callback by refreshing asynchronously at every async seam (entering the per-target step,
+/// after every screen read, and after every clock sleep) without blocking Tokio workers.
+struct AsyncAnswerAuthState {
+    authorize: AsyncAuthorizer,
+    last_error: parking_lot::Mutex<Option<ScopeError>>,
+}
+
+impl AsyncAnswerAuthState {
+    fn new(authorize: AsyncAuthorizer) -> Arc<Self> {
+        Arc::new(Self {
+            authorize,
+            last_error: parking_lot::Mutex::new(None),
+        })
+    }
+
+    async fn refresh(&self) {
+        if self.last_error.lock().is_some() {
+            return;
+        }
+        if let Err(error) = self.authorize.authorize().await {
+            *self.last_error.lock() = Some(error);
+        }
+    }
+
+    fn check(&self) -> Result<(), ScopeError> {
+        match self.last_error.lock().clone() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+struct AuthorizingPaneStep<'a> {
+    queue: &'a reference_input::ReferenceInputQueue,
+    auth: Arc<AsyncAnswerAuthState>,
+}
+
+impl reference_prompts::ReferencePaneStep for AuthorizingPaneStep<'_> {
+    fn run<'a>(
+        &'a self,
+        target: &'a reference_types::ReferenceTargetRef,
+        op: Box<dyn FnOnce() -> reference_prompts::ReferenceAnswerFuture<'a> + Send + 'a>,
+    ) -> reference_prompts::ReferenceAnswerFuture<'a> {
+        Box::pin(async move {
+            self.queue
+                .run_under_step(target, async move {
+                    self.auth.refresh().await;
+                    op().await
+                })
+                .await
+        })
+    }
+}
+
+struct AuthorizingScreenReader {
+    inner: ReferenceGatewayScreenReader,
+    auth: Arc<AsyncAnswerAuthState>,
+}
+
+impl reference_prompts::ReferenceAnswerScreenReader for AuthorizingScreenReader {
+    fn read_screen<'a>(
+        &'a self,
+        target: &'a reference_types::ReferenceTargetRef,
+    ) -> BoxFuture<'a, Result<reference_types::ReferenceScreenSnapshot, String>> {
+        Box::pin(async move {
+            let snapshot =
+                reference_prompts::ReferenceAnswerScreenReader::read_screen(&self.inner, target)
+                    .await?;
+            self.auth.refresh().await;
+            Ok(snapshot)
+        })
+    }
+}
+
+struct AuthorizingClock {
+    inner: reference_input::SystemReferenceClock,
+    auth: Arc<AsyncAnswerAuthState>,
+}
+
+impl reference_input::ReferenceInputClock for AuthorizingClock {
+    fn now_ms(&self) -> u64 {
+        self.inner.now_ms()
+    }
+
+    fn sleep_ms(&self, ms: u64) -> BoxFuture<'static, ()> {
+        let inner = self.inner;
+        let auth = Arc::clone(&self.auth);
+        Box::pin(async move {
+            inner.sleep_ms(ms).await;
+            auth.refresh().await;
+        })
+    }
 }
 
 fn no_prompt_reader_scope() -> ScopeError {
@@ -2642,7 +2811,7 @@ async fn deliver_durable_answer(
 ) -> Result<reference_input::ReferenceInputOutcome, ScopeError> {
     let DurableAnswer { target, prompt_id, screen_revision, answer, request_id, agent, authorize } =
         delivery;
-    (authorize)()?;
+    authorize.authorize().await?;
     let session_id = target.target.backend_session_id.clone();
     let answer_json = serde_json::to_value(&answer).unwrap_or(serde_json::Value::Null);
     {
@@ -2711,26 +2880,40 @@ async fn deliver_durable_answer(
             answer,
         };
         let alive = || true;
+        let auth_state = AsyncAnswerAuthState::new(authorize);
+        let sync_authorize = {
+            let auth_state = Arc::clone(&auth_state);
+            move || auth_state.check()
+        };
         let request = reference_prompts::ReferenceAnswerRequest {
             target: &target,
             request_id: &request_id,
             payload: &payload,
             session: prompt_session.borrow(),
             agent: agent.as_str(),
-            authorize: &*authorize,
+            authorize: &sync_authorize,
             alive: &alive,
         };
-        let step = reference_prompts::ReferenceQueueStep::new(&runtime.input);
-        let screen = ReferenceGatewayScreenReader {
-            backend: Arc::clone(&state_owned.session_backend),
-            screens: Arc::clone(&state_owned.reference_screens),
+        let step = AuthorizingPaneStep {
+            queue: &runtime.input,
+            auth: Arc::clone(&auth_state),
+        };
+        let screen = AuthorizingScreenReader {
+            inner: ReferenceGatewayScreenReader {
+                backend: Arc::clone(&state_owned.session_backend),
+                screens: Arc::clone(&state_owned.reference_screens),
+            },
+            auth: Arc::clone(&auth_state),
         };
         let writer = reference_input::ReferenceSessionWriter::new(
             state_owned.session_backend.as_ref(),
             &state_owned.agent_events,
             &request_id,
         );
-        let clock = reference_input::SystemReferenceClock;
+        let clock = AuthorizingClock {
+            inner: reference_input::SystemReferenceClock,
+            auth: Arc::clone(&auth_state),
+        };
         let outcome = runtime.answers.answer(&request, &step, &screen, &writer, &clock).await;
         let card = payload.prompt_id;
         let session = target.target.backend_session_id.clone();
@@ -2982,7 +3165,7 @@ pub(super) async fn answer_reference_card(
     registry_id: Option<String>,
     request_id: String,
     payload: reference_types::ReferencePromptAnswerPayload,
-    authorize: Box<dyn Fn() -> Result<(), ScopeError> + Send + Sync>,
+    authorize: AsyncAuthorizer,
 ) -> Result<reference_input::ReferenceInputOutcome, ScopeError> {
     // A pane that is gone is refused before anything is read or claimed, as the observation this
     // route used to make refused it: the reader below is the caller's, so nothing else would ask.
@@ -3224,7 +3407,7 @@ async fn control_fenced(
     state: &Arc<RemoteGatewayState>,
     op: AgentControlOp,
     actor: &str,
-    authorize: Arc<dyn Fn() -> Result<(), ScopeError> + Send + Sync>,
+    authorize: AsyncAuthorizer,
     fence: Option<u64>,
     account: Option<String>,
 ) -> Response {
@@ -3235,7 +3418,7 @@ async fn control_fenced(
     if let Err(refusal) = admit_fence(state, &op, actor, fence.as_ref()).await {
         return fence_refusal(&refusal);
     }
-    control_finish(handle_as(state, op, actor, Some(authorize)).await)
+    control_finish(handle_as_async(state, op, actor, Some(authorize)).await)
 }
 
 #[derive(serde::Deserialize)]
@@ -3253,7 +3436,7 @@ pub(crate) async fn http_supervisor_fence(
     headers: HeaderMap,
     body: Result<Json<FenceBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let device = match http_machine_peer(&state, &headers, true) {
+    let device = match http_machine_peer_async(&state, &headers, true).await {
         Ok(device) => device,
         Err(response) => return *response,
     };
@@ -3299,12 +3482,32 @@ pub(crate) fn http_device(
     let device = state.auth_manager.validate_token(&token).map_err(|_| {
         reference_chat_error(ScopeErrorCode::Unauthorized, "invalid or revoked token")
     })?;
+    authorize_http_device(state, device, mutation).map_err(|error| reference_chat_refusal(&error))
+}
+
+pub(crate) async fn http_device_async(
+    state: &RemoteGatewayState,
+    headers: &HeaderMap,
+    mutation: bool,
+) -> Result<DeviceInfo, Response> {
+    let token = extract_token(headers)
+        .ok_or_else(|| reference_chat_error(ScopeErrorCode::Unauthorized, "missing auth token"))?;
+    let device = state.auth_manager.validate_token_async(&token).await.map_err(|_| {
+        reference_chat_error(ScopeErrorCode::Unauthorized, "invalid or revoked token")
+    })?;
+    authorize_http_device(state, device, mutation).map_err(|error| reference_chat_refusal(&error))
+}
+
+fn authorize_http_device(
+    state: &RemoteGatewayState,
+    device: DeviceInfo,
+    mutation: bool,
+) -> Result<DeviceInfo, ScopeError> {
     authorize_agent_control(
         &device,
         mutation,
         state.agent_control_policy.permits(&device.id),
-    )
-    .map_err(|error| reference_chat_refusal(&error))?;
+    )?;
     Ok(device)
 }
 
@@ -3326,6 +3529,28 @@ pub(crate) fn http_machine_peer(
     let device = state.auth_manager.validate_token(&token).map_err(|_| {
         Box::new(reference_chat_error(ScopeErrorCode::Unauthorized, "invalid or revoked token"))
     })?;
+    authorize_http_machine_peer(state, device, mutation)
+}
+
+pub(crate) async fn http_machine_peer_async(
+    state: &RemoteGatewayState,
+    headers: &HeaderMap,
+    mutation: bool,
+) -> Result<DeviceInfo, Box<Response>> {
+    let token = extract_token(headers).ok_or_else(|| {
+        Box::new(reference_chat_error(ScopeErrorCode::Unauthorized, "missing auth token"))
+    })?;
+    let device = state.auth_manager.validate_token_async(&token).await.map_err(|_| {
+        Box::new(reference_chat_error(ScopeErrorCode::Unauthorized, "invalid or revoked token"))
+    })?;
+    authorize_http_machine_peer(state, device, mutation)
+}
+
+fn authorize_http_machine_peer(
+    state: &RemoteGatewayState,
+    device: DeviceInfo,
+    mutation: bool,
+) -> Result<DeviceInfo, Box<Response>> {
     let allowed = if device.account_machine_id.is_some() {
         !state.agent_control_policy.excludes(&device.id)
     } else {
@@ -3356,22 +3581,27 @@ pub(crate) fn http_machine_peer(
 fn http_reauthorize(
     state: &Arc<RemoteGatewayState>,
     headers: &HeaderMap,
-) -> Arc<dyn Fn() -> Result<(), ScopeError> + Send + Sync> {
+) -> AsyncAuthorizer {
     let token = extract_token(headers);
     let auth = Arc::clone(&state.auth_manager);
     let policy = Arc::clone(&state.agent_control_policy);
-    Arc::new(move || {
-        let token = token.clone().ok_or_else(|| {
-            reference_chat_scope(ScopeErrorCode::Unauthorized, "the caller's token is gone")
-        })?;
-        let device = auth.validate_token(&token).map_err(|_| {
-            reference_chat_scope(
-                ScopeErrorCode::Unauthorized,
-                "the caller's device is no longer authorized",
-            )
-        })?;
-        authorize_agent_control(&device, true, policy.permits(&device.id))
-    })
+    Arc::new(reference_input::AsyncReferenceAuthorizer(move || {
+        let token = token.clone();
+        let auth = Arc::clone(&auth);
+        let policy = Arc::clone(&policy);
+        async move {
+            let token = token.ok_or_else(|| {
+                reference_chat_scope(ScopeErrorCode::Unauthorized, "the caller's token is gone")
+            })?;
+            let device = auth.validate_token_async(&token).await.map_err(|_| {
+                reference_chat_scope(
+                    ScopeErrorCode::Unauthorized,
+                    "the caller's device is no longer authorized",
+                )
+            })?;
+            authorize_agent_control(&device, true, policy.permits(&device.id))
+        }
+    }))
 }
 
 #[derive(serde::Deserialize)]
@@ -3448,7 +3678,7 @@ pub(crate) async fn http_sessions(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(response) = http_device(&state, &headers, false) {
+    if let Err(response) = http_device_async(&state, &headers, false).await {
         return response;
     }
     control_finish(handle(&state, AgentControlOp::List).await)
@@ -3459,7 +3689,7 @@ pub(crate) async fn http_session(
     headers: HeaderMap,
     AxumPath(session_id): AxumPath<String>,
 ) -> Response {
-    if let Err(response) = http_device(&state, &headers, false) {
+    if let Err(response) = http_device_async(&state, &headers, false).await {
         return response;
     }
     control_finish(handle(&state, AgentControlOp::Read { session_id }).await)
@@ -3470,7 +3700,7 @@ pub(crate) async fn http_events(
     headers: HeaderMap,
     query: Result<Query<EventsQuery>, QueryRejection>,
 ) -> Response {
-    if let Err(response) = http_device(&state, &headers, false) {
+    if let Err(response) = http_device_async(&state, &headers, false).await {
         return response;
     }
     let query = match query {
@@ -3502,7 +3732,7 @@ pub(crate) async fn http_ack(
     AxumPath(session_id): AxumPath<String>,
     body: axum::body::Bytes,
 ) -> Response {
-    let device = match http_device(&state, &headers, true) {
+    let device = match http_device_async(&state, &headers, true).await {
         Ok(device) => device,
         Err(response) => return response,
     };
@@ -3521,7 +3751,7 @@ pub(crate) async fn http_wait(
     AxumPath(session_id): AxumPath<String>,
     query: Result<Query<WaitQuery>, QueryRejection>,
 ) -> Response {
-    if let Err(response) = http_device(&state, &headers, false) {
+    if let Err(response) = http_device_async(&state, &headers, false).await {
         return response;
     }
     let query = match query {
@@ -3550,7 +3780,7 @@ pub(crate) async fn http_send(
     AxumPath(session_id): AxumPath<String>,
     body: Result<Json<SendBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let device = match http_device(&state, &headers, true) {
+    let device = match http_device_async(&state, &headers, true).await {
         Ok(device) => device,
         Err(response) => return response,
     };
@@ -3670,7 +3900,7 @@ pub(crate) async fn http_spawn(
     headers: HeaderMap,
     body: Result<Json<SpawnBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let device = match http_device(&state, &headers, true) {
+    let device = match http_device_async(&state, &headers, true).await {
         Ok(device) => device,
         Err(response) => return response,
     };
@@ -3708,7 +3938,7 @@ pub(crate) async fn http_answer(
     AxumPath(session_id): AxumPath<String>,
     body: Result<Json<AnswerBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let device = match http_device(&state, &headers, true) {
+    let device = match http_device_async(&state, &headers, true).await {
         Ok(device) => device,
         Err(response) => return response,
     };
@@ -3745,7 +3975,7 @@ pub(crate) async fn http_stop(
     AxumPath(session_id): AxumPath<String>,
     body: Result<Json<StopBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let device = match http_device(&state, &headers, true) {
+    let device = match http_device_async(&state, &headers, true).await {
         Ok(device) => device,
         Err(response) => return response,
     };
@@ -3813,7 +4043,7 @@ async fn forward_as(
     host_id: String,
     mut op: AgentControlOp,
     actor: &str,
-    authorize: Arc<dyn Fn() -> Result<(), ScopeError> + Send + Sync>,
+    authorize: AsyncAuthorizer,
     fence: Option<crate::agent_control::fence::SupervisorFence>,
 ) -> Result<serde_json::Value, ScopeError> {
     match &mut op {
@@ -3834,11 +4064,11 @@ async fn forward_with(
     host_id: String,
     op: AgentControlOp,
     actor: &str,
-    authorize: Arc<dyn Fn() -> Result<(), ScopeError> + Send + Sync>,
+    authorize: AsyncAuthorizer,
     fence: Option<crate::agent_control::fence::SupervisorFence>,
     owner_answer: Option<crate::hub_runtime::panel_autonomy::PendingOwnerAnswer>,
 ) -> Result<serde_json::Value, ScopeError> {
-    let result = match authorize() {
+    let result = match authorize.authorize().await {
         Err(error) => Err(error),
         Ok(()) => match state.paired_hosts() {
             None => Err(reference_chat_scope(
@@ -3933,7 +4163,7 @@ pub(crate) async fn http_session_ref_stop(
     AxumPath(session_ref): AxumPath<String>,
     body: Result<Json<StopBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let device = match http_device(&state, &headers, true) {
+    let device = match http_device_async(&state, &headers, true).await {
         Ok(device) => device,
         Err(response) => return response,
     };
@@ -3976,7 +4206,7 @@ pub(crate) async fn http_decision_answer(
     AxumPath(session_ref): AxumPath<String>,
     body: Result<Json<DecisionAnswerBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let device = match http_device(&state, &headers, true) {
+    let device = match http_device_async(&state, &headers, true).await {
         Ok(device) => device,
         Err(response) => return response,
     };
@@ -4102,8 +4332,12 @@ mod tests {
     #[tokio::test]
     async fn a_forward_is_re_authorized_audited_once_under_the_device_and_mints_an_id_even_when_refused() {
         let (_backend, state) = pane("agent-control-forward-auth", CLAUDE_APPROVAL);
-        let refuse: Arc<dyn Fn() -> Result<(), ScopeError> + Send + Sync> =
-            Arc::new(|| Err(reference_chat_scope(ScopeErrorCode::Unauthorized, "the caller's device is no longer authorized")));
+        let refuse: AsyncAuthorizer = Arc::new(|| -> Result<(), ScopeError> {
+            Err(reference_chat_scope(
+                ScopeErrorCode::Unauthorized,
+                "the caller's device is no longer authorized",
+            ))
+        });
         let before = state.agent_control_audit.recent().len();
 
         let error = forward_as(
@@ -4177,8 +4411,8 @@ mod tests {
         .unwrap();
     }
 
-    fn allow() -> Arc<dyn Fn() -> Result<(), ScopeError> + Send + Sync> {
-        Arc::new(|| Ok(()))
+    fn allow() -> AsyncAuthorizer {
+        Arc::new(|| -> Result<(), ScopeError> { Ok(()) })
     }
 
     /// The paired host received the stop, then its reply was unreadable. The forward is not

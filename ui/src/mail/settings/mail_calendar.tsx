@@ -2,14 +2,25 @@
 
 import {useCallback, useEffect, useRef, useState} from 'react';
 import {useTranslation} from 'react-i18next';
-import {Loader2} from 'lucide-react';
+import {Loader2, RefreshCw} from 'lucide-react';
 import {Button} from '../common/ui/button';
+import {Input} from '../common/ui/input';
 import {Switch} from '../common/ui/switch';
 import {Select, SelectContent, SelectItem, SelectTrigger, SelectValue} from '../common/ui/select';
 import {PaneShell, SectionCard} from './shell';
 import {classifyMailSettingsFailure, type MailSettingsState} from './mail_settings_state';
 import type {PaneDefinition} from './models';
 import type {MahoSettingsStore} from './store';
+import * as api from '../app/api';
+
+interface CalendarAccountOption {
+  id: string;
+  email: string;
+  provider?: string;
+  auth_type?: string;
+  caldav_url?: string | null;
+  caldav_username?: string | null;
+}
 
 interface CalendarPrefs {
   hide_weekends: boolean;
@@ -81,6 +92,14 @@ export function MailCalendarPane({pane, store}: {pane: PaneDefinition; store: Ma
 
   const [prefs, setPrefs] = useState<CalendarPrefs>(DEFAULT_CALENDAR_PREFS);
   const [calendars, setCalendars] = useState<AccountCalendar[]>([]);
+  const [accounts, setAccounts] = useState<CalendarAccountOption[]>([]);
+  const [caldavAccountId, setCaldavAccountId] = useState('');
+  const [caldavUrl, setCaldavUrl] = useState('https://caldav.icloud.com/');
+  const [caldavUsername, setCaldavUsername] = useState('');
+  const [caldavPassword, setCaldavPassword] = useState('');
+  const [caldavSaving, setCaldavSaving] = useState(false);
+  const [syncingAll, setSyncingAll] = useState(false);
+  const [statusMessage, setStatusMessage] = useState('');
   const [modelState, setModelState] = useState<MailSettingsState<CalendarPrefs>>({status: 'loading'});
   const [error, setError] = useState('');
   useEffect(() => {
@@ -114,6 +133,24 @@ export function MailCalendarPane({pane, store}: {pane: PaneDefinition; store: Ma
           setCalendars(JSON.parse(calJson) as AccountCalendar[]);
         } else {
           setError(t('mailSettings.calendar.calendarsLoadFailed'));
+        }
+        if (typeof handler.mailListAccounts === 'function') {
+          try {
+            const accRes = await handler.mailListAccounts();
+            if (mountedRef.current && accRes?.ok && accRes.resultJson) {
+              const parsed = JSON.parse(accRes.resultJson) as CalendarAccountOption[];
+              if (Array.isArray(parsed)) {
+                setAccounts(parsed);
+                if (parsed.length > 0 && !caldavAccountId) {
+                  setCaldavAccountId(parsed[0].id);
+                  setCaldavUsername(parsed[0].caldav_username || parsed[0].email || '');
+                  if (parsed[0].caldav_url) setCaldavUrl(parsed[0].caldav_url);
+                }
+              }
+            }
+          } catch {
+            // Optional in partial test harnesses.
+          }
         }
         setModelState({status: 'ready', data: nextPrefs});
         hasLoadedRef.current = true;
@@ -163,6 +200,51 @@ export function MailCalendarPane({pane, store}: {pane: PaneDefinition; store: Ma
       setError(t('mailSettings.calendar.visibilityFailed'));
     }
   };
+
+  const handleSaveCaldav = async () => {
+    if (!caldavAccountId || !caldavUrl.trim()) return;
+    setCaldavSaving(true);
+    setError('');
+    setStatusMessage('');
+    try {
+      await api.configureCaldav(
+        caldavAccountId,
+        caldavUrl.trim(),
+        caldavUsername.trim(),
+        caldavPassword || undefined,
+      );
+      await api.syncAccountCalendar(caldavAccountId);
+      setCaldavPassword('');
+      setStatusMessage(t('mailSettings.calendar.caldavSaved'));
+      await loadCalendarData();
+    } catch {
+      setError(t('mailSettings.calendar.caldavFailed'));
+    } finally {
+      setCaldavSaving(false);
+    }
+  };
+
+  const handleSyncAllCalendars = async () => {
+    if (accounts.length === 0) return;
+    setSyncingAll(true);
+    setError('');
+    setStatusMessage('');
+    try {
+      for (const acc of accounts) {
+        await api.syncAccountCalendar(acc.id);
+      }
+      setStatusMessage(t('mailSettings.calendar.syncSuccess'));
+      await loadCalendarData();
+    } catch {
+      setError(t('mailSettings.calendar.syncFailed'));
+    } finally {
+      setSyncingAll(false);
+    }
+  };
+
+  const outlookAccounts = accounts.filter(
+    (a) => a.provider === 'outlook' || a.auth_type === 'oauth2_microsoft',
+  );
 
   return (
     <PaneShell pane={pane}>
@@ -222,7 +304,22 @@ export function MailCalendarPane({pane, store}: {pane: PaneDefinition; store: Ma
             </div>
           </SectionCard>
 
-          <SectionCard title={t('mailSettings.calendar.calendars')}>
+          <SectionCard
+            title={t('mailSettings.calendar.calendars')}
+            action={accounts.length > 0 ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={syncingAll}
+                onClick={() => void handleSyncAllCalendars()}
+              >
+                <RefreshCw className={`mr-1.5 size-3.5 ${syncingAll ? 'animate-spin' : ''}`} aria-hidden="true" />
+                {t('mailSettings.calendar.syncNow')}
+              </Button>
+            ) : undefined}
+          >
+            {statusMessage && <p className="px-4 pt-3 text-xs text-primary">{statusMessage}</p>}
             <div className="divide-y divide-border">
               {calendars.map((cal) => (
                 <div key={cal.id} className="flex items-center justify-between p-4">
@@ -237,6 +334,112 @@ export function MailCalendarPane({pane, store}: {pane: PaneDefinition; store: Ma
               )}
             </div>
           </SectionCard>
+
+          {outlookAccounts.length > 0 && (
+            <SectionCard title={t('mailSettings.calendar.connectMicrosoftCalendar')}>
+              <div className="divide-y divide-border">
+                {outlookAccounts.map((acc) => (
+                  <div key={acc.id} className="flex items-center justify-between gap-3 p-4">
+                    <span className="truncate text-sm font-medium">{acc.email}</span>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => void api.startCalendarOAuth('outlook', acc.id).catch(() => setError(t('mailSettings.calendar.syncFailed')))}
+                    >
+                      {t('mailSettings.calendar.connectMicrosoftCalendar')}
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            </SectionCard>
+          )}
+
+          {accounts.length > 0 && (
+            <SectionCard
+              title={t('mailSettings.calendar.caldavTitle')}
+              description={t('mailSettings.calendar.caldavDescription')}
+            >
+              <div className="space-y-4 p-4">
+                <div className="flex flex-wrap gap-1.5">
+                  <Button type="button" size="sm" variant="outline" onClick={() => setCaldavUrl('https://caldav.icloud.com/')}>
+                    {t('mailSettings.calendar.caldavPresetIcloud')}
+                  </Button>
+                  <Button type="button" size="sm" variant="outline" onClick={() => setCaldavUrl('https://caldav.fastmail.com/dav/')}>
+                    {t('mailSettings.calendar.caldavPresetFastmail')}
+                  </Button>
+                  <Button type="button" size="sm" variant="outline" onClick={() => setCaldavUrl('')}>
+                    {t('mailSettings.calendar.caldavPresetCustom')}
+                  </Button>
+                </div>
+
+                <div className="grid gap-2">
+                  <label className="text-xs font-medium" htmlFor="caldav-account">{t('mailSettings.calendar.caldavAccount')}</label>
+                  <Select
+                    value={caldavAccountId}
+                    onValueChange={(id) => {
+                      setCaldavAccountId(id);
+                      const picked = accounts.find((a) => a.id === id);
+                      if (picked) {
+                        setCaldavUsername(picked.caldav_username || picked.email || '');
+                        if (picked.caldav_url) setCaldavUrl(picked.caldav_url);
+                      }
+                    }}
+                  >
+                    <SelectTrigger id="caldav-account" aria-label={t('mailSettings.calendar.caldavAccount')}>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {accounts.map((acc) => (
+                        <SelectItem key={acc.id} value={acc.id}>{acc.email}</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="grid gap-2">
+                  <label className="text-xs font-medium" htmlFor="caldav-url">{t('mailSettings.calendar.caldavUrl')}</label>
+                  <Input
+                    id="caldav-url"
+                    value={caldavUrl}
+                    onChange={(e) => setCaldavUrl(e.target.value)}
+                    placeholder="https://caldav.icloud.com/"
+                  />
+                </div>
+
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div className="grid gap-2">
+                    <label className="text-xs font-medium" htmlFor="caldav-username">{t('mailSettings.calendar.caldavUsername')}</label>
+                    <Input
+                      id="caldav-username"
+                      value={caldavUsername}
+                      onChange={(e) => setCaldavUsername(e.target.value)}
+                    />
+                  </div>
+                  <div className="grid gap-2">
+                    <label className="text-xs font-medium" htmlFor="caldav-password">{t('mailSettings.calendar.caldavPassword')}</label>
+                    <Input
+                      id="caldav-password"
+                      type="password"
+                      value={caldavPassword}
+                      onChange={(e) => setCaldavPassword(e.target.value)}
+                    />
+                  </div>
+                </div>
+
+                <div className="flex justify-end">
+                  <Button
+                    type="button"
+                    disabled={caldavSaving || !caldavAccountId || !caldavUrl.trim()}
+                    onClick={() => void handleSaveCaldav()}
+                  >
+                    {caldavSaving && <Loader2 className="mr-2 size-4 animate-spin" aria-hidden="true" />}
+                    {t('mailSettings.calendar.caldavSave')}
+                  </Button>
+                </div>
+              </div>
+            </SectionCard>
+          )}
         </div>
       )}
       </div>

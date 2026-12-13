@@ -587,6 +587,33 @@ pub struct ComposerDiscovery<'a> {
     pub clock: &'a dyn DiscoveryClock,
 }
 
+/// Async reauthorization callback checked under the target step before typing control bytes.
+pub trait ControlAuthorizer: Send + Sync {
+    fn authorize<'a>(&'a self) -> BoxFuture<'a, Result<(), String>>;
+}
+
+impl<F> ControlAuthorizer for F
+where
+    F: Fn() -> Result<(), String> + Send + Sync,
+{
+    fn authorize<'a>(&'a self) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(std::future::ready((self)()))
+    }
+}
+
+/// Wrapper that turns an async authorization closure into a [`ControlAuthorizer`].
+pub struct AsyncControlAuthorizer<F>(pub F);
+
+impl<F, Fut> ControlAuthorizer for AsyncControlAuthorizer<F>
+where
+    F: Fn() -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = Result<(), String>> + Send + 'static,
+{
+    fn authorize<'a>(&'a self) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin((self.0)())
+    }
+}
+
 /// One control apply. The route and the picker share this so neither function exceeds the argument limit.
 #[derive(Clone, Copy)]
 pub struct ControlApply<'a> {
@@ -600,7 +627,7 @@ pub struct ControlApply<'a> {
     pub queue: &'a ReferenceInputQueue,
     pub pane: &'a dyn ControlPane,
     pub clock: &'a dyn DiscoveryClock,
-    pub authorize: &'a (dyn Fn() -> Result<(), String> + Send + Sync),
+    pub authorize: &'a dyn ControlAuthorizer,
 }
 
 impl Default for ComposerHost {
@@ -824,7 +851,7 @@ impl ComposerHost {
         let session_target = target.clone();
         queue
             .run_under_step(&session_target, async move {
-                if let Err(message) = authorize() {
+                if let Err(message) = authorize.authorize().await {
                     return rejected("FORBIDDEN", message);
                 }
                 let before = pane.screen().await;
@@ -1084,7 +1111,7 @@ async fn apply_codex_picker(
     let composer = composer.clone();
     queue
         .run_under_step(&session_target, async move {
-            if let Err(message) = authorize() {
+            if let Err(message) = authorize.authorize().await {
                 return rejected("FORBIDDEN", message);
             }
             if pane.write(CODEX_PICKER_OPEN).await.is_err() {
@@ -1820,6 +1847,10 @@ mod tests {
         (pane, entered_rx, release_tx, writes)
     }
 
+    fn allow() -> impl Fn() -> Result<(), String> + Send + Sync {
+        || Ok(())
+    }
+
     #[tokio::test]
     async fn control_rejects_unknown_ids_without_typing() {
         let (host, clock) = seeded_host();
@@ -1837,7 +1868,7 @@ mod tests {
                 queue: &queue,
                 pane: &pane,
                 clock: &clock,
-                authorize: &|| Ok(()),
+                authorize: &allow(),
             })
             .await;
         drop(release);
@@ -1846,6 +1877,41 @@ mod tests {
                 assert_eq!(code, "UNSUPPORTED");
             }
             other => panic!("unknown id must be rejected, got {other:?}"),
+        }
+        assert_eq!(writes.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn async_control_authorizer_refusal_types_nothing() {
+        let (host, clock) = seeded_host();
+        let queue = ReferenceInputQueue::new();
+        let (pane, _entered, release, writes) = pane(Some("/model sonnet"), false);
+        let authorize = AsyncControlAuthorizer(|| async {
+            tokio::task::yield_now().await;
+            Err::<(), String>("device revoked".to_string())
+        });
+        let outcome = host
+            .apply(ControlApply {
+                target: &target("s"),
+                registry_id: "claude",
+                control_id: "model",
+                value_id: "sonnet",
+                request_id: "req-async-refused",
+                cwd: Some("/work"),
+                home: Some("/home"),
+                queue: &queue,
+                pane: &pane,
+                clock: &clock,
+                authorize: &authorize,
+            })
+            .await;
+        drop(release);
+        match outcome {
+            ControlRouteOutcome::Settled(ControlDisposition::Rejected { code, message }) => {
+                assert_eq!(code, "FORBIDDEN");
+                assert_eq!(message, "device revoked");
+            }
+            other => panic!("revoked async authorizer must be rejected, got {other:?}"),
         }
         assert_eq!(writes.load(Ordering::SeqCst), 0);
     }
@@ -1871,7 +1937,7 @@ mod tests {
                     queue: &queue,
                     pane: &pane,
                     clock: &clock,
-                    authorize: &|| Ok(()),
+                    authorize: &allow(),
                 })
                 .await
         });
@@ -1891,7 +1957,7 @@ mod tests {
                 queue: &queue2,
                 pane: &pane2,
                 clock: &clock2,
-                authorize: &|| Ok(()),
+                authorize: &allow(),
             })
             .await;
         assert_eq!(second, ControlRouteOutcome::Busy);
@@ -1916,7 +1982,7 @@ mod tests {
                 queue: &queue3,
                 pane: &pane3,
                 clock: &clock2,
-                authorize: &|| Ok(()),
+                authorize: &allow(),
             })
             .await;
         drop(release3);
@@ -1945,7 +2011,7 @@ mod tests {
                     queue: &queue,
                     pane: &pane,
                     clock: &clock,
-                    authorize: &|| Ok(()),
+                    authorize: &allow(),
                 })
                 .await
         });
@@ -1972,7 +2038,7 @@ mod tests {
                 queue: &queue2,
                 pane: &pane2,
                 clock: &clock2,
-                authorize: &|| Ok(()),
+                authorize: &allow(),
             })
             .await;
         drop(release2);
@@ -2218,7 +2284,7 @@ mod tests {
                 queue: &queue,
                 pane: &pane,
                 clock: &clock,
-                authorize: &|| Ok(()),
+                authorize: &allow(),
             })
             .await;
         assert_eq!(outcome, ControlRouteOutcome::Settled(ControlDisposition::Applied));
@@ -2253,7 +2319,7 @@ mod tests {
                 queue: &queue,
                 pane: &pane,
                 clock: &clock,
-                authorize: &|| Ok(()),
+                authorize: &allow(),
             })
             .await;
         assert_eq!(outcome, ControlRouteOutcome::Settled(ControlDisposition::Applied));
@@ -2286,7 +2352,7 @@ mod tests {
                 queue: &queue,
                 pane: &pane,
                 clock: &clock,
-                authorize: &|| Ok(()),
+                authorize: &allow(),
             })
             .await;
         assert!(matches!(
@@ -2307,7 +2373,7 @@ mod tests {
                 queue: &queue,
                 pane: &pane,
                 clock: &clock,
-                authorize: &|| Ok(()),
+                authorize: &allow(),
             })
             .await;
         assert!(matches!(
@@ -2339,7 +2405,7 @@ mod tests {
                     queue: queue_run.as_ref(),
                     pane: &pane,
                     clock: &clock,
-                    authorize: &|| Ok(()),
+                    authorize: &allow(),
                 })
                 .await
         });

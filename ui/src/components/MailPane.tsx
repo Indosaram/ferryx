@@ -1,7 +1,9 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { MailPaneWidthContext, paneWidthStep } from "../mail/app/pane_width";
-import { MailPaneVisibleContext, MailPortalContainerContext } from "../mail/app/pane_scope";
+import { MailHostContext, MailPaneVisibleContext, MailPortalContainerContext, type MailHostKind } from "../mail/app/pane_scope";
 import { resolveMailLanguage } from "../mail/app/i18n/language";
+import { useNativeSurfaceOwnerVisible } from "../lib/nativeTerminalVisibility";
+import { MAC_TRAFFIC_LIGHT_CLEARANCE } from "./activity/DesktopActivityBar";
 
 /** Shown before the mail bundle (and its i18n) has loaded, so it is localized here. */
 const LOADING_MAIL_LABEL = { en: "Loading mail…", ko: "메일을 불러오는 중…" } as const;
@@ -22,12 +24,18 @@ function settingsPaneFor(requested: unknown): string {
 }
 
 interface MailPaneProps {
-  /** False while the pane's tab is hidden; the client stays mounted so drafts and scroll survive. */
+  /** False while the pane's tab or activity surface is hidden; the client stays mounted so drafts and scroll survive. */
   readonly visible: boolean;
+  /** Horizontal macOS traffic-light overhang (px) when Mail sits directly beside the Activity Bar. */
+  readonly trafficLightClearancePx?: number;
+  /** Which host surface mounts this Mail pane. */
+  readonly host?: MailHostKind;
 }
 
-/** One pane holding the whole mail client: every account, served by the daemon-owned backend. */
-export function MailPane({ visible }: MailPaneProps) {
+/** One surface holding the whole mail client: every account, served by the daemon-owned backend. */
+export function MailPane({ visible, trafficLightClearancePx = 0, host = "desktop-mode" }: MailPaneProps) {
+  const ownerVisible = useNativeSurfaceOwnerVisible();
+  const effectiveVisible = visible && ownerVisible;
   const [settingsPane, setSettingsPane] = useState<string | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const [width, setWidth] = useState<number | null>(null);
@@ -51,14 +59,17 @@ export function MailPane({ visible }: MailPaneProps) {
   }, []);
 
   // The client asks for its settings by event (Maho navigated to chrome://maho-settings).
+  // Gate on `effectiveVisible` so a hidden Worktrees split pane and the Mail mode surface do not
+  // both open overlays for the same request.
   useEffect(() => {
+    if (!effectiveVisible) return;
     const open = (event: Event) => {
       const pane = (event as CustomEvent<{ pane?: unknown }>).detail?.pane;
       setSettingsPane(settingsPaneFor(pane));
     };
     window.addEventListener("ferryx:mail-open-settings", open);
     return () => window.removeEventListener("ferryx:mail-open-settings", open);
-  }, []);
+  }, [effectiveVisible]);
 
   return (
     <div
@@ -68,13 +79,19 @@ export function MailPane({ visible }: MailPaneProps) {
       // `contain` makes the pane the containing block of its `position: fixed` overlays
       // (dialogs, toasts, compose), so they cover this pane and not the whole window; `cqh` sizes
       // in mail overlays are fractions of the pane's height.
-      style={{ contain: "layout paint", containerType: "size" }}
+      style={{
+        contain: "layout paint",
+        containerType: "size",
+        "--mail-traffic-light-clearance": `${trafficLightClearancePx}px`,
+        "--mail-traffic-light-top-clearance": trafficLightClearancePx > 0 ? `${MAC_TRAFFIC_LIGHT_CLEARANCE}px` : "0px",
+      } as CSSProperties}
       className="mail-root relative h-full w-full overflow-hidden bg-background text-foreground outline-none"
       data-testid="mail-pane"
       data-mail-width={width === null ? undefined : paneWidthStep(width)}
-      hidden={!visible}
+      hidden={!effectiveVisible}
     >
-      <MailPaneVisibleContext.Provider value={visible}>
+      <MailHostContext.Provider value={host}>
+      <MailPaneVisibleContext.Provider value={effectiveVisible}>
       <MailPortalContainerContext.Provider value={portalContainer}>
       <MailPaneWidthContext.Provider value={width}>
         <Suspense fallback={<div className="p-6 text-sm text-muted-foreground">{LOADING_MAIL_LABEL[resolveMailLanguage()]}</div>}>
@@ -84,6 +101,7 @@ export function MailPane({ visible }: MailPaneProps) {
       </MailPaneWidthContext.Provider>
       </MailPortalContainerContext.Provider>
       </MailPaneVisibleContext.Provider>
+      </MailHostContext.Provider>
     </div>
   );
 }

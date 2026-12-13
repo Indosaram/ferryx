@@ -370,14 +370,14 @@ function platformChord(binding: ShortcutBinding, isMac: boolean): string {
 }
 
 describe("activity mode shortcut table", () => {
-  const MODE_IDS = ["activity.mode1", "activity.mode2", "activity.mode3", "activity.mode4"] as const;
+  const MODE_IDS = ["activity.mode1", "activity.mode2", "activity.mode3", "activity.mode4", "activity.mode5"] as const;
 
-  it("declares the four activity mode actions in order", () => {
+  it("declares the five activity mode actions in order", () => {
     const ids = SHORTCUTS.filter((shortcut) => shortcut.id.startsWith("activity.")).map((shortcut) => shortcut.id);
     expect(ids).toEqual([...MODE_IDS]);
   });
 
-  it("defaults to Ctrl+Cmd+1..4 on macOS and Ctrl+Alt+Shift+1..4 elsewhere", () => {
+  it("defaults to Ctrl+Cmd+1..5 on macOS and Ctrl+Alt+Shift+1..5 elsewhere", () => {
     for (const [index, id] of MODE_IDS.entries()) {
       const shortcut = SHORTCUTS.find((candidate) => candidate.id === id);
       expect(shortcut).toBeDefined();
@@ -415,7 +415,7 @@ describe("activity mode shortcut table", () => {
   });
 
   it("is disjoint from workspace.select*, tab.select* and the terminal-first preset chords", () => {
-    for (const digit of ["1", "2", "3", "4"]) {
+    for (const digit of ["1", "2", "3", "4", "5"]) {
       const activity = SHORTCUTS.find((shortcut) => shortcut.id === `activity.mode${digit}`)!;
       const mac = platformChord(activity.binding, true);
       const nonMac = platformChord(activity.binding, false);

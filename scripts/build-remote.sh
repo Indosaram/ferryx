@@ -185,9 +185,14 @@ assert rpc({"type":"handshake","version":6,"token":None}).get("type") == "handsh
     fi
     out=$(mktemp) || exit 1
     python3 - "$target" "$quoted" >"$out" 2>&1 <<'PY'
-import base64, json, os, socket, sys, time, uuid
+import base64, json, os, signal, socket, sys, time, uuid
+
+def _handle_term(signum, _frame):
+    raise SystemExit(128 + signum)
 
 def main():
+    signal.signal(signal.SIGTERM, _handle_term)
+    signal.signal(signal.SIGHUP, _handle_term)
     target, cmd = sys.argv[1], sys.argv[2]
     rdir = os.environ.get("FERRYX_RUNTIME_DIR") or f"/tmp/ferryx-{os.getuid()}"
     sock_path = os.path.join(rdir, "daemon.sock")
@@ -379,20 +384,31 @@ def main():
         })
         time.sleep(0.3)
     finally:
-        op({
-            "kind": "closeSession",
-            "sessionId": sid,
-            "request": {"requestId": str(uuid.uuid4()), "daemonEpoch": epoch},
-        })
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        try:
+            close_res = op({
+                "kind": "closeSession",
+                "sessionId": sid,
+                "request": {"requestId": str(uuid.uuid4()), "daemonEpoch": epoch},
+            })
+            if close_res.get("type") != "pairedHostOperationOk":
+                sys.stderr.write(f"build-remote: failed to close relay session {sid}: {close_res}\n")
+        except Exception as exc:
+            sys.stderr.write(f"build-remote: error closing relay session {sid}: {exc}\n")
         if registered_tmp:
-            latest = op({"kind": "projects"})
-            if latest.get("type") == "pairedHostOperationOk":
-                rev = latest["response"]["result"]["data"].get("revision", "1")
-                op({
-                    "kind": "unregisterProject",
-                    "workspaceId": ws_id,
-                    "request": {"requestId": str(uuid.uuid4()), "expectedRevision": rev},
-                })
+            try:
+                latest = op({"kind": "projects"})
+                if latest.get("type") == "pairedHostOperationOk":
+                    rev = latest["response"]["result"]["data"].get("revision", "1")
+                    op({
+                        "kind": "unregisterProject",
+                        "workspaceId": ws_id,
+                        "request": {"requestId": str(uuid.uuid4()), "expectedRevision": rev},
+                    })
+            except Exception as exc:
+                sys.stderr.write(f"build-remote: error unregistering /tmp project: {exc}\n")
 
 main()
 PY

@@ -196,10 +196,32 @@ function sshProjectsOf(state: unknown, known: ReadonlySet<string>): RegisteredPr
   });
 }
 
+const sidebarAutoScopeUnsupportedFetch = new WeakSet<object>();
+
 async function inventoryModel(fetchLike: SidebarFetch): Promise<SidebarModel> {
-  let catalog = await requireOk(fetchLike, "/api/v1/workspace/projects");
-  if (catalog.desktopLocalSnapshotExists === true) {
-    catalog = await requireOk(fetchLike, "/api/v1/workspace/projects?scope=desktopLocal");
+  let catalog: UnknownRecord;
+  if (sidebarAutoScopeUnsupportedFetch.has(fetchLike)) {
+    catalog = await requireOk(fetchLike, "/api/v1/workspace/projects");
+    if (catalog.desktopLocalSnapshotExists === true) {
+      catalog = await requireOk(fetchLike, "/api/v1/workspace/projects?scope=desktopLocal");
+    }
+  } else {
+    const auto = await request(fetchLike, "/api/v1/workspace/projects?scope=auto");
+    if (ok(auto)) {
+      const data = objectOf(auto.data);
+      if (!data) throw new SidebarRequestError("HTTP_ERROR", `Sidebar inventory request failed (${auto.status})`);
+      catalog = data;
+    } else if (auto.status === 400 || auto.status === 404) {
+      // Older daemons reject `scope=auto` with 400 INVALID_REQUEST (and legacy mocks return 404);
+      // cache that per transport and fall back to the legacy two-step flow.
+      sidebarAutoScopeUnsupportedFetch.add(fetchLike);
+      catalog = await requireOk(fetchLike, "/api/v1/workspace/projects");
+      if (catalog.desktopLocalSnapshotExists === true) {
+        catalog = await requireOk(fetchLike, "/api/v1/workspace/projects?scope=desktopLocal");
+      }
+    } else {
+      throw new SidebarRequestError("HTTP_ERROR", `Sidebar inventory request failed (${auto.status})`);
+    }
   }
   const parsed = (Array.isArray(catalog.projects) ? catalog.projects : []).flatMap((raw) => projectOf(raw) ?? []);
   const listingFailures: Record<string, string> = {};

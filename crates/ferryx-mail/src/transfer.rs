@@ -198,6 +198,14 @@ pub fn import_migration_archive(ctx: &AppCtx, archive_json_str: &str) -> Result<
         crate::error::MailFfiError::Internal(format!("Failed to commit transaction: {e}"))
     })?;
     crate::ffi::emit_accounts_changed_event("");
+    crate::ffi::emit_import_progress_event(
+        "",
+        "completed",
+        imported_accounts_count as u32,
+        imported_accounts_count as u32,
+        imported_accounts_count as u32,
+        None,
+    );
 
     let mut result = serde_json::Map::new();
     result.insert(

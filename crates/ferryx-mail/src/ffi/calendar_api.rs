@@ -8,7 +8,7 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::account::resolve_account_auth;
+use crate::account::resolve_account_auth_pooled;
 use crate::error::{MailFfiError, Result};
 use crate::ffi::read_api::{accept_read, accept_read_call, blocking_json, MahoMailReadCallback};
 use crate::state::AppCtx;
@@ -43,6 +43,23 @@ fn opt_string(ptr: *const c_char, name: &'static str) -> Result<Option<String>> 
             Ok(Some(val))
         }
     }
+}
+
+/// Runs one synchronous SQLite step on Tokio's blocking pool so async calendar
+/// tasks never acquire the global pool mutex or perform disk I/O on a runtime
+/// worker thread.
+async fn with_db_blocking<T, F>(ctx: &AppCtx, work: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut rusqlite::Connection) -> Result<T> + Send + 'static,
+{
+    let pool = ctx.pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut db = pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
+        work(&mut db)
+    })
+    .await
+    .map_err(|e| MailFfiError::Internal(format!("calendar db join error: {e}")))?
 }
 
 // --- Google Calendar API Structs ---
@@ -181,6 +198,8 @@ pub struct GoogleCalendarEntry {
     pub is_primary: bool,
     pub access_role: Option<String>,
     pub visible: bool,
+    pub provider: String,
+    pub can_edit: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -193,7 +212,7 @@ pub struct CalendarCategoryRecord {
 }
 
 // --- Request Structs for JSON Deserialization ---
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateEventRequest {
     pub account_id: String,
     pub summary: String,
@@ -213,7 +232,7 @@ pub struct CreateEventRequest {
     pub reminders: Option<serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateEventRequest {
     pub event_id: String,
     pub summary: String,
@@ -714,42 +733,42 @@ pub(crate) async fn send_ics_rsvp_reply(ctx: &AppCtx, rsvp_ctx: IcsRsvpContext) 
     let prefix = subject_prefix_for_partstat(partstat);
     let subject = format!("{}: {}", prefix, rsvp_ctx.summary);
 
-    let (in_reply_to_header, references_header, display_name) = {
-        let db = ctx
-            .pool
-            .get()
-            .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-
-        let (in_reply_to_header, references_header) = if let Some(ref eid) = rsvp_ctx.email_id {
-            let row: Option<(Option<String>, Option<String>)> = db
-                .query_row(
-                    "SELECT message_id, in_reply_to FROM emails WHERE id = ?1",
-                    params![eid],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .ok();
-            match row {
-                Some((msg_id, existing_refs)) => {
-                    let in_reply_to = msg_id.clone();
-                    let references = crate::ffi::compose_api::build_references_chain(
-                        existing_refs.as_deref(),
-                        msg_id.as_deref(),
-                    );
-                    (in_reply_to, references)
+    let (in_reply_to_header, references_header, display_name) = with_db_blocking(ctx, {
+        let email_id = rsvp_ctx.email_id.clone();
+        let account_id = rsvp_ctx.account_id.clone();
+        move |db| {
+            let (in_reply_to_header, references_header) = if let Some(ref eid) = email_id {
+                let row: Option<(Option<String>, Option<String>)> = db
+                    .query_row(
+                        "SELECT message_id, in_reply_to FROM emails WHERE id = ?1",
+                        params![eid],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .ok();
+                match row {
+                    Some((msg_id, existing_refs)) => {
+                        let in_reply_to = msg_id.clone();
+                        let references = crate::ffi::compose_api::build_references_chain(
+                            existing_refs.as_deref(),
+                            msg_id.as_deref(),
+                        );
+                        (in_reply_to, references)
+                    }
+                    None => (None, None),
                 }
-                None => (None, None),
-            }
-        } else {
-            (None, None)
-        };
+            } else {
+                (None, None)
+            };
 
-        let display_name: Option<String> = db.query_row(
-            "SELECT display_name FROM accounts WHERE id = ?1",
-            params![rsvp_ctx.account_id],
-            |row| row.get(0),
-        )?;
-        (in_reply_to_header, references_header, display_name)
-    };
+            let display_name: Option<String> = db.query_row(
+                "SELECT display_name FROM accounts WHERE id = ?1",
+                params![account_id],
+                |row| row.get(0),
+            )?;
+            Ok((in_reply_to_header, references_header, display_name))
+        }
+    })
+    .await?;
 
     let payload = serde_json::json!({
         "ics_text": ics_text,
@@ -763,37 +782,41 @@ pub(crate) async fn send_ics_rsvp_reply(ctx: &AppCtx, rsvp_ctx: IcsRsvpContext) 
         "rsvp_status": rsvp_ctx.rsvp_status,
     })
     .to_string();
-    let mutation = {
-        let mut db = ctx
-            .pool
-            .get()
-            .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-        let tx = db.transaction()?;
-        calendar_replay::check_existing(&tx, &rsvp_ctx.account_id, &rsvp_ctx.event_id)?;
-        tx.execute(
-            "UPDATE calendar_events SET rsvp_status = ?1, updated_at = datetime('now') WHERE id = ?2 AND account_id = ?3",
-            params![rsvp_ctx.rsvp_status, rsvp_ctx.event_id, rsvp_ctx.account_id],
-        )?;
-        ferryx_mail_core::services::offline_queue::queue_calendar_mutation(
-            &tx,
-            &rsvp_ctx.account_id,
-            "calendar_rsvp_reply",
-            &rsvp_ctx.event_id,
-            Some(&payload),
-        )?;
-        let mutation =
-            ferryx_mail_core::services::offline_queue::list_pending_mutations(&tx, &rsvp_ctx.account_id)?
-                .into_iter()
-                .find(|m| {
-                    m.mutation_type == "calendar_rsvp_reply"
-                        && m.calendar_event_id.as_deref() == Some(&rsvp_ctx.event_id)
-                })
-                .ok_or_else(|| {
-                    ferryx_mail_core::error::AppError::Validation("RSVP intent was not persisted".into())
-                })?;
-        tx.commit()?;
-        mutation
-    };
+    let mutation = with_db_blocking(ctx, {
+        let account_id = rsvp_ctx.account_id.clone();
+        let event_id = rsvp_ctx.event_id.clone();
+        let rsvp_status = rsvp_ctx.rsvp_status.clone();
+        move |db| {
+            let tx = db.transaction()?;
+            calendar_replay::check_existing(&tx, &account_id, &event_id)?;
+            tx.execute(
+                "UPDATE calendar_events SET rsvp_status = ?1, updated_at = datetime('now') WHERE id = ?2 AND account_id = ?3",
+                params![rsvp_status, event_id, account_id],
+            )?;
+            ferryx_mail_core::services::offline_queue::queue_calendar_mutation(
+                &tx,
+                &account_id,
+                "calendar_rsvp_reply",
+                &event_id,
+                Some(&payload),
+            )?;
+            let mutation = ferryx_mail_core::services::offline_queue::list_pending_mutations(
+                &tx,
+                &account_id,
+            )?
+            .into_iter()
+            .find(|m| {
+                m.mutation_type == "calendar_rsvp_reply"
+                    && m.calendar_event_id.as_deref() == Some(event_id.as_str())
+            })
+            .ok_or_else(|| {
+                ferryx_mail_core::error::AppError::Validation("RSVP intent was not persisted".into())
+            })?;
+            tx.commit()?;
+            Ok(mutation)
+        }
+    })
+    .await?;
     match calendar_replay::replay_locked(ctx, &mutation).await {
         Ok(_) => Ok(()),
         // Offline: the reply stays queued and a later sync pass sends it. The caller still
@@ -827,13 +850,18 @@ async fn deliver_calendar_mutation(
     mutation: &ferryx_mail_core::services::offline_queue::PendingMutation,
 ) -> Result<()> {
     match mutation.mutation_type.as_str() {
-        "calendar_rsvp_reply" => {},
-        "calendar_delete" | "calendar_create" | "calendar_move" => {
-            return deliver_google_calendar_mutation(ctx, mutation).await;
+        "calendar_rsvp_reply" => {}
+        "calendar_delete" | "calendar_create" | "calendar_update" | "calendar_move"
+        | "calendar_rsvp" => {
+            return deliver_provider_calendar_mutation(ctx, mutation).await;
         }
-        _ => return Err(ferryx_mail_core::error::AppError::Validation(format!(
-            "Unsupported calendar replay: {}", mutation.mutation_type
-        )).into()),
+        _ => {
+            return Err(ferryx_mail_core::error::AppError::Validation(format!(
+                "Unsupported calendar replay: {}",
+                mutation.mutation_type
+            ))
+            .into())
+        }
     }
     let payload: serde_json::Value =
         serde_json::from_str(mutation.payload_json.as_deref().unwrap_or(""))?;
@@ -871,7 +899,7 @@ async fn deliver_calendar_mutation(
     };
 
     let body_text = subject.clone();
-    calendar_replay::mark_sending(ctx, mutation)?;
+    calendar_replay::mark_sending(ctx, mutation).await?;
 
     let send_result = crate::ffi::compose_api::send_smtp_message(
         creds,
@@ -894,6 +922,271 @@ async fn deliver_calendar_mutation(
     send_result
 }
 
+// --- Multi-Provider Calendar Offline Replay ---
+async fn deliver_provider_calendar_mutation(
+    ctx: &AppCtx,
+    mutation: &ferryx_mail_core::services::offline_queue::PendingMutation,
+) -> Result<()> {
+    let payload: serde_json::Value =
+        serde_json::from_str(mutation.payload_json.as_deref().unwrap_or("{}"))?;
+    let provider_hint = payload
+        .get("provider")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            let event_id = mutation.calendar_event_id.as_deref()?;
+            ctx.with_db(|conn| {
+                Ok(conn
+                    .query_row(
+                        "SELECT source FROM calendar_events WHERE id = ?1 AND account_id = ?2",
+                        params![event_id, &mutation.account_id],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .ok())
+            })
+            .ok()
+            .flatten()
+        })
+        .unwrap_or_else(|| "google".to_string());
+
+    if provider_hint == "microsoft" {
+        return deliver_microsoft_calendar_mutation(ctx, mutation, &payload).await;
+    }
+    if provider_hint == "caldav" {
+        return deliver_caldav_calendar_mutation(ctx, mutation, &payload).await;
+    }
+    deliver_google_calendar_mutation(ctx, mutation).await
+}
+
+async fn deliver_microsoft_calendar_mutation(
+    ctx: &AppCtx,
+    mutation: &ferryx_mail_core::services::offline_queue::PendingMutation,
+    payload: &serde_json::Value,
+) -> Result<()> {
+    match mutation.mutation_type.as_str() {
+        "calendar_delete" => {
+            let ext_id = payload
+                .get("external_id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ferryx_mail_core::error::AppError::Validation(
+                        "Missing external_id for Microsoft calendar_delete".into(),
+                    )
+                })?;
+            crate::ffi::calendar_providers::microsoft::delete_microsoft_event(
+                ctx,
+                &mutation.account_id,
+                ext_id,
+            )
+            .await
+        }
+        "calendar_rsvp" => {
+            let ext_id = payload
+                .get("external_id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ferryx_mail_core::error::AppError::Validation(
+                        "Missing external_id for Microsoft calendar_rsvp".into(),
+                    )
+                })?;
+            let status = payload
+                .get("rsvp_status")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("accepted");
+            crate::ffi::calendar_providers::microsoft::rsvp_microsoft_event(
+                ctx,
+                &mutation.account_id,
+                ext_id,
+                status,
+            )
+            .await
+        }
+        "calendar_create" => {
+            let event_id = mutation.calendar_event_id.as_deref().ok_or_else(|| {
+                ferryx_mail_core::error::AppError::Validation("Missing calendar event ID".into())
+            })?;
+            let calendar_id = payload
+                .get("calendar_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("primary")
+                .to_string();
+            let req: CreateEventRequest = serde_json::from_value(
+                payload.get("request").cloned().unwrap_or_else(|| payload.clone()),
+            )?;
+            let ev = crate::ffi::calendar_providers::microsoft::create_microsoft_event(
+                ctx,
+                &mutation.account_id,
+                &calendar_id,
+                &req,
+            )
+            .await?;
+            ctx.with_db(|conn| {
+                let tx = conn.unchecked_transaction()?;
+                tx.execute(
+                    "UPDATE calendar_events SET source = 'microsoft', external_id = ?1, google_calendar_id = ?2
+                     WHERE id = ?3 AND account_id = ?4",
+                    params![&ev.id, &calendar_id, event_id, &mutation.account_id],
+                )?;
+                crate::ffi::calendar_providers::microsoft::upsert_microsoft_event(
+                    &tx,
+                    &mutation.account_id,
+                    &calendar_id,
+                    &ev,
+                )?;
+                tx.commit()?;
+                Ok(())
+            })
+        }
+        "calendar_update" => {
+            let ext_id = payload
+                .get("external_id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ferryx_mail_core::error::AppError::Validation(
+                        "Missing external_id for Microsoft calendar_update".into(),
+                    )
+                })?;
+            let req: UpdateEventRequest = serde_json::from_value(
+                payload.get("request").cloned().unwrap_or_else(|| payload.clone()),
+            )?;
+            let ev = crate::ffi::calendar_providers::microsoft::update_microsoft_event(
+                ctx,
+                &mutation.account_id,
+                ext_id,
+                &req,
+            )
+            .await?;
+            let calendar_id = payload
+                .get("calendar_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("primary");
+            ctx.with_db(|conn| {
+                let tx = conn.unchecked_transaction()?;
+                crate::ffi::calendar_providers::microsoft::upsert_microsoft_event(
+                    &tx,
+                    &mutation.account_id,
+                    calendar_id,
+                    &ev,
+                )?;
+                tx.commit()?;
+                Ok(())
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
+async fn deliver_caldav_calendar_mutation(
+    ctx: &AppCtx,
+    mutation: &ferryx_mail_core::services::offline_queue::PendingMutation,
+    payload: &serde_json::Value,
+) -> Result<()> {
+    match mutation.mutation_type.as_str() {
+        "calendar_delete" => {
+            let href = payload
+                .get("external_id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ferryx_mail_core::error::AppError::Validation(
+                        "Missing external_id for CalDAV calendar_delete".into(),
+                    )
+                })?;
+            let etag = payload.get("etag").and_then(serde_json::Value::as_str);
+            crate::ffi::calendar_providers::caldav::delete_caldav_event(
+                ctx,
+                &mutation.account_id,
+                href,
+                etag,
+            )
+            .await
+        }
+        "calendar_create" => {
+            let event_id = mutation.calendar_event_id.as_deref().ok_or_else(|| {
+                ferryx_mail_core::error::AppError::Validation("Missing calendar event ID".into())
+            })?;
+            let col_url = payload
+                .get("calendar_id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ferryx_mail_core::error::AppError::Validation(
+                        "Missing calendar_id for CalDAV calendar_create".into(),
+                    )
+                })?;
+            let req: CreateEventRequest = serde_json::from_value(
+                payload.get("request").cloned().unwrap_or_else(|| payload.clone()),
+            )?;
+            let created = crate::ffi::calendar_providers::caldav::create_caldav_event(
+                ctx,
+                &mutation.account_id,
+                col_url,
+                &req,
+            )
+            .await?;
+            ctx.with_db(|conn| {
+                conn.execute(
+                    "UPDATE calendar_events
+                     SET source = 'caldav', external_id = ?1, uid = ?2, etag = ?3, raw_ics = ?4, google_calendar_id = ?5
+                     WHERE id = ?6 AND account_id = ?7",
+                    params![
+                        created.href,
+                        created.uid,
+                        created.etag,
+                        created.raw_ics,
+                        col_url,
+                        event_id,
+                        &mutation.account_id
+                    ],
+                )?;
+                Ok(())
+            })
+        }
+        "calendar_update" => {
+            let event_id = mutation.calendar_event_id.as_deref().ok_or_else(|| {
+                ferryx_mail_core::error::AppError::Validation("Missing calendar event ID".into())
+            })?;
+            let href = payload
+                .get("external_id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ferryx_mail_core::error::AppError::Validation(
+                        "Missing external_id for CalDAV calendar_update".into(),
+                    )
+                })?;
+            let uid = payload
+                .get("uid")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(event_id);
+            let etag = payload.get("etag").and_then(serde_json::Value::as_str);
+            let req: UpdateEventRequest = serde_json::from_value(
+                payload.get("request").cloned().unwrap_or_else(|| payload.clone()),
+            )?;
+            let updated = crate::ffi::calendar_providers::caldav::update_caldav_event(
+                ctx,
+                &mutation.account_id,
+                href,
+                uid,
+                etag,
+                &req,
+            )
+            .await?;
+            ctx.with_db(|conn| {
+                conn.execute(
+                    "UPDATE calendar_events SET etag = ?1, raw_ics = ?2 WHERE id = ?3 AND account_id = ?4",
+                    params![updated.etag, updated.raw_ics, event_id, &mutation.account_id],
+                )?;
+                Ok(())
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
 // --- Google Calendar Client & Write Helpers ---
 async fn deliver_google_calendar_mutation(
     ctx: &AppCtx,
@@ -902,53 +1195,168 @@ async fn deliver_google_calendar_mutation(
     let payload: serde_json::Value =
         serde_json::from_str(mutation.payload_json.as_deref().unwrap_or("{}"))?;
     let required = |key: &str| -> Result<&str> {
-        payload.get(key).and_then(serde_json::Value::as_str)
+        payload
+            .get(key)
+            .and_then(serde_json::Value::as_str)
             .filter(|value| !value.is_empty())
-            .ok_or_else(|| ferryx_mail_core::error::AppError::Validation(
-                format!("Missing {} payload field: {key}", mutation.mutation_type)
-            ).into())
+            .ok_or_else(|| {
+                ferryx_mail_core::error::AppError::Validation(format!(
+                    "Missing {} payload field: {key}",
+                    mutation.mutation_type
+                ))
+                .into()
+            })
     };
     if mutation.mutation_type == "calendar_delete" {
         return google_calendar_delete_event_internal(
-            ctx, &mutation.account_id, required("calendar_id")?, required("external_id")?,
-        ).await;
+            ctx,
+            &mutation.account_id,
+            required("calendar_id")?,
+            required("external_id")?,
+        )
+        .await;
     }
     let event_id = mutation.calendar_event_id.as_deref().ok_or_else(|| {
         ferryx_mail_core::error::AppError::Validation("Missing calendar event ID".into())
     })?;
+    if mutation.mutation_type == "calendar_rsvp" {
+        let (cal_id, ext_id, account_email): (String, String, String) = ctx.with_db(|conn| {
+            let (cal_id, ext_id): (String, String) = conn.query_row(
+                "SELECT COALESCE(google_calendar_id, 'primary'), COALESCE(external_id, '')
+                 FROM calendar_events WHERE id = ?1 AND account_id = ?2",
+                params![event_id, &mutation.account_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let email: String = conn.query_row(
+                "SELECT email FROM accounts WHERE id = ?1",
+                [&mutation.account_id],
+                |row| row.get(0),
+            )?;
+            Ok((cal_id, ext_id, email))
+        })?;
+        if ext_id.is_empty() {
+            return Ok(());
+        }
+        let rsvp_status = payload
+            .get("rsvp_status")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("accepted");
+        let gevent = google_calendar_update_rsvp_internal(
+            ctx,
+            &mutation.account_id,
+            &cal_id,
+            &ext_id,
+            &account_email,
+            rsvp_status,
+        )
+        .await?;
+        return ctx.with_db(|conn| {
+            upsert_event(conn, &mutation.account_id, Some(&account_email), &cal_id, &gevent)?;
+            Ok(())
+        });
+    }
+    if mutation.mutation_type == "calendar_update" {
+        let (cal_id, ext_id, account_email): (String, String, String) = ctx.with_db(|conn| {
+            let (cal_id, ext_id): (String, String) = conn.query_row(
+                "SELECT COALESCE(google_calendar_id, 'primary'), COALESCE(external_id, '')
+                 FROM calendar_events WHERE id = ?1 AND account_id = ?2",
+                params![event_id, &mutation.account_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let email: String = conn.query_row(
+                "SELECT email FROM accounts WHERE id = ?1",
+                [&mutation.account_id],
+                |row| row.get(0),
+            )?;
+            Ok((cal_id, ext_id, email))
+        })?;
+        if ext_id.is_empty() {
+            return Ok(());
+        }
+        let gevent = google_calendar_update_event_internal(
+            ctx,
+            &mutation.account_id,
+            &cal_id,
+            &ext_id,
+            payload,
+        )
+        .await?;
+        return ctx.with_db(|conn| {
+            upsert_event(conn, &mutation.account_id, Some(&account_email), &cal_id, &gevent)?;
+            Ok(())
+        });
+    }
     let (calendar_id, event) = if mutation.mutation_type == "calendar_create" {
-        let calendar_id: String = {
-            let db = ctx.pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
-            db.query_row(
-                "SELECT google_calendar_id FROM calendar_events WHERE id=?1 AND account_id=?2",
-                params![event_id, mutation.account_id], |row| row.get(0),
-            )?
-        };
+        let calendar_id: String = with_db_blocking(ctx, {
+            let event_id = event_id.to_owned();
+            let account_id = mutation.account_id.clone();
+            move |db| {
+                Ok(db.query_row(
+                    "SELECT google_calendar_id FROM calendar_events WHERE id=?1 AND account_id=?2",
+                    params![event_id, account_id],
+                    |row| row.get(0),
+                )?)
+            }
+        })
+        .await?;
         let event = google_calendar_create_event_internal(
-            ctx, &mutation.account_id, &calendar_id, payload,
-        ).await?;
+            ctx,
+            &mutation.account_id,
+            &calendar_id,
+            payload,
+        )
+        .await?;
         (calendar_id, event)
     } else {
         let destination = required("destination_calendar_id")?;
         let event = google_calendar_move_event_internal(
-            ctx, &mutation.account_id, required("calendar_id")?, required("external_id")?, destination,
-        ).await?;
+            ctx,
+            &mutation.account_id,
+            required("calendar_id")?,
+            required("external_id")?,
+            destination,
+        )
+        .await?;
         (destination.to_owned(), event)
     };
-    let mut db = ctx.pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
-    let tx = db.transaction()?;
-    let account_email: String = tx.query_row(
-        "SELECT email FROM accounts WHERE id=?1", [&mutation.account_id], |row| row.get(0),
-    )?;
-    // Bind the remote identity before upsert so it updates the local event,
-    // preserving its ID and local-only metadata rather than inserting a duplicate.
-    tx.execute(
-        "UPDATE calendar_events SET source='google', external_id=?1, google_calendar_id=?2 WHERE id=?3 AND account_id=?4",
-        params![event.id, calendar_id, event_id, mutation.account_id],
-    )?;
-    upsert_event(&tx, &mutation.account_id, Some(&account_email), &calendar_id, &event)?;
-    tx.commit()?;
+    with_db_blocking(ctx, {
+        let account_id = mutation.account_id.clone();
+        let event_id = event_id.to_owned();
+        move |db| {
+            let tx = db.transaction()?;
+            let account_email: String = tx.query_row(
+                "SELECT email FROM accounts WHERE id=?1",
+                [&account_id],
+                |row| row.get(0),
+            )?;
+            // Bind the remote identity before upsert so it updates the local event,
+            // preserving its ID and local-only metadata rather than inserting a duplicate.
+            tx.execute(
+                "UPDATE calendar_events SET source='google', external_id=?1, google_calendar_id=?2 WHERE id=?3 AND account_id=?4",
+                params![event.id, calendar_id, event_id, account_id],
+            )?;
+            upsert_event(&tx, &account_id, Some(&account_email), &calendar_id, &event)?;
+            tx.commit()?;
+            Ok(())
+        }
+    })
+    .await?;
     Ok(())
+}
+
+static CALENDAR_HTTP_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+
+fn shared_calendar_http_client() -> std::result::Result<reqwest::Client, MailFfiError> {
+    if let Some(client) = CALENDAR_HTTP_CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let built = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| {
+            MailFfiError::Core(ferryx_mail_core::error::AppError::Network(e.to_string()))
+        })?;
+    Ok(CALENDAR_HTTP_CLIENT.get_or_init(|| built).clone())
 }
 
 async fn get_client_and_token(
@@ -959,8 +1367,7 @@ async fn get_client_and_token(
     let credential_key = ctx.credential_key;
     let account_id = account_id.to_owned();
     let resolved = tokio::task::spawn_blocking(move || {
-        let db = pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
-        resolve_account_auth(&db, &credential_key, &account_id)
+        resolve_account_auth_pooled(&pool, &credential_key, &account_id)
     })
     .await
     .map_err(|e| MailFfiError::Internal(format!("calendar auth task: {e}")))??;
@@ -972,10 +1379,7 @@ async fn get_client_and_token(
             )))
         }
     };
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Network(e.to_string())))?;
+    let client = shared_calendar_http_client()?;
     Ok((client, access_token))
 }
 
@@ -1674,53 +2078,151 @@ fn upsert_calendar(db: &rusqlite::Connection, account_id: &str, cal: &GCalListIt
     Ok(())
 }
 
+const CALENDAR_FETCH_CONCURRENCY: usize = 4;
+
+enum CalendarFetchResult {
+    Synced {
+        cal_id: String,
+        events: Vec<GEvent>,
+        next_sync_token: Option<String>,
+    },
+    Failed {
+        cal_id: String,
+        stored_token: Option<String>,
+        error: String,
+    },
+    Skipped,
+}
+
+fn ensure_calendar_sync_schema(db: &rusqlite::Connection) -> std::result::Result<(), MailFfiError> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS calendar_sync_state (
+            account_id TEXT NOT NULL,
+            calendar_id TEXT NOT NULL,
+            sync_token TEXT,
+            last_synced_at TEXT,
+            last_error TEXT,
+            PRIMARY KEY (account_id, calendar_id),
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+        );",
+    )?;
+    let _ = db.execute_batch(
+        "ALTER TABLE calendar_events ADD COLUMN source TEXT NOT NULL DEFAULT 'local';",
+    );
+    let _ = db.execute_batch("ALTER TABLE calendar_events ADD COLUMN external_id TEXT;");
+    let _ = db.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_calendar_events_external
+            ON calendar_events(account_id, source, external_id)
+            WHERE external_id IS NOT NULL;",
+    );
+    Ok(())
+}
+
+async fn fetch_calendar_events_with_resync(
+    client: &reqwest::Client,
+    access_token: &str,
+    cal_id: String,
+    stored_token: Option<String>,
+) -> CalendarFetchResult {
+    let outcome = match fetch_events(client, access_token, &cal_id, stored_token.as_deref()).await {
+        Ok(o) => o,
+        Err(e) => {
+            return CalendarFetchResult::Failed {
+                cal_id,
+                stored_token,
+                error: e.to_string(),
+            };
+        }
+    };
+
+    match outcome {
+        FetchEventsOutcome::Done {
+            events,
+            next_sync_token,
+        } => CalendarFetchResult::Synced {
+            cal_id,
+            events,
+            next_sync_token,
+        },
+        FetchEventsOutcome::ResyncRequired => {
+            match fetch_events(client, access_token, &cal_id, None).await {
+                Ok(FetchEventsOutcome::Done {
+                    events,
+                    next_sync_token,
+                }) => CalendarFetchResult::Synced {
+                    cal_id,
+                    events,
+                    next_sync_token,
+                },
+                _ => CalendarFetchResult::Skipped,
+            }
+        }
+    }
+}
+
+fn persist_calendar_sync_batch(
+    db: &mut rusqlite::Connection,
+    account_id: &str,
+    account_email: Option<&str>,
+    cal_id: &str,
+    events: &[GEvent],
+    next_sync_token: Option<&str>,
+) -> std::result::Result<(u32, u32, u32), MailFfiError> {
+    let tx = db.transaction()?;
+    let mut upserted: u32 = 0;
+    let mut deleted: u32 = 0;
+    let mut auto_declined: u32 = 0;
+
+    for event in events {
+        match upsert_event(&tx, account_id, account_email, cal_id, event) {
+            Ok(UpsertOutcome::Inserted) | Ok(UpsertOutcome::Updated) => upserted += 1,
+            Ok(UpsertOutcome::AutoDeclined) => {
+                upserted += 1;
+                auto_declined += 1;
+            }
+            Ok(UpsertOutcome::Deleted) => deleted += 1,
+            _ => {}
+        }
+    }
+
+    let now = chrono::Utc::now().to_rfc3339();
+    tx.execute(
+        "INSERT INTO calendar_sync_state (account_id, calendar_id, sync_token, last_synced_at, last_error)
+         VALUES (?1, ?2, ?3, ?4, NULL)
+         ON CONFLICT(account_id, calendar_id) DO UPDATE SET
+            sync_token = excluded.sync_token,
+            last_synced_at = excluded.last_synced_at,
+            last_error = NULL",
+        params![account_id, cal_id, next_sync_token, now],
+    )?;
+    tx.commit()?;
+    Ok((upserted, deleted, auto_declined))
+}
+
 pub(crate) async fn sync_internal(
     ctx: &AppCtx,
     account_id: &str,
 ) -> std::result::Result<GoogleCalendarSyncResult, MailFfiError> {
-    {
-        let db = ctx
-            .pool
-            .get()
-            .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-        db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS calendar_sync_state (
-                account_id TEXT NOT NULL,
-                calendar_id TEXT NOT NULL,
-                sync_token TEXT,
-                last_synced_at TEXT,
-                last_error TEXT,
-                PRIMARY KEY (account_id, calendar_id),
-                FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
-            );",
-        )?;
-        let _ = db.execute_batch(
-            "ALTER TABLE calendar_events ADD COLUMN source TEXT NOT NULL DEFAULT 'local';",
-        );
-        let _ = db.execute_batch("ALTER TABLE calendar_events ADD COLUMN external_id TEXT;");
-        let _ = db.execute_batch(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_calendar_events_external
-                ON calendar_events(account_id, source, external_id)
-                WHERE external_id IS NOT NULL;",
-        );
-    }
-
     let (auth_type, account_email): (String, Option<String>) = {
-        let db = ctx
-            .pool
-            .get()
-            .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-        db.query_row(
-            "SELECT auth_type, email FROM accounts WHERE id = ?1",
-            params![account_id],
-            |row| {
-                Ok((
-                    row.get::<_, Option<String>>(0)?.unwrap_or_default(),
-                    row.get::<_, Option<String>>(1)?,
-                ))
-            },
-        )
-        .map_err(|_| MailFfiError::AccountNotFound(account_id.to_string()))?
+        let pool = ctx.pool.clone();
+        let account_id = account_id.to_owned();
+        tokio::task::spawn_blocking(move || -> std::result::Result<_, MailFfiError> {
+            let db = pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
+            ensure_calendar_sync_schema(&db)?;
+            db.query_row(
+                "SELECT auth_type, email FROM accounts WHERE id = ?1",
+                params![account_id],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                        row.get::<_, Option<String>>(1)?,
+                    ))
+                },
+            )
+            .map_err(|_| MailFfiError::AccountNotFound(account_id))
+        })
+        .await
+        .map_err(|e| MailFfiError::Internal(format!("calendar sync init task: {e}")))??
     };
     if auth_type != "oauth2_gmail" {
         return Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Validation(
@@ -1749,16 +2251,20 @@ pub(crate) async fn sync_internal(
         Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Network(msg)))
             if msg.contains("HTTP 401") || msg.contains("HTTP 403") =>
         {
-            let db = ctx
-                .pool
-                .get()
-                .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-            let _ = db.execute(
-                "INSERT INTO calendar_sync_state (account_id, calendar_id, sync_token, last_synced_at, last_error)
-                 VALUES (?1, '*', NULL, ?2, ?3)
-                 ON CONFLICT(account_id, calendar_id) DO UPDATE SET last_error = excluded.last_error, last_synced_at = excluded.last_synced_at",
-                params![account_id, chrono::Utc::now().to_rfc3339(), msg],
-            );
+            let pool = ctx.pool.clone();
+            let account_id = account_id.to_owned();
+            tokio::task::spawn_blocking(move || {
+                if let Ok(db) = pool.get() {
+                    let _ = db.execute(
+                        "INSERT INTO calendar_sync_state (account_id, calendar_id, sync_token, last_synced_at, last_error)
+                         VALUES (?1, '*', NULL, ?2, ?3)
+                         ON CONFLICT(account_id, calendar_id) DO UPDATE SET last_error = excluded.last_error, last_synced_at = excluded.last_synced_at",
+                        params![account_id, chrono::Utc::now().to_rfc3339(), msg],
+                    );
+                }
+            })
+            .await
+            .map_err(|e| MailFfiError::Internal(format!("calendar sync error task: {e}")))?;
             return Ok(GoogleCalendarSyncResult {
                 calendars_synced: 0,
                 events_upserted: 0,
@@ -1769,95 +2275,97 @@ pub(crate) async fn sync_internal(
         Err(e) => return Err(e),
     };
 
+    let calendars_count = calendars.len() as u32;
+    let cal_plans: Vec<(String, Option<String>)> = {
+        let pool = ctx.pool.clone();
+        let account_id = account_id.to_owned();
+        tokio::task::spawn_blocking(move || -> std::result::Result<_, MailFfiError> {
+            let mut db = pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
+            let tx = db.transaction()?;
+            let mut plans = Vec::with_capacity(calendars.len());
+            for cal in &calendars {
+                let _ = upsert_calendar(&tx, &account_id, cal);
+                let stored_token: Option<String> = tx
+                    .query_row(
+                        "SELECT sync_token FROM calendar_sync_state WHERE account_id = ?1 AND calendar_id = ?2",
+                        params![account_id, cal.id],
+                        |row| row.get(0),
+                    )
+                    .ok()
+                    .flatten();
+                plans.push((cal.id.clone(), stored_token));
+            }
+            tx.commit()?;
+            Ok(plans)
+        })
+        .await
+        .map_err(|e| MailFfiError::Internal(format!("calendar metadata task: {e}")))??
+    };
+
+    use futures::stream::{self, StreamExt};
+
     let mut events_upserted: u32 = 0;
     let mut events_deleted: u32 = 0;
     let mut auto_declined: u32 = 0;
 
-    for cal in &calendars {
-        {
-            let db = ctx
-                .pool
-                .get()
-                .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-            let _ = upsert_calendar(&db, account_id, cal);
-        }
-
-        let stored_token: Option<String> = {
-            let db = ctx
-                .pool
-                .get()
-                .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-            db.query_row(
-                "SELECT sync_token FROM calendar_sync_state WHERE account_id = ?1 AND calendar_id = ?2",
-                params![account_id, cal.id],
-                |row| row.get(0),
-            )
-            .ok()
-            .flatten()
-        };
-
-        let outcome = match fetch_events(&client, &access_token, &cal.id, stored_token.as_deref())
-            .await
-        {
-            Ok(o) => o,
-            Err(e) => {
-                let db = ctx
-                    .pool
-                    .get()
-                    .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                let _ = db.execute(
-                    "INSERT INTO calendar_sync_state (account_id, calendar_id, sync_token, last_synced_at, last_error)
-                     VALUES (?1, ?2, ?3, ?4, ?5)
-                     ON CONFLICT(account_id, calendar_id) DO UPDATE SET last_synced_at = excluded.last_synced_at, last_error = excluded.last_error",
-                    params![account_id, cal.id, stored_token, chrono::Utc::now().to_rfc3339(), e.to_string()],
-                );
-                continue;
+    let mut fetches = stream::iter(cal_plans)
+        .map(|(cal_id, stored_token)| {
+            let client = client.clone();
+            let access_token = access_token.clone();
+            async move {
+                fetch_calendar_events_with_resync(&client, &access_token, cal_id, stored_token).await
             }
-        };
+        })
+        .buffer_unordered(CALENDAR_FETCH_CONCURRENCY);
 
-        let (events, next_sync_token) = match outcome {
-            FetchEventsOutcome::Done {
+    while let Some(fetch_result) = fetches.next().await {
+        match fetch_result {
+            CalendarFetchResult::Synced {
+                cal_id,
                 events,
                 next_sync_token,
-            } => (events, next_sync_token),
-            FetchEventsOutcome::ResyncRequired => {
-                match fetch_events(&client, &access_token, &cal.id, None).await {
-                    Ok(FetchEventsOutcome::Done {
-                        events,
-                        next_sync_token,
-                    }) => (events, next_sync_token),
-                    _ => continue,
-                }
+            } => {
+                let pool = ctx.pool.clone();
+                let account_id = account_id.to_owned();
+                let account_email = account_email.clone();
+                let (upserted, deleted, declined) = tokio::task::spawn_blocking(move || {
+                    let mut db = pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
+                    persist_calendar_sync_batch(
+                        &mut db,
+                        &account_id,
+                        account_email.as_deref(),
+                        &cal_id,
+                        &events,
+                        next_sync_token.as_deref(),
+                    )
+                })
+                .await
+                .map_err(|e| MailFfiError::Internal(format!("calendar upsert batch task: {e}")))??;
+                events_upserted += upserted;
+                events_deleted += deleted;
+                auto_declined += declined;
             }
-        };
-
-        {
-            let db = ctx
-                .pool
-                .get()
-                .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-            for event in &events {
-                match upsert_event(&db, account_id, account_email.as_deref(), &cal.id, event) {
-                    Ok(UpsertOutcome::Inserted) | Ok(UpsertOutcome::Updated) => events_upserted += 1,
-                    Ok(UpsertOutcome::AutoDeclined) => {
-                        events_upserted += 1;
-                        auto_declined += 1;
+            CalendarFetchResult::Failed {
+                cal_id,
+                stored_token,
+                error,
+            } => {
+                let pool = ctx.pool.clone();
+                let account_id = account_id.to_owned();
+                tokio::task::spawn_blocking(move || {
+                    if let Ok(db) = pool.get() {
+                        let _ = db.execute(
+                            "INSERT INTO calendar_sync_state (account_id, calendar_id, sync_token, last_synced_at, last_error)
+                             VALUES (?1, ?2, ?3, ?4, ?5)
+                             ON CONFLICT(account_id, calendar_id) DO UPDATE SET last_synced_at = excluded.last_synced_at, last_error = excluded.last_error",
+                            params![account_id, cal_id, stored_token, chrono::Utc::now().to_rfc3339(), error],
+                        );
                     }
-                    Ok(UpsertOutcome::Deleted) => events_deleted += 1,
-                    _ => {}
-                }
+                })
+                .await
+                .map_err(|e| MailFfiError::Internal(format!("calendar error-state task: {e}")))?;
             }
-
-            let now = chrono::Utc::now().to_rfc3339();
-            db.execute(
-                "INSERT INTO calendar_sync_state (account_id, calendar_id, sync_token, last_synced_at, last_error)
-                 VALUES (?1, ?2, ?3, ?4, NULL)
-                 ON CONFLICT(account_id, calendar_id) DO UPDATE SET
-                    sync_token = excluded.sync_token,
-                    last_synced_at = excluded.last_synced_at,
-                    last_error = NULL",
-                params![account_id, cal.id, next_sync_token, now],
-            )?;
+            CalendarFetchResult::Skipped => {}
         }
     }
 
@@ -1865,7 +2373,7 @@ pub(crate) async fn sync_internal(
         crate::ffi::emit_calendar_auto_declined_event(account_id, auto_declined);
     }
     Ok(GoogleCalendarSyncResult {
-        calendars_synced: calendars.len() as u32,
+        calendars_synced: calendars_count,
         events_upserted,
         events_deleted,
         reauthorize_required: false,
@@ -2550,17 +3058,17 @@ pub extern "C" fn MahoMailUpdateRsvp(
                     Option<String>,
                     Option<String>,
                 );
-                let row: Option<RsvpRow> = {
-                    let db = ctx
-                        .pool
-                        .get()
-                        .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                    db.query_row(
-                        "SELECT account_id, google_calendar_id, source, external_id, uid, summary, dtstart, dtend, organizer, email_id, sequence, start_tz, end_tz FROM calendar_events WHERE id = ?1",
-                        params![event_id],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, row.get(10)?, row.get(11)?, row.get(12)?)),
-                    ).ok()
-                };
+                let row: Option<RsvpRow> = with_db_blocking(&ctx, {
+                    let event_id = event_id.clone();
+                    move |db| {
+                        Ok(db.query_row(
+                            "SELECT account_id, google_calendar_id, source, external_id, uid, summary, dtstart, dtend, organizer, email_id, sequence, start_tz, end_tz FROM calendar_events WHERE id = ?1",
+                            params![event_id],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, row.get(10)?, row.get(11)?, row.get(12)?)),
+                        ).ok())
+                    }
+                })
+                .await?;
 
                 if let Some((
                     account_id,
@@ -2578,20 +3086,66 @@ pub extern "C" fn MahoMailUpdateRsvp(
                     end_tz,
                 )) = row
                 {
-                    if source == "google" {
-                        if let Some(cal_id) = google_calendar_id {
-                            if let Some(ext_id) = external_id {
-                                let account_email: String = {
+                    if source == "microsoft" {
+                        if let Some(ext_id) = external_id {
+                            match crate::ffi::calendar_providers::microsoft::rsvp_microsoft_event(
+                                &ctx,
+                                &account_id,
+                                &ext_id,
+                                &rsvp_status,
+                            )
+                            .await
+                            {
+                                Ok(()) => {}
+                                Err(MailFfiError::Core(
+                                    ferryx_mail_core::error::AppError::Network(_),
+                                )) => {
                                     let db = ctx
                                         .pool
                                         .get()
                                         .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                                    db.query_row(
-                                        "SELECT email FROM accounts WHERE id = ?1",
-                                        [&account_id],
-                                        |row| row.get(0),
-                                    )?
-                                };
+                                    ferryx_mail_core::services::offline_queue::queue_calendar_mutation(
+                                        &db,
+                                        &account_id,
+                                        "calendar_rsvp",
+                                        &event_id,
+                                        Some(
+                                            &serde_json::json!({
+                                                "provider": "microsoft",
+                                                "external_id": ext_id,
+                                                "rsvp_status": rsvp_status,
+                                            })
+                                            .to_string(),
+                                        ),
+                                    )?;
+                                    crate::ffi::emit_pending_mutations_event(&account_id, "queued");
+                                }
+                                Err(err) => return Err(err),
+                            }
+                            let db = ctx
+                                .pool
+                                .get()
+                                .map_err(|e| MailFfiError::Pool(e.to_string()))?;
+                            db.execute(
+                                "UPDATE calendar_events SET rsvp_status = ?1, updated_at = datetime('now') WHERE id = ?2",
+                                params![rsvp_status, event_id],
+                            )?;
+                            return Ok("{}".to_string());
+                        }
+                    } else if source == "google" {
+                        if let Some(cal_id) = google_calendar_id {
+                            if let Some(ext_id) = external_id {
+                                let account_email: String = with_db_blocking(&ctx, {
+                                    let account_id = account_id.clone();
+                                    move |db| {
+                                        Ok(db.query_row(
+                                            "SELECT email FROM accounts WHERE id = ?1",
+                                            [&account_id],
+                                            |row| row.get(0),
+                                        )?)
+                                    }
+                                })
+                                .await?;
 
                                 let gevent_result = google_calendar_update_rsvp_internal(
                                     &ctx,
@@ -2603,100 +3157,114 @@ pub extern "C" fn MahoMailUpdateRsvp(
                                 )
                                 .await;
 
-                                let db = ctx
-                                    .pool
-                                    .get()
-                                    .map_err(|e| MailFfiError::Pool(e.to_string()))?;
                                 match gevent_result {
                                     Ok(gevent) => {
-                                        let _ = db.execute(
-                                            "DELETE FROM pending_mutations WHERE account_id = ?1 AND calendar_event_id = ?2 AND mutation_type IN ('calendar_rsvp', 'calendar_rsvp_reply')",
-                                            params![account_id, event_id],
-                                        );
-                                        upsert_event(
-                                            &db,
-                                            &account_id,
-                                            Some(&account_email),
-                                            &cal_id,
-                                            &gevent,
-                                        )?;
+                                        with_db_blocking(&ctx, {
+                                            let account_id = account_id.clone();
+                                            let event_id = event_id.clone();
+                                            let account_email = account_email.clone();
+                                            let cal_id = cal_id.clone();
+                                            move |db| {
+                                                let _ = db.execute(
+                                                    "DELETE FROM pending_mutations WHERE account_id = ?1 AND calendar_event_id = ?2 AND mutation_type IN ('calendar_rsvp', 'calendar_rsvp_reply')",
+                                                    params![account_id, event_id],
+                                                );
+                                                upsert_event(
+                                                    db,
+                                                    &account_id,
+                                                    Some(&account_email),
+                                                    &cal_id,
+                                                    &gevent,
+                                                )?;
+                                                Ok(())
+                                            }
+                                        })
+                                        .await?;
                                     }
                                     Err(MailFfiError::Core(
                                         ferryx_mail_core::error::AppError::Network(_),
                                     )) => {
-                                        ferryx_mail_core::services::offline_queue::queue_calendar_mutation(
-                                            &db,
-                                            &account_id,
-                                            "calendar_rsvp",
-                                            &event_id,
-                                            Some(&rsvp_status),
-                                        )?;
+                                        with_db_blocking(&ctx, {
+                                            let account_id = account_id.clone();
+                                            let event_id = event_id.clone();
+                                            let rsvp_status = rsvp_status.clone();
+                                            move |db| {
+                                                ferryx_mail_core::services::offline_queue::queue_calendar_mutation(
+                                                    db,
+                                                    &account_id,
+                                                    "calendar_rsvp",
+                                                    &event_id,
+                                                    Some(&rsvp_status),
+                                                )?;
+                                                db.execute(
+                                                    "UPDATE calendar_events SET rsvp_status = ?1, updated_at = datetime('now') WHERE id = ?2",
+                                                    params![rsvp_status, event_id],
+                                                )?;
+                                                Ok(())
+                                            }
+                                        })
+                                        .await?;
                                         crate::ffi::emit_pending_mutations_event(&account_id, "queued");
-                                        db.execute(
-                                            "UPDATE calendar_events SET rsvp_status = ?1, updated_at = datetime('now') WHERE id = ?2",
-                                            params![rsvp_status, event_id],
-                                        )?;
                                     }
                                     Err(e) => return Err(e),
                                 }
                             }
                         }
                     } else {
-                        let rsvp_ctx = {
-                            let db = ctx
-                                .pool
-                                .get()
-                                .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                            let organizer_line = match organizer.filter(|s| !s.trim().is_empty()) {
-                                Some(o) => o,
-                                None => {
-                                    db.execute(
-                                        "UPDATE calendar_events SET rsvp_status = ?1, updated_at = datetime('now') WHERE id = ?2 AND account_id = ?3",
-                                        params![rsvp_status, event_id, account_id],
-                                    )?;
-                                    let record = db.query_row(
-                                        "SELECT ce.id, ce.account_id, ce.email_id, ce.uid, ce.summary, ce.description, \
-                                                ce.dtstart, ce.dtend, ce.location, ce.organizer, ce.status, ce.rsvp_status, \
-                                                ce.recurrence_rule, ce.all_day, ce.created_at, ce.updated_at, \
-                                                ce.google_calendar_id, ce.start_tz, ce.end_tz, ce.recurring_event_id, \
-                                                ce.attendees_json, ce.reminders_json, ce.color, ce.hangout_link, \
-                                                NULL AS calendar_color, NULL AS calendar_summary, \
-                                                ce.category, ce.travel_time_minutes, ce.event_type \
-                                         FROM calendar_events ce WHERE ce.id = ?1",
-                                        params![event_id],
-                                        map_calendar_event,
-                                    )?;
-                                    let json_res = serde_json::to_string(&record)?;
-                                    return Ok(json_res);
-                                }
-                            };
-
-                            let organizer_email = extract_bare_email(&organizer_line);
-
-                            let (attendee_email, attendee_name): (String, Option<String>) = db
-                                .query_row(
-                                    "SELECT email, display_name FROM accounts WHERE id = ?1",
-                                    [&account_id],
-                                    |row| Ok((row.get(0)?, row.get(1)?)),
+                        let Some(organizer_line) = organizer.filter(|s| !s.trim().is_empty()) else {
+                            return with_db_blocking(&ctx, move |db| {
+                                db.execute(
+                                    "UPDATE calendar_events SET rsvp_status = ?1, updated_at = datetime('now') WHERE id = ?2 AND account_id = ?3",
+                                    params![rsvp_status, event_id, account_id],
                                 )?;
+                                let record = db.query_row(
+                                    "SELECT ce.id, ce.account_id, ce.email_id, ce.uid, ce.summary, ce.description, \
+                                            ce.dtstart, ce.dtend, ce.location, ce.organizer, ce.status, ce.rsvp_status, \
+                                            ce.recurrence_rule, ce.all_day, ce.created_at, ce.updated_at, \
+                                            ce.google_calendar_id, ce.start_tz, ce.end_tz, ce.recurring_event_id, \
+                                            ce.attendees_json, ce.reminders_json, ce.color, ce.hangout_link, \
+                                            NULL AS calendar_color, NULL AS calendar_summary, \
+                                            ce.category, ce.travel_time_minutes, ce.event_type \
+                                     FROM calendar_events ce WHERE ce.id = ?1",
+                                    params![event_id],
+                                    map_calendar_event,
+                                )?;
+                                Ok(serde_json::to_string(&record)?)
+                            })
+                            .await;
+                        };
 
-                            IcsRsvpContext {
-                                account_id: account_id.clone(),
-                                event_id: event_id.clone(),
-                                rsvp_status: rsvp_status.clone(),
-                                uid,
-                                sequence: sequence.unwrap_or_else(|| "0".to_string()),
-                                dtstart,
-                                dtend,
-                                start_tz,
-                                end_tz,
-                                summary,
-                                organizer_line,
-                                organizer_email,
-                                attendee_email,
-                                attendee_name,
-                                email_id,
-                            }
+                        let organizer_email = extract_bare_email(&organizer_line);
+
+                        let (attendee_email, attendee_name): (String, Option<String>) =
+                            with_db_blocking(&ctx, {
+                                let account_id = account_id.clone();
+                                move |db| {
+                                    Ok(db.query_row(
+                                        "SELECT email, display_name FROM accounts WHERE id = ?1",
+                                        [&account_id],
+                                        |row| Ok((row.get(0)?, row.get(1)?)),
+                                    )?)
+                                }
+                            })
+                            .await?;
+
+                        let rsvp_ctx = IcsRsvpContext {
+                            account_id: account_id.clone(),
+                            event_id: event_id.clone(),
+                            rsvp_status: rsvp_status.clone(),
+                            uid,
+                            sequence: sequence.unwrap_or_else(|| "0".to_string()),
+                            dtstart,
+                            dtend,
+                            start_tz,
+                            end_tz,
+                            summary,
+                            organizer_line,
+                            organizer_email,
+                            attendee_email,
+                            attendee_name,
+                            email_id,
                         };
 
                         send_ics_rsvp_reply(&ctx, rsvp_ctx).await?;
@@ -2707,24 +3275,22 @@ pub extern "C" fn MahoMailUpdateRsvp(
                     )));
                 }
 
-                let db = ctx
-                    .pool
-                    .get()
-                    .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                let record = db.query_row(
-                    "SELECT ce.id, ce.account_id, ce.email_id, ce.uid, ce.summary, ce.description, \
-                            ce.dtstart, ce.dtend, ce.location, ce.organizer, ce.status, ce.rsvp_status, \
-                            ce.recurrence_rule, ce.all_day, ce.created_at, ce.updated_at, \
-                            ce.google_calendar_id, ce.start_tz, ce.end_tz, ce.recurring_event_id, \
-                            ce.attendees_json, ce.reminders_json, ce.color, ce.hangout_link, \
-                            NULL AS calendar_color, NULL AS calendar_summary, \
-                            ce.category, ce.travel_time_minutes, ce.event_type \
-                     FROM calendar_events ce WHERE ce.id = ?1",
-                    params![event_id],
-                    map_calendar_event,
-                )?;
-                let json_res = serde_json::to_string(&record)?;
-                Ok(json_res)
+                with_db_blocking(&ctx, move |db| {
+                    let record = db.query_row(
+                        "SELECT ce.id, ce.account_id, ce.email_id, ce.uid, ce.summary, ce.description, \
+                                ce.dtstart, ce.dtend, ce.location, ce.organizer, ce.status, ce.rsvp_status, \
+                                ce.recurrence_rule, ce.all_day, ce.created_at, ce.updated_at, \
+                                ce.google_calendar_id, ce.start_tz, ce.end_tz, ce.recurring_event_id, \
+                                ce.attendees_json, ce.reminders_json, ce.color, ce.hangout_link, \
+                                NULL AS calendar_color, NULL AS calendar_summary, \
+                                ce.category, ce.travel_time_minutes, ce.event_type \
+                         FROM calendar_events ce WHERE ce.id = ?1",
+                        params![event_id],
+                        map_calendar_event,
+                    )?;
+                    Ok(serde_json::to_string(&record)?)
+                })
+                .await
             })
         })
     })
@@ -2814,17 +3380,17 @@ pub extern "C" fn MahoMailDeleteCalendarEvent(
         };
         accept_read(callback, user_data, move |ctx| {
             Box::pin(async move {
-                let row: Option<CalendarEventLocator> = {
-                    let db = ctx
-                        .pool
-                        .get()
-                        .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                    db.query_row(
-                        "SELECT account_id, google_calendar_id, source, external_id, recurring_event_id FROM calendar_events WHERE id = ?1",
-                        params![event_id],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-                    ).ok()
-                };
+                let row: Option<CalendarEventLocator> = with_db_blocking(&ctx, {
+                    let event_id = event_id.clone();
+                    move |db| {
+                        Ok(db.query_row(
+                            "SELECT account_id, google_calendar_id, source, external_id, recurring_event_id FROM calendar_events WHERE id = ?1",
+                            params![event_id],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                        ).ok())
+                    }
+                })
+                .await?;
 
                 if let Some((
                     account_id,
@@ -2834,20 +3400,110 @@ pub extern "C" fn MahoMailDeleteCalendarEvent(
                     recurring_event_id,
                 )) = row
                 {
-                    if source == "google" {
-                        if let Some(cal_id) = google_calendar_id {
-                            if let Some(ext_id) = external_id {
-                                let access_role: Option<String> = {
+                    if source == "microsoft" {
+                        if let Some(ext_id) = external_id {
+                            let target_id = if delete_scope.as_deref() == Some("all") {
+                                recurring_event_id.unwrap_or(ext_id)
+                            } else {
+                                ext_id
+                            };
+                            match crate::ffi::calendar_providers::microsoft::delete_microsoft_event(
+                                &ctx,
+                                &account_id,
+                                &target_id,
+                            )
+                            .await
+                            {
+                                Ok(()) => {}
+                                Err(MailFfiError::Core(
+                                    ferryx_mail_core::error::AppError::Network(_),
+                                )) => {
                                     let db = ctx
                                         .pool
                                         .get()
                                         .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                                    db.query_row(
-                                        "SELECT access_role FROM google_calendars WHERE account_id = ?1 AND calendar_id = ?2",
-                                        [&account_id, &cal_id],
-                                        |row| row.get(0),
-                                    ).ok().flatten()
-                                };
+                                    ferryx_mail_core::services::offline_queue::queue_calendar_mutation(
+                                        &db,
+                                        &account_id,
+                                        "calendar_delete",
+                                        &event_id,
+                                        Some(
+                                            &serde_json::json!({
+                                                "provider": "microsoft",
+                                                "external_id": target_id,
+                                            })
+                                            .to_string(),
+                                        ),
+                                    )?;
+                                    crate::ffi::emit_pending_mutations_event(&account_id, "queued");
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                    } else if source == "caldav" {
+                        if let Some(href) = external_id {
+                            let etag: Option<String> = ctx
+                                .with_db(|conn| {
+                                    Ok(conn
+                                        .query_row(
+                                            "SELECT etag FROM calendar_events WHERE id = ?1",
+                                            [&event_id],
+                                            |row| row.get::<_, Option<String>>(0),
+                                        )
+                                        .ok()
+                                        .flatten())
+                                })
+                                .unwrap_or(None);
+                            match crate::ffi::calendar_providers::caldav::delete_caldav_event(
+                                &ctx,
+                                &account_id,
+                                &href,
+                                etag.as_deref(),
+                            )
+                            .await
+                            {
+                                Ok(()) => {}
+                                Err(MailFfiError::Core(
+                                    ferryx_mail_core::error::AppError::Network(_),
+                                )) => {
+                                    let db = ctx
+                                        .pool
+                                        .get()
+                                        .map_err(|e| MailFfiError::Pool(e.to_string()))?;
+                                    ferryx_mail_core::services::offline_queue::queue_calendar_mutation(
+                                        &db,
+                                        &account_id,
+                                        "calendar_delete",
+                                        &event_id,
+                                        Some(
+                                            &serde_json::json!({
+                                                "provider": "caldav",
+                                                "external_id": href,
+                                                "etag": etag,
+                                            })
+                                            .to_string(),
+                                        ),
+                                    )?;
+                                    crate::ffi::emit_pending_mutations_event(&account_id, "queued");
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                    } else if source == "google" {
+                        if let Some(cal_id) = google_calendar_id {
+                            if let Some(ext_id) = external_id {
+                                let access_role: Option<String> = with_db_blocking(&ctx, {
+                                    let account_id = account_id.clone();
+                                    let cal_id = cal_id.clone();
+                                    move |db| {
+                                        Ok(db.query_row(
+                                            "SELECT access_role FROM google_calendars WHERE account_id = ?1 AND calendar_id = ?2",
+                                            [&account_id, &cal_id],
+                                            |row| row.get(0),
+                                        ).ok().flatten())
+                                    }
+                                })
+                                .await?;
 
                                 if !matches!(access_role.as_deref(), Some("owner") | Some("writer"))
                                 {
@@ -2875,20 +3531,26 @@ pub extern "C" fn MahoMailDeleteCalendarEvent(
                                     Err(MailFfiError::Core(
                                         ferryx_mail_core::error::AppError::Network(_),
                                     )) => {
-                                        let db = ctx
-                                            .pool
-                                            .get()
-                                            .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                                        ferryx_mail_core::services::offline_queue::queue_calendar_mutation(
-                                            &db,
-                                            &account_id,
-                                            "calendar_delete",
-                                            &event_id,
-                                            Some(&serde_json::json!({
+                                        with_db_blocking(&ctx, {
+                                            let account_id = account_id.clone();
+                                            let event_id = event_id.clone();
+                                            let payload = serde_json::json!({
                                                 "calendar_id": cal_id,
                                                 "external_id": target_id,
-                                            }).to_string()),
-                                        )?;
+                                            })
+                                            .to_string();
+                                            move |db| {
+                                                ferryx_mail_core::services::offline_queue::queue_calendar_mutation(
+                                                    db,
+                                                    &account_id,
+                                                    "calendar_delete",
+                                                    &event_id,
+                                                    Some(&payload),
+                                                )?;
+                                                Ok(())
+                                            }
+                                        })
+                                        .await?;
                                         crate::ffi::emit_pending_mutations_event(&account_id, "queued");
                                     }
                                     Err(e) => return Err(e),
@@ -2898,14 +3560,14 @@ pub extern "C" fn MahoMailDeleteCalendarEvent(
                     }
                 }
 
-                let db = ctx
-                    .pool
-                    .get()
-                    .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                db.execute(
-                    "DELETE FROM calendar_events WHERE id = ?1",
-                    params![event_id],
-                )?;
+                with_db_blocking(&ctx, move |db| {
+                    db.execute(
+                        "DELETE FROM calendar_events WHERE id = ?1",
+                        params![event_id],
+                    )?;
+                    Ok(())
+                })
+                .await?;
                 Ok("{}".to_string())
             })
         })
@@ -2988,37 +3650,177 @@ pub extern "C" fn MahoMailCreateCalendarEvent(
         };
         accept_read(callback, user_data, move |ctx| {
             Box::pin(async move {
-                let calendar_id_res = match req.calendar_id.clone() {
-                    Some(cid) if !cid.is_empty() => Some(cid),
-                    _ => {
-                        let db = ctx
-                            .pool
-                            .get()
-                            .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                        db.query_row(
-                            "SELECT calendar_id FROM google_calendars WHERE account_id = ?1 AND is_primary = 1",
-                            [&req.account_id],
-                            |row| row.get(0),
-                        )
-                        .ok()
+                let (calendar_id_res, access_role, cal_provider) = with_db_blocking(&ctx, {
+                    let req_cal_id = req.calendar_id.clone();
+                    let account_id = req.account_id.clone();
+                    move |db| {
+                        let cal_id = match req_cal_id {
+                            Some(cid) if !cid.is_empty() => Some(cid),
+                            _ => db
+                                .query_row(
+                                    "SELECT calendar_id FROM google_calendars WHERE account_id = ?1 AND is_primary = 1",
+                                    [&account_id],
+                                    |row| row.get(0),
+                                )
+                                .ok(),
+                        };
+                        let (access_role, cal_provider): (Option<String>, String) =
+                            if let Some(ref cid) = cal_id {
+                                db.query_row(
+                                    "SELECT access_role, COALESCE(provider, 'google') FROM google_calendars WHERE account_id = ?1 AND calendar_id = ?2",
+                                    [&account_id, cid],
+                                    |row| Ok((row.get(0)?, row.get(1)?)),
+                                )
+                                .unwrap_or((None, "google".to_string()))
+                            } else {
+                                (None, "google".to_string())
+                            };
+                        Ok((cal_id, access_role, cal_provider))
                     }
-                };
+                })
+                .await?;
 
                 if let Some(ref cal_id) = calendar_id_res {
-                    let access_role: Option<String> = {
-                        let db = ctx
-                            .pool
-                            .get()
-                            .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                        db.query_row(
-                            "SELECT access_role FROM google_calendars WHERE account_id = ?1 AND calendar_id = ?2",
-                            [&req.account_id, cal_id],
-                            |row| row.get(0),
-                        ).ok().flatten()
-                    };
-
                     let is_writable =
                         matches!(access_role.as_deref(), Some("owner") | Some("writer"));
+                    if is_writable && cal_provider == "microsoft" {
+                        let created = match crate::ffi::calendar_providers::microsoft::create_microsoft_event(
+                            &ctx,
+                            &req.account_id,
+                            cal_id,
+                            &req,
+                        )
+                        .await
+                        {
+                            Ok(ev) => ev,
+                            Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Network(_))) => {
+                                let id = Uuid::new_v4().to_string();
+                                let uid = format!("ferryx-{}", Uuid::new_v4());
+                                let db = ctx.pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
+                                db.execute(
+                                    "INSERT INTO calendar_events (id, account_id, email_id, uid, summary, description, dtstart, dtend, location, organizer, status, rsvp_status, recurrence_rule, all_day, color, google_calendar_id, start_tz, category, travel_time_minutes, event_type, reminders_json, source) \
+                                     VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, NULL, 'confirmed', NULL, NULL, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 'microsoft')",
+                                    params![id, req.account_id, uid, req.summary, req.description, req.dtstart, req.dtend, req.location, req.all_day as i64, req.color, cal_id, req.time_zone, req.category, req.travel_time_minutes, req.event_type, req.reminders.as_ref().map(|v| v.to_string())],
+                                )?;
+                                ferryx_mail_core::services::offline_queue::queue_calendar_mutation(
+                                    &db,
+                                    &req.account_id,
+                                    "calendar_create",
+                                    &id,
+                                    Some(&serde_json::json!({
+                                        "provider": "microsoft",
+                                        "calendar_id": cal_id,
+                                        "request": serde_json::to_value(&req).unwrap_or_default(),
+                                    }).to_string()),
+                                )?;
+                                crate::ffi::emit_pending_mutations_event(&req.account_id, "queued");
+                                let record = db.query_row(
+                                    "SELECT ce.id, ce.account_id, ce.email_id, ce.uid, ce.summary, ce.description, \
+                                            ce.dtstart, ce.dtend, ce.location, ce.organizer, ce.status, ce.rsvp_status, \
+                                            ce.recurrence_rule, ce.all_day, ce.created_at, ce.updated_at, \
+                                            ce.google_calendar_id, ce.start_tz, ce.end_tz, ce.recurring_event_id, \
+                                            ce.attendees_json, ce.reminders_json, ce.color, ce.hangout_link, \
+                                            NULL AS calendar_color, NULL AS calendar_summary, \
+                                            ce.category, ce.travel_time_minutes, ce.event_type \
+                                     FROM calendar_events ce WHERE ce.id = ?1",
+                                    params![id],
+                                    map_calendar_event,
+                                )?;
+                                return Ok(serde_json::to_string(&record)?);
+                            }
+                            Err(e) => return Err(e),
+                        };
+                        let row_id = ctx.with_db(|conn| {
+                            crate::ffi::calendar_providers::microsoft::upsert_microsoft_event(
+                                conn,
+                                &req.account_id,
+                                cal_id,
+                                &created,
+                            )
+                        })?;
+                        let db = ctx.pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
+                        let record = db.query_row(
+                            "SELECT ce.id, ce.account_id, ce.email_id, ce.uid, ce.summary, ce.description, \
+                                    ce.dtstart, ce.dtend, ce.location, ce.organizer, ce.status, ce.rsvp_status, \
+                                    ce.recurrence_rule, ce.all_day, ce.created_at, ce.updated_at, \
+                                    ce.google_calendar_id, ce.start_tz, ce.end_tz, ce.recurring_event_id, \
+                                    ce.attendees_json, ce.reminders_json, ce.color, ce.hangout_link, \
+                                    NULL AS calendar_color, NULL AS calendar_summary, \
+                                    ce.category, ce.travel_time_minutes, ce.event_type \
+                             FROM calendar_events ce WHERE ce.id = ?1",
+                            params![row_id],
+                            map_calendar_event,
+                        )?;
+                        return Ok(serde_json::to_string(&record)?);
+                    }
+                    if is_writable && cal_provider == "caldav" {
+                        let created = match crate::ffi::calendar_providers::caldav::create_caldav_event(
+                            &ctx,
+                            &req.account_id,
+                            cal_id,
+                            &req,
+                        )
+                        .await
+                        {
+                            Ok(ev) => ev,
+                            Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Network(_))) => {
+                                let id = Uuid::new_v4().to_string();
+                                let uid = format!("ferryx-{}", Uuid::new_v4());
+                                let db = ctx.pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
+                                db.execute(
+                                    "INSERT INTO calendar_events (id, account_id, email_id, uid, summary, description, dtstart, dtend, location, organizer, status, rsvp_status, recurrence_rule, all_day, color, google_calendar_id, start_tz, category, travel_time_minutes, event_type, reminders_json, source) \
+                                     VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, NULL, 'confirmed', NULL, NULL, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 'caldav')",
+                                    params![id, req.account_id, uid, req.summary, req.description, req.dtstart, req.dtend, req.location, req.all_day as i64, req.color, cal_id, req.time_zone, req.category, req.travel_time_minutes, req.event_type, req.reminders.as_ref().map(|v| v.to_string())],
+                                )?;
+                                ferryx_mail_core::services::offline_queue::queue_calendar_mutation(
+                                    &db,
+                                    &req.account_id,
+                                    "calendar_create",
+                                    &id,
+                                    Some(&serde_json::json!({
+                                        "provider": "caldav",
+                                        "calendar_id": cal_id,
+                                        "request": serde_json::to_value(&req).unwrap_or_default(),
+                                    }).to_string()),
+                                )?;
+                                crate::ffi::emit_pending_mutations_event(&req.account_id, "queued");
+                                let record = db.query_row(
+                                    "SELECT ce.id, ce.account_id, ce.email_id, ce.uid, ce.summary, ce.description, \
+                                            ce.dtstart, ce.dtend, ce.location, ce.organizer, ce.status, ce.rsvp_status, \
+                                            ce.recurrence_rule, ce.all_day, ce.created_at, ce.updated_at, \
+                                            ce.google_calendar_id, ce.start_tz, ce.end_tz, ce.recurring_event_id, \
+                                            ce.attendees_json, ce.reminders_json, ce.color, ce.hangout_link, \
+                                            NULL AS calendar_color, NULL AS calendar_summary, \
+                                            ce.category, ce.travel_time_minutes, ce.event_type \
+                                     FROM calendar_events ce WHERE ce.id = ?1",
+                                    params![id],
+                                    map_calendar_event,
+                                )?;
+                                return Ok(serde_json::to_string(&record)?);
+                            }
+                            Err(e) => return Err(e),
+                        };
+                        let id = Uuid::new_v4().to_string();
+                        let db = ctx.pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
+                        db.execute(
+                            "INSERT INTO calendar_events (id, account_id, email_id, uid, summary, description, dtstart, dtend, location, organizer, status, rsvp_status, recurrence_rule, all_day, color, google_calendar_id, start_tz, category, travel_time_minutes, event_type, reminders_json, source, external_id, etag, raw_ics) \
+                             VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, NULL, 'confirmed', NULL, NULL, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 'caldav', ?17, ?18, ?19)",
+                            params![id, req.account_id, created.uid, req.summary, req.description, req.dtstart, req.dtend, req.location, req.all_day as i64, req.color, cal_id, req.time_zone, req.category, req.travel_time_minutes, req.event_type, req.reminders.as_ref().map(|v| v.to_string()), created.href, created.etag, created.raw_ics],
+                        )?;
+                        let record = db.query_row(
+                            "SELECT ce.id, ce.account_id, ce.email_id, ce.uid, ce.summary, ce.description, \
+                                    ce.dtstart, ce.dtend, ce.location, ce.organizer, ce.status, ce.rsvp_status, \
+                                    ce.recurrence_rule, ce.all_day, ce.created_at, ce.updated_at, \
+                                    ce.google_calendar_id, ce.start_tz, ce.end_tz, ce.recurring_event_id, \
+                                    ce.attendees_json, ce.reminders_json, ce.color, ce.hangout_link, \
+                                    NULL AS calendar_color, NULL AS calendar_summary, \
+                                    ce.category, ce.travel_time_minutes, ce.event_type \
+                             FROM calendar_events ce WHERE ce.id = ?1",
+                            params![id],
+                            map_calendar_event,
+                        )?;
+                        return Ok(serde_json::to_string(&record)?);
+                    }
                     if is_writable {
                         let start_body = if req.all_day {
                             serde_json::json!({ "date": req.dtstart })
@@ -3104,107 +3906,102 @@ pub extern "C" fn MahoMailCreateCalendarEvent(
                         {
                             Ok(g) => g,
                             Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Network(_))) => {
-                                let id = Uuid::new_v4().to_string();
-                                let uid = format!("maho-{}", Uuid::new_v4());
-                                let db = ctx
-                                    .pool
-                                    .get()
-                                    .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                                db.execute(
-                                    "INSERT INTO calendar_events (id, account_id, email_id, uid, summary, description, dtstart, dtend, location, organizer, status, rsvp_status, recurrence_rule, all_day, color, google_calendar_id, start_tz, category, travel_time_minutes, event_type, reminders_json) \
-                                     VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, NULL, 'confirmed', NULL, NULL, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-                                    params![id, req.account_id, uid, req.summary, req.description, req.dtstart, req.dtend, req.location, req.all_day as i64, req.color, cal_id, req.time_zone, req.category, req.travel_time_minutes, req.event_type, req.reminders.as_ref().map(|v| v.to_string())],
-                                )?;
-                                ferryx_mail_core::services::offline_queue::queue_calendar_mutation(
-                                    &db,
-                                    &req.account_id,
-                                    "calendar_create",
-                                    &id,
-                                    Some(&body.to_string()),
-                                )?;
-                                crate::ffi::emit_pending_mutations_event(&req.account_id, "queued");
-                                let record = db.query_row(
-                                    "SELECT ce.id, ce.account_id, ce.email_id, ce.uid, ce.summary, ce.description, \
-                                            ce.dtstart, ce.dtend, ce.location, ce.organizer, ce.status, ce.rsvp_status, \
-                                            ce.recurrence_rule, ce.all_day, ce.created_at, ce.updated_at, \
-                                            ce.google_calendar_id, ce.start_tz, ce.end_tz, ce.recurring_event_id, \
-                                            ce.attendees_json, ce.reminders_json, ce.color, ce.hangout_link, \
-                                            NULL AS calendar_color, NULL AS calendar_summary, \
-                                            ce.category, ce.travel_time_minutes, ce.event_type \
-                                     FROM calendar_events ce WHERE ce.id = ?1",
-                                    params![id],
-                                    map_calendar_event,
-                                )?;
-                                let json_res = serde_json::to_string(&record)?;
+                                let account_id = req.account_id.clone();
+                                let cal_id = cal_id.clone();
+                                let json_res = with_db_blocking(&ctx, move |db| {
+                                    let id = Uuid::new_v4().to_string();
+                                    let uid = format!("maho-{}", Uuid::new_v4());
+                                    db.execute(
+                                        "INSERT INTO calendar_events (id, account_id, email_id, uid, summary, description, dtstart, dtend, location, organizer, status, rsvp_status, recurrence_rule, all_day, color, google_calendar_id, start_tz, category, travel_time_minutes, event_type, reminders_json) \
+                                         VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, NULL, 'confirmed', NULL, NULL, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                                        params![id, req.account_id, uid, req.summary, req.description, req.dtstart, req.dtend, req.location, req.all_day as i64, req.color, cal_id, req.time_zone, req.category, req.travel_time_minutes, req.event_type, req.reminders.as_ref().map(|v| v.to_string())],
+                                    )?;
+                                    ferryx_mail_core::services::offline_queue::queue_calendar_mutation(
+                                        db,
+                                        &req.account_id,
+                                        "calendar_create",
+                                        &id,
+                                        Some(&body.to_string()),
+                                    )?;
+                                    let record = db.query_row(
+                                        "SELECT ce.id, ce.account_id, ce.email_id, ce.uid, ce.summary, ce.description, \
+                                                ce.dtstart, ce.dtend, ce.location, ce.organizer, ce.status, ce.rsvp_status, \
+                                                ce.recurrence_rule, ce.all_day, ce.created_at, ce.updated_at, \
+                                                ce.google_calendar_id, ce.start_tz, ce.end_tz, ce.recurring_event_id, \
+                                                ce.attendees_json, ce.reminders_json, ce.color, ce.hangout_link, \
+                                                NULL AS calendar_color, NULL AS calendar_summary, \
+                                                ce.category, ce.travel_time_minutes, ce.event_type \
+                                         FROM calendar_events ce WHERE ce.id = ?1",
+                                        params![id],
+                                        map_calendar_event,
+                                    )?;
+                                    Ok(serde_json::to_string(&record)?)
+                                })
+                                .await?;
+                                crate::ffi::emit_pending_mutations_event(&account_id, "queued");
                                 return Ok(json_res);
                             }
                             Err(e) => return Err(e),
                         };
-                        let account_email: String = {
-                            let db = ctx
-                                .pool
-                                .get()
-                                .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                            db.query_row(
+                        let cal_id = cal_id.clone();
+                        return with_db_blocking(&ctx, move |db| {
+                            let account_email: String = db.query_row(
                                 "SELECT email FROM accounts WHERE id = ?1",
                                 [&req.account_id],
                                 |row| row.get(0),
-                            )?
-                        };
-
-                        let db = ctx
-                            .pool
-                            .get()
-                            .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                        upsert_event(&db, &req.account_id, Some(&account_email), cal_id, &gevent)?;
-
-                        db.execute(
-                            "UPDATE calendar_events SET category = ?1, travel_time_minutes = ?2, event_type = ?3 WHERE account_id = ?4 AND source = 'google' AND external_id = ?5",
-                            params![req.category, req.travel_time_minutes, req.event_type, req.account_id, gevent.id],
-                        )?;
-
-                        let record = db.query_row(
-                            "SELECT ce.id, ce.account_id, ce.email_id, ce.uid, ce.summary, ce.description, \
-                                    ce.dtstart, ce.dtend, ce.location, ce.organizer, ce.status, ce.rsvp_status, \
-                                    ce.recurrence_rule, ce.all_day, ce.created_at, ce.updated_at, \
-                                    ce.google_calendar_id, ce.start_tz, ce.end_tz, ce.recurring_event_id, \
-                                    ce.attendees_json, ce.reminders_json, ce.color, ce.hangout_link, \
-                                    NULL AS calendar_color, NULL AS calendar_summary, \
-                                    ce.category, ce.travel_time_minutes, ce.event_type \
-                             FROM calendar_events ce WHERE ce.account_id = ?1 AND ce.source = 'google' AND ce.external_id = ?2",
-                            params![req.account_id, gevent.id],
-                            map_calendar_event,
-                        )?;
-                        let json_res = serde_json::to_string(&record)?;
-                        return Ok(json_res);
+                            )?;
+                            upsert_event(
+                                db,
+                                &req.account_id,
+                                Some(&account_email),
+                                &cal_id,
+                                &gevent,
+                            )?;
+                            db.execute(
+                                "UPDATE calendar_events SET category = ?1, travel_time_minutes = ?2, event_type = ?3 WHERE account_id = ?4 AND source = 'google' AND external_id = ?5",
+                                params![req.category, req.travel_time_minutes, req.event_type, req.account_id, gevent.id],
+                            )?;
+                            let record = db.query_row(
+                                "SELECT ce.id, ce.account_id, ce.email_id, ce.uid, ce.summary, ce.description, \
+                                        ce.dtstart, ce.dtend, ce.location, ce.organizer, ce.status, ce.rsvp_status, \
+                                        ce.recurrence_rule, ce.all_day, ce.created_at, ce.updated_at, \
+                                        ce.google_calendar_id, ce.start_tz, ce.end_tz, ce.recurring_event_id, \
+                                        ce.attendees_json, ce.reminders_json, ce.color, ce.hangout_link, \
+                                        NULL AS calendar_color, NULL AS calendar_summary, \
+                                        ce.category, ce.travel_time_minutes, ce.event_type \
+                                 FROM calendar_events ce WHERE ce.account_id = ?1 AND ce.source = 'google' AND ce.external_id = ?2",
+                                params![req.account_id, gevent.id],
+                                map_calendar_event,
+                            )?;
+                            Ok(serde_json::to_string(&record)?)
+                        })
+                        .await;
                     }
                 }
 
-                let id = Uuid::new_v4().to_string();
-                let uid = format!("maho-{}", Uuid::new_v4());
-                let db = ctx
-                    .pool
-                    .get()
-                    .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                db.execute(
-                    "INSERT INTO calendar_events (id, account_id, email_id, uid, summary, description, dtstart, dtend, location, organizer, status, rsvp_status, recurrence_rule, all_day, color, category, travel_time_minutes, event_type) \
-                     VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, NULL, 'confirmed', NULL, NULL, ?9, ?10, ?11, ?12, ?13)",
-                    params![id, req.account_id, uid, req.summary, req.description, req.dtstart, req.dtend, req.location, req.all_day as i64, req.color, req.category, req.travel_time_minutes, req.event_type],
-                )?;
-                let record = db.query_row(
-                    "SELECT ce.id, ce.account_id, ce.email_id, ce.uid, ce.summary, ce.description, \
-                            ce.dtstart, ce.dtend, ce.location, ce.organizer, ce.status, ce.rsvp_status, \
-                            ce.recurrence_rule, ce.all_day, ce.created_at, ce.updated_at, \
-                            ce.google_calendar_id, ce.start_tz, ce.end_tz, ce.recurring_event_id, \
-                            ce.attendees_json, ce.reminders_json, ce.color, ce.hangout_link, \
-                            NULL AS calendar_color, NULL AS calendar_summary, \
-                            ce.category, ce.travel_time_minutes, ce.event_type \
-                     FROM calendar_events ce WHERE ce.id = ?1",
-                    params![id],
-                    map_calendar_event,
-                )?;
-                let json_res = serde_json::to_string(&record)?;
-                Ok(json_res)
+                with_db_blocking(&ctx, move |db| {
+                    let id = Uuid::new_v4().to_string();
+                    let uid = format!("maho-{}", Uuid::new_v4());
+                    db.execute(
+                        "INSERT INTO calendar_events (id, account_id, email_id, uid, summary, description, dtstart, dtend, location, organizer, status, rsvp_status, recurrence_rule, all_day, color, category, travel_time_minutes, event_type) \
+                         VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, NULL, 'confirmed', NULL, NULL, ?9, ?10, ?11, ?12, ?13)",
+                        params![id, req.account_id, uid, req.summary, req.description, req.dtstart, req.dtend, req.location, req.all_day as i64, req.color, req.category, req.travel_time_minutes, req.event_type],
+                    )?;
+                    let record = db.query_row(
+                        "SELECT ce.id, ce.account_id, ce.email_id, ce.uid, ce.summary, ce.description, \
+                                ce.dtstart, ce.dtend, ce.location, ce.organizer, ce.status, ce.rsvp_status, \
+                                ce.recurrence_rule, ce.all_day, ce.created_at, ce.updated_at, \
+                                ce.google_calendar_id, ce.start_tz, ce.end_tz, ce.recurring_event_id, \
+                                ce.attendees_json, ce.reminders_json, ce.color, ce.hangout_link, \
+                                NULL AS calendar_color, NULL AS calendar_summary, \
+                                ce.category, ce.travel_time_minutes, ce.event_type \
+                         FROM calendar_events ce WHERE ce.id = ?1",
+                        params![id],
+                        map_calendar_event,
+                    )?;
+                    Ok(serde_json::to_string(&record)?)
+                })
+                .await
             })
         })
     })
@@ -3225,17 +4022,31 @@ pub extern "C" fn MahoMailUpdateCalendarEvent(
         };
         accept_read(callback, user_data, move |ctx| {
             Box::pin(async move {
-                let row: Option<CalendarEventLocator> = {
-                    let db = ctx
-                        .pool
-                        .get()
-                        .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                    db.query_row(
-                        "SELECT account_id, google_calendar_id, source, external_id, recurring_event_id FROM calendar_events WHERE id = ?1",
-                        params![req.event_id],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-                    ).ok()
-                };
+                let (row, exists_on_same_account) = with_db_blocking(&ctx, {
+                    let event_id = req.event_id.clone();
+                    let target_calendar_id = req.target_calendar_id.clone();
+                    move |db| {
+                        let row: Option<CalendarEventLocator> = db
+                            .query_row(
+                                "SELECT account_id, google_calendar_id, source, external_id, recurring_event_id FROM calendar_events WHERE id = ?1",
+                                params![event_id],
+                                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                            )
+                            .ok();
+                        let exists_on_same_account = match (&row, &target_calendar_id) {
+                            (Some((account_id, _, _, _, _)), Some(target_cal_id)) => db
+                                .query_row(
+                                    "SELECT 1 FROM google_calendars WHERE calendar_id = ?1 AND account_id = ?2",
+                                    [target_cal_id, account_id],
+                                    |_row| Ok(true),
+                                )
+                                .unwrap_or(false),
+                            _ => true,
+                        };
+                        Ok((row, exists_on_same_account))
+                    }
+                })
+                .await?;
 
                 if let Some((
                     account_id,
@@ -3246,19 +4057,8 @@ pub extern "C" fn MahoMailUpdateCalendarEvent(
                 )) = row
                 {
                     let mut final_category = req.category.clone();
-                    if let Some(ref target_cal_id) = req.target_calendar_id {
-                        if let Ok(db) = ctx.pool.get() {
-                            let exists_on_same_account: bool = db
-                                .query_row(
-                                    "SELECT 1 FROM google_calendars WHERE calendar_id = ?1 AND account_id = ?2",
-                                    [target_cal_id, &account_id],
-                                    |_row| Ok(true),
-                                )
-                                .unwrap_or(false);
-                            if !exists_on_same_account {
-                                final_category = None;
-                            }
-                        }
+                    if req.target_calendar_id.is_some() && !exists_on_same_account {
+                        final_category = None;
                     }
 
                     let target_id = if req.edit_scope.as_deref() == Some("all") {
@@ -3269,7 +4069,93 @@ pub extern "C" fn MahoMailUpdateCalendarEvent(
                         external_id.clone().unwrap_or_default()
                     };
 
-                    if source == "google" {
+                    if source == "microsoft" && !target_id.is_empty() {
+                        match crate::ffi::calendar_providers::microsoft::update_microsoft_event(
+                            &ctx,
+                            &account_id,
+                            &target_id,
+                            &req,
+                        )
+                        .await
+                        {
+                            Ok(ev) => {
+                                let cal = google_calendar_id.as_deref().unwrap_or("primary");
+                                ctx.with_db(|conn| {
+                                    crate::ffi::calendar_providers::microsoft::upsert_microsoft_event(
+                                        conn,
+                                        &account_id,
+                                        cal,
+                                        &ev,
+                                    )?;
+                                    Ok(())
+                                })?;
+                            }
+                            Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Network(_))) => {
+                                let db = ctx.pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
+                                ferryx_mail_core::services::offline_queue::queue_calendar_mutation(
+                                    &db,
+                                    &account_id,
+                                    "calendar_update",
+                                    &req.event_id,
+                                    Some(&serde_json::json!({
+                                        "provider": "microsoft",
+                                        "calendar_id": google_calendar_id.as_deref().unwrap_or("primary"),
+                                        "external_id": target_id,
+                                        "request": serde_json::to_value(&req).unwrap_or_default(),
+                                    }).to_string()),
+                                )?;
+                                crate::ffi::emit_pending_mutations_event(&account_id, "queued");
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    } else if source == "caldav" && !target_id.is_empty() {
+                        let (uid, etag): (String, Option<String>) = ctx.with_db(|conn| {
+                            conn.query_row(
+                                "SELECT uid, etag FROM calendar_events WHERE id = ?1",
+                                [&req.event_id],
+                                |row| Ok((row.get(0)?, row.get(1)?)),
+                            )
+                            .map_err(Into::into)
+                        })?;
+                        match crate::ffi::calendar_providers::caldav::update_caldav_event(
+                            &ctx,
+                            &account_id,
+                            &target_id,
+                            &uid,
+                            etag.as_deref(),
+                            &req,
+                        )
+                        .await
+                        {
+                            Ok(updated) => {
+                                ctx.with_db(|conn| {
+                                    conn.execute(
+                                        "UPDATE calendar_events SET etag = ?1, raw_ics = ?2 WHERE id = ?3",
+                                        params![updated.etag, updated.raw_ics, &req.event_id],
+                                    )?;
+                                    Ok(())
+                                })?;
+                            }
+                            Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Network(_))) => {
+                                let db = ctx.pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
+                                ferryx_mail_core::services::offline_queue::queue_calendar_mutation(
+                                    &db,
+                                    &account_id,
+                                    "calendar_update",
+                                    &req.event_id,
+                                    Some(&serde_json::json!({
+                                        "provider": "caldav",
+                                        "external_id": target_id,
+                                        "uid": uid,
+                                        "etag": etag,
+                                        "request": serde_json::to_value(&req).unwrap_or_default(),
+                                    }).to_string()),
+                                )?;
+                                crate::ffi::emit_pending_mutations_event(&account_id, "queued");
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    } else if source == "google" {
                         let active_cal_id = if let (Some(target_cal_id), Some(cal_id)) =
                             (&req.target_calendar_id, &google_calendar_id)
                         {
@@ -3287,26 +4173,33 @@ pub extern "C" fn MahoMailUpdateCalendarEvent(
                                     Err(MailFfiError::Core(
                                         ferryx_mail_core::error::AppError::Network(_),
                                     )) => {
-                                        let db = ctx
-                                            .pool
-                                            .get()
-                                            .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                                        ferryx_mail_core::services::offline_queue::queue_calendar_mutation(
-                                            &db,
-                                            &account_id,
-                                            "calendar_move",
-                                            &req.event_id,
-                                            Some(&serde_json::json!({
+                                        with_db_blocking(&ctx, {
+                                            let account_id = account_id.clone();
+                                            let event_id = req.event_id.clone();
+                                            let target_cal_id = target_cal_id.clone();
+                                            let payload = serde_json::json!({
                                                 "calendar_id": cal_id,
                                                 "external_id": target_id,
                                                 "destination_calendar_id": target_cal_id,
-                                            }).to_string()),
-                                        )?;
+                                            })
+                                            .to_string();
+                                            move |db| {
+                                                ferryx_mail_core::services::offline_queue::queue_calendar_mutation(
+                                                    db,
+                                                    &account_id,
+                                                    "calendar_move",
+                                                    &event_id,
+                                                    Some(&payload),
+                                                )?;
+                                                db.execute(
+                                                    "UPDATE calendar_events SET google_calendar_id = ?1 WHERE id = ?2",
+                                                    params![target_cal_id, event_id],
+                                                )?;
+                                                Ok(())
+                                            }
+                                        })
+                                        .await?;
                                         crate::ffi::emit_pending_mutations_event(&account_id, "queued");
-                                        db.execute(
-                                            "UPDATE calendar_events SET google_calendar_id = ?1 WHERE id = ?2",
-                                            params![target_cal_id, req.event_id],
-                                        )?;
                                         target_cal_id.clone()
                                     }
                                     Err(e) => return Err(e),
@@ -3319,17 +4212,18 @@ pub extern "C" fn MahoMailUpdateCalendarEvent(
                         };
 
                         if !active_cal_id.is_empty() && !target_id.is_empty() {
-                            let access_role: Option<String> = {
-                                let db = ctx
-                                    .pool
-                                    .get()
-                                    .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                                db.query_row(
-                                    "SELECT access_role FROM google_calendars WHERE account_id = ?1 AND calendar_id = ?2",
-                                    [&account_id, &active_cal_id],
-                                    |row| row.get(0),
-                                ).ok().flatten()
-                            };
+                            let access_role: Option<String> = with_db_blocking(&ctx, {
+                                let account_id = account_id.clone();
+                                let active_cal_id = active_cal_id.clone();
+                                move |db| {
+                                    Ok(db.query_row(
+                                        "SELECT access_role FROM google_calendars WHERE account_id = ?1 AND calendar_id = ?2",
+                                        [&account_id, &active_cal_id],
+                                        |row| row.get(0),
+                                    ).ok().flatten())
+                                }
+                            })
+                            .await?;
 
                             if !matches!(access_role.as_deref(), Some("owner") | Some("writer")) {
                                 return Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Validation(
@@ -3405,77 +4299,88 @@ pub extern "C" fn MahoMailUpdateCalendarEvent(
                             {
                                 Ok(g) => g,
                                 Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Network(_))) => {
-                                    let db = ctx
-                                        .pool
-                                        .get()
-                                        .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                                    db.execute(
-                                        "UPDATE calendar_events SET summary = ?1, description = ?2, dtstart = ?3, dtend = ?4, location = ?5, all_day = ?6, color = ?7, start_tz = ?8, end_tz = ?8, category = ?9, travel_time_minutes = ?10, event_type = ?11, reminders_json = ?12, updated_at = datetime('now') WHERE id = ?13",
-                                        params![req.summary, req.description, req.dtstart, req.dtend, req.location, req.all_day as i64, req.color, req.time_zone, final_category, req.travel_time_minutes, req.event_type, req.reminders.as_ref().map(|v| v.to_string()), req.event_id],
-                                    )?;
-                                    ferryx_mail_core::services::offline_queue::queue_calendar_mutation(
-                                        &db,
-                                        &account_id,
-                                        "calendar_update",
-                                        &req.event_id,
-                                        Some(&patch.to_string()),
-                                    )?;
-                                    crate::ffi::emit_pending_mutations_event(&account_id, "queued");
-                                    let record = db.query_row(
-                                        "SELECT ce.id, ce.account_id, ce.email_id, ce.uid, ce.summary, ce.description, \
-                                                ce.dtstart, ce.dtend, ce.location, ce.organizer, ce.status, ce.rsvp_status, \
-                                                ce.recurrence_rule, ce.all_day, ce.created_at, ce.updated_at, \
-                                                ce.google_calendar_id, ce.start_tz, ce.end_tz, ce.recurring_event_id, \
-                                                ce.attendees_json, ce.reminders_json, ce.color, ce.hangout_link, \
-                                                NULL AS calendar_color, NULL AS calendar_summary, \
-                                                ce.category, ce.travel_time_minutes, ce.event_type \
-                                         FROM calendar_events ce WHERE ce.id = ?1",
-                                        params![req.event_id],
-                                        map_calendar_event,
-                                    )?;
-                                    let json_res = serde_json::to_string(&record)?;
+                                    let account_id_for_event = account_id.clone();
+                                    let json_res = with_db_blocking(&ctx, move |db| {
+                                        db.execute(
+                                            "UPDATE calendar_events SET summary = ?1, description = ?2, dtstart = ?3, dtend = ?4, location = ?5, all_day = ?6, color = ?7, start_tz = ?8, end_tz = ?8, category = ?9, travel_time_minutes = ?10, event_type = ?11, reminders_json = ?12, updated_at = datetime('now') WHERE id = ?13",
+                                            params![req.summary, req.description, req.dtstart, req.dtend, req.location, req.all_day as i64, req.color, req.time_zone, final_category, req.travel_time_minutes, req.event_type, req.reminders.as_ref().map(|v| v.to_string()), req.event_id],
+                                        )?;
+                                        ferryx_mail_core::services::offline_queue::queue_calendar_mutation(
+                                            db,
+                                            &account_id,
+                                            "calendar_update",
+                                            &req.event_id,
+                                            Some(&patch.to_string()),
+                                        )?;
+                                        let record = db.query_row(
+                                            "SELECT ce.id, ce.account_id, ce.email_id, ce.uid, ce.summary, ce.description, \
+                                                    ce.dtstart, ce.dtend, ce.location, ce.organizer, ce.status, ce.rsvp_status, \
+                                                    ce.recurrence_rule, ce.all_day, ce.created_at, ce.updated_at, \
+                                                    ce.google_calendar_id, ce.start_tz, ce.end_tz, ce.recurring_event_id, \
+                                                    ce.attendees_json, ce.reminders_json, ce.color, ce.hangout_link, \
+                                                    NULL AS calendar_color, NULL AS calendar_summary, \
+                                                    ce.category, ce.travel_time_minutes, ce.event_type \
+                                             FROM calendar_events ce WHERE ce.id = ?1",
+                                            params![req.event_id],
+                                            map_calendar_event,
+                                        )?;
+                                        Ok(serde_json::to_string(&record)?)
+                                    })
+                                    .await?;
+                                    crate::ffi::emit_pending_mutations_event(&account_id_for_event, "queued");
                                     return Ok(json_res);
                                 }
                                 Err(e) => return Err(e),
                             };
-                            let account_email: String = {
-                                let db = ctx
-                                    .pool
-                                    .get()
-                                    .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                                db.query_row(
-                                    "SELECT email FROM accounts WHERE id = ?1",
-                                    [&account_id],
-                                    |row| row.get(0),
-                                )?
-                            };
-
-                            let db = ctx
-                                .pool
-                                .get()
-                                .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                            upsert_event(
-                                &db,
-                                &account_id,
-                                Some(&account_email),
-                                &active_cal_id,
-                                &gevent,
-                            )?;
-
-                            db.execute(
-                                "UPDATE calendar_events SET category = ?1, travel_time_minutes = ?2, event_type = ?3 WHERE id = ?4",
-                                params![final_category, req.travel_time_minutes, req.event_type, req.event_id],
-                            )?;
+                            with_db_blocking(&ctx, {
+                                let account_id = account_id.clone();
+                                let active_cal_id = active_cal_id.clone();
+                                let final_category = final_category.clone();
+                                let travel_time_minutes = req.travel_time_minutes;
+                                let event_type = req.event_type.clone();
+                                let event_id = req.event_id.clone();
+                                move |db| {
+                                    let account_email: String = db.query_row(
+                                        "SELECT email FROM accounts WHERE id = ?1",
+                                        [&account_id],
+                                        |row| row.get(0),
+                                    )?;
+                                    upsert_event(
+                                        db,
+                                        &account_id,
+                                        Some(&account_email),
+                                        &active_cal_id,
+                                        &gevent,
+                                    )?;
+                                    db.execute(
+                                        "UPDATE calendar_events SET category = ?1, travel_time_minutes = ?2, event_type = ?3 WHERE id = ?4",
+                                        params![final_category, travel_time_minutes, event_type, event_id],
+                                    )?;
+                                    Ok(())
+                                }
+                            })
+                            .await?;
                         }
                     } else {
-                        let db = ctx
-                            .pool
-                            .get()
-                            .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                        db.execute(
-                            "UPDATE calendar_events SET summary = ?1, description = ?2, dtstart = ?3, dtend = ?4, location = ?5, all_day = ?6, color = ?7, category = ?8, travel_time_minutes = ?9, event_type = ?10, reminders_json = ?11, updated_at = datetime('now') WHERE id = ?12",
-                            params![req.summary, req.description, req.dtstart, req.dtend, req.location, req.all_day as i64, req.color, final_category, req.travel_time_minutes, req.event_type, req.reminders.as_ref().map(|v| v.to_string()), req.event_id],
-                        )?;
+                        let summary = req.summary.clone();
+                        let description = req.description.clone();
+                        let dtstart = req.dtstart.clone();
+                        let dtend = req.dtend.clone();
+                        let location = req.location.clone();
+                        let all_day = req.all_day as i64;
+                        let color = req.color.clone();
+                        let travel_time_minutes = req.travel_time_minutes;
+                        let event_type = req.event_type.clone();
+                        let reminders = req.reminders.as_ref().map(|v| v.to_string());
+                        let event_id = req.event_id.clone();
+                        with_db_blocking(&ctx, move |db| {
+                            db.execute(
+                                "UPDATE calendar_events SET summary = ?1, description = ?2, dtstart = ?3, dtend = ?4, location = ?5, all_day = ?6, color = ?7, category = ?8, travel_time_minutes = ?9, event_type = ?10, reminders_json = ?11, updated_at = datetime('now') WHERE id = ?12",
+                                params![summary, description, dtstart, dtend, location, all_day, color, final_category, travel_time_minutes, event_type, reminders, event_id],
+                            )?;
+                            Ok(())
+                        })
+                        .await?;
                     }
                 } else {
                     return Err(MailFfiError::Core(ferryx_mail_core::error::AppError::NotFound(
@@ -3486,24 +4391,23 @@ pub extern "C" fn MahoMailUpdateCalendarEvent(
                     )));
                 }
 
-                let db = ctx
-                    .pool
-                    .get()
-                    .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                let record = db.query_row(
-                    "SELECT ce.id, ce.account_id, ce.email_id, ce.uid, ce.summary, ce.description, \
-                            ce.dtstart, ce.dtend, ce.location, ce.organizer, ce.status, ce.rsvp_status, \
-                            ce.recurrence_rule, ce.all_day, ce.created_at, ce.updated_at, \
-                            ce.google_calendar_id, ce.start_tz, ce.end_tz, ce.recurring_event_id, \
-                            ce.attendees_json, ce.reminders_json, ce.color, ce.hangout_link, \
-                            NULL AS calendar_color, NULL AS calendar_summary, \
-                            ce.category, ce.travel_time_minutes, ce.event_type \
-                     FROM calendar_events ce WHERE ce.id = ?1",
-                    params![req.event_id],
-                    map_calendar_event,
-                )?;
-                let json_res = serde_json::to_string(&record)?;
-                Ok(json_res)
+                let event_id = req.event_id;
+                with_db_blocking(&ctx, move |db| {
+                    let record = db.query_row(
+                        "SELECT ce.id, ce.account_id, ce.email_id, ce.uid, ce.summary, ce.description, \
+                                ce.dtstart, ce.dtend, ce.location, ce.organizer, ce.status, ce.rsvp_status, \
+                                ce.recurrence_rule, ce.all_day, ce.created_at, ce.updated_at, \
+                                ce.google_calendar_id, ce.start_tz, ce.end_tz, ce.recurring_event_id, \
+                                ce.attendees_json, ce.reminders_json, ce.color, ce.hangout_link, \
+                                NULL AS calendar_color, NULL AS calendar_summary, \
+                                ce.category, ce.travel_time_minutes, ce.event_type \
+                         FROM calendar_events ce WHERE ce.id = ?1",
+                        params![event_id],
+                        map_calendar_event,
+                    )?;
+                    Ok(serde_json::to_string(&record)?)
+                })
+                .await
             })
         })
     })
@@ -3651,12 +4555,8 @@ pub extern "C" fn MahoMailDuplicateCalendarEvent(
         };
         accept_read(callback, user_data, move |ctx| {
             Box::pin(async move {
-                let event = {
-                    let db = ctx
-                        .pool
-                        .get()
-                        .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                    db.query_row(
+                let event = with_db_blocking(&ctx, move |db| {
+                    Ok(db.query_row(
                         "SELECT id, account_id, email_id, uid, summary, description, dtstart, dtend, location, organizer, status, rsvp_status, recurrence_rule, all_day, created_at, updated_at, google_calendar_id, start_tz, end_tz, recurring_event_id, attendees_json, reminders_json, color, hangout_link, category, travel_time_minutes, event_type \
                          FROM calendar_events WHERE id = ?1",
                         params![event_id],
@@ -3678,8 +4578,9 @@ pub extern "C" fn MahoMailDuplicateCalendarEvent(
                                 row.get::<_, Option<String>>(21)?,
                             ))
                         }
-                    )?
-                };
+                    )?)
+                })
+                .await?;
 
                 let shifted_start = shift_datetime_by_1h(&event.3);
                 let shifted_end = event.4.map(|e| shift_datetime_by_1h(&e));
@@ -3718,37 +4619,177 @@ pub extern "C" fn MahoMailDuplicateCalendarEvent(
                     reminders,
                 };
 
-                let calendar_id_res = match req.calendar_id.clone() {
-                    Some(cid) if !cid.is_empty() => Some(cid),
-                    _ => {
-                        let db = ctx
-                            .pool
-                            .get()
-                            .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                        db.query_row(
-                            "SELECT calendar_id FROM google_calendars WHERE account_id = ?1 AND is_primary = 1",
-                            [&req.account_id],
-                            |row| row.get(0),
-                        )
-                        .ok()
+                let (calendar_id_res, access_role, cal_provider) = with_db_blocking(&ctx, {
+                    let req_cal_id = req.calendar_id.clone();
+                    let account_id = req.account_id.clone();
+                    move |db| {
+                        let cal_id = match req_cal_id {
+                            Some(cid) if !cid.is_empty() => Some(cid),
+                            _ => db
+                                .query_row(
+                                    "SELECT calendar_id FROM google_calendars WHERE account_id = ?1 AND is_primary = 1",
+                                    [&account_id],
+                                    |row| row.get(0),
+                                )
+                                .ok(),
+                        };
+                        let (access_role, cal_provider): (Option<String>, String) =
+                            if let Some(ref cid) = cal_id {
+                                db.query_row(
+                                    "SELECT access_role, COALESCE(provider, 'google') FROM google_calendars WHERE account_id = ?1 AND calendar_id = ?2",
+                                    [&account_id, cid],
+                                    |row| Ok((row.get(0)?, row.get(1)?)),
+                                )
+                                .unwrap_or((None, "google".to_string()))
+                            } else {
+                                (None, "google".to_string())
+                            };
+                        Ok((cal_id, access_role, cal_provider))
                     }
-                };
+                })
+                .await?;
 
                 if let Some(ref cal_id) = calendar_id_res {
-                    let access_role: Option<String> = {
-                        let db = ctx
-                            .pool
-                            .get()
-                            .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                        db.query_row(
-                            "SELECT access_role FROM google_calendars WHERE account_id = ?1 AND calendar_id = ?2",
-                            [&req.account_id, cal_id],
-                            |row| row.get(0),
-                        ).ok().flatten()
-                    };
-
                     let is_writable =
                         matches!(access_role.as_deref(), Some("owner") | Some("writer"));
+                    if is_writable && cal_provider == "microsoft" {
+                        let created = match crate::ffi::calendar_providers::microsoft::create_microsoft_event(
+                            &ctx,
+                            &req.account_id,
+                            cal_id,
+                            &req,
+                        )
+                        .await
+                        {
+                            Ok(ev) => ev,
+                            Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Network(_))) => {
+                                let id = Uuid::new_v4().to_string();
+                                let uid = format!("ferryx-{}", Uuid::new_v4());
+                                let db = ctx.pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
+                                db.execute(
+                                    "INSERT INTO calendar_events (id, account_id, email_id, uid, summary, description, dtstart, dtend, location, organizer, status, rsvp_status, recurrence_rule, all_day, color, google_calendar_id, start_tz, category, travel_time_minutes, event_type, reminders_json, source) \
+                                     VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, NULL, 'confirmed', NULL, NULL, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 'microsoft')",
+                                    params![id, req.account_id, uid, req.summary, req.description, req.dtstart, req.dtend, req.location, req.all_day as i64, req.color, cal_id, req.time_zone, req.category, req.travel_time_minutes, req.event_type, req.reminders.as_ref().map(|v| v.to_string())],
+                                )?;
+                                ferryx_mail_core::services::offline_queue::queue_calendar_mutation(
+                                    &db,
+                                    &req.account_id,
+                                    "calendar_create",
+                                    &id,
+                                    Some(&serde_json::json!({
+                                        "provider": "microsoft",
+                                        "calendar_id": cal_id,
+                                        "request": serde_json::to_value(&req).unwrap_or_default(),
+                                    }).to_string()),
+                                )?;
+                                crate::ffi::emit_pending_mutations_event(&req.account_id, "queued");
+                                let record = db.query_row(
+                                    "SELECT ce.id, ce.account_id, ce.email_id, ce.uid, ce.summary, ce.description, \
+                                            ce.dtstart, ce.dtend, ce.location, ce.organizer, ce.status, ce.rsvp_status, \
+                                            ce.recurrence_rule, ce.all_day, ce.created_at, ce.updated_at, \
+                                            ce.google_calendar_id, ce.start_tz, ce.end_tz, ce.recurring_event_id, \
+                                            ce.attendees_json, ce.reminders_json, ce.color, ce.hangout_link, \
+                                            NULL AS calendar_color, NULL AS calendar_summary, \
+                                            ce.category, ce.travel_time_minutes, ce.event_type \
+                                     FROM calendar_events ce WHERE ce.id = ?1",
+                                    params![id],
+                                    map_calendar_event,
+                                )?;
+                                return Ok(serde_json::to_string(&record)?);
+                            }
+                            Err(e) => return Err(e),
+                        };
+                        let row_id = ctx.with_db(|conn| {
+                            crate::ffi::calendar_providers::microsoft::upsert_microsoft_event(
+                                conn,
+                                &req.account_id,
+                                cal_id,
+                                &created,
+                            )
+                        })?;
+                        let db = ctx.pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
+                        let record = db.query_row(
+                            "SELECT ce.id, ce.account_id, ce.email_id, ce.uid, ce.summary, ce.description, \
+                                    ce.dtstart, ce.dtend, ce.location, ce.organizer, ce.status, ce.rsvp_status, \
+                                    ce.recurrence_rule, ce.all_day, ce.created_at, ce.updated_at, \
+                                    ce.google_calendar_id, ce.start_tz, ce.end_tz, ce.recurring_event_id, \
+                                    ce.attendees_json, ce.reminders_json, ce.color, ce.hangout_link, \
+                                    NULL AS calendar_color, NULL AS calendar_summary, \
+                                    ce.category, ce.travel_time_minutes, ce.event_type \
+                             FROM calendar_events ce WHERE ce.id = ?1",
+                            params![row_id],
+                            map_calendar_event,
+                        )?;
+                        return Ok(serde_json::to_string(&record)?);
+                    }
+                    if is_writable && cal_provider == "caldav" {
+                        let created = match crate::ffi::calendar_providers::caldav::create_caldav_event(
+                            &ctx,
+                            &req.account_id,
+                            cal_id,
+                            &req,
+                        )
+                        .await
+                        {
+                            Ok(ev) => ev,
+                            Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Network(_))) => {
+                                let id = Uuid::new_v4().to_string();
+                                let uid = format!("ferryx-{}", Uuid::new_v4());
+                                let db = ctx.pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
+                                db.execute(
+                                    "INSERT INTO calendar_events (id, account_id, email_id, uid, summary, description, dtstart, dtend, location, organizer, status, rsvp_status, recurrence_rule, all_day, color, google_calendar_id, start_tz, category, travel_time_minutes, event_type, reminders_json, source) \
+                                     VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, NULL, 'confirmed', NULL, NULL, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 'caldav')",
+                                    params![id, req.account_id, uid, req.summary, req.description, req.dtstart, req.dtend, req.location, req.all_day as i64, req.color, cal_id, req.time_zone, req.category, req.travel_time_minutes, req.event_type, req.reminders.as_ref().map(|v| v.to_string())],
+                                )?;
+                                ferryx_mail_core::services::offline_queue::queue_calendar_mutation(
+                                    &db,
+                                    &req.account_id,
+                                    "calendar_create",
+                                    &id,
+                                    Some(&serde_json::json!({
+                                        "provider": "caldav",
+                                        "calendar_id": cal_id,
+                                        "request": serde_json::to_value(&req).unwrap_or_default(),
+                                    }).to_string()),
+                                )?;
+                                crate::ffi::emit_pending_mutations_event(&req.account_id, "queued");
+                                let record = db.query_row(
+                                    "SELECT ce.id, ce.account_id, ce.email_id, ce.uid, ce.summary, ce.description, \
+                                            ce.dtstart, ce.dtend, ce.location, ce.organizer, ce.status, ce.rsvp_status, \
+                                            ce.recurrence_rule, ce.all_day, ce.created_at, ce.updated_at, \
+                                            ce.google_calendar_id, ce.start_tz, ce.end_tz, ce.recurring_event_id, \
+                                            ce.attendees_json, ce.reminders_json, ce.color, ce.hangout_link, \
+                                            NULL AS calendar_color, NULL AS calendar_summary, \
+                                            ce.category, ce.travel_time_minutes, ce.event_type \
+                                     FROM calendar_events ce WHERE ce.id = ?1",
+                                    params![id],
+                                    map_calendar_event,
+                                )?;
+                                return Ok(serde_json::to_string(&record)?);
+                            }
+                            Err(e) => return Err(e),
+                        };
+                        let id = Uuid::new_v4().to_string();
+                        let db = ctx.pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
+                        db.execute(
+                            "INSERT INTO calendar_events (id, account_id, email_id, uid, summary, description, dtstart, dtend, location, organizer, status, rsvp_status, recurrence_rule, all_day, color, google_calendar_id, start_tz, category, travel_time_minutes, event_type, reminders_json, source, external_id, etag, raw_ics) \
+                             VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, NULL, 'confirmed', NULL, NULL, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 'caldav', ?17, ?18, ?19)",
+                            params![id, req.account_id, created.uid, req.summary, req.description, req.dtstart, req.dtend, req.location, req.all_day as i64, req.color, cal_id, req.time_zone, req.category, req.travel_time_minutes, req.event_type, req.reminders.as_ref().map(|v| v.to_string()), created.href, created.etag, created.raw_ics],
+                        )?;
+                        let record = db.query_row(
+                            "SELECT ce.id, ce.account_id, ce.email_id, ce.uid, ce.summary, ce.description, \
+                                    ce.dtstart, ce.dtend, ce.location, ce.organizer, ce.status, ce.rsvp_status, \
+                                    ce.recurrence_rule, ce.all_day, ce.created_at, ce.updated_at, \
+                                    ce.google_calendar_id, ce.start_tz, ce.end_tz, ce.recurring_event_id, \
+                                    ce.attendees_json, ce.reminders_json, ce.color, ce.hangout_link, \
+                                    NULL AS calendar_color, NULL AS calendar_summary, \
+                                    ce.category, ce.travel_time_minutes, ce.event_type \
+                             FROM calendar_events ce WHERE ce.id = ?1",
+                            params![id],
+                            map_calendar_event,
+                        )?;
+                        return Ok(serde_json::to_string(&record)?);
+                    }
                     if is_writable {
                         let start_body = if req.all_day {
                             serde_json::json!({ "date": req.dtstart })
@@ -3834,107 +4875,102 @@ pub extern "C" fn MahoMailDuplicateCalendarEvent(
                         {
                             Ok(g) => g,
                             Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Network(_))) => {
-                                let id = Uuid::new_v4().to_string();
-                                let uid = format!("maho-{}", Uuid::new_v4());
-                                let db = ctx
-                                    .pool
-                                    .get()
-                                    .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                                db.execute(
-                                    "INSERT INTO calendar_events (id, account_id, email_id, uid, summary, description, dtstart, dtend, location, organizer, status, rsvp_status, recurrence_rule, all_day, color, google_calendar_id, start_tz, category, travel_time_minutes, event_type, reminders_json) \
-                                     VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, NULL, 'confirmed', NULL, NULL, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-                                    params![id, req.account_id, uid, req.summary, req.description, req.dtstart, req.dtend, req.location, req.all_day as i64, req.color, cal_id, req.time_zone, req.category, req.travel_time_minutes, req.event_type, req.reminders.as_ref().map(|v| v.to_string())],
-                                )?;
-                                ferryx_mail_core::services::offline_queue::queue_calendar_mutation(
-                                    &db,
-                                    &req.account_id,
-                                    "calendar_create",
-                                    &id,
-                                    Some(&body.to_string()),
-                                )?;
-                                crate::ffi::emit_pending_mutations_event(&req.account_id, "queued");
-                                let record = db.query_row(
-                                    "SELECT ce.id, ce.account_id, ce.email_id, ce.uid, ce.summary, ce.description, \
-                                            ce.dtstart, ce.dtend, ce.location, ce.organizer, ce.status, ce.rsvp_status, \
-                                            ce.recurrence_rule, ce.all_day, ce.created_at, ce.updated_at, \
-                                            ce.google_calendar_id, ce.start_tz, ce.end_tz, ce.recurring_event_id, \
-                                            ce.attendees_json, ce.reminders_json, ce.color, ce.hangout_link, \
-                                            NULL AS calendar_color, NULL AS calendar_summary, \
-                                            ce.category, ce.travel_time_minutes, ce.event_type \
-                                     FROM calendar_events ce WHERE ce.id = ?1",
-                                    params![id],
-                                    map_calendar_event,
-                                )?;
-                                let json_res = serde_json::to_string(&record)?;
+                                let account_id = req.account_id.clone();
+                                let cal_id = cal_id.clone();
+                                let json_res = with_db_blocking(&ctx, move |db| {
+                                    let id = Uuid::new_v4().to_string();
+                                    let uid = format!("maho-{}", Uuid::new_v4());
+                                    db.execute(
+                                        "INSERT INTO calendar_events (id, account_id, email_id, uid, summary, description, dtstart, dtend, location, organizer, status, rsvp_status, recurrence_rule, all_day, color, google_calendar_id, start_tz, category, travel_time_minutes, event_type, reminders_json) \
+                                         VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, NULL, 'confirmed', NULL, NULL, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                                        params![id, req.account_id, uid, req.summary, req.description, req.dtstart, req.dtend, req.location, req.all_day as i64, req.color, cal_id, req.time_zone, req.category, req.travel_time_minutes, req.event_type, req.reminders.as_ref().map(|v| v.to_string())],
+                                    )?;
+                                    ferryx_mail_core::services::offline_queue::queue_calendar_mutation(
+                                        db,
+                                        &req.account_id,
+                                        "calendar_create",
+                                        &id,
+                                        Some(&body.to_string()),
+                                    )?;
+                                    let record = db.query_row(
+                                        "SELECT ce.id, ce.account_id, ce.email_id, ce.uid, ce.summary, ce.description, \
+                                                ce.dtstart, ce.dtend, ce.location, ce.organizer, ce.status, ce.rsvp_status, \
+                                                ce.recurrence_rule, ce.all_day, ce.created_at, ce.updated_at, \
+                                                ce.google_calendar_id, ce.start_tz, ce.end_tz, ce.recurring_event_id, \
+                                                ce.attendees_json, ce.reminders_json, ce.color, ce.hangout_link, \
+                                                NULL AS calendar_color, NULL AS calendar_summary, \
+                                                ce.category, ce.travel_time_minutes, ce.event_type \
+                                         FROM calendar_events ce WHERE ce.id = ?1",
+                                        params![id],
+                                        map_calendar_event,
+                                    )?;
+                                    Ok(serde_json::to_string(&record)?)
+                                })
+                                .await?;
+                                crate::ffi::emit_pending_mutations_event(&account_id, "queued");
                                 return Ok(json_res);
                             }
                             Err(e) => return Err(e),
                         };
-                        let account_email: String = {
-                            let db = ctx
-                                .pool
-                                .get()
-                                .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                            db.query_row(
+                        let cal_id = cal_id.clone();
+                        return with_db_blocking(&ctx, move |db| {
+                            let account_email: String = db.query_row(
                                 "SELECT email FROM accounts WHERE id = ?1",
                                 [&req.account_id],
                                 |row| row.get(0),
-                            )?
-                        };
-
-                        let db = ctx
-                            .pool
-                            .get()
-                            .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                        upsert_event(&db, &req.account_id, Some(&account_email), cal_id, &gevent)?;
-
-                        db.execute(
-                            "UPDATE calendar_events SET category = ?1, travel_time_minutes = ?2, event_type = ?3 WHERE account_id = ?4 AND source = 'google' AND external_id = ?5",
-                            params![req.category, req.travel_time_minutes, req.event_type, req.account_id, gevent.id],
-                        )?;
-
-                        let record = db.query_row(
-                            "SELECT ce.id, ce.account_id, ce.email_id, ce.uid, ce.summary, ce.description, \
-                                    ce.dtstart, ce.dtend, ce.location, ce.organizer, ce.status, ce.rsvp_status, \
-                                    ce.recurrence_rule, ce.all_day, ce.created_at, ce.updated_at, \
-                                    ce.google_calendar_id, ce.start_tz, ce.end_tz, ce.recurring_event_id, \
-                                    ce.attendees_json, ce.reminders_json, ce.color, ce.hangout_link, \
-                                    NULL AS calendar_color, NULL AS calendar_summary, \
-                                    ce.category, ce.travel_time_minutes, ce.event_type \
-                             FROM calendar_events ce WHERE ce.account_id = ?1 AND ce.source = 'google' AND ce.external_id = ?2",
-                            params![req.account_id, gevent.id],
-                            map_calendar_event,
-                        )?;
-                        let json_res = serde_json::to_string(&record)?;
-                        return Ok(json_res);
+                            )?;
+                            upsert_event(
+                                db,
+                                &req.account_id,
+                                Some(&account_email),
+                                &cal_id,
+                                &gevent,
+                            )?;
+                            db.execute(
+                                "UPDATE calendar_events SET category = ?1, travel_time_minutes = ?2, event_type = ?3 WHERE account_id = ?4 AND source = 'google' AND external_id = ?5",
+                                params![req.category, req.travel_time_minutes, req.event_type, req.account_id, gevent.id],
+                            )?;
+                            let record = db.query_row(
+                                "SELECT ce.id, ce.account_id, ce.email_id, ce.uid, ce.summary, ce.description, \
+                                        ce.dtstart, ce.dtend, ce.location, ce.organizer, ce.status, ce.rsvp_status, \
+                                        ce.recurrence_rule, ce.all_day, ce.created_at, ce.updated_at, \
+                                        ce.google_calendar_id, ce.start_tz, ce.end_tz, ce.recurring_event_id, \
+                                        ce.attendees_json, ce.reminders_json, ce.color, ce.hangout_link, \
+                                        NULL AS calendar_color, NULL AS calendar_summary, \
+                                        ce.category, ce.travel_time_minutes, ce.event_type \
+                                 FROM calendar_events ce WHERE ce.account_id = ?1 AND ce.source = 'google' AND ce.external_id = ?2",
+                                params![req.account_id, gevent.id],
+                                map_calendar_event,
+                            )?;
+                            Ok(serde_json::to_string(&record)?)
+                        })
+                        .await;
                     }
                 }
 
-                let id = Uuid::new_v4().to_string();
-                let uid = format!("maho-{}", Uuid::new_v4());
-                let db = ctx
-                    .pool
-                    .get()
-                    .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                db.execute(
-                    "INSERT INTO calendar_events (id, account_id, email_id, uid, summary, description, dtstart, dtend, location, organizer, status, rsvp_status, recurrence_rule, all_day, color, category, travel_time_minutes, event_type) \
-                     VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, NULL, 'confirmed', NULL, NULL, ?9, ?10, ?11, ?12, ?13)",
-                    params![id, req.account_id, uid, req.summary, req.description, req.dtstart, req.dtend, req.location, req.all_day as i64, req.color, req.category, req.travel_time_minutes, req.event_type],
-                )?;
-                let record = db.query_row(
-                    "SELECT ce.id, ce.account_id, ce.email_id, ce.uid, ce.summary, ce.description, \
-                            ce.dtstart, ce.dtend, ce.location, ce.organizer, ce.status, ce.rsvp_status, \
-                            ce.recurrence_rule, ce.all_day, ce.created_at, ce.updated_at, \
-                            ce.google_calendar_id, ce.start_tz, ce.end_tz, ce.recurring_event_id, \
-                            ce.attendees_json, ce.reminders_json, ce.color, ce.hangout_link, \
-                            NULL AS calendar_color, NULL AS calendar_summary, \
-                            ce.category, ce.travel_time_minutes, ce.event_type \
-                     FROM calendar_events ce WHERE ce.id = ?1",
-                    params![id],
-                    map_calendar_event,
-                )?;
-                let json_res = serde_json::to_string(&record)?;
-                Ok(json_res)
+                with_db_blocking(&ctx, move |db| {
+                    let id = Uuid::new_v4().to_string();
+                    let uid = format!("maho-{}", Uuid::new_v4());
+                    db.execute(
+                        "INSERT INTO calendar_events (id, account_id, email_id, uid, summary, description, dtstart, dtend, location, organizer, status, rsvp_status, recurrence_rule, all_day, color, category, travel_time_minutes, event_type) \
+                         VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, NULL, 'confirmed', NULL, NULL, ?9, ?10, ?11, ?12, ?13)",
+                        params![id, req.account_id, uid, req.summary, req.description, req.dtstart, req.dtend, req.location, req.all_day as i64, req.color, req.category, req.travel_time_minutes, req.event_type],
+                    )?;
+                    let record = db.query_row(
+                        "SELECT ce.id, ce.account_id, ce.email_id, ce.uid, ce.summary, ce.description, \
+                                ce.dtstart, ce.dtend, ce.location, ce.organizer, ce.status, ce.rsvp_status, \
+                                ce.recurrence_rule, ce.all_day, ce.created_at, ce.updated_at, \
+                                ce.google_calendar_id, ce.start_tz, ce.end_tz, ce.recurring_event_id, \
+                                ce.attendees_json, ce.reminders_json, ce.color, ce.hangout_link, \
+                                NULL AS calendar_color, NULL AS calendar_summary, \
+                                ce.category, ce.travel_time_minutes, ce.event_type \
+                         FROM calendar_events ce WHERE ce.id = ?1",
+                        params![id],
+                        map_calendar_event,
+                    )?;
+                    Ok(serde_json::to_string(&record)?)
+                })
+                .await
             })
         })
     })
@@ -3996,90 +5032,89 @@ pub extern "C" fn MahoMailExportCalendarIcs(
         };
         accept_read(callback, user_data, move |ctx| {
             Box::pin(async move {
-                let db = ctx
-                    .pool
-                    .get()
-                    .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                let mut sql = String::from(
-                    "SELECT id, account_id, email_id, uid, summary, description, dtstart, dtend, location, organizer, status, rsvp_status, recurrence_rule, all_day, created_at, updated_at, google_calendar_id, start_tz, end_tz, recurring_event_id, attendees_json, reminders_json, color, hangout_link, category, travel_time_minutes, event_type \
-                     FROM calendar_events \
-                     WHERE account_id = ?1"
-                );
-                let mut params_vec: Vec<Box<dyn rusqlite::types::ToSql>> =
-                    vec![Box::new(req.account_id.clone()) as Box<dyn rusqlite::types::ToSql>];
+                with_db_blocking(&ctx, move |db| {
+                    let mut sql = String::from(
+                        "SELECT id, account_id, email_id, uid, summary, description, dtstart, dtend, location, organizer, status, rsvp_status, recurrence_rule, all_day, created_at, updated_at, google_calendar_id, start_tz, end_tz, recurring_event_id, attendees_json, reminders_json, color, hangout_link, category, travel_time_minutes, event_type \
+                         FROM calendar_events \
+                         WHERE account_id = ?1"
+                    );
+                    let mut params_vec: Vec<Box<dyn rusqlite::types::ToSql>> =
+                        vec![Box::new(req.account_id.clone()) as Box<dyn rusqlite::types::ToSql>];
 
-                if let Some(ref from) = req.from_date {
-                    sql.push_str(&format!(" AND dtstart >= ?{}", params_vec.len() + 1));
-                    params_vec.push(Box::new(from.clone()));
-                }
-                if let Some(ref to) = req.to_date {
-                    sql.push_str(&format!(" AND dtstart <= ?{}", params_vec.len() + 1));
-                    params_vec.push(Box::new(to.clone()));
-                }
-
-                let mut stmt = db.prepare(&sql)?;
-                let param_refs: Vec<&dyn rusqlite::types::ToSql> =
-                    params_vec.iter().map(|p| p.as_ref()).collect();
-                let mut events = stmt
-                    .query_map(param_refs.as_slice(), map_calendar_event)?
-                    .collect::<std::result::Result<Vec<CalendarEventRecord>, _>>()?;
-
-                if let Some(ref cal_ids) = req.calendar_ids {
-                    events.retain(|e| {
-                        if let Some(ref g_cal_id) = e.google_calendar_id {
-                            cal_ids.contains(g_cal_id)
-                        } else {
-                            false
-                        }
-                    });
-                }
-
-                let mut ics = String::from(
-                    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Maho Mail//Calendar//EN\r\n",
-                );
-                for ev in events {
-                    ics.push_str("BEGIN:VEVENT\r\n");
-                    ics.push_str(&format!("UID:{}\r\n", ev.uid));
-                    ics.push_str(&format!("SUMMARY:{}\r\n", escape_ics_value(&ev.summary)));
-                    if let Some(ref desc) = ev.description {
-                        ics.push_str(&format!("DESCRIPTION:{}\r\n", escape_ics_value(desc)));
+                    if let Some(ref from) = req.from_date {
+                        sql.push_str(&format!(" AND dtstart >= ?{}", params_vec.len() + 1));
+                        params_vec.push(Box::new(from.clone()));
                     }
-                    if ev.all_day {
-                        let start_date = ev
-                            .dtstart
-                            .replace("-", "")
-                            .chars()
-                            .take(8)
-                            .collect::<String>();
-                        ics.push_str(&format!("DTSTART;VALUE=DATE:{}\r\n", start_date));
-                        if let Some(ref dtend) = ev.dtend {
-                            let end_date =
-                                dtend.replace("-", "").chars().take(8).collect::<String>();
-                            ics.push_str(&format!("DTEND;VALUE=DATE:{}\r\n", end_date));
+                    if let Some(ref to) = req.to_date {
+                        sql.push_str(&format!(" AND dtstart <= ?{}", params_vec.len() + 1));
+                        params_vec.push(Box::new(to.clone()));
+                    }
+
+                    let mut stmt = db.prepare(&sql)?;
+                    let param_refs: Vec<&dyn rusqlite::types::ToSql> =
+                        params_vec.iter().map(|p| p.as_ref()).collect();
+                    let mut events = stmt
+                        .query_map(param_refs.as_slice(), map_calendar_event)?
+                        .collect::<std::result::Result<Vec<CalendarEventRecord>, _>>()?;
+
+                    if let Some(ref cal_ids) = req.calendar_ids {
+                        events.retain(|e| {
+                            if let Some(ref g_cal_id) = e.google_calendar_id {
+                                cal_ids.contains(g_cal_id)
+                            } else {
+                                false
+                            }
+                        });
+                    }
+
+                    let mut ics = String::from(
+                        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Maho Mail//Calendar//EN\r\n",
+                    );
+                    for ev in events {
+                        ics.push_str("BEGIN:VEVENT\r\n");
+                        ics.push_str(&format!("UID:{}\r\n", ev.uid));
+                        ics.push_str(&format!("SUMMARY:{}\r\n", escape_ics_value(&ev.summary)));
+                        if let Some(ref desc) = ev.description {
+                            ics.push_str(&format!("DESCRIPTION:{}\r\n", escape_ics_value(desc)));
                         }
-                    } else {
-                        ics.push_str(&format_ics_date_property(
-                            "DTSTART", &ev.dtstart, ev.start_tz.as_deref(),
-                        ).map_err(ferryx_mail_core::error::AppError::Validation)?);
-                        ics.push_str("\r\n");
-                        if let Some(ref dtend) = ev.dtend {
+                        if ev.all_day {
+                            let start_date = ev
+                                .dtstart
+                                .replace("-", "")
+                                .chars()
+                                .take(8)
+                                .collect::<String>();
+                            ics.push_str(&format!("DTSTART;VALUE=DATE:{}\r\n", start_date));
+                            if let Some(ref dtend) = ev.dtend {
+                                let end_date =
+                                    dtend.replace("-", "").chars().take(8).collect::<String>();
+                                ics.push_str(&format!("DTEND;VALUE=DATE:{}\r\n", end_date));
+                            }
+                        } else {
                             ics.push_str(&format_ics_date_property(
-                                "DTEND", dtend, ev.end_tz.as_deref(),
+                                "DTSTART", &ev.dtstart, ev.start_tz.as_deref(),
                             ).map_err(ferryx_mail_core::error::AppError::Validation)?);
                             ics.push_str("\r\n");
+                            if let Some(ref dtend) = ev.dtend {
+                                ics.push_str(&format_ics_date_property(
+                                    "DTEND", dtend, ev.end_tz.as_deref(),
+                                ).map_err(ferryx_mail_core::error::AppError::Validation)?);
+                                ics.push_str("\r\n");
+                            }
                         }
+                        if let Some(ref loc) = ev.location {
+                            ics.push_str(&format!("LOCATION:{}\r\n", escape_ics_value(loc)));
+                        }
+                        if let Some(ref rrule) = ev.recurrence_rule {
+                            ics.push_str(&format!("RRULE:{}\r\n", rrule));
+                        }
+                        ics.push_str("END:VEVENT\r\n");
                     }
-                    if let Some(ref loc) = ev.location {
-                        ics.push_str(&format!("LOCATION:{}\r\n", escape_ics_value(loc)));
-                    }
-                    if let Some(ref rrule) = ev.recurrence_rule {
-                        ics.push_str(&format!("RRULE:{}\r\n", rrule));
-                    }
-                    ics.push_str("END:VEVENT\r\n");
-                }
-                ics.push_str("END:VCALENDAR\r\n");
+                    ics.push_str("END:VCALENDAR\r\n");
 
-                Ok(ics)
+                    Ok(ics)
+                })
+                .await
             })
         })
     })
@@ -4096,7 +5131,7 @@ pub extern "C" fn MahoMailListCalendarCategories(
             return false;
         };
         accept_read(callback, user_data, move |ctx| {
-            Box::pin(async move {
+            blocking_json(move || {
                 let db = ctx
                     .pool
                     .get()
@@ -4115,8 +5150,7 @@ pub extern "C" fn MahoMailListCalendarCategories(
                         })
                     })?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
-                let json_res = serde_json::to_string(&rows)?;
-                Ok(json_res)
+                Ok(rows)
             })
         })
     })
@@ -4141,7 +5175,7 @@ pub extern "C" fn MahoMailCreateCalendarCategory(
             return false;
         };
         accept_read(callback, user_data, move |ctx| {
-            Box::pin(async move {
+            blocking_json(move || {
                 let db = ctx
                     .pool
                     .get()
@@ -4151,15 +5185,13 @@ pub extern "C" fn MahoMailCreateCalendarCategory(
                     "INSERT INTO calendar_categories (id, account_id, name, color, created_at) VALUES (?1, ?2, ?3, ?4, datetime('now'))",
                     params![id, account_id, name, color],
                 )?;
-                let record = CalendarCategoryRecord {
+                Ok(CalendarCategoryRecord {
                     id,
                     account_id,
                     name,
                     color,
                     created_at: "".to_string(),
-                };
-                let json_res = serde_json::to_string(&record)?;
-                Ok(json_res)
+                })
             })
         })
     })
@@ -4184,7 +5216,7 @@ pub extern "C" fn MahoMailUpdateCalendarCategory(
             return false;
         };
         accept_read(callback, user_data, move |ctx| {
-            Box::pin(async move {
+            blocking_json(move || {
                 let db = ctx
                     .pool
                     .get()
@@ -4193,7 +5225,7 @@ pub extern "C" fn MahoMailUpdateCalendarCategory(
                     "UPDATE calendar_categories SET name = ?1, color = ?2 WHERE id = ?3",
                     params![name, color, id],
                 )?;
-                Ok("{}".to_string())
+                Ok(serde_json::json!({}))
             })
         })
     })
@@ -4210,7 +5242,7 @@ pub extern "C" fn MahoMailDeleteCalendarCategory(
             return false;
         };
         accept_read(callback, user_data, move |ctx| {
-            Box::pin(async move {
+            blocking_json(move || {
                 let db = ctx
                     .pool
                     .get()
@@ -4220,7 +5252,7 @@ pub extern "C" fn MahoMailDeleteCalendarCategory(
                     params![id],
                 )?;
                 db.execute("DELETE FROM calendar_categories WHERE id = ?1", params![id])?;
-                Ok("{}".to_string())
+                Ok(serde_json::json!({}))
             })
         })
     })
@@ -4258,14 +5290,14 @@ pub extern "C" fn MahoMailListAccountCalendars(
             return false;
         };
         accept_read(callback, user_data, move |ctx| {
-            Box::pin(async move {
+            blocking_json(move || {
                 let db = ctx
                     .pool
                     .get()
                     .map_err(|e| MailFfiError::Pool(e.to_string()))?;
                 let mut stmt = db.prepare(
                     "SELECT id, account_id, calendar_id, summary, background_color, foreground_color, \
-                            is_primary, access_role, visible \
+                            is_primary, access_role, visible, COALESCE(provider, 'google'), COALESCE(can_edit, 1) \
                      FROM google_calendars \
                      WHERE account_id = ?1 \
                      ORDER BY is_primary DESC, summary COLLATE NOCASE ASC",
@@ -4282,11 +5314,12 @@ pub extern "C" fn MahoMailListAccountCalendars(
                             is_primary: row.get::<_, i64>(6)? != 0,
                             access_role: row.get(7)?,
                             visible: row.get::<_, i64>(8)? != 0,
+                            provider: row.get(9)?,
+                            can_edit: row.get::<_, i64>(10)? != 0,
                         })
                     })?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
-                let json_res = serde_json::to_string(&rows)?;
-                Ok(json_res)
+                Ok(rows)
             })
         })
     })
@@ -4304,7 +5337,7 @@ pub extern "C" fn MahoMailSetCalendarVisibility(
             return false;
         };
         accept_read(callback, user_data, move |ctx| {
-            Box::pin(async move {
+            blocking_json(move || {
                 let db = ctx
                     .pool
                     .get()
@@ -4317,7 +5350,7 @@ pub extern "C" fn MahoMailSetCalendarVisibility(
                         calendar_row_id
                     ],
                 )?;
-                Ok("{}".to_string())
+                Ok(serde_json::json!({}))
             })
         })
     })
@@ -4975,6 +6008,109 @@ mod tests {
         let entry = primary_calendar_entry(None, serde_json::from_str("{}").unwrap());
         assert_eq!(entry.id, "primary");
         assert_eq!(entry.access_role, None);
+    }
+
+    #[test]
+    fn shared_calendar_http_client_initializes_once_and_reuses_singleton() {
+        let _first = shared_calendar_http_client().expect("first client init");
+        assert!(CALENDAR_HTTP_CLIENT.get().is_some());
+        let ptr_before = CALENDAR_HTTP_CLIENT.get().unwrap() as *const reqwest::Client;
+        let _second = shared_calendar_http_client().expect("second client reuse");
+        let ptr_after = CALENDAR_HTTP_CLIENT.get().unwrap() as *const reqwest::Client;
+        assert_eq!(
+            ptr_before, ptr_after,
+            "calendar API calls must reuse the shared OnceLock reqwest::Client"
+        );
+    }
+
+    #[test]
+    fn persist_calendar_sync_batch_commits_events_and_sync_state_atomically() {
+        let pool = crate::test_support::pool_with_seeded_data();
+        let mut db = pool.get().unwrap();
+        ensure_calendar_sync_schema(&db).expect("ensure calendar sync schema");
+
+        let mk_event = |id: &str, summary: &str, status: &str| GEvent {
+            id: id.to_string(),
+            status: Some(status.to_string()),
+            summary: Some(summary.to_string()),
+            description: None,
+            location: None,
+            organizer: None,
+            start: Some(GTime {
+                date_time: Some("2026-07-15T10:00:00Z".to_string()),
+                date: None,
+                time_zone: Some("UTC".to_string()),
+            }),
+            end: Some(GTime {
+                date_time: Some("2026-07-15T11:00:00Z".to_string()),
+                date: None,
+                time_zone: Some("UTC".to_string()),
+            }),
+            recurrence: None,
+            ical_uid: Some(format!("{id}@google.com")),
+            attendees: None,
+            recurring_event_id: None,
+            color_id: None,
+            hangout_link: None,
+            reminders: None,
+            event_type: None,
+            updated: None,
+            sequence: Some(0),
+        };
+
+        let events = vec![
+            mk_event("evt-1", "Standup", "confirmed"),
+            mk_event("evt-2", "Design Review", "confirmed"),
+        ];
+        let (upserted, deleted, declined) = persist_calendar_sync_batch(
+            &mut db,
+            "acc1",
+            Some("user@example.com"),
+            "primary",
+            &events,
+            Some("sync-token-1"),
+        )
+        .expect("transactional batch persist");
+        assert_eq!((upserted, deleted, declined), (2, 0, 0));
+
+        let stored_events: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM calendar_events WHERE account_id = 'acc1' AND source = 'google'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_events, 2);
+
+        let token: Option<String> = db
+            .query_row(
+                "SELECT sync_token FROM calendar_sync_state WHERE account_id = 'acc1' AND calendar_id = 'primary'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(token.as_deref(), Some("sync-token-1"));
+
+        let cancel_batch = vec![mk_event("evt-1", "Standup", "cancelled")];
+        let (upserted, deleted, declined) = persist_calendar_sync_batch(
+            &mut db,
+            "acc1",
+            Some("user@example.com"),
+            "primary",
+            &cancel_batch,
+            Some("sync-token-2"),
+        )
+        .expect("transactional delete persist");
+        assert_eq!((upserted, deleted, declined), (0, 1, 0));
+
+        let token_after: Option<String> = db
+            .query_row(
+                "SELECT sync_token FROM calendar_sync_state WHERE account_id = 'acc1' AND calendar_id = 'primary'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(token_after.as_deref(), Some("sync-token-2"));
     }
 }
 

@@ -109,7 +109,7 @@ pub(super) async fn ws_dag_handler(
         query.ticket.as_deref(),
         None,
         DAG_SOCKET_TARGET,
-    )?;
+    ).await?;
     if device.access_scope != DeviceAccessScope::Machine
         || device.permission != DevicePermission::Control
     {

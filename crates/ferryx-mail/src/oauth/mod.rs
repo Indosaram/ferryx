@@ -52,7 +52,7 @@ fn provider_config(provider: &str) -> Result<ProviderConfig> {
         "gmail" => Ok(ProviderConfig {
             auth_endpoint: "https://accounts.google.com/o/oauth2/v2/auth",
             userinfo_endpoint: "https://openidconnect.googleapis.com/v1/userinfo",
-            scopes: "https://mail.google.com/ https://www.googleapis.com/auth/calendar.events openid email profile",
+            scopes: "https://mail.google.com/ https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/calendar.calendarlist.readonly openid email profile",
             imap_host: "imap.gmail.com",
             imap_port: 993,
             smtp_host: "smtp.gmail.com",
@@ -115,6 +115,8 @@ pub struct StartOAuthOptions {
     pub expected_google_sub: Option<String>,
     #[serde(default)]
     pub reauthorize_account_id: Option<String>,
+    #[serde(default)]
+    pub scope_profile: Option<String>,
 }
 
 /// Optional completion input for platforms that complete outside the pending
@@ -290,13 +292,19 @@ pub fn start_oauth_with_options(
     let client_secret = resolve_client_secret(provider, "");
     let (verifier, challenge) = generate_pkce();
     let state_token = generate_state();
+    let scope_profile = options.scope_profile.clone();
+    let scopes = if provider == "outlook" && scope_profile.as_deref() == Some("calendar") {
+        "https://graph.microsoft.com/Calendars.ReadWrite offline_access openid email profile"
+    } else {
+        config.scopes
+    };
     let auth_url = build_authorization_url_with_options(
         provider,
         &client_id,
         redirect_uri,
         &challenge,
         &state_token,
-        config.scopes,
+        scopes,
         &options,
     )?;
 
@@ -310,6 +318,7 @@ pub fn start_oauth_with_options(
             redirect_uri: redirect_uri.to_string(),
             expected_google_sub,
             reauthorize_account_id: options.reauthorize_account_id,
+            scope_profile,
             created_at: Instant::now(),
         },
     );
@@ -430,6 +439,27 @@ impl<C: ConnSource> OAuthCompletion<'_, C> {
         };
         let credential_key = self.credential_key;
         let conn = &mut self.conn;
+        if entry.provider == "outlook"
+            && entry.scope_profile.as_deref() == Some("calendar")
+        {
+            if let Some(account_id) = entry.reauthorize_account_id {
+                let access_token = request.oauth2_access_token.unwrap_or_default();
+                let refresh_token = request.oauth2_refresh_token;
+                let expires_at = request.oauth2_expires_at;
+                return completion.commit(|| {
+                    conn.with_conn(|conn| {
+                        account::store_microsoft_graph_token(
+                            conn,
+                            credential_key,
+                            &account_id,
+                            &access_token,
+                            refresh_token.as_deref(),
+                            expires_at.as_deref(),
+                        )
+                    })
+                });
+            }
+        }
         completion.commit(|| {
             conn.with_conn(|conn| match entry.reauthorize_account_id {
                 Some(account_id) => account::replace_oauth_credentials(

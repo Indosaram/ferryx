@@ -28,6 +28,38 @@ pub fn queue_mutation(
     queue_mutation_with_payload(conn, account_id, email_uid, folder_path, mutation_type, target_folder, None)
 }
 
+fn insert_mail_mutation(
+    conn: &Connection,
+    account_id: &str,
+    email_uid: i64,
+    folder_path: &str,
+    mutation_type: &str,
+    target_folder: Option<&str>,
+    extra_payload: Option<&serde_json::Value>,
+) -> Result<String, AppError> {
+    let id = Uuid::new_v4().to_string();
+    let epoch: i64 = conn.query_row(
+        "SELECT COALESCE((SELECT uid_validity FROM folders WHERE account_id=?1 AND path=?2), 0)",
+        params![account_id, folder_path],
+        |row| row.get(0),
+    )?;
+    let mut payload = serde_json::json!({"uid_validity": epoch});
+    if let (Some(extra), Some(fields)) = (
+        extra_payload.and_then(|value| value.as_object()),
+        payload.as_object_mut(),
+    ) {
+        for (key, value) in extra {
+            fields.insert(key.clone(), value.clone());
+        }
+    }
+    conn.execute(
+        "INSERT OR REPLACE INTO pending_mutations (id, account_id, email_uid, folder_path, mutation_type, target_folder, payload_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![id, account_id, email_uid, folder_path, mutation_type, target_folder, payload.to_string()],
+    )?;
+    Ok(id)
+}
+
 /// `queue_mutation` plus extra payload fields the delivery step needs when the
 /// local row cannot name its server copy by UID. A folder move parks a negative
 /// placeholder UID on the row until the next sync learns the real one, so the
@@ -41,23 +73,40 @@ pub fn queue_mutation_with_payload(
     target_folder: Option<&str>,
     extra_payload: Option<&serde_json::Value>,
 ) -> Result<(), AppError> {
-    let id = Uuid::new_v4().to_string();
-    let epoch: i64 = conn.query_row(
-        "SELECT COALESCE((SELECT uid_validity FROM folders WHERE account_id=?1 AND path=?2), 0)",
-        params![account_id, folder_path], |row| row.get(0),
-    )?;
-    let mut payload = serde_json::json!({"uid_validity": epoch});
-    if let (Some(extra), Some(fields)) = (extra_payload.and_then(|value| value.as_object()), payload.as_object_mut()) {
-        for (key, value) in extra {
-            fields.insert(key.clone(), value.clone());
-        }
-    }
-    conn.execute(
-        "INSERT OR REPLACE INTO pending_mutations (id, account_id, email_uid, folder_path, mutation_type, target_folder, payload_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![id, account_id, email_uid, folder_path, mutation_type, target_folder, payload.to_string()],
+    let _ = insert_mail_mutation(
+        conn,
+        account_id,
+        email_uid,
+        folder_path,
+        mutation_type,
+        target_folder,
+        extra_payload,
     )?;
     Ok(())
+}
+
+/// Inserts or replaces a mail mutation and fetches the persisted row by primary
+/// key (`O(1)` instead of scanning `pending_mutations` for the account).
+pub fn queue_mutation_with_payload_returning(
+    conn: &Connection,
+    account_id: &str,
+    email_uid: i64,
+    folder_path: &str,
+    mutation_type: &str,
+    target_folder: Option<&str>,
+    extra_payload: Option<&serde_json::Value>,
+) -> Result<PendingMutation, AppError> {
+    let id = insert_mail_mutation(
+        conn,
+        account_id,
+        email_uid,
+        folder_path,
+        mutation_type,
+        target_folder,
+        extra_payload,
+    )?;
+    get_pending_mutation_by_id(conn, &id)?
+        .ok_or_else(|| AppError::Internal("queued mutation missing".into()))
 }
 
 /// Pending remote intent takes precedence over a fetched provider snapshot.
@@ -320,6 +369,41 @@ pub fn queue_calendar_mutation(
     Ok(())
 }
 
+fn map_pending_mutation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PendingMutation> {
+    Ok(PendingMutation {
+        id: row.get(0)?,
+        account_id: row.get(1)?,
+        email_uid: row.get(2).ok(),
+        folder_path: row.get(3).ok(),
+        mutation_type: row.get(4)?,
+        target_folder: row.get(5).ok().flatten(),
+        created_at: row.get(6)?,
+        calendar_event_id: row.get(7).ok().flatten(),
+        payload_json: row.get(8).ok().flatten(),
+    })
+}
+
+/// Single-row primary-key lookup into `pending_mutations` (`O(1)`).
+pub fn get_pending_mutation_by_id(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<PendingMutation>, AppError> {
+    let row = conn
+        .query_row(
+            "SELECT id, account_id, email_uid, folder_path, mutation_type, target_folder, created_at,
+                    calendar_event_id, payload_json
+             FROM pending_mutations WHERE id = ?1",
+            params![id],
+            map_pending_mutation_row,
+        )
+        .map(Some)
+        .or_else(|err| match err {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(other),
+        })?;
+    Ok(row)
+}
+
 pub fn list_pending_mutations(
     conn: &Connection,
     account_id: &str,
@@ -330,19 +414,7 @@ pub fn list_pending_mutations(
          FROM pending_mutations WHERE account_id = ?1 ORDER BY created_at ASC, rowid ASC",
     )?;
     let rows = stmt
-        .query_map(params![account_id], |row| {
-            Ok(PendingMutation {
-                id: row.get(0)?,
-                account_id: row.get(1)?,
-                email_uid: row.get(2).ok(),
-                folder_path: row.get(3).ok(),
-                mutation_type: row.get(4)?,
-                target_folder: row.get(5).ok().flatten(),
-                created_at: row.get(6)?,
-                calendar_event_id: row.get(7).ok().flatten(),
-                payload_json: row.get(8).ok().flatten(),
-            })
-        })?
+        .query_map(params![account_id], map_pending_mutation_row)?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
@@ -527,5 +599,68 @@ mod tests {
         let mutations = list_pending_mutations(&conn, "acc1").unwrap();
         assert_eq!(mutations.len(), 1);
         assert_eq!(mutations[0].target_folder.as_deref(), Some("Archive"));
+    }
+
+    #[test]
+    fn test_queue_mutation_with_payload_returning_and_get_by_id() {
+        let conn = setup_test_db();
+        seed_account(&conn);
+        conn.execute(
+            "INSERT INTO folders (id, account_id, name, path, folder_type, uid_validity)
+             VALUES ('fold1', 'acc1', 'INBOX', 'INBOX', 'inbox', 777)",
+            [],
+        )
+        .unwrap();
+
+        assert!(get_pending_mutation_by_id(&conn, "nonexistent")
+            .unwrap()
+            .is_none());
+
+        let first = queue_mutation_with_payload_returning(
+            &conn,
+            "acc1",
+            42,
+            "INBOX",
+            "move",
+            Some("Archive"),
+            Some(&serde_json::json!({ "message_id": "<m1@example.com>" })),
+        )
+        .unwrap();
+        assert_eq!(first.account_id, "acc1");
+        assert_eq!(first.email_uid, Some(42));
+        assert_eq!(first.folder_path.as_deref(), Some("INBOX"));
+        assert_eq!(first.mutation_type, "move");
+        assert_eq!(first.target_folder.as_deref(), Some("Archive"));
+        let first_payload: serde_json::Value =
+            serde_json::from_str(first.payload_json.as_deref().unwrap()).unwrap();
+        assert_eq!(first_payload["uid_validity"], 777);
+        assert_eq!(first_payload["message_id"], "<m1@example.com>");
+
+        let fetched = get_pending_mutation_by_id(&conn, &first.id)
+            .unwrap()
+            .expect("inserted row must be retrievable by primary key");
+        assert_eq!(fetched.id, first.id);
+        assert_eq!(fetched.payload_json, first.payload_json);
+
+        // Upserting the same identity replaces the row with a new primary key.
+        let replaced = queue_mutation_with_payload_returning(
+            &conn,
+            "acc1",
+            42,
+            "INBOX",
+            "move",
+            Some("Trash"),
+            Some(&serde_json::json!({ "message_id": "<m2@example.com>" })),
+        )
+        .unwrap();
+        assert_ne!(replaced.id, first.id);
+        assert_eq!(replaced.target_folder.as_deref(), Some("Trash"));
+        assert!(get_pending_mutation_by_id(&conn, &first.id)
+            .unwrap()
+            .is_none());
+        let fetched_replaced = get_pending_mutation_by_id(&conn, &replaced.id)
+            .unwrap()
+            .expect("replaced row must be retrievable by its new primary key");
+        assert_eq!(fetched_replaced.target_folder.as_deref(), Some("Trash"));
     }
 }

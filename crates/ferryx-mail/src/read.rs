@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use rusqlite::OptionalExtension;
 
-use crate::account::{connect_imap, resolve_account_auth, safe_logout};
+use crate::account::{connect_imap, safe_logout};
 use crate::error::{MailFfiError, Result};
 use crate::state::AppCtx;
 
@@ -40,6 +40,93 @@ pub fn list_accounts(ctx: &AppCtx) -> Result<Vec<AccountSummary>> {
         .get()
         .map_err(|e| MailFfiError::Pool(e.to_string()))?;
     ferryx_mail_core::services::account::list_accounts(&conn).map_err(Into::into)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountUnreadCount {
+    pub account_id: String,
+    pub unread: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnreadSummary {
+    pub total_unread: u64,
+    pub by_account: Vec<AccountUnreadCount>,
+}
+
+/// Fast inbox-only unread summary across all accounts for the desktop/remote shell badge.
+/// Excludes drafts and actively snoozed messages so the rail badge always reflects actionable mail.
+pub fn get_unread_summary(ctx: &AppCtx) -> Result<UnreadSummary> {
+    ctx.with_db(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT e.account_id, COUNT(*)
+             FROM emails e
+             INNER JOIN folders f ON e.folder_id = f.id
+             WHERE LOWER(f.folder_type) = 'inbox'
+               AND e.is_read = 0
+               AND e.is_draft = 0
+               AND (e.snoozed_until IS NULL OR julianday(e.snoozed_until) <= julianday('now'))
+               AND NOT EXISTS (
+                   SELECT 1 FROM sender_screening ss
+                   WHERE ss.account_id = e.account_id
+                     AND ss.sender_email = LOWER(TRIM(e.from_address))
+                     AND (
+                         ss.status = 'blocked'
+                         OR (
+                             ss.status = 'pending'
+                             AND COALESCE((SELECT value FROM app_settings WHERE key = 'mail.gatekeeper_enabled'), 'false') = 'true'
+                         )
+                     )
+               )
+             GROUP BY e.account_id
+             ORDER BY e.account_id",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                let account_id: String = row.get(0)?;
+                let unread: i64 = row.get(1)?;
+                Ok(AccountUnreadCount {
+                    account_id,
+                    unread: unread.max(0) as u64,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let total_unread = rows.iter().map(|entry| entry.unread).sum();
+        Ok(UnreadSummary {
+            total_unread,
+            by_account: rows,
+        })
+    })
+}
+
+/// Total unread inbox messages across every account (excluding drafts, active snoozes, and screened senders).
+pub fn total_inbox_unread(ctx: &AppCtx) -> Result<u64> {
+    ctx.with_db(|conn| {
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*)
+             FROM emails e
+             INNER JOIN folders f ON e.folder_id = f.id
+             WHERE LOWER(f.folder_type) = 'inbox'
+               AND e.is_read = 0
+               AND e.is_draft = 0
+               AND (e.snoozed_until IS NULL OR julianday(e.snoozed_until) <= julianday('now'))
+               AND NOT EXISTS (
+                   SELECT 1 FROM sender_screening ss
+                   WHERE ss.account_id = e.account_id
+                     AND ss.sender_email = LOWER(TRIM(e.from_address))
+                     AND (
+                         ss.status = 'blocked'
+                         OR (
+                             ss.status = 'pending'
+                             AND COALESCE((SELECT value FROM app_settings WHERE key = 'mail.gatekeeper_enabled'), 'false') = 'true'
+                         )
+                     )
+               )",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as u64)
+    })
 }
 
 /// One inbox message of any account, with what the Ferryx inbox and the unified mail list show.
@@ -305,6 +392,331 @@ pub fn search_emails(ctx: &AppCtx, params: &SearchParams) -> Result<SearchResult
     ferryx_mail_core::services::search::search_emails(&conn, &query).map_err(Into::into)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteSearchResult {
+    pub emails: Vec<EmailSummary>,
+    pub total_count: i64,
+    pub query: String,
+    pub remote_matched: usize,
+    pub hydrated_count: usize,
+}
+
+/// Hydrate envelopes discovered by remote IMAP `UID SEARCH` into SQLite without
+/// advancing `last_synced_uid`, triggering incoming mail rules, or firing NewMail alerts.
+pub(crate) fn hydrate_remote_search_envelopes(
+    conn: &rusqlite::Connection,
+    account_id: &str,
+    folder_id: &str,
+    envelopes: &[ferryx_mail_core::imap_client::ImapEnvelope],
+) -> Result<usize> {
+    let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let mut hydrated = 0usize;
+    for env in envelopes {
+        let email_id = uuid::Uuid::new_v4().to_string();
+        let smart_category =
+            crate::ffi::organize_api::heuristic_classify(&env.from_address, &env.subject);
+        let normalized_date = chrono::DateTime::parse_from_rfc2822(&env.date)
+            .or_else(|_| chrono::DateTime::parse_from_rfc3339(&env.date))
+            .map(|dt| {
+                dt.with_timezone(&chrono::Utc)
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            })
+            .unwrap_or_else(|_| env.date.clone());
+        let inserted = conn.execute(
+            "INSERT OR IGNORE INTO emails
+             (id, account_id, folder_id, uid, message_id, in_reply_to, subject,
+              from_address, from_name, to_addresses, cc_addresses, date, snippet,
+              is_read, is_starred, is_draft, has_attachments, raw_size, created_at, smart_category)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19)",
+            rusqlite::params![
+                email_id,
+                account_id,
+                folder_id,
+                env.uid as i64,
+                if env.message_id.is_empty() {
+                    Option::<String>::None
+                } else {
+                    Some(env.message_id.clone())
+                },
+                env.in_reply_to,
+                env.subject,
+                env.from_address,
+                env.from_name,
+                serde_json::to_string(&env.to_addresses).unwrap_or_else(|_| "[]".to_string()),
+                serde_json::to_string(&env.cc_addresses).unwrap_or_else(|_| "[]".to_string()),
+                normalized_date,
+                env.subject.chars().take(100).collect::<String>(),
+                env.flags.iter().any(|f| f.contains("Seen")),
+                env.flags.iter().any(|f| f.contains("Flagged")),
+                env.has_attachments,
+                env.size as i64,
+                now,
+                smart_category,
+            ],
+        )?;
+        if inserted > 0 {
+            hydrated += inserted;
+            for att in &env.attachments {
+                let _ = conn.execute(
+                    "INSERT OR IGNORE INTO attachments (id, email_id, part_id, filename, mime_type, size, content_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    rusqlite::params![
+                        uuid::Uuid::new_v4().to_string(),
+                        email_id,
+                        att.part_id,
+                        att.filename,
+                        att.mime_type,
+                        att.size,
+                        att.content_id.clone().or_else(|| Some(att.part_id.clone()))
+                    ],
+                );
+            }
+        }
+    }
+    Ok(hydrated)
+}
+
+/// Real server-side IMAP `UID SEARCH` via `EXAMINE` (read-only), hydrating uncached hits
+/// into the local store and returning the merged, deduplicated `RemoteSearchResult`.
+pub async fn search_emails_remote(
+    ctx: Arc<AppCtx>,
+    params: SearchParams,
+) -> Result<RemoteSearchResult> {
+    let mut parsed = ferryx_mail_core::services::search::parse_search_query(&params.query);
+    if params.account_id.is_some() {
+        parsed.account_id = params.account_id.clone();
+    }
+    if params.folder_id.is_some() {
+        parsed.folder_id = params.folder_id.clone();
+        parsed.mailbox = None;
+    }
+    parsed.from = params.from.clone().or(parsed.from);
+    parsed.to = params.to.clone().or(parsed.to);
+    parsed.subject = params.subject.clone().or(parsed.subject);
+    parsed.is_unread = params.is_unread.or(parsed.is_unread);
+    parsed.is_starred = params.is_starred.or(parsed.is_starred);
+    parsed.date_from = params.date_from.clone().or(parsed.date_from);
+    parsed.date_to = params.date_to.clone().or(parsed.date_to);
+
+    let criteria = ferryx_mail_core::imap_client::ImapSearchCriteria {
+        text: if parsed.query.trim().is_empty() {
+            None
+        } else {
+            Some(parsed.query.clone())
+        },
+        from: parsed.from.clone(),
+        to: parsed.to.clone(),
+        subject: parsed.subject.clone(),
+        since: parsed.date_from.clone(),
+        before: parsed.date_to.clone(),
+        is_unread: parsed.is_unread,
+        is_starred: parsed.is_starred,
+    };
+
+    if ferryx_mail_core::imap_client::build_imap_search_query(&criteria).is_none() {
+        let local = search_emails(&ctx, &params)?;
+        return Ok(RemoteSearchResult {
+            emails: local.emails,
+            total_count: local.total_count,
+            query: local.query,
+            remote_matched: 0,
+            hydrated_count: 0,
+        });
+    }
+
+    let limit = params.limit.unwrap_or(50).clamp(1, 200) as usize;
+    let target_account_id = parsed.account_id.clone();
+    let target_folder_id = parsed.folder_id.clone();
+    let target_mailbox = parsed.mailbox.clone();
+
+    let (remote_matched, hydrated_count) = {
+        let search_ctx = Arc::clone(&ctx);
+        tokio::task::spawn_blocking(move || -> Result<(usize, usize)> {
+            // Resolve target (account_id, folder_id, folder_path, uid_validity) tuples.
+            let targets: Vec<(String, String, String, u32)> = search_ctx.with_db(|conn| {
+                let account_ids: Vec<String> = if let Some(ref aid) = target_account_id {
+                    vec![aid.clone()]
+                } else {
+                    let mut s = conn.prepare("SELECT id FROM accounts ORDER BY created_at ASC")?;
+                    let rows = s
+                        .query_map([], |row| row.get::<_, String>(0))?
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    rows
+                };
+
+                let mut out = Vec::new();
+                for aid in account_ids {
+                    if let Some(ref fid) = target_folder_id {
+                        if let Ok((id, path, uv)) = conn.query_row(
+                            "SELECT id, path, COALESCE(uid_validity, 0) FROM folders WHERE id = ?1 AND account_id = ?2",
+                            rusqlite::params![fid, &aid],
+                            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, u32>(2)?)),
+                        ) {
+                            out.push((aid.clone(), id, path, uv));
+                        }
+                        continue;
+                    }
+                    if let Some(ref mb) = target_mailbox {
+                        if let Ok((id, path, uv)) = conn.query_row(
+                            "SELECT id, path, COALESCE(uid_validity, 0) FROM folders
+                             WHERE account_id = ?1
+                               AND (name = ?2 COLLATE NOCASE OR path = ?2 COLLATE NOCASE OR folder_type = ?2 COLLATE NOCASE)
+                             LIMIT 1",
+                            rusqlite::params![&aid, mb],
+                            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, u32>(2)?)),
+                        ) {
+                            out.push((aid.clone(), id, path, uv));
+                            continue;
+                        }
+                    }
+                    // Default: prefer Archive/All Mail when present (covers full Gmail/IMAP history), plus Inbox.
+                    let mut stmt = conn.prepare(
+                        "SELECT id, path, COALESCE(uid_validity, 0) FROM folders
+                         WHERE account_id = ?1 AND LOWER(folder_type) IN ('archive', 'inbox')
+                         ORDER BY CASE WHEN LOWER(folder_type) = 'archive' THEN 0 ELSE 1 END
+                         LIMIT 2",
+                    )?;
+                    let rows = stmt
+                        .query_map([&aid], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, u32>(2)?))
+                        })?
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    for (id, path, uv) in rows {
+                        out.push((aid.clone(), id, path, uv));
+                    }
+                }
+                Ok(out)
+            })?;
+
+            let mut total_matched = 0usize;
+            let mut total_hydrated = 0usize;
+
+            // Group targets by account so we open at most one IMAP session per account.
+            let mut by_account: std::collections::BTreeMap<String, Vec<(String, String, u32)>> =
+                std::collections::BTreeMap::new();
+            for (aid, fid, path, uv) in targets {
+                by_account.entry(aid).or_default().push((fid, path, uv));
+            }
+
+            for (account_id, folders) in by_account {
+                let mut auth = match crate::account::resolve_account_auth_pooled(
+                    &search_ctx.pool,
+                    &search_ctx.credential_key,
+                    &account_id,
+                ) {
+                    Ok(auth) => auth,
+                    Err(err) => {
+                        log::warn!("[mail-search] remote search skipped for {account_id}: {err}");
+                        continue;
+                    }
+                };
+                let mut client = match crate::account::connect_imap_with_retry_pooled(
+                    &search_ctx.pool,
+                    &search_ctx.credential_key,
+                    &mut auth,
+                ) {
+                    Ok(client) => client,
+                    Err(err) => {
+                        log::warn!("[mail-search] IMAP connect failed for {account_id}: {err}");
+                        continue;
+                    }
+                };
+
+                for (folder_id, folder_path, local_uid_validity) in folders {
+                    let (matched_uids, server_uid_validity) =
+                        match client.uid_search_folder(&folder_path, &criteria, limit) {
+                            Ok(res) => res,
+                            Err(err) => {
+                                log::warn!(
+                                    "[mail-search] UID SEARCH failed on {account_id}/{folder_path}: {err}"
+                                );
+                                continue;
+                            }
+                        };
+                    if matched_uids.is_empty() {
+                        continue;
+                    }
+                    total_matched += matched_uids.len();
+
+                    // Skip hydration if server UIDVALIDITY diverged (let normal sync reset epoch).
+                    if local_uid_validity != 0
+                        && server_uid_validity != 0
+                        && server_uid_validity != local_uid_validity
+                    {
+                        continue;
+                    }
+
+                    // Filter to UIDs not yet cached in SQLite.
+                    let missing_uids: Vec<u32> = search_ctx.with_db(|conn| {
+                        let placeholders = std::iter::repeat_n("?", matched_uids.len())
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        let sql = format!(
+                            "SELECT uid FROM emails WHERE folder_id = ? AND uid IN ({placeholders})"
+                        );
+                        let mut sql_params: Vec<rusqlite::types::Value> =
+                            Vec::with_capacity(matched_uids.len() + 1);
+                        sql_params.push(rusqlite::types::Value::Text(folder_id.clone()));
+                        for &uid in &matched_uids {
+                            sql_params.push(rusqlite::types::Value::Integer(uid as i64));
+                        }
+                        let mut stmt = conn.prepare(&sql)?;
+                        let cached: std::collections::HashSet<u32> = stmt
+                            .query_map(rusqlite::params_from_iter(sql_params), |row| {
+                                row.get::<_, i64>(0)
+                            })?
+                            .flatten()
+                            .filter_map(|v| u32::try_from(v).ok())
+                            .collect();
+                        Ok(matched_uids
+                            .iter()
+                            .copied()
+                            .filter(|uid| !cached.contains(uid))
+                            .collect())
+                    })?;
+
+                    if missing_uids.is_empty() {
+                        continue;
+                    }
+
+                    match client.fetch_envelopes_by_uids(&folder_path, &missing_uids) {
+                        Ok(envelopes) => {
+                            let hydrated = search_ctx.with_db(|conn| {
+                                hydrate_remote_search_envelopes(
+                                    conn,
+                                    &account_id,
+                                    &folder_id,
+                                    &envelopes,
+                                )
+                            })?;
+                            total_hydrated += hydrated;
+                        }
+                        Err(err) => {
+                            log::warn!(
+                                "[mail-search] UID FETCH failed on {account_id}/{folder_path}: {err}"
+                            );
+                        }
+                    }
+                }
+                safe_logout(client);
+            }
+
+            Ok((total_matched, total_hydrated))
+        })
+        .await
+        .map_err(|e| MailFfiError::Internal(format!("remote search join error: {e}")))??
+    };
+
+    let local = search_emails(&ctx, &params)?;
+    Ok(RemoteSearchResult {
+        emails: local.emails,
+        total_count: local.total_count,
+        query: local.query,
+        remote_matched,
+        hydrated_count,
+    })
+}
+
 /// [`search_emails`] for an agent or the assistant: an explicit `account_id` the owner kept
 /// from the assistant is refused, and without one every excluded account's mail is dropped
 /// from the result.
@@ -422,7 +834,7 @@ fn get_email_with_connector(
     if needs_fetch {
         let uid = u32::try_from(email.uid).ok().filter(|uid| *uid > 0)
             .ok_or(MailFfiError::InvalidArg("email has no valid IMAP UID"))?;
-        let (folder_path, epoch, resolved) = ctx.with_db(|conn| {
+        let (folder_path, epoch) = ctx.with_db(|conn| {
             let (folder_path, epoch): (String, Option<u32>) = conn.query_row(
                 "SELECT path, uid_validity FROM folders WHERE id = ?1 AND account_id = ?2",
                 rusqlite::params![email.folder_id, email.account_id],
@@ -430,9 +842,13 @@ fn get_email_with_connector(
             )?;
             let epoch = epoch.filter(|epoch| *epoch > 0)
                 .ok_or(MailFfiError::InvalidArg("mailbox epoch is unavailable"))?;
-            let resolved = resolve_account_auth(conn, &ctx.credential_key, &email.account_id)?;
-            Ok((folder_path, epoch, resolved))
+            Ok((folder_path, epoch))
         })?;
+        let resolved = crate::account::resolve_account_auth_pooled(
+            &ctx.pool,
+            &ctx.credential_key,
+            &email.account_id,
+        )?;
         let mut client = connect(&resolved)?;
         let fetched = (|| -> Result<_> {
             if client.get_uid_validity(&folder_path)? != epoch {
@@ -485,6 +901,67 @@ mod read_query_tests;
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn body_reader_releases_database_during_oauth_refresh() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let ctx = crate::test_support::ctx(crate::test_support::pool_with_seeded_data());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let token_url = format!("http://{}", listener.local_addr().unwrap());
+        ctx.with_db(|conn| {
+            conn.execute_batch(
+                "UPDATE emails SET body_text=NULL,body_html=NULL,body_fetched_at=NULL WHERE id='em1';
+                 UPDATE folders SET uid_validity=1234 WHERE id='fold1';",
+            )?;
+            conn.execute(
+                "UPDATE accounts SET auth_type='oauth2_gmail',oauth2_client_id='review-loopback',
+                 smtp_host=?1,oauth2_refresh_token='refresh',oauth2_access_token=NULL,
+                 oauth2_expires_at='2000-01-01T00:00:00Z' WHERE id='acc1'",
+                [token_url],
+            )?;
+            Ok(())
+        }).unwrap();
+        let pool = ctx.pool.clone();
+        let token_server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut wire = BufReader::new(socket);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                assert!(wire.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" { break; }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse::<usize>().unwrap();
+                }
+            }
+            wire.read_exact(&mut vec![0; length]).unwrap();
+            let (done, received) = mpsc::channel();
+            let database_reader = std::thread::spawn(move || {
+                let conn = pool.get().unwrap();
+                let count: i64 = conn.query_row("SELECT COUNT(*) FROM emails", [], |row| row.get(0)).unwrap();
+                done.send(count).unwrap();
+            });
+            let available = received.recv_timeout(Duration::from_secs(2));
+            let payload = r#"{"access_token":"fresh-token","expires_in":3600}"#;
+            write!(wire.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", payload.len(), payload).unwrap();
+            drop(wire);
+            database_reader.join().unwrap();
+            available
+        });
+
+        let result = get_email_with_connector(&ctx, "em1", |auth| {
+            assert!(matches!(&auth.auth, crate::account::ImapAuth::OAuth2 { access_token } if access_token == "fresh-token"));
+            Err(MailFfiError::InvalidArg("test stops before IMAP"))
+        });
+
+        assert!(matches!(result, Err(MailFfiError::InvalidArg("test stops before IMAP"))));
+        assert!(token_server.join().unwrap().is_ok(), "database must be available before the HTTP refresh responds");
+    }
 
     #[test]
     fn list_local_emails_returns_seeded_messages() {

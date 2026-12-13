@@ -83,7 +83,7 @@ pub(super) async fn ws_tcp_forward_handler(
         query.ticket.as_deref(),
         query.token.as_deref(),
         expected_target,
-    )?;
+    ).await?;
     if device.access_scope != DeviceAccessScope::Machine
         || device.permission != DevicePermission::Control
     {

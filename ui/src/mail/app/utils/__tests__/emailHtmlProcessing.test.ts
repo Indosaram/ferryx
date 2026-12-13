@@ -124,13 +124,24 @@ describe("processLinksForSafety (IDN homograph protection)", () => {
       const result = prepareIframeHtml('<span style="color:#000">Readable text</span><img src="data:image/png;base64,AA==">', { blockImages: true, blockTrackers: false, isDark: true });
       renderFrame(result.html, (win, doc) => {
         const styles = win.getComputedStyle(doc.documentElement);
-        // The page under the filter stays light, with the email's own black text on it ...
-        expect(styles.backgroundColor).toBe('rgb(231, 231, 228)');
+        // The page under the filter stays light (inverse of Ferryx Charcoal #171717 -> #e8e8e8), with the email's own black text on it ...
+        expect(styles.backgroundColor).toBe('rgb(232, 232, 232)');
         expect(win.getComputedStyle(doc.querySelector('span')!).color).toBe('rgb(0, 0, 0)');
         // ... and the filter flips both together; pictures are flipped back.
         expect(styles.filter).toContain('invert(1)');
         expect(win.getComputedStyle(doc.querySelector('img')!).filter).toContain('invert(1)');
       });
+    });
+    it('dark mode derives the exact inverse of active Ferryx --background token', () => {
+      document.documentElement.style.setProperty('--background', '#111111');
+      try {
+        const result = prepareIframeHtml('<p>Pure Dark</p>', { blockImages: true, blockTrackers: false, isDark: true });
+        renderFrame(result.html, (win, doc) => {
+          expect(win.getComputedStyle(doc.documentElement).backgroundColor).toBe('rgb(238, 238, 238)');
+        });
+      } finally {
+        document.documentElement.style.removeProperty('--background');
+      }
     });
     it("removes message-controlled refresh and base navigation", () => {
       const result = prepareIframeHtml(

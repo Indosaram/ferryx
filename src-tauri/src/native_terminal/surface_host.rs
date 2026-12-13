@@ -5156,6 +5156,8 @@ impl NativeTerminalSurfaceHostState {
                 true
             }));
         }
+        let remote_gen_notify = Arc::new(tokio::sync::Notify::new());
+        let remote_gen_notify_pump = Arc::clone(&remote_gen_notify);
         let pump_task = tokio::spawn(async move {
             let schedule_render = || {
                 if render_coordinator.schedule_render() {
@@ -5855,6 +5857,7 @@ impl NativeTerminalSurfaceHostState {
                             sess.remote_generation = Some(generation);
                             sess.terminal.set_remote_generation(Some(generation));
                         });
+                        remote_gen_notify_pump.notify_waiters();
                         if let Some(app) = app_handle.as_ref() {
                             if let Err(error) = emit_to_session_owner(
                                 app,
@@ -5912,6 +5915,7 @@ impl NativeTerminalSurfaceHostState {
             let sessions = Arc::clone(&self.sessions);
             let id = session_id.to_string();
             let app_handle_for_writer = app.clone();
+            let remote_gen_notify_writer = Arc::clone(&remote_gen_notify);
             Some(tokio::spawn(async move {
                 while let Some(record) = rx.recv().await {
                     let crate::native_terminal::bell::PtyWriteRecord {
@@ -5945,19 +5949,23 @@ impl NativeTerminalSurfaceHostState {
                             None => {
                                 // Startup reply generated before generation was observed:
                                 // wait up to 2 seconds for pump_task to install remote_generation.
-                                let start = tokio::time::Instant::now();
-                                let mut resolved_gen = None;
-                                while tokio::time::Instant::now() - start
-                                    < std::time::Duration::from_millis(2000)
-                                {
+                                let deadline = tokio::time::Instant::now()
+                                    + std::time::Duration::from_millis(2000);
+                                let resolved_gen = loop {
+                                    let notified = remote_gen_notify_writer.notified();
+                                    tokio::pin!(notified);
+                                    notified.as_mut().enable();
                                     if let Some(gen) =
-                                        read_session(&sessions, &id, |s| s.remote_generation).flatten()
+                                        read_session(&sessions, &id, |s| s.remote_generation)
+                                            .flatten()
                                     {
-                                        resolved_gen = Some(gen);
-                                        break;
+                                        break Some(gen);
                                     }
-                                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                                }
+                                    if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                                        break read_session(&sessions, &id, |s| s.remote_generation)
+                                            .flatten();
+                                    }
+                                };
                                 let Some(gen) = resolved_gen else {
                                     tracing::warn!(
                                         session_id = %id,

@@ -194,6 +194,8 @@ function projectNode(group: ProjectGroup, rows: readonly Worktree[], input: Side
   };
 }
 
+const laneOrderRanks = new WeakMap<readonly string[], ReadonlyMap<string, number>>();
+
 /**
  * One project's rows in the server's section order.
  *
@@ -203,14 +205,18 @@ function projectNode(group: ProjectGroup, rows: readonly Worktree[], input: Side
  * order `applyWorktreeOrder` already produced, so a fresh checkout appears at the end of the
  * section instead of in an arbitrary place.
  */
-function applyLaneOrder(
-  rows: readonly Worktree[],
+export function applyLaneOrder(
+  rows: Worktree[],
   workspaceId: string,
   laneOrder: Readonly<Record<string, readonly string[]>> | undefined,
 ): Worktree[] {
   const keys = laneOrder?.[workspaceId];
-  if (!keys || keys.length === 0) return [...rows];
-  const rank = new Map(keys.map((key, index) => [key, index] as const));
+  if (!keys || keys.length === 0 || rows.length < 2) return rows;
+  const cachedRank = laneOrderRanks.get(keys);
+  const rank = cachedRank ?? new Map(keys.map((key, index) => [key, index] as const));
+  if (!cachedRank) {
+    laneOrderRanks.set(keys, rank);
+  }
   const rowKey = (row: Worktree) => {
     const identity = worktreeIdentity(row);
     return laneLifecycleKey({
@@ -219,9 +225,17 @@ function applyLaneOrder(
       worktreeSlug: identity?.slug ?? null,
     });
   };
-  return [...rows].sort(
-    (left, right) =>
-      (rank.get(rowKey(left)) ?? Number.MAX_SAFE_INTEGER) - (rank.get(rowKey(right)) ?? Number.MAX_SAFE_INTEGER),
+  let previousRank = -1;
+  let ordered = true;
+  for (const row of rows) {
+    const value = rank.get(rowKey(row)) ?? Number.MAX_SAFE_INTEGER;
+    if (value < previousRank) ordered = false;
+    previousRank = value;
+  }
+  if (ordered) return rows;
+  const rowRanks = new Map(rows.map((row) => [row, rank.get(rowKey(row)) ?? Number.MAX_SAFE_INTEGER] as const));
+  return [...rows].sort((left, right) =>
+    (rowRanks.get(left) ?? Number.MAX_SAFE_INTEGER) - (rowRanks.get(right) ?? Number.MAX_SAFE_INTEGER),
   );
 }
 

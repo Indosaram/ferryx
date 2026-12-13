@@ -213,6 +213,12 @@ export function applyMailFontSize(px: number) {
   roots.forEach((root) => root.style.setProperty(MAIL_FONT_SIZE_VAR, value));
 }
 
+export function applyMailDensity(value: "comfortable" | "compact") {
+  if (typeof document === "undefined") return;
+  const roots = document.querySelectorAll<HTMLElement>(".mail-root");
+  roots.forEach((root) => root.setAttribute("data-mail-density", value));
+}
+
 export const MAIL_FONT_SIZE_VAR = "--mail-base-font-size";
 
 export function useSettings(): UseSettingsReturn {
@@ -224,8 +230,7 @@ export function useSettings(): UseSettingsReturn {
     const saved = getMailItem(MAIL_DENSITY_STORAGE_KEY);
     if (saved === 'compact' || saved === 'comfortable') return saved;
     if (saved !== null) return 'comfortable'; // If present but invalid, fall back directly to comfortable
-    const docDensity = document.documentElement.getAttribute('data-density');
-    return docDensity === 'compact' || docDensity === 'comfortable' ? docDensity : 'comfortable';
+    return 'comfortable';
   });
   const [showSettings, setShowSettings] = useState(false);
   const [isResizing, setIsResizing] = useState(false);
@@ -236,11 +241,9 @@ export function useSettings(): UseSettingsReturn {
   const refreshPrefs = useCallback(() => {
     void loadMailBehaviorPrefs().then((loaded) => {
       setPrefs(loaded);
-      // Synchronize document attributes
+      // Scope mail font size and density strictly to `.mail-root` (never stomp global app attrs).
       applyMailFontSize(loaded.font_size);
-      document.documentElement.setAttribute("data-density", density);
-      document.documentElement.setAttribute("data-analytics", String(loaded.analytics_enabled));
-      document.documentElement.setAttribute("data-telemetry", String(loaded.analytics_enabled));
+      applyMailDensity(density);
     }, (error: unknown) => {
       console.error("Failed to load mail behavior preferences", error);
     });
@@ -254,29 +257,8 @@ export function useSettings(): UseSettingsReturn {
 
   useEffect(() => {
     applyMailFontSize(prefs.font_size);
-    document.documentElement.setAttribute("data-telemetry", String(prefs.analytics_enabled));
-    document.documentElement.setAttribute("data-analytics", String(prefs.analytics_enabled));
-  }, [prefs.analytics_enabled, prefs.font_size]);
-
-  // Observer to capture changes from browser options page
-  useEffect(() => {
-    const observer = new MutationObserver(() => {
-      const docDensity = document.documentElement.getAttribute('data-density');
-      if ((docDensity === 'compact' || docDensity === 'comfortable') && docDensity !== density) {
-        setDensityState(docDensity);
-      }
-      const docAnalytics = document.documentElement.getAttribute('data-analytics') === 'true' ||
-                           document.documentElement.getAttribute('data-telemetry') === 'true';
-      if (docAnalytics !== prefs.analytics_enabled) {
-        persistPref("analytics_enabled", docAnalytics);
-      }
-    });
-    observer.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ['data-density', 'data-analytics', 'data-telemetry']
-    });
-    return () => observer.disconnect();
-  }, [density, prefs.analytics_enabled]);
+    applyMailDensity(density);
+  }, [density, prefs.font_size]);
 
   const persistPref = useCallback(<Key extends keyof MailBehaviorPrefs>(key: Key, value: MailBehaviorPrefs[Key]) => {
     const next = { ...prefsRef.current, [key]: value };
@@ -348,7 +330,7 @@ export function useSettings(): UseSettingsReturn {
 
   const setDensity = useCallback((value: 'comfortable' | 'compact') => {
     setDensityState(value);
-    document.documentElement.setAttribute('data-density', value);
+    applyMailDensity(value);
     localStorage.setItem(MAIL_DENSITY_STORAGE_KEY, value);
   }, []);
 

@@ -405,9 +405,25 @@ fn ensure_v1_suffix(base_url: Option<String>) -> Option<String> {
     })
 }
 
+async fn run_db<T, F>(ctx: &AppCtx, op: &'static str, work: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&rusqlite::Connection) -> Result<T> + Send + 'static,
+{
+    let pool = ctx.pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = pool
+            .get()
+            .map_err(|e| MailFfiError::Pool(e.to_string()))?;
+        work(&db)
+    })
+    .await
+    .map_err(|e| MailFfiError::Internal(format!("{op} join error: {e}")))?
+}
+
 fn resolve_effective_key(
     db: &rusqlite::Connection,
-    ctx: &AppCtx,
+    cred_key: &[u8; 32],
     feature: &str,
     provider_str: &str,
     use_browser_key: bool,
@@ -418,19 +434,15 @@ fn resolve_effective_key(
         }
     }
     let key_name = credential_key(feature, provider_str);
-    crate::credentials::get_encrypted_credential(db, &ctx.credential_key, "ai", &key_name)
+    crate::credentials::get_encrypted_credential(db, cred_key, "ai", &key_name)
         .unwrap_or(None)
 }
 
-pub(crate) fn resolve_ai_config(
-    ctx: &AppCtx,
+fn resolve_ai_config_conn(
+    db: &rusqlite::Connection,
+    cred_key: &[u8; 32],
     feature: &str,
 ) -> Result<(String, String, Option<String>, Option<String>)> {
-    let db = ctx
-        .pool
-        .get()
-        .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-
     let row = db.query_row(
         "SELECT provider, model, base_url, use_browser_key FROM ai_configs WHERE feature = ?1",
         rusqlite::params![feature],
@@ -445,7 +457,7 @@ pub(crate) fn resolve_ai_config(
     );
 
     if let Ok((provider_str, model, base_url, use_browser_key)) = row {
-        let api_key = resolve_effective_key(&db, ctx, feature, &provider_str, use_browser_key);
+        let api_key = resolve_effective_key(db, cred_key, feature, &provider_str, use_browser_key);
 
         if api_key.is_some() || provider_str == "ollama" {
             let migrated_base = if provider_str == "ollama" {
@@ -471,11 +483,9 @@ pub(crate) fn resolve_ai_config(
                     ))
                 },
             )
-            .map_err(|_| {
-                ai_not_configured_error()
-            })?;
+            .map_err(|_| ai_not_configured_error())?;
 
-        let api_key = resolve_effective_key(&db, ctx, "default", &fallback.0, fallback.3);
+        let api_key = resolve_effective_key(db, cred_key, "default", &fallback.0, fallback.3);
         let migrated_base = if fallback.0 == "ollama" {
             ensure_v1_suffix(fallback.2)
         } else {
@@ -487,6 +497,39 @@ pub(crate) fn resolve_ai_config(
     Err(ai_not_configured_error())
 }
 
+pub(crate) fn resolve_ai_config(
+    ctx: &AppCtx,
+    feature: &str,
+) -> Result<(String, String, Option<String>, Option<String>)> {
+    let db = ctx
+        .pool
+        .get()
+        .map_err(|e| MailFfiError::Pool(e.to_string()))?;
+    resolve_ai_config_conn(&db, &ctx.credential_key, feature)
+}
+
+async fn resolve_ai_config_async(
+    ctx: &AppCtx,
+    feature: &str,
+) -> Result<(String, String, Option<String>, Option<String>)> {
+    let cred_key = ctx.credential_key;
+    let feature = feature.to_owned();
+    run_db(ctx, "resolve_ai_config", move |db| {
+        resolve_ai_config_conn(db, &cred_key, &feature)
+    })
+    .await
+}
+
+fn ai_http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .pool_idle_timeout(std::time::Duration::from_secs(90))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
 async fn call_provider(
     provider: &str,
     model: &str,
@@ -495,7 +538,7 @@ async fn call_provider(
     prompt: &str,
     max_tokens: u32,
 ) -> Result<String> {
-    let client = reqwest::Client::new();
+    let client = ai_http_client();
     match provider {
         "openai" | "openrouter" | "ollama" => {
             let (default_base, requires_key, ai_provider, content_path): (
@@ -655,7 +698,8 @@ async fn call_provider(
 }
 
 pub(crate) async fn call_llm_internal(ctx: &AppCtx, prompt: &str) -> Result<String> {
-    let (provider_str, model, base_url, api_key) = resolve_ai_config(ctx, "default")?;
+    let (provider_str, model, base_url, api_key) =
+        resolve_ai_config_async(ctx, "default").await?;
     call_provider(
         &provider_str,
         &model,
@@ -958,20 +1002,20 @@ async fn get_email_summary_impl(
         )));
     }
 
-    let email_texts = {
-        let db = ctx
-            .pool
-            .get()
-            .map_err(|e| MailFfiError::Pool(e.to_string()))?;
+    let first_email_id = request.email_ids.first().cloned();
+    let email_ids = request.email_ids;
+    let fetch_acct = account_id.to_owned();
+    let email_texts = run_db(ctx, "get_email_summary_fetch", move |db| {
         let mut texts = Vec::new();
-        for email_id in &request.email_ids {
-            let (_subject, _from, body) = require_email_owned(&db, account_id, email_id)?;
+        for email_id in &email_ids {
+            let (_subject, _from, body) = require_email_owned(db, &fetch_acct, email_id)?;
             if !body.is_empty() {
                 texts.push(body);
             }
         }
-        texts
-    };
+        Ok(texts)
+    })
+    .await?;
 
     if email_texts.is_empty() {
         return Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Validation(
@@ -988,50 +1032,50 @@ async fn get_email_summary_impl(
     let input_trunc = truncate(&combined, 100);
 
     let res = call_llm_internal(ctx, &prompt).await;
-    let db = ctx
-        .pool
-        .get()
-        .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-    let info = get_ai_provider_info(&db);
-    let (prov, mdl) = info
-        .as_ref()
-        .map(|(p, m)| (p.as_str(), m.as_str()))
-        .unwrap_or(("unknown", ""));
+    let log_acct = account_id.to_owned();
+    run_db(ctx, "get_email_summary_log", move |db| {
+        let info = get_ai_provider_info(db);
+        let (prov, mdl) = info
+            .as_ref()
+            .map(|(p, m)| (p.as_str(), m.as_str()))
+            .unwrap_or(("unknown", ""));
 
-    match res {
-        Ok(summary) => {
-            log_ai_action(
-                &db,
-                account_id,
-                request.email_ids.first().map(|s| s.as_str()),
-                "summary",
-                prov,
-                Some(mdl),
-                Some(&input_trunc),
-                Some(&truncate(&summary, 200)),
-                "success",
-                None,
-                None,
-            );
-            Ok(SummaryResponse { summary })
+        match res {
+            Ok(summary) => {
+                log_ai_action(
+                    db,
+                    &log_acct,
+                    first_email_id.as_deref(),
+                    "summary",
+                    prov,
+                    Some(mdl),
+                    Some(&input_trunc),
+                    Some(&truncate(&summary, 200)),
+                    "success",
+                    None,
+                    None,
+                );
+                Ok(SummaryResponse { summary })
+            }
+            Err(e) => {
+                log_ai_action(
+                    db,
+                    &log_acct,
+                    first_email_id.as_deref(),
+                    "summary",
+                    prov,
+                    Some(mdl),
+                    Some(&input_trunc),
+                    None,
+                    "error",
+                    Some(&e.to_string()),
+                    None,
+                );
+                Err(e)
+            }
         }
-        Err(e) => {
-            log_ai_action(
-                &db,
-                account_id,
-                request.email_ids.first().map(|s| s.as_str()),
-                "summary",
-                prov,
-                Some(mdl),
-                Some(&input_trunc),
-                None,
-                "error",
-                Some(&e.to_string()),
-                None,
-            );
-            Err(e)
-        }
-    }
+    })
+    .await
 }
 
 async fn get_reply_draft_impl(
@@ -1039,16 +1083,16 @@ async fn get_reply_draft_impl(
     account_id: &str,
     request: ReplyDraftRequest,
 ) -> Result<ReplyDraftResponse> {
-    let (email_context, subject) = {
-        let db = ctx
-            .pool
-            .get()
-            .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-        let (subject, from, body) = require_email_owned(&db, account_id, &request.email_id)?;
+    let email_id = request.email_id;
+    let fetch_email_id = email_id.clone();
+    let fetch_acct = account_id.to_owned();
+    let (email_context, subject) = run_db(ctx, "get_reply_draft_fetch", move |db| {
+        let (subject, from, body) = require_email_owned(db, &fetch_acct, &fetch_email_id)?;
         let body_capped = cap_text(&body, MAX_REPLY_BODY_CHARS);
         let email_ctx = format!("Subject: {}\nFrom: {}\n\n{}", subject, from, body_capped);
-        (email_ctx, subject)
-    };
+        Ok((email_ctx, subject))
+    })
+    .await?;
 
     let instructions = request
         .instructions
@@ -1062,50 +1106,50 @@ async fn get_reply_draft_impl(
     let input_trunc = truncate(&subject, 100);
 
     let res = call_llm_internal(ctx, &prompt).await;
-    let db = ctx
-        .pool
-        .get()
-        .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-    let info = get_ai_provider_info(&db);
-    let (prov, mdl) = info
-        .as_ref()
-        .map(|(p, m)| (p.as_str(), m.as_str()))
-        .unwrap_or(("unknown", ""));
+    let log_acct = account_id.to_owned();
+    run_db(ctx, "get_reply_draft_log", move |db| {
+        let info = get_ai_provider_info(db);
+        let (prov, mdl) = info
+            .as_ref()
+            .map(|(p, m)| (p.as_str(), m.as_str()))
+            .unwrap_or(("unknown", ""));
 
-    match res {
-        Ok(draft) => {
-            log_ai_action(
-                &db,
-                account_id,
-                Some(&request.email_id),
-                "reply_draft",
-                prov,
-                Some(mdl),
-                Some(&input_trunc),
-                Some(&truncate(&draft, 200)),
-                "success",
-                None,
-                None,
-            );
-            Ok(ReplyDraftResponse { draft })
+        match res {
+            Ok(draft) => {
+                log_ai_action(
+                    db,
+                    &log_acct,
+                    Some(&email_id),
+                    "reply_draft",
+                    prov,
+                    Some(mdl),
+                    Some(&input_trunc),
+                    Some(&truncate(&draft, 200)),
+                    "success",
+                    None,
+                    None,
+                );
+                Ok(ReplyDraftResponse { draft })
+            }
+            Err(e) => {
+                log_ai_action(
+                    db,
+                    &log_acct,
+                    Some(&email_id),
+                    "reply_draft",
+                    prov,
+                    Some(mdl),
+                    Some(&input_trunc),
+                    None,
+                    "error",
+                    Some(&e.to_string()),
+                    None,
+                );
+                Err(e)
+            }
         }
-        Err(e) => {
-            log_ai_action(
-                &db,
-                account_id,
-                Some(&request.email_id),
-                "reply_draft",
-                prov,
-                Some(mdl),
-                Some(&input_trunc),
-                None,
-                "error",
-                Some(&e.to_string()),
-                None,
-            );
-            Err(e)
-        }
-    }
+    })
+    .await
 }
 
 async fn adjust_tone_impl(ctx: &AppCtx, request: ToneRequest) -> Result<ToneResponse> {
@@ -1118,50 +1162,49 @@ async fn adjust_tone_impl(ctx: &AppCtx, request: ToneRequest) -> Result<ToneResp
     let input_trunc = truncate(&text_capped, 100);
 
     let res = call_llm_internal(ctx, &prompt).await;
-    let db = ctx
-        .pool
-        .get()
-        .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-    let info = get_ai_provider_info(&db);
-    let (prov, mdl) = info
-        .as_ref()
-        .map(|(p, m)| (p.as_str(), m.as_str()))
-        .unwrap_or(("unknown", ""));
+    run_db(ctx, "adjust_tone_log", move |db| {
+        let info = get_ai_provider_info(db);
+        let (prov, mdl) = info
+            .as_ref()
+            .map(|(p, m)| (p.as_str(), m.as_str()))
+            .unwrap_or(("unknown", ""));
 
-    match res {
-        Ok(adjusted_text) => {
-            log_ai_action(
-                &db,
-                "system",
-                None,
-                "tone_adjust",
-                prov,
-                Some(mdl),
-                Some(&input_trunc),
-                Some(&truncate(&adjusted_text, 200)),
-                "success",
-                None,
-                None,
-            );
-            Ok(ToneResponse { adjusted_text })
+        match res {
+            Ok(adjusted_text) => {
+                log_ai_action(
+                    db,
+                    "system",
+                    None,
+                    "tone_adjust",
+                    prov,
+                    Some(mdl),
+                    Some(&input_trunc),
+                    Some(&truncate(&adjusted_text, 200)),
+                    "success",
+                    None,
+                    None,
+                );
+                Ok(ToneResponse { adjusted_text })
+            }
+            Err(e) => {
+                log_ai_action(
+                    db,
+                    "system",
+                    None,
+                    "tone_adjust",
+                    prov,
+                    Some(mdl),
+                    Some(&input_trunc),
+                    None,
+                    "error",
+                    Some(&e.to_string()),
+                    None,
+                );
+                Err(e)
+            }
         }
-        Err(e) => {
-            log_ai_action(
-                &db,
-                "system",
-                None,
-                "tone_adjust",
-                prov,
-                Some(mdl),
-                Some(&input_trunc),
-                None,
-                "error",
-                Some(&e.to_string()),
-                None,
-            );
-            Err(e)
-        }
-    }
+    })
+    .await
 }
 
 async fn classify_email_impl(
@@ -1169,16 +1212,16 @@ async fn classify_email_impl(
     account_id: &str,
     request: ClassifyRequest,
 ) -> Result<ClassifyResponse> {
-    let (email_context, subject) = {
-        let db = ctx
-            .pool
-            .get()
-            .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-        let (subject, _from, body) = require_email_owned(&db, account_id, &request.email_id)?;
+    let email_id = request.email_id;
+    let fetch_email_id = email_id.clone();
+    let fetch_acct = account_id.to_owned();
+    let (email_context, subject) = run_db(ctx, "classify_email_fetch", move |db| {
+        let (subject, _from, body) = require_email_owned(db, &fetch_acct, &fetch_email_id)?;
         let body_capped = cap_text(&body, MAX_CLASSIFY_BODY_CHARS);
         let email_ctx = format!("Subject: {}\n\n{}", subject, body_capped);
-        (email_ctx, subject)
-    };
+        Ok((email_ctx, subject))
+    })
+    .await?;
 
     let prompt = guarded_prompt(
         "Classify the email below into exactly one category: important, general, promotion, spam. Reply with only the category name in lowercase.",
@@ -1188,55 +1231,55 @@ async fn classify_email_impl(
     let input_trunc = truncate(&subject, 100);
 
     let res = call_llm_internal(ctx, &prompt).await;
-    let db = ctx
-        .pool
-        .get()
-        .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-    let info = get_ai_provider_info(&db);
-    let (prov, mdl) = info
-        .as_ref()
-        .map(|(p, m)| (p.as_str(), m.as_str()))
-        .unwrap_or(("unknown", ""));
+    let log_acct = account_id.to_owned();
+    run_db(ctx, "classify_email_log", move |db| {
+        let info = get_ai_provider_info(db);
+        let (prov, mdl) = info
+            .as_ref()
+            .map(|(p, m)| (p.as_str(), m.as_str()))
+            .unwrap_or(("unknown", ""));
 
-    match res {
-        Ok(response) => {
-            let category = normalize_category(&response).ok_or_else(|| {
-                MailFfiError::Core(ferryx_mail_core::error::AppError::Validation(
-                    "Failed to classify email into a valid category".to_string(),
-                ))
-            })?;
-            log_ai_action(
-                &db,
-                account_id,
-                Some(&request.email_id),
-                "classify",
-                prov,
-                Some(mdl),
-                Some(&input_trunc),
-                Some(&category),
-                "success",
-                None,
-                None,
-            );
-            Ok(ClassifyResponse { category })
+        match res {
+            Ok(response) => {
+                let category = normalize_category(&response).ok_or_else(|| {
+                    MailFfiError::Core(ferryx_mail_core::error::AppError::Validation(
+                        "Failed to classify email into a valid category".to_string(),
+                    ))
+                })?;
+                log_ai_action(
+                    db,
+                    &log_acct,
+                    Some(&email_id),
+                    "classify",
+                    prov,
+                    Some(mdl),
+                    Some(&input_trunc),
+                    Some(&category),
+                    "success",
+                    None,
+                    None,
+                );
+                Ok(ClassifyResponse { category })
+            }
+            Err(e) => {
+                log_ai_action(
+                    db,
+                    &log_acct,
+                    Some(&email_id),
+                    "classify",
+                    prov,
+                    Some(mdl),
+                    Some(&input_trunc),
+                    None,
+                    "error",
+                    Some(&e.to_string()),
+                    None,
+                );
+                Err(e)
+            }
         }
-        Err(e) => {
-            log_ai_action(
-                &db,
-                account_id,
-                Some(&request.email_id),
-                "classify",
-                prov,
-                Some(mdl),
-                Some(&input_trunc),
-                None,
-                "error",
-                Some(&e.to_string()),
-                None,
-            );
-            Err(e)
-        }
-    }
+    })
+    .await
 }
 
 async fn natural_language_search_impl(
@@ -1266,99 +1309,98 @@ async fn natural_language_search_impl(
         .unwrap_or_else(|| "system".to_string());
     // An account kept from the assistant is refused outright; without an account, excluded
     // accounts' mail is dropped from the result below.
-    let excluded = {
-        let db = ctx
-            .pool
-            .get()
-            .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-        if let Some(account_id) = request.account_id.as_deref() {
-            require_assistant_may_read(&db, account_id)?;
+    let check_account_id = request.account_id.clone();
+    let excluded = run_db(ctx, "nl_search_excluded", move |db| {
+        if let Some(account_id) = check_account_id.as_deref() {
+            require_assistant_may_read(db, account_id)?;
         }
-        crate::read::ai_excluded_accounts_conn(&db)?
-    };
+        crate::read::ai_excluded_accounts_conn(db)
+    })
+    .await?;
 
     let res = call_llm_internal(ctx, &prompt).await;
-    let db = ctx
-        .pool
-        .get()
-        .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-    let info = get_ai_provider_info(&db);
-    let (prov, mdl) = info
-        .as_ref()
-        .map(|(p, m)| (p.as_str(), m.as_str()))
-        .unwrap_or(("unknown", ""));
+    let req_account_id = request.account_id;
+    let req_folder_id = request.folder_id;
+    run_db(ctx, "nl_search_exec", move |db| {
+        let info = get_ai_provider_info(db);
+        let (prov, mdl) = info
+            .as_ref()
+            .map(|(p, m)| (p.as_str(), m.as_str()))
+            .unwrap_or(("unknown", ""));
 
-    match res {
-        Ok(keywords_raw) => {
-            let keywords: String = keywords_raw
-                .chars()
-                .filter(|c| c.is_alphanumeric() || c.is_whitespace())
-                .collect::<String>()
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
+        match res {
+            Ok(keywords_raw) => {
+                let keywords: String = keywords_raw
+                    .chars()
+                    .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+                    .collect::<String>()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
 
-            if keywords.is_empty() {
-                return Ok(SearchResult {
-                    emails: Vec::new(),
-                    total_count: 0,
-                    query: original_query,
-                });
+                if keywords.is_empty() {
+                    return Ok(SearchResult {
+                        emails: Vec::new(),
+                        total_count: 0,
+                        query: original_query,
+                    });
+                }
+
+                log_ai_action(
+                    db,
+                    &acct_id,
+                    None,
+                    "search",
+                    prov,
+                    Some(mdl),
+                    Some(&input_trunc),
+                    Some(&truncate(&keywords, 200)),
+                    "success",
+                    None,
+                    None,
+                );
+
+                let sq = SearchQuery {
+                    query: keywords,
+                    account_id: req_account_id,
+                    folder_id: req_folder_id,
+                    mailbox: None,
+                    limit: Some(50),
+                    offset: Some(0),
+                    from: None,
+                    to: None,
+                    subject: None,
+                    has_attachment: None,
+                    is_unread: None,
+                    is_starred: None,
+                    date_from: None,
+                    date_to: None,
+                };
+                let mut result = ferryx_mail_core::services::search::search_emails(db, &sq)
+                    .map_err(MailFfiError::Core)?;
+                crate::read::retain_assistant_readable(&mut result, &excluded);
+                result.query = original_query;
+                Ok(result)
             }
-
-            log_ai_action(
-                &db,
-                &acct_id,
-                None,
-                "search",
-                prov,
-                Some(mdl),
-                Some(&input_trunc),
-                Some(&truncate(&keywords, 200)),
-                "success",
-                None,
-                None,
-            );
-
-            let sq = SearchQuery {
-                query: keywords,
-                account_id: request.account_id,
-                folder_id: request.folder_id,
-                mailbox: None,
-                limit: Some(50),
-                offset: Some(0),
-                from: None,
-                to: None,
-                subject: None,
-                has_attachment: None,
-                is_unread: None,
-                is_starred: None,
-                date_from: None,
-                date_to: None,
-            };
-            let mut result =
-                ferryx_mail_core::services::search::search_emails(&db, &sq).map_err(MailFfiError::Core)?;
-            crate::read::retain_assistant_readable(&mut result, &excluded);
-            result.query = original_query;
-            Ok(result)
+            Err(e) => {
+                log_ai_action(
+                    db,
+                    &acct_id,
+                    None,
+                    "search",
+                    prov,
+                    Some(mdl),
+                    Some(&input_trunc),
+                    None,
+                    "error",
+                    Some(&e.to_string()),
+                    None,
+                );
+                Err(e)
+            }
         }
-        Err(e) => {
-            log_ai_action(
-                &db,
-                &acct_id,
-                None,
-                "search",
-                prov,
-                Some(mdl),
-                Some(&input_trunc),
-                None,
-                "error",
-                Some(&e.to_string()),
-                None,
-            );
-            Err(e)
-        }
-    }
+    })
+    .await
 }
 
 fn get_ai_action_history_impl(
@@ -1567,10 +1609,8 @@ fn delete_ai_config_impl(ctx: &AppCtx, feature: Option<String>) -> Result<()> {
 }
 
 async fn test_ai_connection_impl(config: AiConfig) -> Result<TestAiConnectionResult> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|e| MailFfiError::Internal(e.to_string()))?;
+    let client = ai_http_client();
+    let request_timeout = std::time::Duration::from_secs(10);
 
     async fn handle(
         provider: AiProvider,
@@ -1626,6 +1666,7 @@ async fn test_ai_connection_impl(config: AiConfig) -> Result<TestAiConnectionRes
                 .unwrap_or_else(|| "https://api.openai.com".to_string());
             let resp = client
                 .get(format!("{}/v1/models", base.trim_end_matches('/')))
+                .timeout(request_timeout)
                 .header("Authorization", format!("Bearer {}", api_key))
                 .send()
                 .await;
@@ -1641,6 +1682,7 @@ async fn test_ai_connection_impl(config: AiConfig) -> Result<TestAiConnectionRes
                 .unwrap_or_else(|| "https://api.anthropic.com".to_string());
             let resp = client
                 .post(format!("{}/v1/messages", base.trim_end_matches('/')))
+                .timeout(request_timeout)
                 .header("x-api-key", &api_key)
                 .header("anthropic-version", "2023-06-01")
                 .header("content-type", "application/json")
@@ -1662,7 +1704,9 @@ async fn test_ai_connection_impl(config: AiConfig) -> Result<TestAiConnectionRes
             let url = config
                 .base_url
                 .unwrap_or_else(|| "http://localhost:11434/v1".to_string());
-            let mut req = client.get(format!("{}/models", url.trim_end_matches('/')));
+            let mut req = client
+                .get(format!("{}/models", url.trim_end_matches('/')))
+                .timeout(request_timeout);
             if let Some(key) = config.api_key.as_deref().filter(|s| !s.is_empty()) {
                 req = req.header("Authorization", format!("Bearer {}", key));
             }
@@ -1684,6 +1728,7 @@ async fn test_ai_connection_impl(config: AiConfig) -> Result<TestAiConnectionRes
                 .unwrap_or_else(|| "https://openrouter.ai/api/v1".to_string());
             let resp = client
                 .get(format!("{}/models", base.trim_end_matches('/')))
+                .timeout(request_timeout)
                 .header("Authorization", format!("Bearer {}", api_key))
                 .header("HTTP-Referer", "https://mahobrowser.com")
                 .header("X-Title", "Maho Mail")
@@ -1699,7 +1744,7 @@ async fn test_ai_connection_impl(config: AiConfig) -> Result<TestAiConnectionRes
     }
 }
 
-async fn list_agent_sessions_impl(
+fn list_agent_sessions_impl(
     ctx: &AppCtx,
     account_id: String,
 ) -> Result<Vec<AgentChatSession>> {
@@ -1728,7 +1773,7 @@ async fn list_agent_sessions_impl(
     Ok(sessions)
 }
 
-async fn get_agent_messages_impl(
+fn get_agent_messages_impl(
     ctx: &AppCtx,
     account_id: String,
     session_id: String,
@@ -1772,7 +1817,7 @@ async fn get_agent_messages_impl(
     Ok(messages)
 }
 
-async fn create_agent_session_impl(ctx: &AppCtx, account_id: String) -> Result<AgentChatSession> {
+fn create_agent_session_impl(ctx: &AppCtx, account_id: String) -> Result<AgentChatSession> {
     let db = ctx
         .pool
         .get()
@@ -1795,7 +1840,7 @@ async fn create_agent_session_impl(ctx: &AppCtx, account_id: String) -> Result<A
     Ok(session)
 }
 
-async fn delete_agent_session_impl(
+fn delete_agent_session_impl(
     ctx: &AppCtx,
     account_id: String,
     session_id: String,
@@ -1828,15 +1873,13 @@ async fn send_agent_message_impl(
     session_id: String,
     content: String,
 ) -> Result<AgentChatMessage> {
-    {
-        let db_exists = ctx
-            .pool
-            .get()
-            .map_err(|e| MailFfiError::Pool(e.to_string()))?;
+    let check_session_id = session_id.clone();
+    let check_account_id = account_id.clone();
+    run_db(ctx, "agent_check_session", move |db_exists| {
         let exists: bool = db_exists
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM agent_sessions WHERE id = ?1 AND account_id = ?2)",
-                rusqlite::params![session_id, account_id],
+                rusqlite::params![check_session_id, check_account_id],
                 |row| row.get(0),
             )
             .map_err(MailFfiError::from)?;
@@ -1845,8 +1888,10 @@ async fn send_agent_message_impl(
                 "Session not found or access denied".to_string(),
             )));
         }
-        require_assistant_may_read(&db_exists, &account_id)?;
-    }
+        require_assistant_may_read(db_exists, &check_account_id)?;
+        Ok(())
+    })
+    .await?;
     // Tool results (email text) are fenced with this request's random markers; the system
     // prompt names them (PROMPT_INJECTION_GUARD for the agent chat).
     let fence = UntrustedFence::new();
@@ -1871,20 +1916,17 @@ async fn send_agent_message_impl(
     let user_msg_id = uuid::Uuid::new_v4().to_string();
 
     // 1. Insert user message & update session title
-    {
-        let db = ctx
-            .pool
-            .get()
-            .map_err(|e| MailFfiError::Pool(e.to_string()))?;
+    let insert_session_id = session_id.clone();
+    run_db(ctx, "agent_insert_user_msg", move |db| {
         db.execute(
             "INSERT INTO agent_messages (id, session_id, role, content, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![user_msg_id, &session_id, "user", &content, &now]
+            rusqlite::params![user_msg_id, &insert_session_id, "user", &content, &now]
         ).map_err(MailFfiError::from)?;
 
         let current_title: String = db
             .query_row(
                 "SELECT title FROM agent_sessions WHERE id = ?1",
-                [&session_id],
+                [&insert_session_id],
                 |row| row.get(0),
             )
             .map_err(MailFfiError::from)?;
@@ -1895,21 +1937,23 @@ async fn send_agent_message_impl(
                 t.push_str("...");
                 t
             } else {
-                content.clone()
+                content
             };
             db.execute(
                 "UPDATE agent_sessions SET title = ?1, updated_at = ?2 WHERE id = ?3",
-                rusqlite::params![new_title, &now, &session_id],
+                rusqlite::params![new_title, &now, &insert_session_id],
             )
             .map_err(MailFfiError::from)?;
         } else {
             db.execute(
                 "UPDATE agent_sessions SET updated_at = ?1 WHERE id = ?2",
-                rusqlite::params![&now, &session_id],
+                rusqlite::params![&now, &insert_session_id],
             )
             .map_err(MailFfiError::from)?;
         }
-    }
+        Ok(())
+    })
+    .await?;
 
     if cancel_token.load(Ordering::Relaxed) {
         return Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Validation(
@@ -1918,33 +1962,33 @@ async fn send_agent_message_impl(
     }
 
     // 2. Fetch entire chat history for this session
-    let history: Vec<(String, String, Option<String>)> = {
-        let db = ctx
-            .pool
-            .get()
-            .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-        let mut stmt = db.prepare(
-            "SELECT role, content, tool_calls FROM agent_messages WHERE session_id = ?1 ORDER BY created_at ASC"
-        ).map_err(MailFfiError::from)?;
-        let rows = stmt
-            .query_map([&session_id], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })
-            .map_err(MailFfiError::from)?
-            .filter_map(|r| r.ok())
-            .collect();
-        rows
-    };
+    let history_session_id = session_id.clone();
+    let history: Vec<(String, String, Option<String>)> =
+        run_db(ctx, "agent_fetch_history", move |db| {
+            let mut stmt = db.prepare(
+                "SELECT role, content, tool_calls FROM agent_messages WHERE session_id = ?1 ORDER BY created_at ASC"
+            ).map_err(MailFfiError::from)?;
+            let rows = stmt
+                .query_map([&history_session_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .map_err(MailFfiError::from)?
+                .filter_map(|r| r.ok())
+                .collect();
+            Ok(rows)
+        })
+        .await?;
 
     // 3. Resolve AI config
-    let (provider_str, model, base_url, api_key) = match resolve_ai_config(ctx, "default") {
-        Ok(t) => t,
-        Err(e) => {
-            return Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Validation(
-                format!("Error generating response: {}", e),
-            )));
-        }
-    };
+    let (provider_str, model, base_url, api_key) =
+        match resolve_ai_config_async(ctx, "default").await {
+            Ok(t) => t,
+            Err(e) => {
+                return Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Validation(
+                    format!("Error generating response: {}", e),
+                )));
+            }
+        };
 
     if cancel_token.load(Ordering::Relaxed) {
         return Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Validation(
@@ -1967,7 +2011,7 @@ async fn send_agent_message_impl(
         );
         let mut messages = build_anthropic_messages(&history, &fence);
         let tools = get_agent_tools();
-        let client = reqwest::Client::new();
+        let client = ai_http_client();
         let base = base_url.as_deref().unwrap_or("https://api.anthropic.com");
         let url = format!("{}/v1/messages", base.trim_end_matches('/'));
 
@@ -2062,18 +2106,17 @@ async fn send_agent_message_impl(
 
                 let tool_calls_json =
                     serde_json::to_string(&tool_use_entries).unwrap_or_else(|_| "[]".to_string());
-                {
-                    let db = ctx
-                        .pool
-                        .get()
-                        .map_err(|e| MailFfiError::Pool(e.to_string()))?;
+                let tc_session_id = session_id.clone();
+                run_db(ctx, "agent_insert_tool_calls", move |db| {
                     let tc_msg_id = uuid::Uuid::new_v4().to_string();
                     let tc_now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
                     db.execute(
                         "INSERT INTO agent_messages (id, session_id, role, content, created_at, tool_calls) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                        rusqlite::params![tc_msg_id, &session_id, "assistant", "", &tc_now, &tool_calls_json]
+                        rusqlite::params![tc_msg_id, &tc_session_id, "assistant", "", &tc_now, &tool_calls_json]
                     ).map_err(MailFfiError::from)?;
-                }
+                    Ok(())
+                })
+                .await?;
 
                 messages.push(serde_json::json!({
                     "role": "assistant",
@@ -2096,36 +2139,31 @@ async fn send_agent_message_impl(
                         )));
                     }
 
-                    let tool_result = {
-                        let db = ctx
-                            .pool
-                            .get()
-                            .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                        agent_tool_dispatch(tool_name, tool_input, &db, &account_id)
-                    };
-
-                    let result_str = match tool_result {
-                        Ok(r) => r,
-                        Err(e) => format!("Error: {}", e),
-                    };
-
-                    let tool_result_content = serde_json::json!({
-                        "tool_use_id": tool_id,
-                        "result": result_str
-                    })
-                    .to_string();
-                    {
-                        let db = ctx
-                            .pool
-                            .get()
-                            .map_err(|e| MailFfiError::Pool(e.to_string()))?;
+                    let tool_name_owned = tool_name.to_owned();
+                    let tool_id_owned = tool_id.to_owned();
+                    let tool_account_id = account_id.clone();
+                    let tool_session_id = session_id.clone();
+                    let result_str = run_db(ctx, "agent_tool_dispatch", move |db| {
+                        let tool_result =
+                            agent_tool_dispatch(&tool_name_owned, tool_input, db, &tool_account_id);
+                        let result_str = match tool_result {
+                            Ok(r) => r,
+                            Err(e) => format!("Error: {}", e),
+                        };
+                        let tool_result_content = serde_json::json!({
+                            "tool_use_id": tool_id_owned,
+                            "result": result_str
+                        })
+                        .to_string();
                         let tr_msg_id = uuid::Uuid::new_v4().to_string();
                         let tr_now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
                         db.execute(
                             "INSERT INTO agent_messages (id, session_id, role, content, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                            rusqlite::params![tr_msg_id, &session_id, "tool_result", &tool_result_content, &tr_now]
+                            rusqlite::params![tr_msg_id, &tool_session_id, "tool_result", &tool_result_content, &tr_now]
                         ).map_err(MailFfiError::from)?;
-                    }
+                        Ok(result_str)
+                    })
+                    .await?;
 
                     tool_result_blocks.push(serde_json::json!({
                         "type": "tool_result",
@@ -2147,16 +2185,18 @@ async fn send_agent_message_impl(
 
         let assistant_msg_id = uuid::Uuid::new_v4().to_string();
         let resp_now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
-        {
-            let db = ctx
-                .pool
-                .get()
-                .map_err(|e| MailFfiError::Pool(e.to_string()))?;
+        let save_id = assistant_msg_id.clone();
+        let save_session_id = session_id.clone();
+        let save_reply = reply_text.clone();
+        let save_now = resp_now.clone();
+        run_db(ctx, "agent_insert_reply", move |db| {
             db.execute(
                 "INSERT INTO agent_messages (id, session_id, role, content, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                rusqlite::params![assistant_msg_id, &session_id, "assistant", &reply_text, &resp_now]
+                rusqlite::params![save_id, &save_session_id, "assistant", &save_reply, &save_now]
             ).map_err(MailFfiError::from)?;
-        }
+            Ok(())
+        })
+        .await?;
 
         let assistant_msg = AgentChatMessage {
             id: assistant_msg_id,
@@ -2191,7 +2231,7 @@ async fn send_agent_message_impl(
             )));
         }
 
-        let reply = call_provider(
+        let reply = match call_provider(
             &provider_str,
             &model,
             base_url.as_deref(),
@@ -2199,7 +2239,18 @@ async fn send_agent_message_impl(
             &prompt,
             1024,
         )
-        .await?;
+        .await
+        {
+            Ok(text) => {
+                crate::ffi::emit_agent_stream_event(&session_id, "chunk", Some(&text), None);
+                crate::ffi::emit_agent_stream_event(&session_id, "complete", Some(&text), None);
+                text
+            }
+            Err(err) => {
+                crate::ffi::emit_agent_stream_event(&session_id, "error", None, Some(&err.to_string()));
+                return Err(err);
+            }
+        };
 
         if cancel_token.load(Ordering::Relaxed) {
             return Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Validation(
@@ -2209,16 +2260,18 @@ async fn send_agent_message_impl(
 
         let assistant_msg_id = uuid::Uuid::new_v4().to_string();
         let resp_now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
-        {
-            let db = ctx
-                .pool
-                .get()
-                .map_err(|e| MailFfiError::Pool(e.to_string()))?;
+        let save_id = assistant_msg_id.clone();
+        let save_session_id = session_id.clone();
+        let save_reply = reply.clone();
+        let save_now = resp_now.clone();
+        run_db(ctx, "agent_insert_reply", move |db| {
             db.execute(
                 "INSERT INTO agent_messages (id, session_id, role, content, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                rusqlite::params![assistant_msg_id, &session_id, "assistant", &reply, &resp_now]
+                rusqlite::params![save_id, &save_session_id, "assistant", &save_reply, &save_now]
             ).map_err(MailFfiError::from)?;
-        }
+            Ok(())
+        })
+        .await?;
 
         let assistant_msg = AgentChatMessage {
             id: assistant_msg_id,
@@ -2266,24 +2319,25 @@ async fn get_auto_draft_for_email_impl(
     account_id: String,
     email_id: String,
 ) -> Result<Option<AutoDraft>> {
-    let (subject, from, body) = {
-        let db = ctx
-            .pool
-            .get()
-            .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-        match require_email_owned(&db, &account_id, &email_id) {
+    enum AutoDraftLookup {
+        None,
+        Cached(AutoDraft),
+        Generate {
+            subject: String,
+            from: String,
+            body: String,
+        },
+    }
+
+    let lookup_email_id = email_id.clone();
+    let lookup = run_db(ctx, "get_auto_draft_lookup", move |db| {
+        let (subject, from, body) = match require_email_owned(db, &account_id, &lookup_email_id) {
             Ok(t) => t,
-            Err(_) => return Ok(None),
-        }
-    };
-    let existing: Option<AutoDraft> = {
-        let db = ctx
-            .pool
-            .get()
-            .map_err(|e| MailFfiError::Pool(e.to_string()))?;
+            Err(_) => return Ok(AutoDraftLookup::None),
+        };
         let result = db.query_row(
             "SELECT id, email_id, draft_content, status FROM auto_drafts WHERE email_id = ?1",
-            [&email_id],
+            [&lookup_email_id],
             |row| {
                 Ok(AutoDraft {
                     id: row.get(0)?,
@@ -2294,19 +2348,21 @@ async fn get_auto_draft_for_email_impl(
             },
         );
         match result {
-            Ok(draft) => Some(draft),
-            Err(rusqlite::Error::QueryReturnedNoRows) => None,
-            Err(e) => return Err(MailFfiError::from(e)),
+            Ok(draft) if draft.status == "pending" => Ok(AutoDraftLookup::Cached(draft)),
+            Ok(_) => Ok(AutoDraftLookup::None),
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                Ok(AutoDraftLookup::Generate { subject, from, body })
+            }
+            Err(e) => Err(MailFfiError::from(e)),
         }
-    };
+    })
+    .await?;
 
-    if let Some(draft) = existing {
-        if draft.status == "pending" {
-            return Ok(Some(draft));
-        } else {
-            return Ok(None);
-        }
-    }
+    let (subject, from, body) = match lookup {
+        AutoDraftLookup::None => return Ok(None),
+        AutoDraftLookup::Cached(draft) => return Ok(Some(draft)),
+        AutoDraftLookup::Generate { subject, from, body } => (subject, from, body),
+    };
 
     let body_capped = cap_text(&body, MAX_REPLY_BODY_CHARS);
 
@@ -2320,17 +2376,18 @@ async fn get_auto_draft_for_email_impl(
 
     let draft_id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let save_draft_id = draft_id.clone();
+    let save_email_id = email_id.clone();
+    let save_content = generated_content.clone();
 
-    {
-        let db = ctx
-            .pool
-            .get()
-            .map_err(|e| MailFfiError::Pool(e.to_string()))?;
+    run_db(ctx, "get_auto_draft_insert", move |db| {
         db.execute(
             "INSERT INTO auto_drafts (id, email_id, draft_content, status, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![draft_id, email_id, generated_content, "pending", now]
+            rusqlite::params![save_draft_id, save_email_id, save_content, "pending", now]
         ).map_err(MailFfiError::from)?;
-    }
+        Ok(())
+    })
+    .await?;
 
     Ok(Some(AutoDraft {
         id: draft_id,
@@ -2365,7 +2422,8 @@ async fn translate_text_impl(
         )));
     }
 
-    let (provider_str, model, base_url, api_key) = resolve_ai_config(ctx, "translation")?;
+    let (provider_str, model, base_url, api_key) =
+        resolve_ai_config_async(ctx, "translation").await?;
 
     let source_hint = match source_lang {
         Some(ref lang) if !lang.is_empty() => format!(" from {}", lang),
@@ -2677,10 +2735,7 @@ pub extern "C" fn MahoMailListAgentSessions(
             return false;
         };
         accept_read(callback, user_data, move |ctx| {
-            Box::pin(async move {
-                let response = list_agent_sessions_impl(&ctx, account_id).await?;
-                serde_json::to_string(&response).map_err(MailFfiError::from)
-            })
+            blocking_json(move || list_agent_sessions_impl(&ctx, account_id))
         })
     })
 }
@@ -2700,10 +2755,7 @@ pub extern "C" fn MahoMailGetAgentMessages(
             return false;
         };
         accept_read(callback, user_data, move |ctx| {
-            Box::pin(async move {
-                let response = get_agent_messages_impl(&ctx, account_id, session_id).await?;
-                serde_json::to_string(&response).map_err(MailFfiError::from)
-            })
+            blocking_json(move || get_agent_messages_impl(&ctx, account_id, session_id))
         })
     })
 }
@@ -2719,10 +2771,7 @@ pub extern "C" fn MahoMailCreateAgentSession(
             return false;
         };
         accept_read(callback, user_data, move |ctx| {
-            Box::pin(async move {
-                let response = create_agent_session_impl(&ctx, account_id).await?;
-                serde_json::to_string(&response).map_err(MailFfiError::from)
-            })
+            blocking_json(move || create_agent_session_impl(&ctx, account_id))
         })
     })
 }
@@ -2742,9 +2791,9 @@ pub extern "C" fn MahoMailDeleteAgentSession(
             return false;
         };
         accept_read(callback, user_data, move |ctx| {
-            Box::pin(async move {
-                delete_agent_session_impl(&ctx, account_id, session_id).await?;
-                Ok("{}".to_string())
+            blocking_json(move || {
+                delete_agent_session_impl(&ctx, account_id, session_id)?;
+                Ok(serde_json::json!({}))
             })
         })
     })
@@ -3191,5 +3240,10 @@ mod tests {
         let messages = build_anthropic_messages(&history, &fence);
         let content = messages[0]["content"][0]["content"].as_str().unwrap();
         assert!(content.starts_with(&fence.begin) && content.ends_with(&fence.end));
+    }
+
+    #[test]
+    fn ai_http_client_is_shared_singleton() {
+        assert!(std::ptr::eq(ai_http_client(), ai_http_client()));
     }
 }

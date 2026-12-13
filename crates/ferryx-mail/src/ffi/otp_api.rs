@@ -1,18 +1,121 @@
 // Copyright 2026 Maho Browser. All rights reserved.
 
 use chrono::{DateTime, Utc};
+use rusqlite::OptionalExtension;
 use serde_json::json;
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::os::raw::c_char;
+use std::sync::{LazyLock, Mutex};
 
 use crate::error::MailFfiError;
 use crate::ffi::non_empty;
 use crate::ffi::read_api::{accept_read, accept_read_call, blocking_json, MahoMailReadCallback};
 use crate::otp::{best_otp_candidate, OtpMessage};
+use crate::state::AppCtx;
 
 #[cfg(test)]
 #[path = "otp_api_tests.rs"]
 mod tests;
+
+/// Bounded deduplication ring of `(email_id, code)` pairs already broadcast as `OtpDetected`,
+/// so subject arrival + body backfill never emit the same code twice.
+static EMITTED_OTPS: LazyLock<Mutex<VecDeque<(String, String)>>> =
+    LazyLock::new(|| Mutex::new(VecDeque::with_capacity(128)));
+
+fn record_emitted_otp(email_id: &str, code: &str) -> bool {
+    let mut ring = EMITTED_OTPS.lock().unwrap_or_else(|p| p.into_inner());
+    if ring.iter().any(|(id, c)| id == email_id && c == code) {
+        return false;
+    }
+    if ring.len() >= 128 {
+        ring.pop_front();
+    }
+    ring.push_back((email_id.to_string(), code.to_string()));
+    true
+}
+
+/// Inspects a freshly synced or backfilled inbox email for a one-time code and broadcasts
+/// `MailEvent::OtpDetected` when found. Honors `mail.ai_excluded_accounts`, requires the message
+/// to still be unread in an Inbox folder and within the OTP TTL, and deduplicates per
+/// `(email_id, code)`.
+pub(crate) fn maybe_emit_otp_for_email(ctx: &AppCtx, account_id: &str, email_id: &str) {
+    let row = ctx.with_db(|conn| {
+        if !crate::read::assistant_may_read_conn(conn, account_id).unwrap_or(false) {
+            return Ok(None);
+        }
+        let fetched: Option<(String, String, Option<String>, Option<String>, String, String, Option<String>)> = conn
+            .query_row(
+                "SELECT e.subject, e.snippet, e.body_text, e.body_html, e.date, e.from_address, e.from_name
+                 FROM emails e
+                 JOIN folders f ON f.id = e.folder_id AND f.account_id = e.account_id
+                 WHERE e.id = ?1
+                   AND e.account_id = ?2
+                   AND LOWER(f.folder_type) = 'inbox'
+                   AND e.is_read = 0
+                   AND e.is_draft = 0",
+                rusqlite::params![email_id, account_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(fetched)
+    });
+
+    let Ok(Some((subject, snippet, body_text, body_html, date_str, from_address, from_name))) = row else {
+        return;
+    };
+
+    let now = Utc::now();
+    let received_at = DateTime::parse_from_rfc3339(&date_str)
+        .map(|dt| dt.with_timezone(&Utc))
+        .or_else(|_| DateTime::parse_from_rfc2822(&date_str).map(|dt| dt.with_timezone(&Utc)))
+        .or_else(|_| {
+            chrono::NaiveDateTime::parse_from_str(&date_str, "%Y-%m-%d %H:%M:%S")
+                .map(|naive| naive.and_utc())
+        })
+        .unwrap_or(now)
+        .min(now);
+
+    let effective_text = body_text.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(&snippet);
+    let msg = OtpMessage {
+        sender_email: Some(&from_address),
+        recipient_email: None,
+        page_origin: None,
+        subject: &subject,
+        body_text: effective_text,
+        body_html: body_html.as_deref().unwrap_or(""),
+        received_at,
+        now,
+    };
+
+    if let Some(candidate) = best_otp_candidate(&msg) {
+        if record_emitted_otp(email_id, &candidate.code) {
+            let sender = from_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&from_address);
+            crate::ffi::emit_otp_detected_event(
+                account_id,
+                email_id,
+                sender,
+                &subject,
+                &candidate.code,
+                candidate.expires_at.timestamp_millis(),
+            );
+        }
+    }
+}
 
 /// Longest look-back an OTP request may ask for. One-time codes live minutes;
 /// a larger caller value is clamped to this so no caller can sweep old mail.

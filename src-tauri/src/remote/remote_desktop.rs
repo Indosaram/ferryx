@@ -1284,16 +1284,8 @@ async fn authorize(
     let refuse = |status, code, message| Box::new(error_response(status, code, message));
     let token = super::server::extract_token(headers)
         .ok_or_else(|| refuse(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "missing auth token"))?;
-    let auth = Arc::clone(&state.auth_manager);
-    let device = tokio::task::spawn_blocking(move || auth.validate_token(&token))
+    let device = state.auth_manager.validate_token_async(&token)
         .await
-        .map_err(|_| {
-            refuse(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "INTERNAL_ERROR",
-                "authorization unavailable",
-            )
-        })?
         .map_err(|_| refuse(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "invalid or revoked token"))?;
     if device.access_scope != DeviceAccessScope::Machine
         || device.permission != DevicePermission::Control

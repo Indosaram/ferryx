@@ -220,6 +220,15 @@ export function useNativeTerminalVisibility(): boolean {
 }
 
 /**
+ * Whether the enclosing workspace/pane visibility owner is shown (ignoring DOM overlay occlusion).
+ * DOM panes inside the hidden Worktrees surface use this so their hotkeys and listeners stay idle
+ * while another Activity Mode (Browser, Mail, Remote Desktop, Supervisor) is active.
+ */
+export function useNativeSurfaceOwnerVisible(): boolean {
+  return useContext(NativeTerminalVisibilityContext).visible;
+}
+
+/**
  * Whether a native surface drawn above the app webview (a browser child webview) may stay on
  * screen at `target`'s box: its owner shows it and no occluding overlay overlaps that box.
  * Unlike the terminal, such a surface paints over DOM overlays on every platform, so it hides

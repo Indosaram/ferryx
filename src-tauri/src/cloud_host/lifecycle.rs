@@ -552,13 +552,24 @@ impl Sweep<'_> {
         let mut report = ReconcileReport::default();
         let mut changed = false;
 
-        for (provider_name, provider) in self.providers.iter() {
+        let provider_entries: Vec<(&str, &Arc<dyn SandboxProvider>)> =
+            self.providers.iter().collect();
+        let listed_results = futures_util::future::join_all(
+            provider_entries
+                .iter()
+                .map(|(_, provider)| provider.list()),
+        )
+        .await;
+
+        for ((provider_name, provider), list_result) in
+            provider_entries.into_iter().zip(listed_results)
+        {
             let capabilities = provider.capabilities();
             let hard_max = seconds_to_ms(hard_max_seconds(capabilities));
 
             // (a) One listing per provider. A failed listing proves nothing is gone: the rows of
             //     this provider are left exactly as they are.
-            let listed = match provider.list().await {
+            let listed = match list_result {
                 Ok(listed) => listed,
                 Err(error) => {
                     report.failures.push(SweepFailure {
@@ -1728,6 +1739,90 @@ mod tests {
             "a status check must never wake a machine: {:?}",
             provider.call_methods()
         );
+    }
+
+    #[tokio::test]
+    async fn reconcile_lists_providers_concurrently() {
+        struct BarrierListProvider {
+            inner: Arc<FakeProvider>,
+            barrier: Arc<tokio::sync::Barrier>,
+        }
+
+        #[async_trait::async_trait]
+        impl SandboxProvider for BarrierListProvider {
+            fn capabilities(&self) -> Capabilities {
+                self.inner.capabilities()
+            }
+            async fn create(&self, request: CreateSandbox) -> Result<String, SandboxError> {
+                self.inner.create(request).await
+            }
+            async fn get(
+                &self,
+                sandbox_id: &str,
+            ) -> Result<super::super::SandboxInfo, SandboxError> {
+                self.inner.get(sandbox_id).await
+            }
+            async fn stop(&self, sandbox_id: &str) -> Result<(), SandboxError> {
+                self.inner.stop(sandbox_id).await
+            }
+            async fn resume(
+                &self,
+                sandbox_id: &str,
+                ttl_seconds: Option<u64>,
+            ) -> Result<(), SandboxError> {
+                self.inner.resume(sandbox_id, ttl_seconds).await
+            }
+            async fn delete(&self, sandbox_id: &str) -> Result<(), SandboxError> {
+                self.inner.delete(sandbox_id).await
+            }
+            async fn extend_ttl(
+                &self,
+                sandbox_id: &str,
+                ttl_seconds: Option<u64>,
+            ) -> Result<(), SandboxError> {
+                self.inner.extend_ttl(sandbox_id, ttl_seconds).await
+            }
+            async fn exec(
+                &self,
+                sandbox_id: &str,
+                command: &str,
+                timeout_seconds: u64,
+            ) -> Result<super::super::ExecResult, SandboxError> {
+                self.inner.exec(sandbox_id, command, timeout_seconds).await
+            }
+            async fn list(&self) -> Result<Vec<super::super::ListedSandbox>, SandboxError> {
+                self.barrier.wait().await;
+                self.inner.list().await
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(&dir);
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let mut registry = ProviderRegistry::new();
+        registry.insert(
+            "p-alpha",
+            Arc::new(BarrierListProvider {
+                inner: Arc::new(FakeProvider::new()),
+                barrier: Arc::clone(&barrier),
+            }) as Arc<dyn SandboxProvider>,
+        );
+        registry.insert(
+            "p-beta",
+            Arc::new(BarrierListProvider {
+                inner: Arc::new(FakeProvider::new()),
+                barrier,
+            }) as Arc<dyn SandboxProvider>,
+        );
+
+        let report = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            reconcile_with(&store, &registry, None, 1_000_000),
+        )
+        .await
+        .expect("provider.list() calls must run concurrently without deadlocking the barrier")
+        .expect("reconcile succeeds");
+        assert!(report.failures.is_empty());
     }
 
     // ---- helpers ----------------------------------------------------------------------------

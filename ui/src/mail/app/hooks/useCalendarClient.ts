@@ -58,10 +58,8 @@ export function useCalendarClient({
   const fetchSeqRef = useRef(0);
   const CACHE_TTL = 5 * 60 * 1000; // 5 minutes
 
-  const gmailAccounts = accounts
-    ? accounts.filter((a) => a.auth_type === "oauth2_gmail" || a.provider === "gmail")
-    : [];
-  const effectiveAccountId = accountId || gmailAccounts[0]?.id || "";
+  const calendarAccounts = accounts ?? [];
+  const effectiveAccountId = accountId || calendarAccounts[0]?.id || "";
 
   const fetchEvents = useCallback(async () => {
     // Responses for an earlier date window can resolve after a newer one;
@@ -151,7 +149,9 @@ export function useCalendarClient({
   }, []);
 
   const handleRefresh = useCallback(async () => {
-    const targets = gmailAccounts.map((a) => a.id);
+    const targets = calendarAccounts.length > 0
+      ? calendarAccounts.map((a) => a.id)
+      : (effectiveAccountId ? [effectiveAccountId] : []);
     if (targets.length === 0) {
       await reloadEvents();
       return;
@@ -162,7 +162,7 @@ export function useCalendarClient({
       let needsReauth = false;
       for (const id of targets) {
         try {
-          const result = await api.syncGoogleCalendar(id);
+          const result = await api.syncAccountCalendar(id);
           if (result.reauthorize_required) needsReauth = true;
           else total += result.events_upserted + result.events_deleted;
         } catch (err) {
@@ -180,7 +180,7 @@ export function useCalendarClient({
     } finally {
       setSyncing(false);
     }
-  }, [gmailAccounts, reloadEvents, t, toast]);
+  }, [calendarAccounts, effectiveAccountId, reloadEvents, t, toast]);
 
   const toggleCalendar = useCallback(async (cal: GoogleCalendarEntry) => {
     const next = !cal.visible;
