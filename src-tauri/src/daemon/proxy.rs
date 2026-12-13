@@ -411,6 +411,7 @@ impl LegacyPeer {
         W: tokio::io::AsyncWrite + Unpin + Send + 'static,
         R: tokio::io::AsyncRead + Unpin + Send + 'static,
     {
+        crate::daemon::perf_counters::note_legacy_attach_stream(session_id);
         let (mut reader, mut write_half) = self.connect_and_handshake().await?;
 
         let mut line = String::new();
@@ -601,6 +602,10 @@ impl LegacyPeer {
                 history_segments,
                 ..
             } => {
+                crate::daemon::perf_counters::note_legacy_attach_snapshot(
+                    session_id,
+                    history.len() + history_segments.iter().map(|segment| segment.bytes.len()).sum::<usize>(),
+                );
                 let segments = history_segments
                     .into_iter()
                     .map(|seg| crate::terminal::output_hub::HistorySegment {

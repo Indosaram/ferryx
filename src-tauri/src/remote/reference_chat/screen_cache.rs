@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+use crate::daemon::perf_counters::{increment, Counter};
 use crate::remote::backend::RemoteSessionBackend;
 use crate::remote::mirror::RemoteTerminalMirror;
 use crate::terminal::output_hub::{AttachmentSnapshot, HistorySegment};
@@ -127,11 +128,13 @@ impl ReferenceScreenCache {
                     .map_err(ReferenceScreenReadError::Attach)?;
                 match classify_resume(attachment.snapshot, end) {
                     Resume::Unchanged => {
+                        increment(Counter::ScreenUnchanged);
                         let snapshot = cached.snapshot.clone();
                         *guard = Some(cached);
                         return Ok(snapshot);
                     }
                     Resume::Delta(delta) => {
+                        increment(Counter::ScreenDelta);
                         if let Some(mirror) = cached.mirror.take() {
                             let next = replay(mirror, geometry, delta).await?;
                             let snapshot = next.snapshot.clone();
@@ -140,16 +143,18 @@ impl ReferenceScreenCache {
                         }
                     }
                     Resume::Whole(history) => {
+                        increment(Counter::ScreenWhole);
                         let next = self.full_replay(geometry, history).await?;
                         let snapshot = next.snapshot.clone();
                         *guard = Some(next);
                         return Ok(snapshot);
                     }
-                    Resume::Discontinuous => {}
+                    Resume::Discontinuous => increment(Counter::ScreenDiscontinuous),
                 }
             }
         }
 
+        increment(Counter::ScreenFull);
         let attachment = backend
             .attach_with_sequence(session_id, None)
             .await
