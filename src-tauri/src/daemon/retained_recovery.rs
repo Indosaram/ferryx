@@ -3,7 +3,7 @@ use crate::daemon::protocol::{DaemonRequest, DaemonResponse};
 
 pub(super) enum RetainedSource {
     Paired(crate::terminal::paired_daemon::Descriptor),
-    Ssh(DurableRemoteSession),
+    Ssh(Box<DurableRemoteSession>),
 }
 
 impl DaemonSessionService {
@@ -33,7 +33,7 @@ impl DaemonSessionService {
             if record.terminal {
                 return Err("Retained SSH session has already exited".to_owned());
             }
-            Ok(RetainedSource::Ssh(record))
+            Ok(RetainedSource::Ssh(Box::new(record)))
         }
     }
 
@@ -54,7 +54,8 @@ impl DaemonSessionService {
                     )
                     .map_err(|error| error.code)?;
             }
-            RetainedSource::Ssh(mut record) => {
+            RetainedSource::Ssh(record) => {
+                let mut record = *record;
                 record.descriptor.remote_cursor = crate::ssh::bridge::RemoteCursor(0);
                 self.ensure_agent_sink();
                 self.session_router.register_workspace(
