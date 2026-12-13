@@ -70,6 +70,24 @@ describe("daemon predecessor commands", () => {
     expect(await retirePredecessor(4242, 1, ["s1"])).toEqual({ status: "sessionsChanged", sessionIds: null });
   });
 
+  it("a retire whose reply was lost (IO_ERROR ambiguousDelivery) is an unknown outcome", async () => {
+    invoke.mockRejectedValueOnce({
+      code: "IO_ERROR",
+      message: "Daemon request 'RetirePredecessor' may have been delivered before the connection failed; refusing automatic retry",
+      details: {
+        type: "ambiguousDelivery",
+        requestType: "RetirePredecessor",
+        causeCode: "TIMEOUT",
+        causeMessage: "Daemon request timed out",
+        retryJoinsSend: false,
+      },
+    });
+    expect(await retirePredecessor(4242, 1, ["s1"])).toEqual({ status: "unknown" });
+    const plainIo = { code: "IO_ERROR", message: "ambiguousDelivery", details: { type: "other" } };
+    invoke.mockRejectedValueOnce(plainIo);
+    expect(await retirePredecessor(4242, 1, ["s1"])).toEqual({ status: "refused", error: plainIo });
+  });
+
   it("every other refusal keeps its code and details", async () => {
     const error = {
       code: "PREDECESSOR_SESSION_SHARED",

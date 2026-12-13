@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { GeneralSection, PREDECESSOR_REFUSAL_COPY, SoftwareUpdateCard } from "./GeneralSection";
+import { GeneralSection, PREDECESSOR_REFUSAL_COPY, PREDECESSOR_UNKNOWN_OUTCOME, SoftwareUpdateCard } from "./GeneralSection";
 import { clearWorkspaceSnapshot, setWorkspaceSnapshot } from "../../state/workspaceSnapshotCache";
 import type { WorkspaceState } from "../../state/workspaceStore";
 
@@ -395,7 +395,6 @@ describe("GeneralSection older background services", () => {
     "PREDECESSOR_SESSION_INHERITED",
     "PREDECESSOR_SESSION_SHARED",
     "HANDOVER_BUSY",
-    "TIMEOUT",
   ])("%s renders its own message and no success text", async (code) => {
     predecessors.listPredecessors.mockResolvedValue({ status: "ok", predecessors: [older] });
     predecessors.retirePredecessor.mockResolvedValue({
@@ -414,20 +413,17 @@ describe("GeneralSection older background services", () => {
     const messages = Object.values(PREDECESSOR_REFUSAL_COPY);
     expect(new Set(messages).size).toBe(messages.length);
     expect(PREDECESSOR_REFUSAL_COPY.HANDOVER_BUSY).not.toBe(PREDECESSOR_REFUSAL_COPY.HOST_UNAVAILABLE);
-    expect(PREDECESSOR_REFUSAL_COPY.TIMEOUT).toBeDefined();
   });
 
-  it("a timeout refreshes the list after reporting an unknown result", async () => {
+  it("an unknown outcome refreshes the list after saying the result is unknown", async () => {
     predecessors.listPredecessors.mockResolvedValue({ status: "ok", predecessors: [older] });
-    predecessors.retirePredecessor.mockResolvedValue({
-      status: "refused",
-      error: { code: "TIMEOUT", message: "x", details: {} },
-    });
+    predecessors.retirePredecessor.mockResolvedValue({ status: "unknown" });
     await openConfirm();
     const listsBefore = predecessors.listPredecessors.mock.calls.length;
     fireEvent.click(screen.getByTestId("retire-predecessor-confirm-button"));
     const report = await screen.findByTestId("retire-predecessor-report");
-    expect(report).toHaveTextContent(PREDECESSOR_REFUSAL_COPY.TIMEOUT);
+    expect(report).toHaveTextContent(PREDECESSOR_UNKNOWN_OUTCOME);
+    expect(report).not.toHaveTextContent("The service was retired");
     await waitFor(() => expect(predecessors.listPredecessors.mock.calls.length).toBeGreaterThan(listsBefore));
   });
 

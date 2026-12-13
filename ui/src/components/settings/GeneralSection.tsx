@@ -429,9 +429,11 @@ export const PREDECESSOR_REFUSAL_COPY: Readonly<Record<string, string>> = {
   PREDECESSOR_SIGNAL_FAILED: "Ferryx could not ask the service to stop. Nothing was retired.",
   HOST_UNAVAILABLE: "A remote connection needed to move these tabs is unavailable. Nothing was retired.",
   HANDOVER_BUSY: "Ferryx is busy finishing an update right now. Nothing was retired; try again shortly.",
-  TIMEOUT:
-    "No answer came in time, so the result is unknown: the service may or may not have stopped. The list below was refreshed.",
 };
+
+/** A retire request that may have reached the daemon but got no answer: the outcome is unknown. */
+export const PREDECESSOR_UNKNOWN_OUTCOME =
+  "No answer came back, so the result is unknown: the service may or may not have stopped. The list below was refreshed.";
 
 function predecessorRefusalMessage(code: string): string {
   return Object.prototype.hasOwnProperty.call(PREDECESSOR_REFUSAL_COPY, code)
@@ -559,7 +561,9 @@ export function OlderBackgroundServicesCard() {
         setNotice(PREDECESSOR_UNAVAILABLE_NOTICE);
         return;
       }
-      if (outcome.status === "refused") {
+      if (outcome.status === "unknown") {
+        setReport({ pid: predecessor.pid, failed: true, message: PREDECESSOR_UNKNOWN_OUTCOME, results: [] });
+      } else if (outcome.status === "refused") {
         setReport({
           pid: predecessor.pid,
           failed: true,
