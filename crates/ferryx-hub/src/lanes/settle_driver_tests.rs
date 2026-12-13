@@ -50,7 +50,7 @@ async fn a_claim_without_a_supervisor_goal_settles_when_its_window_elapses() {
     });
     let cwd = root.to_string_lossy().into_owned();
     claim_done(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         ClaimRequest {
             target: crate::lanes::settle::SettleTarget { key: "lane-a", cwd: &cwd },
             evidence: "marker exists",
@@ -60,7 +60,7 @@ async fn a_claim_without_a_supervisor_goal_settles_when_its_window_elapses() {
     )
     .await
     .unwrap();
-    let mut driver = DueDriver::new(pool.clone(), None);
+    let mut driver = DueDriver::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), None);
     driver.clock = clock;
     let (armed, settled) = (driver.armed.clone(), driver.settled.clone());
     let wake = Arc::new(Notify::new());

@@ -880,6 +880,10 @@ impl super::slack_supervisor::SupervisorConversation for GatedConversation {
     async fn ingest_owner(&self, _source: &str, _text: &str) -> Result<(), String> {
         Ok(())
     }
+
+    fn runtime(&self) -> std::sync::Arc<crate::supervisor::SupervisorRuntime> {
+        crate::supervisor::SupervisorRuntime::of_test_thread()
+    }
 }
 
 #[tokio::test]

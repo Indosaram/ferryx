@@ -5006,7 +5006,6 @@ impl DaemonServer {
         );
         session_service.install_agent_watch(Arc::clone(&remote_state.agent_observers));
         remote_state.start_panel_push_dispatch();
-        remote_state.start_goal_report_push();
 
         let (binary_path, binary_mtime_ms) = resolve_binary_identity();
         remote_state

@@ -58,14 +58,14 @@ fn admitted(outcome: SubmitOutcome) -> (String, i64, RunState) {
 async fn owner_goal(pool: &sqlx::SqlitePool, message_id: &str, title: &str) -> (String, i64, RunState) {
     let body = format!("{title}, please.");
     admitted(
-        submit_work(pool, &owner_actor(message_id, &body), &work(title, "result.txt contains READY"))
+        submit_work(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &owner_actor(message_id, &body), &work(title, "result.txt contains READY"))
             .await
             .unwrap(),
     )
 }
 
 async fn cancel(pool: &sqlx::SqlitePool, (goal_id, revision, state): &(String, i64, RunState)) {
-    transition_goal(pool, goal_id, *revision, *state, RunState::Cancelled, Some("owner cancelled"))
+    transition_goal(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, *revision, *state, RunState::Cancelled, Some("owner cancelled"))
         .await
         .unwrap();
 }
@@ -77,6 +77,7 @@ async fn the_work_list_shows_owner_and_cron_goals_with_what_done_means() {
     let (cron, ..) = admitted(
         system_work::submit(
             &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
             "cron-problem-7",
             "Cron job nightly failed (problem 7).",
             &work("Fix cron nightly", "the job's next run succeeds"),
@@ -85,7 +86,7 @@ async fn the_work_list_shows_owner_and_cron_goals_with_what_done_means() {
         .unwrap(),
     );
     let (system, ..) = admitted(
-        system_work::submit(&pool, "digest-1", "Shorten the digest.", &work("Shorten the digest", "the digest fits one screen"))
+        system_work::submit(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), "digest-1", "Shorten the digest.", &work("Shorten the digest", "the digest fits one screen"))
             .await
             .unwrap(),
     );

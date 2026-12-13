@@ -1383,14 +1383,17 @@ struct Inner {
     live: Mutex<HashMap<String, LiveTurn>>,
     turn_serial: AtomicU64,
     cancel: watch::Sender<u64>,
-    work: RwLock<Arc<dyn WorkToolHandler>>,
+    /// The installed work-tool handler, with the supervisor runtime of the hub generation that
+    /// installed it (whose turns its tools look a request's turn token up in).
+    work: RwLock<(Arc<dyn WorkToolHandler>, Arc<crate::supervisor::SupervisorRuntime>)>,
     /// Decisions waiting for a slot; mirrored in [`SupervisorHealth::queued_decisions`].
     queued: AtomicUsize,
     /// `0` unsupervised, [`STOPPED`] after teardown, otherwise the supervising token.
     run_state: AtomicU64,
     next_token: AtomicU64,
-    /// Where every engine call is recorded (`supervisor_model_calls`); set by the hub.
-    usage: RwLock<Option<sqlx::SqlitePool>>,
+    /// Where every engine call is recorded (`supervisor_model_calls`), with the hub
+    /// generation whose role health each call is observed against; set by each generation.
+    usage: RwLock<Option<(sqlx::SqlitePool, Arc<crate::supervisor::SupervisorRuntime>)>>,
     /// The bounded recovery summary injected into the lead's conversation context.
     lead_recovery: RwLock<Option<String>>,
     /// Calls the sink did not take (no pool yet, or a failed write), kept for inspection.
@@ -1489,10 +1492,7 @@ impl Inner {
     }
 
     fn work_handler(&self) -> Arc<dyn WorkToolHandler> {
-        self.work
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        Arc::clone(&self.work.read().unwrap_or_else(PoisonError::into_inner).0)
     }
 
     /// Records one finished engine call. It never delays the turn's caller: the write runs in
@@ -1515,9 +1515,9 @@ impl Inner {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         match pool {
-            Some(pool) => {
+            Some((pool, runtime)) => {
                 tokio::spawn(async move {
-                    if let Err(error) = crate::usage::record_call(&pool, &call).await {
+                    if let Err(error) = crate::usage::record_call(&pool, runtime.roles(), &call).await {
                         tracing::warn!(%error, "a supervisor engine call was not recorded");
                     }
                 });
@@ -2124,7 +2124,7 @@ impl Inner {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let Some(pool) = pool else {
+        let Some((pool, _)) = pool else {
             return;
         };
         match crate::lanes::reconcile::build_lead_recovery_summary(&pool).await {
@@ -2832,7 +2832,10 @@ impl MhcSupervisor {
                 live: Mutex::new(HashMap::new()),
                 turn_serial: AtomicU64::new(0),
                 cancel,
-                work: RwLock::new(Arc::new(UnavailableWorkTools)),
+                work: RwLock::new((
+                    Arc::new(UnavailableWorkTools),
+                    crate::supervisor::SupervisorRuntime::new(),
+                )),
                 queued: AtomicUsize::new(0),
                 run_state: AtomicU64::new(0),
                 next_token: AtomicU64::new(1),
@@ -2925,9 +2928,14 @@ impl MhcSupervisor {
         self.inner.lead_recovery()
     }
 
-    /// Records every engine call in `pool` (`supervisor_model_calls`) from now on. The calls
-    /// made before a sink existed are written before this returns.
-    pub async fn set_usage_sink(&self, pool: sqlx::SqlitePool) {
+    /// Records every engine call in `pool` (`supervisor_model_calls`) from now on, observing
+    /// role health against `runtime`, the hub generation that set the sink. The calls made
+    /// before a sink existed are written before this returns.
+    pub async fn set_usage_sink(
+        &self,
+        pool: sqlx::SqlitePool,
+        runtime: Arc<crate::supervisor::SupervisorRuntime>,
+    ) {
         let kept = std::mem::take(
             &mut *self
                 .inner
@@ -2939,7 +2947,7 @@ impl MhcSupervisor {
             .inner
             .usage
             .write()
-            .unwrap_or_else(PoisonError::into_inner) = Some(pool.clone());
+            .unwrap_or_else(PoisonError::into_inner) = Some((pool.clone(), Arc::clone(&runtime)));
         match crate::lanes::reconcile::load_lead_recovery_summary(&pool).await {
             Ok(Some(summary)) => self.inner.set_lead_recovery(summary),
             Ok(None) => {}
@@ -2951,7 +2959,7 @@ impl MhcSupervisor {
             .write()
             .unwrap_or_else(PoisonError::into_inner) = Some(pool.clone());
         for call in kept {
-            if let Err(error) = crate::usage::record_call(&pool, &call).await {
+            if let Err(error) = crate::usage::record_call(&pool, runtime.roles(), &call).await {
                 tracing::warn!(%error, "a supervisor engine call was not recorded");
             }
         }
@@ -2966,13 +2974,33 @@ impl MhcSupervisor {
             .clone()
     }
 
-    /// Installs the supervisor service's work-tool handler (todo 7 provides it).
-    pub fn set_work_handler(&self, handler: Arc<dyn WorkToolHandler>) {
+    /// Installs the supervisor service's work-tool handler (todo 7 provides it) for the hub
+    /// generation whose supervisor runtime is `runtime`: the handler's tools resolve a turn
+    /// token in that runtime's turns.
+    pub fn set_work_handler(
+        &self,
+        handler: Arc<dyn WorkToolHandler>,
+        runtime: Arc<crate::supervisor::SupervisorRuntime>,
+    ) {
         *self
             .inner
             .work
             .write()
-            .unwrap_or_else(PoisonError::into_inner) = handler;
+            .unwrap_or_else(PoisonError::into_inner) = (handler, runtime);
+    }
+
+    /// The supervisor runtime of the hub generation that installed the work-tool handler; one
+    /// no generation shares until a handler is installed.
+    pub fn runtime(&self) -> Arc<crate::supervisor::SupervisorRuntime> {
+        Arc::clone(&self.inner.work.read().unwrap_or_else(PoisonError::into_inner).1)
+    }
+
+    /// The turns of [`Self::runtime`]: a turn that converses through this engine registers there
+    /// ([`crate::supervisor::app_work::AppTurnGuard`]), so its token is one the installed
+    /// handler's tools know. A handler a later generation installs knows none of an earlier
+    /// generation's tokens.
+    pub fn turns(&self) -> Arc<crate::supervisor::app_work::TurnRegistry> {
+        Arc::clone(self.runtime().turns())
     }
 
     /// Installs the source of what must keep the lead awake (open lanes, open owner questions,
@@ -3147,7 +3175,13 @@ impl MhcSupervisor {
     /// system scope) are not owner messages and carry none; without the hub's pool the message
     /// is sent as it is.
     async fn with_owner_memory(&self, scope: &ConversationScope, message: &str) -> String {
-        let pool = self.inner.usage.read().unwrap_or_else(PoisonError::into_inner).clone();
+        let pool = self
+            .inner
+            .usage
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|(pool, _)| pool.clone());
         match pool {
             Some(pool) if *scope != crate::supervisor::system_work::system_scope() => {
                 crate::supervisor::owner_memory::conversation_message(&pool, message).await

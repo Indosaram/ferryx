@@ -44,10 +44,11 @@
 //! does not decode) is confined to its goal, or stops the log at its event while persisted
 //! wakes are still scheduled; any other storage error stops the tick.
 //! The loop ([`WakeScheduler::run`]) sleeps until the next batch or deadline is due, a
-//! [`poke`] (the store sends one with every goal transition and owner correction), or the
+//! poke of its generation ([`SupervisorRuntime::poke_wakes`]: the store sends one with every goal
+//! transition and owner correction), or the
 //! bounded [`WAKE_RESCAN`] (a database read): nothing calls a model while a goal waits.
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -58,7 +59,7 @@ use tokio::sync::{mpsc, Notify};
 use super::{
     add_wait_at, enqueue_wake, execution_binding_of, goal_of, in_flight_dispatch,
     record_wait_event, sha256_hex, transition_goal, wake_from_row, PendingWake, RunState,
-    SupervisorError, SupervisorGoal, Wait, WaitEventReceipt, WaitKind, WaitOutcome, WaitTarget,
+    SupervisorError, SupervisorGoal, SupervisorRuntime, Wait, WaitEventReceipt, WaitKind, WaitOutcome, WaitTarget,
     WakeCause, WakeRow, WAKE_COLUMNS,
 };
 use crate::lanes::dispatch::{batch_window_elapsed, delivered_recently, BATCH_WINDOW_SECS};
@@ -108,18 +109,6 @@ pub const STALE_SETTLE: &str = "STALE_SETTLE";
 
 fn batch_window() -> chrono::Duration {
     chrono::Duration::seconds(BATCH_WINDOW_SECS)
-}
-
-/// The daemon's wake-scheduler signal, shared by every in-process writer.
-pub fn wake_signal() -> Arc<Notify> {
-    static WAKE: OnceLock<Arc<Notify>> = OnceLock::new();
-    Arc::clone(WAKE.get_or_init(|| Arc::new(Notify::new())))
-}
-
-/// Wakes this process's scheduler. Without one (`ferryx-cli mcp`) it does nothing; the
-/// daemon's rescan reads the durable rows instead.
-pub fn poke() {
-    wake_signal().notify_one();
 }
 
 /// One handler turn: the wakes it consumes and the goal as the scheduler checked it.
@@ -290,29 +279,31 @@ impl From<SupervisorError> for DependencyError {
 /// Returns the wait as created.
 pub async fn add_dependency(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     goal_id: &str,
     target: &WaitTarget,
 ) -> Result<Wait, DependencyError> {
-    add_dependency_at(pool, goal_id, target, None).await
+    add_dependency_at(pool, rt, goal_id, target, None).await
 }
 
 /// [`add_dependency`] under a compare-and-set on the goal revision, checked inside the wait's
 /// write transaction (`REVISION_CONFLICT`, nothing written). The owner request API uses it.
 pub async fn add_dependency_at(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     goal_id: &str,
     target: &WaitTarget,
     expected_revision: Option<i64>,
 ) -> Result<Wait, DependencyError> {
-    let wait = add_wait_at(pool, goal_id, target, expected_revision).await?;
+    let wait = add_wait_at(pool, rt, goal_id, target, expected_revision).await?;
     if let WaitTarget::ChildGoal(child_id) = target {
         if let Some(child) = goal_of(pool, child_id).await? {
             if child.run_state.is_terminal() {
-                resolve_child_waits(pool, child_id, child.run_state).await?;
+                resolve_child_waits(pool, rt, child_id, child.run_state).await?;
             }
         }
     }
-    poke();
+    rt.poke_wakes();
     Ok(wait)
 }
 
@@ -320,6 +311,7 @@ pub async fn add_dependency_at(
 /// `waiting_event` (external waits only). Compare-and-set on revision and state.
 pub async fn enter_waiting(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     goal_id: &str,
     expected_revision: i64,
     expected_state: RunState,
@@ -337,6 +329,7 @@ pub async fn enter_waiting(
     let detail = format!("{WAITING_ON}: {} pending dependencies", pending.len());
     transition_goal(
         pool,
+        rt,
         goal_id,
         expected_revision,
         expected_state,
@@ -350,6 +343,7 @@ pub async fn enter_waiting(
 /// A replay (same event id) or an event after the wait resolved changes nothing.
 pub async fn deliver_event(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     supervisor_id: &str,
     event_key: &str,
     event_id: &str,
@@ -368,9 +362,9 @@ pub async fn deliver_event(
     .await?;
     let mut receipts = Vec::with_capacity(waits.len());
     for wait_id in waits {
-        receipts.push(record_wait_event(pool, &wait_id, event_id, outcome, evidence).await?);
+        receipts.push(record_wait_event(pool, rt, &wait_id, event_id, outcome, evidence).await?);
     }
-    poke();
+    rt.poke_wakes();
     Ok(receipts)
 }
 
@@ -379,31 +373,34 @@ pub async fn deliver_event(
 /// the same event id is the same wake.
 pub async fn report(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     goal_id: &str,
     event_id: &str,
     received_at: DateTime<Utc>,
 ) -> Result<PendingWake, SupervisorError> {
     let wake = enqueue_wake(
         pool,
+        rt,
         goal_id,
         WakeCause::Report,
         event_id,
         received_at + batch_window(),
     )
     .await?;
-    poke();
+    rt.poke_wakes();
     Ok(wake)
 }
 
 /// Persists an explicit deadline for `goal_id`; it wakes the goal once `due_at` passes.
 pub async fn schedule_deadline(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     goal_id: &str,
     deadline_id: &str,
     due_at: DateTime<Utc>,
 ) -> Result<PendingWake, SupervisorError> {
-    let wake = enqueue_wake(pool, goal_id, WakeCause::Deadline, deadline_id, due_at).await?;
-    poke();
+    let wake = enqueue_wake(pool, rt, goal_id, WakeCause::Deadline, deadline_id, due_at).await?;
+    rt.poke_wakes();
     Ok(wake)
 }
 
@@ -577,6 +574,7 @@ async fn child_evidence(
 /// (the log, the sweep, a new wait) records it once. Returns the waits it resolved.
 async fn resolve_child_waits(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     child_id: &str,
     state: RunState,
 ) -> Result<usize, SupervisorError> {
@@ -593,7 +591,7 @@ async fn resolve_child_waits(
     let event_id = format!("goal:{child_id}:{state}");
     let mut resolved = 0;
     for wait_id in waits {
-        let receipt = record_wait_event(pool, &wait_id, &event_id, outcome, &evidence).await?;
+        let receipt = record_wait_event(pool, rt, &wait_id, &event_id, outcome, &evidence).await?;
         if receipt.inserted && receipt.wait.resolved_at.is_some() {
             resolved += 1;
         }
@@ -604,6 +602,7 @@ async fn resolve_child_waits(
 /// Records a child's hold on the waits of its parents as progress: status only, no wake.
 async fn note_child_progress(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     child_id: &str,
     state: RunState,
     seq: i64,
@@ -615,7 +614,7 @@ async fn note_child_progress(
     let evidence = child_evidence(pool, child_id, state).await?;
     let event_id = format!("state:{seq}");
     for wait_id in waits {
-        record_wait_event(pool, &wait_id, &event_id, WaitOutcome::Progress, &evidence).await?;
+        record_wait_event(pool, rt, &wait_id, &event_id, WaitOutcome::Progress, &evidence).await?;
     }
     Ok(())
 }
@@ -813,6 +812,9 @@ async fn settle_wakes(
 /// The scheduler. One per hub generation; see the module docs for the tick order.
 pub struct WakeScheduler {
     pool: SqlitePool,
+    /// The hub generation this scheduler serves: its writes announce and poke there, and
+    /// [`WakeScheduler::run`] waits on its wake signal.
+    runtime: Arc<SupervisorRuntime>,
     handler: Arc<dyn WakeHandler>,
     judge: Option<Arc<dyn WakeJudge>>,
     clock: Arc<dyn WakeClock>,
@@ -822,9 +824,10 @@ pub struct WakeScheduler {
 }
 
 impl WakeScheduler {
-    pub fn new(pool: SqlitePool, handler: Arc<dyn WakeHandler>) -> Self {
+    pub fn new(pool: SqlitePool, runtime: Arc<SupervisorRuntime>, handler: Arc<dyn WakeHandler>) -> Self {
         Self {
             pool,
+            runtime,
             handler,
             judge: None,
             clock: Arc::new(SystemClock),
@@ -856,8 +859,9 @@ impl WakeScheduler {
         self
     }
 
-    /// Ticks at start (recovering everything durable), then on every [`poke`], when the
-    /// earliest deferred batch or deadline is due, and on the bounded rescan.
+    /// Ticks at start (recovering everything durable), then on every poke of `wake` (its
+    /// generation's [`SupervisorRuntime::wake_signal`]), when the earliest deferred batch or
+    /// deadline is due, and on the bounded rescan.
     pub async fn run(self, wake: Arc<Notify>) {
         loop {
             let notified = wake.notified();
@@ -1117,19 +1121,19 @@ impl WakeScheduler {
         match to {
             RunState::Completed | RunState::Cancelled => {
                 report.resolved_waits +=
-                    resolve_child_waits(&self.pool, &event.goal_id, to).await?;
+                    resolve_child_waits(&self.pool, &self.runtime, &event.goal_id, to).await?;
             }
             RunState::Degraded
             | RunState::AwaitingOwner
             | RunState::DeliveryUncertain
             | RunState::Paused => {
-                note_child_progress(&self.pool, &event.goal_id, to, event.seq).await?;
+                note_child_progress(&self.pool, &self.runtime, &event.goal_id, to, event.seq).await?;
             }
             _ => {}
         }
         if let Some(cause) = owner_cause(from, to, event.from_revision, event.to_revision) {
             let event_id = format!("state:{}", event.seq);
-            enqueue_wake(&self.pool, &event.goal_id, cause, &event_id, now).await?;
+            enqueue_wake(&self.pool, &self.runtime, &event.goal_id, cause, &event_id, now).await?;
         }
         Ok(())
     }
@@ -1168,6 +1172,7 @@ impl WakeScheduler {
         let event_id = format!("dispatch:{request_id}:settled");
         enqueue_wake(
             &self.pool,
+            &self.runtime,
             &goal.goal_id,
             WakeCause::TurnSettled,
             &event_id,
@@ -1180,7 +1185,7 @@ impl WakeScheduler {
                 .is_empty()
             && !goal_busy(&self.pool, &goal.goal_id).await?
         {
-            match enter_waiting(&self.pool, &goal.goal_id, goal.revision, RunState::Running).await {
+            match enter_waiting(&self.pool, &self.runtime, &goal.goal_id, goal.revision, RunState::Running).await {
                 Ok(_) => report.waiting.push(goal.goal_id.clone()),
                 Err(SupervisorError::Sql(error)) => return Err(SupervisorError::Sql(error)),
                 Err(error) => {
@@ -1202,7 +1207,7 @@ impl WakeScheduler {
         .await?;
         for (child_id, state) in ended {
             let state = state.parse::<RunState>()?;
-            report.resolved_waits += resolve_child_waits(&self.pool, &child_id, state).await?;
+            report.resolved_waits += resolve_child_waits(&self.pool, &self.runtime, &child_id, state).await?;
         }
         Ok(())
     }
@@ -1230,7 +1235,7 @@ impl WakeScheduler {
         if crate::lanes::view::lane_ended(&self.pool, &goal.lane_key).await? {
             let ids: Vec<i64> = rest.iter().map(|wake| wake.id).collect();
             settle_wakes(&self.pool, None, &ids, now).await?;
-            super::changes::announce(&goal.goal_id);
+            self.runtime.changes().announce(&goal.goal_id);
             report.closed += ids.len();
             return Ok(());
         }
@@ -1430,7 +1435,7 @@ impl WakeScheduler {
             };
             if score < JUDGE_THRESHOLD {
                 settle_wakes(&self.pool, Some((turn_id, "skipped")), ids, now).await?;
-                super::changes::announce(&goal.goal_id);
+                self.runtime.changes().announce(&goal.goal_id);
                 report.skipped.push(turn_id);
                 return Ok(true);
             }
@@ -1447,7 +1452,7 @@ impl WakeScheduler {
         let consumed = match self.handler.handle(&turn).await {
             WakeAck::Done => {
                 settle_wakes(&self.pool, Some((turn_id, "delivered")), ids, now).await?;
-                super::changes::announce(&goal.goal_id);
+                self.runtime.changes().announce(&goal.goal_id);
                 report.delivered.push(turn_id);
                 true
             }
@@ -1621,11 +1626,12 @@ impl WakeScheduler {
 /// being lost.
 pub struct StateHandler {
     pool: SqlitePool,
+    runtime: Arc<SupervisorRuntime>,
 }
 
 impl StateHandler {
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: SqlitePool, runtime: Arc<SupervisorRuntime>) -> Self {
+        Self { pool, runtime }
     }
 
     /// Settles one lane whose claim window closed, on live checks. Logged, never fatal: the
@@ -1645,6 +1651,7 @@ impl StateHandler {
         let Some(cwd) = cwd else { return };
         match crate::lanes::settle::settle_claim(
             &self.pool,
+            &self.runtime,
             crate::lanes::settle::SettleTarget { key: lane, cwd: &cwd },
             chrono::Utc::now(),
         )
@@ -1713,6 +1720,7 @@ impl StateHandler {
             let detail = failure_detail(&self.pool, &goal.goal_id).await?;
             transition_goal(
                 &self.pool,
+                &self.runtime,
                 &goal.goal_id,
                 goal.revision,
                 goal.run_state,
@@ -1736,6 +1744,7 @@ impl StateHandler {
             let detail = truncate(&format!("{DEADLINE_PASSED}: {}", deadlines.join(", ")));
             transition_goal(
                 &self.pool,
+                &self.runtime,
                 &goal.goal_id,
                 goal.revision,
                 goal.run_state,
@@ -1763,6 +1772,7 @@ impl StateHandler {
         };
         transition_goal(
             &self.pool,
+            &self.runtime,
             &goal.goal_id,
             goal.revision,
             goal.run_state,

@@ -1012,6 +1012,7 @@ mod tests {
         let running = tokio::sync::Mutex::new(Some(Generation {
             tasks: vec![task],
             mhc_supervisor: None,
+            supervisor: ferryx_hub::supervisor::SupervisorRuntime::new(),
         }));
         assert!(restart_if_running(&running, start).await.unwrap());
         assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -1181,6 +1182,7 @@ mod tests {
             channel_binding_id: None,
             control: None,
             memory: Some(std::sync::Arc::new(PersistingMemory) as std::sync::Arc<dyn ferryx_hub::meta::mhc_supervisor::OwnerMemory>),
+            runtime: ferryx_hub::supervisor::SupervisorRuntime::new(),
         };
         handle(
             &pool,

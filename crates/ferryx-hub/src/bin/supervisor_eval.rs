@@ -137,7 +137,12 @@ impl Trial {
             MhcProfile::new(&dir.join("state"), config),
             Arc::new(ProcessLauncher::new()),
         );
-        supervisor.set_work_handler(Arc::new(AppWorkTools::new(pool.clone())));
+        // The evaluation is its own hub generation: the tools and the turns they act in.
+        let runtime = ferryx_hub::supervisor::SupervisorRuntime::new();
+        supervisor.set_work_handler(
+            Arc::new(AppWorkTools::new(pool.clone(), Arc::clone(&runtime))),
+            Arc::clone(&runtime),
+        );
         Ok(Self {
             dir,
             pool,

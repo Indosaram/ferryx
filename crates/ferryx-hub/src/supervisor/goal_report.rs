@@ -24,7 +24,6 @@
 //! Every line that looks like a credential ([`looks_like_secret`]) is dropped: a settle detail
 //! can quote a log line, and a credential never reaches the owner's chat.
 use std::str::FromStr;
-use std::sync::OnceLock;
 
 use sqlx::SqlitePool;
 use tokio::sync::broadcast;
@@ -44,14 +43,20 @@ pub struct ReportNotice {
     pub title: String,
 }
 
-fn notices() -> &'static broadcast::Sender<ReportNotice> {
-    static NOTICES: OnceLock<broadcast::Sender<ReportNotice>> = OnceLock::new();
-    NOTICES.get_or_init(|| broadcast::channel(64).0)
-}
+/// One hub generation's phone-origin report notices (in its
+/// [`super::runtime::SupervisorRuntime`]): its daemon push forwarder subscribes to them, so a
+/// forwarder started with a later generation hears that generation's reports.
+pub struct ReportNotices(broadcast::Sender<ReportNotice>);
 
-/// Receives the phone-origin reports written from now on.
-pub fn subscribe() -> broadcast::Receiver<ReportNotice> {
-    notices().subscribe()
+impl ReportNotices {
+    pub(crate) fn new() -> Self {
+        Self(broadcast::channel(64).0)
+    }
+
+    /// Receives the phone-origin reports written from now on.
+    pub fn subscribe(&self) -> broadcast::Receiver<ReportNotice> {
+        self.0.subscribe()
+    }
 }
 
 /// The request id the report of `goal_id` at `revision` in `state` is stored under, and the
@@ -345,7 +350,11 @@ pub async fn report_line(
 /// Report the settle of `goal_id` in the conversation it came from, once. Returns whether
 /// something new was written; `false` when the goal is not settled, when it is already reported,
 /// or when the report would be empty.
-pub async fn report_settled(pool: &SqlitePool, goal_id: &str) -> Result<bool, SupervisorError> {
+pub async fn report_settled(
+    pool: &SqlitePool,
+    rt: &super::SupervisorRuntime,
+    goal_id: &str,
+) -> Result<bool, SupervisorError> {
     // One read of the lane and its goal: the report names the lane's own title, and the settle
     // is the goal's run state (which the lane settled first, migration 0067).
     let view = crate::lanes::view_by_goal(pool, goal_id)
@@ -391,7 +400,7 @@ pub async fn report_settled(pool: &SqlitePool, goal_id: &str) -> Result<bool, Su
     let origin = origin_of(pool, goal_id).await?;
     let (provider, channel_id, thread_id, source_message_id) = match origin {
         Origin::App { phone } => {
-            return append_transcript(pool, &key, &body, phone.then_some(notice)).await;
+            return append_transcript(pool, &key, &body, phone.then_some((rt.reports(), notice))).await;
         }
         Origin::Chat {
             provider,
@@ -474,14 +483,14 @@ async fn append_transcript(
     pool: &SqlitePool,
     key: &str,
     body: &str,
-    push: Option<ReportNotice>,
+    push: Option<(&ReportNotices, ReportNotice)>,
 ) -> Result<bool, SupervisorError> {
     let (_, created) = transcript::append(pool, Role::Supervisor, body, &[], key, transcript::now_ms())
         .await
         .map_err(|error| SupervisorError::Invalid(error.to_string()))?;
-    if let Some(notice) = push.filter(|_| created) {
+    if let Some((notices, notice)) = push.filter(|_| created) {
         // No receiver is not an error: the push is best effort, the transcript row is the report.
-        if notices().send(notice).is_err() {
+        if notices.0.send(notice).is_err() {
             tracing::debug!("no push forwarder is listening for goal reports");
         }
     }
@@ -602,6 +611,7 @@ mod tests {
 
     struct Fixture {
         pool: SqlitePool,
+        rt: std::sync::Arc<crate::supervisor::SupervisorRuntime>,
         supervisor_id: String,
         project_id: String,
     }
@@ -627,6 +637,7 @@ mod tests {
         .unwrap();
         Fixture {
             pool,
+            rt: crate::supervisor::SupervisorRuntime::of_test_thread(),
             supervisor_id: identity.supervisor_id,
             project_id: project.project_id,
         }
@@ -661,7 +672,7 @@ mod tests {
         }
 
         async fn goal(&self, request: AdmitRequest) -> String {
-            let admission = admit_request_bound(&self.pool, &request, &AdmitTerms::default(), None)
+            let admission = admit_request_bound(&self.pool, &self.rt, &request, &AdmitTerms::default(), None)
                 .await
                 .unwrap();
             admission.receipt.goal_id
@@ -726,13 +737,13 @@ mod tests {
             Some("the fetch cache is wired"),
         )
         .await;
-        assert!(report_settled(&fx.pool, &goal_id).await.unwrap());
+        assert!(report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
         assert_eq!(transcripts(&fx.pool).await, 1);
         let text = transcript_text(&fx.pool, &report_key(&goal_id, 1, RunState::Completed)).await;
         assert!(text.starts_with("completed: Finish the fetch cache\n"), "{text}");
         assert!(text.contains("the fetch cache is wired"), "{text}");
         // The same settle again writes nothing.
-        assert!(!report_settled(&fx.pool, &goal_id).await.unwrap());
+        assert!(!report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
         assert_eq!(transcripts(&fx.pool).await, 1);
     }
 
@@ -741,7 +752,7 @@ mod tests {
         let fx = fixture().await;
         let goal_id = fx.goal(fx.request(ChannelProvider::Phone, None)).await;
         settle(&fx.pool, &goal_id, RunState::Degraded, Some("the verifier failed")).await;
-        assert!(report_settled(&fx.pool, &goal_id).await.unwrap());
+        assert!(report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
         assert_eq!(transcripts(&fx.pool).await, 1);
         let text = transcript_text(&fx.pool, &report_key(&goal_id, 1, RunState::Degraded)).await;
         assert!(text.starts_with("failed: Finish the fetch cache\n"), "{text}");
@@ -768,6 +779,7 @@ mod tests {
         // The transition hook is what reports a settle, so the goal moves the real way.
         transition_goal(
             &fx.pool,
+            &fx.rt,
             &goal_id,
             goal.revision,
             goal.run_state,
@@ -793,7 +805,7 @@ mod tests {
         assert!(text.starts_with("needs owner: Finish the fetch cache\n"), "{text}");
         assert_eq!(transcripts(&fx.pool).await, 0);
         // Reporting it again finds the same topic in the same state and queues nothing.
-        assert!(!report_settled(&fx.pool, &goal_id).await.unwrap());
+        assert!(!report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
     }
 
     /// A goal the owner asked for in his Telegram chat reports back in that chat, posted at
@@ -830,7 +842,7 @@ mod tests {
             .await;
         settle(&fx.pool, &goal_id, RunState::Completed, Some("the fetch cache is wired")).await;
         let sent = std::sync::Arc::new(Sent(std::sync::Mutex::new(Vec::new())));
-        let reported = crate::chat::reply::with_transport(sent.clone(), report_settled(&fx.pool, &goal_id))
+        let reported = crate::chat::reply::with_transport(sent.clone(), report_settled(&fx.pool, &fx.rt, &goal_id))
             .await
             .unwrap();
         assert!(reported);
@@ -860,7 +872,7 @@ mod tests {
         let fx = fixture().await;
         let goal_id = fx.goal(fx.request(ChannelProvider::Desktop, None)).await;
         settle(&fx.pool, &goal_id, RunState::Running, Some("working")).await;
-        assert!(!report_settled(&fx.pool, &goal_id).await.unwrap());
+        assert!(!report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
         assert_eq!(transcripts(&fx.pool).await, 0);
     }
 
@@ -875,7 +887,7 @@ mod tests {
             Some("the verifier failed\n-----BEGIN PRIVATE KEY-----\nabc123"),
         )
         .await;
-        assert!(report_settled(&fx.pool, &goal_id).await.unwrap());
+        assert!(report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
         let text = transcript_text(&fx.pool, &report_key(&goal_id, 1, RunState::Degraded)).await;
         assert!(text.contains("the verifier failed"), "{text}");
         assert!(!text.contains("BEGIN"), "{text}");
@@ -913,7 +925,7 @@ mod tests {
         let fx = fixture().await;
         let goal_id = fx.goal(fx.request(ChannelProvider::Desktop, None)).await;
         settle(&fx.pool, &goal_id, RunState::Completed, Some("wired")).await;
-        report_settled(&fx.pool, &goal_id).await.unwrap();
+        report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap();
         let text = transcript_text(&fx.pool, &report_key(&goal_id, 1, RunState::Completed)).await;
         for part in ["Outcome: wired", "What changed:", "Checks run: none", "Checks not run: r1 pending", "Next step:"] {
             assert!(text.contains(part), "{part} missing from {text}");
@@ -924,10 +936,10 @@ mod tests {
     async fn a_phone_goal_reports_in_the_app_transcript_and_raises_one_push_notice() {
         let fx = fixture().await;
         let goal_id = fx.goal(fx.request(ChannelProvider::Phone, None)).await;
-        let mut notices = subscribe();
+        let mut notices = fx.rt.reports().subscribe();
         settle(&fx.pool, &goal_id, RunState::Completed, Some("wired")).await;
-        assert!(report_settled(&fx.pool, &goal_id).await.unwrap());
-        assert!(!report_settled(&fx.pool, &goal_id).await.unwrap());
+        assert!(report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
+        assert!(!report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
         let mut mine = Vec::new();
         while let Ok(notice) = notices.try_recv() {
             if notice.goal_id == goal_id {
@@ -943,9 +955,9 @@ mod tests {
     async fn a_desktop_goal_raises_no_push_notice() {
         let fx = fixture().await;
         let goal_id = fx.goal(fx.request(ChannelProvider::Desktop, None)).await;
-        let mut notices = subscribe();
+        let mut notices = fx.rt.reports().subscribe();
         settle(&fx.pool, &goal_id, RunState::Degraded, Some("failed")).await;
-        report_settled(&fx.pool, &goal_id).await.unwrap();
+        report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap();
         while let Ok(notice) = notices.try_recv() {
             assert_ne!(notice.goal_id, goal_id);
         }
@@ -960,8 +972,8 @@ mod tests {
             let fx = fixture().await;
             let (goal_id, session) = slack_goal(&fx).await;
             settle(&fx.pool, &goal_id, state, Some("detail")).await;
-            assert!(report_settled(&fx.pool, &goal_id).await.unwrap());
-            assert!(!report_settled(&fx.pool, &goal_id).await.unwrap(), "replay after a restart");
+            assert!(report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
+            assert!(!report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap(), "replay after a restart");
             let texts = outbox_texts(&fx.pool, &session).await;
             assert_eq!(texts.len(), 1, "{texts:?}");
             assert!(texts[0].starts_with(headline), "{}", texts[0]);
@@ -974,13 +986,13 @@ mod tests {
         let fx = fixture().await;
         let (goal_id, session) = slack_goal(&fx).await;
         settle(&fx.pool, &goal_id, RunState::AwaitingOwner, Some("which project?")).await;
-        assert!(report_settled(&fx.pool, &goal_id).await.unwrap());
+        assert!(report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
         sqlx::query("UPDATE supervisor_goals SET revision = 3 WHERE goal_id = ?")
             .bind(&goal_id)
             .execute(&fx.pool)
             .await
             .unwrap();
-        assert!(report_settled(&fx.pool, &goal_id).await.unwrap());
+        assert!(report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
         assert_eq!(outbox_texts(&fx.pool, &session).await.len(), 2);
     }
 
@@ -988,7 +1000,7 @@ mod tests {
     async fn uncertain_report(fx: &Fixture) -> (String, i64) {
         let (goal_id, session) = slack_goal(fx).await;
         settle(&fx.pool, &goal_id, RunState::Completed, Some("wired")).await;
-        report_settled(&fx.pool, &goal_id).await.unwrap();
+        report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap();
         let outbox: i64 = sqlx::query_scalar("SELECT id FROM chat_outbox WHERE session_key = ?")
             .bind(&session)
             .fetch_one(&fx.pool)
@@ -1059,14 +1071,14 @@ mod tests {
         let fx = fixture().await;
         let goal_id = fx.goal(fx.request(ChannelProvider::Desktop, None)).await;
         settle(&fx.pool, &goal_id, RunState::AwaitingOwner, Some("which project?")).await;
-        assert!(report_settled(&fx.pool, &goal_id).await.unwrap());
+        assert!(report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
         let text = transcript_text(&fx.pool, &report_key(&goal_id, 1, RunState::AwaitingOwner)).await;
         assert!(text.starts_with("needs owner: Finish the fetch cache\n"), "{text}");
         for part in FIVE_PARTS {
             assert!(text.contains(part), "{part} missing from {text}");
         }
         // The same settle called again, as after a restart, writes no second row.
-        assert!(!report_settled(&fx.pool, &goal_id).await.unwrap());
+        assert!(!report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
         assert_eq!(transcripts(&fx.pool).await, 1);
     }
 
@@ -1074,10 +1086,10 @@ mod tests {
     async fn a_phone_needs_owner_settle_posts_one_report_and_one_push_notice_and_a_replay_adds_none() {
         let fx = fixture().await;
         let goal_id = fx.goal(fx.request(ChannelProvider::Phone, None)).await;
-        let mut notices = subscribe();
+        let mut notices = fx.rt.reports().subscribe();
         settle(&fx.pool, &goal_id, RunState::AwaitingOwner, Some("which project?")).await;
-        assert!(report_settled(&fx.pool, &goal_id).await.unwrap());
-        assert!(!report_settled(&fx.pool, &goal_id).await.unwrap());
+        assert!(report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
+        assert!(!report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
         let text = transcript_text(&fx.pool, &report_key(&goal_id, 1, RunState::AwaitingOwner)).await;
         for part in FIVE_PARTS {
             assert!(text.contains(part), "{part} missing from {text}");

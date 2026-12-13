@@ -799,6 +799,11 @@ pub trait Runtime: Send + Sync {
         let _ = obligation;
         self.owner_notice(problem, message).await
     }
+    /// The supervisor runtime of the hub generation the remediation's goal writes go through. A
+    /// runtime outside one (a replay, a test) writes through one nothing listens to.
+    fn supervisor(&self) -> Arc<crate::supervisor::SupervisorRuntime> {
+        crate::supervisor::SupervisorRuntime::new()
+    }
 }
 
 pub struct Remediator {
@@ -1703,7 +1708,7 @@ impl Remediator {
             .await?;
             crate::schedule::close_cron_owner_items(&self.pool, &problem.job_id).await?;
             forget_owner_ask(&self.pool, &problem.job_id).await?;
-            release_publish_hold(&self.pool, &problem).await?;
+            release_publish_hold(&self.pool, &self.runtime.supervisor(), &problem).await?;
             // An environment fault reports one recovery for all of its jobs; when the rerun's
             // own clean finish already reported it, this job's fix is only recorded (the
             // problem's owner item was the fault's, so `outcome` keeps it for the digest).
@@ -1894,6 +1899,8 @@ pub struct HubRuntime {
     /// Posts each admitted notice. Off only for an offline replay of the decisions, which
     /// stops after the gate admitted (and recorded) the notice.
     pub transport: bool,
+    /// The hub generation a remediation goal is admitted in; [`serve`] sets its own.
+    pub supervisor: Arc<crate::supervisor::SupervisorRuntime>,
 }
 
 impl HubRuntime {
@@ -1909,6 +1916,7 @@ impl HubRuntime {
             quota_url: quota_url_setting(),
             log_paths: vec![home.join(".ferryx/hub/hub.log")],
             transport: true,
+            supervisor: crate::supervisor::SupervisorRuntime::new(),
         }
     }
 }
@@ -1936,6 +1944,10 @@ pub async fn read_log_tail(path: &Path, max_bytes: u64) -> std::io::Result<Strin
 
 #[async_trait]
 impl Runtime for HubRuntime {
+    fn supervisor(&self) -> Arc<crate::supervisor::SupervisorRuntime> {
+        Arc::clone(&self.supervisor)
+    }
+
     async fn open_lane(&self, request: LaneRequest) -> Result<()> {
         tokio::fs::create_dir_all(&self.briefs).await?;
         let brief = self.briefs.join(format!("{}.md", request.key));
@@ -1987,7 +1999,7 @@ impl Runtime for HubRuntime {
             self.open_lane(request).await?;
             return Ok(Opened::Lane);
         }
-        open_goal(&self.pool, &request).await
+        open_goal(&self.pool, &self.supervisor, &request).await
     }
 
     async fn update_lane(&self, request: LaneRequest) -> Result<()> {
@@ -2335,7 +2347,11 @@ pub fn verifier_argv(job: &str, goal_id: &str) -> Vec<String> {
 /// ([`crate::supervisor::system_work::cron_project`]); none is [`CRON_NO_PROJECT`] and admits
 /// nothing. A directory that is not a git checkout ([`CRON_CWD_NOT_GIT`]) or a job too slow to
 /// verify ([`CRON_VERIFY_TOO_SLOW`]) is admitted on hold for the owner.
-pub async fn open_goal(pool: &SqlitePool, request: &LaneRequest) -> Result<Opened> {
+pub async fn open_goal(
+    pool: &SqlitePool,
+    rt: &crate::supervisor::SupervisorRuntime,
+    request: &LaneRequest,
+) -> Result<Opened> {
     use crate::supervisor::admission::{OperationClass, SubmitOutcome, SubmitWork};
     use crate::supervisor::system_work;
     let cwd = request.cwd.to_string_lossy().into_owned();
@@ -2397,6 +2413,7 @@ pub async fn open_goal(pool: &SqlitePool, request: &LaneRequest) -> Result<Opene
     );
     let outcome = system_work::submit_cron(
         pool,
+        rt,
         request.problem,
         &body,
         &work,
@@ -2456,7 +2473,11 @@ pub async fn publish_hold(pool: &SqlitePool, lane_key: &str) -> Result<Option<St
 
 /// After the owner's approved rerun of a publishing job verified, releases its goal's
 /// [`CRON_PUBLISH_APPROVAL`] hold, so the goal goes back to verification and completes.
-async fn release_publish_hold(pool: &SqlitePool, problem: &Problem) -> Result<()> {
+async fn release_publish_hold(
+    pool: &SqlitePool,
+    rt: &crate::supervisor::SupervisorRuntime,
+    problem: &Problem,
+) -> Result<()> {
     let Some(lane) = problem.lane_key.as_deref() else {
         return Ok(());
     };
@@ -2469,7 +2490,7 @@ async fn release_publish_hold(pool: &SqlitePool, problem: &Problem) -> Result<()
     let Some(goal) = crate::supervisor::goal_of(pool, &goal_id).await.map_err(supervisor_error)? else {
         return Ok(());
     };
-    crate::supervisor::request::approve_goal(pool, &goal, "ferryx hub cron approve-rerun")
+    crate::supervisor::request::approve_goal(pool, rt, &goal, "ferryx hub cron approve-rerun")
         .await
         .map_err(|failure| HubError::message(format!("{}: {}", failure.code, failure.message)))
 }
@@ -2532,7 +2553,13 @@ pub async fn follow_goals(pool: &SqlitePool) -> Result<usize> {
 /// Cancels a supervisor goal whose cron job succeeded on its own, through the goal-control
 /// cancel path, with detail [`CRON_RECOVERED`]. Nothing is posted: a cancelled goal is not
 /// reported.
-async fn cancel_recovered(pool: &SqlitePool, lane_key: &str, job: &str, started_by: &str) -> Result<()> {
+async fn cancel_recovered(
+    pool: &SqlitePool,
+    rt: &crate::supervisor::SupervisorRuntime,
+    lane_key: &str,
+    job: &str,
+    started_by: &str,
+) -> Result<()> {
     let Some((goal_id, revision, state, _)) = goal_of_lane(pool, lane_key).await? else {
         return Ok(());
     };
@@ -2543,7 +2570,7 @@ async fn cancel_recovered(pool: &SqlitePool, lane_key: &str, job: &str, started_
         return Ok(());
     };
     let detail = format!("{CRON_RECOVERED}: job {job} succeeded on its own (run started by {started_by})");
-    match crate::supervisor::request::cancel_goal(pool, &goal, revision, &detail, crate::sessions::live::control()).await {
+    match crate::supervisor::request::cancel_goal(pool, rt, &goal, revision, &detail, crate::sessions::live::control()).await {
         Ok(stop) => {
             tracing::info!(goal = %goal_id, job, %stop, "cron goal cancelled: the job recovered on its own");
             Ok(())
@@ -2581,7 +2608,12 @@ async fn clean_run_starter(pool: &SqlitePool, job: &str, run_id: Option<&str>) -
 /// verification grades, or a remediation rerun (the owner-approved rerun of a publishing fix,
 /// which completes its goal), or that goal's own verifier run already succeeded (the worker's
 /// fix was verified, so its completion decides). `run_id` is the clean run, when known.
-pub async fn reconcile_fixed(pool: &SqlitePool, job: &str, run_id: Option<&str>) -> Result<()> {
+pub async fn reconcile_fixed(
+    pool: &SqlitePool,
+    rt: &crate::supervisor::SupervisorRuntime,
+    job: &str,
+    run_id: Option<&str>,
+) -> Result<()> {
     let owned: Vec<(String, String)> = sqlx::query_as(
         "SELECT DISTINCT p.lane_key, g.goal_id FROM cron_problems p
            JOIN supervisor_goals g ON g.lane_key = p.lane_key
@@ -2606,7 +2638,7 @@ pub async fn reconcile_fixed(pool: &SqlitePool, job: &str, run_id: Option<&str>)
             .fetch_one(pool)
             .await?;
             if !verified {
-                cancel_recovered(pool, &lane, job, starter.as_deref().unwrap_or("an unrecorded caller")).await?;
+                cancel_recovered(pool, rt, &lane, job, starter.as_deref().unwrap_or("an unrecorded caller")).await?;
             }
         }
     }
@@ -2694,7 +2726,12 @@ pub async fn dispatch_once(pool: &SqlitePool, remediator: &Remediator) -> Result
 
 /// Installs the hub remediator and runs the dispatcher every 5 seconds. Needs-you notices go to
 /// `owner_session` (the owner DM), verified fixes to `home_session` (the home channel).
-pub async fn serve(pool: SqlitePool, owner_session: Option<String>, home_session: Option<String>) {
+pub async fn serve(
+    pool: SqlitePool,
+    supervisor: Arc<crate::supervisor::SupervisorRuntime>,
+    owner_session: Option<String>,
+    home_session: Option<String>,
+) {
     match redact_stored_owner_tokens(&pool).await {
         Ok(0) => {}
         Ok(rows) => tracing::info!(rows, "redacted leaked cron owner tokens from stored chat"),
@@ -2724,6 +2761,7 @@ pub async fn serve(pool: SqlitePool, owner_session: Option<String>, home_session
         judge: Judge::from_config(crate::judge::typesafe_from_env()),
         runtime: Arc::new(HubRuntime {
             home_session,
+            supervisor,
             ..HubRuntime::new(pool.clone(), owner_session)
         }),
     });

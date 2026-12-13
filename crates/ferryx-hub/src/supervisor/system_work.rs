@@ -61,8 +61,8 @@ pub fn system_scope() -> ConversationScope {
 pub struct SystemWorkTools(AppWorkTools);
 
 impl SystemWorkTools {
-    pub fn new(pool: SqlitePool) -> Self {
-        Self(AppWorkTools::on(pool, SYSTEM_TURNS))
+    pub fn new(pool: SqlitePool, runtime: Arc<SupervisorRuntime>) -> Self {
+        Self(AppWorkTools::on(pool, runtime, SYSTEM_TURNS))
     }
 
     /// Serves the session tools (list, read, answer, send, stop) too.
@@ -83,12 +83,13 @@ impl WorkToolHandler for SystemWorkTools {
 /// text the work came from.
 pub async fn submit(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     request_id: &str,
     body: &str,
     work: &SubmitWork,
 ) -> Result<SubmitOutcome, AdmissionError> {
     let owner = admission::installation_owner(pool).await?;
-    admission::submit_work(pool, &SYSTEM_TURNS.actor(&owner, request_id, body), work).await
+    admission::submit_work(pool, rt, &SYSTEM_TURNS.actor(&owner, request_id, body), work).await
 }
 
 /// Source id prefix (after `system:`) of a cron goal: `system:cron-problem-<problem id>`.
@@ -102,6 +103,7 @@ pub const CRON_SOURCE_PREFIX: &str = "cron-problem-";
 #[allow(clippy::too_many_arguments)]
 pub async fn submit_cron(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     problem: i64,
     body: &str,
     work: &SubmitWork,
@@ -115,7 +117,7 @@ pub async fn submit_cron(
     actor.choices.project_id = Some(place.0.to_owned());
     actor.choices.host_id = Some(place.1.to_owned());
     actor.choices.cwd = Some(cwd.to_owned());
-    admission::submit_hub_work(pool, &actor, work, goal_id, hold).await
+    admission::submit_hub_work(pool, rt, &actor, work, goal_id, hold).await
 }
 
 /// True for a goal the hub admitted to fix a cron problem ([`submit_cron`]). Its worker edits
@@ -192,7 +194,9 @@ impl SystemTurns {
     /// itself refuses every batch after its first admission; the rest wait for the next tick.
     pub async fn tick(&self, now: chrono::DateTime<chrono::Utc>) -> crate::Result<usize> {
         let mut admitted = false;
-        crate::lanes::dispatch::dispatch_tick(&self.pool, now, |key, text| {
+        // Lane events go to the wake service of the generation whose work tools the engine runs.
+        let runtime = self.supervisor.runtime();
+        crate::lanes::dispatch::dispatch_tick(&self.pool, &runtime, now, |key, text| {
             let admit = !admitted && self.admit(key, text);
             admitted |= admit;
             std::future::ready(admit)
@@ -212,7 +216,7 @@ impl SystemTurns {
         tokio::spawn(async move {
             let _busy = busy;
             let request_id = uuid::Uuid::new_v4().to_string();
-            let turn = AppTurnGuard::begin_on(SYSTEM_TURNS, &request_id, &text);
+            let turn = AppTurnGuard::begin_on(&supervisor.turns(), SYSTEM_TURNS, &request_id, &text);
             let reply = crate::usage::with_cause(
                 crate::usage::CallCause::new(SYSTEM_TURN_SOURCE),
                 supervisor.converse_in_turn(&system_scope(), Some(turn.token()), &text),
@@ -421,7 +425,11 @@ pub(crate) mod tests {
     pub(crate) fn engine(tag: &str, pool: &SqlitePool) -> (Harness, MhcSupervisor) {
         let harness = Harness::new(tag, all_capabilities());
         let supervisor = harness.supervisor();
-        supervisor.set_work_handler(Arc::new(SystemWorkTools::new(pool.clone())));
+        let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+        supervisor.set_work_handler(
+            Arc::new(SystemWorkTools::new(pool.clone(), Arc::clone(&runtime))),
+            Arc::clone(&runtime),
+        );
         (harness, supervisor)
     }
 
@@ -591,7 +599,7 @@ pub(crate) mod tests {
             operations: vec![OperationClass::Edit, OperationClass::Push],
             turn_limit: None,
         };
-        let outcome = submit(&pool, "cron-nightly-1", "cron_problem: nightly failed", &work)
+        let outcome = submit(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), "cron-nightly-1", "cron_problem: nightly failed", &work)
             .await
             .unwrap();
         let SubmitOutcome::AwaitingOwner(held) = outcome else {
@@ -675,7 +683,7 @@ pub(crate) mod tests {
         let pool = owner_pool().await;
         let other_handler = Arc::new(OtherScope::default());
         let mut tools = WorkToolRouter::default();
-        tools.register(WorkScopeKind::System, Arc::new(SystemWorkTools::new(pool.clone())));
+        tools.register(WorkScopeKind::System, Arc::new(SystemWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread())));
         tools.register(WorkScopeKind::Slack, other_handler.clone());
         let submit = WorkToolCall::Submit {
             title: "ship it".into(),
@@ -693,7 +701,7 @@ pub(crate) mod tests {
             call: submit.clone(),
         };
         // No system turn in flight, and an app turn's token is not a system turn's.
-        let app_turn = AppTurnGuard::begin("app-1", "ship it");
+        let app_turn = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "app-1", "ship it");
         for turn in [None, Some(app_turn.token())] {
             let refused = tools.handle(request(system_scope(), turn)).await.unwrap_err();
             assert_eq!(refused.code, "SUPERVISOR_WORK_SCOPE");

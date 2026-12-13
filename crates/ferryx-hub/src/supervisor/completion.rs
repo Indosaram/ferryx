@@ -88,8 +88,8 @@ use super::dispatcher::{LANE_PAUSED, OWNER_APPROVAL_REQUIRED, TURN_LIMIT};
 use super::wakes::{StateHandler, WakeAck, WakeHandler, WakeTurn, STALE_SETTLE};
 use super::{
     check_revision, execution_binding_of, insert_dispatch, require_binding, require_goal,
-    transition_goal, transition_goal_in, wakes, ExecutionBinding, RunState, SupervisorError,
-    SupervisorGoal, WakeCause,
+    transition_goal, transition_goal_in, ExecutionBinding, RunState, SupervisorError,
+    SupervisorGoal, SupervisorRuntime, WakeCause,
 };
 use crate::agent_control::{AgentControl, AgentOp};
 use crate::goals::contract::{self, Contract};
@@ -262,6 +262,8 @@ enum Judged {
 
 pub struct CompletionDriver {
     pool: SqlitePool,
+    /// The hub generation it grades in: its corrections wake that generation's dispatcher.
+    runtime: Arc<SupervisorRuntime>,
     judge: Arc<Judge>,
     control: Arc<dyn AgentControl>,
     /// The host id agent control reaches without a host argument.
@@ -271,12 +273,14 @@ pub struct CompletionDriver {
 impl CompletionDriver {
     pub fn new(
         pool: SqlitePool,
+        runtime: Arc<SupervisorRuntime>,
         judge: Arc<Judge>,
         control: Arc<dyn AgentControl>,
         local_host_id: impl Into<String>,
     ) -> Self {
         Self {
             pool,
+            runtime,
             judge,
             control,
             local_host_id: local_host_id.into(),
@@ -655,6 +659,7 @@ impl CompletionDriver {
             );
             return match transition_goal(
                 &self.pool,
+                &self.runtime,
                 &goal.goal_id,
                 goal.revision,
                 RunState::Verifying,
@@ -664,7 +669,7 @@ impl CompletionDriver {
             .await
             {
                 Ok(_) => {
-                    super::dispatcher::poke();
+                    self.runtime.poke_dispatcher();
                     Ok(Verification::Resumed { request_id })
                 }
                 Err(error) => conflict_or(error),
@@ -708,6 +713,7 @@ impl CompletionDriver {
     ) -> Result<Verification, SupervisorError> {
         match transition_goal(
             &self.pool,
+            &self.runtime,
             &goal.goal_id,
             goal.revision,
             RunState::Verifying,
@@ -925,7 +931,7 @@ impl CompletionDriver {
         unmet: Vec<String>,
         code: &str,
     ) -> Result<Verification, SupervisorError> {
-        correct_goal(&self.pool, Some(&self.judge), goal, instruction, unmet, code).await
+        correct_goal(&self.pool, &self.runtime, Some(&self.judge), goal, instruction, unmet, code).await
     }
 
     /// The goal converged: a cron publish or an `owner_confirms` requirement holds it for the
@@ -1009,6 +1015,7 @@ impl CompletionDriver {
         });
         let claimed = super::settlement::record_claim(
             &self.pool,
+            &self.runtime,
             goal,
             &claim,
             &evidence,
@@ -1115,6 +1122,7 @@ async fn lessons_hurt(
 /// at this revision writes nothing. The instruction carries the persisted grant.
 pub(super) async fn correct_goal(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     judge: Option<&Arc<Judge>>,
     goal: &SupervisorGoal,
     instruction: &str,
@@ -1194,6 +1202,7 @@ pub(super) async fn correct_goal(
             format!("{request_id} was already queued; it goes out instead of a correction");
         transition_goal_in(
             &mut tx,
+            rt,
             &goal.goal_id,
             goal.revision,
             RunState::Verifying,
@@ -1202,9 +1211,9 @@ pub(super) async fn correct_goal(
         )
         .await?;
         tx.commit().await?;
-        super::changes::announce(&goal.goal_id);
-        wakes::poke();
-        super::dispatcher::poke();
+        rt.changes().announce(&goal.goal_id);
+        rt.poke_wakes();
+        rt.poke_dispatcher();
         return Ok(Verification::Resumed { request_id });
     }
     let terms: Option<(String, i64, i64)> =
@@ -1237,6 +1246,7 @@ pub(super) async fn correct_goal(
     if let Some(detail) = hold {
         transition_goal_in(
             &mut tx,
+            rt,
             &goal.goal_id,
             goal.revision,
             RunState::Verifying,
@@ -1245,9 +1255,9 @@ pub(super) async fn correct_goal(
         )
         .await?;
         tx.commit().await?;
-        super::after_settle(pool, &goal.goal_id, RunState::AwaitingOwner).await;
-        super::changes::announce(&goal.goal_id);
-        wakes::poke();
+        super::after_settle(pool, rt, &goal.goal_id, RunState::AwaitingOwner).await;
+        rt.changes().announce(&goal.goal_id);
+        rt.poke_wakes();
         // The turn budget ran out with requirements unproven: the goal ends unconverged.
         if detail.starts_with(TURN_LIMIT) {
             let summary =
@@ -1301,6 +1311,7 @@ pub(super) async fn correct_goal(
     );
     transition_goal_in(
         &mut tx,
+        rt,
         &goal.goal_id,
         goal.revision,
         RunState::Verifying,
@@ -1309,9 +1320,9 @@ pub(super) async fn correct_goal(
     )
     .await?;
     tx.commit().await?;
-    super::changes::announce(&goal.goal_id);
-    wakes::poke();
-    super::dispatcher::poke();
+    rt.changes().announce(&goal.goal_id);
+    rt.poke_wakes();
+    rt.poke_dispatcher();
     Ok(Verification::Corrective {
         request_id: dispatch.request_id,
         unmet,
@@ -1473,7 +1484,7 @@ pub struct CompletionHandler {
 impl CompletionHandler {
     pub fn new(pool: SqlitePool, driver: CompletionDriver) -> Self {
         Self {
-            state: StateHandler::new(pool),
+            state: StateHandler::new(pool, Arc::clone(&driver.runtime)),
             driver,
         }
     }

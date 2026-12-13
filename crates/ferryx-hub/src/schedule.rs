@@ -2442,7 +2442,11 @@ pub(crate) async fn resolve_after_success(
     settle_failures_before(pool, job_id, at).await?;
     close_cron_owner_items(pool, job_id).await?;
     clear_pause_after_success(pool, job_id, at).await?;
-    crate::cron_remediate::reconcile_fixed(pool, job_id, run_id).await?;
+    // A run is recorded with no hub generation at hand (the native socket, the CLI), so a
+    // recovered goal is cancelled through a runtime nothing listens to: the dispatcher's claim
+    // re-check and the scheduler's rescan read the cancel from the store.
+    let detached = crate::supervisor::SupervisorRuntime::new();
+    crate::cron_remediate::reconcile_fixed(pool, &detached, job_id, run_id).await?;
     // A clean run after an environment fault whose path is back closes the fault's one item and
     // reports its one recovery result.
     crate::cron_remediate::settle_environment_faults(pool, job_id).await?;

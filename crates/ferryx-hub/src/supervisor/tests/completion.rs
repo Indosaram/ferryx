@@ -40,7 +40,6 @@ use crate::supervisor::completion::{
     REPORT_INCOMPLETE, RETRY_NOT_DUE, REVISION_CONFLICT, SETTLE_PENDING, SETTLE_REFUSED,
     SUPERVISOR_DEGRADED, VERIFIED, VERIFIER_FAILED, VERIFIER_NOT_RUNNABLE, WORKER_BLOCKED,
 };
-use crate::supervisor::delivery::check_before_typing;
 use crate::supervisor::dispatcher::{DispatchResult, Dispatcher, LANE_PAUSED, TURN_LIMIT};
 use crate::supervisor::receipts::{record_pty_settle, PtySettle};
 use crate::supervisor::wakes::WakeScheduler;
@@ -172,7 +171,7 @@ pub(super) async fn admit(
         operations: OperationClass::BASELINE.to_vec(),
         turn_limit,
     };
-    match submit_work(pool, &actor(message_id), &work).await.unwrap() {
+    match submit_work(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor(message_id), &work).await.unwrap() {
         SubmitOutcome::Admitted(admitted) => {
             let goal_id = admitted.receipt.goal_id;
             let lane = goal_of(pool, &goal_id).await.unwrap().unwrap().lane_key;
@@ -333,7 +332,7 @@ pub(super) fn dispatcher(
     pane: &str,
 ) -> Dispatcher {
     Dispatcher::new(
-        pool.clone(),
+        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
         control,
         Arc::new(FixedLauncher::new(pane)),
         HOST,
@@ -387,7 +386,7 @@ pub(super) async fn close_claims(pool: &SqlitePool) -> Vec<crate::lanes::settle:
     for (key, cwd) in lanes {
         settled.push(
             crate::lanes::settle::settle_claim(
-                pool,
+                pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
                 crate::lanes::settle::SettleTarget { key: &key, cwd: &cwd },
                 after,
             )
@@ -455,7 +454,7 @@ pub(super) async fn worker_reports(pool: &SqlitePool, host: &str, pane: &str, te
 
 /// The hub observer's idle reading of `pane` that ends its live run, with no report filed.
 pub(super) async fn settle_quietly(pool: &SqlitePool, pane: &str, sequence: u64) {
-    let settled = record_pty_settle(pool, HOST, pane, EPOCH, sequence)
+    let settled = record_pty_settle(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), HOST, pane, EPOCH, sequence)
         .await
         .unwrap();
     assert!(matches!(settled, PtySettle::Settled(_)), "{settled:?}");
@@ -472,9 +471,9 @@ pub(super) fn completion_scheduler(
     model: Arc<ScriptedModel>,
     control: Arc<dyn AgentControl>,
 ) -> WakeScheduler {
-    let driver = CompletionDriver::new(pool.clone(), judge(pool, model), control, HOST);
+    let driver = CompletionDriver::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), judge(pool, model), control, HOST);
     WakeScheduler::new(
-        pool.clone(),
+        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
         Arc::new(CompletionHandler::new(pool.clone(), driver)),
     )
 }
@@ -644,7 +643,7 @@ async fn a_verifier_missing_from_the_admitted_revision_waits_for_the_owner() {
     settle(&pool, PANE, 1_000).await;
     let running = goal_of(&pool, &goal).await.unwrap().unwrap();
     transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal,
         running.revision,
         RunState::Running,
@@ -654,7 +653,7 @@ async fn a_verifier_missing_from_the_admitted_revision_waits_for_the_owner() {
     .await
     .unwrap();
     let model = ScriptedModel::new(&[ASSESS_COMPLETE, CONVERGED]);
-    let driver = CompletionDriver::new(pool.clone(), judge(&pool, model.clone()), control, HOST);
+    let driver = CompletionDriver::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), judge(&pool, model.clone()), control, HOST);
     let held = driver.verify(&goal).await.unwrap();
     assert!(
         matches!(&held, Verification::Held { state: RunState::AwaitingOwner, detail } if detail.starts_with(VERIFIER_UNPINNED)),
@@ -1138,7 +1137,7 @@ async fn a_run_that_outlived_a_pause_is_still_graded() {
     let _repo = use_clean_repo(&pool, &lane, "READY").await;
     let running = goal_of(&pool, &goal).await.unwrap().unwrap();
     let paused = transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal,
         running.revision,
         RunState::Running,
@@ -1148,7 +1147,7 @@ async fn a_run_that_outlived_a_pause_is_still_graded() {
     .await
     .unwrap();
     transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal,
         paused.revision,
         RunState::Paused,
@@ -1166,7 +1165,7 @@ async fn a_run_that_outlived_a_pause_is_still_graded() {
         "the hold bumped the revision"
     );
     transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal,
         resumed.revision,
         RunState::Running,
@@ -1175,7 +1174,7 @@ async fn a_run_that_outlived_a_pause_is_still_graded() {
     )
     .await
     .unwrap();
-    let driver = CompletionDriver::new(pool.clone(), judge(&pool, model.clone()), control, HOST);
+    let driver = CompletionDriver::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), judge(&pool, model.clone()), control, HOST);
     let graded = driver.verify(&goal).await.unwrap();
     assert!(matches!(graded, Verification::Claimed { .. }), "{graded:?}");
     close_claims(&pool).await;
@@ -1200,7 +1199,7 @@ async fn an_approved_verify_time_hold_grades_the_settled_run() {
     settle(&pool, PANE, 1_000).await;
     let running = goal_of(&pool, &goal).await.unwrap().unwrap();
     let verifying = transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal,
         running.revision,
         RunState::Running,
@@ -1210,7 +1209,7 @@ async fn an_approved_verify_time_hold_grades_the_settled_run() {
     .await
     .unwrap();
     let held = transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal,
         verifying.revision,
         RunState::Verifying,
@@ -1237,7 +1236,7 @@ async fn an_approved_verify_time_hold_grades_the_settled_run() {
 
     let model = ScriptedModel::new(&[ASSESS_COMPLETE, CONVERGED]);
     let driver = CompletionDriver::new(
-        pool.clone(),
+        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
         judge(&pool, model.clone()),
         control.clone(),
         HOST,
@@ -1268,7 +1267,7 @@ async fn a_lane_pause_during_grading_writes_nothing() {
     settle(&pool, PANE, 1_000).await;
     let running = goal_of(&pool, &goal).await.unwrap().unwrap();
     transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal,
         running.revision,
         RunState::Running,
@@ -1285,7 +1284,7 @@ async fn a_lane_pause_during_grading_writes_nothing() {
         Some((entered_tx, gate.clone())),
     ));
     let driver = Arc::new(CompletionDriver::new(
-        pool.clone(),
+        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
         judge(&pool, model),
         control,
         HOST,
@@ -1299,7 +1298,7 @@ async fn a_lane_pause_during_grading_writes_nothing() {
         .await
         .expect("the judge was asked")
         .unwrap();
-    assert!(crate::lanes::pause::pause(&pool, &lane, "owner")
+    assert!(crate::lanes::pause::pause(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &lane, "owner")
         .await
         .unwrap());
     gate.notify_one();
@@ -1329,7 +1328,7 @@ async fn a_lane_pause_during_a_correction_decision_writes_nothing() {
     settle(&pool, PANE, 1_000).await;
     let running = goal_of(&pool, &goal).await.unwrap().unwrap();
     transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal,
         running.revision,
         RunState::Running,
@@ -1346,7 +1345,7 @@ async fn a_lane_pause_during_a_correction_decision_writes_nothing() {
         Some((entered_tx, gate.clone())),
     ));
     let driver = Arc::new(CompletionDriver::new(
-        pool.clone(),
+        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
         judge(&pool, model),
         control.clone(),
         HOST,
@@ -1360,7 +1359,7 @@ async fn a_lane_pause_during_a_correction_decision_writes_nothing() {
         .await
         .expect("the judge was asked")
         .unwrap();
-    assert!(crate::lanes::pause::pause(&pool, &lane, "owner")
+    assert!(crate::lanes::pause::pause(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &lane, "owner")
         .await
         .unwrap());
     gate.notify_one();
@@ -1392,7 +1391,7 @@ async fn a_run_of_an_old_generation_never_completes_the_goal() {
     settle(&pool, PANE, 1_000).await;
     let running = goal_of(&pool, &goal).await.unwrap().unwrap();
     transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal,
         running.revision,
         RunState::Running,
@@ -1409,7 +1408,7 @@ async fn a_run_of_an_old_generation_never_completes_the_goal() {
         Some((entered_tx, gate.clone())),
     ));
     let driver = Arc::new(CompletionDriver::new(
-        pool.clone(),
+        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
         judge(&pool, model),
         control,
         HOST,
@@ -1461,7 +1460,7 @@ async fn a_requirement_without_a_runnable_check_waits_for_the_owner() {
     settle(&pool, PANE, 1_000).await;
     let running = goal_of(&pool, &goal).await.unwrap().unwrap();
     transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal,
         running.revision,
         RunState::Running,
@@ -1471,7 +1470,7 @@ async fn a_requirement_without_a_runnable_check_waits_for_the_owner() {
     .await
     .unwrap();
     let model = ScriptedModel::new(&[ASSESS_COMPLETE, CONVERGED]);
-    let driver = CompletionDriver::new(pool.clone(), judge(&pool, model.clone()), control, HOST);
+    let driver = CompletionDriver::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), judge(&pool, model.clone()), control, HOST);
     let held = driver.verify(&goal).await.unwrap();
     assert!(
         matches!(&held, Verification::Held { state: RunState::AwaitingOwner, detail } if detail.starts_with(VERIFIER_NOT_RUNNABLE)),
@@ -1496,7 +1495,7 @@ async fn a_remote_run_is_never_checked_against_the_local_checkout() {
     settle(&pool, PANE, 1_000).await;
     let running = goal_of(&pool, &goal).await.unwrap().unwrap();
     transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal,
         running.revision,
         RunState::Running,
@@ -1508,7 +1507,7 @@ async fn a_remote_run_is_never_checked_against_the_local_checkout() {
     // This driver is on another machine than the binding's host.
     let model = ScriptedModel::new(&[ASSESS_COMPLETE, CONVERGED]);
     let driver = CompletionDriver::new(
-        pool.clone(),
+        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
         judge(&pool, model.clone()),
         control,
         "hub-other",
@@ -1589,7 +1588,7 @@ async fn a_paired_host_run_is_checked_on_its_host_and_graded() {
     .unwrap();
     settle(&pool, PANE, 1_000).await;
     let running = goal_of(&pool, &goal).await.unwrap().unwrap();
-    transition_goal(&pool, &goal, running.revision, RunState::Running, RunState::Verifying, None)
+    transition_goal(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal, running.revision, RunState::Running, RunState::Verifying, None)
         .await
         .unwrap();
     let host = Arc::new(FakeHost::default());
@@ -1605,7 +1604,7 @@ async fn a_paired_host_run_is_checked_on_its_host_and_graded() {
     host.answer("sh verify.sh", 0, "READY");
     let model = ScriptedModel::new(&[ASSESS_COMPLETE, CONVERGED]);
     // This driver is on another machine than the binding's host.
-    let driver = CompletionDriver::new(pool.clone(), judge(&pool, model.clone()), control, "hub-other");
+    let driver = CompletionDriver::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), judge(&pool, model.clone()), control, "hub-other");
     let graded = scoped(host.clone(), driver.verify(&goal)).await.unwrap();
     assert!(matches!(graded, Verification::Claimed { .. }), "{graded:?}");
     assert_eq!(model.prompts().len(), 2, "graded on the host's checks");
@@ -1641,7 +1640,7 @@ async fn an_early_settle_on_a_busy_pane_is_not_graded() {
     settle(&pool, PANE, 1_000).await;
     let running = goal_of(&pool, &goal).await.unwrap().unwrap();
     transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal,
         running.revision,
         RunState::Running,
@@ -1652,7 +1651,7 @@ async fn an_early_settle_on_a_busy_pane_is_not_graded() {
     .unwrap();
     *control.result.lock().unwrap() = json!({"session": {"state": "working"}});
     let model = ScriptedModel::new(&[]);
-    let driver = CompletionDriver::new(pool.clone(), judge(&pool, model.clone()), control, HOST);
+    let driver = CompletionDriver::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), judge(&pool, model.clone()), control, HOST);
     assert_eq!(
         driver.verify(&goal).await.unwrap(),
         Verification::Skipped {
@@ -1733,12 +1732,12 @@ async fn a_blocked_worker_waits_for_the_owner_and_is_reported_once() {
     // A retried wake, a second verification pass and the settle hook again: nothing new.
     let later = epoch() + chrono::Duration::minutes(5);
     scheduler.tick(later).await.unwrap();
-    let driver = CompletionDriver::new(pool.clone(), judge(&pool, model.clone()), control, HOST);
+    let driver = CompletionDriver::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), judge(&pool, model.clone()), control, HOST);
     assert!(matches!(
         driver.verify(&goal).await.unwrap(),
         Verification::Skipped { .. }
     ));
-    crate::supervisor::after_settle(&pool, &goal, RunState::AwaitingOwner).await;
+    crate::supervisor::after_settle(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal, RunState::AwaitingOwner).await;
     assert_eq!(reports_of(&pool, &goal).await, reports, "asked once per revision");
     let transcript_rows: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM supervisor_app_transcript WHERE request_id LIKE 'goal-report:%'",
@@ -1946,7 +1945,7 @@ async fn a_judge_failure_backs_off_instead_of_retrying_every_tick() {
     settle(&pool, PANE, 1_000).await;
     let running = goal_of(&pool, &goal).await.unwrap().unwrap();
     transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal,
         running.revision,
         RunState::Running,
@@ -1957,7 +1956,7 @@ async fn a_judge_failure_backs_off_instead_of_retrying_every_tick() {
     .unwrap();
     // No scripted answers: every judge turn fails, twice per assessment (one retry).
     let model = ScriptedModel::new(&[]);
-    let driver = CompletionDriver::new(pool.clone(), judge(&pool, model.clone()), control, HOST);
+    let driver = CompletionDriver::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), judge(&pool, model.clone()), control, HOST);
     assert_eq!(
         driver.verify(&goal).await.unwrap(),
         Verification::Skipped {
@@ -1993,7 +1992,7 @@ async fn verifying_goal() -> (SqlitePool, String, Arc<RecordingControl>, TempRep
     settle(&pool, PANE, 1_000).await;
     let running = goal_of(&pool, &goal).await.unwrap().unwrap();
     transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal,
         running.revision,
         RunState::Running,
@@ -2049,7 +2048,7 @@ async fn grade(
     model: &Arc<ScriptedModel>,
     control: &Arc<RecordingControl>,
 ) -> Verification {
-    CompletionDriver::new(pool.clone(), judge(pool, model.clone()), control.clone(), HOST)
+    CompletionDriver::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), judge(pool, model.clone()), control.clone(), HOST)
         .verify(goal)
         .await
         .unwrap()
@@ -2209,7 +2208,7 @@ async fn an_owner_cancellation_is_not_a_judge_failure() {
         let judge = Judge::bare()
             .with_pool(pool.clone())
             .with_fallback(Arc::new(CancelledModel));
-        CompletionDriver::new(pool.clone(), Arc::new(judge), control.clone(), HOST)
+        CompletionDriver::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), Arc::new(judge), control.clone(), HOST)
     };
     let before = goal_state(&pool, &goal).await;
     assert_eq!(cancelled().verify(&goal).await.unwrap(), skip(JUDGE_CANCELLED));
@@ -2412,7 +2411,7 @@ async fn a_stale_decision_cannot_overwrite_an_owner_correction() {
     settle(&pool, PANE, 1_000).await;
     let running = goal_of(&pool, &goal).await.unwrap().unwrap();
     transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal,
         running.revision,
         RunState::Running,
@@ -2429,7 +2428,7 @@ async fn a_stale_decision_cannot_overwrite_an_owner_correction() {
         Some((entered_tx, gate.clone())),
     ));
     let driver = Arc::new(CompletionDriver::new(
-        pool.clone(),
+        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
         judge(&pool, model.clone()),
         control.clone(),
         HOST,
@@ -2446,8 +2445,8 @@ async fn a_stale_decision_cannot_overwrite_an_owner_correction() {
 
     // The owner corrects while the judge is deciding.
     let verifying = goal_of(&pool, &goal).await.unwrap().unwrap();
-    let corrected = revise_goal(&pool, &goal, verifying.revision).await.unwrap();
-    let instruction = enqueue_dispatch(&pool, &goal, corrected.revision, "Write DONE instead.")
+    let corrected = revise_goal(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal, verifying.revision).await.unwrap();
+    let instruction = enqueue_dispatch(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal, corrected.revision, "Write DONE instead.")
         .await
         .unwrap();
     gate.notify_one();
@@ -2540,6 +2539,11 @@ async fn independent_goals_complete_independently_with_attached_evidence() {
         .is_some());
 }
 
+/// The typing fence of the runtime this test thread's dispatcher runs under.
+fn check_before_typing(request_id: &str) -> std::result::Result<(), &'static str> {
+    crate::supervisor::SupervisorRuntime::of_test_thread().revocations().check_before_typing(request_id)
+}
+
 /// A local target that waits for its pane after the claim was confirmed, then asks the typing
 /// fence inside its input step, as the daemon's delivery does.
 struct PaneWait {
@@ -2611,7 +2615,7 @@ async fn an_owner_pause_stops_a_claimed_send_that_waits_for_its_pane() {
     let claimed = goal_of(&pool, &goal).await.unwrap().unwrap();
     assert_eq!(claimed.run_state, RunState::Dispatching);
     transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal,
         claimed.revision,
         RunState::Dispatching,
@@ -2643,7 +2647,7 @@ async fn a_lane_pause_stops_a_claimed_send_that_waits_for_its_pane() {
     let pool = owner_pool().await;
     let (goal, lane) = admit(&pool, "m-1", None).await;
     let (control, ready, request_id, drain) = claimed_send_waiting_for_its_pane(&pool).await;
-    assert!(crate::lanes::pause::pause(&pool, &lane, "owner")
+    assert!(crate::lanes::pause::pause(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &lane, "owner")
         .await
         .unwrap());
     ready.notify_one();
@@ -2674,7 +2678,7 @@ async fn cancel_is_not_pause() {
     // Pause gates new sends and decisions; the running worker is left alone and resumes.
     let running = goal_of(&pool, &paused).await.unwrap().unwrap();
     let held = transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &paused,
         running.revision,
         RunState::Running,
@@ -2697,7 +2701,7 @@ async fn cancel_is_not_pause() {
         "a pause never stops a worker"
     );
     transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &paused,
         held.revision,
         RunState::Paused,
@@ -2712,7 +2716,7 @@ async fn cancel_is_not_pause() {
     let resumed = goal_of(&pool, &paused).await.unwrap().unwrap();
     settle(&pool, PANE, 1_000).await;
     transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &paused,
         resumed.revision,
         RunState::Running,
@@ -2721,12 +2725,12 @@ async fn cancel_is_not_pause() {
     )
     .await
     .unwrap();
-    crate::lanes::pause::pause(&pool, &paused_lane, "owner")
+    crate::lanes::pause::pause(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &paused_lane, "owner")
         .await
         .unwrap();
     let model = ScriptedModel::new(&[]);
     let driver = CompletionDriver::new(
-        pool.clone(),
+        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
         judge(&pool, model.clone()),
         control.clone(),
         HOST,
@@ -2742,7 +2746,7 @@ async fn cancel_is_not_pause() {
     // Cancel is terminal: it never resumes and is never graded.
     let live = goal_of(&pool, &cancelled).await.unwrap().unwrap();
     let ended = transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &cancelled,
         live.revision,
         RunState::Running,
@@ -2752,7 +2756,7 @@ async fn cancel_is_not_pause() {
     .await
     .unwrap();
     let resume = transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &cancelled,
         ended.revision,
         RunState::Cancelled,
@@ -2904,7 +2908,7 @@ async fn assert_settling_turn_outcome(completed: bool) {
     let dispatch = dispatcher(&pool, control.clone(), PANE);
     // An unrelated held goal's turn must remain open.
     transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &other,
         1,
         RunState::Ready,
@@ -3111,7 +3115,7 @@ async fn a_crash_after_the_claim_completes_resumes_the_recorded_close() {
         .unwrap();
 
     // The settlement's commit, then the crash: nothing after it ran.
-    let closed = crate::supervisor::settlement::complete_claim(&pool, &lane, Utc::now())
+    let closed = crate::supervisor::settlement::complete_claim(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &lane, Utc::now())
         .await
         .unwrap();
     assert_eq!(closed, crate::supervisor::settlement::ClaimClose::Completed);
@@ -3235,7 +3239,7 @@ async fn an_owner_confirms_requirement_waits_for_the_owner() {
         operations: OperationClass::BASELINE.to_vec(),
         turn_limit: None,
     };
-    let goal = match submit_work(&pool, &actor("m-1"), &work).await.unwrap() {
+    let goal = match submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-1"), &work).await.unwrap() {
         SubmitOutcome::Admitted(admitted) => admitted.receipt.goal_id,
         other => panic!("expected an admitted goal, got {other:?}"),
     };

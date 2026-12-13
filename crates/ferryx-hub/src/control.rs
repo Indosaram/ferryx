@@ -1328,7 +1328,7 @@ mod tests {
             operations: OperationClass::BASELINE.to_vec(),
             turn_limit: None,
         };
-        let SubmitOutcome::Admitted(work) = submit_work(&pool, &actor, &work).await.unwrap() else {
+        let SubmitOutcome::Admitted(work) = submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor, &work).await.unwrap() else {
             panic!("expected an admitted goal");
         };
         let set = |state: &'static str, detail: &'static str| {

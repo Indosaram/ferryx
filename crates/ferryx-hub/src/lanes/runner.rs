@@ -28,6 +28,8 @@ pub struct DriveReport {
 
 pub struct LaneRunner {
     pub pool: SqlitePool,
+    /// The hub generation the lane is driven in (a resumed claim wakes its due driver).
+    pub runtime: Arc<crate::supervisor::SupervisorRuntime>,
     pub control: Arc<dyn AgentControl>,
     pub launcher: Arc<dyn TaskLauncher>,
     pub load: HostLoad,
@@ -78,7 +80,11 @@ impl LaneRunner {
             } else {
                 // A claim settles only after its objection window and its live checks; before
                 // that this is a pending claim, not a verdict.
-                Settler { pool: &self.pool, stopper: Some(&AgentControlStopper(self.control.clone())) }
+                Settler {
+                    pool: &self.pool,
+                    runtime: &self.runtime,
+                    stopper: Some(&AgentControlStopper(self.control.clone())),
+                }
                     .settle_claim(SettleTarget { key, cwd: &cwd }, chrono::Utc::now())
                     .await?;
             }
@@ -325,7 +331,7 @@ mod tests {
             .await
             .unwrap();
         settle_claim(
-            pool,
+            pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
             SettleTarget { key, cwd },
             chrono::Utc::now(),
         )
@@ -357,6 +363,7 @@ mod tests {
         });
         let runner = LaneRunner {
             pool: pool.clone(),
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
             control: control.clone(),
             launcher: Arc::new(FixedLauncher::new("pane-g4")),
             load: HostLoad {
@@ -373,7 +380,7 @@ mod tests {
             },
         };
         // A paused lane is not driven: no launch, no read.
-        crate::lanes::pause::pause(&pool, "lane-g4", "session:lead")
+        crate::lanes::pause::pause(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), "lane-g4", "session:lead")
             .await
             .unwrap();
         assert!(runner.drive("lane-g4").await.is_err());
@@ -475,6 +482,7 @@ mod tests {
     fn full_runner(pool: SqlitePool, control: Arc<RecordingControl>, launcher: Arc<RemoteLauncher>) -> LaneRunner {
         LaneRunner {
             pool,
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
             control,
             launcher,
             load: HostLoad { load: 0.1, mem_free_pct: 50, disk_free_gb: 100, active_lanes: 4 },
@@ -553,6 +561,7 @@ mod tests {
         *control.result.lock().unwrap() = json!({"session": {"screen": {"text": "", "revision": "1"}}});
         let runner = LaneRunner {
             pool: pool.clone(),
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
             control: control.clone(),
             launcher: Arc::new(FixedLauncher::new("pane-x")),
             load: HostLoad { load: 0.1, mem_free_pct: 50, disk_free_gb: 100, active_lanes: 0 },
@@ -625,6 +634,7 @@ mod tests {
         let control = Arc::new(RecordingControl::default());
         let runner = LaneRunner {
             pool: pool.clone(),
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
             control: control.clone(),
             launcher: Arc::new(FixedLauncher::new("pane-b")),
             load: HostLoad { load: 0.1, mem_free_pct: 50, disk_free_gb: 100, active_lanes: 0 },

@@ -469,7 +469,7 @@ async fn populate(gateway: &Gateway) -> (ferryx_hub::goals::SqlitePool, String, 
         turn_limit: sv::DEFAULT_TURN_LIMIT,
         operation_grant: Vec::new(),
     };
-    let goal_id = sv::admit_request(&pool, &request)
+    let goal_id = sv::admit_request(&pool, &ferryx_hub::supervisor::SupervisorRuntime::new(), &request)
         .await
         .expect("admit")
         .receipt
@@ -1316,6 +1316,7 @@ async fn archived_hub() -> (tempfile::TempDir, String, String) {
         channel_binding_id: None,
         control: None,
         memory: None,
+        runtime: ferryx_hub::supervisor::SupervisorRuntime::new(),
     };
     let answer = request::handle(
         &pool,

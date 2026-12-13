@@ -964,7 +964,7 @@ async fn recovery_and_wakes_never_continue_a_held_lane() {
     let pool = crate::storage::memory().await.unwrap();
     crate::lanes::state::insert_lane(&pool, "held-lane", "Held", "lead-a", "/tmp", "done").await.unwrap();
     crate::lanes::state::transition(&pool, "held-lane", crate::lanes::state::LaneStatus::Working, Some("started")).await.unwrap();
-    crate::lanes::pause::pause(&pool, "held-lane", "owner").await.unwrap();
+    crate::lanes::pause::pause(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), "held-lane", "owner").await.unwrap();
     crate::lanes::threads::remember_thread_ref(&pool, "held-lane", "slack:C123:1700000000.000001").await.unwrap();
 
     let gate = Arc::new(PersistedPause { pool: pool.clone(), alerts: Mutex::new(HashSet::new()) });
@@ -979,7 +979,7 @@ async fn recovery_and_wakes_never_continue_a_held_lane() {
     let status: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key='held-lane'").fetch_one(&pool).await.unwrap();
     assert_eq!(status, "working");
 
-    let wake = crate::supervisor::wakes::WakeScheduler::new(pool.clone(), Arc::new(NoopWake));
+    let wake = crate::supervisor::wakes::WakeScheduler::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), Arc::new(NoopWake));
     wake.tick(chrono::Utc::now()).await.unwrap();
     assert!(crate::lanes::pause::is_paused(&pool, "held-lane").await.unwrap());
 
@@ -1005,7 +1005,7 @@ async fn recovery_and_wakes_never_continue_a_held_lane() {
     assert_eq!(gate.alerts.lock().unwrap().len(), 1);
     // Explicit continue releases the lane and clears its stretch, so a lane held again is news.
     assert_eq!(crate::supervisor::hold::resume_slack_thread(&pool, "C123", "1700000000.000001").await.unwrap(), vec!["held-lane".to_owned()]);
-    assert!(crate::lanes::pause::pause(&pool, "held-lane", "owner").await.unwrap());
+    assert!(crate::lanes::pause::pause(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), "held-lane", "owner").await.unwrap());
     assert!(gate.observe_held(&worker).await, "a re-held lane alerts on its next active stretch");
     assert_eq!(alerts().await.len(), 3, "one notice per active stretch, never per pass");
     assert!(crate::lanes::pause::is_paused(&pool, "held-lane").await.unwrap());

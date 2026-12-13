@@ -194,7 +194,7 @@ async fn hand_over(
         host_id: host_id.to_owned(),
         session_id: session_id.to_owned(),
     };
-    handover::handover(pool, request, bound, is_shell, hub_dispatched)
+    handover::handover(pool, &super::generation_runtime(), request, bound, is_shell, hub_dispatched)
         .await
         .map_err(AdmissionError::Store)
 }

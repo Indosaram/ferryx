@@ -114,6 +114,7 @@ impl Settlement {
 /// the same open window is the same claim and writes nothing.
 pub async fn claim_done(
     pool: &SqlitePool,
+    rt: &crate::supervisor::SupervisorRuntime,
     request: ClaimRequest<'_>,
     now: DateTime<Utc>,
 ) -> Result<Claim> {
@@ -169,8 +170,8 @@ pub async fn claim_done(
         Some(&settle_wake_event(key, &stamp)),
     )
     .await?;
-    schedule_window(pool, key, close_at).await?;
-    super::settle_driver::due_signal().notify_one();
+    schedule_window(pool, rt, key, close_at).await?;
+    rt.due_signal().notify_one();
     Ok(Claim {
         close_at,
         announced: true,
@@ -184,7 +185,7 @@ pub async fn claim_done(
 /// A lane the goal paths settle is not `done_claimed`, and `not_done` is reachable only from a
 /// claim, so there it keeps its state: the objection is recorded for the lead and its goal is
 /// held or stopped by the caller.
-pub async fn object_claim(pool: &SqlitePool, key: &str, reasons: &[String]) -> Result<bool> {
+pub async fn object_claim(pool: &SqlitePool, rt: &crate::supervisor::SupervisorRuntime, key: &str, reasons: &[String]) -> Result<bool> {
     if close_intent(pool, key).await?.is_some() {
         return Ok(false);
     }
@@ -207,7 +208,7 @@ pub async fn object_claim(pool: &SqlitePool, key: &str, reasons: &[String]) -> R
     }
     announce(pool, key, OBJECTION_EVENT, &detail, None).await?;
     // A supervisor goal's claim goes back to its worker with the reasons.
-    match Box::pin(crate::supervisor::settlement::reject_claim(pool, key, reasons)).await {
+    match Box::pin(crate::supervisor::settlement::reject_claim(pool, rt, key, reasons)).await {
         Ok(Some(outcome)) => {
             tracing::info!(lane = key, ?outcome, "a refused goal claim went back to its worker")
         }
@@ -222,10 +223,11 @@ pub async fn object_claim(pool: &SqlitePool, key: &str, reasons: &[String]) -> R
 /// The claim path: settle `target` at `now`, after its window, on live checks.
 pub async fn settle_claim(
     pool: &SqlitePool,
+    rt: &crate::supervisor::SupervisorRuntime,
     target: SettleTarget<'_>,
     now: DateTime<Utc>,
 ) -> Result<Settlement> {
-    Settler { pool, stopper: None }.settle_claim(target, now).await
+    Settler { pool, runtime: rt, stopper: None }.settle_claim(target, now).await
 }
 
 /// The claim path with a session stopper: the close stops the lane's session before its
@@ -233,6 +235,9 @@ pub async fn settle_claim(
 #[derive(Clone, Copy)]
 pub struct Settler<'a> {
     pub pool: &'a SqlitePool,
+    /// The hub generation the settlement runs in: a reopened window pokes its due driver and
+    /// its goal wakes.
+    pub runtime: &'a crate::supervisor::SupervisorRuntime,
     pub stopper: Option<&'a dyn SessionStopper>,
 }
 
@@ -244,6 +249,7 @@ impl Settler<'_> {
         now: DateTime<Utc>,
     ) -> Result<Settlement> {
     let pool = self.pool;
+    let rt = self.runtime;
     let key = target.key;
     let intent = close_intent(pool, key).await?;
     let row: Option<(String, String, Option<String>)> = sqlx::query_as(
@@ -283,6 +289,7 @@ impl Settler<'_> {
                 .flatten();
         let claim = claim_done(
             pool,
+            rt,
             ClaimRequest {
                 target,
                 evidence: evidence.as_deref().unwrap_or("a done claim"),
@@ -306,22 +313,22 @@ impl Settler<'_> {
             None => match parse_signals(&done_signals) {
                 Ok(signals) => (signals, Vec::new()),
                 Err(error) => {
-                    return object(pool, key, vec![format!("done signals unreadable: {error}")])
+                    return object(pool, rt, key, vec![format!("done signals unreadable: {error}")])
                         .await;
                 }
             },
         };
     reasons.extend(live_reasons(pool, target, &signals).await?);
     if !reasons.is_empty() {
-        return object(pool, key, reasons).await;
+        return object(pool, rt, key, reasons).await;
     }
-    match crate::supervisor::settlement::complete_claim(pool, key, close_at).await? {
+    match crate::supervisor::settlement::complete_claim(pool, rt, key, close_at).await? {
         crate::supervisor::settlement::ClaimClose::NotGoal => {
             record_close_intent(pool, key, "done claim", close_at).await?;
         }
         crate::supervisor::settlement::ClaimClose::Completed => {}
         crate::supervisor::settlement::ClaimClose::Stale(reason) => {
-            return object(pool, key, vec![reason]).await;
+            return object(pool, rt, key, vec![reason]).await;
         }
     }
     self.finish(key, false).await?;
@@ -343,8 +350,8 @@ impl Settler<'_> {
 }
 
 /// Turns a failed check into the automatic objection the lane is told about.
-async fn object(pool: &SqlitePool, key: &str, reasons: Vec<String>) -> Result<Settlement> {
-    object_claim(pool, key, &reasons).await?;
+async fn object(pool: &SqlitePool, rt: &crate::supervisor::SupervisorRuntime, key: &str, reasons: Vec<String>) -> Result<Settlement> {
+    object_claim(pool, rt, key, &reasons).await?;
     Ok(Settlement::Objected { reasons })
 }
 

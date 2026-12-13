@@ -59,7 +59,7 @@ async fn shared_lane_stays_open_until_all_jobs_are_fixed() {
         .execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO cron_problems(id, job_id, summary, created_at, status, kind, signature, detail, run_id, updated_at, lane_key) SELECT '2', 'other', summary, created_at, 'remediating', kind, 'sig2', detail, 'r1', updated_at, lane_key FROM cron_problems WHERE id = '1'")
         .execute(&pool).await.unwrap();
-    reconcile_fixed(&pool, "job", None).await.unwrap();
+    reconcile_fixed(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), "job", None).await.unwrap();
     let state: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key = 'shared-cron'")
         .fetch_one(&pool).await.unwrap();
     assert_eq!(state, "queued");
@@ -68,7 +68,7 @@ async fn shared_lane_stays_open_until_all_jobs_are_fixed() {
     assert_eq!(history, 0);
     sqlx::query("UPDATE cron_problems SET status = 'fixed' WHERE id = '2'")
         .execute(&pool).await.unwrap();
-    reconcile_fixed(&pool, "job", None).await.unwrap();
+    reconcile_fixed(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), "job", None).await.unwrap();
     let state: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key = 'shared-cron'")
         .fetch_one(&pool).await.unwrap();
     assert_eq!(state, "verified_done");
@@ -685,7 +685,7 @@ async fn the_hub_runtime_queues_lanes_reruns_and_redacted_outcomes() {
         "{section}"
     );
     // A clean success closes the remediation lane.
-    reconcile_fixed(&pool, "job", None).await.unwrap();
+    reconcile_fixed(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), "job", None).await.unwrap();
     let closed: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key = ?")
         .bind(&key)
         .fetch_one(&pool)
@@ -2209,7 +2209,7 @@ async fn an_uncommitted_cron_fix_completes_its_goal(remote: bool) {
                     "screen": {"revision": "r1", "text": "fixed run.sh"}}
     });
     crate::supervisor::dispatcher::Dispatcher::new(
-        pool.clone(),
+        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
         control.clone(),
         Arc::new(FixedLauncher::new("pane-cron")),
         LOCAL_HOST_ID,
@@ -2236,7 +2236,7 @@ async fn an_uncommitted_cron_fix_completes_its_goal(remote: bool) {
     crate::lanes::evidence::report(&pool, &reporter, &crate::lanes::evidence::GitRemote, &report, chrono::Utc::now().timestamp_millis())
         .await
         .unwrap();
-    let settled = crate::supervisor::receipts::record_pty_settle(&pool, LOCAL_HOST_ID, "pane-cron", RecordingControl::EPOCH, 1_000)
+    let settled = crate::supervisor::receipts::record_pty_settle(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), LOCAL_HOST_ID, "pane-cron", RecordingControl::EPOCH, 1_000)
         .await
         .unwrap();
     assert!(matches!(settled, crate::supervisor::receipts::PtySettle::Settled(_)), "{settled:?}");
@@ -2258,9 +2258,9 @@ async fn an_uncommitted_cron_fix_completes_its_goal(remote: bool) {
         r#"{"requirements":[{"req_id":"r1","met":true,"evidence_refs":["sig:req:r1"]}]}"#,
     ])));
     let judge = Arc::new(Judge::bare().with_pool(pool.clone()).with_fallback(model));
-    let driver = CompletionDriver::new(pool.clone(), judge, control.clone(), LOCAL_HOST_ID);
+    let driver = CompletionDriver::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), judge, control.clone(), LOCAL_HOST_ID);
     // The settle's wake moves the goal to verifying and grades it, as the daemon does.
-    let tick = crate::supervisor::wakes::WakeScheduler::new(pool.clone(), Arc::new(CompletionHandler::new(pool.clone(), driver)))
+    let tick = crate::supervisor::wakes::WakeScheduler::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), Arc::new(CompletionHandler::new(pool.clone(), driver)))
         .tick(chrono::DateTime::parse_from_rfc3339("2026-10-27T12:00:00Z").unwrap().with_timezone(&chrono::Utc))
         .await
         .unwrap();
@@ -2270,7 +2270,7 @@ async fn an_uncommitted_cron_fix_completes_its_goal(remote: bool) {
     let after = chrono::Utc::now()
         + chrono::Duration::seconds(crate::lanes::settle::OBJECTION_WINDOW_SECS + 1);
     let settled = crate::lanes::settle::settle_claim(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         crate::lanes::settle::SettleTarget { key: &lane_key, cwd: &lane_cwd },
         after,
     )

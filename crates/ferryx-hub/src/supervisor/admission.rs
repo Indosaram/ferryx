@@ -32,7 +32,7 @@ use super::dispatcher::{OWNER_APPROVAL_REQUIRED, TURN_LIMIT};
 use super::{
     admit_request_bound, goal_of, identity_of, replayed_admission, AdmissionReceipt, AdmitRequest,
     AdmitTerms, BoundSession, ChannelProvider, ExecutionKind, ExecutionTarget, LegacyGoalRead,
-    RunState, SupervisorError, SupervisorIdentity, ADOPT_MESSAGE_PREFIX, ADOPT_SESSION_PREFIX,
+    RunState, SupervisorError, SupervisorIdentity, SupervisorRuntime, ADOPT_MESSAGE_PREFIX, ADOPT_SESSION_PREFIX,
     DEFAULT_TURN_LIMIT, LANE_KEY_PREFIX,
 };
 use crate::goals::contract::{contract_of, RequirementSpec};
@@ -380,6 +380,7 @@ pub fn is_ordinary_question(body: &str) -> bool {
 /// [`SUPERVISOR_GOAL_LIVE`]; without it the follow-up is admitted as new work.
 pub async fn handle_message(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     actor: &ActorContext,
     work: Option<&SubmitWork>,
     engine_corrects: bool,
@@ -388,7 +389,7 @@ pub async fn handle_message(
         None => Ok(SubmitOutcome::Conversational {
             reason: "a message without a work submission is conversation".into(),
         }),
-        Some(work) => submit_scoped(pool, actor, work, None, engine_corrects).await,
+        Some(work) => submit_scoped(pool, rt, actor, work, None, engine_corrects).await,
     }
 }
 
@@ -400,10 +401,11 @@ pub async fn handle_message(
 /// goal, and a changed body is `REQUEST_CONFLICT`, never a second launch.
 pub async fn submit_work(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     actor: &ActorContext,
     work: &SubmitWork,
 ) -> Result<SubmitOutcome, AdmissionError> {
-    submit_scoped(pool, actor, work, None, false).await
+    submit_scoped(pool, rt, actor, work, None, false).await
 }
 
 /// Like [`submit_work`], but a goal it admits is held in `awaiting_owner` with `reason` whatever
@@ -411,17 +413,19 @@ pub async fn submit_work(
 /// for his approval.
 pub async fn submit_work_held(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     actor: &ActorContext,
     work: &SubmitWork,
     reason: &str,
 ) -> Result<SubmitOutcome, AdmissionError> {
-    submit_scoped(pool, actor, work, Some(reason.to_owned()), false).await
+    submit_scoped(pool, rt, actor, work, Some(reason.to_owned()), false).await
 }
 
 /// `refuse_live_thread`: a submit in a thread whose goal still runs is refused
 /// [`SUPERVISOR_GOAL_LIVE`] ([`handle_message`]).
 async fn submit_scoped(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     actor: &ActorContext,
     work: &SubmitWork,
     owner_hold: Option<String>,
@@ -457,7 +461,7 @@ async fn submit_scoped(
             ),
         });
     }
-    admit_scoped(pool, &identity, actor, &source, work, owner_hold, None, None).await
+    admit_scoped(pool, rt, &identity, actor, &source, work, owner_hold, None, None).await
 }
 
 /// The newest goal of the actor's thread binding that is not `completed` or `cancelled`: one
@@ -495,6 +499,7 @@ async fn live_thread_goal(
 /// returns the goal it admitted.
 pub async fn submit_hub_work(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     actor: &ActorContext,
     work: &SubmitWork,
     goal_id: uuid::Uuid,
@@ -507,7 +512,7 @@ pub async fn submit_hub_work(
         message_id: actor.source_message_id.clone(),
         body: &actor.source_body,
     };
-    admit_scoped(pool, &identity, actor, &source, work, owner_hold, None, Some(goal_id)).await
+    admit_scoped(pool, rt, &identity, actor, &source, work, owner_hold, None, Some(goal_id)).await
 }
 
 /// Explicitly adopts one legacy lane as a new supervisor goal. The legacy lane itself is left
@@ -531,6 +536,7 @@ pub async fn submit_hub_work(
 /// statement itself ([`crate::lanes::state::reopen_unless_supervised`]).
 pub async fn adopt_work(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     actor: &ActorContext,
     adopt: &AdoptWork,
 ) -> Result<SubmitOutcome, AdmissionError> {
@@ -661,6 +667,7 @@ pub async fn adopt_work(
     };
     admit_scoped(
         pool,
+        rt,
         &identity,
         actor,
         &source,
@@ -770,6 +777,7 @@ pub async fn adopted_history(
 /// only as fenced untrusted context after the owner's own instruction.
 pub async fn adopt_session(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     actor: &ActorContext,
     adopt: &AdoptSession,
 ) -> Result<SubmitOutcome, AdmissionError> {
@@ -819,7 +827,7 @@ pub async fn adopt_session(
         operations: adopt.operations.clone(),
         turn_limit: None,
     };
-    admit_scoped(pool, &identity, actor, &source, &work, None, None, None).await
+    admit_scoped(pool, rt, &identity, actor, &source, &work, None, None, None).await
 }
 
 /// The goal an earlier admission of this source message created. Checked before any scope is
@@ -852,6 +860,7 @@ async fn replay(
 #[allow(clippy::too_many_arguments)]
 async fn admit_scoped(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     identity: &SupervisorIdentity,
     actor: &ActorContext,
     source: &Source<'_>,
@@ -957,7 +966,7 @@ async fn admit_scoped(
         observed: false,
         goal_id,
     };
-    let admission = admit_request_bound(pool, &request, &terms, session.as_ref()).await?;
+    let admission = admit_request_bound(pool, rt, &request, &terms, session.as_ref()).await?;
     if admission.duplicate {
         // Admitted concurrently between the replay check and this transaction.
         return admitted(pool, admission.receipt, true).await;
@@ -976,7 +985,7 @@ async fn admit_scoped(
         tracing::warn!(%error, %subject, "turn lessons were not recorded");
     }
     if terms.owner_hold.is_none() {
-        super::dispatcher::poke();
+        rt.poke_dispatcher();
     }
     admitted(pool, admission.receipt, false).await
 }

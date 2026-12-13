@@ -332,13 +332,16 @@ pub(crate) fn channel_of_scope(scope: &ConversationScope) -> Option<OwnerChannel
 /// turn the request carries. Every other scope is refused.
 pub struct TelegramWorkTools {
     pool: SqlitePool,
+    /// The hub generation the tools act in (its turns and its admissions).
+    runtime: Arc<crate::supervisor::SupervisorRuntime>,
     sessions: Option<Arc<SessionTools>>,
 }
 
 impl TelegramWorkTools {
-    pub fn new(pool: SqlitePool) -> Self {
+    pub fn new(pool: SqlitePool, runtime: Arc<crate::supervisor::SupervisorRuntime>) -> Self {
         Self {
             pool,
+            runtime,
             sessions: None,
         }
     }
@@ -364,7 +367,7 @@ impl WorkToolHandler for TelegramWorkTools {
             ));
         };
         // The live turn says whether this is the owner's own message or one he forwarded.
-        let channel = crate::supervisor::app_work::live_turn_channel(request.turn)
+        let channel = crate::supervisor::app_work::live_turn_channel(self.runtime.turns(), request.turn)
             .filter(|live| live.channel_key == channel.channel_key)
             .unwrap_or(channel);
         if !channel.owner_authored && !forwarded_allows(&request.call) {
@@ -374,7 +377,7 @@ impl WorkToolHandler for TelegramWorkTools {
                  status, not start, hand over, pause, resume or answer anything",
             ));
         }
-        let mut tools = AppWorkTools::on(self.pool.clone(), channel);
+        let mut tools = AppWorkTools::on(self.pool.clone(), Arc::clone(&self.runtime), channel);
         if let Some(sessions) = &self.sessions {
             tools = tools.with_sessions(sessions.clone());
         }
@@ -738,6 +741,10 @@ pub trait Conversation: Send + Sync {
         turn: u64,
         message: &str,
     ) -> std::result::Result<String, String>;
+
+    /// The turns a turn of this conversation registers in: the ones its work tools resolve
+    /// `turn` in.
+    fn turns(&self) -> Arc<crate::supervisor::app_work::TurnRegistry>;
 }
 
 #[async_trait]
@@ -751,6 +758,10 @@ impl Conversation for MhcSupervisor {
         self.converse_in_turn(scope, Some(turn), message)
             .await
             .map_err(|fault| format!("{}: {fault}", fault.code()))
+    }
+
+    fn turns(&self) -> Arc<crate::supervisor::app_work::TurnRegistry> {
+        MhcSupervisor::turns(self)
     }
 }
 
@@ -1049,6 +1060,7 @@ impl Telegram {
             false => None,
         };
         let guard = AppTurnGuard::begin_bound_for_question(
+            &engine.turns(),
             channel,
             &message_id.to_string(),
             text,
@@ -1120,7 +1132,7 @@ impl Telegram {
         };
         let channel = quoted_channel(chat);
         let scope = channel.scope();
-        let guard = AppTurnGuard::begin_on(channel, &format!("{message_id}:continue"), &continuation.notice);
+        let guard = AppTurnGuard::begin_on(&engine.turns(), channel, &format!("{message_id}:continue"), &continuation.notice);
         let cause = crate::usage::CallCause::new("owner_continuation:telegram")
             .events([format!("telegram:{chat}/{message_id}")]);
         let reply = crate::usage::with_cause(
@@ -2161,6 +2173,10 @@ pub(crate) mod stub_tests {
                 .push((scope.channel_key.clone(), message.to_owned(), offset));
             Ok(self.reply.clone())
         }
+
+        fn turns(&self) -> Arc<crate::supervisor::app_work::TurnRegistry> {
+            crate::supervisor::app_work::TurnRegistry::unbound()
+        }
     }
 
     fn scripted(pool: &SqlitePool, reply: &str) -> Arc<Scripted> {
@@ -2258,7 +2274,11 @@ pub(crate) mod stub_tests {
         let (base, calls) = serve_stub(Vec::new()).await;
         let harness = Harness::new("telegram-owner", all_capabilities());
         let supervisor = harness.supervisor();
-        supervisor.set_work_handler(Arc::new(TelegramWorkTools::new(pool.clone())));
+        let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+        supervisor.set_work_handler(
+            Arc::new(TelegramWorkTools::new(pool.clone(), Arc::clone(&runtime))),
+            Arc::clone(&runtime),
+        );
         let (telegram, _) = connector(&pool, Engine::Fixed(Arc::new(supervisor)));
         let handled = with_test_api(base.clone(), TOKEN.into(), async {
             telegram
@@ -2551,6 +2571,10 @@ pub(crate) mod stub_tests {
             self.entered.notify_one();
             std::future::pending().await
         }
+
+        fn turns(&self) -> Arc<crate::supervisor::app_work::TurnRegistry> {
+            crate::supervisor::app_work::TurnRegistry::unbound()
+        }
     }
 
     #[tokio::test]
@@ -2617,6 +2641,10 @@ pub(crate) mod stub_tests {
             self.order.lock().unwrap().push(message.to_owned());
             self.entered.notify_one();
             Ok("ok".into())
+        }
+
+        fn turns(&self) -> Arc<crate::supervisor::app_work::TurnRegistry> {
+            crate::supervisor::app_work::TurnRegistry::unbound()
         }
     }
 
@@ -2729,6 +2757,10 @@ pub(crate) mod stub_tests {
                 .map_err(|rejection| rejection.message)?;
             Ok("NO_REPLY".into())
         }
+
+        fn turns(&self) -> Arc<crate::supervisor::app_work::TurnRegistry> {
+            Arc::clone(self.tools.runtime.turns())
+        }
     }
 
     /// Todo 15 review: `NO_REPLY` silences only the model's words. A turn that registered work
@@ -2737,7 +2769,7 @@ pub(crate) mod stub_tests {
     async fn a_silence_token_still_posts_what_the_turn_registered() {
         let pool = owner_pool().await;
         let (base, calls) = serve_stub(Vec::new()).await;
-        let quiet = Arc::new(QuietSubmit { tools: TelegramWorkTools::new(pool.clone()) });
+        let quiet = Arc::new(QuietSubmit { tools: TelegramWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread()) });
         let (telegram, _) = connector(&pool, Engine::Fixed(quiet));
         let handled = with_test_api(base, TOKEN.into(), async {
             let message = private(1, OWNER_ID, 80, "Create result.txt containing READY.");
@@ -2810,6 +2842,10 @@ pub(crate) mod stub_tests {
             }
             Ok("noted".into())
         }
+
+        fn turns(&self) -> Arc<crate::supervisor::app_work::TurnRegistry> {
+            Arc::clone(self.tools.runtime.turns())
+        }
     }
 
     #[tokio::test]
@@ -2817,7 +2853,7 @@ pub(crate) mod stub_tests {
         let pool = owner_pool().await;
         let (base, calls) = serve_stub(Vec::new()).await;
         let probe = Arc::new(ToolProbe {
-            tools: TelegramWorkTools::new(pool.clone()),
+            tools: TelegramWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread()),
             seen: Mutex::new(Vec::new()),
             results: Mutex::new(Vec::new()),
         });

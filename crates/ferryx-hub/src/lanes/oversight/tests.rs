@@ -87,7 +87,7 @@ async fn rig(backend: Backend, state: AgentState) -> Rig {
     let clock = Arc::new(FakeClock(AtomicI64::new(T0)));
     let states = Arc::new(FixedStates(Mutex::new((backend, state))));
     let effects = Arc::new(Recorded::default());
-    let oversight = Oversight::new(pool.clone(), clock.clone(), states.clone(), effects.clone());
+    let oversight = Oversight::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), clock.clone(), states.clone(), effects.clone());
     Rig { pool, clock, states, effects, oversight }
 }
 
@@ -403,7 +403,7 @@ async fn steady_state_oversight_ticks_write_zero_wal_bytes_and_skip_empty_fleet_
         state: Mutex::new((Backend::MhcPane, AgentState::Working)),
     });
     let effects = Arc::new(Recorded::default());
-    let oversight = Oversight::new(pool.clone(), clock.clone(), states.clone(), effects);
+    let oversight = Oversight::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), clock.clone(), states.clone(), effects);
 
     // With zero open lanes, tick skips fleet state reads completely.
     assert_eq!(oversight.tick().await.unwrap(), None);

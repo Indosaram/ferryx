@@ -390,6 +390,7 @@ mod project_items_tests {
             channel_binding_id: None,
             control: None,
             memory: Some(std::sync::Arc::new(PersistingMemory) as std::sync::Arc<dyn crate::meta::mhc_supervisor::OwnerMemory>),
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
         };
         let taught = handle(
             &fixture.pool,

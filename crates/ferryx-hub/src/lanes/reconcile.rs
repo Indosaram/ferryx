@@ -831,7 +831,7 @@ mod tests {
     async fn a_paused_lane_is_left_parked() {
         let pool = crate::storage::memory().await.unwrap();
         lane(&pool, "w-pause", "working", Some("s1"), "/work/pause").await;
-        pause::pause(&pool, "w-pause", "lead-1").await.unwrap();
+        pause::pause(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), "w-pause", "lead-1").await.unwrap();
         let report = reconcile_open_lanes(&pool, &FakeProbe::with_alive(&["s1"]), None)
             .await
             .unwrap();

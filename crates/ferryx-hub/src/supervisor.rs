@@ -40,6 +40,7 @@ use crate::error::HubError;
 use crate::goals::contract::{self, RequirementSpec};
 use crate::goals::types::{GoalError, GoalMode, ProposalState};
 use crate::storage::{now_rfc3339, WriteTx};
+pub use runtime::SupervisorRuntime;
 
 /// Native mhc memory name of the supervisor. It is never a machine or chat-thread id.
 pub const MEMORY_NAME: &str = "ferryx-supervisor";
@@ -1967,9 +1968,10 @@ async fn legacy_lane_live(
 /// launch.
 pub async fn admit_request(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     request: &AdmitRequest,
 ) -> Result<Admission, SupervisorError> {
-    admit_request_with(pool, request, &AdmitTerms::default()).await
+    admit_request_with(pool, rt, request, &AdmitTerms::default()).await
 }
 
 /// [`admit_request`] with [`AdmitTerms`] checked and applied in the same transaction: an
@@ -1978,10 +1980,11 @@ pub async fn admit_request(
 /// for an adoption, an `adopt:<lane>` admission from any adapter is that replay.
 pub async fn admit_request_with(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     request: &AdmitRequest,
     terms: &AdmitTerms,
 ) -> Result<Admission, SupervisorError> {
-    admit_request_bound(pool, request, terms, None).await
+    admit_request_bound(pool, rt, request, terms, None).await
 }
 
 /// [`admit_request_with`] that also binds an existing pane the owner chose (`session`) to
@@ -1996,6 +1999,7 @@ pub async fn admit_request_with(
 /// receipt (and binding) even when its pane is now held.
 pub async fn admit_request_bound(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     request: &AdmitRequest,
     terms: &AdmitTerms,
     session: Option<&BoundSession>,
@@ -2294,10 +2298,10 @@ pub async fn admit_request_bound(
         .await?;
     }
     tx.commit().await?;
-    changes::announce(&goal_id);
+    rt.changes().announce(&goal_id);
     if terms.owner_hold.is_some() {
         // A goal admitted already held is a settle the owner must hear about, where he asked.
-        after_settle(pool, &goal_id, RunState::AwaitingOwner).await;
+        after_settle(pool, rt, &goal_id, RunState::AwaitingOwner).await;
     }
     Ok(Admission {
         receipt: AdmissionReceipt {
@@ -2421,10 +2425,11 @@ async fn require_nothing_in_flight(
 /// A terminal state (`completed`, `cancelled`) is derived from the lane: it settles the lane
 /// first, in this same transaction ([`settle_lane_for_goal`], migration 0067), so a goal never
 /// outruns its lane's `status`.
-/// After commit it pokes this process's wake scheduler ([`wakes::poke`]), so an owner pause,
+/// After commit it pokes its generation's wake scheduler ([`SupervisorRuntime::poke_wakes`]), so an owner pause,
 /// cancel or resume is delivered without waiting for the scheduler's rescan.
 pub async fn transition_goal(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     goal_id: &str,
     expected_revision: i64,
     expected_state: RunState,
@@ -2433,11 +2438,11 @@ pub async fn transition_goal(
 ) -> Result<SupervisorGoal, SupervisorError> {
     let mut tx = pool.begin_write().await?;
     let goal =
-        transition_goal_in(&mut tx, goal_id, expected_revision, expected_state, to, detail).await?;
+        transition_goal_in(&mut tx, rt, goal_id, expected_revision, expected_state, to, detail).await?;
     tx.commit().await?;
-    changes::announce(goal_id);
-    wakes::poke();
-    after_settle(pool, goal_id, to).await;
+    rt.changes().announce(goal_id);
+    rt.poke_wakes();
+    after_settle(pool, rt, goal_id, to).await;
     Ok(goal)
 }
 
@@ -2449,11 +2454,11 @@ pub async fn transition_goal(
 /// [`transition_goal`], so the report has to be raised at the commit site to happen at all.
 /// [`goal_report::report_settled`] keys on the goal and its state, so calling it again for the
 /// same settle writes nothing.
-pub(crate) async fn after_settle(pool: &SqlitePool, goal_id: &str, to: RunState) {
+pub(crate) async fn after_settle(pool: &SqlitePool, rt: &SupervisorRuntime, goal_id: &str, to: RunState) {
     if !goal_report::is_settled(to) {
         return;
     }
-    if let Err(error) = goal_report::report_settled(pool, goal_id).await {
+    if let Err(error) = goal_report::report_settled(pool, rt, goal_id).await {
         tracing::warn!(goal_id, %error, "could not report the settled goal to its origin");
     }
 }
@@ -2464,6 +2469,7 @@ pub(crate) async fn after_settle(pool: &SqlitePool, goal_id: &str, to: RunState)
 /// Returns whether the goal was held; nothing is written otherwise.
 pub async fn hold_live_run(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     goal_id: &str,
     request_id: &str,
     run_id: &str,
@@ -2488,6 +2494,7 @@ pub async fn hold_live_run(
     }
     transition_goal_in(
         &mut tx,
+        rt,
         goal_id,
         goal.revision,
         RunState::Running,
@@ -2496,9 +2503,9 @@ pub async fn hold_live_run(
     )
     .await?;
     tx.commit().await?;
-    changes::announce(goal_id);
-    wakes::poke();
-    after_settle(pool, goal_id, RunState::Degraded).await;
+    rt.changes().announce(goal_id);
+    rt.poke_wakes();
+    after_settle(pool, rt, goal_id, RunState::Degraded).await;
     Ok(true)
 }
 
@@ -2506,6 +2513,7 @@ pub async fn hold_live_run(
 /// written when it refuses.
 async fn transition_goal_in(
     conn: &mut SqliteConnection,
+    rt: &SupervisorRuntime,
     goal_id: &str,
     expected_revision: i64,
     expected_state: RunState,
@@ -2593,7 +2601,7 @@ async fn transition_goal_in(
         .bind(revision)
         .execute(&mut *conn)
         .await?;
-        revoke_claimed(conn, goal_id).await?;
+        revoke_claimed(conn, rt, goal_id).await?;
     }
     if to.is_terminal() {
         sqlx::query("DELETE FROM hub_meta WHERE key = ?")
@@ -2686,17 +2694,18 @@ fn require_holder(subject: &str) -> Result<(), SupervisorError> {
 /// Records an owner correction: bumps the goal revision and supersedes every unsent intent
 /// of an older revision, so a stale instruction is never sent. The caller enqueues the
 /// corrected instruction with [`enqueue_dispatch`] at the new revision.
-/// After commit it pokes this process's wake scheduler ([`wakes::poke`]).
+/// After commit it pokes its generation's wake scheduler ([`SupervisorRuntime::poke_wakes`]).
 pub async fn revise_goal(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     goal_id: &str,
     expected_revision: i64,
 ) -> Result<SupervisorGoal, SupervisorError> {
     let mut tx = pool.begin_write().await?;
-    let goal = revise_goal_in(&mut tx, goal_id, expected_revision).await?;
+    let goal = revise_goal_in(&mut tx, rt, goal_id, expected_revision).await?;
     tx.commit().await?;
-    changes::announce(goal_id);
-    wakes::poke();
+    rt.changes().announce(goal_id);
+    rt.poke_wakes();
     Ok(goal)
 }
 
@@ -2707,6 +2716,7 @@ pub async fn revise_goal(
 /// dispatcher, whose pre-transmit check sees the moved revision and releases it untransmitted.
 pub(crate) async fn revise_goal_in(
     conn: &mut SqliteConnection,
+    rt: &SupervisorRuntime,
     goal_id: &str,
     expected_revision: i64,
 ) -> Result<SupervisorGoal, SupervisorError> {
@@ -2740,7 +2750,7 @@ pub(crate) async fn revise_goal_in(
     .bind(revision)
     .execute(&mut *conn)
     .await?;
-    revoke_claimed(conn, goal_id).await?;
+    revoke_claimed(conn, rt, goal_id).await?;
     Ok(SupervisorGoal {
         revision,
         updated_at: now,
@@ -2750,15 +2760,15 @@ pub(crate) async fn revise_goal_in(
 
 /// An owner hold or correction landed while a dispatch of `goal_id` is claimed: that claim
 /// may already be past its confirm call and waiting for the pane, so it is revoked in the
-/// in-process typing fence ([`delivery::check_before_typing`]) and nothing of it is typed.
-async fn revoke_claimed(conn: &mut SqliteConnection, goal_id: &str) -> Result<(), SupervisorError> {
+/// generation's typing fence ([`delivery::Revocations::check_before_typing`]) and nothing of it is typed.
+async fn revoke_claimed(conn: &mut SqliteConnection, rt: &SupervisorRuntime, goal_id: &str) -> Result<(), SupervisorError> {
     let claimed: Vec<String> = sqlx::query_scalar(
         "SELECT request_id FROM supervisor_dispatches WHERE goal_id = ? AND state = 'claimed'",
     )
     .bind(goal_id)
     .fetch_all(&mut *conn)
     .await?;
-    delivery::revoke(claimed);
+    rt.revocations().revoke(claimed);
     Ok(())
 }
 
@@ -2766,6 +2776,7 @@ async fn revoke_claimed(conn: &mut SqliteConnection, goal_id: &str) -> Result<()
 /// current generation. A goal holds at most one unsent intent.
 pub async fn enqueue_dispatch(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     goal_id: &str,
     expected_revision: i64,
     instruction: &str,
@@ -2797,7 +2808,7 @@ pub async fn enqueue_dispatch(
     )
     .await?;
     tx.commit().await?;
-    changes::announce(goal_id);
+    rt.changes().announce(goal_id);
     Ok(dispatch)
 }
 
@@ -2905,6 +2916,7 @@ pub(crate) async fn config_failures_due(
 /// After commit it announces the goal and pokes the dispatcher.
 pub async fn requeue_after_launch_failure(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     goal_id: &str,
     expected_revision: i64,
 ) -> Result<Dispatch, SupervisorError> {
@@ -2937,7 +2949,7 @@ pub async fn requeue_after_launch_failure(
         });
     }
     let stamp = now.to_rfc3339();
-    let dispatch = requeue_degraded_in(&mut tx, goal_id, expected_revision, &stamp).await?;
+    let dispatch = requeue_degraded_in(&mut tx, rt, goal_id, expected_revision, &stamp).await?;
     let record = RetryRecord {
         count: record.count + 1,
         last_at: Some(stamp),
@@ -2953,9 +2965,9 @@ pub async fn requeue_after_launch_failure(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    changes::announce(goal_id);
-    wakes::poke();
-    dispatcher::poke();
+    rt.changes().announce(goal_id);
+    rt.poke_wakes();
+    rt.poke_dispatcher();
     Ok(dispatch)
 }
 
@@ -2965,12 +2977,14 @@ pub async fn requeue_after_launch_failure(
 /// flight is refused by [`transition_goal_in`], so nothing that may have been sent is re-sent.
 async fn requeue_degraded_in(
     tx: &mut SqliteConnection,
+    rt: &SupervisorRuntime,
     goal_id: &str,
     expected_revision: i64,
     stamp: &str,
 ) -> Result<Dispatch, SupervisorError> {
     let goal = transition_goal_in(
         tx,
+        rt,
         goal_id,
         expected_revision,
         RunState::Degraded,
@@ -3010,6 +3024,7 @@ async fn requeue_degraded_in(
 /// run again instead.
 pub async fn requeue_after_host_return(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     goal_id: &str,
     expected_revision: i64,
 ) -> Result<Dispatch, SupervisorError> {
@@ -3028,11 +3043,11 @@ pub async fn requeue_after_host_return(
         });
     }
     let dispatch =
-        requeue_degraded_in(&mut tx, goal_id, expected_revision, &Utc::now().to_rfc3339()).await?;
+        requeue_degraded_in(&mut tx, rt, goal_id, expected_revision, &Utc::now().to_rfc3339()).await?;
     tx.commit().await?;
-    changes::announce(goal_id);
-    wakes::poke();
-    dispatcher::poke();
+    rt.changes().announce(goal_id);
+    rt.poke_wakes();
+    rt.poke_dispatcher();
     Ok(dispatch)
 }
 
@@ -3070,6 +3085,7 @@ pub async fn ready_dispatches(
 /// right after [`confirm_claim_before_transmit`].
 pub async fn claim_dispatch(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     request_id: &str,
     expected_revision: i64,
     generation: i64,
@@ -3124,7 +3140,7 @@ pub async fn claim_dispatch(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    changes::announce(&goal.goal_id);
+    rt.changes().announce(&goal.goal_id);
     Ok(Dispatch {
         state: DispatchState::Claimed,
         claimed_at: Some(now),
@@ -3147,35 +3163,13 @@ pub async fn claim_dispatch(
 /// [`record_receipt`].
 pub async fn confirm_claim_before_transmit(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     request_id: &str,
 ) -> Result<Dispatch, SupervisorError> {
     require_holder(request_id)?;
     let mut tx = pool.begin_write().await?;
-    let dispatch = require_dispatch(&mut tx, request_id).await?;
-    if dispatch.state != DispatchState::Claimed {
-        return Err(SupervisorError::NotClaimable {
-            request_id: request_id.to_owned(),
-            why: format!("it is {}, not claimed", dispatch.state),
-        });
-    }
-    let goal = require_goal(&mut tx, &dispatch.goal_id).await?;
-    let binding = require_binding(&mut tx, &dispatch.goal_id).await?;
-    let why = if goal.revision != dispatch.goal_revision {
-        Some(format!(
-            "goal revision moved from {} to {}",
-            dispatch.goal_revision, goal.revision
-        ))
-    } else if goal.run_state != RunState::Dispatching {
-        Some(format!("goal is {}, not dispatching", goal.run_state))
-    } else if binding.generation != dispatch.generation {
-        Some(format!(
-            "execution generation moved from {} to {}",
-            dispatch.generation, binding.generation
-        ))
-    } else {
-        None
-    };
-    let Some(why) = why else {
+    let (dispatch, goal, moved) = claim_moved(&mut tx, request_id).await?;
+    let Some(why) = moved else {
         return Ok(dispatch);
     };
     let now = now_rfc3339();
@@ -3200,11 +3194,61 @@ pub async fn confirm_claim_before_transmit(
         .await?;
     }
     tx.commit().await?;
-    changes::announce(&goal.goal_id);
+    rt.changes().announce(&goal.goal_id);
     Err(SupervisorError::ClaimReleased {
         request_id: request_id.to_owned(),
         why,
     })
+}
+
+/// The claimed dispatch `request_id`, its goal, and why the claim may no longer be sent (an
+/// owner hold, correction or generation change landed after it), or `None` while it may.
+async fn claim_moved(
+    conn: &mut SqliteConnection,
+    request_id: &str,
+) -> Result<(Dispatch, SupervisorGoal, Option<String>), SupervisorError> {
+    let dispatch = require_dispatch(conn, request_id).await?;
+    if dispatch.state != DispatchState::Claimed {
+        return Err(SupervisorError::NotClaimable {
+            request_id: request_id.to_owned(),
+            why: format!("it is {}, not claimed", dispatch.state),
+        });
+    }
+    let goal = require_goal(conn, &dispatch.goal_id).await?;
+    let binding = require_binding(conn, &dispatch.goal_id).await?;
+    let why = if goal.revision != dispatch.goal_revision {
+        Some(format!(
+            "goal revision moved from {} to {}",
+            dispatch.goal_revision, goal.revision
+        ))
+    } else if goal.run_state != RunState::Dispatching {
+        Some(format!("goal is {}, not dispatching", goal.run_state))
+    } else if binding.generation != dispatch.generation {
+        Some(format!(
+            "execution generation moved from {} to {}",
+            dispatch.generation, binding.generation
+        ))
+    } else {
+        None
+    };
+    Ok((dispatch, goal, why))
+}
+
+/// [`confirm_claim_before_transmit`]'s checks without its write: `Ok` while the claimed
+/// dispatch `request_id` may still be sent, else `NotClaimable` saying why. Nothing is
+/// released here; the dispatcher's one confirm call does that once the transport refuses.
+/// The daemon asks it right before it hands a claimed dispatch to a paired host, which has no
+/// typing fence of this hub's ([`delivery`]); it is never asked after a send.
+pub async fn claim_still_current(pool: &SqlitePool, request_id: &str) -> Result<(), SupervisorError> {
+    // One read transaction, so the dispatch, goal and binding are read from the same snapshot.
+    let mut snapshot = pool.begin().await?;
+    match claim_moved(&mut snapshot, request_id).await? {
+        (_, _, None) => Ok(()),
+        (_, _, Some(why)) => Err(SupervisorError::NotClaimable {
+            request_id: request_id.to_owned(),
+            why,
+        }),
+    }
 }
 
 /// `uncertain_code` of a dispatch that restart reconciliation found still `claimed`.
@@ -3223,6 +3267,7 @@ pub const START_UNCONFIRMED_AT_RESTART: &str = "START_UNCONFIRMED_AT_RESTART";
 /// arrives for a resolved dispatch is still recorded ([`record_receipt`]).
 pub async fn resolve_uncertain_delivery(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     goal_id: &str,
     expected_revision: i64,
     expected_state: RunState,
@@ -3291,8 +3336,8 @@ pub async fn resolve_uncertain_delivery(
         });
     }
     tx.commit().await?;
-    changes::announce(goal_id);
-    wakes::poke();
+    rt.changes().announce(goal_id);
+    rt.poke_wakes();
     Ok(SupervisorGoal {
         run_state: to,
         state_detail: detail.map(str::to_owned),
@@ -3333,6 +3378,7 @@ async fn mark_uncertain_resolved(
 /// have been transmitted. Returns the dispatches it changed.
 pub async fn reconcile_claims_after_restart(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
 ) -> Result<Vec<Dispatch>, SupervisorError> {
     require_holder("reconciled after restart")?;
     let mut tx = pool.begin_write().await?;
@@ -3413,7 +3459,7 @@ pub async fn reconcile_claims_after_restart(
     }
     tx.commit().await?;
     for dispatch in &changed {
-        changes::announce(&dispatch.goal_id);
+        rt.changes().announce(&dispatch.goal_id);
     }
     Ok(changed)
 }
@@ -3438,6 +3484,7 @@ pub async fn reconcile_claims_after_restart(
 /// `RUN_MISMATCH`.
 pub async fn record_receipt(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     request_id: &str,
     generation: i64,
     receipt: &Receipt,
@@ -3447,8 +3494,8 @@ pub async fn record_receipt(
     match apply_receipt(&mut tx, request_id, generation, receipt).await? {
         AppliedReceipt::Recorded(dispatch) => {
             tx.commit().await?;
-            changes::announce(&dispatch.goal_id);
-            wakes::poke();
+            rt.changes().announce(&dispatch.goal_id);
+            rt.poke_wakes();
             Ok(*dispatch)
         }
         // The older dispatch's evidence is kept; the receipt itself is refused.
@@ -3681,6 +3728,7 @@ async fn apply_receipt(
 /// itself is refused, so no goal moves.
 pub async fn record_start(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     request_id: &str,
     generation: i64,
     run_id: &str,
@@ -3711,6 +3759,7 @@ pub async fn record_start(
     if !goal.run_state.is_owner_hold() {
         transition_goal_in(
             &mut tx,
+            rt,
             &dispatch.goal_id,
             goal.revision,
             RunState::Dispatching,
@@ -3725,8 +3774,8 @@ pub async fn record_start(
         .await
         .map_err(|error| SupervisorError::Invalid(error.to_string()))?;
     tx.commit().await?;
-    changes::announce(&dispatch.goal_id);
-    wakes::poke();
+    rt.changes().announce(&dispatch.goal_id);
+    rt.poke_wakes();
     Ok(dispatch)
 }
 
@@ -3831,10 +3880,11 @@ const WAIT_CYCLE_SQL: &str = "WITH RECURSIVE reach(goal_id) AS (
 /// another owner's goal and dependency cycles are refused before commit.
 pub async fn add_wait(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     goal_id: &str,
     target: &WaitTarget,
 ) -> Result<Wait, SupervisorError> {
-    add_wait_at(pool, goal_id, target, None).await
+    add_wait_at(pool, rt, goal_id, target, None).await
 }
 
 /// [`add_wait`] with an optional compare-and-set on the goal revision inside the same write
@@ -3843,6 +3893,7 @@ pub async fn add_wait(
 /// (claims only match the intent's own revision).
 pub async fn add_wait_at(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     goal_id: &str,
     target: &WaitTarget,
     expected_revision: Option<i64>,
@@ -3899,7 +3950,7 @@ pub async fn add_wait_at(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    changes::announce(goal_id);
+    rt.changes().announce(goal_id);
     Ok(Wait {
         wait_id,
         supervisor_id: goal.supervisor_id,
@@ -3926,6 +3977,7 @@ pub async fn waits_of(pool: &SqlitePool, goal_id: &str) -> Result<Vec<Wait>, Sup
 /// wakes the goal (it is not success), a satisfaction only once no other wait is pending.
 pub async fn record_wait_event(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     wait_id: &str,
     event_id: &str,
     outcome: WaitOutcome,
@@ -3998,9 +4050,9 @@ pub async fn record_wait_event(
         None
     };
     tx.commit().await?;
-    changes::announce(&wait.goal_id);
+    rt.changes().announce(&wait.goal_id);
     if wake.is_some() {
-        wakes::poke();
+        rt.poke_wakes();
     }
     Ok(WaitEventReceipt {
         inserted,
@@ -4013,6 +4065,7 @@ pub async fn record_wait_event(
 /// Replays of the same (goal, cause, event) return the row already written.
 pub async fn enqueue_wake(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     goal_id: &str,
     cause: WakeCause,
     event_id: &str,
@@ -4032,7 +4085,7 @@ pub async fn enqueue_wake(
     )
     .await?;
     tx.commit().await?;
-    changes::announce(goal_id);
+    rt.changes().announce(goal_id);
     // A new waking message keeps the lead awake: tell it to look again, so an idle window it is
     // inside restarts instead of ending the engine under pending work.
     crate::meta::mhc_supervisor::poke_installed_lead();
@@ -4171,6 +4224,7 @@ pub mod obligations;
 pub mod memory_import;
 pub mod owner_memory;
 pub mod role_health;
+pub mod runtime;
 pub mod project_memory;
 pub mod prompt_judge;
 pub mod questions;

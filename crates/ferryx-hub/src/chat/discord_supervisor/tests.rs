@@ -68,6 +68,10 @@ impl Conversation for Scripted {
             .push((scope.channel_key.clone(), message.to_owned()));
         self.reply.clone()
     }
+
+    fn turns(&self) -> Arc<crate::supervisor::app_work::TurnRegistry> {
+        crate::supervisor::app_work::TurnRegistry::unbound()
+    }
 }
 
 fn inbound(guild: Option<&str>, channel: &str, message_id: &str, text: &str) -> Inbound {
@@ -289,6 +293,9 @@ async fn an_empty_turn_continues_once_with_the_open_request_and_its_answer_close
         async fn converse(&self, _scope: &ConversationScope, _turn: u64, message: &str) -> std::result::Result<String, String> {
             self.1.lock().unwrap().push(message.to_owned());
             Ok(if self.0.fetch_add(1, Ordering::SeqCst) == 0 { String::new() } else { "Here is the answer.".to_owned() })
+        }
+        fn turns(&self) -> Arc<crate::supervisor::app_work::TurnRegistry> {
+            crate::supervisor::app_work::TurnRegistry::unbound()
         }
     }
     let engine = Arc::new(EmptyThenAnswer(AtomicUsize::new(0), Mutex::new(Vec::new())));

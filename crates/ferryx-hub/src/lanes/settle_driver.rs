@@ -1,8 +1,9 @@
 //! The due-claim driver: settles a done claim when its objection window closes, for every lane,
 //! with or without a supervisor goal. It reads the one earliest due deadline from the lane table
-//! (`ix_lanes_objection_due`), sleeps until it, and is woken early by a new claim; it never polls.
+//! (`ix_lanes_objection_due`), sleeps until it, and is woken early by a new claim (its
+//! generation's [`SupervisorRuntime::due_signal`]); it never polls.
 //! Also the startup resume of closes a crash interrupted.
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -13,15 +14,10 @@ use super::settle::{Settler, SettleTarget, SETTLED_REASON};
 use super::settle_close::{close_intent, finish_close, CloseRequest};
 use super::settle_stop::SessionStopper;
 use crate::error::Result;
+use crate::supervisor::SupervisorRuntime;
 
 /// How long the driver waits after a failed pass before reading the table again.
 const RETRY_AFTER: Duration = Duration::from_secs(30);
-
-/// Woken by every recorded claim, so a deadline earlier than the one slept on is picked up.
-pub fn due_signal() -> Arc<Notify> {
-    static SIGNAL: OnceLock<Arc<Notify>> = OnceLock::new();
-    Arc::clone(SIGNAL.get_or_init(|| Arc::new(Notify::new())))
-}
 
 /// The claim whose window closes first: lane key, working directory, deadline. An unreadable
 /// deadline is due now, so the settlement re-opens a full window for it.
@@ -42,6 +38,9 @@ async fn next_due(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Option<(Strin
 
 pub struct DueDriver {
     pub pool: SqlitePool,
+    /// The hub generation it settles in; its due signal is woken by every recorded claim, so a
+    /// deadline earlier than the one slept on is picked up.
+    pub runtime: Arc<SupervisorRuntime>,
     pub stopper: Option<Arc<dyn SessionStopper>>,
     /// The wall clock; a test substitutes one that follows tokio's paused time.
     pub clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
@@ -52,9 +51,14 @@ pub struct DueDriver {
 }
 
 impl DueDriver {
-    pub fn new(pool: SqlitePool, stopper: Option<Arc<dyn SessionStopper>>) -> Self {
+    pub fn new(
+        pool: SqlitePool,
+        runtime: Arc<SupervisorRuntime>,
+        stopper: Option<Arc<dyn SessionStopper>>,
+    ) -> Self {
         Self {
             pool,
+            runtime,
             stopper,
             clock: Arc::new(Utc::now),
             armed: Arc::new(Notify::new()),
@@ -69,7 +73,8 @@ impl DueDriver {
         }
     }
 
-    /// Runs until dropped: settle what is due, sleep until the next deadline or a new claim.
+    /// Runs until dropped: settle what is due, sleep until the next deadline or a new claim
+    /// (`wake`, its generation's [`SupervisorRuntime::due_signal`]).
     pub async fn run(self, wake: Arc<Notify>) {
         // Closes a crash interrupted after their intent committed are finished first, once.
         match resume_recorded_close_intents(&self.pool, self.stopper.as_deref()).await {
@@ -108,6 +113,7 @@ impl DueDriver {
             last = Some((key.clone(), due));
             let settler = Settler {
                 pool: &self.pool,
+                runtime: &self.runtime,
                 stopper: self.stopper.as_deref(),
             };
             match settler

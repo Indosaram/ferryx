@@ -90,7 +90,7 @@ async fn execute_gaps_a_refused_durable_epoch_but_replays_the_retained_current_t
             writer.write_all(&reply).await.expect("handler reply");
         }
     };
-    let bridge = DaemonBridge { client: DaemonClient::new_with_socket(socket), gateway: None };
+    let bridge = DaemonBridge::new(DaemonClient::new_with_socket(socket), None);
     let action = async {
         let stale = bridge.execute(None, AgentOp::Events { instance: Some("foreign-run".into()), after: warm.sequence })
             .await.expect("a refused epoch is a successful gap response");
@@ -193,7 +193,7 @@ async fn execute_replays_persisted_observations_after_restart_unfenced() {
             writer.write_all(&reply).await.expect("replay response");
         }
     };
-    let bridge = DaemonBridge { client: DaemonClient::new_with_socket(socket), gateway: None };
+    let bridge = DaemonBridge::new(DaemonClient::new_with_socket(socket), None);
     let action = async {
         let missing_epoch = bridge
             .execute(None, AgentOp::Events { instance: None, after: prior.sequence - 1 })

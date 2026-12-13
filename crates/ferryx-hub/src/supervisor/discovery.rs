@@ -457,8 +457,8 @@ mod tests {
         use crate::meta::mhc_supervisor::{WorkToolCall, WorkToolHandler, WorkToolRequest, WorkerPreference};
         use crate::supervisor::app_work::{app_scope, AppTurnGuard, AppWorkTools};
         let turn = match question_id {
-            Some(question_id) => AppTurnGuard::begin_for_question(request_id, text, question_id),
-            None => AppTurnGuard::begin(request_id, text),
+            Some(question_id) => AppTurnGuard::begin_for_question(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), request_id, text, question_id),
+            None => AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), request_id, text),
         };
         let request = WorkToolRequest {
             engine_corrects: false,
@@ -474,7 +474,7 @@ mod tests {
                 checks: Vec::new(),
             },
         };
-        AppWorkTools::new(pool.clone()).handle(request).await.unwrap()
+        AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread()).handle(request).await.unwrap()
     }
 
     async fn open_question(pool: &SqlitePool) -> (String, Vec<QuestionOption>) {

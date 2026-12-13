@@ -542,7 +542,7 @@ async fn s09_a_cron_goal_whose_verifier_passes_completes_with_one_report() {
 
     let control = idle_control();
     Dispatcher::new(
-        pool.clone(),
+        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
         control.clone(),
         Arc::new(FixedLauncher::new(PANE)),
         LOCAL_HOST_ID,
@@ -552,7 +552,7 @@ async fn s09_a_cron_goal_whose_verifier_passes_completes_with_one_report() {
     // The worker fixes the script where the job runs, then its run settles.
     std::fs::write(cwd.join("run.sh"), "exit 0\n").unwrap();
     worker_reports(&pool, LOCAL_HOST_ID, PANE, &REPORT_ROWS.join("\n")).await;
-    let settled = record_pty_settle(&pool, LOCAL_HOST_ID, PANE, EPOCH, 1_000)
+    let settled = record_pty_settle(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), LOCAL_HOST_ID, PANE, EPOCH, 1_000)
         .await
         .unwrap();
     assert!(matches!(settled, PtySettle::Settled(_)), "{settled:?}");
@@ -568,9 +568,9 @@ async fn s09_a_cron_goal_whose_verifier_passes_completes_with_one_report() {
     .await;
 
     let model = ScriptedModel::new(&[ASSESS_COMPLETE, CRON_CONVERGED]);
-    let driver = CompletionDriver::new(pool.clone(), judge(&pool, model), control, LOCAL_HOST_ID);
+    let driver = CompletionDriver::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), judge(&pool, model), control, LOCAL_HOST_ID);
     let scheduler = WakeScheduler::new(
-        pool.clone(),
+        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
         Arc::new(CompletionHandler::new(pool.clone(), driver)),
     );
     let cli = ferryx_cli_stand_in();
@@ -819,6 +819,10 @@ mod slack {
         async fn ingest_owner(&self, _source_message_id: &str, _text: &str) -> Result<(), String> {
             Ok(())
         }
+
+        fn runtime(&self) -> Arc<crate::supervisor::SupervisorRuntime> {
+            crate::supervisor::SupervisorRuntime::of_test_thread()
+        }
     }
 
     #[tokio::test]
@@ -826,7 +830,7 @@ mod slack {
         let pool = slack_pool().await;
         let config = config();
         let engine = Arc::new(FollowsUp {
-            tools: SlackWorkTools::new(pool.clone()),
+            tools: SlackWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread()),
             turns: AtomicUsize::new(0),
         });
         let conversation: Arc<dyn SupervisorConversation> = engine.clone();
@@ -1136,6 +1140,7 @@ async fn s17_a_system_submit_with_push_waits_for_the_owner() {
     };
     let outcome = crate::supervisor::system_work::submit(
         &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         "behaviour-push-1",
         "build failed on main",
         &work,
@@ -1173,7 +1178,10 @@ async fn s18_telegram_converses_with_the_owner_and_ignores_anyone_else() {
     let (base, calls) = serve_stub(Vec::new()).await;
     let harness = Harness::new("behaviour-telegram", all_capabilities());
     let supervisor = harness.supervisor();
-    supervisor.set_work_handler(Arc::new(TelegramWorkTools::new(pool.clone())));
+    supervisor.set_work_handler(
+        Arc::new(TelegramWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread())),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
+    );
     let telegram = Telegram::new(
         pool.clone(),
         Arc::new(crate::agent_control::RecordingControl::default()),

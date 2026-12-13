@@ -29,6 +29,7 @@ fn context() -> RequestContext {
         channel_binding_id: None,
         control: None,
         memory: None,
+        runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
     }
 }
 

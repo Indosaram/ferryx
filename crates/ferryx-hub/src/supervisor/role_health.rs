@@ -17,7 +17,7 @@
 //! ring again. A flapping role is one episode: the recovery line waits until the role kept
 //! answering for [`RECOVERY_SETTLE`], and a new failing line waits [`REALERT_COOLDOWN`] after it.
 use std::collections::BTreeMap;
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -140,29 +140,32 @@ pub enum Transition {
     Recovered,
 }
 
-/// The failing state last observed per role in this process.
-fn observed() -> &'static Mutex<BTreeMap<String, bool>> {
-    static OBSERVED: OnceLock<Mutex<BTreeMap<String, bool>>> = OnceLock::new();
-    OBSERVED.get_or_init(|| Mutex::new(BTreeMap::new()))
-}
+/// The failing state one hub generation last observed per role (in its
+/// [`super::runtime::SupervisorRuntime`]). It only decides what is logged; the owner alert is
+/// deduplicated durably in `hub_meta` ([`alert_owner`]), whatever this holds.
+#[derive(Default)]
+pub struct RoleObservations(Mutex<BTreeMap<String, bool>>);
 
-/// Notes `health` against the state last observed for its role and returns the transition, if
-/// any. The first observation of a role in a process is a transition only when it is failing,
-/// so a restart while a role fails logs it once and a healthy start logs nothing.
-pub fn note(health: &RoleHealth) -> Option<Transition> {
-    let mut seen = observed().lock().unwrap_or_else(PoisonError::into_inner);
-    let failing = health.failing();
-    let before = seen.insert(health.role.clone(), failing);
-    match (before, failing) {
-        (Some(false) | None, true) => Some(Transition::EnteredFailure),
-        (Some(true), false) => Some(Transition::Recovered),
-        _ => None,
+impl RoleObservations {
+    /// Notes `health` against the state last observed for its role and returns the transition,
+    /// if any. The first observation of a role in a generation is a transition only when it is
+    /// failing, so a restart while a role fails logs it once and a healthy start logs nothing.
+    pub fn note(&self, health: &RoleHealth) -> Option<Transition> {
+        let mut seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let failing = health.failing();
+        let before = seen.insert(health.role.clone(), failing);
+        match (before, failing) {
+            (Some(false) | None, true) => Some(Transition::EnteredFailure),
+            (Some(true), false) => Some(Transition::Recovered),
+            _ => None,
+        }
     }
 }
 
-/// Re-reads `role` after one of its calls was recorded and logs a transition once: `warn` on
-/// entering failure, `info` on recovery. The owner hears about it from [`alert_owner`].
-pub async fn observe(pool: &SqlitePool, name: &str) {
+/// Re-reads `role` after one of its calls was recorded and logs a transition once against
+/// `observations`: `warn` on entering failure, `info` on recovery. The owner hears about it
+/// from [`alert_owner`].
+pub async fn observe(pool: &SqlitePool, observations: &RoleObservations, name: &str) {
     if !ROLES.contains(&name) {
         return;
     }
@@ -173,7 +176,7 @@ pub async fn observe(pool: &SqlitePool, name: &str) {
             return;
         }
     };
-    match note(&health) {
+    match observations.note(&health) {
         Some(Transition::EnteredFailure) => tracing::warn!(
             role = %health.role,
             code = ROLE_FAILING,
@@ -433,6 +436,8 @@ mod tests {
             last_ok_at: None,
             last_call_at: None,
         };
+        let observations = RoleObservations::default();
+        let note = |health: &RoleHealth| observations.note(health);
         assert_eq!(note(&health("ok")), None, "a healthy first sighting is silent");
         assert_eq!(note(&health("failing")), Some(Transition::EnteredFailure));
         assert_eq!(note(&health("failing")), None);
@@ -440,6 +445,12 @@ mod tests {
         assert_eq!(note(&health("ok")), None);
         let fresh = RoleHealth { role: "transition-test-fresh".into(), ..health("failing") };
         assert_eq!(note(&fresh), Some(Transition::EnteredFailure), "a failing first sighting logs once");
+        assert_eq!(note(&fresh), None);
+        assert_eq!(
+            RoleObservations::default().note(&fresh),
+            Some(Transition::EnteredFailure),
+            "another generation's observations start empty"
+        );
     }
 
     async fn owner_lines(pool: &SqlitePool) -> Vec<String> {

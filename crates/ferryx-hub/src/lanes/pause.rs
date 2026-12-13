@@ -28,9 +28,9 @@ pub async fn paused_keys(pool: &SqlitePool) -> Result<HashSet<String>> {
 
 /// Pauses a live lane; false when it was already paused. The status is left unchanged and
 /// the history row records the pause with from = to = current status, as omo.
-pub async fn pause(pool: &SqlitePool, key: &str, by: &str) -> Result<bool> {
+pub async fn pause(pool: &SqlitePool, rt: &crate::supervisor::SupervisorRuntime, key: &str, by: &str) -> Result<bool> {
     let mut tx = pool.begin_write().await?;
-    let changed = pause_in(&mut tx, key, by).await?;
+    let changed = pause_in(&mut tx, rt, key, by).await?;
     tx.commit().await?;
     Ok(changed)
 }
@@ -38,6 +38,7 @@ pub async fn pause(pool: &SqlitePool, key: &str, by: &str) -> Result<bool> {
 /// Install and read back the hub-loop fence before recording a confirmed hold.
 pub(crate) async fn pause_in(
     conn: &mut sqlx::SqliteConnection,
+    rt: &crate::supervisor::SupervisorRuntime,
     key: &str,
     by: &str,
 ) -> Result<bool> {
@@ -85,7 +86,8 @@ pub(crate) async fn pause_in(
         .execute(&mut *conn)
         .await?;
     // A supervisor dispatch of this lane already claimed may be waiting for its pane: the
-    // pause revokes it in the typing fence, so nothing of it is typed.
+    // pause revokes it in the typing fence of the generation it acts for, so nothing of it is
+    // typed.
     let claimed: Vec<String> = sqlx::query_scalar(
         "SELECT d.request_id FROM supervisor_dispatches d
            JOIN supervisor_goals g ON g.goal_id = d.goal_id
@@ -94,7 +96,7 @@ pub(crate) async fn pause_in(
     .bind(key)
     .fetch_all(&mut *conn)
     .await?;
-    crate::supervisor::delivery::revoke(claimed);
+    rt.revocations().revoke(claimed);
     Ok(true)
 }
 

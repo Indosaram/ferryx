@@ -162,7 +162,7 @@ fn engine(drop: Option<&str>) -> SupervisorHealth {
 }
 
 fn dispatcher(pool: &SqlitePool, control: Arc<RecordingControl>) -> Dispatcher {
-    Dispatcher::new(pool.clone(), control, Arc::new(FixedLauncher::new(PANE)), HOST)
+    Dispatcher::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), control, Arc::new(FixedLauncher::new(PANE)), HOST)
 }
 
 async fn count(pool: &SqlitePool, sql: &str) -> i64 {
@@ -275,7 +275,7 @@ async fn an_upgraded_hub_is_converted_at_startup_with_the_legacy_stop_first() {
     assert!(both.is_err(), "no row may hold both intakes open");
 
     let goal = admitted_goal(
-        submit_work(&pool, &actor("m-after", "Create result.txt containing READY."), &work())
+        submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-after", "Create result.txt containing READY."), &work())
             .await
             .unwrap(),
     );
@@ -410,7 +410,7 @@ async fn unadopted_legacy_lanes_stay_history_and_only_an_adoption_brings_them_ba
         host_id: None,
         requirements: Vec::new(),
     };
-    admitted_goal(adopt_work(&pool, &actor("m-adopt", "adopt ledger"), &lane).await.unwrap());
+    admitted_goal(adopt_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-adopt", "adopt ledger"), &lane).await.unwrap());
     assert!(crate::supervisor::supervisor_owns_lane(&pool, "ledger").await.unwrap());
     assert!(!crate::supervisor::supervisor_owns_lane(&pool, "nightly").await.unwrap(), "nightly stays history");
 }
@@ -525,10 +525,11 @@ async fn a_legacy_lane_is_adopted_with_its_parsed_done_checks() {
         host_id: None,
         requirements: Vec::new(),
     };
-    let refused = adopt_work(&pool, &actor("m-empty", "adopt it"), &adopt("empty")).await.unwrap_err();
+    let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+    let refused = adopt_work(&pool, &runtime, &actor("m-empty", "adopt it"), &adopt("empty")).await.unwrap_err();
     assert_eq!(refused.code(), LEGACY_DONE_CHECK_INVALID);
     assert!(!crate::supervisor::supervisor_owns_lane(&pool, "empty").await.unwrap());
-    adopt_work(&pool, &actor("m-pair", "adopt it"), &adopt("pair")).await.unwrap();
+    adopt_work(&pool, &runtime, &actor("m-pair", "adopt it"), &adopt("pair")).await.unwrap();
     let verifiers: Vec<String> = sqlx::query_scalar(
         "SELECT r.verifier FROM lane_goal_requirements r
            JOIN supervisor_goals g ON g.lane_key = r.lane_key
@@ -584,20 +585,20 @@ async fn adopting_a_legacy_lane_or_session_happens_once_and_a_retry_is_a_duplica
         host_id: None,
         requirements: Vec::new(),
     };
-    let first = adopt_work(&pool, &actor("m-adopt", "adopt ledger"), &lane).await.unwrap();
+    let first = adopt_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-adopt", "adopt ledger"), &lane).await.unwrap();
     assert!(!duplicate_of(&first));
     let lane_goal = admitted_goal(first);
     let mut desktop = actor("d-adopt", "adopt ledger");
     desktop.source_adapter = ChannelProvider::Desktop;
-    let retry = adopt_work(&pool, &desktop, &lane).await.unwrap();
+    let retry = adopt_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &desktop, &lane).await.unwrap();
     assert!(duplicate_of(&retry), "the retry is the first adoption");
     assert_eq!(admitted_goal(retry), lane_goal);
 
     let session = session_adoption();
-    let first = adopt_session(&pool, &actor("m-adopt-s", "adopt session"), &session).await.unwrap();
+    let first = adopt_session(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-adopt-s", "adopt session"), &session).await.unwrap();
     assert!(!duplicate_of(&first));
     let session_goal = admitted_goal(first);
-    let retry = adopt_session(&pool, &desktop, &session).await.unwrap();
+    let retry = adopt_session(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &desktop, &session).await.unwrap();
     assert!(duplicate_of(&retry));
     assert_eq!(admitted_goal(retry), session_goal);
     assert_ne!(lane_goal, session_goal);
@@ -667,7 +668,7 @@ async fn without_the_mhc_capability_new_autonomy_is_refused_and_old_conversation
 async fn the_conversion_never_touches_unified_receipts_or_panes() {
     let pool = fresh_pool().await;
     let running = admitted_goal(
-        submit_work(&pool, &actor("m-run", "Create result.txt containing READY."), &work())
+        submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-run", "Create result.txt containing READY."), &work())
             .await
             .unwrap(),
     );

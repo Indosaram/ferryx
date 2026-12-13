@@ -62,6 +62,9 @@ pub trait SupervisorConversation: Send + Sync {
     ) -> Result<String, String>;
     /// Sends authenticated owner-authored text to owner ingest, once per source message.
     async fn ingest_owner(&self, source_message_id: &str, text: &str) -> Result<(), String>;
+    /// The supervisor runtime of the hub generation this conversation's work tools act in: a
+    /// turn registers in its turns, and a thread hold revokes claimed sends there.
+    fn runtime(&self) -> Arc<crate::supervisor::SupervisorRuntime>;
 }
 
 #[async_trait]
@@ -82,6 +85,10 @@ impl SupervisorConversation for MhcSupervisor {
             .await
             .map(|_| ())
             .map_err(|fault| format!("{}: {fault}", fault.code()))
+    }
+
+    fn runtime(&self) -> Arc<crate::supervisor::SupervisorRuntime> {
+        MhcSupervisor::runtime(self)
     }
 }
 
@@ -335,6 +342,8 @@ async fn referenced_question(
 /// Slack turn in flight is rejected: there is no authenticated actor to act for.
 pub struct SlackWorkTools {
     pool: SqlitePool,
+    /// The hub generation the tools act in: admissions and corrections write through it.
+    runtime: Arc<crate::supervisor::SupervisorRuntime>,
     sessions: Option<Arc<SessionTools>>,
 }
 
@@ -372,14 +381,15 @@ impl SlackWorkTools {
             "host" => draft.work.host_id = Some(selected),
             _ => return Err(WorkToolRejection::new("SUPERVISOR_QUESTION_INVALID", "Unsupported clarification.")),
         }
-        admission::handle_message(&self.pool, actor, Some(&draft.work), engine_corrects)
+        admission::handle_message(&self.pool, &self.runtime, actor, Some(&draft.work), engine_corrects)
             .await
             .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))
     }
 
-    pub fn new(pool: SqlitePool) -> Self {
+    pub fn new(pool: SqlitePool, runtime: Arc<crate::supervisor::SupervisorRuntime>) -> Self {
         Self {
             pool,
+            runtime,
             sessions: None,
         }
     }
@@ -498,6 +508,7 @@ impl WorkToolHandler for SlackWorkTools {
                 }
                 let outcome = match admission::handle_message(
                     &self.pool,
+                    &self.runtime,
                     &actor,
                     Some(&work),
                     request.engine_corrects,
@@ -584,7 +595,7 @@ impl WorkToolHandler for SlackWorkTools {
             }
             WorkToolCall::Correct { goal_id, text } => {
                 let corrected = match crate::supervisor::app_work::correct_for_actor(
-                    &self.pool, &actor, &goal_id, &text,
+                    &self.pool, &self.runtime, &actor, &goal_id, &text,
                 )
                 .await
                 {
@@ -1272,7 +1283,7 @@ pub async fn try_handle(
         {
             let reply = if command {
                 match crate::supervisor::hold::slack_thread_command(
-                    pool, &admitted.channel, thread_ts, &routed.principal,
+                    pool, &conversation.runtime(), &admitted.channel, thread_ts, &routed.principal,
                 ).await {
                     Ok(held) => {
                         let names = held.iter().map(|entry| entry.split_once(':').map_or(entry.as_str(), |(lane, _)| lane)).collect::<Vec<_>>();
@@ -1722,7 +1733,7 @@ pub async fn try_dashboard(
         None => ENGINE_UNAVAILABLE_NOTICE.to_owned(),
         Some(conversation) => {
             crate::supervisor::obligations::note_status(pool, ChannelProvider::Desktop.as_str(), &request_id, "running").await;
-            let guard = crate::supervisor::app_work::AppTurnGuard::begin(&request_id, text);
+            let guard = crate::supervisor::app_work::AppTurnGuard::begin(conversation.runtime().turns(), &request_id, text);
             let cause = crate::usage::CallCause::new("owner_message:dashboard")
                 .events([format!("dashboard:{storage_key}")]);
             let answer = crate::usage::with_cause(
@@ -2034,7 +2045,7 @@ mod tests {
     #[tokio::test]
     async fn only_a_status_read_of_an_owned_goal_counts_as_a_status_answer() {
         let (pool, _, _) = owner_pool().await;
-        let tools = SlackWorkTools::new(pool.clone());
+        let tools = SlackWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
         let scope = ConversationScope {
             project_id: None,
             channel_key: "slack:T1:UBOT:D10:".into(),
@@ -2218,7 +2229,7 @@ mod tests {
     impl FakeConversation {
         fn new(pool: &SqlitePool, submit: bool, reply: &str) -> Arc<Self> {
             Arc::new(Self {
-                tools: SlackWorkTools::new(pool.clone()),
+                tools: SlackWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread()),
                 submit,
                 capabilities: older_capabilities(),
                 reply: reply.into(),
@@ -2244,7 +2255,7 @@ mod tests {
 
         fn with_error(pool: &SqlitePool, error: &str) -> Arc<Self> {
             Arc::new(Self {
-                tools: SlackWorkTools::new(pool.clone()),
+                tools: SlackWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread()),
                 submit: false,
                 capabilities: older_capabilities(),
                 reply: String::new(),
@@ -2260,7 +2271,7 @@ mod tests {
         /// A conversation whose turns never finish on their own; `started` fires per turn.
         fn blocking(pool: &SqlitePool, started: Arc<tokio::sync::Notify>) -> Arc<Self> {
             Arc::new(Self {
-                tools: SlackWorkTools::new(pool.clone()),
+                tools: SlackWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread()),
                 submit: false,
                 capabilities: older_capabilities(),
                 reply: String::new(),
@@ -2336,6 +2347,10 @@ mod tests {
                 .unwrap()
                 .push((source_message_id.to_owned(), text.to_owned()));
             Ok(())
+        }
+
+        fn runtime(&self) -> Arc<crate::supervisor::SupervisorRuntime> {
+            crate::supervisor::SupervisorRuntime::of_test_thread()
         }
     }
 
@@ -2710,7 +2725,7 @@ mod tests {
             operations: crate::supervisor::admission::OperationClass::BASELINE.to_vec(),
             turn_limit: None,
         };
-        let goal_id = match crate::supervisor::admission::submit_work(pool, &actor, &work).await.unwrap() {
+        let goal_id = match crate::supervisor::admission::submit_work(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor, &work).await.unwrap() {
             SubmitOutcome::Admitted(work) => work.receipt.goal_id,
             other => panic!("expected an admitted goal, got {other:?}"),
         };
@@ -3976,7 +3991,7 @@ mod tests {
     #[tokio::test]
     async fn a_slack_follow_up_corrects_the_running_goal() {
         let (pool, _, _) = owner_pool().await;
-        let tools = SlackWorkTools::new(pool.clone());
+        let tools = SlackWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
         let scope = ConversationScope {
             project_id: None,
             channel_key: "slack:T1:UBOT:D16:".into(),

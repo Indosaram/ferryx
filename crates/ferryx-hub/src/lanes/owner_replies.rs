@@ -437,6 +437,7 @@ mod tests {
             .await
             .unwrap();
         bind_project_host(&pool, &project.project_id, "host-a", "/tmp/.git").await.unwrap();
+        let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
         for (key, thread) in [("plain", "1.1"), ("goal", "2.2")] {
             insert_lane(&pool, key, "Ledger", "lead-key", "/tmp", "merged acme/app#12")
                 .await
@@ -475,7 +476,7 @@ mod tests {
                 choices: OwnerChoices::default(),
             };
             let adopt = AdoptWork { lane_key: key.into(), project_id: None, host_id: None, requirements: Vec::new() };
-            adopt_work(&pool, &actor, &adopt).await.unwrap();
+            adopt_work(&pool, &runtime, &actor, &adopt).await.unwrap();
             sqlx::query("UPDATE supervisor_requests SET source_message_id = 'hidden:' || ? WHERE source_message_id = 'adopt:' || ?")
                 .bind(key)
                 .bind(key)

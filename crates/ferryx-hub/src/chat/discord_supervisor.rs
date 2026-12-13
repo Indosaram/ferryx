@@ -575,7 +575,7 @@ async fn converse(
     } else {
         super::telegram::quote_forwarded("a Discord forward", &inbound.text)
     };
-    let guard = AppTurnGuard::begin_bound_for_question(channel, message_id, &inbound.text, binding, question);
+    let guard = AppTurnGuard::begin_bound_for_question(&engine.turns(), channel, message_id, &inbound.text, binding, question);
     let cause = crate::usage::CallCause::new("owner_message:discord")
         .events([format!("discord:{channel_id}/{message_id}")]);
     let reply = crate::usage::with_cause(cause, engine.converse(&scope, guard.token(), &turn_text)).await;
@@ -634,7 +634,7 @@ async fn continue_open_requests(pool: &SqlitePool, engine: &dyn Conversation, ch
     };
     let channel = quoted_channel(channel_id);
     let scope = channel.scope();
-    let guard = AppTurnGuard::begin_on(channel, &format!("{message_id}:continue"), &continuation.notice);
+    let guard = AppTurnGuard::begin_on(&engine.turns(), channel, &format!("{message_id}:continue"), &continuation.notice);
     let cause = crate::usage::CallCause::new("owner_continuation:discord")
         .events([format!("discord:{channel_id}/{message_id}")]);
     let reply = crate::usage::with_cause(cause, engine.converse(&scope, guard.token(), &continuation.notice)).await;

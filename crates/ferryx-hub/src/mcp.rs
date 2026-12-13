@@ -21,6 +21,10 @@ pub struct McpContext {
     pub control: Arc<dyn AgentControl>,
     pub launcher: Arc<dyn TaskLauncher>,
     pub pool: SqlitePool,
+    /// The supervisor runtime the requests served here write through: the daemon's generation
+    /// when it serves them, a runtime of its own in `ferryx-cli mcp` (whose writes the daemon's
+    /// scheduler picks up from the durable rows on its rescan).
+    pub runtime: Arc<crate::supervisor::SupervisorRuntime>,
     pub meta_session_id: String,
     pub tracker_token: String,
     /// Forwards every `supervisor.request` that writes (submit, adopt, a message with work,
@@ -468,7 +472,7 @@ async fn call_tool(
             let key = required(args, "key")?;
             // A supervisor lane, or an adopted one, is paused through the supervisor.
             refuse_supervisor_owned(context, &key, "pause it through the supervisor").await?;
-            let changed = crate::lanes::pause::pause(&context.pool, &key, "session:lead")
+            let changed = crate::lanes::pause::pause(&context.pool, &context.runtime, &key, "session:lead")
                 .await
                 .map_err(|error| error.to_string())?;
             Ok(json!({"key": key, "paused": true, "changed": changed}))
@@ -522,6 +526,7 @@ async fn call_tool(
             }
             let runner = LaneRunner {
                 pool: context.pool.clone(),
+                runtime: Arc::clone(&context.runtime),
                 control: Arc::clone(&context.control),
                 launcher: Arc::clone(&context.launcher),
                 load: crate::lanes::guard::HostLoad::sample(
@@ -847,6 +852,7 @@ async fn supervisor_request(
         channel_binding_id: None,
         control: None,
         memory: None,
+        runtime: Arc::clone(&context.runtime),
     };
     request::handle(&context.pool, &request_context, args.clone())
         .await
@@ -871,10 +877,11 @@ mod tests {
             .await
             .unwrap();
         set_pane(&pool, "ledger", "pane-1").await.unwrap();
-        crate::lanes::pause::pause(&pool, "ledger", "desktop")
+        crate::lanes::pause::pause(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), "ledger", "desktop")
             .await
             .unwrap();
         let context = McpContext {
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
             control: control.clone(),
             launcher: Arc::new(FixedLauncher::new("pane")),
             pool,
@@ -946,6 +953,7 @@ mod tests {
         let control = Arc::new(RecordingControl::default());
         *control.result.lock().unwrap() = json!({"sessions": []});
         let context = McpContext {
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
             control,
             launcher: Arc::new(FixedLauncher::new("pane")),
             pool: crate::storage::memory().await.unwrap(),
@@ -974,6 +982,7 @@ mod tests {
     #[tokio::test]
     async fn chat_reply_cannot_bypass_report_policy() {
         let context = McpContext {
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
             control: Arc::new(RecordingControl::default()),
             launcher: Arc::new(FixedLauncher::new("pane")),
             pool: crate::storage::memory().await.unwrap(),
@@ -1016,6 +1025,7 @@ mod tests {
         let control = Arc::new(RecordingControl::default());
         *control.result.lock().unwrap() = json!({"sessions": []});
         let context = McpContext {
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
             control,
             launcher: Arc::new(FixedLauncher::new("pane")),
             pool: crate::storage::memory().await.unwrap(),
@@ -1054,6 +1064,7 @@ mod tests {
         let control = Arc::new(RecordingControl::default());
         *control.result.lock().unwrap() = json!({"sessions": []});
         let context = McpContext {
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
             control,
             launcher: Arc::new(FixedLauncher::new("pane")),
             pool: crate::storage::memory().await.unwrap(),
@@ -1114,6 +1125,7 @@ mod tests {
     async fn agents_wait_passes_the_instance_and_cursor_through() {
         let control = Arc::new(RecordingControl::default());
         let context = McpContext {
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
             control: control.clone(),
             launcher: Arc::new(FixedLauncher::new("pane")),
             pool: crate::storage::memory().await.unwrap(),
@@ -1175,6 +1187,7 @@ mod tests {
             .await
             .unwrap();
         let context = McpContext {
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
             control: Arc::new(RecordingControl::default()),
             launcher: Arc::new(FixedLauncher::new("pane")),
             pool,
@@ -1216,6 +1229,7 @@ mod tests {
         .await
         .unwrap();
         let context = McpContext {
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
             control: Arc::new(RecordingControl::default()),
             launcher: Arc::new(FixedLauncher::new("pane")),
             pool: pool.clone(),
@@ -1291,6 +1305,7 @@ mod tests {
         let control = Arc::new(RecordingControl::default());
         let launcher = Arc::new(FixedLauncher::new("pane"));
         let context = McpContext {
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
             control: control.clone(),
             launcher: launcher.clone(),
             pool: pool.clone(),
@@ -1341,6 +1356,7 @@ mod tests {
         }
         let route = Arc::new(Refusing(std::sync::Mutex::new(Vec::new())));
         let routed = McpContext {
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
             control: control.clone(),
             launcher: launcher.clone(),
             pool: pool.clone(),
