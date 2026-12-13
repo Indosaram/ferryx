@@ -443,7 +443,7 @@ impl DaemonSessionService {
         }
         // A newer generation routes the sessions of older ones, so it has to go first: retiring an
         // older one while a newer one still routes its session is refused (`PREDECESSOR_SESSION_SHARED`).
-        predecessors.sort_by(|a: &PredecessorInfo, b: &PredecessorInfo| b.start.cmp(&a.start));
+        predecessors.sort_by_key(|predecessor| std::cmp::Reverse(predecessor.start));
         predecessors
     }
 
