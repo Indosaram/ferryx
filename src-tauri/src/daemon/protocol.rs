@@ -94,10 +94,6 @@ pub const BINARY_STREAM_CAPABILITY: &str = "binaryStreamV1";
 /// serves `RemoteDesktopHost{Get,Set,Respond}`. Consent prompts reach the GUI as the remote event
 /// `rd-host-consent` `{requestId, clientName}`.
 pub const REMOTE_DESKTOP_CAPABILITY: &str = "remoteDesktopV1";
-/// Advertised in `GetCapabilities`, on unix and over the local owner socket only, by a daemon that
-/// serves `ListPredecessors`/`RetirePredecessor`. Windows never advertises it and answers both
-/// requests with `UNSUPPORTED`.
-pub const PREDECESSOR_RETIRE_CAPABILITY: &str = "predecessorRetireV1";
 /// Advertised only while this daemon owns the in-process keyferryx writer lock.
 pub const VAULT_BROKER_CAPABILITY: &str = crate::vault::VAULT_BROKER_CAPABILITY;
 /// Error code of a `PasteWrite` chunk that was refused or unwound by `CancelPaste`. Its
@@ -564,44 +560,6 @@ pub struct DaemonSessionDetails {
     /// Absent from older daemons and from sessions served by a legacy peer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_attachments: Option<StreamAttachmentCounts>,
-}
-
-/// One older daemon generation as `ListPredecessors` reports it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PredecessorInfo {
-    pub pid: u32,
-    /// Process start time as `supervisor_peer::proc_info` reads it; `RetirePredecessor` must echo it.
-    pub start: u64,
-    /// From the executable path segment `daemon-runtime/<version>-<hash>/`; `None` when unreadable.
-    pub version: Option<String>,
-    /// The predecessor's own answer to `ListSessions`.
-    pub session_ids: Vec<String>,
-    /// Resident memory; `None` when unreadable.
-    pub rss_bytes: Option<u64>,
-}
-
-/// What `RetirePredecessor` did with one of the predecessor's sessions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum RetireSessionOutcome {
-    /// Released by a draining predecessor and adopted here before any signal.
-    Drained,
-    /// Restored here from its retained record after the predecessor exited.
-    Restored,
-    /// Could not be restored; `code` and `details` say why.
-    Failed,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RetireSessionResult {
-    pub session_id: String,
-    pub outcome: RetireSessionOutcome,
-    #[serde(default)]
-    pub code: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub details: Option<serde_json::Value>,
 }
 
 /// Live attach streams of one session as counted by the daemon serving it.
@@ -1928,18 +1886,6 @@ pub enum DaemonRequest {
     ReleaseRetainedSession {
         session_id: String,
     },
-    /// Lists the older daemon generations this daemon still routes to, each with the sessions it
-    /// reports itself. Read-only.
-    ListPredecessors,
-    /// Retires one older generation after the owner confirmed it: drains what it can, then asks the
-    /// predecessor to exit (SIGTERM, never SIGKILL) and restores the remaining retained sessions
-    /// here. Refused unless `start` and `confirm_sessions` still match what the predecessor is.
-    #[serde(rename_all = "camelCase")]
-    RetirePredecessor {
-        pid: u32,
-        start: u64,
-        confirm_sessions: Vec<String>,
-    },
     #[serde(rename_all = "camelCase")]
     UploadClipboardImage {
         file_name: String,
@@ -2774,14 +2720,6 @@ pub enum DaemonResponse {
     CommitHandoverOk,
     AbortHandoverOk,
     ReleaseRetainedSessionOk,
-    #[serde(rename_all = "camelCase")]
-    ListPredecessorsOk {
-        predecessors: Vec<PredecessorInfo>,
-    },
-    #[serde(rename_all = "camelCase")]
-    RetirePredecessorOk {
-        results: Vec<RetireSessionResult>,
-    },
     #[serde(rename_all = "camelCase")]
     HandoverRejected {
         reason: String,

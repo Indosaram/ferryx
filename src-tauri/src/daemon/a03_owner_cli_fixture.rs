@@ -222,8 +222,6 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
     capabilities.push(crate::hub_runtime::SUPERVISOR_CONVERSE_CAPABILITY);
     capabilities.push(crate::hub_runtime::SUPERVISOR_SETUP_CAPABILITY);
     capabilities.push(crate::daemon::protocol::PASTE_CANCEL_CAPABILITY);
-    #[cfg(unix)]
-    capabilities.push(crate::daemon::protocol::PREDECESSOR_RETIRE_CAPABILITY);
     capabilities.push(crate::hub_runtime::SUPERVISOR_ENGINE_CAPABILITY);
     capabilities.push(crate::hub_runtime::SUPERVISOR_CONTROL_CAPABILITY);
     capabilities.push(crate::daemon::protocol::AGENT_PROMPT_CAPABILITY);

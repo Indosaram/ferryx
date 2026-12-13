@@ -46,18 +46,47 @@ pub const MIN_SESSION_HISTORY_ENV: &str = "FERRYX_MIN_SESSION_HISTORY_BYTES";
 /// default for the same reason as the minimum; an unusable value falls back to the default.
 pub const MAX_SESSION_HISTORY_ENV: &str = "FERRYX_MAX_SESSION_HISTORY_BYTES";
 
+/// Share of physical memory the default budget takes: 5 %. Every daemon generation holds its own
+/// budget, and a 16 GB laptop running the fixed 1.5 GiB default swapped.
+pub const SCROLLBACK_BUDGET_MEMORY_PERCENT: u64 = 5;
+/// Floor of the memory-derived default, so a small machine still keeps useful history.
+pub const MIN_DEFAULT_SCROLLBACK_BUDGET_BYTES: usize = 256 * 1024 * 1024;
+
+/// The default `(budget_bytes, min_session_bytes)` for a machine with `physical_memory` bytes:
+/// [`SCROLLBACK_BUDGET_MEMORY_PERCENT`] of it, between [`MIN_DEFAULT_SCROLLBACK_BUDGET_BYTES`] and
+/// [`DEFAULT_SCROLLBACK_BUDGET_BYTES`]. The per-session floor shrinks with the budget so the daemon
+/// still admits [`MAX_CONCURRENT_SESSIONS`] sessions; a smaller budget trims history, never tabs.
+/// An unknown memory size keeps the fixed defaults. Pure so tests never read the host.
+pub fn default_scrollback_budget(physical_memory: Option<u64>) -> (usize, usize) {
+    let Some(memory) = physical_memory.filter(|memory| *memory > 0) else {
+        return (DEFAULT_SCROLLBACK_BUDGET_BYTES, MIN_SESSION_HISTORY_BYTES);
+    };
+    let share = usize::try_from(memory / 100 * SCROLLBACK_BUDGET_MEMORY_PERCENT).unwrap_or(usize::MAX);
+    let budget = share.clamp(MIN_DEFAULT_SCROLLBACK_BUDGET_BYTES, DEFAULT_SCROLLBACK_BUDGET_BYTES);
+    let min = (budget / MAX_CONCURRENT_SESSIONS).min(MIN_SESSION_HISTORY_BYTES);
+    validated_scrollback_budget(budget, min)
+}
+
 /// The budget/minimum pair for `raw` overrides, falling back to the defaults whenever the pair is
 /// unusable: unparsable, zero, a minimum at or below libghostty's default, or a minimum larger than
 /// the budget. Pure so the deterministic tests never touch the process environment.
 pub fn scrollback_budget_from(raw: (Option<&str>, Option<&str>)) -> (usize, usize) {
+    scrollback_budget_with_default(raw, (DEFAULT_SCROLLBACK_BUDGET_BYTES, MIN_SESSION_HISTORY_BYTES))
+}
+
+/// [`scrollback_budget_from`] with `default` standing in for a side that is not overridden.
+pub fn scrollback_budget_with_default(
+    raw: (Option<&str>, Option<&str>),
+    default: (usize, usize),
+) -> (usize, usize) {
     let budget = raw
         .0
         .and_then(|value| value.trim().parse::<usize>().ok())
-        .unwrap_or(DEFAULT_SCROLLBACK_BUDGET_BYTES);
+        .unwrap_or(default.0);
     let min = raw
         .1
         .and_then(|value| value.trim().parse::<usize>().ok())
-        .unwrap_or(MIN_SESSION_HISTORY_BYTES);
+        .unwrap_or(default.1);
     validated_scrollback_budget(budget, min)
 }
 
@@ -72,12 +101,14 @@ pub fn validated_scrollback_budget(budget: usize, min: usize) -> (usize, usize) 
     (budget, min)
 }
 
-/// The configured `(budget_bytes, min_session_bytes)`. Both values are configuration, so the
-/// admission limit `budget / min` moves with them without a rebuild.
+/// The configured `(budget_bytes, min_session_bytes)`: the environment overrides first, then the
+/// default for this machine's physical memory ([`default_scrollback_budget`]). Both values are
+/// configuration, so the admission limit `budget / min` moves with them without a rebuild.
 pub fn configured_scrollback_budget() -> (usize, usize) {
     let budget = env::var(SCROLLBACK_BUDGET_ENV).ok();
     let min = env::var(MIN_SESSION_HISTORY_ENV).ok();
-    scrollback_budget_from((budget.as_deref(), min.as_deref()))
+    let default = default_scrollback_budget(crate::daemon::resource_usage::physical_memory_bytes());
+    scrollback_budget_with_default((budget.as_deref(), min.as_deref()), default)
 }
 
 /// The per-session cap for a `raw` override: [`MAX_SESSION_HISTORY_BYTES`] unless the value parses
@@ -1663,6 +1694,53 @@ scrollback-limit-lines = 25000
         assert_eq!(
             scrollback_budget_from((Some(budget_text.as_str()), Some(min_text.as_str()))),
             validated_scrollback_budget(deployment.0, deployment.1)
+        );
+    }
+}
+
+#[cfg(test)]
+mod memory_budget_tests {
+    use super::*;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn the_default_budget_is_five_percent_of_memory_within_its_bounds() {
+        // A 16 GB laptop: 5 % is 819 MiB instead of the fixed 1.5 GiB.
+        let (budget, min) = default_scrollback_budget(Some(16 * GIB));
+        assert_eq!(budget, (16 * GIB / 100 * 5) as usize);
+        assert!(budget < DEFAULT_SCROLLBACK_BUDGET_BYTES);
+        // Large machines keep the old ceiling, small ones the floor.
+        assert_eq!(default_scrollback_budget(Some(64 * GIB)).0, DEFAULT_SCROLLBACK_BUDGET_BYTES);
+        assert_eq!(default_scrollback_budget(Some(2 * GIB)).0, MIN_DEFAULT_SCROLLBACK_BUDGET_BYTES);
+        // An unreadable size keeps the fixed pair.
+        let fixed = (DEFAULT_SCROLLBACK_BUDGET_BYTES, MIN_SESSION_HISTORY_BYTES);
+        assert_eq!(default_scrollback_budget(None), fixed);
+        assert_eq!(default_scrollback_budget(Some(0)), fixed);
+        assert!(min > LIBGHOSTTY_DEFAULT_SCROLLBACK_BYTES);
+    }
+
+    #[test]
+    fn a_smaller_budget_trims_history_and_never_admits_fewer_sessions() {
+        for memory in [2 * GIB, 8 * GIB, 16 * GIB, 32 * GIB, 64 * GIB, 512 * GIB] {
+            let (budget, min) = default_scrollback_budget(Some(memory));
+            assert!(
+                budget / min >= MAX_CONCURRENT_SESSIONS,
+                "{memory} bytes of memory admits {} sessions",
+                budget / min
+            );
+            assert!(min <= MIN_SESSION_HISTORY_BYTES);
+            assert_eq!(validated_scrollback_budget(budget, min), (budget, min));
+        }
+    }
+
+    #[test]
+    fn an_override_replaces_only_its_own_side_of_the_memory_default() {
+        let memory_default = default_scrollback_budget(Some(16 * GIB));
+        assert_eq!(scrollback_budget_with_default((None, None), memory_default), memory_default);
+        assert_eq!(
+            scrollback_budget_with_default((Some("268435456"), None), memory_default),
+            (256 * 1024 * 1024, memory_default.1)
         );
     }
 }

@@ -5464,9 +5464,6 @@ impl DaemonServer {
         capabilities.push(crate::hub_runtime::SUPERVISOR_CONVERSE_CAPABILITY.into());
         capabilities.push(crate::hub_runtime::SUPERVISOR_SETUP_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::PASTE_CANCEL_CAPABILITY.into());
-        capabilities.extend(
-            super::session_service::predecessor_retire::capability(is_local).map(str::to_owned),
-        );
         capabilities.push(crate::hub_runtime::SUPERVISOR_ENGINE_CAPABILITY.into());
         capabilities.push(crate::hub_runtime::SUPERVISOR_CONTROL_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::AGENT_PROMPT_CAPABILITY.into());
@@ -8133,6 +8130,8 @@ impl DaemonServer {
             }
             self.clone().spawn_post_handover_drain(Some(legacy.clone()));
         }
+        #[cfg(unix)]
+        self.clone().spawn_predecessor_retirement();
 
         // The ingress outcome is observed and recorded before readiness is released, so a boot
         // that announces itself ready without a usable ingress is reported rather than inferred.
@@ -8862,22 +8861,6 @@ impl DaemonServer {
                         Ok(detail) => DaemonResponse::MachineSessionDetailOk { detail },
                         Err(message) => daemon_error(message),
                     }
-                }
-                Ok(DaemonRequest::ListPredecessors) if !is_local => DaemonResponse::Error {
-                    message: "Listing older daemon generations is available only over the local owner socket".into(),
-                    code: Some("PREDECESSOR_RETIRE_LOCAL_ONLY".into()),
-                    details: None,
-                },
-                Ok(DaemonRequest::ListPredecessors) => self.session_service.list_predecessors().await,
-                Ok(DaemonRequest::RetirePredecessor { .. }) if !is_local => DaemonResponse::Error {
-                    message: "Retiring an older daemon generation is available only over the local owner socket".into(),
-                    code: Some("PREDECESSOR_RETIRE_LOCAL_ONLY".into()),
-                    details: None,
-                },
-                Ok(DaemonRequest::RetirePredecessor { pid, start, confirm_sessions }) => {
-                    self.session_service
-                        .retire_predecessor(pid, start, confirm_sessions, &self.paired_hosts)
-                        .await
                 }
                 Ok(DaemonRequest::RetryRemoteSession { session_id }) => {
                     // Retry must reach the daemon that owns the controller: during a rolling
@@ -12129,6 +12112,28 @@ impl DaemonServer {
                         );
                     }
                 }
+            }
+        });
+    }
+
+    /// Retires older daemon generations this daemon still routes to, without asking anyone: each
+    /// keeps its own scrollback budget and PTY state resident (on a 16 GB machine three of them
+    /// held 2.5 GB). The first pass waits for a cooperative drain to finish on its own, then a
+    /// pass runs every `PASS_INTERVAL` until no route is left. A daemon that is no longer the
+    /// active generation stops: its successor retires it and its routes in turn.
+    #[cfg(unix)]
+    fn spawn_predecessor_retirement(self: Arc<Self>) {
+        use super::session_service::predecessor_retire::{FIRST_PASS_DELAY, PASS_INTERVAL};
+        tokio::spawn(async move {
+            tokio::time::sleep(FIRST_PASS_DELAY).await;
+            loop {
+                if self.handover_manager.status() != super::handover::HandoverStatus::Active
+                    || self.session_router.legacy_peers().is_empty()
+                {
+                    return;
+                }
+                self.session_service.retire_predecessors(&self.paired_hosts).await;
+                tokio::time::sleep(PASS_INTERVAL).await;
             }
         });
     }

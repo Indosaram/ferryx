@@ -270,6 +270,14 @@ pub fn admission_reading(disk_path: &Path) -> AdmissionReading {
     admission_from(memory, disk_free_bytes)
 }
 
+/// This machine's physical memory, read once per process (`hw.memsize`, `/proc/meminfo`
+/// `MemTotal`, `GlobalMemoryStatusEx`); `None` where it cannot be read. A kernel query or a
+/// procfs read, never disk I/O, so it is safe on any thread.
+pub fn physical_memory_bytes() -> Option<u64> {
+    static TOTAL: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *TOTAL.get_or_init(platform::physical_memory)
+}
+
 fn admission_from(memory: MemoryReading, disk_free_bytes: Option<u64>) -> AdmissionReading {
     let memory_available_bytes = match (memory.total_bytes, memory.used_bytes) {
         (Some(total), Some(used)) if used <= total => Some(total - used),
@@ -617,6 +625,12 @@ fn unix_disk_usage(path: &Path) -> (Option<u64>, Option<u64>) {
 mod platform {
     use super::*;
 
+    pub(super) fn physical_memory() -> Option<u64> {
+        std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|text| parse_meminfo(&text).total_bytes)
+    }
+
     pub(super) fn admission(disk_path: &Path) -> (MemoryReading, (Option<u64>, Option<u64>)) {
         let memory = std::fs::read_to_string("/proc/meminfo")
             .map(|text| parse_meminfo(&text))
@@ -710,6 +724,10 @@ mod platform {
             }
             info
         })
+    }
+
+    pub(super) fn physical_memory() -> Option<u64> {
+        sysctl_value::<u64>(c"hw.memsize")
     }
 
     pub(super) fn admission(disk_path: &Path) -> (MemoryReading, (Option<u64>, Option<u64>)) {
@@ -909,6 +927,10 @@ mod platform {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::{GetSystemTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
+    pub(super) fn physical_memory() -> Option<u64> {
+        memory().total_bytes
+    }
+
     pub(super) fn admission(disk_path: &Path) -> (MemoryReading, (Option<u64>, Option<u64>)) {
         (memory(), disk_usage(disk_path))
     }
@@ -1014,6 +1036,10 @@ mod platform {
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 mod platform {
     use super::*;
+
+    pub(super) fn physical_memory() -> Option<u64> {
+        None
+    }
 
     pub(super) fn admission(_: &Path) -> (MemoryReading, (Option<u64>, Option<u64>)) {
         (MemoryReading::default(), (None, None))

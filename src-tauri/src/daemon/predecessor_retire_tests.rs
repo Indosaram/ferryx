@@ -1,6 +1,7 @@
 use super::*;
-use crate::daemon::protocol::RetireSessionOutcome;
-use crate::daemon::session_service::predecessor_retire::{self as retire, PredecessorSignal, RetireTimings};
+use crate::daemon::session_service::predecessor_retire::{
+    self as retire, PredecessorSignal, Refusal, RetireSessionOutcome, RetireSessionResult, RetireTimings,
+};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::sync::atomic::AtomicUsize;
@@ -201,7 +202,7 @@ async fn retire_with(
     start: u64,
     confirm: &[&str],
     signal: &Arc<TestSignal>,
-) -> DaemonResponse {
+) -> Result<Vec<RetireSessionResult>, Refusal> {
     successor.daemon.session_service.retire_predecessor_with(
         pid,
         start,
@@ -212,11 +213,15 @@ async fn retire_with(
     ).await
 }
 
-fn refused(response: &DaemonResponse) -> (Option<&str>, Option<&serde_json::Value>) {
+fn refused(response: &Result<Vec<RetireSessionResult>, Refusal>) -> (Option<&str>, Option<&serde_json::Value>) {
     match response {
-        DaemonResponse::Error { code, details, .. } => (code.as_deref(), details.as_ref()),
-        other => panic!("expected a refusal, got {other:?}"),
+        Err(refusal) => (Some(refusal.code), refusal.details.as_ref()),
+        Ok(results) => panic!("expected a refusal, got {results:?}"),
     }
+}
+
+fn retired(response: Result<Vec<RetireSessionResult>, Refusal>) -> Vec<RetireSessionResult> {
+    response.unwrap_or_else(|refusal| panic!("expected a retirement, got {refusal:?}"))
 }
 
 fn session_ids(details: Option<&serde_json::Value>) -> Vec<String> {
@@ -226,11 +231,9 @@ fn session_ids(details: Option<&serde_json::Value>) -> Vec<String> {
 #[test]
 fn retire_keeps_a_busy_handover_refusal_apart_from_an_unavailable_host() {
     let busy = retire::retain_refusal(format!("{}: handover is committing", crate::daemon::handover::HANDOVER_BUSY));
-    assert_eq!(refused(&busy).0, Some(crate::daemon::handover::HANDOVER_BUSY));
-    let retired = retire::retain_refusal("HOST_UNAVAILABLE".into());
-    assert_eq!(refused(&retired).0, Some("HOST_UNAVAILABLE"));
-    let full = retire::retain_refusal("CAPACITY_EXCEEDED".into());
-    assert_eq!(refused(&full).0, Some("HOST_UNAVAILABLE"));
+    assert_eq!(busy.code, crate::daemon::handover::HANDOVER_BUSY);
+    assert_eq!(retire::retain_refusal("HOST_UNAVAILABLE".into()).code, retire::HOST_UNAVAILABLE);
+    assert_eq!(retire::retain_refusal("CAPACITY_EXCEEDED".into()).code, retire::HOST_UNAVAILABLE);
 }
 
 /// Every refusal leaves the predecessor exactly as it was: alive, still routed, nothing signalled.
@@ -337,7 +340,7 @@ async fn retire_adopts_every_session_a_draining_predecessor_releases_without_sig
 
     let response = retire_with(&successor, predecessor.stand_in.pid, predecessor.stand_in.start, &["drain-b", "drain-a"], &signal).await;
 
-    let DaemonResponse::RetirePredecessorOk { results } = response else { panic!("{response:?}") };
+    let results = retired(response);
     assert_eq!(results.len(), 2);
     assert!(results.iter().all(|result| result.outcome == RetireSessionOutcome::Drained && result.code.is_none()), "{results:?}");
     assert_eq!(signal.calls(), 0, "a fully drained predecessor retires itself");
@@ -359,7 +362,7 @@ async fn retire_signals_pre_drain_predecessor_once_and_restores_its_sessions_her
 
     let response = retire_with(&successor, predecessor.stand_in.pid, predecessor.stand_in.start, &["kept-ssh"], &signal).await;
 
-    let DaemonResponse::RetirePredecessorOk { results } = response else { panic!("{response:?}") };
+    let results = retired(response);
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].session_id, "kept-ssh");
     assert_eq!(results[0].outcome, RetireSessionOutcome::Restored, "{results:?}");
@@ -396,7 +399,7 @@ async fn restored_session_leaves_the_route_of_a_dead_older_generation() {
 
     let response = retire_with(&successor, predecessor.stand_in.pid, predecessor.stand_in.start, &["kept-ssh"], &signal).await;
 
-    let DaemonResponse::RetirePredecessorOk { results } = response else { panic!("{response:?}") };
+    let results = retired(response);
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].outcome, RetireSessionOutcome::Restored, "{results:?}");
     assert!(results[0].code.is_none());
@@ -427,13 +430,12 @@ async fn retire_signals_idle_predecessor_once_and_prunes_its_route() {
 
     let response = retire_with(&successor, predecessor.stand_in.pid, predecessor.stand_in.start, &[], &signal).await;
 
-    let DaemonResponse::RetirePredecessorOk { results } = response else { panic!("{response:?}") };
+    let results = retired(response);
     assert!(results.is_empty());
     assert_eq!(signal.calls(), 1);
     assert!(!predecessor.stand_in.alive());
     assert!(successor.daemon.session_router.legacy_peers().is_empty());
-    let listed = successor.daemon.session_service.list_predecessors().await;
-    assert!(matches!(listed, DaemonResponse::ListPredecessorsOk { ref predecessors } if predecessors.is_empty()), "{listed:?}");
+    assert!(successor.daemon.session_service.list_predecessors().await.is_empty());
 }
 
 #[tokio::test]
@@ -483,9 +485,8 @@ async fn list_predecessors_reports_the_live_generation_and_its_own_sessions() {
     hold_ssh(predecessor.daemon(), "listed-ssh");
     let (successor, _peer) = successor_of(&predecessor, &["listed-ssh"]);
 
-    let response = request_response(&successor.daemon, serde_json::json!({"type":"listPredecessors"})).await;
+    let predecessors = successor.daemon.session_service.list_predecessors().await;
 
-    let DaemonResponse::ListPredecessorsOk { predecessors } = response else { panic!("{response:?}") };
     assert_eq!(predecessors.len(), 1);
     assert_eq!(predecessors[0].pid, predecessor.stand_in.pid);
     assert_eq!(predecessors[0].start, predecessor.stand_in.start);
@@ -562,8 +563,7 @@ async fn chained_predecessor_lists_and_retires_only_its_own_sessions() {
     let signal_a = TestSignal::new(&a);
     let signal_b = TestSignal::new(&b);
 
-    let response = request_response(&successor.daemon, serde_json::json!({"type":"listPredecessors"})).await;
-    let DaemonResponse::ListPredecessorsOk { predecessors } = response else { panic!("{response:?}") };
+    let predecessors = successor.daemon.session_service.list_predecessors().await;
     let listed = |pid: u32| predecessors.iter().find(|info| info.pid == pid).map(|info| info.session_ids.clone());
     assert_eq!(listed(b.stand_in.pid), Some(vec!["b-ssh".to_owned()]), "B's answer without A's session");
     assert_eq!(listed(a.stand_in.pid), Some(vec!["a-ssh".to_owned()]));
@@ -578,7 +578,7 @@ async fn chained_predecessor_lists_and_retires_only_its_own_sessions() {
     // B confirmed with only its own session: B alone is signalled, only `b-ssh` is restored, and
     // `a-ssh` stays routed to A, which still runs it.
     let response = retire_with(&successor, b.stand_in.pid, b.stand_in.start, &["b-ssh"], &signal_b).await;
-    let DaemonResponse::RetirePredecessorOk { results } = response else { panic!("{response:?}") };
+    let results = retired(response);
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].session_id, "b-ssh");
     assert_eq!(results[0].outcome, RetireSessionOutcome::Restored);
@@ -622,18 +622,6 @@ async fn chained_predecessor_is_refused_while_it_is_the_only_route_to_an_older_s
     assert_chain_untouched(&a, &b, &successor, None, &peer_b, &[&signal_b]);
 }
 
-#[tokio::test]
-async fn predecessor_retirement_is_advertised_on_unix_local_transport() {
-    let dir = private_dir();
-    let daemon = generation(dir.path());
-
-    let response = request_response(&daemon.daemon, serde_json::json!({"type":"getCapabilities"})).await;
-
-    let DaemonResponse::CapabilitiesOk { capabilities } = response else { panic!("{response:?}") };
-    assert!(capabilities.iter().any(|name| name == crate::daemon::protocol::PREDECESSOR_RETIRE_CAPABILITY));
-    assert_eq!(retire::capability(false), None, "never offered beyond the local owner socket");
-}
-
 #[test]
 fn runtime_version_reads_the_staged_generation_segment() {
     assert_eq!(
@@ -645,17 +633,84 @@ fn runtime_version_reads_the_staged_generation_segment() {
     assert_eq!(retire::runtime_version(Path::new("/x/daemon-runtime/nohash/ferryx")), None);
 }
 
-#[test]
-fn retire_wire_shape_is_camel_case() {
-    let request: DaemonRequest = serde_json::from_value(serde_json::json!({
-        "type": "retirePredecessor", "pid": 7, "start": 9, "confirmSessions": ["a"]
-    })).unwrap();
-    assert!(matches!(request, DaemonRequest::RetirePredecessor { pid: 7, start: 9, ref confirm_sessions } if confirm_sessions == &["a"]));
-    let result = crate::daemon::protocol::RetireSessionResult {
-        session_id: "a".into(), outcome: RetireSessionOutcome::Failed, code: Some(retire::RESTORE_FAILED.into()), details: None,
-    };
-    assert_eq!(
-        serde_json::to_value(DaemonResponse::RetirePredecessorOk { results: vec![result] }).unwrap(),
-        serde_json::json!({"type":"retirePredecessorOk","results":[{"sessionId":"a","outcome":"failed","code":"RESTORE_FAILED"}]}),
-    );
+/// Signals any of several in-process predecessors, telling them apart by the socket they serve.
+struct FleetSignal {
+    targets: Vec<Arc<Predecessor>>,
+    signalled: std::sync::Mutex<Vec<u32>>,
+}
+
+impl FleetSignal {
+    fn new(targets: &[&Arc<Predecessor>]) -> Arc<Self> {
+        Arc::new(Self {
+            targets: targets.iter().map(|target| Arc::clone(target)).collect(),
+            signalled: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    fn signalled(&self) -> Vec<u32> {
+        self.signalled.lock().unwrap().clone()
+    }
+}
+
+impl PredecessorSignal for FleetSignal {
+    fn terminate(&self, pid: u32) -> std::io::Result<()> {
+        let target = self.targets.iter().find(|target| target.stand_in.pid == pid)
+            .expect("only a listed predecessor is ever signalled");
+        self.signalled.lock().unwrap().push(pid);
+        target.exit();
+        Ok(())
+    }
+
+    fn peer_pid(&self, stream: &tokio::net::UnixStream) -> Option<u32> {
+        let served = stream.peer_addr().ok()?.as_pathname()?.to_path_buf();
+        self.targets.iter().find(|target| target.socket == served).map(|target| target.stand_in.pid)
+    }
+
+    fn pids_running(&self, _executable: &Path) -> Vec<u32> {
+        Vec::new()
+    }
+}
+
+#[tokio::test]
+async fn an_automatic_pass_retires_a_whole_chain_and_keeps_every_session() {
+    let (a, b, successor, _peer_a, _peer_b) = chain(true);
+    let signal = FleetSignal::new(&[&a, &b]);
+
+    let retired = successor.daemon.session_service.retire_predecessors_with(
+        &successor.daemon.paired_hosts, Arc::clone(&signal) as Arc<dyn PredecessorSignal>, FAST,
+    ).await;
+
+    assert_eq!(retired, 2);
+    let mut signalled = signal.signalled();
+    signalled.sort_unstable();
+    let mut expected = vec![a.stand_in.pid, b.stand_in.pid];
+    expected.sort_unstable();
+    assert_eq!(signalled, expected, "each generation is signalled exactly once");
+    assert!(!a.stand_in.alive() && !b.stand_in.alive());
+    assert!(successor.daemon.session_router.legacy_peers().is_empty());
+    for id in ["a-ssh", "b-ssh"] {
+        assert!(successor.daemon.terminal_service.remote().contains(id), "{id} must be restored here");
+        assert!(successor.daemon.session_router.find_legacy_peer_for_session(id).is_none());
+        successor.daemon.terminal_service.remote().close(id).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn an_automatic_pass_leaves_a_generation_with_a_local_terminal_running() {
+    let predecessor = Arc::new(predecessor(private_dir()));
+    let (pty, _output) = predecessor.daemon().terminal_service.pty_manager()
+        .spawn(portable_pty::CommandBuilder::new("/bin/cat"), 80, 24)
+        .expect("spawn a live pty session");
+    let (successor, _peer) = successor_of(&predecessor, &[pty.as_str()]);
+    let signal = FleetSignal::new(&[&predecessor]);
+
+    let retired = successor.daemon.session_service.retire_predecessors_with(
+        &successor.daemon.paired_hosts, Arc::clone(&signal) as Arc<dyn PredecessorSignal>, FAST,
+    ).await;
+
+    assert_eq!(retired, 0);
+    assert!(signal.signalled().is_empty(), "a local terminal would end with the process");
+    assert!(predecessor.stand_in.alive());
+    assert_eq!(successor.daemon.session_router.legacy_peers().len(), 1, "the route stays for the next pass");
+    predecessor.daemon().terminal_service.close_session(&pty).await.unwrap();
 }
