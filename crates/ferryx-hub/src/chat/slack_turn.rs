@@ -1902,26 +1902,40 @@ async fn run_admitted_turn(config: &SlackTurnConfig, pool: &SqlitePool, admitted
         // explicit unavailable reply, never an omo turn. Other users keep their omo turn.
         Err(_) => super::slack_supervisor::refuse_without_engine(pool, &admitted).await,
     };
-    if !supervised {
-        Box::pin(run_session_turn(
-            config,
-            pool,
-            SessionTurn {
-                key: admitted.key,
-                reply_channel: Some(admitted.channel),
-                reply_thread: admitted.reply_thread,
-                status_ts: Some(admitted.message_ts),
-                text,
-                background: false,
-            },
-        ))
-        .await;
+    if supervised {
+        return;
     }
+    // The owner is never answered by omo: a message of his that the supervisor did not take (a
+    // slash-command turn, or no supervisor owner set up for him) gets a typed refusal instead.
+    if is_owner(config, pool, &admitted.user).await {
+        super::slack_supervisor::refuse_owner_route(pool, &admitted).await;
+        return;
+    }
+    Box::pin(run_session_turn(
+        config,
+        pool,
+        SessionTurn {
+            key: admitted.key,
+            reply_channel: Some(admitted.channel),
+            reply_thread: admitted.reply_thread,
+            status_ts: Some(admitted.message_ts),
+            text,
+            background: false,
+        },
+    ))
+    .await;
 }
 
 /// The hub owner: the first allowed user.
 fn owner_id(config: &SlackTurnConfig) -> Option<&str> {
     config.allowed_users.first().map(String::as_str)
+}
+
+/// Whether `user` is the owner, whose turns only the supervisor answers: the hub's Slack owner
+/// ([`owner_id`]), or the Slack user of a supervisor owner principal.
+pub(crate) async fn is_owner(config: &SlackTurnConfig, pool: &SqlitePool, user: &str) -> bool {
+    owner_id(config) == Some(user)
+        || super::slack_supervisor::owner_principal(pool, None, user).await.is_some()
 }
 
 /// The owner's reply in a thread where the bot promised later work: a promise he calls off is
@@ -2067,8 +2081,8 @@ async fn owner_reaction(config: &SlackTurnConfig, pool: &SqlitePool, payload: &V
 
 /// The Slack side of the hub's delivery: every 5s it sweeps reply commitments and report
 /// lessons, and posts the owner alerts queued in `chat_outbox` to their session's channel. Lane
-/// events are not dispatched here: the supervisor engine (`supervisor::system_work::serve`) is
-/// their only loop, and without an engine they stay queued.
+/// events are not dispatched here: the supervisor engine (`supervisor::system_work::serve`)
+/// runs them, and without an engine `system_work::serve_without_engine` relays them as received.
 pub async fn serve_slack_delivery(pool: SqlitePool, lead: String) {
     let mut ticks = tokio::time::interval(std::time::Duration::from_secs(5));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -3132,10 +3146,11 @@ mod tests {
         }
     }
 
-    /// Without an engine nothing else runs a lane event as a model turn: the Slack delivery
-    /// tick drains the outbox only, and the event stays queued for the engine.
+    /// The Slack delivery tick never takes a lane event as a model turn: it sweeps and drains
+    /// the outbox only. Lane events belong to the engine loop or, on a hub without an engine,
+    /// to `system_work::relay_without_engine`.
     #[tokio::test]
-    async fn without_an_engine_the_slack_delivery_tick_leaves_lane_events_queued() {
+    async fn the_slack_delivery_tick_takes_no_lane_event() {
         use crate::supervisor::system_work::tests as system;
         let pool = system::owner_pool().await;
         system::queue_event(&pool, &system::dm(), "cron_problem", "a cron job failed").await;
@@ -3146,6 +3161,6 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(open, 1, "the lane_events row is still queued");
+        assert_eq!(open, 1, "the lane_events row is left to its own loop");
     }
 }

@@ -1782,6 +1782,29 @@ pub async fn refuse_without_engine(pool: &SqlitePool, admitted: &Admitted) -> bo
     true
 }
 
+/// The owner's message the supervisor cannot take on this path: a slash-command turn.
+pub const OWNER_SLASH_NOTICE: &str = "SUPERVISOR_OWNER_ROUTE: your messages are answered by your supervisor, and a slash-command turn does not reach it, so nothing was started. Send it as a DM, or mention the bot in a thread.";
+
+/// The owner's message on a hub that has no supervisor owner for him.
+pub const OWNER_NOT_SET_UP_NOTICE: &str = "SUPERVISOR_NOT_SET_UP: your messages are answered by your supervisor, but this hub has no supervisor owner for you yet, so nothing was started. Run `ferryx hub setup` (or the desktop Supervisor setup) first.";
+
+/// Answers the owner's message that no supervisor route took ([`route_owner`] read it as not
+/// the supervisor's: a slash-command turn has no event, or no supervisor owner principal
+/// matches him) with a typed notice in its thread. omo never answers the owner.
+pub async fn refuse_owner_route(pool: &SqlitePool, admitted: &Admitted) {
+    let team = team_of(admitted);
+    let notice = match owner_principal(pool, team.as_deref(), &admitted.user).await {
+        Some(_) => OWNER_SLASH_NOTICE,
+        None => OWNER_NOT_SET_UP_NOTICE,
+    };
+    let storage_key = admitted.key.storage_key();
+    persist_session(pool, &admitted.key).await;
+    if let Err(error) = super::transcript::record(pool, &storage_key, "assistant", notice).await {
+        tracing::warn!(%error, "the owner route refusal was not stored");
+    }
+    super::slack_turn::post(&admitted.channel, admitted.reply_thread.as_deref(), notice).await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3404,6 +3427,50 @@ mod tests {
         )
         .unwrap();
         assert!(!refuse_without_engine(&pool, &stranger).await);
+    }
+
+    /// A slash-command turn (`/omo-thread` with a starter, `/omo-steer`) has no Slack event, so
+    /// no supervisor route takes it. For the owner it never becomes an omo turn, engine or not:
+    /// he gets the typed route notice, and with no supervisor owner set up for him the setup
+    /// notice. A stranger's slash turn is not refused (it keeps its omo turn).
+    #[tokio::test]
+    async fn an_owner_slash_turn_never_runs_omo_and_gets_a_typed_notice() {
+        let config = slack_config(false);
+        let slash = |user: &str, channel: &str, ts: &str| crate::chat::slack_turn::Admitted {
+            key: crate::chat::session::SessionKey::new("slack", Some("T1"), channel, Some(ts), user),
+            channel: channel.into(),
+            reply_thread: Some(ts.into()),
+            message_ts: ts.into(),
+            user: user.into(),
+            text: WORK.into(),
+            files: Vec::new(),
+            event: Value::Null,
+            dm: false,
+            bot_user: String::new(),
+        };
+        for (set_up, with_engine, channel, notice) in [
+            (true, false, "C-slash-1", OWNER_SLASH_NOTICE),
+            (true, true, "C-slash-2", OWNER_SLASH_NOTICE),
+            (false, false, "C-slash-3", OWNER_NOT_SET_UP_NOTICE),
+        ] {
+            let pool = if set_up { owner_pool().await.0 } else { crate::storage::memory().await.unwrap() };
+            let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
+            let fake: Arc<dyn SupervisorConversation> = FakeConversation::new(&pool, false, "should not run");
+            let turn = handle(&config, &pool, slash("UOWNER", channel, "8101.000001"));
+            let handled = with_test_api(base, "xoxb-test".into(), async {
+                if with_engine {
+                    TEST_CONVERSATION.scope(fake, turn).await
+                } else {
+                    turn.await
+                }
+            })
+            .await;
+            assert!(handled, "{channel}");
+            let posts = posted(&calls);
+            assert_eq!(posts.len(), 1, "only the notice, no omo turn or status: {posts:?}");
+            assert_eq!(posts[0]["text"], notice, "{channel}");
+            assert_eq!(goals(&pool).await, 0);
+        }
     }
 
     fn engine_health(
