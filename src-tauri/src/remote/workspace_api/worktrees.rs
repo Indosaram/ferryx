@@ -25,6 +25,11 @@ struct Query {
     ws_id: Option<String>,
     slug: Option<String>,
 }
+/// A lock the user (or another tool) placed. A `ferryx:<session>` lock is session custody: the
+/// live-session check reports it as `WORKTREE_BUSY`, and a stale one is refused by the manager.
+fn user_lock(locked: Option<&str>) -> Option<&str> {
+    locked.filter(|reason| crate::worktree::naming::parse_lock_holder(reason).is_none())
+}
 fn domain(error: WorktreeError) -> String {
     match error {
         WorktreeError::LockedByActiveSessions { .. } => "WORKTREE_BUSY".into(),
@@ -540,8 +545,8 @@ pub(crate) async fn owner_mutation(
                         .into_iter()
                         .find(|row| std::path::Path::new(&row.path) == path)
                         .ok_or("WORKTREE_NOT_FOUND")?;
-                    if let Some(reason) = row.locked.clone() {
-                        return Ok(typed(WorktreeError::WorktreeLocked { path, reason }));
+                    if let Some(reason) = user_lock(row.locked.as_deref()) {
+                        return Ok(typed(WorktreeError::WorktreeLocked { path, reason: reason.to_owned() }));
                     }
                     let live_session_ids = sessions(&state, &path)?;
                     if !live_session_ids.is_empty() {
@@ -698,7 +703,7 @@ pub async fn legacy(
                         .find(|row| row.path == path)
                         .ok_or("WORKTREE_NOT_FOUND")?;
                     let event_row = project_worktree(&workspace, &manager, &row)?;
-                    if row.locked.is_some() {
+                    if user_lock(row.locked.as_deref()).is_some() {
                         return Err("WORKTREE_LOCKED".into());
                     }
                     let removed = manager.delete_worktree_and_branch(&path, delete_branch);
@@ -861,7 +866,7 @@ pub async fn mutate_worktree(
                         }
                         let row = target(&payload.workspace_id, &payload.worktree, &manager)?;
                         event_row = row.clone();
-                        if row.locked.is_some() {
+                        if user_lock(row.locked.as_deref()).is_some() {
                             return Err("WORKTREE_LOCKED".into());
                         }
                         if !sessions(state, &path)?.is_empty() {
