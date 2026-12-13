@@ -45,6 +45,16 @@ pub struct NotificationTarget {
 }
 
 impl NotificationTarget {
+    /// Whether this target identifies a routable destination: either a non-empty
+    /// `(workspace_id, session_id)` terminal pane or a non-empty `(account_id, email_id)` mail item.
+    pub fn is_valid(&self) -> bool {
+        if let Some(mail) = &self.mail {
+            !mail.account_id.trim().is_empty() && !mail.email_id.trim().is_empty()
+        } else {
+            !self.workspace_id.trim().is_empty() && !self.session_id.trim().is_empty()
+        }
+    }
+
     /// Stable per-target key used by the ordering fence and Linux click-waiter registry.
     pub fn fence_key(&self) -> (String, String) {
         if let Some(mail) = &self.mail {
