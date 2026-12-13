@@ -100,6 +100,90 @@ pub(crate) fn remove_request(runtime_dir: &Path) {
     }
 }
 
+/// Code a candidate records when it ended without taking over for any reason other than the
+/// predecessor's busy commit gate.
+pub(crate) const OUTCOME_ABORTED: &str = "HANDOVER_ABORTED";
+
+/// What a request-admitted HandoverCandidate that did not take over leaves for the GUI that asked
+/// for the upgrade. The GUI only learns "RequestUpgrade accepted"; the commit is decided later
+/// between the candidate and the predecessor, so without this record a GUI cannot tell a busy
+/// predecessor (retry later) from any other abort.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CandidateOutcome {
+    pub generation_key: String,
+    /// `handover::HANDOVER_BUSY` when the predecessor refused the commit with its retryable busy
+    /// outcome, else [`OUTCOME_ABORTED`].
+    pub code: String,
+    /// Expiry of the handover request this candidate was admitted under: the predecessor's receipt
+    /// of RequestUpgrade plus [`REQUEST_TTL_MS`]. A request written for the GUI's current attempt
+    /// therefore expires no earlier than its send time plus the TTL; a GUI accepts only such a
+    /// record, so one left by an earlier request (up to a TTL before) is never mistaken for it.
+    pub request_expires_at_unix_ms: u64,
+}
+
+pub(crate) fn outcome_path(runtime_dir: &Path, generation_key: &str) -> PathBuf {
+    runtime_dir.join(format!("handover-outcome-{generation_key}.json"))
+}
+
+/// Writes the outcome atomically with mode 0600. Blocking.
+pub(crate) fn write_outcome(runtime_dir: &Path, outcome: &CandidateOutcome) -> Result<(), String> {
+    write_record_atomic(&outcome_path(runtime_dir, &outcome.generation_key), outcome)
+}
+
+/// Records why this request-admitted candidate did not take over, next to the predecessor's
+/// legacy socket (its runtime dir, where the GUI sent RequestUpgrade). A failure costs only the
+/// GUI's retry decision, never the abort, so it is logged.
+pub(crate) async fn record_candidate_outcome(
+    legacy_socket_path: &Path,
+    code: &str,
+    request_expires_at_unix_ms: u64,
+) {
+    let (Some(runtime_dir), Some(generation_key)) =
+        (legacy_socket_path.parent().map(Path::to_path_buf), own_generation_key())
+    else {
+        tracing::warn!(code, "No runtime dir or generation key to record the handover outcome under");
+        return;
+    };
+    let outcome = CandidateOutcome {
+        generation_key,
+        code: code.to_string(),
+        request_expires_at_unix_ms,
+    };
+    let written = crate::ipc::run_blocking(move || {
+        write_outcome(&runtime_dir, &outcome).map_err(crate::ipc::IpcError::internal)
+    })
+    .await;
+    if let Err(error) = written {
+        tracing::warn!(%error, code, "Could not record the handover outcome");
+    }
+}
+
+/// Reads and removes the outcome for `generation_key` when its request was written at or after
+/// `requested_at_unix_ms`, i.e. its expiry is at least `requested_at_unix_ms + REQUEST_TTL_MS`
+/// (the predecessor sets expiry = its receipt + TTL, and receipt follows the send). Any record
+/// expiring earlier belongs to an earlier request; it is removed and ignored. Blocking.
+pub(crate) fn take_outcome(
+    runtime_dir: &Path,
+    generation_key: &str,
+    requested_at_unix_ms: u64,
+) -> Option<CandidateOutcome> {
+    let path = outcome_path(runtime_dir, generation_key);
+    let outcome = match read_record::<CandidateOutcome>(&path) {
+        Ok(Some(outcome)) => outcome,
+        Ok(None) => return None,
+        Err(error) => {
+            tracing::warn!(%error, "Ignoring an unreadable handover outcome");
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
+    };
+    let _ = std::fs::remove_file(&path);
+    (outcome.generation_key == generation_key
+        && outcome.request_expires_at_unix_ms >= requested_at_unix_ms.saturating_add(REQUEST_TTL_MS))
+        .then_some(outcome)
+}
+
 /// The generation key of an executable staged under `root`: the first path component below the
 /// root. None when the executable is not strictly inside a generation dir of `root`.
 pub(crate) fn generation_key_under(root: &Path, executable: &Path) -> Option<String> {
@@ -322,6 +406,32 @@ mod tests {
             self.calls.borrow_mut().push(request.generation_key.clone());
             Ok(CandidateStart::Started)
         }
+    }
+
+    #[test]
+    fn take_outcome_returns_the_current_attempts_record_once_and_ignores_an_older_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let outcome = |expires| CandidateOutcome {
+            generation_key: KEY.to_string(),
+            code: crate::daemon::handover::HANDOVER_BUSY.to_string(),
+            request_expires_at_unix_ms: expires,
+        };
+        write_outcome(dir.path(), &outcome(1_000)).unwrap();
+        assert_eq!(take_outcome(dir.path(), KEY, 2_000), None, "a record from before the request");
+        assert!(!outcome_path(dir.path(), KEY).exists(), "the stale record is removed");
+
+        // Written for a request received after 2_000 - REQUEST_TTL_MS but before 2_000: its expiry
+        // falls inside (requested_at, requested_at + TTL), so it is an earlier request's record.
+        for expires in [2_001, 2_000 + REQUEST_TTL_MS - 1] {
+            write_outcome(dir.path(), &outcome(expires)).unwrap();
+            assert_eq!(take_outcome(dir.path(), KEY, 2_000), None, "expires {expires} predates the request");
+            assert!(!outcome_path(dir.path(), KEY).exists(), "the stale record is removed");
+        }
+
+        write_outcome(dir.path(), &outcome(32_000)).unwrap();
+        assert_eq!(take_outcome(dir.path(), "other-key", 2_000), None);
+        assert_eq!(take_outcome(dir.path(), KEY, 2_000), Some(outcome(32_000)));
+        assert_eq!(take_outcome(dir.path(), KEY, 2_000), None, "a record is consumed once");
     }
 
     #[test]

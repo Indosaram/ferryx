@@ -1891,6 +1891,94 @@ pub(crate) fn upgrade_route(hello: Option<&crate::daemon::control::HelloReply>) 
 /// definitive answer.
 const UPGRADE_RETRY_COOLDOWN: Duration = Duration::from_secs(60);
 
+/// Waits before each new RequestUpgrade after a candidate reported the predecessor's HANDOVER_BUSY
+/// commit refusal. The predecessor (any version since control-v1, 2026.1213.1 included) refuses a
+/// commit while a request it admitted before the commit gate closed is still running after 5 s;
+/// a request it forwards to an older generation may legitimately run 15 s (proxy.rs handshake
+/// 5 s + reply 10 s). The commit is only retried later, so the GUI's own startup burst and any
+/// slow forwarded request have time to finish, and the predecessor is never held in Prepared.
+pub(crate) const HANDOVER_BUSY_RETRY_DELAYS: [Duration; 3] =
+    [Duration::from_secs(10), Duration::from_secs(30), Duration::from_secs(60)];
+
+/// How long an accepted RequestUpgrade is watched for its result: the request's 30 s expiry, plus
+/// the candidate's abort and the decision record.
+const HANDOVER_RESULT_WINDOW: Duration =
+    Duration::from_millis(crate::daemon::handover_request::REQUEST_TTL_MS + 30_000);
+
+/// What became of an accepted RequestUpgrade.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HandoverResult {
+    /// The control endpoint now answers as the requested generation.
+    TookOver,
+    /// The candidate gave up and recorded this structured code (`CandidateOutcome::code`).
+    Aborted(String),
+    /// Neither within the watch window (e.g. a candidate older than the outcome record).
+    Unknown,
+}
+
+/// Delay before the next RequestUpgrade, or None to stop. Only the predecessor's busy commit
+/// gate is retried, at most `delays.len()` times; any other result ends the attempt.
+pub(crate) fn handover_retry_delay(
+    result: &HandoverResult,
+    retries_done: usize,
+    delays: &[Duration],
+) -> Option<Duration> {
+    match result {
+        HandoverResult::Aborted(code) if code == crate::daemon::handover::HANDOVER_BUSY => {
+            delays.get(retries_done).copied()
+        }
+        _ => None,
+    }
+}
+
+/// Whether the control endpoint in `runtime_dir` answers Hello as `generation_key` (the requested
+/// generation took over). Any failure to ask, bounded at 2 s, is false.
+async fn control_reports_generation(runtime_dir: &Path, generation_key: &str) -> bool {
+    use crate::daemon::control::{self, ControlConnection, ControlReply, ControlRequest};
+    let hello = tokio::time::timeout(Duration::from_secs(2), async {
+        match control::connect(runtime_dir).await {
+            Ok(ControlConnection::Connected(mut client)) => client.call(&ControlRequest::Hello).await.ok(),
+            _ => None,
+        }
+    })
+    .await;
+    matches!(
+        hello,
+        Ok(Some(ControlReply::Hello(hello))) if hello.generation_key.as_deref() == Some(generation_key)
+    )
+}
+
+/// Watches an accepted RequestUpgrade until the candidate recorded an outcome or the control
+/// endpoint answers as `generation_key`, polling once a second for at most `window`.
+pub(crate) async fn await_handover_result(
+    runtime_dir: &Path,
+    generation_key: &str,
+    requested_at_unix_ms: u64,
+    window: Duration,
+) -> HandoverResult {
+    let deadline = tokio::time::Instant::now() + window;
+    loop {
+        let dir = runtime_dir.to_path_buf();
+        let key = generation_key.to_string();
+        let recorded = crate::ipc::run_blocking(move || {
+            Ok(crate::daemon::handover_request::take_outcome(&dir, &key, requested_at_unix_ms))
+        })
+        .await;
+        match recorded {
+            Ok(Some(outcome)) => return HandoverResult::Aborted(outcome.code),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, "Could not read the handover outcome"),
+        }
+        if control_reports_generation(runtime_dir, generation_key).await {
+            return HandoverResult::TookOver;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return HandoverResult::Unknown;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 /// How long a local write or resize refused with HANDOVER_BUSY is retried. The refusal is given
 /// only while a handover commit is decided, and nothing was written. The commit may hold that
 /// gate for its whole in-flight drain, so a shorter budget would fail keystrokes the commit
@@ -1926,7 +2014,13 @@ pub(crate) enum ControlUpgradeOutcome {
     /// The daemon does not offer a handover upgrade; only Hello was sent.
     Unsupported,
     /// RequestUpgrade accepted: the successor generation job was started as a handover candidate.
-    Accepted,
+    /// The commit is decided later between that candidate and this daemon.
+    Accepted {
+        /// The staged generation the candidate runs.
+        generation_key: String,
+        /// When RequestUpgrade was sent, to tell this attempt's candidate outcome from older ones.
+        requested_at_unix_ms: u64,
+    },
     /// RequestUpgrade answered with this failure code; the daemon keeps serving.
     Refused(String),
 }
@@ -1960,12 +2054,17 @@ where
         UpgradeRoute::RequestUpgrade => {}
     }
     let staged = stage().await?;
+    let generation_key = staged.key;
     let request = ControlRequest::RequestUpgrade {
         staged_executable: staged.executable.to_string_lossy().into_owned(),
-        generation_key: Some(staged.key),
+        generation_key: Some(generation_key.clone()),
     };
+    let requested_at_unix_ms = crate::daemon::owner_admission::unix_now_ms();
     match client.call(&request).await {
-        Ok(ControlReply::UpgradeAccepted) => Ok(ControlUpgradeOutcome::Accepted),
+        Ok(ControlReply::UpgradeAccepted) => Ok(ControlUpgradeOutcome::Accepted {
+            generation_key,
+            requested_at_unix_ms,
+        }),
         Ok(ControlReply::Failed(failure)) => Ok(ControlUpgradeOutcome::Refused(failure.code)),
         Ok(other) => Err(format!("unexpected RequestUpgrade reply: {other:?}")),
         Err(error) => Err(format!("RequestUpgrade failed: {error}")),
@@ -3466,7 +3565,7 @@ impl DaemonClient {
             .await
             .map_err(IpcError::internal)?;
         Ok(match outcome {
-            ControlUpgradeOutcome::Accepted => DaemonResponse::UpgradeScheduled,
+            ControlUpgradeOutcome::Accepted { .. } => DaemonResponse::UpgradeScheduled,
             ControlUpgradeOutcome::LegacyDaemonLeftAlone
             | ControlUpgradeOutcome::Unsupported
             | ControlUpgradeOutcome::Refused(_) => DaemonResponse::UpgradeUnsupported,
@@ -3663,6 +3762,8 @@ impl DaemonClient {
             daemon_mtime_ms,
             own_mtime,
             stage_own_runtime,
+            &HANDOVER_BUSY_RETRY_DELAYS,
+            HANDOVER_RESULT_WINDOW,
         ));
     }
 
@@ -3697,8 +3798,10 @@ impl DaemonClient {
         daemon_mtime_ms: Option<u64>,
         own_mtime: Option<u64>,
         stage: F,
+        busy_retry_delays: &'static [Duration],
+        result_window: Duration,
     ) where
-        F: FnOnce() -> Fut,
+        F: Fn() -> Fut,
         Fut: std::future::Future<Output = Result<crate::daemon::runtime_stage::StagedRuntime, String>>,
     {
         let own_version = env!("CARGO_PKG_VERSION");
@@ -3709,70 +3812,105 @@ impl DaemonClient {
         // A keeper is what makes an exported session outlive the daemon that serves it. Without a
         // live keeper the sessions this daemon holds die with it, so a handover with live sessions
         // is unsafe no matter which version is running.
-        let keeper_live = {
-            use crate::daemon::crash_supervisor::KeeperPresence as _;
-            crate::daemon::crash_supervisor::KeeperSocketProbe::for_runtime()
-                .live_keeper()
-                .is_live()
-        };
-        match temp_client.list_sessions().await {
-            Ok(sessions)
-                if handover_would_lose_sessions(daemon_version.as_deref(), sessions.len(), keeper_live) =>
-            {
-                tracing::warn!(
-                    daemon_version = ?daemon_version,
-                    live_sessions = sessions.len(),
-                    keeper_live,
-                    "Deferring the daemon upgrade: replacing this daemon would lose the sessions it serves"
-                );
-                return;
+        // A retry after a busy commit runs this whole check again: the daemon's sessions may
+        // have changed during the delay.
+        let mut busy_retries = 0;
+        loop {
+            let keeper_live = {
+                use crate::daemon::crash_supervisor::KeeperPresence as _;
+                crate::daemon::crash_supervisor::KeeperSocketProbe::for_runtime()
+                    .live_keeper()
+                    .is_live()
+            };
+            match temp_client.list_sessions().await {
+                Ok(sessions)
+                    if handover_would_lose_sessions(daemon_version.as_deref(), sessions.len(), keeper_live) =>
+                {
+                    tracing::warn!(
+                        daemon_version = ?daemon_version,
+                        live_sessions = sessions.len(),
+                        keeper_live,
+                        "Deferring the daemon upgrade: replacing this daemon would lose the sessions it serves"
+                    );
+                    return;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "Deferring the daemon upgrade: could not count the daemon's live sessions"
+                    );
+                    target_client.release_upgrade_latch_after_transient_failure();
+                    return;
+                }
             }
-            Ok(_) => {}
-            Err(error) => {
-                tracing::warn!(
-                    %error,
-                    "Deferring the daemon upgrade: could not count the daemon's live sessions"
-                );
-                target_client.release_upgrade_latch_after_transient_failure();
-                return;
-            }
-        }
-        tracing::info!(
-            "Daemon binary is stale (running daemon version: {daemon_version:?}, mtime: {daemon_mtime_ms:?}; own GUI version: {own_version}, mtime: {own_mtime:?}). Requesting an upgrade through the control channel."
-        );
-        // Never UpgradeBinary (todo 8): a daemon without control-v1 is a pre-plan owner that
-        // stays alive until it exits on its own; a control daemon gets RequestUpgrade only
-        // when its Hello lists RequestUpgrade and handover-v1.
-        match request_upgrade_via_control(&control_dir, stage).await {
-            Ok(ControlUpgradeOutcome::Accepted) => {
-                tracing::info!(
-                    "Daemon upgrade accepted: successor generation started as handover candidate. Invalidating cached connection."
-                );
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                target_client.invalidate_cached_connections().await;
-            }
-            Ok(ControlUpgradeOutcome::LegacyDaemonLeftAlone) => {
-                tracing::info!(
-                    "Running daemon predates the control channel; it is left running and is replaced only after it exits on its own."
-                );
-            }
-            Ok(ControlUpgradeOutcome::Unsupported) => {
-                tracing::info!(
-                    "Running daemon offers no handover upgrade on this platform. Suppressing further upgrade requests."
-                );
-            }
-            Ok(ControlUpgradeOutcome::Refused(code)) => {
-                tracing::info!(%code, "Daemon refused the upgrade request; it keeps serving every session.");
-                // UPGRADE_REFUSED means "not now" (an in-flight spawn holds the gate, a handover is
-                // already prepared, the successor job is busy): ask again after the cooldown.
-                if code == crate::daemon::control::CODE_UPGRADE_REFUSED {
+            tracing::info!(
+                "Daemon binary is stale (running daemon version: {daemon_version:?}, mtime: {daemon_mtime_ms:?}; own GUI version: {own_version}, mtime: {own_mtime:?}). Requesting an upgrade through the control channel."
+            );
+            // Never UpgradeBinary (todo 8): a daemon without control-v1 is a pre-plan owner that
+            // stays alive until it exits on its own; a control daemon gets RequestUpgrade only
+            // when its Hello lists RequestUpgrade and handover-v1.
+            match request_upgrade_via_control(&control_dir, || stage()).await {
+                Ok(ControlUpgradeOutcome::Accepted { generation_key, requested_at_unix_ms }) => {
+                    tracing::info!(
+                        "Daemon upgrade accepted: successor generation started as handover candidate. Invalidating cached connection."
+                    );
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    target_client.invalidate_cached_connections().await;
+                    // Accepted only means the candidate started; the commit is decided between it
+                    // and the running daemon. A commit refused HANDOVER_BUSY leaves that daemon
+                    // serving everything, so this GUI asks again later instead of staying on it
+                    // for the rest of the run.
+                    let result = await_handover_result(
+                        &control_dir,
+                        &generation_key,
+                        requested_at_unix_ms,
+                        result_window,
+                    )
+                    .await;
+                    if let Some(delay) = handover_retry_delay(&result, busy_retries, busy_retry_delays) {
+                        busy_retries += 1;
+                        tracing::warn!(
+                            ?result,
+                            retry = busy_retries,
+                            delay_ms = delay.as_millis() as u64,
+                            "Daemon upgrade commit was refused busy; asking again after a delay"
+                        );
+                        tokio::time::sleep(delay).await;
+                        // A late commit or another GUI may have completed this handover during
+                        // the delay; asking again would only hand over to the same generation.
+                        if control_reports_generation(&control_dir, &generation_key).await {
+                            tracing::info!(busy_retries, "Requested daemon generation took over; no retry needed");
+                            return;
+                        }
+                        continue;
+                    }
+                    tracing::info!(?result, busy_retries, "Daemon upgrade attempt settled");
+                }
+                Ok(ControlUpgradeOutcome::LegacyDaemonLeftAlone) => {
+                    tracing::info!(
+                        "Running daemon predates the control channel; it is left running and is replaced only after it exits on its own."
+                    );
+                }
+                Ok(ControlUpgradeOutcome::Unsupported) => {
+                    tracing::info!(
+                        "Running daemon offers no handover upgrade on this platform. Suppressing further upgrade requests."
+                    );
+                }
+                Ok(ControlUpgradeOutcome::Refused(code)) => {
+                    tracing::info!(%code, "Daemon refused the upgrade request; it keeps serving every session.");
+                    // UPGRADE_REFUSED means "not now" (an in-flight spawn holds the gate, a handover is
+                    // already prepared, the successor job is busy): ask again after the cooldown.
+                    if code == crate::daemon::control::CODE_UPGRADE_REFUSED {
+                        target_client.release_upgrade_latch_after_transient_failure();
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("Failed to send daemon upgrade request: {e}");
                     target_client.release_upgrade_latch_after_transient_failure();
                 }
             }
-            Err(e) => {
-                tracing::warn!("Failed to send daemon upgrade request: {e}");
-                target_client.release_upgrade_latch_after_transient_failure();
-            }
+            return;
         }
     }
 
@@ -9276,6 +9414,32 @@ mod tests {
                 .and_then(serde_json::Value::as_u64),
             Some(2)
         );
+    }
+
+    /// Only the predecessor's busy commit refusal is retried, at 10/30/60 s and at most three
+    /// times; a takeover, any other abort code or an unknown result ends the attempt.
+    #[test]
+    fn handover_retry_delay_retries_only_a_busy_commit_three_times() {
+        let busy = HandoverResult::Aborted(crate::daemon::handover::HANDOVER_BUSY.to_string());
+        let delays: Vec<_> = (0..4)
+            .map(|done| handover_retry_delay(&busy, done, &HANDOVER_BUSY_RETRY_DELAYS))
+            .collect();
+        assert_eq!(
+            delays,
+            vec![
+                Some(Duration::from_secs(10)),
+                Some(Duration::from_secs(30)),
+                Some(Duration::from_secs(60)),
+                None,
+            ]
+        );
+        for settled in [
+            HandoverResult::TookOver,
+            HandoverResult::Unknown,
+            HandoverResult::Aborted(crate::daemon::handover_request::OUTCOME_ABORTED.to_string()),
+        ] {
+            assert_eq!(handover_retry_delay(&settled, 0, &HANDOVER_BUSY_RETRY_DELAYS), None, "{settled:?}");
+        }
     }
 
     #[test]
