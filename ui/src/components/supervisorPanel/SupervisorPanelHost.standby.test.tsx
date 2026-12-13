@@ -222,17 +222,31 @@ describe("SupervisorPanelHost on a standby paired to the holder", () => {
 
   it("turns read-only when the relay says the holder stopped answering (panel.resync)", async () => {
     setHub(standbyHub());
+    // The panel read keeps answering: only the hub's holderView.error can turn the view offline.
     const load = vi.fn((): Promise<PanelSnapshot> => Promise.resolve(HOLDER_PANEL));
     const refreshHub = vi.fn(async () =>
       setHub(standbyHub({ holderView: { reachedAtMs: NOW - 60_000, error: { code: "SUPERVISOR_UNAVAILABLE", message: "" } } })),
     );
     const { handlers } = renderHost("sidebar", { load, refreshHub });
     expect(await screen.findAllByTestId("decision-card")).toHaveLength(2);
-    load.mockImplementation(() => Promise.reject({ code: "SUPERVISOR_UNAVAILABLE", message: "the holder did not answer" }));
+    expect(banner().dataset.state).toBe("live");
     await act(async () => handlers[0]({ type: "panel.resync", reason: "holderUnreachable" }));
+    expect(refreshHub).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(banner().dataset.state).toBe("offline"));
+    expect(banner().dataset.code).toBe("SUPERVISOR_UNAVAILABLE");
+    await waitFor(() => expect(load).toHaveBeenCalledTimes(2));
     expect(screen.getAllByTestId("decision-card")).toHaveLength(2);
     expect(composer()).toBeDisabled();
+  });
+
+  it("reads only the panel again for a resync that names one session", async () => {
+    setHub(standbyHub());
+    const { handlers, load, refreshHub } = renderHost("sidebar");
+    expect(await screen.findAllByTestId("decision-card")).toHaveLength(2);
+    expect(load).toHaveBeenCalledTimes(1);
+    await act(async () => handlers[0]({ type: "panel.resync", reason: "oversized", sessionRef: "local:s1" }));
+    await waitFor(() => expect(load).toHaveBeenCalledTimes(2));
+    expect(refreshHub).not.toHaveBeenCalled();
   });
 
   it("turns read-only and reads the hub again when a write is refused because the holder is unreachable", async () => {

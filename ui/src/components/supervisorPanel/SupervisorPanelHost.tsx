@@ -166,7 +166,7 @@ export function SupervisorPanelHost({
   loadRef.current = load;
   const reloadSeq = useRef(0);
   // What a `panel.resync` does (read the hub and the panel again); set once both exist below.
-  const resyncRef = useRef<() => void>(() => undefined);
+  const resyncRef = useRef<(event: { sessionRef?: string | null }) => void>(() => undefined);
 
   useEffect(() => {
     let disposed = false;
@@ -185,7 +185,7 @@ export function SupervisorPanelHost({
       // The source says what is on screen may be stale (on a standby: the holder came back, or
       // stopped answering), so both reads are made again; nothing in the snapshot changes here.
       if (event.type === 'panel.resync') {
-        resyncRef.current();
+        resyncRef.current(event);
         return;
       }
       if (!loaded) early.push(event);
@@ -333,8 +333,10 @@ export function SupervisorPanelHost({
   // and reads the hub again, the same as a refused read.
   const refreshHubRef = useRef(refreshHub);
   refreshHubRef.current = refreshHub;
-  resyncRef.current = () => {
-    void refreshHubRef.current();
+  // A resync naming one session says only that row is stale: the lease and the holder view did
+  // not change, so only the panel is read again.
+  resyncRef.current = (event) => {
+    if (!event.sessionRef) void refreshHubRef.current();
     reload();
   };
   const onHolderFailure = useCallback((failure: HolderFailure) => {
