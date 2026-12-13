@@ -70,20 +70,26 @@ impl OutcomeAckError {
 pub(crate) fn recovery_stream(
     rx: tokio::sync::watch::Receiver<crate::terminal::remote::RemoteSessionDetails>,
 ) -> RecoveryStream {
+    // `rx` wakes on every output read (cursor advances); only a new (state, generation) pair is
+    // yielded, and the first one always is.
     Box::pin(futures_util::stream::unfold(
-        (rx, true),
-        |(mut rx, initial)| async move {
-            if !initial && rx.changed().await.is_err() {
-                return None;
-            }
-            let status = {
-                let details = rx.borrow_and_update();
-                RemoteRecoveryStatus {
-                    state: details.state,
-                    generation: details.generation,
+        (rx, None::<RemoteRecoveryStatus>),
+        |(mut rx, last)| async move {
+            loop {
+                if last.is_some() && rx.changed().await.is_err() {
+                    return None;
                 }
-            };
-            Some((status, (rx, false)))
+                let status = {
+                    let details = rx.borrow_and_update();
+                    RemoteRecoveryStatus {
+                        state: details.state,
+                        generation: details.generation,
+                    }
+                };
+                if last.as_ref() != Some(&status) {
+                    return Some((status.clone(), (rx, Some(status))));
+                }
+            }
         },
     ))
 }
@@ -443,5 +449,61 @@ impl RemoteSessionBackend for TerminalService {
     ) -> BoxFuture<'_, Result<(), String>> {
         let res = self.signal(session_id, signal).map_err(|e| e.to_string());
         Box::pin(async move { res })
+    }
+}
+
+#[cfg(test)]
+mod recovery_stream_tests {
+    use super::*;
+    use futures_util::{FutureExt, StreamExt};
+
+    fn details() -> crate::terminal::remote::RemoteSessionDetails {
+        serde_json::from_value(serde_json::json!({
+            "descriptor": {
+                "backendSessionId": "ssh-1",
+                "target": {"hostId":"host","ownerId":"owner","epoch":"1","backendSessionId":"target-1"},
+                "config": {"host":{"id":"host","label":"host","hostname":"127.0.0.1","port":1,"source":"manual","authMethod":"agent"},"environment":{"platform":"posix","executor":"sh","version":"test","home":"/tmp","temp":"/tmp","git":true},"helper":{"executable":"/helper","root":"/root"},"projectId":"ssh:abcd","projectPath":"/project","worktree":null,"agentIdentity":null},
+                "clientRequestId": "ssh-1-request",
+                "remoteCursor": "0",
+                "cols": 80,
+                "rows": 24
+            },
+            "state": "connected",
+            "generation": 1,
+            "attempts": 0,
+            "failure": null,
+            "replayGap": null,
+            "pid": null
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn remote_status_key_recovery_stream_yields_only_state_or_generation_changes() {
+        let (updates, rx) = tokio::sync::watch::channel(details());
+        let mut stream = recovery_stream(rx);
+        assert_eq!(
+            stream.next().now_or_never(),
+            Some(Some(RemoteRecoveryStatus { state: RemoteConnectionState::Connected, generation: 1 })),
+            "the first status is always yielded"
+        );
+        // What `notify_output` does to the `updates` watch on every output read.
+        for cursor in 1..=100u64 {
+            updates.send_modify(|details| {
+                details.descriptor.remote_cursor = crate::ssh::bridge::RemoteCursor(cursor);
+            });
+            assert!(
+                stream.next().now_or_never().is_none(),
+                "cursor-only wake {cursor} must not yield a status"
+            );
+        }
+        updates.send_modify(|details| details.generation = 2);
+        assert_eq!(
+            stream.next().now_or_never(),
+            Some(Some(RemoteRecoveryStatus { state: RemoteConnectionState::Connected, generation: 2 })),
+        );
+        assert!(stream.next().now_or_never().is_none());
+        drop(updates);
+        assert_eq!(stream.next().now_or_never(), Some(None), "the stream ends with its session");
     }
 }
