@@ -151,6 +151,12 @@ async fn every_forwarding_table_row_is_sent_to_the_holder_exactly_once() {
     ];
     for (row, request, kind, tag) in rows {
         standby.hosts.sent.lock().clear();
+        // The rows whose desktop reply carries a field of the holder's answer get it.
+        match row {
+            "set paused" => standby.hosts.replies.lock().push_back(Ok(json!({ "paused": true }))),
+            "hand over" => standby.hosts.replies.lock().push_back(Ok(json!({ "goalId": "g-1" }))),
+            _ => {}
+        }
         let answer = standby.respond(&request).await.unwrap_or_else(|| panic!("{row}: not forwarded"));
         assert!(!matches!(answer, DaemonResponse::Error { .. }), "{row}: {answer:?}");
         let sent = standby.sent();
