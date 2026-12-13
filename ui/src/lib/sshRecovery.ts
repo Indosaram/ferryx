@@ -12,6 +12,12 @@ import {
 } from "./sessionRecovery";
 import { noteRecovery } from "./recoveryPerf";
 
+/**
+ * Consecutive failed automatic attempts after which SSH recovery stops dialing a session. A changed
+ * remote status, the browser coming back online, or the pane's Reconnect button resumes it.
+ */
+export const SSH_AUTO_RETRY_LIMIT = 12;
+
 /** Subscribe first; status snapshots may never overwrite a newer stream observation. */
 export function startSshRecovery(options: {
   sessions: TerminalSession[];
@@ -57,6 +63,12 @@ export function startSshRecovery(options: {
     }
   }
   const ids = new Set(sessionMap.keys());
+  // This instance dials every session again, so a pause recorded by a previous one no longer holds.
+  for (const [backendId, s] of sessionMap) {
+    if (s.remoteAutoRetryPaused) {
+      options.dispatch({ type: "SESSION_REMOTE_RECOVERY_PAUSED", backendSessionId: backendId, paused: false });
+    }
+  }
 
   const list = coalesceListCalls(options.list ?? listTerminalSessions);
   const probe = options.status ?? getTerminalRemoteStatus;
@@ -135,6 +147,19 @@ export function startSshRecovery(options: {
   };
 
   const schedulers = new Map<string, RecoveryScheduler<RemoteSessionStatusResponse>>();
+  const paused = new Set<string>();
+
+  const pause = (backendId: string) => {
+    paused.add(backendId);
+    noteRecovery(backendId, "paused");
+    options.dispatch({ type: "SESSION_REMOTE_RECOVERY_PAUSED", backendSessionId: backendId, paused: true });
+  };
+
+  const resume = (backendId: string) => {
+    paused.delete(backendId);
+    options.dispatch({ type: "SESSION_REMOTE_RECOVERY_PAUSED", backendSessionId: backendId, paused: false });
+    noteRecovery(backendId, "resumed");
+  };
 
   const getOrCreateScheduler = (backendId: string): RecoveryScheduler<RemoteSessionStatusResponse> => {
     let existing = schedulers.get(backendId);
@@ -339,6 +364,20 @@ export function startSshRecovery(options: {
       });
     }
 
+    // Subscribed after `onOutcome` so observers see the last retryable outcome before the cancel.
+    scheduler.subscribe((outcome) => {
+      if (
+        outcome.phase !== "retryable" ||
+        outcome.attempt < SSH_AUTO_RETRY_LIMIT ||
+        stopped ||
+        paused.has(backendId) ||
+        schedulers.get(backendId) !== scheduler
+      ) return;
+      // Cancelling drops the pending backoff timer; the cancelled scheduler is replaced on resume.
+      scheduler.cancel();
+      pause(backendId);
+    });
+
     schedulers.set(backendId, scheduler);
     return scheduler;
   };
@@ -355,10 +394,17 @@ export function startSshRecovery(options: {
 
     const previousStatus = latest.get(status.sessionId);
     const previous = previousStatus?.state;
-    const scheduler = getOrCreateScheduler(status.sessionId);
     // A repeat of the status already published changes nothing: re-dispatching it and re-listing
     // every session per repeat is what saturated the WebView main thread.
     const unchanged = previousStatus !== undefined && sameRemoteStatus(previousStatus, status);
+    // Paused recovery stays paused through repeats; a changed status or `connected` resumes it.
+    let resumed = false;
+    if (paused.has(status.sessionId)) {
+      if (status.state !== "connected" && (unchanged || sameParkedObservation(previousStatus, status))) return;
+      resume(status.sessionId);
+      resumed = true;
+    }
+    const scheduler = getOrCreateScheduler(status.sessionId);
 
     if (status.state === "connected") {
       if (!unchanged) {
@@ -474,12 +520,26 @@ export function startSshRecovery(options: {
       apply(status);
       void reconcile(status, undefined, status);
 
-      if (previous !== "disconnected") {
+      if (previous !== "disconnected" || resumed) {
         scheduler.wake();
       }
       return;
     }
   };
+
+  const resumeAllPaused = () => {
+    if (stopped) return;
+    for (const backendId of [...paused]) {
+      if (!ids.has(backendId) || terminalFences.has(backendId)) {
+        paused.delete(backendId);
+        continue;
+      }
+      resume(backendId);
+      getOrCreateScheduler(backendId).start(true);
+    }
+  };
+  const onlineTarget = typeof window === "undefined" ? null : window;
+  onlineTarget?.addEventListener("online", resumeAllPaused);
 
   const subscriptionIdentity: LocalOrSshRecoveryIdentity = {
     kind: "ssh",
@@ -577,9 +637,12 @@ export function startSshRecovery(options: {
       maxObservedGenerations.delete(backendId);
       latestVersions.set(backendId, (latestVersions.get(backendId) ?? 0) + 1);
       terminalFences.add(backendId);
+      paused.delete(backendId);
     },
     stop: () => {
       stopped = true;
+      onlineTarget?.removeEventListener("online", resumeAllPaused);
+      paused.clear();
       unlisten?.();
       unlisten = undefined;
       subscriptionScheduler.dispose();
@@ -591,11 +654,6 @@ export function startSshRecovery(options: {
   };
 }
 
-/**
- * One list call in flight at a time. Callers that arrive while it runs share a single follow-up
- * call, so each still sees a result issued after it asked, but a burst of remote status events
- * cannot queue one list per event behind the shared daemon connection.
- */
 function sameRemoteStatus(a: SshRecoveryStatus, b: SshRecoveryStatus): boolean {
   return a.state === b.state
     && a.generation === b.generation
@@ -607,6 +665,22 @@ function sameRemoteStatus(a: SshRecoveryStatus, b: SshRecoveryStatus): boolean {
     && a.replayGap?.availableFromCursor === b.replayGap?.availableFromCursor;
 }
 
+/**
+ * The probe that precedes a pause publishes a status without the stream's `daemonEpoch` and
+ * `incarnation`, so a stream repeat of that same park is matched on what the daemon observed.
+ */
+function sameParkedObservation(previous: SshRecoveryStatus | undefined, status: SshRecoveryStatus): boolean {
+  return previous !== undefined
+    && previous.state === status.state
+    && previous.generation === status.generation
+    && previous.failure?.kind === status.failure?.kind;
+}
+
+/**
+ * One list call in flight at a time. Callers that arrive while it runs share a single follow-up
+ * call, so each still sees a result issued after it asked, but a burst of remote status events
+ * cannot queue one list per event behind the shared daemon connection.
+ */
 export function coalesceListCalls<T>(list: () => Promise<T>): () => Promise<T> {
   let inFlight: Promise<T> | null = null;
   let queued: Promise<T> | null = null;

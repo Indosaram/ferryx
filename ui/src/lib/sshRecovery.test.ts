@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { coalesceListCalls, startSshRecovery } from "./sshRecovery";
+import { coalesceListCalls, SSH_AUTO_RETRY_LIMIT, startSshRecovery } from "./sshRecovery";
 import { deserializeWorkspaceState, serializeWorkspaceState } from "./sessionPersistence";
 import { workspaceReducer, type WorkspaceState } from "../state/workspaceStore";
 import { createLayoutState } from "../state/layout";
@@ -1609,6 +1609,243 @@ describe("SSH recovery", () => {
 
     expect(retry).not.toHaveBeenCalled();
     recovery.stop();
+  });
+});
+
+describe("SSH recovery auto-retry limit", () => {
+  const session = { id: "pane", workspaceId: "ssh:host:project", cwd: "/srv", worktree: null,
+    backendSessionId: "stable", lifecycle: "running" as const, daemonEpoch: "old" };
+  const authority: Pick<TerminalRemoteStatus, "daemonEpoch" | "incarnation" | "target"> = {
+    daemonEpoch: "new",
+    incarnation: "stable-incarnation",
+    target: { kind: "ssh", hostId: "host" },
+  };
+  const transportFailure = { kind: "transport" as const, message: "SSH setup error" };
+  const parked = (generation: number): RemoteSessionStatusResponse => ({
+    type: "remoteSessionDetailsOk" as const, legacyDirectSsh: false,
+    details: { ...authority, state: "disconnected", generation, failure: transportFailure,
+      replayGap: null, attempts: 5, pid: 10,
+      descriptor: { backendSessionId: "stable", target: { hostId: "h", ownerId: "o", backendSessionId: "remote", epoch: "1" },
+        config: {}, clientRequestId: "request", remoteCursor: "0", cols: 80, rows: 24 } },
+  } satisfies RemoteSessionStatusResponse);
+  const streamPark = (generation: number): TerminalRemoteStatus => ({
+    ...authority, sessionId: "stable", state: "disconnected", generation, failure: transportFailure, replayGap: null,
+  });
+
+  type Outcome = RecoveryOutcome & { readonly backendSessionId?: string };
+  type TimerRecord = { id: number; cb: () => void; due: number };
+
+  /** One-shot waiters with a bounded timeout; a value published before the wait is not seen. */
+  function observations<T>() {
+    const waiters = new Set<{ predicate: (value: T) => boolean; resolve: (value: T) => void }>();
+    return {
+      publish: (value: T) => {
+        for (const waiter of [...waiters]) {
+          if (!waiter.predicate(value)) continue;
+          waiters.delete(waiter);
+          waiter.resolve(value);
+        }
+      },
+      next: (predicate: (value: T) => boolean, what: string) => new Promise<T>((resolve, reject) => {
+        const waiter = {
+          predicate,
+          resolve: (value: T) => { clearTimeout(timer); resolve(value); },
+        };
+        const timer = setTimeout(() => {
+          waiters.delete(waiter);
+          reject(new Error(`Timed out waiting for ${what}`));
+        }, 2000);
+        waiters.add(waiter);
+      }),
+    };
+  }
+
+  function harness() {
+    let probeGeneration = 100;
+    let virtualTime = 0;
+    let timerSeq = 0;
+    const timers = new Map<number, TimerRecord>();
+    const clock = {
+      now: () => virtualTime,
+      setTimeout: (cb: () => void, ms: number) => {
+        const id = ++timerSeq;
+        timers.set(id, { id, cb, due: virtualTime + ms });
+        return id;
+      },
+      clearTimeout: (id: unknown) => {
+        if (typeof id === "number") timers.delete(id);
+      },
+    };
+    const outcomes = observations<Outcome>();
+    const retries = observations<number>();
+    const pauses = observations<boolean>();
+    let retryCount = 0;
+    const retry = vi.fn(async (_id: string) => {
+      retries.publish(++retryCount);
+      return { type: "retryRemoteSessionOk" as const };
+    });
+    const dispatch = vi.fn((action: any) => {
+      if (action.type === "SESSION_REMOTE_RECOVERY_PAUSED") pauses.publish(action.paused);
+    });
+    let emit: (status: TerminalRemoteStatus) => Promise<void> | void = () => {};
+    const recovery = startSshRecovery({
+      sessions: [session],
+      dispatch,
+      onError: error => { throw error; },
+      subscribe: async handler => { emit = handler; return () => {}; },
+      status: async () => parked(probeGeneration),
+      retry,
+      list: async () => [{ sessionId: "stable", daemonEpoch: "new" }],
+      clock,
+      initialDelayMs: 250,
+      maxDelayMs: 4000,
+      backoffFactor: 2,
+      onOutcome: outcome => outcomes.publish(outcome),
+    });
+    const pausedDispatches = (paused: boolean) => dispatch.mock.calls
+      .filter(([action]) => action.type === "SESSION_REMOTE_RECOVERY_PAUSED" && action.paused === paused).length;
+    /** Fires every timer due within `ms` of virtual time, in due order. */
+    const advance = (ms: number) => {
+      virtualTime += ms;
+      for (const timer of [...timers.values()].sort((a, b) => a.due - b.due)) {
+        if (timer.due > virtualTime || !timers.has(timer.id)) continue;
+        timers.delete(timer.id);
+        timer.cb();
+      }
+    };
+    /** Lets the initial flight fail `SSH_AUTO_RETRY_LIMIT` times, firing each backoff timer in turn. */
+    const driveToPause = async () => {
+      const pausedSignal = pauses.next(paused => paused, "paused dispatch");
+      let next = outcomes.next(o => o.backendSessionId === "stable" && o.phase === "retryable" && o.attempt === 1, "attempt 1");
+      await recovery.subscribed;
+      for (let attempt = 1; attempt <= SSH_AUTO_RETRY_LIMIT; attempt++) {
+        await next;
+        if (attempt === SSH_AUTO_RETRY_LIMIT) break;
+        next = outcomes.next(o => o.backendSessionId === "stable" && o.phase === "retryable" && o.attempt === attempt + 1,
+          `attempt ${attempt + 1}`);
+        expect(timers.size).toBe(1);
+        const backoff = timers.values().next().value as TimerRecord;
+        advance(backoff.due - virtualTime);
+      }
+      await pausedSignal;
+    };
+    return {
+      recovery, retry, dispatch, timers, retries, pauses, advance, driveToPause, pausedDispatches,
+      emit: (status: TerminalRemoteStatus) => emit(status),
+      setProbeGeneration: (generation: number) => { probeGeneration = generation; },
+    };
+  }
+
+  it("stops dialing after the limit and stays stopped as time passes", async () => {
+    const h = harness();
+    try {
+      await h.driveToPause();
+      expect(h.retry).toHaveBeenCalledTimes(SSH_AUTO_RETRY_LIMIT);
+      expect(h.pausedDispatches(true)).toBe(1);
+      expect(h.dispatch).toHaveBeenCalledWith({ type: "SESSION_REMOTE_RECOVERY_PAUSED", backendSessionId: "stable", paused: true });
+      // Nothing is scheduled, so ten minutes of virtual time cannot start another flight.
+      expect(h.timers.size).toBe(0);
+      h.advance(10 * 60_000);
+      expect(h.retry).toHaveBeenCalledTimes(SSH_AUTO_RETRY_LIMIT);
+      expect(h.pausedDispatches(true)).toBe(1);
+    } finally {
+      h.recovery.stop();
+    }
+  });
+
+  it("ignores repeats of the parked status while paused", async () => {
+    const h = harness();
+    try {
+      await h.driveToPause();
+      const dispatched = h.dispatch.mock.calls.length;
+      for (let i = 0; i < 1000; i++) await h.emit(streamPark(100));
+      expect(h.retry).toHaveBeenCalledTimes(SSH_AUTO_RETRY_LIMIT);
+      expect(h.pausedDispatches(false)).toBe(0);
+      expect(h.dispatch.mock.calls.length).toBe(dispatched);
+      expect(h.timers.size).toBe(0);
+    } finally {
+      h.recovery.stop();
+    }
+  });
+
+  it("resumes and dials again on a higher-generation status", async () => {
+    const h = harness();
+    try {
+      await h.driveToPause();
+      const resumed = h.pauses.next(paused => !paused, "resumed dispatch");
+      const dialed = h.retries.next(count => count === SSH_AUTO_RETRY_LIMIT + 1, "retry after resume");
+      h.setProbeGeneration(101);
+      await h.emit(streamPark(101));
+      await resumed;
+      await dialed;
+      expect(h.pausedDispatches(false)).toBe(1);
+    } finally {
+      h.recovery.stop();
+    }
+  });
+
+  it("resumes every paused session when the browser comes back online", async () => {
+    const h = harness();
+    try {
+      await h.driveToPause();
+      const resumed = h.pauses.next(paused => !paused, "resumed dispatch");
+      const dialed = h.retries.next(count => count === SSH_AUTO_RETRY_LIMIT + 1, "retry after online");
+      window.dispatchEvent(new Event("online"));
+      await resumed;
+      await dialed;
+      expect(h.pausedDispatches(false)).toBe(1);
+    } finally {
+      h.recovery.stop();
+    }
+    // A stopped recovery no longer listens for `online`.
+    const calls = h.dispatch.mock.calls.length;
+    window.dispatchEvent(new Event("online"));
+    expect(h.dispatch.mock.calls.length).toBe(calls);
+  });
+
+  it("clears the pause on connected without dialing", async () => {
+    const h = harness();
+    try {
+      await h.driveToPause();
+      const resumed = h.pauses.next(paused => !paused, "resumed dispatch");
+      await h.emit({ ...authority, sessionId: "stable", state: "connected", generation: 101, failure: null, replayGap: null });
+      await resumed;
+      expect(h.retry).toHaveBeenCalledTimes(SSH_AUTO_RETRY_LIMIT);
+      expect(h.timers.size).toBe(0);
+    } finally {
+      h.recovery.stop();
+    }
+  });
+
+  it("clears a pause left by a previous recovery instance, which no longer holds", () => {
+    const dispatch = vi.fn();
+    const recovery = startSshRecovery({
+      sessions: [{ ...session, remoteAutoRetryPaused: true }],
+      dispatch,
+      onError: error => { throw error; },
+      subscribe: () => new Promise<() => void>(() => {}),
+      status: () => new Promise<RemoteSessionStatusResponse>(() => {}),
+    });
+    expect(dispatch).toHaveBeenCalledExactlyOnceWith({ type: "SESSION_REMOTE_RECOVERY_PAUSED", backendSessionId: "stable", paused: false });
+    recovery.stop();
+  });
+
+  it("stores the pause on the SSH session and clears it on connected", () => {
+    const state: WorkspaceState = { worktrees: [], activeWorktreePath: "/srv", layout: createLayoutState(),
+      unreadTabIds: {}, unreadWorktreePaths: {},
+      sessions: { pane: { ...session, remoteConnectionState: "disconnected", remoteGeneration: 100 } } };
+    const pausedState = workspaceReducer(state, { type: "SESSION_REMOTE_RECOVERY_PAUSED", backendSessionId: "stable", paused: true });
+    expect(pausedState.sessions.pane.remoteAutoRetryPaused).toBe(true);
+    expect(workspaceReducer(pausedState, { type: "SESSION_REMOTE_RECOVERY_PAUSED", backendSessionId: "stable", paused: true })).toBe(pausedState);
+    expect(workspaceReducer(state, { type: "SESSION_REMOTE_RECOVERY_PAUSED", backendSessionId: "other", paused: true })).toBe(state);
+
+    const connected = workspaceReducer(pausedState, { type: "SESSION_REMOTE_STATUS",
+      status: { ...authority, sessionId: "stable", state: "connected", generation: 100, failure: null, replayGap: null } });
+    expect(connected.sessions.pane.remoteConnectionState).toBe("connected");
+    expect("remoteAutoRetryPaused" in connected.sessions.pane).toBe(false);
+
+    const unpaused = workspaceReducer(pausedState, { type: "SESSION_REMOTE_RECOVERY_PAUSED", backendSessionId: "stable", paused: false });
+    expect("remoteAutoRetryPaused" in unpaused.sessions.pane).toBe(false);
   });
 });
 

@@ -228,6 +228,47 @@ describe("SSH reconnect after daemon exit", () => {
     expect(screen.getByRole("button", { name: "Reconnect" })).toBeEnabled();
   });
 
+  it.each(["disconnected", "reconnecting"] as const)(
+    "offers an enabled Reconnect once automatic recovery stopped (%s)",
+    async (remoteConnectionState) => {
+      // Given: automatic SSH recovery gave up on this pane after its attempt limit.
+      function Harness({ onReconnect }: { onReconnect: (sessionId: string) => void }) {
+        const [state, dispatch] = useReducer(workspaceReducer, {
+          ...connectedWorkspace(),
+          sessions: {
+            pane: { ...connectedWorkspace().sessions.pane, remoteConnectionState, remoteAutoRetryPaused: true },
+          },
+        });
+        const handleReconnect = async (sessionId: string) => {
+          onReconnect(sessionId);
+          dispatch({
+            type: "SESSION_REMOTE_STATUS",
+            status: { sessionId: "stable-backend", state: "connected", generation: 2, failure: null, replayGap: null },
+          });
+        };
+        return <TerminalPane session={state.sessions.pane} active onReconnect={handleReconnect} />;
+      }
+      const onReconnect = vi.fn();
+      render(<Harness onReconnect={onReconnect} />);
+
+      // Then: the pane says recovery stopped instead of spinning, and Reconnect is available.
+      expect(screen.getByText("Automatic reconnect stopped after 12 attempts.")).toBeInTheDocument();
+      expect(screen.queryByText("Reconnecting...")).toBeNull();
+      const button = screen.getByRole("button", { name: "Reconnect" });
+      expect(button).toBeEnabled();
+
+      // When: the user reconnects and the retry reports connected.
+      await act(async () => {
+        fireEvent.click(button);
+      });
+
+      // Then: the reconnect path ran once and the connected status cleared the stopped state.
+      expect(onReconnect).toHaveBeenCalledExactlyOnceWith("pane");
+      expect(screen.queryByTestId("terminal-pane-overlay")).toBeNull();
+      expect(screen.queryByText("Automatic reconnect stopped after 12 attempts.")).toBeNull();
+    },
+  );
+
   it.each([
     ["expired", { remoteConnectionState: "expired" }],
     ["legacyLost", { remoteConnectionState: "legacyLost" }],

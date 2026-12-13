@@ -9,6 +9,7 @@ import { cn } from "../lib/cn";
 import { localSplitIntent, retryLocalSplit, cancelLocalSplit } from "../lib/localSplitLifecycle";
 import { isPairedWorkspaceId, isRemoteWorkspaceId } from "../lib/remoteProject";
 import { canReplaceShellSession } from "../lib/shellReplacement";
+import { SSH_AUTO_RETRY_LIMIT } from "../lib/sshRecovery";
 import { formatOutageDuration, recoveryReasonCode, recoveryReasonCopy } from "../lib/recoveryReasonCopy";
 import { pairedHostInventory } from "../lib/pairedHostInventory";
 import { usePageHidden } from "../lib/pageVisibility";
@@ -181,13 +182,18 @@ export function TerminalPane({
   const isSpawning = session.reconnectLifecycle === "spawning" || session.reconnectLifecycle === "validating";
   const remoteState = session.remoteConnectionState;
   const recoveryState = session.recoveryState;
-  const isSshReconnecting = isSshSession && recoveryState?.phase !== "blocked" && recoveryState?.phase !== "exited" &&
+  // Automatic SSH recovery gave up after its attempt limit: the pane shows the disconnected branch
+  // with an enabled Reconnect instead of a spinner that no longer has a retry behind it.
+  const isSshAutoRetryPaused = isSshSession && session.remoteAutoRetryPaused === true &&
+    recoveryState?.phase !== "recovering" && recoveryState?.phase !== "blocked" && recoveryState?.phase !== "exited" &&
+    !isSpawning && remoteState !== "connected" && remoteState !== "expired" && remoteState !== "legacyLost";
+  const isSshReconnecting = isSshSession && !isSshAutoRetryPaused && recoveryState?.phase !== "blocked" && recoveryState?.phase !== "exited" &&
     (recoveryState?.phase === "recovering" || remoteState === "reconnecting" || isSpawning);
   // `missing` means the daemon we queried does not know this session (a draining predecessor may
   // still own it, or restore has not completed). That is a recoverable transport-level outage, so
   // it takes the same recoverable branch as `disconnected` and never the terminal expired branch.
-  const isSshDisconnected =
-    isSshSession && recoveryState?.phase !== "recovering" && recoveryState?.phase !== "blocked" && recoveryState?.phase !== "exited" && !isSpawning && (remoteState === "disconnected" || remoteState === "missing" || (!remoteState && (session.backendSessionId === null || session.lifecycle === "exited")));
+  const isSshDisconnected = isSshAutoRetryPaused ||
+    (isSshSession && recoveryState?.phase !== "recovering" && recoveryState?.phase !== "blocked" && recoveryState?.phase !== "exited" && !isSpawning && (remoteState === "disconnected" || remoteState === "missing" || (!remoteState && (session.backendSessionId === null || session.lifecycle === "exited"))));
   const isSshExpired = isSshSession && recoveryState?.phase !== "recovering" && recoveryState?.phase !== "blocked" && !isSpawning && remoteState === "expired";
   const isSshLegacyLost = isSshSession && recoveryState?.phase !== "recovering" && recoveryState?.phase !== "blocked" && recoveryState?.phase !== "exited" && !isSpawning && remoteState === "legacyLost";
   const isRecoveryRecovering = recoveryState?.phase === "recovering";
@@ -943,7 +949,9 @@ export function TerminalPane({
                 ) : (
                   <>
                     <p className="min-w-0 break-words text-[12px] text-muted-foreground">
-                      The session may still be running on the host.
+                      {isSshAutoRetryPaused
+                        ? `Automatic reconnect stopped after ${SSH_AUTO_RETRY_LIMIT} attempts.`
+                        : "The session may still be running on the host."}
                     </p>
                     <Button
                       type="button"

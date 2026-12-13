@@ -970,6 +970,8 @@ export type WorkspaceAction =
       live: import("./workspaceRestore").LocalLiveSessionMap | null;
     }
   | { type: "SESSION_REMOTE_STATUS"; status: import("../lib/types").SshRecoveryStatus; daemonEpoch?: string | null }
+  /** SSH auto recovery stopped dialing this backend after `SSH_AUTO_RETRY_LIMIT` attempts, or resumed. */
+  | { type: "SESSION_REMOTE_RECOVERY_PAUSED"; backendSessionId: string; paused: boolean }
   /** The owning daemon confirmed this exact remote backend gone (paired affirmative exit/expiry). */
   | { type: "REMOTE_SESSION_GONE"; sessionId: string; backendSessionId: string }
   | {
@@ -5385,17 +5387,20 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         }
         const epochChanged = action.daemonEpoch != null && action.daemonEpoch !== session.daemonEpoch;
         const lifecycle = action.status.state === "connected" ? "running" : session.lifecycle;
+        const clearsPause = action.status.state === "connected" && session.remoteAutoRetryPaused === true;
         // A repeated status must keep the state identity, or every repeat invalidates the
         // sidebar summaries of every mounted and parked workspace.
         if (!epochChanged
+          && !clearsPause
           && session.remoteConnectionState === action.status.state
           && session.remoteGeneration === action.status.generation
           && sameData(session.remoteFailure ?? null, action.status.failure ?? null)
           && sameData(session.remoteReplayGap ?? null, action.status.replayGap ?? null)
           && session.lifecycle === lifecycle) continue;
         changed = true;
+        const { remoteAutoRetryPaused: _paused, ...rest } = session;
         sessions[id] = {
-          ...session,
+          ...(clearsPause ? rest : session),
           remoteConnectionState: action.status.state,
           remoteGeneration: action.status.generation,
           remoteFailure: action.status.failure,
@@ -5407,6 +5412,17 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       }
       if (!changed) return state;
       return settleActivityForDeadSessions({ ...state, sessions }, lostSessionIds);
+    }
+    case "SESSION_REMOTE_RECOVERY_PAUSED": {
+      let sessions: WorkspaceState["sessions"] | null = null;
+      for (const [id, session] of Object.entries(state.sessions)) {
+        if (session.backendSessionId !== action.backendSessionId || !isRemoteWorkspaceId(session.workspaceId)) continue;
+        if ((session.remoteAutoRetryPaused === true) === action.paused) continue;
+        sessions ??= { ...state.sessions };
+        const { remoteAutoRetryPaused: _paused, ...rest } = session;
+        sessions[id] = action.paused ? { ...rest, remoteAutoRetryPaused: true } : rest;
+      }
+      return sessions ? { ...state, sessions } : state;
     }
     case "REMOTE_SESSION_GONE": {
       const session = state.sessions[action.sessionId];
