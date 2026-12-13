@@ -760,18 +760,36 @@ function ImportBrowserDataGroup({
   defaultProfileId: string;
 }) {
   const [open, setOpen] = useState(false);
+  // Each opening gets a fresh dialog (its own state), but a closed one stays mounted so Radix can
+  // play the exit animation instead of the dialog vanishing.
+  const [opening, setOpening] = useState(0);
   return (
     <SettingsGroup
       title="Import"
       description="Bring bookmarks, history, cookies and passwords from another browser or a password manager export."
       action={
-        <Button type="button" variant="outline" size="sm" onClick={() => setOpen(true)} className="h-8 px-2 text-[11px]">
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={() => {
+            setOpening((count) => count + 1);
+            setOpen(true);
+          }}
+          className="h-8 px-2 text-[11px]"
+        >
           Import browser data…
         </Button>
       }
     >
-      {open ? (
-        <ImportBrowserDataDialog open={open} onOpenChange={setOpen} profiles={profiles} defaultProfileId={defaultProfileId} />
+      {opening > 0 ? (
+        <ImportBrowserDataDialog
+          key={opening}
+          open={open}
+          onOpenChange={setOpen}
+          profiles={profiles}
+          defaultProfileId={defaultProfileId}
+        />
       ) : null}
     </SettingsGroup>
   );

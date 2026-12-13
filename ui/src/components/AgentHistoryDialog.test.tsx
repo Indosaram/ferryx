@@ -449,6 +449,8 @@ describe("AgentHistoryDialog", () => {
 
     // While second read is still pending, the previous conversation's message must be cleared immediately
     expect(view.queryByText("First conversation message text")).toBeNull();
+    // ...and the preview holds message-shaped skeleton rows instead.
+    expect(view.getByTestId("agent-history-messages-skeleton")).toHaveTextContent("Loading messages…");
 
     // Resolve second read
     await act(async () => {
@@ -470,6 +472,38 @@ describe("AgentHistoryDialog", () => {
 
     expect(view.getByText("Second conversation message text")).toBeTruthy();
     expect(view.queryByText("First conversation message text")).toBeNull();
+    expect(view.queryByTestId("agent-history-messages-skeleton")).toBeNull();
+  });
+
+  it("shows row-shaped skeletons while a search is pending, then reveals the results", async () => {
+    let resolveSearch!: (value: AgentHistoryPage<AgentHistoryEntry>) => void;
+    const { services } = createMockServices({
+      search: vi.fn(() => new Promise<AgentHistoryPage<AgentHistoryEntry>>((resolve) => { resolveSearch = resolve; })),
+    });
+    const view = await renderSettled(
+      <AgentHistoryDialog
+        workspaceId="ws-1"
+        projectName="Test Project"
+        cwd="/repo/project-a"
+        onClose={vi.fn()}
+        onResume={vi.fn()}
+        services={services}
+      />,
+    );
+
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: /^Search$/i }));
+    });
+    const skeleton = view.getByTestId("agent-history-search-skeleton");
+    expect(skeleton).toHaveAttribute("role", "status");
+    expect(skeleton).toHaveClass("motion-reduce:animate-none");
+    expect(view.queryByText(mockEntries[0].providerSession.id)).toBeNull();
+
+    await act(async () => {
+      resolveSearch({ items: mockEntries, nextCursor: null, partial: false, warnings: [] });
+    });
+    expect(view.queryByTestId("agent-history-search-skeleton")).toBeNull();
+    for (const entry of mockEntries) expect(view.getByText(entry.providerSession.id)).toBeTruthy();
   });
 
   it("a stale read cannot restore messages after the selection is cleared", async () => {

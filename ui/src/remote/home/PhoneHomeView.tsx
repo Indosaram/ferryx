@@ -28,6 +28,15 @@ export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, flee
     panel.state.kind === "ready" && !panel.state.snapshot.setupRequired
       ? needsYouCount(buildPanelView(panel.state.snapshot, { nowMs: panel.now }))
       : 0;
+  const tabs: PhoneDestination[] = ["supervisor", "worktrees"];
+  if (mail !== undefined) tabs.push("mail");
+  const currentTab: PhoneDestination | null =
+    destination === "supervisor" || destination === "worktrees"
+      ? destination
+      : showMail
+        ? "mail"
+        : null;
+  const currentTabIndex = currentTab ? tabs.indexOf(currentTab) : -1;
 
   return (
     <div
@@ -50,8 +59,20 @@ export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, flee
       <nav
         data-testid="phone-home-nav"
         aria-label="Primary tabs"
-        className="flex shrink-0 items-center justify-around border-t border-chat-border bg-chat-header pb-[max(0.5rem,env(safe-area-inset-bottom))] pt-1.5"
+        className="relative flex shrink-0 items-center justify-around border-t border-chat-border bg-chat-header pb-[max(0.5rem,env(safe-area-inset-bottom))] pt-1.5"
       >
+        {/* transitions.dev tabs-sliding: one marker glides to the selected tab (transform only).
+            Tab changes never run the push/pop view transition, so the two slides cannot overlap. */}
+        {currentTabIndex >= 0 ? (
+          <span
+            aria-hidden="true"
+            data-testid="phone-home-nav-indicator"
+            className="pointer-events-none absolute left-0 top-0 flex justify-center transition-transform duration-[250ms] ease-out-quart motion-reduce:transition-none"
+            style={{ width: `${100 / tabs.length}%`, transform: `translateX(${currentTabIndex * 100}%)` }}
+          >
+            <span className="h-0.5 w-8 rounded-full bg-chat-link" />
+          </span>
+        ) : null}
         <button
           type="button"
           data-testid="phone-home-nav-supervisor"

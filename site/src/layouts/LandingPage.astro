@@ -9,12 +9,28 @@ import { Footer } from '../components/Footer';
 import LiveFerryxDemo from '../components/LazyLiveDemo';
 import SiteAnalytics from '../components/SiteAnalytics.astro';
 import AgentSupport from '../components/landing/AgentSupport.astro';
+import reliability from 'virtual:ferryx-reliability';
 import { THEME_STORAGE_KEY } from '../lib/theme';
 
 const baseUrl = import.meta.env.BASE_URL.endsWith('/') ? import.meta.env.BASE_URL : `${import.meta.env.BASE_URL}/`;
 
 const { language = 'en' } = Astro.props as { language?: LocaleCode };
 const locale = getLocale(language, baseUrl);
+// The landing page quotes only the PTY result, and only when the daemon that produced it was a
+// release build; throughput.json's cold-start numbers come from a debug GUI build and stay on
+// the reliability page, where every result carries its own build label.
+const throughputEntry = reliability.throughput;
+const ptyThroughput = throughputEntry && throughputEntry.data.executables.daemon.buildProfile === 'release'
+  ? {
+      version: throughputEntry.version as string,
+      date: throughputEntry.date as string,
+      medianMiBps: throughputEntry.data.pty.medianMiBps as number,
+      p5MiBps: throughputEntry.data.pty.p5MiBps as number,
+      p95MiBps: throughputEntry.data.pty.p95MiBps as number,
+      runs: throughputEntry.data.pty.runs as number,
+      payloadBytes: throughputEntry.data.pty.payloadBytes as number,
+    }
+  : null;
 const title = language === 'en' ? 'Ferryx — A Native Terminal for Coding Agents on macOS, Windows and Linux' : 'Ferryx — 支持 macOS、Windows 和 Linux 的编码智能体原生终端';
 // Concrete over evocative: the words a crawler and an answer engine need are the ones a
 // person would search for — the agents, the isolation mechanism, and the platforms.
@@ -163,7 +179,7 @@ const structuredData = {
         <Features client:visible locale={locale} basePath={baseUrl} />
         {/* The generated agent list (src/data/agents.json); its copy is English-only. */}
         {language === 'en' && <AgentSupport />}
-        <Benchmarks client:visible locale={locale} />
+        <Benchmarks client:visible locale={locale} throughput={ptyThroughput} />
       </main>
       <Footer client:visible basePath={baseUrl} locale={locale} />
     </div>

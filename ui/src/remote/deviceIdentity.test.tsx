@@ -87,7 +87,7 @@ describe("deviceIdentity", () => {
 
       vi.stubGlobal("fetch", fetchMock);
       try {
-        render(<PairingPage onPaired={onPaired} />);
+        render(<PairingPage onPaired={onPaired} onContinue={vi.fn()} />);
 
         const nameInput = screen.getByLabelText(/Phone name/i);
         expect(nameInput).toHaveValue(suggestDeviceName());

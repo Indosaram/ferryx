@@ -136,6 +136,7 @@ export function ImportBrowserDataDialog({ open, onOpenChange, profiles, defaultP
   return (
     <Dialog open={open} onOpenChange={(next) => (!running ? onOpenChange(next) : undefined)}>
       <DialogContent closeDisabled={running} aria-describedby="import-browser-data-description">
+        {/* Enter/exit motion comes from the shared DialogContent recipe (data-[state] animate-in/animate-out, motion-reduce guarded). */}
         <DialogTitle>Import browser data</DialogTitle>
         <DialogDescription id="import-browser-data-description">
           Bring bookmarks, history, cookies and passwords from another browser or a password manager.

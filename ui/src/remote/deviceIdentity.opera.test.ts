@@ -61,7 +61,7 @@ describe("Windows Opera device suggestion", () => {
       localStorage.setItem(REMOTE_INSTALLATION_ID_STORAGE_KEY, "p28-owned-installation");
       vi.spyOn(navigator, "userAgent", "get").mockReturnValue(ua);
       vi.stubGlobal("fetch", fetchMock);
-      render(createElement(PairingPage, { onPaired }));
+      render(createElement(PairingPage, { onPaired, onContinue: vi.fn() }));
       const nameInput = screen.getByLabelText("Phone name");
       // Soft assertion lets RED still reach and assert the actual submitted field.
       expect.soft(nameInput).toHaveValue(`Windows - ${browser}`);

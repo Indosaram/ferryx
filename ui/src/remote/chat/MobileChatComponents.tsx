@@ -34,6 +34,7 @@ import { copyTextToClipboard } from "../../lib/clipboard";
 import { cn } from "../../lib/cn";
 import { handleExternalLinkClick } from "../../lib/externalLinks";
 import { haptic } from "../haptics";
+import { CrossfadeSlot } from "../motionPrimitives";
 import {
   referenceHistoryDisclosure,
   type ReferenceAbandonedBranch,
@@ -99,20 +100,26 @@ export const ActivityIndicator: React.FC<ActivityIndicatorProps> = ({
   if (state === "idle") return null;
 
   const config = {
-    thinking: { text: label || "Thinking…", textColor: "text-chat-foreground-secondary", spin: true },
-    running_tool: { text: label || "Running a tool…", textColor: "text-chat-foreground-secondary", spin: true },
+    thinking: { text: label || "Thinking…", textColor: "text-chat-foreground-secondary", working: true },
+    running_tool: { text: label || "Running a tool…", textColor: "text-chat-foreground-secondary", working: true },
     // the agent needs the user: the warning ink, never the "all fine" green
-    waiting_for_input: { text: label || "Waiting for you", textColor: "text-status-warning", spin: false },
+    waiting_for_input: { text: label || "Waiting for you", textColor: "text-status-warning", working: false },
   }[state];
 
+  // thinking, tool and waiting share one slot: a change of state or label crossfades in place,
+  // and a working label pulses with the same .work-shimmer-text as a running work row.
   return (
-    <div className={cn("inline-flex items-center gap-2 text-sm", config.textColor, className)}>
-      {config.spin ? (
-        <Loader2 aria-hidden="true" className="size-3.5 animate-spin motion-reduce:animate-none" />
-      ) : (
-        <AlertCircle aria-hidden="true" className="size-3.5" />
-      )}
-      <span className="whitespace-nowrap">{config.text}</span>
+    <div className={cn("inline-flex items-center text-sm", config.textColor, className)}>
+      <CrossfadeSlot swapKey={`${state}:${config.text}`}>
+        <span className="inline-flex items-center gap-2">
+          {config.working ? (
+            <Loader2 aria-hidden="true" className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none" />
+          ) : (
+            <AlertCircle aria-hidden="true" className="size-3.5 shrink-0" />
+          )}
+          <span className={cn("whitespace-nowrap", config.working && "work-shimmer-text")}>{config.text}</span>
+        </span>
+      </CrossfadeSlot>
     </div>
   );
 };
@@ -414,7 +421,7 @@ export const ThinkingBlock: React.FC<{ text: string; source?: "prose" }> = ({
   );
 
   const expandedPanel = (
-    <div className="ml-7 rounded-lg bg-chat-surface px-3 py-2">
+    <div className="remote-panel-reveal ml-7 rounded-lg bg-chat-surface px-3 py-2">
       <p
         tabIndex={0}
         className="font-sans text-sm text-chat-foreground-secondary whitespace-pre-wrap break-words select-text"

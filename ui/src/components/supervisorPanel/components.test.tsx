@@ -168,8 +168,10 @@ describe('HandlingRow', () => {
 describe('ActionLog', () => {
   const line = (id: number, undoable: boolean): ActionLogLine => ({
     id,
+    kind: id === 1 ? 'finished' : 'answered',
     summary: `Did thing ${id}`,
     timeLabel: '14:04',
+    ageLabel: '3 min ago',
     basis: `Because ${id}`,
     undoable,
   });
@@ -189,8 +191,21 @@ describe('ActionLog', () => {
     expect(screen.getAllByTestId('action-log-line')).toHaveLength(3);
 
     expect(screen.queryByText('Because 1')).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: 'Why: Did thing 1' }));
+    const why = screen.getByRole('button', { name: 'Why: Did thing 1' });
+    expect(why).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(why);
+    expect(why).toHaveAttribute('aria-expanded', 'true');
     expect(screen.getByText('Because 1')).toBeInTheDocument();
+  });
+
+  it('marks each line with its kind icon, its age and its wall-clock time', () => {
+    render(<ActionLog entries={[line(1, false), line(2, false)]} onUndo={vi.fn()} />);
+    const [finished, answered] = screen.getAllByTestId('action-log-line');
+    expect(finished).toHaveAttribute('data-kind', 'finished');
+    expect(within(finished).getByRole('img', { name: 'Finished' })).toBeInTheDocument();
+    expect(within(answered).getByRole('img', { name: 'Answered' })).toBeInTheDocument();
+    expect(within(finished).getByText('3 min ago')).toHaveAttribute('title', '14:04');
+    expect(within(finished).getByText('14:04')).toBeInTheDocument();
   });
 });
 

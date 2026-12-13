@@ -113,7 +113,7 @@ describe("RemoteApp pairing entry", () => {
     expect(state.activeHostId).toBe(key);
     expect(state.hosts[key]?.deviceToken).toBe("relay-token");
     expect(localStorage.getItem(`ferryx_remote_token_local:${origin}`)).toBeNull();
-    expect(window.location.pathname).toBe("/");
+    await waitFor(() => expect(window.location.pathname).toBe("/"));
     expect(window.location.search).toBe("");
   });
 
@@ -130,7 +130,10 @@ describe("RemoteApp pairing entry", () => {
     await submitCode("482913");
 
     expect(localStorage.getItem(`ferryx_remote_token_local:${window.location.origin}`)).toBe("paired-token");
-    expect(window.location.pathname).toBe("/");
+    // the stored pairing first shows its success tick, then leaves the pairing route
+    expect(screen.getByRole("button", { name: "Paired" })).toBeDisabled();
+    expect(window.location.pathname).toBe("/pair");
+    await waitFor(() => expect(window.location.pathname).toBe("/"));
     expect(screen.queryByRole("heading", { name: "Pair this phone" })).toBeNull();
   });
 

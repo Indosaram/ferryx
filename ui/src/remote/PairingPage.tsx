@@ -1,8 +1,10 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { Loader2 } from "lucide-react";
 import { DEFAULT_RELAY_ORIGIN } from "../lib/pairedHostInventory";
 import { getOrCreateInstallationId } from "../lib/storageKeys";
 import { normalizeAccountOrigin } from "./accountSession";
 import { suggestDeviceName } from "./deviceIdentity";
+import { CrossfadeSlot, SUCCESS_CHECK_DRAW_MS, SuccessCheck } from "./motionPrimitives";
 import { userFacingError } from "./userFacingError";
 
 /** Path of the phone pairing entry; the desktop's QR code opens it. */
@@ -81,20 +83,36 @@ function pairingRefusalMessage(status: number, code: string | null, remaining: n
 }
 
 type PairingPageProps = {
+  /** Stores the paired host; throwing PairingCompletionError reports the answer as an error. */
   onPaired: (token: string, metadata?: { machineId?: unknown; displayName?: unknown }) => void | Promise<void>;
+  /** Leaves the pairing page once the stored pairing has shown its success tick. */
+  onContinue: () => void;
   transportUrl?: string;
   /** Leaves the pairing entry for account sign-in. */
   onUseAccount?: () => void;
 };
 
+/** The success tick draws, then holds briefly so it reads before the page leaves. */
+export const PAIRED_HOLD_MS = SUCCESS_CHECK_DRAW_MS + 150;
+
 const FIELD_CLASS =
   "h-11 w-full rounded-lg border border-input bg-background px-3.5 text-base text-foreground placeholder:text-muted-foreground focus:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50";
 
-export const PairingPage: React.FC<PairingPageProps> = ({ onPaired, transportUrl = window.location.origin, onUseAccount }) => {
+export const PairingPage: React.FC<PairingPageProps> = ({ onPaired, onContinue, transportUrl = window.location.origin, onUseAccount }) => {
   const [code, setCode] = useState("");
   const [deviceName, setDeviceName] = useState(() => suggestDeviceName());
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [paired, setPaired] = useState(false);
+  const busy = loading || paired;
+  const onContinueRef = useRef(onContinue);
+  onContinueRef.current = onContinue;
+
+  useEffect(() => {
+    if (!paired) return;
+    const timer = setTimeout(() => onContinueRef.current(), PAIRED_HOLD_MS);
+    return () => clearTimeout(timer);
+  }, [paired]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -123,6 +141,7 @@ export const PairingPage: React.FC<PairingPageProps> = ({ onPaired, transportUrl
 
       const data = await res.json();
       await onPaired(data.token, { machineId: data.machineId, displayName: data.displayName });
+      setPaired(true);
     } catch (err: unknown) {
       if (err instanceof PairingCompletionError) {
         // The exchange itself succeeded; the answer just cannot become a stored host here.
@@ -165,7 +184,7 @@ export const PairingPage: React.FC<PairingPageProps> = ({ onPaired, transportUrl
               placeholder="Phone name"
               autoComplete="off"
               className={FIELD_CLASS}
-              disabled={loading}
+              disabled={busy}
             />
           </div>
 
@@ -184,16 +203,30 @@ export const PairingPage: React.FC<PairingPageProps> = ({ onPaired, transportUrl
               pattern="[0-9]*"
               autoComplete="one-time-code"
               className={`${FIELD_CLASS} font-mono tracking-widest`}
-              disabled={loading}
+              disabled={busy}
             />
           </div>
 
           <button
             type="submit"
-            disabled={loading || !code.trim()}
+            disabled={busy || !code.trim()}
             className="flex h-11 w-full items-center justify-center rounded-lg bg-primary px-4 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
           >
-            {loading ? "Connecting..." : "Connect"}
+            <CrossfadeSlot swapKey={paired ? "paired" : loading ? "connecting" : "connect"}>
+              {paired ? (
+                <span className="inline-flex items-center gap-2">
+                  <SuccessCheck className="size-4" />
+                  Paired
+                </span>
+              ) : loading ? (
+                <span className="inline-flex items-center gap-2">
+                  <Loader2 aria-hidden="true" className="size-4 animate-spin motion-reduce:animate-none" />
+                  Connecting...
+                </span>
+              ) : (
+                "Connect"
+              )}
+            </CrossfadeSlot>
           </button>
         </form>
 
