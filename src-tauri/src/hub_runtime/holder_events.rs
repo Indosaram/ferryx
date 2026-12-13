@@ -4,8 +4,10 @@
 //! `panel.*` frame goes out as `supervisor_panel_event` and every `supervisorChanged` frame as
 //! `supervisor_changed`, both in this machine's session refs ([`HolderNames::localize`]). A
 //! frame about one of this machine's own panes (translated to `local:*`) is dropped: those come
-//! from the local panel relay only. Each connect emits `panel.resync`, so the desktop re-reads
-//! what it may have missed while the socket was down.
+//! from the local panel relay only. Each connect emits `panel.resync` (`holderConnected`), so the
+//! desktop re-reads what it may have missed while the socket was down; the first failed open after
+//! a connect (or of a newly followed holder) emits `panel.resync` (`holderUnreachable`) once, so an
+//! idle desktop re-reads the hub and learns the holder is gone without polling.
 //!
 //! The socket follows the lease role: a new holder reconnects at once, holding the lease (or no
 //! lease) closes it and relays nothing. A socket that fails or closes (the relay ends every
@@ -145,10 +147,13 @@ where
 /// holder sender is gone.
 pub(crate) async fn relay(mut holders: watch::Receiver<Option<Holder>>, source: &dyn HolderEventSource, desktop: &DesktopSink) {
     let mut backoff = BACKOFF_FIRST;
+    // Whether the desktop was already told this holder cannot be reached: said once per outage.
+    let mut told_unreachable = false;
     loop {
         let current = holders.borrow_and_update().clone();
         let Some(holder) = current else {
             backoff = BACKOFF_FIRST;
+            told_unreachable = false;
             if holders.changed().await.is_err() {
                 return;
             }
@@ -160,6 +165,7 @@ pub(crate) async fn relay(mut holders: watch::Receiver<Option<Holder>>, source: 
                     return;
                 }
                 backoff = BACKOFF_FIRST;
+                told_unreachable = false;
                 continue;
             }
             opened = source.open(&holder) => opened,
@@ -167,6 +173,7 @@ pub(crate) async fn relay(mut holders: watch::Receiver<Option<Holder>>, source: 
         match opened {
             Ok(events) => {
                 backoff = BACKOFF_FIRST;
+                told_unreachable = false;
                 desktop(SUPERVISOR_PANEL_EVENT, json!({ "type": "panel.resync", "reason": "holderConnected" }));
                 // A holder change drops the socket (and its frames) before anything else is relayed.
                 tokio::select! { biased;
@@ -179,7 +186,13 @@ pub(crate) async fn relay(mut holders: watch::Receiver<Option<Holder>>, source: 
                     () = pump(events, desktop) => tracing::debug!("holder events socket closed"),
                 }
             }
-            Err(failure) => tracing::debug!(code = %failure.code, "holder events socket not opened"),
+            Err(failure) => {
+                tracing::debug!(code = %failure.code, "holder events socket not opened");
+                if !told_unreachable {
+                    told_unreachable = true;
+                    desktop(SUPERVISOR_PANEL_EVENT, json!({ "type": "panel.resync", "reason": "holderUnreachable" }));
+                }
+            }
         }
         tokio::select! { biased;
             changed = holders.changed() => {
@@ -187,6 +200,7 @@ pub(crate) async fn relay(mut holders: watch::Receiver<Option<Holder>>, source: 
                     return;
                 }
                 backoff = BACKOFF_FIRST;
+                told_unreachable = false;
             }
             () = tokio::time::sleep(backoff) => backoff = (backoff * 2).min(BACKOFF_MAX),
         }

@@ -135,6 +135,8 @@ export function SupervisorPanelHost({
   const loadRef = useRef(load);
   loadRef.current = load;
   const reloadSeq = useRef(0);
+  // What a `panel.resync` does (read the hub and the panel again); set once both exist below.
+  const resyncRef = useRef<() => void>(() => undefined);
 
   useEffect(() => {
     let disposed = false;
@@ -148,6 +150,12 @@ export function SupervisorPanelHost({
       // The PR lane is not part of the snapshot: its own frame replaces it whole.
       if (event.type === 'panel.prs') {
         setPrLane(event.lane);
+        return;
+      }
+      // The source says what is on screen may be stale (on a standby: the holder came back, or
+      // stopped answering), so both reads are made again; nothing in the snapshot changes here.
+      if (event.type === 'panel.resync') {
+        resyncRef.current();
         return;
       }
       if (!loaded) early.push(event);
@@ -295,6 +303,10 @@ export function SupervisorPanelHost({
   // and reads the hub again, the same as a refused read.
   const refreshHubRef = useRef(refreshHub);
   refreshHubRef.current = refreshHub;
+  resyncRef.current = () => {
+    void refreshHubRef.current();
+    reload();
+  };
   const actions = useMemo(
     () => watchHolderFailures(actionsFor({ openSession: onFocusSession, onChanged: reload }), (failure) => {
       setReadFailure(failure);

@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { EMPTY_SNAPSHOT, getLastPanelSnapshot, resetLastUnifiedSupervisorForTest, setSupervisorSnapshotForTest } from "../../lib/supervisor";
 import { normalizeSnapshot, type SupervisorHubState } from "../../lib/supervisorModel";
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
-import type { PanelSnapshot, WorkItem } from "../../lib/supervisorPanel/contract";
+import type { PanelEvent, PanelSnapshot, WorkItem } from "../../lib/supervisorPanel/contract";
 import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
 import { holderFailureText } from "./HolderBanner";
 import { localTimeLabel } from "./PanelSurface";
@@ -66,11 +66,15 @@ function renderHost(layout: Layout, extra: Partial<SupervisorPanelHostProps> = {
   const refreshHub = vi.fn(async () => undefined);
   const moveHere = vi.fn(async () => ({ kind: "ok" as const, moved: true }));
   const adoptArchived = vi.fn(async () => ({ kind: "ok" as const, value: {} }));
+  const handlers: Array<(event: PanelEvent) => void> = [];
   render(
     <SupervisorPanelHost
       onFocusSession={onFocusSession}
       load={load}
-      subscribe={() => Promise.resolve(() => undefined)}
+      subscribe={(handler) => {
+        handlers.push(handler);
+        return Promise.resolve(() => undefined);
+      }}
       actionsFor={({ openSession }) => ({ ...actions, openSession })}
       now={() => NOW}
       loadTranscript={async (cursor) => ({ messages: [], nextCursor: cursor, hasMore: false })}
@@ -82,7 +86,7 @@ function renderHost(layout: Layout, extra: Partial<SupervisorPanelHostProps> = {
       {...extra}
     />,
   );
-  return { actions, onFocusSession, load, refreshHub, moveHere, adoptArchived };
+  return { actions, onFocusSession, load, refreshHub, moveHere, adoptArchived, handlers };
 }
 
 const banner = () => screen.getByTestId("supervisor-holder-banner");
@@ -197,6 +201,37 @@ describe("SupervisorPanelHost on a standby paired to the holder", () => {
     expect(screen.queryByText("Release notes for 11.2")).toBeNull();
     expect(getLastPanelSnapshot("mini")).toBeNull();
     expect(getLastPanelSnapshot("pro")).toBeNull();
+  });
+
+  it("leaves the read-only view with fresh data when the holder comes back (panel.resync)", async () => {
+    setHub(standbyHub({ holderView: { reachedAtMs: null, error: { code: "SUPERVISOR_UNAVAILABLE", message: "" } } }));
+    const load = vi.fn((): Promise<PanelSnapshot> => Promise.resolve(HOLDER_PANEL));
+    load.mockImplementationOnce(() => Promise.reject({ code: "SUPERVISOR_UNAVAILABLE", message: "the holder did not answer" }));
+    const refreshHub = vi.fn(async () => setHub(standbyHub()));
+    const { handlers } = renderHost("sidebar", { load, refreshHub });
+    await waitFor(() => expect(banner().dataset.state).toBe("offline"));
+    expect(screen.queryAllByTestId("decision-card")).toHaveLength(0);
+    await waitFor(() => expect(handlers).toHaveLength(1));
+    await act(async () => handlers[0]({ type: "panel.resync", reason: "holderConnected" }));
+    expect(refreshHub).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(banner().dataset.state).toBe("live"));
+    expect(screen.getAllByTestId("decision-card")).toHaveLength(2);
+    expect(composer()).toBeEnabled();
+  });
+
+  it("turns read-only when the relay says the holder stopped answering (panel.resync)", async () => {
+    setHub(standbyHub());
+    const load = vi.fn((): Promise<PanelSnapshot> => Promise.resolve(HOLDER_PANEL));
+    const refreshHub = vi.fn(async () =>
+      setHub(standbyHub({ holderView: { reachedAtMs: NOW - 60_000, error: { code: "SUPERVISOR_UNAVAILABLE", message: "" } } })),
+    );
+    const { handlers } = renderHost("sidebar", { load, refreshHub });
+    expect(await screen.findAllByTestId("decision-card")).toHaveLength(2);
+    load.mockImplementation(() => Promise.reject({ code: "SUPERVISOR_UNAVAILABLE", message: "the holder did not answer" }));
+    await act(async () => handlers[0]({ type: "panel.resync", reason: "holderUnreachable" }));
+    await waitFor(() => expect(banner().dataset.state).toBe("offline"));
+    expect(screen.getAllByTestId("decision-card")).toHaveLength(2);
+    expect(composer()).toBeDisabled();
   });
 
   it("turns read-only and reads the hub again when a write is refused because the holder is unreachable", async () => {

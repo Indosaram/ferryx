@@ -143,10 +143,31 @@ async fn failed_opens_back_off_doubling_to_the_cap_and_a_success_resets_it() {
     let gaps: Vec<u64> = at.windows(2).map(|pair| (pair[1] - pair[0]).as_secs()).collect();
     assert_eq!(gaps, vec![1, 2, 4, 8, 16, 30]);
     let first = harness.desktop.recv().await.unwrap();
-    assert!(is_resync(&first), "a refused open relays nothing: {first:?}");
+    assert!(is_resync(&first) && first.1["reason"] == "holderUnreachable", "the first refusal says so: {first:?}");
+    let second = harness.desktop.recv().await.unwrap();
+    assert!(is_resync(&second) && second.1["reason"] == "holderConnected", "five more refusals say nothing: {second:?}");
     drop(frames);
     let reopened = harness.opened.recv().await.unwrap().1;
     assert_eq!(reopened - at[6], BACKOFF_FIRST, "a successful open resets the backoff");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unreachable_holder_is_reported_once_per_outage_and_again_after_a_connect() {
+    let (frames, open) = socket();
+    let refused = || Open::Refused(holder_link::SUPERVISOR_HOLDER_REPAIR_REQUIRED);
+    let mut harness = start(Some(holder("mach-pro")), vec![refused(), refused(), refused(), open, refused(), refused()]);
+    let reason = |event: (&'static str, Value)| {
+        assert!(is_resync(&event), "{event:?}");
+        event.1["reason"].as_str().unwrap_or_default().to_owned()
+    };
+    assert_eq!(reason(harness.desktop.recv().await.unwrap()), "holderUnreachable");
+    assert_eq!(reason(harness.desktop.recv().await.unwrap()), "holderConnected");
+    drop(frames);
+    assert_eq!(reason(harness.desktop.recv().await.unwrap()), "holderUnreachable");
+    for _ in 0..6 {
+        harness.opened.recv().await.unwrap();
+    }
+    assert!(harness.desktop.try_recv().is_err(), "a second refusal in the same outage says nothing");
 }
 
 #[tokio::test(start_paused = true)]
