@@ -44,6 +44,7 @@ const REMOTE = "git@github.com:indo/ferryx.git";
 /** An older desktop: the sidebar route is missing, the inventory routes answer. */
 const inventoryRoutes: Record<string, SupervisorHttpResponse> = {
   "/api/v1/workspace/sidebar": json(404, { code: "NOT_FOUND" }),
+  "/api/v1/workspace/projects?scope=auto": json(400, { code: "INVALID_REQUEST" }),
   "/api/v1/workspace/projects": json(200, { projects: [
     { workspaceId: "ferryx", repoRoot: "/code/ferryx", gitRoot: "/code/ferryx", gitRemote: REMOTE, availability: "ready" },
     { workspaceId: "gone", repoRoot: "/code/gone", availability: "missing" },
