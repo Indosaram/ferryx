@@ -187,6 +187,7 @@ describe("PhoneHomeView Mail destination", () => {
     actions: {} as never,
     transcript: {} as never,
     prLane: {} as never,
+    onRefresh: vi.fn(),
     onStartSession: vi.fn(),
   };
 

@@ -42,6 +42,7 @@ describe("GatekeeperBanner", () => {
         decided_at: null,
         email_count: 2,
         latest_subject: "Quick question",
+        latest_date: "2026-12-13T00:00:30Z",
         latest_email_id: "e-2",
       },
       {
@@ -54,6 +55,7 @@ describe("GatekeeperBanner", () => {
         decided_at: null,
         email_count: 1,
         latest_subject: "Hello!",
+        latest_date: "2026-12-13T00:01:00Z",
         latest_email_id: "e-3",
       },
     ]);

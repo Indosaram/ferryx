@@ -164,7 +164,7 @@ export interface MailTransport {
   status(): Promise<MailStatus>;
   openAttachment?(token: string): Promise<{ ok: boolean; errorMsg: string; error?: MailErrorInfo }>;
   saveAttachment?(token: string, filename?: string): Promise<{ ok: boolean; errorMsg: string; savedPath: string }>;
-  downloadAttachmentBlob?(token: string): Promise<Blob>;
+  downloadAttachmentBlob?(token: string, filename?: string): Promise<Blob>;
   beginOAuth?(provider: string, reauthorizeAccountId: string): Promise<{ ok: boolean; errorJson: string; state: string }>;
   cancelOAuth?(state: string): Promise<{ accepted: boolean }>;
   getDownloadDir?(): Promise<{ path: string }>;

@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const { invokeMock, emitMock, listenMock, closeMock, desktopRef, labelRef } = vi.hoisted(() => ({
   invokeMock: vi.fn(),
-  emitMock: vi.fn(async () => undefined),
+  emitMock: vi.fn(async (_event: string, _payload: unknown) => undefined),
   listenMock: vi.fn(async (_event: string, _cb: (ev: { payload: unknown }) => void) => () => {}),
   closeMock: vi.fn(async () => undefined),
   desktopRef: { current: true },

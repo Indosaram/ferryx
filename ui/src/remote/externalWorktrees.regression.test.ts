@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { bindStructuredChatRemote, remoteStructuredChat, remoteStructuredChatTransport } from "../lib/structuredChatRemote";
 import type { SidebarModel, SidebarProjectNode } from "../components/sidebar/sidebarModel";
+import type { AccountMachineView } from "./accountSession";
 import { resolveAccountContinuity } from "./accountContinuityRestore";
 import { discoverySidebarModel } from "./accountSidebarFallback";
 import { sidebarRowOption, type RemoteWorkspaceModel } from "./RemoteSessionList";
@@ -15,6 +16,22 @@ import {
   preferredSessionForWorktree,
   selectInventorySession,
 } from "./remoteSessionInventory";
+
+/** An online account machine; only the identity fields matter to these contracts. */
+function machineView(machineId: string, displayName: string, platform: string): AccountMachineView {
+  return {
+    machineRecordId: `rec-${machineId}`,
+    machineId,
+    displayName,
+    publicKey: "pub",
+    attachPublicKey: "attach",
+    relayOrigin: "https://relay.example.com",
+    platform,
+    online: true,
+    enrollmentEpoch: "1",
+    lastSeenAt: 1,
+  };
+}
 
 describe("external worktrees & remote chat regression contracts", () => {
   it("sidebarRowOption distinguishes root main checkout from unmanaged sibling/external worktrees", () => {
@@ -124,7 +141,7 @@ describe("external worktrees & remote chat regression contracts", () => {
     if (res.kind !== "ok") return;
 
     const discovered = discoverySidebarModel({
-      machine: { machineId: "m1", displayName: "Mac", platform: "darwin", online: true },
+      machine: machineView("m1", "Mac", "darwin"),
       status: "ready",
       projectLabels: { "ws-1": "ferryx" },
       projectRepoRoots: { "ws-1": "/repo/ferryx" },
@@ -236,7 +253,7 @@ describe("external worktrees & remote chat regression contracts", () => {
     expect(res.kind).toBe("ok");
     if (res.kind === "ok") {
       const discoveredWin = discoverySidebarModel({
-        machine: { machineId: "m-win", displayName: "WinBox", platform: "win32", online: true },
+        machine: machineView("m-win", "WinBox", "win32"),
         status: "ready",
         projectLabels: { "ws-win": "ferryx" },
         projectRepoRoots: { "ws-win": "\\\\?\\C:\\Users\\Sook\\Ferryx" },
@@ -276,10 +293,10 @@ describe("external worktrees & remote chat regression contracts", () => {
         initialized: true,
         loading: false,
         error: null,
-        machines: [{ machineId: "m1", displayName: "Mac", platform: "darwin", online: true }],
+        machines: [machineView("m1", "Mac", "darwin")],
         machineStatuses: {
           m1: {
-            machine: { machineId: "m1", displayName: "Mac", platform: "darwin", online: true },
+            machine: machineView("m1", "Mac", "darwin"),
             status: "ready",
             options: [],
           },
