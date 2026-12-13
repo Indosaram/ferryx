@@ -331,6 +331,7 @@ const { selectUnifiedInboxItems } = await import("./lib/attentionProjection");
 const { getWorkspaceRestoreStatus, resetWorkspaceRestore } = await import("./state/workspaceRestore");
 const { clearHmrWorkspaceState } = await import("./state/hmrWorkspaceState");
 const { clearWorkspaceSnapshot } = await import("./state/workspaceSnapshotCache");
+const { resetAgentOutcomeAcksForTest } = await import("./lib/agentOutcomeAck");
 
 const emptyLaneLifecycleModel: LaneLifecycleModel = { sections: [], revision: 0 };
 const laneLifecycleEndpoint: LaneLifecycleTransport = {
@@ -733,6 +734,7 @@ describe("App unified attention E2E", () => {
   beforeEach(() => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-12-03T12:00:00Z"));
+    resetAgentOutcomeAcksForTest();
 
     localStorage.clear();
     resetDaemonAttentionForTest();

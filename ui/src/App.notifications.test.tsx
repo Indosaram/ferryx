@@ -247,6 +247,7 @@ const workspaceStoreModule = await import("./state/workspaceStore");
 const realUseWorkspaceStore = workspaceStoreModule.useWorkspaceStore;
 const { workspaceActivityDouble } = await import("./test/workspaceActivityDouble");
 const { setLaneLifecycleTransport } = await import("./lib/sidebarPersistence");
+const { resetAgentOutcomeAcksForTest } = await import("./lib/agentOutcomeAck");
 const { clearHmrWorkspaceState } = await import("./state/hmrWorkspaceState");
 const { toast } = await import("sonner");
 type ActivityNotificationTarget = import("./state/workspaceStore").ActivityNotificationTarget;
@@ -468,6 +469,7 @@ describe("App notification coordinator wiring", () => {
     completionSettleMs = 0;
     resetDaemonAttentionForTest();
     resetNotificationLeaderForTests();
+    resetAgentOutcomeAcksForTest();
     native.acknowledgeAgentOutcome.mockReset().mockResolvedValue(undefined);
     flashedSessions.length = 0;
     resetWorkspaceRestore();
