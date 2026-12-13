@@ -159,6 +159,23 @@ function formatSearchCount(totalCount: number) {
   return i18n.t("search.resultCount", { count: totalCount });
 }
 
+/**
+ * Moves each folder's emails to it concurrently. `archived` gains the ids of every folder whose
+ * move succeeded, in map order; the first failure, if any, is returned for the caller to report.
+ */
+async function archiveByTarget(idsByTarget: ReadonlyMap<string, string[]>, archived: string[]) {
+  const groups = Array.from(idsByTarget);
+  const results = await Promise.allSettled(
+    groups.map(([targetFolderId, ids]) => api.batchMove({ email_ids: ids, target_folder_id: targetFolderId })),
+  );
+  let failure: PromiseRejectedResult | undefined;
+  results.forEach((result, index) => {
+    if (result.status === "fulfilled") archived.push(...groups[index][1]);
+    else failure ??= result;
+  });
+  return failure;
+}
+
 function removeEmailsFromSearchResult(current: SearchResult | null, emailIds: Iterable<string>) {
   if (!current) {
     return current;
@@ -1623,14 +1640,16 @@ export function EmailList({
     const idsByTarget = new Map<string, string[]>();
     for (const id of selectedIds) {
       const target = archiveFolders?.find((folder) => folder.account_id === emailById.get(id)?.account_id)?.id ?? archiveFolderId;
-      idsByTarget.set(target, [...(idsByTarget.get(target) ?? []), id]);
+      const group = idsByTarget.get(target);
+      if (group) group.push(id);
+      else idsByTarget.set(target, [id]);
     }
     const archived: string[] = [];
     try {
-      for (const [targetFolderId, ids] of idsByTarget) {
-        await api.batchMove({ email_ids: ids, target_folder_id: targetFolderId });
-        archived.push(...ids);
-      }
+      // Folders are independent, so their moves run together; a failed folder keeps its emails
+      // while the folders that moved are still removed below.
+      const failure = await archiveByTarget(idsByTarget, archived);
+      if (failure) throw failure.reason;
       toast("success", t("email.batchArchived", { count: archived.length }));
       clearSelection();
     } catch (err) {
@@ -1659,15 +1678,15 @@ export function EmailList({
     for (const id of sectionIds) {
       const target = archiveFolders?.find((folder) => folder.account_id === emailById.get(id)?.account_id)?.id ?? archiveFolderId;
       if (!target) continue;
-      idsByTarget.set(target, [...(idsByTarget.get(target) ?? []), id]);
+      const group = idsByTarget.get(target);
+      if (group) group.push(id);
+      else idsByTarget.set(target, [id]);
     }
     if (idsByTarget.size === 0) return;
     const archived: string[] = [];
     try {
-      for (const [targetFolderId, ids] of idsByTarget) {
-        await api.batchMove({ email_ids: ids, target_folder_id: targetFolderId });
-        archived.push(...ids);
-      }
+      const failure = await archiveByTarget(idsByTarget, archived);
+      if (failure) throw failure.reason;
       if (archived.length > 0) {
         onEmailsRemoved?.(archived);
         archived.forEach((id) => void emitMailUpdated(id, "move"));

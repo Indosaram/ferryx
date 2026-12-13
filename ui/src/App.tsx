@@ -855,22 +855,24 @@ export function App() {
           persistProjects(prepared.projects);
           persistActiveProjectId(prepared.activeProjectId);
         }
-        await preloadWorkspaceSnapshots(
-          prepared.projects.map((project) => project.workspaceId),
-          savedSession,
-        ).catch(
-          (error) => {
-            console.warn("Workspace session preload skipped:", error);
-          },
-        );
         triggerSshRegistrationHeal(prepared.projects);
-        await withTimeout(
-          ensureLocalProjectsRegistered(prepared.projects.filter((project) => project.workspaceId === prepared.activeProjectId)),
-          STARTUP_TIMEOUT_MS,
-          "local workspace registration heal",
-        ).catch((error) => {
-          console.warn("Local workspace registration heal skipped:", error);
-        });
+        // The snapshot preload and the active project's registration touch different state, so
+        // neither waits for the other; each still swallows only its own failure.
+        await Promise.all([
+          preloadWorkspaceSnapshots(
+            prepared.projects.map((project) => project.workspaceId),
+            savedSession,
+          ).catch((error) => {
+            console.warn("Workspace session preload skipped:", error);
+          }),
+          withTimeout(
+            ensureLocalProjectsRegistered(prepared.projects.filter((project) => project.workspaceId === prepared.activeProjectId)),
+            STARTUP_TIMEOUT_MS,
+            "local workspace registration heal",
+          ).catch((error) => {
+            console.warn("Local workspace registration heal skipped:", error);
+          }),
+        ]);
         if (!cancelled) {
           setBootstrap(prepared);
           void ensureLocalProjectsRegistered(prepared.projects.filter((project) => project.workspaceId !== prepared.activeProjectId));
@@ -914,20 +916,22 @@ export function App() {
                 initialProject,
               )
             : { projects: [], activeProjectId: "" };
-          await preloadWorkspaceSnapshots(
-            prepared.projects.map((project) => project.workspaceId),
-            savedSession,
-          ).catch((preloadError) => {
-            console.warn("Workspace session preload fallback skipped:", preloadError);
-          });
           triggerSshRegistrationHeal(prepared.projects);
-          await withTimeout(
-            ensureLocalProjectsRegistered(prepared.projects.filter((project) => project.workspaceId === prepared.activeProjectId)),
-            STARTUP_TIMEOUT_MS,
-            "local workspace registration heal",
-          ).catch((error) => {
-            console.warn("Local workspace registration heal skipped:", error);
-          });
+          await Promise.all([
+            preloadWorkspaceSnapshots(
+              prepared.projects.map((project) => project.workspaceId),
+              savedSession,
+            ).catch((preloadError) => {
+              console.warn("Workspace session preload fallback skipped:", preloadError);
+            }),
+            withTimeout(
+              ensureLocalProjectsRegistered(prepared.projects.filter((project) => project.workspaceId === prepared.activeProjectId)),
+              STARTUP_TIMEOUT_MS,
+              "local workspace registration heal",
+            ).catch((error) => {
+              console.warn("Local workspace registration heal skipped:", error);
+            }),
+          ]);
           if (!cancelled) {
             setBootstrap(prepared);
             void ensureLocalProjectsRegistered(prepared.projects.filter((project) => project.workspaceId !== prepared.activeProjectId));

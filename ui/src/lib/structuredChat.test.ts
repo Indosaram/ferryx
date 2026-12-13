@@ -941,6 +941,42 @@ describe("useStructuredChat gap lane", () => {
     }
   });
 
+  it("asks for the next events page at once after one delivered parts, and waits pollMs after an empty one", async () => {
+    vi.useFakeTimers();
+    try {
+      const first = at(1, { turnId: "t1", type: "userMessage", text: "hi" });
+      const fake = fakeTransport({ parts: [first] });
+      renderHook(() => useStructuredChat({ transport: fake.transport, sessionId: "s1", pollMs: 500 }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(fake.calls.some((call) => call.op === "history")).toBe(true);
+      const eventBodies = () => fake.calls.filter((call) => call.op === "events").map((call) => call.body);
+      expect(eventBodies()).toEqual([]);
+
+      fake.setParts([first, at(2, { turnId: "t2", type: "userMessage", text: "streamed" })]);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(500);
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      // The page that carried seq 2 is followed immediately by the ask past it.
+      expect(eventBodies()).toEqual([{ after: 1 }, { after: 2 }]);
+
+      // That ask came back empty, so the next one waits the full poll interval.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(499);
+      });
+      expect(eventBodies()).toHaveLength(2);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(eventBodies()).toEqual([{ after: 1 }, { after: 2 }, { after: 2 }]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("skips history and events polling while visible is false", async () => {
     const fake = fakeTransport({
       parts: [at(1, { turnId: "t1", type: "userMessage", text: "hidden" })],
