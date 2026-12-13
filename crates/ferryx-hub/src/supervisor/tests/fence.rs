@@ -74,14 +74,14 @@ async fn admit_on(pool: &SqlitePool, message_id: &str, pane: &str) -> (String, S
         operations: OperationClass::BASELINE.to_vec(),
         turn_limit: None,
     };
-    match submit_work(pool, &actor, &work).await.unwrap() {
+    match submit_work(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor, &work).await.unwrap() {
         SubmitOutcome::Admitted(work) => (work.receipt.goal_id, work.receipt.dispatch_request_id),
         other => panic!("expected an admitted goal, got {other:?}"),
     }
 }
 
 fn dispatcher(pool: &SqlitePool, control: Arc<RecordingControl>) -> Dispatcher {
-    Dispatcher::new(pool.clone(), control, Arc::new(FixedLauncher::new("never-launched")), LOCAL_HOST_ID)
+    Dispatcher::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), control, Arc::new(FixedLauncher::new("never-launched")), LOCAL_HOST_ID)
 }
 
 fn sends(control: &RecordingControl) -> Vec<(Option<String>, String)> {

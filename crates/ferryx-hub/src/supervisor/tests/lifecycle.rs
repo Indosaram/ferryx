@@ -35,7 +35,7 @@ async fn admit(pool: &SqlitePool, message_id: &str) -> (String, String) {
         .await
         .unwrap();
     let receipt = admit_request(
-        pool,
+        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &AdmitRequest {
             supervisor_id: identity.supervisor_id.clone(),
             owner_principal: OWNER.into(),
@@ -148,7 +148,7 @@ async fn a_terminal_goal_transition_settles_lane_and_goal_together() {
     let (goal_id, lane_key) = admit(&pool, "m-1").await;
     to_verifying(&pool, &goal_id).await;
     let completed = transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal_id,
         1,
         RunState::Verifying,
@@ -179,7 +179,7 @@ async fn a_terminal_goal_transition_settles_lane_and_goal_together() {
     // cancelled: an owner stop ends the lane, and the goal follows it.
     let (stopped_goal, stopped_lane) = admit(&pool, "m-2").await;
     let cancelled = transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &stopped_goal,
         1,
         RunState::Ready,
@@ -199,7 +199,7 @@ async fn a_terminal_goal_transition_settles_lane_and_goal_together() {
         .await
         .unwrap();
     let refused = transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &blocked_goal,
         1,
         RunState::Verifying,

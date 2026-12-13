@@ -464,7 +464,9 @@ pub fn chat_available() -> bool {
     }
 }
 
-/// Queues the owner's message as an omo turn of the session. False without a turn runtime.
+/// Queues the owner's message as a supervisor turn of the session
+/// ([`crate::chat::slack_turn::run_dashboard_turn`]): the supervisor answers it, or, when it
+/// cannot, the owner gets its typed notice; never an omo turn. False without a turn runtime.
 fn submit_chat(pool: &SqlitePool, key: SessionKey, message: String) -> bool {
     #[cfg(feature = "hub-slack")]
     {
@@ -592,8 +594,8 @@ async fn flush_session_messages(
 }
 
 /// Sends `ready`, then each message stored for the session after the socket opened as an
-/// `event`, and answers `ping`. `message`/`chat` run an omo turn of the session (as omo's
-/// multiplexer route did); `stop` interrupts the session's live omo turn.
+/// `event`, and answers `ping`. `message`/`chat` run the owner's message as a supervisor turn
+/// of the session ([`submit_chat`]); `stop` interrupts the session's live turn.
 async fn handle_session_socket(mut socket: WebSocket, pool: SqlitePool, id: String) {
     let id = resolve_storage_id(&pool, &id).await;
     let ready = json!({"type": "ready", "session_id": id, "chat_available": chat_available()});

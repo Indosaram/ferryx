@@ -37,7 +37,7 @@ use super::memory::{ForgetPayload, TeachPayload};
 use super::wakes::{self, DependencyError};
 use super::{
     execution_binding_of, goal_of, identity_of, waits_of, ChannelProvider, Receipt, RunState,
-    SupervisorError, SupervisorGoal, WaitState, WaitTarget,
+    SupervisorError, SupervisorGoal, SupervisorRuntime, WaitState, WaitTarget,
 };
 use crate::agent_control::{AgentControl, AgentOp, LOCAL_HOST_ID};
 use crate::goals::contract::{self, RequirementSpec};
@@ -111,7 +111,7 @@ impl RequestFailure {
 /// 500, never a silent conflict.
 pub fn status_for_code(code: &str) -> u16 {
     match code {
-        "INVALID_REQUEST" | "WAIT_CYCLE" | "CROSS_OWNER" => 400,
+        "INVALID_REQUEST" | "WAIT_CYCLE" | "CROSS_OWNER" | admission::LEGACY_DONE_CHECK_INVALID => 400,
         "UNAUTHORIZED" | "FORBIDDEN" => 403,
         "NOT_FOUND" => 404,
         super::hold::HOLD_UNCONFIRMED => 503,
@@ -141,7 +141,7 @@ pub fn status_for_code(code: &str) -> u16 {
         | crate::holder::SUPERVISOR_STANDBY
         | TURN_LIMIT => 409,
         "STORAGE" | "INTERNAL" => 500,
-        "SUPERVISOR_UNAVAILABLE" | "JUDGE_UNAVAILABLE" | super::cutover::SUPERVISOR_INTAKE_CLOSED => 503,
+        "SUPERVISOR_UNAVAILABLE" | "JUDGE_UNAVAILABLE" => 503,
         code if code.starts_with("MHC_") || code.starts_with("MEMORY_") => 503,
         _ => 500,
     }
@@ -201,6 +201,10 @@ pub struct RequestContext {
     pub control: Option<Arc<dyn AgentControl>>,
     /// The retained mhc supervisor's native owner memory, when this process runs one.
     pub memory: Option<Arc<dyn OwnerMemory>>,
+    /// The hub generation the request is served in (a runtime nothing listens to in a process
+    /// without one): its writes wake that generation's dispatcher and scheduler, and its owner
+    /// holds revoke claimed sends in that generation's typing fence.
+    pub runtime: Arc<SupervisorRuntime>,
 }
 
 /// The request envelope. Unknown fields (an `actor`, say) are refused.
@@ -730,7 +734,7 @@ async fn admit(
                 .fetch_optional(pool)
                 .await?;
             }
-            admission::submit_work(pool, &actor(submit.request), &submit.work).await?
+            admission::submit_work(pool, &context.runtime, &actor(submit.request), &submit.work).await?
         }
         Action::Message => {
             let mut message: MessagePayload = payload(&envelope.payload)?;
@@ -739,7 +743,7 @@ async fn admit(
             }
             // Not an engine turn: a caller here sends `correct` itself, so its follow-up is
             // admitted as it asks.
-            admission::handle_message(pool, &actor(message.text), message.work.as_ref(), false)
+            admission::handle_message(pool, &context.runtime, &actor(message.text), message.work.as_ref(), false)
                 .await?
         }
         // One owner action adopts one old channel session (`sessionKey`) or one old lane
@@ -748,13 +752,22 @@ async fn admit(
             let mut adopt: AdoptSession = payload(&envelope.payload)?;
             with_project(&mut adopt.project_id, project)?;
             let body = format!("adopt session {}", adopt.session_key);
-            admission::adopt_session(pool, &actor(body), &adopt).await?
+            admission::adopt_session(pool, &context.runtime, &actor(body), &adopt).await?
         }
         _ => {
             let mut adopt: AdoptWork = payload(&envelope.payload)?;
             with_project(&mut adopt.project_id, project)?;
+            // A legacy lane left with the id of a pane that is gone is detached, not live: the
+            // pane is probed and a dead one cleared, so the adoption below can take the lane. A
+            // live pane stays and the adoption refuses it (LEGACY_LANE_LIVE).
+            if let Some(control) = &context.control {
+                let probe = crate::lanes::reconcile::AgentControlProbe(Arc::clone(control));
+                crate::lanes::reconcile::detach_dead_pane(pool, &adopt.lane_key, &probe)
+                    .await
+                    .map_err(|error| RequestFailure::new("INTERNAL", error.to_string()))?;
+            }
             let body = format!("adopt {}", adopt.lane_key);
-            admission::adopt_work(pool, &actor(body), &adopt).await?
+            admission::adopt_work(pool, &context.runtime, &actor(body), &adopt).await?
         }
     };
     serde_json::to_value(&outcome)
@@ -897,32 +910,32 @@ async fn goal_action(
                 Some(reason) => format!("{OWNER_CANCELLED}: {reason} (by {by})"),
                 None => format!("{OWNER_CANCELLED}: by {by}"),
             };
-            let stop = cancel_goal(pool, &goal, expected, &detail, context.control.as_ref()).await?;
+            let stop = cancel_goal(pool, &context.runtime, &goal, expected, &detail, context.control.as_ref()).await?;
             extra.insert("workerStop".into(), stop);
         }
         GoalPayload::Empty if action == Action::Resume => {
-            let restored = resume(pool, &goal, expected, &format!("resumed by {by}")).await?;
+            let restored = resume(pool, &context.runtime, &goal, expected, &format!("resumed by {by}")).await?;
             extra.insert("restored".into(), json!(restored));
         }
         GoalPayload::Empty => {
-            let mode_changed = approve(pool, &goal, expected, by).await?;
+            let mode_changed = approve(pool, &context.runtime, &goal, expected, by).await?;
             let grant = admission::goal_grant(pool, goal_id).await?;
             extra.insert("grant".into(), json!(grant));
             extra.insert("modeChanged".into(), json!(mode_changed));
         }
         GoalPayload::Resolve(outcome) => {
-            let resolved = resolve_delivery(pool, &goal, expected, outcome, by).await?;
+            let resolved = resolve_delivery(pool, &context.runtime, &goal, expected, outcome, by).await?;
             extra.insert("outcome".into(), json!(outcome.as_str()));
             extra.insert("resolvedRequestId".into(), json!(resolved.uncertain));
             extra.insert("dispatchRequestId".into(), json!(resolved.resend));
         }
         GoalPayload::Correct(correct) => {
-            let dispatch = correct_goal(pool, &goal, expected, &correct).await?;
+            let dispatch = correct_goal(pool, &context.runtime, &goal, expected, &correct).await?;
             extra.insert("dispatchRequestId".into(), json!(dispatch.request_id));
             extra.insert("carriedOriginal".into(), json!(dispatch.carried));
         }
         GoalPayload::Depend(target) => {
-            let wait = wakes::add_dependency_at(pool, goal_id, &target, Some(expected)).await?;
+            let wait = wakes::add_dependency_at(pool, &context.runtime, goal_id, &target, Some(expected)).await?;
             extra.insert("waitId".into(), json!(wait.wait_id));
         }
     }
@@ -940,6 +953,7 @@ async fn goal_action(
 /// path. Returns the worker stop's receipt.
 pub async fn cancel_goal(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     goal: &SupervisorGoal,
     expected: i64,
     detail: &str,
@@ -950,6 +964,7 @@ pub async fn cancel_goal(
     let mut tx = pool.begin_write().await?;
     let cancelled = super::transition_goal_in(
         &mut tx,
+        rt,
         goal_id,
         expected,
         goal.run_state,
@@ -962,7 +977,7 @@ pub async fn cancel_goal(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    wakes::poke();
+    rt.poke_wakes();
     Ok(stop_worker(control, live, goal_id, cancelled.revision).await)
 }
 
@@ -972,10 +987,11 @@ pub async fn cancel_goal(
 /// names that surface.
 pub async fn approve_goal(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     goal: &SupervisorGoal,
     by: &str,
 ) -> Result<(), RequestFailure> {
-    approve(pool, goal, goal.revision, by).await.map(|_| ())
+    approve(pool, rt, goal, goal.revision, by).await.map(|_| ())
 }
 
 /// Owner resume of a paused goal, in one write transaction under the revision
@@ -986,6 +1002,7 @@ pub async fn approve_goal(
 /// the goal `LANE_PAUSED` again on its next claim.
 async fn resume(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     goal: &SupervisorGoal,
     expected: i64,
     detail: &str,
@@ -1026,6 +1043,7 @@ async fn resume(
         };
     let moved = super::transition_goal_in(
         &mut tx,
+        rt,
         goal_id,
         expected,
         RunState::Paused,
@@ -1057,9 +1075,9 @@ async fn resume(
     super::hold::clear_active_in(&mut tx, &goal.lane_key).await?;
     tx.commit().await?;
     // A release with nothing to do next holds the goal for the owner: that is a settle.
-    super::after_settle(pool, goal_id, to).await;
-    wakes::poke();
-    super::dispatcher::poke();
+    super::after_settle(pool, rt, goal_id, to).await;
+    rt.poke_wakes();
+    rt.poke_dispatcher();
     Ok(to.as_str())
 }
 
@@ -1219,6 +1237,7 @@ async fn latest_dispatch_state(
 /// instead. A 409 changes nothing. Returns whether the mode changed.
 async fn approve(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     goal: &SupervisorGoal,
     expected: i64,
     by: &str,
@@ -1262,6 +1281,7 @@ async fn approve(
         };
     let moved = super::transition_goal_in(
         &mut tx,
+        rt,
         &goal.goal_id,
         expected,
         RunState::AwaitingOwner,
@@ -1281,8 +1301,8 @@ async fn approve(
         requeue_unsent(&mut tx, &goal.goal_id, moved.revision).await?;
     }
     tx.commit().await?;
-    wakes::poke();
-    super::dispatcher::poke();
+    rt.poke_wakes();
+    rt.poke_dispatcher();
     Ok(mode_changed)
 }
 
@@ -1355,6 +1375,7 @@ struct Resolved {
 ///   owner's word proves no requirement.
 async fn resolve_delivery(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     goal: &SupervisorGoal,
     expected: i64,
     outcome: DeliveryOutcome,
@@ -1430,7 +1451,7 @@ async fn resolve_delivery(
                     super::MAX_BODY_CHARS
                 )));
             }
-            let revised = super::revise_goal_in(&mut tx, goal_id, expected).await?;
+            let revised = super::revise_goal_in(&mut tx, rt, goal_id, expected).await?;
             let dispatch = super::insert_dispatch(
                 &mut tx,
                 goal_id,
@@ -1447,6 +1468,7 @@ async fn resolve_delivery(
             );
             super::transition_goal_in(
                 &mut tx,
+                rt,
                 goal_id,
                 revised.revision,
                 RunState::DeliveryUncertain,
@@ -1494,6 +1516,7 @@ async fn resolve_delivery(
             );
             super::transition_goal_in(
                 &mut tx,
+                rt,
                 goal_id,
                 expected,
                 RunState::DeliveryUncertain,
@@ -1505,9 +1528,9 @@ async fn resolve_delivery(
         }
     };
     tx.commit().await?;
-    super::changes::announce(goal_id);
-    wakes::poke();
-    super::dispatcher::poke();
+    rt.changes().announce(goal_id);
+    rt.poke_wakes();
+    rt.poke_dispatcher();
     Ok(Resolved { uncertain, resend })
 }
 
@@ -1528,6 +1551,7 @@ struct Corrected {
 /// ([`OWNER_ANSWERED`]) so the answer is dispatched; every other hold is left as it is.
 async fn correct_goal(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     goal: &SupervisorGoal,
     expected: i64,
     correct: &CorrectPayload,
@@ -1568,7 +1592,7 @@ async fn correct_goal(
         contract::set_contract_in(&mut tx, &goal.lane_key, requirements, mode, turn_limit).await?;
     }
     // The same revision path as every owner correction (supersede, claimed-send fence).
-    let revised = super::revise_goal_in(&mut tx, goal_id, expected).await?;
+    let revised = super::revise_goal_in(&mut tx, rt, goal_id, expected).await?;
     debug_assert_eq!(revised.revision, revision);
     let now = revised.updated_at.clone();
     let generation = super::require_binding(&mut tx, goal_id).await?.generation;
@@ -1588,6 +1612,7 @@ async fn correct_goal(
     if answers_blocked {
         super::transition_goal_in(
             &mut tx,
+            rt,
             goal_id,
             revision,
             RunState::AwaitingOwner,
@@ -1597,8 +1622,8 @@ async fn correct_goal(
         .await?;
     }
     tx.commit().await?;
-    wakes::poke();
-    super::dispatcher::poke();
+    rt.poke_wakes();
+    rt.poke_dispatcher();
     Ok(Corrected {
         request_id: dispatch.request_id,
         carried: original.is_some(),
@@ -1735,7 +1760,7 @@ pub async fn lane_pause(
             let cleared = clear_lane_pause(&mut tx, lane_key).await?;
             tx.commit().await?;
             if cleared {
-                super::dispatcher::poke();
+                context.runtime.poke_dispatcher();
             }
             return Ok(Some(cleared));
         }
@@ -1930,6 +1955,7 @@ mod lesson_and_rule_operations {
             channel_binding_id: None,
             control: None,
             memory: None,
+            runtime: SupervisorRuntime::of_test_thread(),
         }
     }
 

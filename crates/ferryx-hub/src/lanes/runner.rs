@@ -14,9 +14,11 @@ use super::state::{self, set_host, transition, LaneStatus};
 use crate::agent_control::{AgentControl, AgentOp, TaskLauncher};
 use crate::error::{HubError, Result};
 
-/// Code of a refused drive of an owner-supervised legacy lane after a cutover stopped the
-/// legacy intake.
-pub const LEGACY_INTAKE_STOPPED: &str = "LEGACY_INTAKE_STOPPED";
+/// Code of a refused drive, reopen or send to a legacy lane: one under a legacy goal contract, or
+/// one of legacy origin ([`crate::supervisor::cutover::legacy_history_lane`]). The legacy intake
+/// that drove such lanes is gone; the lane is history until an explicit adoption moves its work
+/// to the unified supervisor.
+pub const LEGACY_LANE_HISTORICAL: &str = "LEGACY_LANE_HISTORICAL";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DriveReport {
@@ -26,6 +28,8 @@ pub struct DriveReport {
 
 pub struct LaneRunner {
     pub pool: SqlitePool,
+    /// The hub generation the lane is driven in (a resumed claim wakes its due driver).
+    pub runtime: Arc<crate::supervisor::SupervisorRuntime>,
     pub control: Arc<dyn AgentControl>,
     pub launcher: Arc<dyn TaskLauncher>,
     pub load: HostLoad,
@@ -47,14 +51,12 @@ impl LaneRunner {
         if super::pause::is_paused(&self.pool, key).await? {
             return Err(HubError::message(format!("lane {key} is paused")));
         }
-        // A lane under a legacy goal contract is the owner's legacy supervision; once a cutover
-        // stopped the legacy intake only an adoption moves it. Lanes without one (cron
-        // remediation, tracker issues) keep running whatever the intake.
-        if supervised_by_legacy_goal(&self.pool, key).await?
-            && !crate::supervisor::cutover::legacy_intake_runs(&self.pool).await?
-        {
-            return Err(HubError::message(format!(
-                "{LEGACY_INTAKE_STOPPED}: lane {key} is under a legacy goal and the supervisor cutover stopped the legacy intake; adopt it to continue"
+        // A lane of legacy origin, or under a legacy goal contract, was the owner's legacy
+        // supervision. That intake no longer exists, so the lane is never driven again: only an
+        // adoption moves its work. Lanes created since (cron remediation, tracker issues) run.
+        if legacy_history(&self.pool, key).await? {
+            return Err(HubError::LegacyLaneHistorical(format!(
+                "lane {key} is legacy history now that the legacy intake is gone; adopt it to continue"
             )));
         }
         let mut session_id = pane.unwrap_or_default();
@@ -78,7 +80,11 @@ impl LaneRunner {
             } else {
                 // A claim settles only after its objection window and its live checks; before
                 // that this is a pending claim, not a verdict.
-                Settler { pool: &self.pool, stopper: Some(&AgentControlStopper(self.control.clone())) }
+                Settler {
+                    pool: &self.pool,
+                    runtime: &self.runtime,
+                    stopper: Some(&AgentControlStopper(self.control.clone())),
+                }
                     .settle_claim(SettleTarget { key, cwd: &cwd }, chrono::Utc::now())
                     .await?;
             }
@@ -310,13 +316,15 @@ impl LaneRunner {
 }
 
 /// The lane carries a legacy goal contract that is not off: owner supervision.
-async fn supervised_by_legacy_goal(pool: &SqlitePool, key: &str) -> Result<bool> {
-    Ok(sqlx::query_scalar(
+/// Whether lane `key` is legacy history: of legacy origin, or under a legacy goal contract.
+pub async fn legacy_history(pool: &SqlitePool, key: &str) -> Result<bool> {
+    let goal: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM lane_goal WHERE lane_key = ? AND mode <> 'off')",
     )
     .bind(key)
     .fetch_one(pool)
-    .await?)
+    .await?;
+    Ok(goal || crate::supervisor::cutover::legacy_history_lane(pool, key).await?)
 }
 
 #[cfg(test)]
@@ -336,7 +344,7 @@ mod tests {
             .await
             .unwrap();
         settle_claim(
-            pool,
+            pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
             SettleTarget { key, cwd },
             chrono::Utc::now(),
         )
@@ -368,6 +376,7 @@ mod tests {
         });
         let runner = LaneRunner {
             pool: pool.clone(),
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
             control: control.clone(),
             launcher: Arc::new(FixedLauncher::new("pane-g4")),
             load: HostLoad {
@@ -384,7 +393,7 @@ mod tests {
             },
         };
         // A paused lane is not driven: no launch, no read.
-        crate::lanes::pause::pause(&pool, "lane-g4", "session:lead")
+        crate::lanes::pause::pause(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), "lane-g4", "session:lead")
             .await
             .unwrap();
         assert!(runner.drive("lane-g4").await.is_err());
@@ -486,6 +495,7 @@ mod tests {
     fn full_runner(pool: SqlitePool, control: Arc<RecordingControl>, launcher: Arc<RemoteLauncher>) -> LaneRunner {
         LaneRunner {
             pool,
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
             control,
             launcher,
             load: HostLoad { load: 0.1, mem_free_pct: 50, disk_free_gb: 100, active_lanes: 4 },
@@ -552,7 +562,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn after_a_cutover_only_lanes_under_a_legacy_goal_are_refused() {
+    async fn lanes_under_a_legacy_goal_are_history_and_never_driven() {
         use crate::goals::contract::{set_contract, RequirementSpec};
         use crate::goals::types::GoalMode;
         let pool = crate::storage::memory().await.unwrap();
@@ -574,30 +584,64 @@ mod tests {
         )
         .await
         .unwrap();
-        let identity = crate::supervisor::provision_identity(&pool, "local:owner").await.unwrap();
-        sqlx::query(
-            "INSERT INTO supervisor_cutover(supervisor_id, legacy_intake, unified_intake, origin, updated_at)
-             VALUES(?, 'stopped', 'open', 'cutover', '2026-11-01T00:00:00Z')",
-        )
-        .bind(&identity.supervisor_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+        // No intake record at all (a fresh install): the refusal is permanent, not a cutover's.
         let control = Arc::new(RecordingControl::default());
         *control.result.lock().unwrap() = json!({"session": {"screen": {"text": "", "revision": "1"}}});
         let runner = LaneRunner {
             pool: pool.clone(),
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
             control: control.clone(),
             launcher: Arc::new(FixedLauncher::new("pane-x")),
             load: HostLoad { load: 0.1, mem_free_pct: 50, disk_free_gb: 100, active_lanes: 0 },
             thresholds: GuardThresholds { load_alert: 10.0, mem_free_min_pct: 10, disk_free_min_gb: 1, lanes_max: 4 },
         };
         let refused = runner.drive("lane-goal").await.unwrap_err();
-        assert!(refused.to_string().contains(LEGACY_INTAKE_STOPPED), "{refused}");
+        assert!(matches!(refused, HubError::LegacyLaneHistorical(_)), "{refused:?}");
+        assert_eq!(refused.code(), Some(LEGACY_LANE_HISTORICAL));
         assert!(control.ops().is_empty(), "nothing was launched or sent");
         assert_eq!(state::status_of(&pool, "lane-goal").await.unwrap(), Some(LaneStatus::Queued));
         // A lane without a legacy goal (a cron remediation lane) still runs.
         let report = runner.drive("lane-cron").await.unwrap();
+        assert_eq!(report.status, LaneStatus::Working);
+    }
+
+    /// The device's lanes carry no legacy goal: a lane of legacy origin (it existed when the
+    /// startup conversion marked the history) is refused, typed, until adopted, while a lane
+    /// created after the conversion runs.
+    #[tokio::test]
+    async fn a_legacy_origin_lane_without_a_goal_is_history_and_a_later_lane_runs() {
+        let pool = crate::storage::memory().await.unwrap();
+        state::insert_lane(&pool, "lane-old", "work", "lead", "/repo", "merged acme/app#1")
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT OR IGNORE INTO supervisor_legacy_history(id, source, detected_at) VALUES(1, 'upgrade', ?)",
+        )
+        .bind(crate::storage::now_rfc3339())
+        .execute(&pool)
+        .await
+        .unwrap();
+        crate::supervisor::cutover::convert_at_startup(&pool, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        state::insert_lane(&pool, "lane-new", "work", "lead", "/repo", "merged acme/app#1")
+            .await
+            .unwrap();
+        let control = Arc::new(RecordingControl::default());
+        *control.result.lock().unwrap() = json!({"session": {"screen": {"text": "", "revision": "1"}}});
+        let runner = LaneRunner {
+            pool: pool.clone(),
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
+            control: control.clone(),
+            launcher: Arc::new(FixedLauncher::new("pane-x")),
+            load: HostLoad { load: 0.1, mem_free_pct: 50, disk_free_gb: 100, active_lanes: 0 },
+            thresholds: GuardThresholds { load_alert: 10.0, mem_free_min_pct: 10, disk_free_min_gb: 1, lanes_max: 4 },
+        };
+        let refused = runner.drive("lane-old").await.unwrap_err();
+        assert_eq!(refused.code(), Some(LEGACY_LANE_HISTORICAL), "{refused:?}");
+        assert!(control.ops().is_empty(), "nothing was launched or sent");
+        assert_eq!(state::status_of(&pool, "lane-old").await.unwrap(), Some(LaneStatus::Queued));
+        let report = runner.drive("lane-new").await.unwrap();
         assert_eq!(report.status, LaneStatus::Working);
     }
 
@@ -619,6 +663,7 @@ mod tests {
         let control = Arc::new(RecordingControl::default());
         let runner = LaneRunner {
             pool: pool.clone(),
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
             control: control.clone(),
             launcher: Arc::new(FixedLauncher::new("pane-b")),
             load: HostLoad { load: 0.1, mem_free_pct: 50, disk_free_gb: 100, active_lanes: 0 },

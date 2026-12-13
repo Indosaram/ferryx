@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use sqlx::SqlitePool;
 
 use super::*;
-use crate::error::HubError;
+use crate::error::{HubError, Result};
 use crate::supervisor::health::SessionHealthClassifier;
 use crate::supervisor::panel_contract::{
     default_rules, ActionEntry, ActionKind, FleetSession, HealthKind, RuleKind, StandingRule,
@@ -232,41 +232,6 @@ impl FleetSource for Fleet {
     async fn list(&self) -> Result<Vec<FleetSession>> {
         let sessions = self.0.lock().unwrap().clone();
         Ok(sessions.into_iter().map(|s| self.1.overlay(s)).collect())
-    }
-}
-
-struct Retry(Mutex<Vec<String>>);
-#[async_trait]
-impl LoopRetry for Retry {
-    async fn retry(&self, lane_key: &str) -> Result<()> {
-        self.0.lock().unwrap().push(lane_key.to_owned());
-        Ok(())
-    }
-}
-
-/// A goal retry that answers from a script: errors, then `Resumed` or `NothingToResume`.
-struct ScriptedRetry {
-    calls: Mutex<Vec<String>>,
-    gave_up: Mutex<Vec<(String, String)>>,
-    script: Mutex<Vec<Result<RetryOutcome>>>,
-}
-#[async_trait]
-impl LoopRetry for ScriptedRetry {
-    async fn retry(&self, lane_key: &str) -> Result<()> {
-        self.retry_outcome(lane_key).await.map(|_| ())
-    }
-    async fn retry_outcome(&self, lane_key: &str) -> Result<RetryOutcome> {
-        self.calls.lock().unwrap().push(lane_key.to_owned());
-        let mut script = self.script.lock().unwrap();
-        if script.is_empty() {
-            Err(HubError::message("still limited"))
-        } else {
-            script.remove(0)
-        }
-    }
-    async fn give_up(&self, lane_key: &str, detail: &str) -> Result<()> {
-        self.gave_up.lock().unwrap().push((lane_key.to_owned(), detail.to_owned()));
-        Ok(())
     }
 }
 
@@ -677,20 +642,13 @@ async fn pause_stops_every_recovery_action() {
     let rig = rig(four_claude_sessions(), BAD_GATEWAY);
     rig.pause.0.store(true, Ordering::SeqCst);
     rig.world.up.store(true, Ordering::SeqCst);
-    rig.sched.report_goal_quota("lane", None, "Try again in 1 minutes").await;
-    let retry = Arc::new(Retry(Mutex::new(Vec::new())));
-    rig.sched.set_loop_retry(retry.clone());
     let writes = *rig.log.writes.lock().unwrap();
     for _ in 0..80 {
         rig.step(30_000).await;
     }
     assert!(rig.world.ops().is_empty());
-    assert!(retry.0.lock().unwrap().is_empty());
     assert!(rig.opened().is_empty());
     assert_eq!(*rig.log.writes.lock().unwrap(), writes, "no row written while paused");
-    rig.pause.0.store(false, Ordering::SeqCst);
-    rig.step(MIN).await;
-    assert_eq!(retry.0.lock().unwrap().as_slice(), ["lane".to_owned()]);
 }
 
 #[tokio::test]
@@ -712,21 +670,6 @@ async fn an_unknown_agent_is_refused_with_a_typed_error_and_nothing_is_sent() {
     assert_eq!(rig.opened().len(), 1);
     assert_eq!(rig.rows().len(), 1);
     assert_eq!(rig.rows()[0].kind, ActionKind::Escalated);
-}
-
-#[tokio::test]
-async fn a_goal_quota_fault_is_retried_at_the_parsed_reset_with_one_row() {
-    let rig = rig(Vec::new(), "");
-    let retry = Arc::new(Retry(Mutex::new(Vec::new())));
-    rig.sched.set_loop_retry(retry.clone());
-    rig.sched.report_goal_quota("lane-1", None, "429 usage limit. Try again in 5 minutes").await;
-    rig.step(4 * MIN).await;
-    assert!(retry.0.lock().unwrap().is_empty());
-    rig.step(2 * MIN).await;
-    assert_eq!(retry.0.lock().unwrap().as_slice(), ["lane-1".to_owned()]);
-    let rows = rig.rows();
-    assert_eq!(rows.len(), 1);
-    assert!(!rows[0].live);
 }
 
 #[tokio::test]
@@ -978,18 +921,36 @@ async fn restart_closes_stale_live_rows_and_never_reuses_incident_keys() {
     assert!(!old.live, "an interrupted incident is not shown as handled: {old:?}");
 }
 
+/// A legacy goal lane an earlier version deferred until the supervisor's usage limit reset is
+/// never retried now (the legacy goal loop is gone): its live row is closed on restore, once,
+/// and nothing is sent.
 #[tokio::test]
-async fn a_deferred_goal_lane_survives_a_restart() {
-    let first = rig(Vec::new(), "");
-    first.sched.report_goal_quota("lane-9", None, "Try again in 5 minutes").await;
-    let again = rig_with(Vec::new(), "", first.log.clone(), first.clock.clone());
-    let retry = Arc::new(Retry(Mutex::new(Vec::new())));
-    again.sched.set_loop_retry(retry.clone());
-    again.step(4 * MIN).await;
-    assert!(retry.0.lock().unwrap().is_empty(), "not before the stored reset time");
-    again.step(2 * MIN).await;
-    assert_eq!(retry.0.lock().unwrap().as_slice(), ["lane-9".to_owned()]);
-    assert!(!again.rows()[0].live);
+async fn a_live_legacy_goal_quota_row_is_closed_on_restore_and_never_retried() {
+    let log = Arc::new(Log::default());
+    log.rows.lock().unwrap().push(ActionEntry {
+        id: 0,
+        incident_key: format!("{GOAL_QUOTA_PREFIX}lane-9"),
+        session_ref: None,
+        kind: ActionKind::Retried,
+        summary: "Waiting for the supervisor's usage limit to reset (goal lane-9)".to_owned(),
+        basis: "quotaResume rule: resume at the reset time, else after the fallback".to_owned(),
+        evidence: Vec::new(),
+        undo: None,
+        live: true,
+        created_at_ms: T0 - MIN,
+        updated_at_ms: T0 - MIN,
+    });
+    let rig = rig_with(Vec::new(), "", log, Arc::new(FakeClock(AtomicI64::new(T0))));
+    rig.step(10 * MIN).await;
+    let rows = rig.rows();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(!rows[0].live, "{rows:?}");
+    assert_eq!(rows[0].kind, ActionKind::Finished);
+    assert!(rows[0].summary.contains("legacy goal loop is gone"), "{rows:?}");
+    let writes = *rig.log.writes.lock().unwrap();
+    rig.step(10 * MIN).await;
+    assert_eq!(*rig.log.writes.lock().unwrap(), writes, "closed once");
+    assert!(rig.world.ops().is_empty());
 }
 
 #[tokio::test]
@@ -1015,26 +976,22 @@ async fn recovery_and_wakes_never_continue_a_held_lane() {
     let pool = crate::storage::memory().await.unwrap();
     crate::lanes::state::insert_lane(&pool, "held-lane", "Held", "lead-a", "/tmp", "done").await.unwrap();
     crate::lanes::state::transition(&pool, "held-lane", crate::lanes::state::LaneStatus::Working, Some("started")).await.unwrap();
-    crate::lanes::pause::pause(&pool, "held-lane", "owner").await.unwrap();
+    crate::lanes::pause::pause(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), "held-lane", "owner").await.unwrap();
     crate::lanes::threads::remember_thread_ref(&pool, "held-lane", "slack:C123:1700000000.000001").await.unwrap();
 
-    let retry = Arc::new(ScriptedRetry { calls: Mutex::new(Vec::new()), gave_up: Mutex::new(Vec::new()), script: Mutex::new(vec![Ok(RetryOutcome::Resumed)]) });
     let gate = Arc::new(PersistedPause { pool: pool.clone(), alerts: Mutex::new(HashSet::new()) });
     let rig = rig(vec![session("local", "lead-a", "claude", "working", "screen", T0)], "");
     let scheduler = Arc::new(RecoveryScheduler::new(RecoveryDeps {
         fleet: rig.fleet.clone(), control: rig.world.clone(), rules: rig.rules.clone(), log: rig.log.clone(),
         classifier: Arc::new(SessionHealthClassifier), clock: rig.clock.clone(), pause: gate.clone(), escalations: rig.cards.clone(),
     }));
-    scheduler.set_loop_retry(retry.clone());
-    scheduler.report_goal_quota("held-lane", Some(rig.refs[0].clone()), "Try again in 1 minutes").await;
     rig.clock.0.fetch_add(2 * MIN, Ordering::SeqCst);
     scheduler.tick().await;
-    assert!(retry.calls.lock().unwrap().is_empty());
     assert!(crate::lanes::pause::is_paused(&pool, "held-lane").await.unwrap());
     let status: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key='held-lane'").fetch_one(&pool).await.unwrap();
     assert_eq!(status, "working");
 
-    let wake = crate::supervisor::wakes::WakeScheduler::new(pool.clone(), Arc::new(NoopWake));
+    let wake = crate::supervisor::wakes::WakeScheduler::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), Arc::new(NoopWake));
     wake.tick(chrono::Utc::now()).await.unwrap();
     assert!(crate::lanes::pause::is_paused(&pool, "held-lane").await.unwrap());
 
@@ -1060,78 +1017,12 @@ async fn recovery_and_wakes_never_continue_a_held_lane() {
     assert_eq!(gate.alerts.lock().unwrap().len(), 1);
     // Explicit continue releases the lane and clears its stretch, so a lane held again is news.
     assert_eq!(crate::supervisor::hold::resume_slack_thread(&pool, "C123", "1700000000.000001").await.unwrap(), vec!["held-lane".to_owned()]);
-    assert!(crate::lanes::pause::pause(&pool, "held-lane", "owner").await.unwrap());
+    assert!(crate::lanes::pause::pause(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), "held-lane", "owner").await.unwrap());
     assert!(gate.observe_held(&worker).await, "a re-held lane alerts on its next active stretch");
     assert_eq!(alerts().await.len(), 3, "one notice per active stretch, never per pass");
     assert!(crate::lanes::pause::is_paused(&pool, "held-lane").await.unwrap());
     let status: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key='held-lane'").fetch_one(&pool).await.unwrap();
     assert_eq!(status, "working");
-}
-
-#[tokio::test]
-async fn a_goal_retry_with_nothing_to_resume_is_not_reported_as_resumed() {
-    let rig = rig(Vec::new(), "");
-    let retry = Arc::new(ScriptedRetry {
-        calls: Mutex::new(Vec::new()),
-        gave_up: Mutex::new(Vec::new()),
-        script: Mutex::new(vec![Ok(RetryOutcome::NothingToResume)]),
-    });
-    rig.sched.set_loop_retry(retry.clone());
-    rig.sched.report_goal_quota("lane-n", None, "Try again in 1 minutes").await;
-    rig.step(2 * MIN).await;
-    assert_eq!(retry.calls.lock().unwrap().len(), 1);
-    let rows = rig.rows();
-    assert_eq!(rows.len(), 1);
-    assert!(!rows[0].live);
-    assert_ne!(rows[0].kind, ActionKind::Resumed, "{rows:?}");
-}
-
-#[tokio::test]
-async fn goal_retries_are_bounded_by_the_rule() {
-    let rig = rig(Vec::new(), "");
-    rig.set_rule(
-        RuleKind::QuotaResume,
-        serde_json::json!({ "fallbackSecs": 600, "maxGoalAttempts": 2 }),
-    );
-    let retry = Arc::new(ScriptedRetry {
-        calls: Mutex::new(Vec::new()),
-        gave_up: Mutex::new(Vec::new()),
-        script: Mutex::new(Vec::new()),
-    });
-    rig.sched.set_loop_retry(retry.clone());
-    rig.sched.report_goal_quota("lane-b", None, "Try again in 1 minutes").await;
-    for _ in 0..6 {
-        rig.step(11 * MIN).await;
-    }
-    assert_eq!(retry.calls.lock().unwrap().len(), 2, "no retry past the bound");
-    let rows = rig.rows();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].kind, ActionKind::Escalated);
-    assert!(!rows[0].live);
-    // The lane is handed back to the loop's stop path, not left Working.
-    let gave_up = retry.gave_up.lock().unwrap().clone();
-    assert_eq!(gave_up.len(), 1, "{gave_up:?}");
-    assert_eq!(gave_up[0].0, "lane-b");
-    assert!(gave_up[0].1.contains("2 retries"), "{gave_up:?}");
-}
-
-#[tokio::test]
-async fn a_goal_pass_the_loop_stopped_is_not_reported_as_resumed() {
-    let rig = rig(Vec::new(), "");
-    let retry = Arc::new(ScriptedRetry {
-        calls: Mutex::new(Vec::new()),
-        gave_up: Mutex::new(Vec::new()),
-        script: Mutex::new(vec![Ok(RetryOutcome::Stopped("supervisor_degraded".to_owned()))]),
-    });
-    rig.sched.set_loop_retry(retry.clone());
-    rig.sched.report_goal_quota("lane-s", None, "Try again in 1 minutes").await;
-    rig.step(2 * MIN).await;
-    let rows = rig.rows();
-    assert_eq!(rows.len(), 1);
-    assert!(!rows[0].live);
-    assert_eq!(rows[0].kind, ActionKind::Finished);
-    assert!(rows[0].summary.contains("supervisor_degraded"), "{rows:?}");
-    assert!(retry.gave_up.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

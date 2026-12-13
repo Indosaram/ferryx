@@ -1607,7 +1607,7 @@ mod tests {
             operations: OperationClass::BASELINE.to_vec(),
             turn_limit: None,
         };
-        match submit_work(pool, &actor, &work).await.unwrap() {
+        match submit_work(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor, &work).await.unwrap() {
             SubmitOutcome::Admitted(admitted) | SubmitOutcome::AwaitingOwner(admitted) => {
                 admitted.receipt.goal_id
             }

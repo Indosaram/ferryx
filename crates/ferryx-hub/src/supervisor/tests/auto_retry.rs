@@ -86,7 +86,7 @@ async fn admit(pool: &SqlitePool, message_id: &str) -> String {
         operations: OperationClass::BASELINE.to_vec(),
         turn_limit: None,
     };
-    match submit_work(pool, &actor, &work).await.unwrap() {
+    match submit_work(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor, &work).await.unwrap() {
         SubmitOutcome::Admitted(work) => work.receipt.goal_id,
         other => panic!("expected an admitted goal, got {other:?}"),
     }
@@ -104,7 +104,7 @@ fn dispatcher(
     control: Arc<RecordingControl>,
     launcher: Arc<FixedLauncher>,
 ) -> Dispatcher {
-    Dispatcher::new(pool.clone(), control, launcher, HOST)
+    Dispatcher::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), control, launcher, HOST)
 }
 
 /// Drains once with a launcher that refuses for a setup cause; the goal ends degraded with
@@ -247,7 +247,7 @@ async fn three_failed_retries_leave_the_goal_degraded_with_no_fourth_attempt() {
     let goal = goal_of(&pool, &goal_id).await.unwrap().unwrap();
     assert_eq!(goal.run_state, RunState::Degraded);
     assert!(matches!(
-        requeue_after_launch_failure(&pool, &goal_id, goal.revision).await,
+        requeue_after_launch_failure(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal_id, goal.revision).await,
         Err(SupervisorError::RetryNotDue { .. })
     ));
     assert_eq!(
@@ -298,7 +298,7 @@ async fn only_config_launch_failures_are_retried() {
         ),
     ] {
         let goal_id = admit(&pool, message).await;
-        transition_goal(&pool, &goal_id, 1, RunState::Ready, to, Some(detail))
+        transition_goal(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal_id, 1, RunState::Ready, to, Some(detail))
             .await
             .unwrap();
         untouched.push(goal_id);
@@ -308,7 +308,7 @@ async fn only_config_launch_failures_are_retried() {
     let legacy = admit(&pool, "m-legacy").await;
     let workspace_error = LEGACY_WORKSPACE_LAUNCH_FAILURE.trim_start_matches("LAUNCH_FAILED: ");
     let old = Dispatcher::new(
-        pool.clone(),
+        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
         Arc::new(RecordingControl::observing()),
         Arc::new(FixedLauncher::without_agent(PANE, workspace_error)),
         HOST,
@@ -333,7 +333,7 @@ async fn only_config_launch_failures_are_retried() {
         assert_eq!(auto_retry_count(&pool, goal_id).await.unwrap(), 0);
         if goal.run_state == RunState::Degraded {
             assert!(matches!(
-                requeue_after_launch_failure(&pool, goal_id, goal.revision).await,
+                requeue_after_launch_failure(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, goal.revision).await,
                 Err(SupervisorError::RetryNotDue { .. })
             ));
         }
@@ -355,11 +355,11 @@ async fn concurrent_requeues_write_one_intent_and_one_retry() {
     let (a, b) = tokio::join!(
         tokio::spawn({
             let (pool, goal_id) = (pool.clone(), goal_id.clone());
-            async move { requeue_after_launch_failure(&pool, &goal_id, revision).await }
+            async move { requeue_after_launch_failure(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal_id, revision).await }
         }),
         tokio::spawn({
             let (pool, goal_id) = (pool.clone(), goal_id.clone());
-            async move { requeue_after_launch_failure(&pool, &goal_id, revision).await }
+            async move { requeue_after_launch_failure(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal_id, revision).await }
         }),
     );
     let outcomes = [a.unwrap(), b.unwrap()];
@@ -389,7 +389,7 @@ async fn a_stale_sweep_after_a_failed_retry_writes_nothing() {
     assert_eq!(stale, vec![(goal_id.clone(), revision)]);
 
     // Sweep 1 requeues, and the launch fails back to degraded at the same revision.
-    requeue_after_launch_failure(&pool, &goal_id, revision)
+    requeue_after_launch_failure(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal_id, revision)
         .await
         .unwrap();
     fail_for_config(&dispatcher).await;
@@ -403,7 +403,7 @@ async fn a_stale_sweep_after_a_failed_retry_writes_nothing() {
     // Sweep 2 now runs its transaction on what it read before sweep 1.
     for (stale_goal, stale_revision) in stale {
         assert!(matches!(
-            requeue_after_launch_failure(&pool, &stale_goal, stale_revision).await,
+            requeue_after_launch_failure(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &stale_goal, stale_revision).await,
             Err(SupervisorError::RetryNotDue { .. })
         ));
     }
@@ -433,7 +433,7 @@ async fn the_retry_record_is_removed_when_the_goal_ends() {
     assert_eq!(dispatcher.retry_config_failures().await.len(), 1);
     let revision = goal_of(&pool, &goal_id).await.unwrap().unwrap().revision;
     transition_goal(
-        &pool,
+        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal_id,
         revision,
         RunState::Ready,

@@ -4,7 +4,9 @@
 //! [`setup_status`] reads only; it is the shared `SetupStatus` contract of the desktop app,
 //! the daemon, the phone and the CLI. Its `nextAction` is the first unmet step: turn the
 //! engine on, restart the hub generation so it is installed, wait for it, fix it, create the
-//! owner, map a project, cut over, seed owner memory (when opted in), adopt old lanes.
+//! owner, map a project, seed owner memory (when opted in), adopt old lanes. There is no cutover
+//! step: every hub generation converts a legacy installation at startup
+//! ([`super::cutover::convert_at_startup`]).
 //!
 //! The engine state also reads the calls the engine actually made
 //! ([`recorded_call_fault`]): an engine that reports itself ready while its turns keep failing
@@ -13,7 +15,6 @@ use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
-use super::cutover::{self, LegacyIntake, Origin, AUTO_CUTOVER_KEY};
 use super::{identities, SupervisorError, ADOPT_MESSAGE_PREFIX, LANE_KEY_PREFIX};
 use crate::meta::mhc_profile::REQUIRED_CAPABILITIES;
 use crate::meta::mhc_supervisor::{HealthState, SupervisorHealth};
@@ -114,8 +115,7 @@ impl EngineView {
     }
 }
 
-/// The first unmet setup step. After a rollback the cutover is not named again: the owner
-/// chose the legacy intake, and cutting over once more is an explicit `ferryx hub cutover`.
+/// The first unmet setup step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NextAction {
@@ -125,7 +125,6 @@ pub enum NextAction {
     FixEngine,
     CreateOwner,
     MapProjects,
-    Cutover,
     ImportMemory,
     Adopt,
     None,
@@ -147,11 +146,15 @@ pub struct SetupOwner {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+/// The intake as clients have always read it. The unified supervisor is the only intake, so
+/// `unified_open` is always true. On an installation with legacy history `legacy` is `stopped`
+/// and `origin` `cutover` once the startup conversion is recorded, and `converting` /
+/// `upgrade` until then; `idle` and `fresh` without legacy history.
 pub struct SetupIntake {
     pub unified_open: bool,
-    /// `open`, `stopped` or `idle`.
+    /// `stopped`, `converting` or `idle`.
     pub legacy: String,
-    /// `fresh`, `upgrade`, `cutover` or `rollback`.
+    /// `cutover`, `upgrade` or `fresh`.
     pub origin: String,
     pub legacy_history: bool,
 }
@@ -188,6 +191,7 @@ pub struct SetupStatus {
     pub owner: Option<SetupOwner>,
     pub projects: i64,
     pub intake: SetupIntake,
+    /// Always true: the conversion from the legacy intake is automatic at startup.
     pub auto_cutover: bool,
     pub memory_import: MemoryImportStatus,
     pub adoptable: i64,
@@ -197,20 +201,19 @@ pub struct SetupStatus {
     pub mhc_install: Option<EngineFault>,
 }
 
-fn legacy_text(legacy: LegacyIntake) -> &'static str {
-    match legacy {
-        LegacyIntake::Open => "open",
-        LegacyIntake::Stopped => "stopped",
-        LegacyIntake::Idle => "idle",
-    }
-}
-
-fn origin_text(origin: Origin) -> &'static str {
-    match origin {
-        Origin::Fresh => "fresh",
-        Origin::Upgrade => "upgrade",
-        Origin::Cutover => "cutover",
-        Origin::Rollback => "rollback",
+impl SetupIntake {
+    fn of(legacy_history: bool, converted: bool) -> Self {
+        let (legacy, origin) = match (legacy_history, converted) {
+            (false, _) => ("idle", "fresh"),
+            (true, true) => ("stopped", "cutover"),
+            (true, false) => ("converting", "upgrade"),
+        };
+        Self {
+            unified_open: true,
+            legacy: legacy.to_owned(),
+            origin: origin.to_owned(),
+            legacy_history,
+        }
     }
 }
 
@@ -461,10 +464,8 @@ pub async fn adoptable_lane_keys(pool: &SqlitePool) -> Result<Vec<String>, Super
         .await?)
 }
 
-/// This installation's setup status. Reads only. A ready engine whose unified intake is
-/// closed asks for the cutover, except after a rollback: the owner deliberately went back to
-/// the legacy intake, so `nextAction` is `none` instead of pushing the cutover again (memory
-/// import and adoption are unified work and wait for that explicit cutover).
+/// This installation's setup status. Reads only. The unified intake is the only one, so no
+/// step ever asks for a cutover.
 pub async fn setup_status(
     pool: &SqlitePool,
     engine: EngineView,
@@ -511,8 +512,10 @@ pub async fn setup_status(
             .await?,
         None => 0,
     };
-    let intake = cutover::installation_intake(pool).await?;
-    let auto_cutover = meta_flag(pool, AUTO_CUTOVER_KEY).await?;
+    let legacy_history: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM supervisor_legacy_history)")
+            .fetch_one(pool)
+            .await?;
     let totals = super::memory_import::import_totals(pool).await?;
     let memory_import = MemoryImportStatus {
         enabled: meta_flag(pool, MEMORY_IMPORT_KEY).await?,
@@ -533,10 +536,6 @@ pub async fn setup_status(
             EngineStep::Fix => NextAction::FixEngine,
             EngineStep::Ready if owner.is_none() => NextAction::CreateOwner,
             EngineStep::Ready if projects == 0 => NextAction::MapProjects,
-            EngineStep::Ready if !intake.unified_open && intake.origin == Origin::Rollback => {
-                NextAction::None
-            }
-            EngineStep::Ready if !intake.unified_open => NextAction::Cutover,
             EngineStep::Ready if memory_import.enabled && memory_import.last_at.is_none() => {
                 NextAction::ImportMemory
             }
@@ -554,13 +553,8 @@ pub async fn setup_status(
         restart_required,
         owner,
         projects,
-        intake: SetupIntake {
-            unified_open: intake.unified_open,
-            legacy: legacy_text(intake.legacy).to_owned(),
-            origin: origin_text(intake.origin).to_owned(),
-            legacy_history: intake.legacy_history,
-        },
-        auto_cutover,
+        intake: SetupIntake::of(legacy_history, super::cutover::conversion_recorded(pool).await?),
+        auto_cutover: true,
         memory_import,
         adoptable,
         next_action,
@@ -581,14 +575,7 @@ async fn set_flag(pool: &SqlitePool, key: &str, on: bool) -> Result<(), Supervis
 }
 
 /// Records the owner's setup choices; `None` leaves a choice unchanged.
-pub async fn set_setup_flags(
-    pool: &SqlitePool,
-    auto_cutover: Option<bool>,
-    memory_import: Option<bool>,
-) -> Result<(), SupervisorError> {
-    if let Some(on) = auto_cutover {
-        set_flag(pool, AUTO_CUTOVER_KEY, on).await?;
-    }
+pub async fn set_setup_flags(pool: &SqlitePool, memory_import: Option<bool>) -> Result<(), SupervisorError> {
     if let Some(on) = memory_import {
         set_flag(pool, MEMORY_IMPORT_KEY, on).await?;
     }

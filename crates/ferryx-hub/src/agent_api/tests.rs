@@ -57,7 +57,7 @@ async fn lanes_carry_status_pause_brief_and_notifying_transitions() {
     )
     .await
     .unwrap();
-    crate::lanes::pause::pause(&pool, "bb", "session:lead")
+    crate::lanes::pause::pause(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), "bb", "session:lead")
         .await
         .unwrap();
     let app = router_with(pool.clone(), None);
@@ -484,7 +484,7 @@ async fn a_supervisor_owned_lane_is_refused_before_the_transition_is_judged() {
         operations: OperationClass::BASELINE.to_vec(),
         turn_limit: None,
     };
-    let key = match submit_work(&pool, &actor, &work).await.unwrap() {
+    let key = match submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor, &work).await.unwrap() {
         SubmitOutcome::Admitted(work) => work.receipt.lane_key,
         other => panic!("expected an admitted goal, got {other:?}"),
     };

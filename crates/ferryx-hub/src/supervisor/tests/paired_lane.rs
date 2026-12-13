@@ -64,7 +64,7 @@ async fn admit_with(
         operations: OperationClass::BASELINE.to_vec(),
         turn_limit: None,
     };
-    match submit_work(pool, &actor, &work).await.unwrap() {
+    match submit_work(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor, &work).await.unwrap() {
         SubmitOutcome::Admitted(work) => (
             work.receipt.goal_id,
             work.receipt.dispatch_request_id,
@@ -93,7 +93,7 @@ fn host() -> Arc<FakeHost> {
 /// The dispatcher of a hub on another machine: `PAIRED` is a paired host to it, and its own
 /// launcher must never be used for that host.
 fn dispatcher(pool: &SqlitePool, control: Arc<RecordingControl>) -> Dispatcher {
-    Dispatcher::new(pool.clone(), control, Arc::new(FixedLauncher::new("never-launched")), LOCAL_HOST_ID)
+    Dispatcher::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), control, Arc::new(FixedLauncher::new("never-launched")), LOCAL_HOST_ID)
         .with_admission_limits(AdmissionLimits::default())
 }
 
@@ -276,18 +276,18 @@ async fn a_started_run_whose_host_went_offline_is_watched_again_never_resent() {
     };
     let (goal_id, request_id, _) = admit_with(&pool, "m-1", pane).await;
     let goal = goal_of(&pool, &goal_id).await.unwrap().unwrap();
-    claim_dispatch(&pool, &request_id, goal.revision, 1).await.unwrap();
-    confirm_claim_before_transmit(&pool, &request_id).await.unwrap();
-    record_receipt(&pool, &request_id, 1, &Receipt::Accepted).await.unwrap();
+    claim_dispatch(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id, goal.revision, 1).await.unwrap();
+    confirm_claim_before_transmit(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id).await.unwrap();
+    record_receipt(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id, 1, &Receipt::Accepted).await.unwrap();
     let run_id = pty_run_id("remote-pane", RecordingControl::EPOCH, 1);
     let started = Receipt::Started { run_id: run_id.clone(), provider_session_id: "remote-pane".into() };
-    record_receipt(&pool, &request_id, 1, &started).await.unwrap();
+    record_receipt(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id, 1, &started).await.unwrap();
     let goal = goal_of(&pool, &goal_id).await.unwrap().unwrap();
-    transition_goal(&pool, &goal_id, goal.revision, RunState::Dispatching, RunState::Running, None)
+    transition_goal(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal_id, goal.revision, RunState::Dispatching, RunState::Running, None)
         .await
         .unwrap();
     let detail = format!("{PAIRED_HOST_UNREACHABLE}: its end was not observed");
-    assert!(hold_live_run(&pool, &goal_id, &request_id, &run_id, &detail).await.unwrap());
+    assert!(hold_live_run(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal_id, &request_id, &run_id, &detail).await.unwrap());
 
     // The host's waits never answer here, so the watch armed again stays on the run.
     let control = Arc::new(RecordingControl::observing());

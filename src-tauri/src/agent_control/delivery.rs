@@ -536,11 +536,15 @@ pub fn hub_delivery_from_reply(result: &serde_json::Value) -> ferryx_hub::agent_
 }
 
 /// The supervisor's owner fence for one delivery, asked inside the pane's input step: refused
-/// (a pre-write `CONTROL_CONFLICT`) when an owner pause, cancel or correction revoked the
-/// request before its first byte; once the first byte is allowed, every later ask (the one
-/// before Enter) passes ([`ferryx_hub::supervisor::delivery::one_shot_fence`]).
-pub fn supervisor_fence(request_id: &str) -> Arc<dyn Fn() -> Result<(), ScopeError> + Send + Sync> {
-    let check = ferryx_hub::supervisor::delivery::one_shot_fence(request_id.to_owned());
+/// (a pre-write `CONTROL_CONFLICT`) when an owner pause, cancel or correction of the hub
+/// generation that owns `revocations` revoked the request before its first byte; once the
+/// first byte is allowed, every later ask (the one before Enter) passes
+/// ([`ferryx_hub::supervisor::delivery::Revocations::one_shot_fence`]).
+pub fn supervisor_fence(
+    revocations: &Arc<ferryx_hub::supervisor::delivery::Revocations>,
+    request_id: &str,
+) -> Arc<dyn Fn() -> Result<(), ScopeError> + Send + Sync> {
+    let check = Arc::clone(revocations).one_shot_fence(request_id.to_owned());
     Arc::new(move || {
         check().map_err(|code| ScopeError {
             code: ScopeErrorCode::ControlConflict,
@@ -1038,7 +1042,8 @@ mod tests {
             vec![draft(session_id, AgentControlState::Working)],
         );
         ready_pane(&state, session_id);
-        ferryx_hub::supervisor::delivery::revoke([request_id]);
+        let revocations = Arc::new(ferryx_hub::supervisor::delivery::Revocations::default());
+        revocations.revoke([request_id]);
 
         let result = deliver(
             &state,
@@ -1046,10 +1051,9 @@ mod tests {
             "do it".into(),
             request_id.into(),
             DEADLINE,
-            Some(supervisor_fence(request_id)),
+            Some(supervisor_fence(&revocations, request_id)),
         )
         .await;
-        ferryx_hub::supervisor::delivery::forget(request_id);
         assert_eq!(
             backend.write_attempts.load(Ordering::SeqCst),
             0,
@@ -1069,14 +1073,14 @@ mod tests {
     #[test]
     fn the_supervisor_fence_refuses_only_before_the_first_byte() {
         let request_id = "sv-goal-one-shot-r1-d1";
-        let fence = supervisor_fence(request_id);
+        let revocations = Arc::new(ferryx_hub::supervisor::delivery::Revocations::default());
+        let fence = supervisor_fence(&revocations, request_id);
         assert!(fence().is_ok(), "before the first byte, not revoked");
-        ferryx_hub::supervisor::delivery::revoke([request_id]);
+        revocations.revoke([request_id]);
         assert!(fence().is_ok(), "before Enter, after the first byte");
-        let fresh = supervisor_fence(request_id);
+        let fresh = supervisor_fence(&revocations, request_id);
         let refused = fresh().expect_err("a new delivery of a revoked request");
         assert_eq!(refused.code, ScopeErrorCode::ControlConflict);
-        ferryx_hub::supervisor::delivery::forget(request_id);
     }
 
     #[tokio::test(start_paused = true)]

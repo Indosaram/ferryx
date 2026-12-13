@@ -95,14 +95,14 @@ fn work(kind: Option<ExecutionKind>, instruction: &str) -> SubmitWork {
 
 /// Admits one goal and returns (goal id, dispatch request id).
 async fn admit(pool: &SqlitePool, kind: Option<ExecutionKind>, instruction: &str) -> (String, String) {
-    match submit_work(pool, &actor("m-1"), &work(kind, instruction)).await.unwrap() {
+    match submit_work(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-1"), &work(kind, instruction)).await.unwrap() {
         SubmitOutcome::Admitted(work) => (work.receipt.goal_id, work.receipt.dispatch_request_id),
         other => panic!("expected an admitted goal, got {other:?}"),
     }
 }
 
 fn pty_dispatcher(pool: &SqlitePool, control: Arc<RecordingControl>) -> Dispatcher {
-    Dispatcher::new(pool.clone(), control, Arc::new(FixedLauncher::new(PANE)), HOST)
+    Dispatcher::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), control, Arc::new(FixedLauncher::new(PANE)), HOST)
 }
 
 fn send_count(control: &RecordingControl) -> usize {
@@ -295,14 +295,14 @@ async fn only_a_later_idle_reading_of_the_bound_pane_settles_a_pty_run() {
     // The start reading itself, another host's pane and another pane settle nothing.
     for (host, pane, sequence) in [(HOST, PANE, 1), ("host-b", PANE, 9), (HOST, "pane-other", 9)] {
         assert_eq!(
-            record_pty_settle(&pool, host, pane, EPOCH, sequence).await.unwrap(),
+            record_pty_settle(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), host, pane, EPOCH, sequence).await.unwrap(),
             PtySettle::Ignored
         );
     }
     // A reading of another observer epoch (the daemon restarted) cannot be ordered against
     // the start: nothing is recorded, restart reconciliation decides.
     assert_eq!(
-        record_pty_settle(&pool, HOST, PANE, "rc1", 9).await.unwrap(),
+        record_pty_settle(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), HOST, PANE, "rc1", 9).await.unwrap(),
         PtySettle::OtherEpoch {
             request_id: request_id.clone(),
             run_id: run.clone()
@@ -310,7 +310,7 @@ async fn only_a_later_idle_reading_of_the_bound_pane_settles_a_pty_run() {
     );
     assert_eq!(dispatch_row(&pool, &request_id).await.0, "started");
 
-    let PtySettle::Settled(settled) = record_pty_settle(&pool, HOST, PANE, EPOCH, 2).await.unwrap()
+    let PtySettle::Settled(settled) = record_pty_settle(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), HOST, PANE, EPOCH, 2).await.unwrap()
     else {
         panic!("the next idle reading of the run's epoch settles it");
     };
@@ -319,7 +319,7 @@ async fn only_a_later_idle_reading_of_the_bound_pane_settles_a_pty_run() {
     assert_eq!(bound_run(&pool, &goal_id).await, None, "the live run ended");
     // A second idle reading has no live run to settle.
     assert_eq!(
-        record_pty_settle(&pool, HOST, PANE, EPOCH, 3).await.unwrap(),
+        record_pty_settle(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), HOST, PANE, EPOCH, 3).await.unwrap(),
         PtySettle::Ignored
     );
 }
@@ -341,7 +341,7 @@ impl AgentControl for IdleBeforeCommit {
 
     async fn deliver(&self, send: &WorkerSend) -> Delivery {
         self.idle.note_idle(&send.session_id, EPOCH, 2);
-        let observed = record_pty_settle(&self.pool, HOST, &send.session_id, EPOCH, 2)
+        let observed = record_pty_settle(&self.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), HOST, &send.session_id, EPOCH, 2)
             .await
             .unwrap();
         *self.observed.lock().unwrap() = Some(observed);
@@ -365,7 +365,7 @@ async fn an_idle_reading_before_the_start_commits_still_settles_the_run() {
     });
     let (probe_tx, mut probe_rx) = mpsc::unbounded_channel();
     let dispatcher = Dispatcher::new(
-        pool.clone(),
+        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
         control.clone(),
         Arc::new(FixedLauncher::new(PANE)),
         HOST,
@@ -407,7 +407,7 @@ async fn a_settle_right_after_the_start_never_strands_the_goal_in_dispatching() 
     assert_eq!(dispatch_row(&pool, &request_id).await.0, "started");
     // The run ends at once: the observer's idle reading arrives after that commit.
     idle.note_idle(PANE, EPOCH, 2);
-    let PtySettle::Settled(settled) = record_pty_settle(&pool, HOST, PANE, EPOCH, 2).await.unwrap()
+    let PtySettle::Settled(settled) = record_pty_settle(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), HOST, PANE, EPOCH, 2).await.unwrap()
     else {
         panic!("the idle reading after the start settles the run");
     };
@@ -497,7 +497,7 @@ async fn a_paired_host_run_settles_from_a_wait_on_that_host() {
     });
     let (probe_tx, mut probe_rx) = mpsc::unbounded_channel();
     let dispatcher = Dispatcher::new(
-        pool.clone(),
+        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
         control.clone(),
         Arc::new(FixedLauncher::new(PANE)),
         LOCAL_HOST_ID,
@@ -535,7 +535,7 @@ async fn a_dropped_dispatcher_ends_its_paired_settle_watches() {
     let control = Arc::new(RecordingControl::observing());
     let (probe_tx, mut probe_rx) = mpsc::unbounded_channel();
     let dispatcher = Dispatcher::new(
-        pool.clone(),
+        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
         control.clone(),
         Arc::new(FixedLauncher::new(PANE)),
         LOCAL_HOST_ID,
@@ -562,7 +562,7 @@ async fn a_paired_host_run_whose_end_cannot_be_observed_holds_its_goal() {
     let (goal_id, request_id) = paired_goal(&pool).await;
     // The default result is no wait reply at all.
     let control = Arc::new(RecordingControl::observing());
-    let worker = PtyWorker::new(control.clone()).with_settle_watch(SettleWatch {
+    let worker = PtyWorker::new(control.clone(), Arc::clone(crate::supervisor::SupervisorRuntime::of_test_thread().revocations())).with_settle_watch(SettleWatch {
         wait: Duration::from_millis(10),
         backoff: Duration::ZERO,
         failures: 3,
@@ -570,7 +570,7 @@ async fn a_paired_host_run_whose_end_cannot_be_observed_holds_its_goal() {
     });
     let (probe_tx, mut probe_rx) = mpsc::unbounded_channel();
     let dispatcher = Dispatcher::new(
-        pool.clone(),
+        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
         control.clone(),
         Arc::new(FixedLauncher::new(PANE)),
         LOCAL_HOST_ID,
@@ -696,7 +696,7 @@ async fn mhc_fixture(
     let worker = MhcWorker::new(Arc::new(StdioEngine(client)), DEADLINE);
     let (probe_tx, probe_rx) = mpsc::unbounded_channel();
     let dispatcher = Dispatcher::new(
-        pool.clone(),
+        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
         Arc::new(RecordingControl::observing()),
         Arc::new(FixedLauncher::new(PANE)),
         HOST,

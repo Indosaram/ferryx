@@ -1,0 +1,570 @@
+use super::*;
+
+/// Rule 1: the project of the first @mentioned session's cwd on that session's host, and its
+/// single host — even when the owner's message names no project at all.
+#[tokio::test]
+async fn a_mentioned_sessions_cwd_names_the_project_and_its_host() {
+    let pool = many_project_pool().await;
+    let projects = projects(&pool).await;
+    let mention = SessionRef::new("host-a", "pty-1");
+    let tools = tools_with_fleet(
+        &pool,
+        fleet_with(mention.clone(), "host-a", "/home/owner/code/other/src/deep"),
+    );
+    let turn = AppTurnGuard::begin_with_mentions(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-m1", WORK, vec![mention]);
+
+    tools
+        .handle(app(Some(turn.token()), submit()))
+        .await
+        .unwrap();
+
+    let (project_id, host_id) = goal_target(&pool).await;
+    assert_eq!(project_id, project_id_of(&projects, "other"));
+    assert_eq!(host_id, "host-a");
+}
+
+/// Rule 1 wins over rule 2: the mentioned session's cwd decides even when the owner's text
+/// names another project.
+#[tokio::test]
+async fn a_mentioned_session_outranks_a_project_name_in_the_message() {
+    let pool = many_project_pool().await;
+    let projects = projects(&pool).await;
+    let mention = SessionRef::new("host-a", "pty-1");
+    let tools = tools_with_fleet(
+        &pool,
+        fleet_with(mention.clone(), "host-a", "/home/owner/code/pane"),
+    );
+    let turn = AppTurnGuard::begin_with_mentions(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-m2", WORK, vec![mention]);
+
+    tools
+        .handle(app(Some(turn.token()), submit()))
+        .await
+        .unwrap();
+
+    let (project_id, _) = goal_target(&pool).await;
+    assert_eq!(project_id, project_id_of(&projects, "pane"));
+}
+
+/// Rule 2: a unique project name in the owner's message, whole-word and case-insensitive,
+/// as in the plan's Korean example.
+#[tokio::test]
+async fn a_unique_project_name_in_the_owner_message_decides_the_project() {
+    let pool = many_project_pool().await;
+    let projects = projects(&pool).await;
+    let tools = AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
+    let turn = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-n1", "FERRYX에서 README 오타 고쳐줘");
+
+    tools
+        .handle(app(Some(turn.token()), submit()))
+        .await
+        .unwrap();
+
+    let (project_id, host_id) = goal_target(&pool).await;
+    assert_eq!(project_id, project_id_of(&projects, "ferryx"));
+    assert_eq!(host_id, "host-a");
+}
+
+/// The model's `project` hint resolves directly, though the message names no project.
+#[tokio::test]
+async fn a_submit_project_hint_resolves_without_a_question() {
+    let pool = many_project_pool().await;
+    let projects = projects(&pool).await;
+    let tools = AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
+    let turn = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-h1", WORK);
+
+    tools
+        .handle(app(Some(turn.token()), submit_hinted("ferryx")))
+        .await
+        .unwrap();
+
+    let (project_id, host_id) = goal_target(&pool).await;
+    assert_eq!(project_id, project_id_of(&projects, "ferryx"));
+    assert_eq!(host_id, "host-a");
+}
+
+/// A `project` hint naming no project is never guessed: the numbered question follows.
+#[tokio::test]
+async fn an_unknown_submit_project_hint_asks_the_numbered_question() {
+    let pool = many_project_pool().await;
+    let tools = AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
+    let turn = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-h2", WORK);
+
+    let outcome = tools
+        .handle(app(Some(turn.token()), submit_hinted("nope")))
+        .await
+        .unwrap();
+
+    assert_eq!(outcome["outcome"], "needs_choice");
+    assert_eq!(outcome["missing"], "project");
+}
+
+/// The `cwd` hint inside one project checkout resolves that project.
+#[tokio::test]
+async fn a_submit_cwd_hint_inside_a_checkout_resolves_the_project() {
+    let pool = many_project_pool().await;
+    let projects = projects(&pool).await;
+    let tools = AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
+    let turn = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-h3", WORK);
+    let call = match submit() {
+        WorkToolCall::Submit { title, requirements, worker, project, .. } => WorkToolCall::Submit {
+            title, requirements, worker, project,
+            cwd: Some("/home/owner/code/pane/src".into()),
+            checks: Vec::new(),
+        },
+        other => other,
+    };
+
+    tools.handle(app(Some(turn.token()), call)).await.unwrap();
+
+    let (project_id, _) = goal_target(&pool).await;
+    assert_eq!(project_id, project_id_of(&projects, "pane"));
+}
+
+/// The proposal title participates in the match, not only the owner's message.
+#[tokio::test]
+async fn the_proposal_title_also_names_the_project() {
+    let pool = many_project_pool().await;
+    let projects = projects(&pool).await;
+    let tools = AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
+    let turn = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-n2", WORK);
+    let titled = WorkToolCall::Submit {
+        title: "Fix the typo in pane's README".into(),
+        requirements: vec!["the typo is fixed | check: command [\"cargo\",\"test\"]".into()],
+        worker: WorkerPreference::Any,
+        project: None,
+        cwd: None,
+        checks: Vec::new(),
+    };
+
+    tools.handle(app(Some(turn.token()), titled)).await.unwrap();
+
+    let (project_id, _) = goal_target(&pool).await;
+    assert_eq!(project_id, project_id_of(&projects, "pane"));
+}
+
+/// Two projects named in one message are refused, never guessed: nothing is persisted and
+/// admission holds the goal for the owner to pick.
+#[tokio::test]
+async fn two_matching_projects_are_refused_and_the_owner_picks() {
+    let pool = many_project_pool().await;
+    let tools = AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
+    let turn = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-n3", "fix ferryx and pane");
+
+    let outcome = tools
+        .handle(app(Some(turn.token()), submit()))
+        .await
+        .unwrap();
+
+    assert_eq!(outcome["outcome"], "needs_choice");
+    assert_eq!(outcome["missing"], "project");
+    assert_eq!(goals(&pool).await, 0);
+}
+
+/// A project name that only occurs inside a longer word names nothing: with several
+/// projects and no other hint, the owner still has to pick.
+#[tokio::test]
+async fn a_name_inside_another_word_names_no_project() {
+    let pool = many_project_pool().await;
+    let tools = AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
+    let turn = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-n4", "fix the ferryxhub typo");
+
+    let outcome = tools
+        .handle(app(Some(turn.token()), submit()))
+        .await
+        .unwrap();
+
+    assert_eq!(outcome["outcome"], "needs_choice");
+    assert_eq!(outcome["missing"], "project");
+    assert_eq!(goals(&pool).await, 0);
+}
+
+/// A project on two hosts has no single host, so the host stays unresolved and admission
+/// asks the owner instead of picking one.
+#[tokio::test]
+async fn a_project_on_two_hosts_names_no_host() {
+    let pool = many_project_pool().await;
+    let projects = projects(&pool).await;
+    let ferryx = project_id_of(&projects, "ferryx").to_owned();
+    bind_project_host(&pool, &ferryx, "host-b", "/srv/ferryx/.git")
+        .await
+        .unwrap();
+    let tools = AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
+    let turn = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-h1", "fix the ferryx README");
+
+    let outcome = tools
+        .handle(app(Some(turn.token()), submit()))
+        .await
+        .unwrap();
+
+    assert_eq!(outcome["outcome"], "needs_choice");
+    assert_eq!(outcome["missing"], "host");
+    assert_eq!(goals(&pool).await, 0);
+}
+
+/// Rule 4: a `needs_choice` for the project lists the project names, so the owner can answer
+/// with one.
+#[tokio::test]
+async fn a_project_choice_lists_the_project_names() {
+    let pool = many_project_pool().await;
+    let tools = AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
+    let turn = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-c1", "고쳐줘");
+
+    let outcome = tools
+        .handle(app(Some(turn.token()), submit()))
+        .await
+        .unwrap();
+
+    assert_eq!(outcome["outcome"], "needs_choice");
+    assert_eq!(outcome["missing"], "project");
+    let detail = outcome["detail"].as_str().unwrap();
+    for name in ["ferryx", "other", "pane"] {
+        assert!(detail.contains(name), "{detail} does not list {name}");
+    }
+    assert_eq!(goals(&pool).await, 0);
+}
+
+/// Rules 3 and 4 together, the plan's failure-then-success scenario: no name is asked for by
+/// listing the names, and the next message naming exactly one project creates the goal.
+#[tokio::test]
+async fn the_project_named_in_answer_to_the_question_is_admitted() {
+    let pool = many_project_pool().await;
+    let projects = projects(&pool).await;
+    let tools = AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
+
+    let asked = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-c2", "고쳐줘");
+    let outcome = tools
+        .handle(app(Some(asked.token()), submit()))
+        .await
+        .unwrap();
+    assert_eq!(outcome["missing"], "project");
+    assert_eq!(goals(&pool).await, 0);
+
+    let answer = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-c3", "ferryx");
+    let admitted = tools
+        .handle(app(Some(answer.token()), submit()))
+        .await
+        .unwrap();
+    assert_eq!(admitted["outcome"], "admitted");
+
+    let (project_id, host_id) = goal_target(&pool).await;
+    assert_eq!(project_id, project_id_of(&projects, "ferryx"));
+    assert_eq!(host_id, "host-a");
+    assert_eq!(goals(&pool).await, 1);
+}
+
+/// Rule 3 answers the supervisor's own question: the owner's message alone decides, so a
+/// proposal title naming a second project cannot turn a one-name answer into a refusal.
+#[tokio::test]
+async fn an_answer_to_the_question_ignores_the_proposal_title() {
+    let pool = many_project_pool().await;
+    let projects = projects(&pool).await;
+    let tools = AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
+    let asked = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-c4", "고쳐줘");
+    tools
+        .handle(app(Some(asked.token()), submit()))
+        .await
+        .unwrap();
+
+    let answer = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-c5", "ferryx");
+    let titled = WorkToolCall::Submit {
+        title: "Fix the typo in pane's README".into(),
+        requirements: vec!["the typo is fixed | check: command [\"cargo\",\"test\"]".into()],
+        worker: WorkerPreference::Any,
+        project: None,
+        cwd: None,
+        checks: Vec::new(),
+    };
+
+    tools.handle(app(Some(answer.token()), titled)).await.unwrap();
+
+    let (project_id, _) = goal_target(&pool).await;
+    assert_eq!(project_id, project_id_of(&projects, "ferryx"));
+}
+
+/// Rule 3 is conditional: without the earlier question, the same message and title name two
+/// projects and are refused, never guessed.
+#[tokio::test]
+async fn without_a_question_the_same_title_still_names_two_projects() {
+    let pool = many_project_pool().await;
+    let tools = AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
+    let turn = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-c6", "ferryx");
+    let titled = WorkToolCall::Submit {
+        title: "Fix the typo in pane's README".into(),
+        requirements: vec!["the typo is fixed | check: command [\"cargo\",\"test\"]".into()],
+        worker: WorkerPreference::Any,
+        project: None,
+        cwd: None,
+        checks: Vec::new(),
+    };
+
+    let outcome = tools.handle(app(Some(turn.token()), titled)).await.unwrap();
+
+    assert_eq!(outcome["outcome"], "needs_choice");
+    assert_eq!(outcome["missing"], "project");
+    assert_eq!(goals(&pool).await, 0);
+}
+
+/// The question stands only while the owner owes a project: the next turn records its own
+/// answer, so an admitted goal clears it, and a question about the host never sets it.
+#[tokio::test]
+async fn only_a_project_question_arms_the_next_answer() {
+    let pool = many_project_pool().await;
+    let projects = projects(&pool).await;
+    let ferryx = project_id_of(&projects, "ferryx").to_owned();
+    let tools = AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
+    assert_eq!(asked_project(&pool).await, None);
+
+    // A host question is not a project question.
+    bind_project_host(&pool, &ferryx, "host-b", "/srv/ferryx/.git")
+        .await
+        .unwrap();
+    let host = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-c7", "fix the ferryx README");
+    let outcome = tools
+        .handle(app(Some(host.token()), submit()))
+        .await
+        .unwrap();
+    assert_eq!(outcome["missing"], "host");
+    assert_eq!(asked_project(&pool).await, None);
+
+    // A project question is, and it names the turn that asked.
+    let asked = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-c8", "고쳐줘");
+    tools
+        .handle(app(Some(asked.token()), submit()))
+        .await
+        .unwrap();
+    assert_eq!(asked_project(&pool).await.as_deref(), Some("app:req-c8"));
+
+    // The turn that answers it records its own outcome instead.
+    let answer = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-c9", "other");
+    let admitted = tools
+        .handle(app(Some(answer.token()), submit()))
+        .await
+        .unwrap();
+    assert_eq!(admitted["outcome"], "admitted");
+    assert_eq!(asked_project(&pool).await, None);
+}
+
+#[tokio::test]
+async fn router_keeps_app_calls_with_the_app_handler() {
+    use crate::meta::mhc_supervisor::{WorkScopeKind, WorkToolRouter};
+
+    let pool = owner_pool().await;
+    let other = Arc::new(OtherScope::default());
+    let mut tools = WorkToolRouter::default();
+    tools.register(WorkScopeKind::App, Arc::new(AppWorkTools::new(pool, crate::supervisor::SupervisorRuntime::of_test_thread())));
+    tools.register(WorkScopeKind::Slack, other.clone());
+    let slack = ConversationScope {
+        project_id: None,
+        channel_key: "slack:T1:UBOT:D1:".into(),
+    };
+    let reply = tools
+        .handle(request(slack, Some(1), WorkToolCall::ListSessions))
+        .await
+        .unwrap();
+    assert_eq!(reply["handledBy"], "slack");
+    assert_eq!(other.calls.load(Ordering::SeqCst), 1);
+    let turn = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-8", WORK);
+    let refused = tools
+        .handle(app(Some(turn.token()), WorkToolCall::ListSessions))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "SUPERVISOR_SESSIONS_UNAVAILABLE");
+    assert_eq!(other.calls.load(Ordering::SeqCst), 1);
+}
+
+/// Rule 1: Authenticated owner choice beats conflicting model proposal hint.
+#[tokio::test]
+async fn binding_beats_conflicting_model_hint() {
+    let pool = many_project_pool().await;
+    let projects = projects(&pool).await;
+    let turn = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-bind-1", WORK);
+    let pane_id = project_id_of(&projects, "pane").to_owned();
+
+    let actor = ActorContext {
+        principal: OWNER.into(),
+        source_adapter: ChannelProvider::Desktop,
+        source_message_id: format!("app:{}", turn.token()),
+        source_body: WORK.into(),
+        original_body: None,
+        channel_binding_id: None,
+        choices: OwnerChoices {
+            project_id: Some(pane_id.clone()),
+            ..OwnerChoices::default()
+        },
+    };
+    let mut work = submit_from_call("Work on ferryx", &[r#"done | check: command ["cargo","test"]"#.into()], &[], WorkerPreference::Any, &actor).unwrap();
+    work.project_id = Some(project_id_of(&projects, "ferryx").to_owned());
+
+    let resolved = resolve_for_turn(
+        &pool,
+        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
+        &APP_TURNS,
+        OWNER,
+        &actor,
+        &work,
+        Some(turn.token()),
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(resolved.project_id.as_deref(), Some(pane_id.as_str()));
+    assert_eq!(resolved.host_id.as_deref(), Some("host-a"));
+}
+
+/// Symlink-escaping session cwd is ignored and does not attribute to the project.
+#[tokio::test]
+async fn symlink_escaping_session_cwd_is_ignored() {
+    let pool = many_project_pool().await;
+    let mention = SessionRef::new("host-a", "pty-sym");
+    let tools = tools_with_fleet(
+        &pool,
+        fleet_with(mention.clone(), "host-a", "/tmp/escaped_outside"),
+    );
+    let turn = AppTurnGuard::begin_with_mentions(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-sym1", "fix bug", vec![mention]);
+
+    let outcome = tools
+        .handle(app(Some(turn.token()), submit()))
+        .await
+        .unwrap();
+
+    assert_eq!(outcome["outcome"], "needs_choice");
+    assert_eq!(outcome["missing"], "project");
+    assert_eq!(goals(&pool).await, 0);
+}
+
+/// Symlink-escaping cwd hint in submit is ignored.
+#[tokio::test]
+async fn symlink_escaping_cwd_hint_is_ignored() {
+    let pool = many_project_pool().await;
+    let projects = projects(&pool).await;
+    let ferryx_id = project_id_of(&projects, "ferryx");
+    let validated = validate_cwd_hint(&pool, ferryx_id, "/etc/passwd").await;
+    assert_eq!(validated, None);
+}
+
+/// Multiple hosts for a project asks the owner for host, and answering via question_id admits.
+#[tokio::test]
+async fn multiple_hosts_asked_and_answered_by_explicit_question_id() {
+    let pool = many_project_pool().await;
+    let projects = projects(&pool).await;
+    let ferryx = project_id_of(&projects, "ferryx").to_owned();
+    bind_project_host(&pool, &ferryx, "host-b", "/srv/ferryx/.git")
+        .await
+        .unwrap();
+    let tools = AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
+
+    let asked = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-mh1", "fix the ferryx README");
+    let outcome = tools
+        .handle(app(Some(asked.token()), submit()))
+        .await
+        .unwrap();
+    assert_eq!(outcome["outcome"], "needs_choice");
+    assert_eq!(outcome["missing"], "host");
+    assert_eq!(goals(&pool).await, 0);
+
+    let question_id: String = sqlx::query_scalar(
+        "SELECT question_id FROM supervisor_questions WHERE owner_principal = ? AND missing = 'host' AND status = 'open'",
+    )
+    .bind(OWNER)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let answer = AppTurnGuard::begin_for_question(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-mh2", "host-b", &question_id);
+    let admitted = tools
+        .handle(app(Some(answer.token()), submit()))
+        .await
+        .unwrap();
+    assert_eq!(admitted["outcome"], "admitted");
+    let (project_id, host_id) = goal_target(&pool).await;
+    assert_eq!(project_id, ferryx);
+    assert_eq!(host_id, "host-b");
+    assert_eq!(goals(&pool).await, 1);
+}
+
+/// Explicit question id with stale or invalid answer gets refused.
+#[tokio::test]
+async fn explicit_question_id_stale_or_invalid_answer_gets_refusal() {
+    let pool = many_project_pool().await;
+    let tools = AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
+
+    let asked = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-stale1", "고쳐줘");
+    let outcome = tools
+        .handle(app(Some(asked.token()), submit()))
+        .await
+        .unwrap();
+    assert_eq!(outcome["missing"], "project");
+
+    let question_id: String = sqlx::query_scalar(
+        "SELECT question_id FROM supervisor_questions WHERE owner_principal = ? AND missing = 'project' AND status = 'open'",
+    )
+    .bind(OWNER)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    // Invalid answer (out of bounds option 99).
+    let invalid_turn = AppTurnGuard::begin_for_question(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-stale2", "99", &question_id);
+    let err = tools
+        .handle(app(Some(invalid_turn.token()), submit()))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "SUPERVISOR_QUESTION_INVALID");
+
+    // Valid answer succeeds.
+    let valid_turn = AppTurnGuard::begin_for_question(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-stale3", "1", &question_id);
+    let ok = tools
+        .handle(app(Some(valid_turn.token()), submit()))
+        .await
+        .unwrap();
+    assert_eq!(ok["outcome"], "admitted");
+
+    // Now answering the same question again is stale.
+    let stale_turn = AppTurnGuard::begin_for_question(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-stale4", "1", &question_id);
+    let err = tools
+        .handle(app(Some(stale_turn.token()), submit()))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "SUPERVISOR_QUESTION_INVALID");
+}
+
+/// Silence (a turn without question_id) leaves the open question unchanged.
+#[tokio::test]
+async fn silence_leaves_question_open() {
+    let pool = many_project_pool().await;
+    let tools = AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
+
+    let asked = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-silence1", "고쳐줘");
+    let outcome = tools
+        .handle(app(Some(asked.token()), submit()))
+        .await
+        .unwrap();
+    assert_eq!(outcome["missing"], "project");
+
+    let status_before: String = sqlx::query_scalar(
+        "SELECT status FROM supervisor_questions WHERE owner_principal = ? AND status = 'open'",
+    )
+    .bind(OWNER)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status_before, "open");
+
+    // A turn that sends no question id.
+    let silent = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-silence2", "hello");
+    let status_res = tools
+        .handle(app(Some(silent.token()), WorkToolCall::Status { goal_id: None }))
+        .await
+        .unwrap();
+    assert!(status_res["outcomes"].as_array().unwrap().is_empty());
+
+    let status_after: String = sqlx::query_scalar(
+        "SELECT status FROM supervisor_questions WHERE owner_principal = ? AND status = 'open'",
+    )
+    .bind(OWNER)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status_after, "open", "silence never answers");
+}

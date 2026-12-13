@@ -11,7 +11,7 @@ use sqlx::SqlitePool;
 
 use super::{
     admit_request_bound, Admission, AdmitRequest, AdmitTerms, BoundSession, RunState,
-    SupervisorError,
+    SupervisorError, SupervisorRuntime,
 };
 
 /// Prefix of every handover source message id; reserved for handover, like the adoption
@@ -50,6 +50,7 @@ pub async fn session_is_hub_dispatched(
 /// later handover of the same session: the cancelled goal is the answer.
 pub async fn handover(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     request: AdmitRequest,
     session: BoundSession,
     is_shell: bool,
@@ -83,6 +84,7 @@ pub async fn handover(
     }
     admit_request_bound(
         pool,
+        rt,
         &request,
         &AdmitTerms {
             observed: true,
@@ -188,7 +190,7 @@ mod tests {
     async fn handover_creates_one_running_goal_and_no_ready_dispatch() {
         let fx = fixture().await;
         let admission = handover(
-            &fx.pool,
+            &fx.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
             fx.request(HOST, PANE),
             session(HOST, PANE),
             false,
@@ -233,7 +235,7 @@ mod tests {
     async fn a_second_handover_is_a_replay() {
         let fx = fixture().await;
         let first = handover(
-            &fx.pool,
+            &fx.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
             fx.request(HOST, PANE),
             session(HOST, PANE),
             false,
@@ -242,7 +244,7 @@ mod tests {
         .await
         .unwrap();
         let again = handover(
-            &fx.pool,
+            &fx.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
             fx.request(HOST, PANE),
             session(HOST, PANE),
             false,
@@ -259,7 +261,7 @@ mod tests {
     async fn a_shell_is_refused() {
         let fx = fixture().await;
         let message = handover(
-            &fx.pool,
+            &fx.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
             fx.request(HOST, PANE),
             session(HOST, PANE),
             true,
@@ -276,7 +278,7 @@ mod tests {
     async fn a_hub_dispatched_session_is_refused() {
         let fx = fixture().await;
         let message = handover(
-            &fx.pool,
+            &fx.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
             fx.request(HOST, PANE),
             session(HOST, PANE),
             false,
@@ -293,7 +295,7 @@ mod tests {
     async fn a_cancelled_handover_is_not_recreated() {
         let fx = fixture().await;
         let admission = handover(
-            &fx.pool,
+            &fx.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
             fx.request(HOST, PANE),
             session(HOST, PANE),
             false,
@@ -306,7 +308,7 @@ mod tests {
             .unwrap()
             .unwrap();
         transition_goal(
-            &fx.pool,
+            &fx.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
             &goal.goal_id,
             goal.revision,
             RunState::Running,
@@ -316,7 +318,7 @@ mod tests {
         .await
         .unwrap();
         let message = handover(
-            &fx.pool,
+            &fx.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
             fx.request(HOST, PANE),
             session(HOST, PANE),
             false,
@@ -333,7 +335,7 @@ mod tests {
     async fn the_same_session_id_on_two_hosts_is_two_goals() {
         let fx = fixture().await;
         let first = handover(
-            &fx.pool,
+            &fx.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
             fx.request(HOST, PANE),
             session(HOST, PANE),
             false,
@@ -342,7 +344,7 @@ mod tests {
         .await
         .unwrap();
         let second = handover(
-            &fx.pool,
+            &fx.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
             fx.request(HOST_B, PANE),
             session(HOST_B, PANE),
             false,

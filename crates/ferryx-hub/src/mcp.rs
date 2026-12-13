@@ -21,6 +21,10 @@ pub struct McpContext {
     pub control: Arc<dyn AgentControl>,
     pub launcher: Arc<dyn TaskLauncher>,
     pub pool: SqlitePool,
+    /// The supervisor runtime the requests served here write through: the daemon's generation
+    /// when it serves them, a runtime of its own in `ferryx-cli mcp` (whose writes the daemon's
+    /// scheduler picks up from the durable rows on its rescan).
+    pub runtime: Arc<crate::supervisor::SupervisorRuntime>,
     pub meta_session_id: String,
     pub tracker_token: String,
     /// Forwards every `supervisor.request` that writes (submit, adopt, a message with work,
@@ -234,11 +238,6 @@ pub(crate) fn tool_list() -> Vec<Value> {
                 "instruction_quote": {"type": "string", "description": "required when the lane already has a contract: exact owner-authored quote justifying the proposed requirement change"}}),
                 &["key", "requirements"],
             ),
-        ),
-        (
-            "lane_goal_approve",
-            "Approve and send the lane's proposal awaiting approval, once (owner meta-agent channel only).",
-            schema(json!({"key": {"type": "string"}}), &["key"]),
         ),
         (
             "supervisor.request",
@@ -473,7 +472,7 @@ async fn call_tool(
             let key = required(args, "key")?;
             // A supervisor lane, or an adopted one, is paused through the supervisor.
             refuse_supervisor_owned(context, &key, "pause it through the supervisor").await?;
-            let changed = crate::lanes::pause::pause(&context.pool, &key, "session:lead")
+            let changed = crate::lanes::pause::pause(&context.pool, &context.runtime, &key, "session:lead")
                 .await
                 .map_err(|error| error.to_string())?;
             Ok(json!({"key": key, "paused": true, "changed": changed}))
@@ -515,6 +514,16 @@ async fn call_tool(
             // An admitted goal's lane is driven only by the hub's supervisor dispatcher; a
             // legacy drive would launch a second worker.
             refuse_supervisor_owned(context, &key, "the hub dispatcher drives it").await?;
+            // A lane of the gone legacy intake is history until adopted: never driven here.
+            if crate::lanes::runner::legacy_history(&context.pool, &key)
+                .await
+                .map_err(|error| error.to_string())?
+            {
+                return Err(crate::error::HubError::LegacyLaneHistorical(format!(
+                    "lane {key} is legacy history and is not driven; adopt it to continue"
+                ))
+                .to_string());
+            }
             let active_lanes = state::local_active_lanes(&context.pool)
                 .await
                 .map_err(|error| error.to_string())?;
@@ -538,6 +547,7 @@ async fn call_tool(
             };
             let runner = LaneRunner {
                 pool: context.pool.clone(),
+                runtime: Arc::clone(&context.runtime),
                 control: Arc::clone(&context.control),
                 launcher: Arc::clone(&context.launcher),
                 load,
@@ -630,18 +640,6 @@ async fn call_tool(
                 .await
                 .map_err(|error| error.to_string())?;
             Ok(json!({"key": key, "goalContract": view}))
-        }
-        "lane_goal_approve" => {
-            let key = required(args, "key")?;
-            refuse_supervisor_owned(context, &key, "the hub dispatcher sends its turns").await?;
-            let outcome = crate::goals::r#loop::approve_proposal(
-                &context.pool,
-                context.control.as_ref(),
-                &key,
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-            Ok(json!(outcome))
         }
         "supervisor.request" => supervisor_request(context, args).await,
         "tracker.issues" => {
@@ -871,6 +869,7 @@ async fn supervisor_request(
         channel_binding_id: None,
         control: None,
         memory: None,
+        runtime: Arc::clone(&context.runtime),
     };
     request::handle(&context.pool, &request_context, args.clone())
         .await
@@ -895,10 +894,11 @@ mod tests {
             .await
             .unwrap();
         set_pane(&pool, "ledger", "pane-1").await.unwrap();
-        crate::lanes::pause::pause(&pool, "ledger", "desktop")
+        crate::lanes::pause::pause(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), "ledger", "desktop")
             .await
             .unwrap();
         let context = McpContext {
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
             control: control.clone(),
             launcher: Arc::new(FixedLauncher::new("pane")),
             pool,
@@ -923,11 +923,55 @@ mod tests {
 
     /// Beside a standby daemon, supervisor state (reads and local writes) is refused with the
     /// holder; agent tools still act on this machine's panes.
+    /// `lane.drive` on an unadopted lane of legacy origin is a typed refusal that launches and
+    /// sends nothing and leaves the lane as it was.
+    #[tokio::test]
+    async fn lane_drive_refuses_an_unadopted_legacy_lane() {
+        use crate::lanes::state::{insert_lane, status_of, LaneStatus};
+        let control = Arc::new(RecordingControl::default());
+        let pool = crate::storage::memory().await.unwrap();
+        insert_lane(&pool, "ledger", "Ledger", "lead", "/repo", "file marker")
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT OR IGNORE INTO supervisor_legacy_history(id, source, detected_at) VALUES(1, 'upgrade', ?)",
+        )
+        .bind(crate::storage::now_rfc3339())
+        .execute(&pool)
+        .await
+        .unwrap();
+        crate::supervisor::cutover::convert_at_startup(&pool, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        let launcher = Arc::new(FixedLauncher::new("pane"));
+        let context = McpContext {
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
+            control: control.clone(),
+            launcher: launcher.clone(),
+            pool: pool.clone(),
+            meta_session_id: "meta".into(),
+            tracker_token: "t".into(),
+            owner_route: None,
+        };
+        let drive = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"lane.drive",
+            "arguments":{"key":"ledger"}}});
+        let refused = dispatch(&context, &drive).await;
+        assert!(
+            refused.to_string().contains(crate::lanes::runner::LEGACY_LANE_HISTORICAL),
+            "{refused}"
+        );
+        assert!(control.ops.lock().unwrap().is_empty(), "nothing reached a pane");
+        assert!(launcher.launched.lock().unwrap().is_empty(), "nothing was launched");
+        assert!(launcher.lanes.lock().unwrap().is_empty(), "no lane was launched");
+        assert_eq!(status_of(&pool, "ledger").await.unwrap(), Some(LaneStatus::Queued));
+    }
+
     #[tokio::test]
     async fn on_standby_supervisor_reads_and_writes_are_refused_with_the_holder() {
         let control = Arc::new(RecordingControl::default());
         *control.result.lock().unwrap() = json!({"sessions": []});
         let context = McpContext {
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
             control,
             launcher: Arc::new(FixedLauncher::new("pane")),
             pool: crate::storage::memory().await.unwrap(),
@@ -956,6 +1000,7 @@ mod tests {
     #[tokio::test]
     async fn chat_reply_cannot_bypass_report_policy() {
         let context = McpContext {
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
             control: Arc::new(RecordingControl::default()),
             launcher: Arc::new(FixedLauncher::new("pane")),
             pool: crate::storage::memory().await.unwrap(),
@@ -998,6 +1043,7 @@ mod tests {
         let control = Arc::new(RecordingControl::default());
         *control.result.lock().unwrap() = json!({"sessions": []});
         let context = McpContext {
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
             control,
             launcher: Arc::new(FixedLauncher::new("pane")),
             pool: crate::storage::memory().await.unwrap(),
@@ -1036,6 +1082,7 @@ mod tests {
         let control = Arc::new(RecordingControl::default());
         *control.result.lock().unwrap() = json!({"sessions": []});
         let context = McpContext {
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
             control,
             launcher: Arc::new(FixedLauncher::new("pane")),
             pool: crate::storage::memory().await.unwrap(),
@@ -1044,7 +1091,8 @@ mod tests {
             owner_route: None,
         };
         let tools = tool_list();
-        assert_eq!(tools.len(), 22);
+        // 22 before `lane_goal_approve` went with the legacy goal loop (hardening plan B2).
+        assert_eq!(tools.len(), 21);
         for tool in tools {
             let name = tool["name"].as_str().unwrap();
             let response = dispatch(
@@ -1063,12 +1111,14 @@ mod tests {
             .iter()
             .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
             .collect();
-        for name in ["lane_goal_show", "lane_goal_set", "lane_goal_approve"] {
+        for name in ["lane_goal_show", "lane_goal_set"] {
             assert!(
                 names.iter().any(|known| known == name),
                 "{name} missing from {names:?}"
             );
         }
+        // The legacy goal loop that sent approved proposals is gone, and so is its approval.
+        assert!(!names.iter().any(|known| known == "lane_goal_approve"), "{names:?}");
     }
 
     #[test]
@@ -1093,6 +1143,7 @@ mod tests {
     async fn agents_wait_passes_the_instance_and_cursor_through() {
         let control = Arc::new(RecordingControl::default());
         let context = McpContext {
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
             control: control.clone(),
             launcher: Arc::new(FixedLauncher::new("pane")),
             pool: crate::storage::memory().await.unwrap(),
@@ -1148,12 +1199,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lane_goal_tools_set_show_and_refuse_an_approval_with_nothing_awaiting() {
+    async fn lane_goal_tools_set_and_show_a_contract() {
         let pool = crate::storage::memory().await.unwrap();
         crate::lanes::state::insert_lane(&pool, "ledger", "Ledger", "lead", "/repo", "file marker")
             .await
             .unwrap();
         let context = McpContext {
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
             control: Arc::new(RecordingControl::default()),
             launcher: Arc::new(FixedLauncher::new("pane")),
             pool,
@@ -1178,12 +1230,6 @@ mod tests {
         assert_eq!(body["goalContract"]["mode"], "full");
         assert_eq!(body["goalContract"]["turnLimit"], 3);
         assert_eq!(body["goalContract"]["requirements"][0]["id"], "r1");
-        let approve = dispatch(
-            &context,
-            &call("lane_goal_approve", json!({"key": "ledger"})),
-        )
-        .await;
-        assert!(approve.get("error").is_some(), "{approve}");
     }
 
     #[tokio::test]
@@ -1201,6 +1247,7 @@ mod tests {
         .await
         .unwrap();
         let context = McpContext {
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
             control: Arc::new(RecordingControl::default()),
             launcher: Arc::new(FixedLauncher::new("pane")),
             pool: pool.clone(),
@@ -1276,6 +1323,7 @@ mod tests {
         let control = Arc::new(RecordingControl::default());
         let launcher = Arc::new(FixedLauncher::new("pane"));
         let context = McpContext {
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
             control: control.clone(),
             launcher: launcher.clone(),
             pool: pool.clone(),
@@ -1326,6 +1374,7 @@ mod tests {
         }
         let route = Arc::new(Refusing(std::sync::Mutex::new(Vec::new())));
         let routed = McpContext {
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
             control: control.clone(),
             launcher: launcher.clone(),
             pool: pool.clone(),
@@ -1432,8 +1481,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status, "queued");
-        // The legacy goal APIs are fenced the same way: no requirement, mode or approval
-        // change bypasses the supervisor's revision.
+        // The legacy goal APIs are fenced the same way: no requirement or mode change bypasses
+        // the supervisor's revision.
         let set = dispatch(
             &context,
             &call(
@@ -1444,8 +1493,6 @@ mod tests {
         )
         .await;
         assert!(set.to_string().contains("SUPERVISOR_OWNED"), "{set}");
-        let approve = dispatch(&context, &call("lane_goal_approve", json!({"key": lane_key}))).await;
-        assert!(approve.to_string().contains("SUPERVISOR_OWNED"), "{approve}");
         let mode: String = sqlx::query_scalar("SELECT mode FROM lane_goal WHERE lane_key = ?")
             .bind(&lane_key)
             .fetch_one(&pool)

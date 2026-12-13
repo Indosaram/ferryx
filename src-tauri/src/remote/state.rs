@@ -1643,16 +1643,17 @@ impl RemoteGatewayState {
         }
     }
 
-    /// Starts the task that turns a settled goal asked from the phone into one push
-    /// (`push_policy::report_push`). The report itself is already in the app transcript.
-    pub fn start_goal_report_push(self: &Arc<Self>) {
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            tracing::warn!("goal report push not started: no async runtime");
-            return;
-        };
-        let mut notices = ferryx_hub::supervisor::goal_report::subscribe();
+    /// The hub generation's task that turns a settled goal asked from the phone into one push
+    /// (`push_policy::report_push`), for the report notices of `supervisor`, that generation's
+    /// runtime: the generation tracks the task and ends it with its own. The report itself is
+    /// already in the app transcript.
+    pub(crate) fn spawn_goal_report_push(
+        self: &Arc<Self>,
+        supervisor: &ferryx_hub::supervisor::SupervisorRuntime,
+    ) -> tokio::task::JoinHandle<()> {
+        let mut notices = supervisor.reports().subscribe();
         let state = Arc::downgrade(self);
-        runtime.spawn(async move {
+        tokio::spawn(async move {
             loop {
                 let notice = match notices.recv().await {
                     Ok(notice) => notice,
@@ -1665,7 +1666,7 @@ impl RemoteGatewayState {
                 let Some(state) = state.upgrade() else { return };
                 state.push_goal_report(&notice, std::time::Instant::now()).await;
             }
-        });
+        })
     }
 
     /// One push for a goal report to every device that wants input alerts. Returns the sends made.

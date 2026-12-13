@@ -291,6 +291,10 @@ async fn steer(
     let prompt = format!("[Steering] {}", text.trim());
     #[cfg(feature = "hub-slack")]
     if let Some(config) = super::slack_turn::installed() {
+        // The owner's turns are the supervisor's: his guidance never steers or starts an omo turn.
+        if super::slack_turn::is_owner(config, env.pool, &invocation.user_id).await {
+            return Ok(SlashReply::private(super::slack_supervisor::OWNER_SLASH_NOTICE));
+        }
         let target = match live_turn_target(invocation, key) {
             Ok(Some(target)) => target,
             Ok(None) if invocation.is_dm() || invocation.thread_ts.is_some() => key.storage_key(),

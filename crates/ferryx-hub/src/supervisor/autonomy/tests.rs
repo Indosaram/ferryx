@@ -837,7 +837,7 @@ async fn bound_goal_on(
         operation_grant: vec![crate::supervisor::admission::OperationClass::Edit],
     };
     crate::supervisor::admit_request_bound(
-        pool,
+        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &request,
         &crate::supervisor::AdmitTerms::default(),
         Some(&crate::supervisor::BoundSession {

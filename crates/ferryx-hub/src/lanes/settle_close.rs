@@ -172,6 +172,7 @@ pub async fn finish_close(pool: &SqlitePool, request: CloseRequest<'_>) -> Resul
 /// supervisor goal has no wake service; its durable deadline is read by its own driver.
 pub async fn schedule_window(
     pool: &SqlitePool,
+    rt: &crate::supervisor::SupervisorRuntime,
     key: &str,
     close_at: DateTime<Utc>,
 ) -> Result<Option<String>> {
@@ -190,7 +191,7 @@ pub async fn schedule_window(
         .await?
         .flatten();
     let event = settle_wake_event(key, claim_at.as_deref().unwrap_or("claim"));
-    match crate::supervisor::wakes::schedule_deadline(pool, &goal, &event, close_at).await {
+    match crate::supervisor::wakes::schedule_deadline(pool, rt, &goal, &event, close_at).await {
         Ok(_) => Ok(Some(event)),
         Err(error) => {
             tracing::warn!(lane = key, %error, "the settlement wake was not scheduled; the deadline stays durable");

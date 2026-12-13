@@ -95,7 +95,7 @@ pub(crate) struct SlackOwner {
 
 /// The hub pool, and whether it is this daemon's live hub (whose generation setup may restart).
 /// A standby is refused (SUPERVISOR_STANDBY naming the holder): its local hub is not the
-/// supervisor, so setup, cutover, adoption and memory seeding happen on the holder only. A
+/// supervisor, so setup, adoption and memory seeding happen on the holder only. A
 /// parked hub is opened first.
 pub(super) async fn hub_pool(state: &RemoteGatewayState) -> Result<(ferryx_hub::goals::SqlitePool, bool), SetupError> {
     if let Some(refusal) = super::standby_refusal() {
@@ -328,9 +328,10 @@ async fn map_projects(
 ///
 /// The owner is resolved first, so a refusal (a Slack owner whose team is not known yet)
 /// changes nothing. The owner and projects are written before the generation restarts, so
-/// the new generation's first Ready already finds them. An engine that is already Ready sees no new
-/// Ready transition, so the run itself attempts the automatic cutover; the answer's
-/// `seedDue` tells the caller to seed owner memory with that engine.
+/// the new generation's first Ready already finds them. There is no cutover step: a legacy
+/// installation is converted when its hub generation starts. An engine that is already Ready
+/// sees no new Ready transition, so the answer's `seedDue` tells the caller to seed owner
+/// memory with that engine.
 pub(crate) async fn run_setup_on(
     pool: &ferryx_hub::goals::SqlitePool,
     env: &HubEnv,
@@ -350,7 +351,7 @@ pub(crate) async fn run_setup_on(
         }
     })
     .await??;
-    setup::set_setup_flags(pool, Some(true), Some(request.import_memory)).await?;
+    setup::set_setup_flags(pool, Some(request.import_memory)).await?;
     let projects = map_projects(pool, &identity.supervisor_id, request.projects).await;
     if env.installs_runtime() {
         ensure_runtime(pool).await?;
@@ -358,14 +359,10 @@ pub(crate) async fn run_setup_on(
     // An engine this process turns off never installs: a restart would change nothing.
     let may_restart = restart && engine.is_none() && engine_view(env).await?.enabled;
     let mut restarted = false;
-    let mut cut_over = false;
     let mut seed_due = false;
     match &engine {
         None if may_restart => restarted = restart_generation().await?,
-        Some(health) if health.state == HealthState::Ready => {
-            cut_over = ferryx_hub::supervisor::cutover::auto_cutover(pool, Some(health)).await?.is_some();
-            seed_due = request.import_memory;
-        }
+        Some(health) if health.state == HealthState::Ready => seed_due = request.import_memory,
         _ => {}
     }
     let status = setup::setup_status(pool, engine_view(env).await?).await?;
@@ -373,10 +370,9 @@ pub(crate) async fn run_setup_on(
     if let Some(fields) = answer.as_object_mut() {
         fields.insert("projectResults".into(), Value::Array(projects));
         fields.insert("restarted".into(), Value::Bool(restarted));
-        fields.insert("cutOver".into(), Value::Bool(cut_over));
         fields.insert("seedDue".into(), Value::Bool(seed_due));
     }
-    tracing::info!(restarted, cut_over, "supervisor setup ran");
+    tracing::info!(restarted, "supervisor setup ran");
     Ok(answer)
 }
 
@@ -400,9 +396,8 @@ async fn ensure_runtime(pool: &ferryx_hub::goals::SqlitePool) -> Result<(), Setu
     }
 }
 
-/// The upgrade path at hub start: an installation already cut over to the unified intake (it
-/// ran setup on a build that bundled mhc) whose hub resolves no mhc at all, not even on PATH,
-/// installs the pinned runtime once per process in the background. The engine and per-turn
+/// The upgrade path at hub start: an installation whose hub resolves no mhc at all, not even on
+/// PATH, installs the pinned runtime once per process in the background. The engine and per-turn
 /// children resolve mhc at each launch, so it takes effect without a restart. A PATH mhc is
 /// looked up the way the hub launches it (`PATHEXT` on Windows, so `mhc.exe` counts). An attempt
 /// cancelled with its generation (hub stop, handover) does not count as the one try: the
@@ -418,16 +413,6 @@ pub(super) async fn ensure_runtime_on_start(pool: ferryx_hub::goals::SqlitePool)
             }
         }
     }
-    let unified = match ferryx_hub::supervisor::cutover::installation_intake(&pool).await {
-        Ok(intake) => intake.unified_open,
-        Err(error) => {
-            tracing::warn!(%error, "supervisor intake was not read; the runtime check is skipped");
-            return;
-        }
-    };
-    if !unified {
-        return;
-    }
     let resolves = tokio::task::spawn_blocking(|| {
         ferryx_hub::child_env::resolve_executable(&ferryx_hub::meta::supervisor::mhc_bin()).is_some()
     })
@@ -442,11 +427,9 @@ pub(super) async fn ensure_runtime_on_start(pool: ferryx_hub::goals::SqlitePool)
     attempt.0 = true;
 }
 
-/// The generation's automatic setup task: on every engine transition to Ready it runs the
-/// automatic cutover (which itself refuses unless the owner opted in, never after a rollback),
-/// telling the Supervisor views when it moved the intake. After the first Ready it seeds owner
-/// memory once when the owner opted in and no import finished yet. It waits on the engine's
-/// health channel, never polls, and ends with the generation that spawned it.
+/// The generation's automatic setup task: on an engine transition to Ready it seeds owner memory
+/// once when the owner opted in and no import finished yet. It waits on the engine's health
+/// channel, never polls, and ends with the generation that spawned it.
 pub(super) async fn auto_setup(
     engine: ferryx_hub::meta::mhc_supervisor::MhcSupervisor,
     pool: ferryx_hub::goals::SqlitePool,
@@ -455,9 +438,6 @@ pub(super) async fn auto_setup(
 ) {
     let health = engine.subscribe_health();
     let seeded = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let publish = || {
-        crate::remote::server::agent_control_service::publish_supervisor_changed(&state, json!({ "setup": "cutover" }));
-    };
     let seed = || {
         let (pool, state, home) = (pool.clone(), std::sync::Arc::clone(&state), home.clone());
         let seeded = std::sync::Arc::clone(&seeded);
@@ -470,35 +450,20 @@ pub(super) async fn auto_setup(
             }
         }
     };
-    cut_over_on_ready(health, &pool, publish, seed).await;
+    on_each_ready(health, seed).await;
 }
 
-/// The loop of [`auto_setup`] over one engine health channel: on every transition to Ready it
-/// runs the automatic cutover (cut_over is told when it moved the intake), then on_ready.
-/// Returns when the channel closes.
-async fn cut_over_on_ready<C, R, Fut>(
-    mut health: tokio::sync::watch::Receiver<SupervisorHealth>,
-    pool: &ferryx_hub::goals::SqlitePool,
-    mut cut_over: C,
-    mut on_ready: R,
-) where
-    C: FnMut(),
+/// The loop of [`auto_setup`] over one engine health channel: runs on_ready on every
+/// transition to Ready. Returns when the channel closes.
+async fn on_each_ready<R, Fut>(mut health: tokio::sync::watch::Receiver<SupervisorHealth>, mut on_ready: R)
+where
     R: FnMut() -> Fut,
     Fut: Future<Output = ()>,
 {
     let mut was_ready = false;
     loop {
-        let current = health.borrow_and_update().clone();
-        let ready = current.state == HealthState::Ready;
+        let ready = health.borrow_and_update().state == HealthState::Ready;
         if ready && !was_ready {
-            match ferryx_hub::supervisor::cutover::auto_cutover(pool, Some(&current)).await {
-                Ok(Some(transition)) => {
-                    tracing::info!(steps = transition.steps.len(), "supervisor intake cut over automatically");
-                    cut_over();
-                }
-                Ok(None) => {}
-                Err(error) => tracing::warn!(code = error.code(), "automatic cutover failed"),
-            }
             on_ready().await;
         }
         was_ready = ready;
@@ -707,9 +672,6 @@ pub async fn supervisor_setup_run(
     let installed = if live { ferryx_hub::meta::mhc_supervisor::installed() } else { None };
     let health = installed.as_ref().map(|engine| engine.health());
     let answer = run_setup_on(&pool, &HubEnv::Live, request, &slack, &local_account(), live, health).await?;
-    if answer["cutOver"] == true {
-        crate::remote::server::agent_control_service::publish_supervisor_changed(state, json!({ "setup": "cutover" }));
-    }
     if let (Some(_), true) = (installed, answer["seedDue"] == true) {
         // The engine was already Ready, so its generation's task saw no new Ready: seed here,
         // off the request path (once; a finished import makes this a no-op). It joins the
@@ -832,7 +794,6 @@ fn print_human(value: &Value) {
     println!("owner            {}", value["owner"]["ownerPrincipal"].as_str().unwrap_or("(none)"));
     println!("projects         {}", value["projects"]);
     println!("intake           unified={} legacy={}", value["intake"]["unifiedOpen"], value["intake"]["legacy"].as_str().unwrap_or("-"));
-    println!("auto cutover     {}", value["autoCutover"]);
     println!("memory import    enabled={} sessions={} turns={}", value["memoryImport"]["enabled"], value["memoryImport"]["sessions"], value["memoryImport"]["turns"]);
     println!("adoptable lanes  {}", value["adoptable"]);
     for result in value["projectResults"].as_array().into_iter().flatten() {
@@ -1051,6 +1012,8 @@ mod tests {
         let running = tokio::sync::Mutex::new(Some(Generation {
             tasks: vec![task],
             mhc_supervisor: None,
+            supervisor: ferryx_hub::supervisor::SupervisorRuntime::new(),
+            installed: Default::default(),
         }));
         assert!(restart_if_running(&running, start).await.unwrap());
         assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -1069,18 +1032,19 @@ mod tests {
         }
     }
 
+    /// On an upgraded installation with an engine already Ready, setup restarts nothing and asks
+    /// the caller to seed; there is no cutover for it to run, and the status it answers reads
+    /// the unified intake open.
     #[tokio::test]
-    async fn setup_on_an_already_ready_engine_cuts_over_without_a_restart() {
+    async fn setup_on_an_already_ready_engine_seeds_without_a_restart_or_a_cutover() {
         let temp = tempfile::tempdir().unwrap();
         let env_file = temp.path().join("env");
         let pool = ferryx_hub::storage::memory().await.unwrap();
-        // An upgraded installation: legacy history exists and the legacy intake is open.
+        // An upgraded installation: legacy history exists.
         ferryx_hub::lanes::state::insert_lane(&pool, "nightly", "Nightly", "lead", "/repo", "file marker")
             .await
             .unwrap();
         ferryx_hub::supervisor::cutover::note_import(&pool).await.unwrap();
-        let before = ferryx_hub::supervisor::cutover::installation_intake(&pool).await.unwrap();
-        assert!(!before.unified_open);
 
         let answer = run_setup_on(
             &pool,
@@ -1094,17 +1058,14 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(answer["restarted"], false);
-        assert_eq!(answer["cutOver"], true, "{answer}");
+        assert!(answer.get("cutOver").is_none(), "{answer}");
         assert_eq!(answer["seedDue"], true);
-        let after = ferryx_hub::supervisor::cutover::installation_intake(&pool).await.unwrap();
-        assert!(after.unified_open);
-        assert_eq!(after.legacy, ferryx_hub::supervisor::cutover::LegacyIntake::Stopped);
+        assert_eq!(answer["intake"]["unifiedOpen"], true, "{answer}");
+        assert_ne!(answer["nextAction"], "cutover", "{answer}");
 
-        // Idempotent: a second run moves nothing.
         let again = run_setup_on(&pool, &env_at(&env_file), SetupRunRequest::default(), &SlackOwner::default(), "tester", false, Some(ready_health()))
             .await
             .unwrap();
-        assert_eq!(again["cutOver"], false);
         assert_eq!(again["seedDue"], false);
     }
 
@@ -1114,9 +1075,9 @@ mod tests {
 
     /// Criterion 1, the upgrade flow: setup ran while no engine was installed (restart
     /// required); the restarted generation's engine starts and becomes Ready, and the
-    /// generation's setup loop cuts the intake over on that transition, once.
+    /// generation's setup loop runs its Ready task on that transition, once.
     #[tokio::test]
-    async fn the_generation_cuts_over_when_its_engine_turns_ready_after_a_restart() {
+    async fn the_generation_runs_its_ready_task_once_when_its_engine_turns_ready() {
         use ferryx_hub::meta::mhc_supervisor::HealthState;
         let temp = tempfile::tempdir().unwrap();
         let pool = ferryx_hub::storage::memory().await.unwrap();
@@ -1128,27 +1089,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(answer["nextAction"], "restart_required");
-        assert!(!ferryx_hub::supervisor::cutover::installation_intake(&pool).await.unwrap().unified_open);
 
         let (sender, receiver) = tokio::sync::watch::channel(health_in(HealthState::Stopped));
         let (ready_tx, mut ready_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-        let cut_overs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let loop_pool = pool.clone();
-        let counted = std::sync::Arc::clone(&cut_overs);
         let task = tokio::spawn(async move {
-            cut_over_on_ready(
-                receiver,
-                &loop_pool,
-                || {
-                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                },
-                || {
-                    let ready_tx = ready_tx.clone();
-                    async move {
-                        let _ = ready_tx.send(());
-                    }
-                },
-            )
+            on_each_ready(receiver, || {
+                let ready_tx = ready_tx.clone();
+                async move {
+                    let _ = ready_tx.send(());
+                }
+            })
             .await;
         });
         sender.send(health_in(HealthState::Ready)).unwrap();
@@ -1156,10 +1106,8 @@ mod tests {
             .await
             .expect("the Ready transition is handled")
             .expect("loop alive");
-        assert_eq!(cut_overs.load(std::sync::atomic::Ordering::SeqCst), 1);
-        let after = ferryx_hub::supervisor::cutover::installation_intake(&pool).await.unwrap();
-        assert!(after.unified_open);
-        assert_eq!(after.legacy, ferryx_hub::supervisor::cutover::LegacyIntake::Stopped);
+        // A second Ready reading is not a transition.
+        sender.send(health_in(HealthState::Ready)).unwrap();
 
         // Ending the generation closes the channel and the loop ends.
         drop(sender);
@@ -1167,7 +1115,7 @@ mod tests {
             .await
             .expect("loop ends with its channel")
             .unwrap();
-        assert_eq!(cut_overs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(ready_rx.try_recv().is_err(), "the Ready task ran once");
     }
 
     /// An engine stand-in that answers a teach as the pinned mhc 2026.11.x does: `persisted`.
@@ -1235,6 +1183,7 @@ mod tests {
             channel_binding_id: None,
             control: None,
             memory: Some(std::sync::Arc::new(PersistingMemory) as std::sync::Arc<dyn ferryx_hub::meta::mhc_supervisor::OwnerMemory>),
+            runtime: ferryx_hub::supervisor::SupervisorRuntime::new(),
         };
         handle(
             &pool,

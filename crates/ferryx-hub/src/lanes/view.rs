@@ -336,7 +336,7 @@ mod tests {
             .await
             .unwrap();
         let receipt = admit_request(
-            pool,
+            pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
             &AdmitRequest {
                 supervisor_id: identity.supervisor_id.clone(),
                 owner_principal: OWNER.into(),

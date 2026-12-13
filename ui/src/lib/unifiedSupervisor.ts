@@ -223,6 +223,7 @@ export const ENGINE_FAULT_CODES: Record<string, string> = {
   not_running: "MHC_NOT_RUNNING",
   budget: "MHC_BUDGET",
   profile_busy: "MHC_PROFILE_BUSY",
+  task_lost: "MHC_TASK_LOST",
   cancelled: "MHC_CANCELLED",
 };
 
@@ -241,6 +242,7 @@ const ENGINE_FAULT_LABELS: Record<string, string> = {
   not_running: "the engine is not running",
   budget: "the configured supervisor budget is spent",
   profile_busy: "another supervisor holds the engine profile",
+  task_lost: "the call's task ended without an answer",
   cancelled: "the decision was cancelled",
 };
 

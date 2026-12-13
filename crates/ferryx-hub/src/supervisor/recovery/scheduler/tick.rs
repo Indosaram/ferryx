@@ -237,7 +237,6 @@ impl RecoveryScheduler {
         incidents.retain(|inc| !inc.closed);
         st.incidents = incidents;
         drop(st);
-        self.run_goals(now).await;
     }
 
     /// Sessions out of the fleet keep their baseline and pending send for `grace` (so a

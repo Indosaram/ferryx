@@ -1,0 +1,441 @@
+use super::*;
+
+/// Supervisor input lines the snapshot carries, newest first.
+pub(super) const SUPERVISOR_ACTIONS_MAX: usize = 50;
+
+/// What the desktop shows about supervision: whether the hub runs, the lanes it drives, the
+/// panes it watches, and the recent input it typed (or was refused). Only owner-socket input
+/// counts: the hub and agents on this machine's control socket. A phone or browser device
+/// typing over the gateway is a person, not the supervisor.
+pub async fn supervisor_snapshot(state: &RemoteGatewayState) -> Value {
+    ensure_open().await;
+    let actions: Vec<_> = state
+        .agent_control_audit
+        .recent()
+        .into_iter()
+        .rev()
+        .filter(|record| {
+            record.is_input()
+                && record.device_id == "owner"
+                && !relayed_from_a_person(record.request_id.as_deref())
+        })
+        .take(SUPERVISOR_ACTIONS_MAX)
+        .collect();
+    let Some((hub, running)) = supervisor_view() else {
+        #[cfg(test)]
+        let test_hub = state.supervisor_test_hub.read().clone();
+        #[cfg(test)]
+        if let Some((pool, _)) = test_hub {
+            let lease = live_lease(Some(&pool)).await;
+            return json!({ "hub": snapshot_hub(json!({ "available": true, "running": true, "error": null }), &lease), "lanes": [], "watched": [], "actions": actions, "supervisor": unified_snapshot(&pool).await, "setup": snapshot_setup_unless_standby(&pool).await });
+        }
+        let lease = live_lease(None).await;
+        return json!({ "hub": snapshot_hub(json!({ "available": false, "running": false, "error": null }), &lease), "lanes": [], "watched": [], "actions": actions, "supervisor": null, "setup": null });
+    };
+    // A daemon that handed the hub to its successor no longer drives anything.
+    let running = running.lock().await.is_some() && !HUB_TASKS.is_retired();
+    let lanes = ferryx_hub::lanes::supervised::supervised_lanes(&hub.pool).await;
+    let watched = ferryx_hub::lanes::supervised::watched_local_sessions(&hub.pool).await;
+    let error = lanes.as_ref().err().or(watched.as_ref().err()).map(ToString::to_string);
+    let lease = live_lease(Some(&hub.pool)).await;
+    let config_owner = supervisor_launch().and_then(|launch| launch.config.owner_telegram_id.clone());
+    let telegram = snapshot_telegram(&hub.pool, &telegram_setup(config_owner).await).await;
+    json!({
+        "hub": snapshot_hub(json!({ "available": true, "running": running, "error": error, "telegram": telegram }), &lease),
+        "lanes": lanes.unwrap_or_default(),
+        "watched": watched.unwrap_or_default(),
+        "actions": actions,
+        "supervisor": unified_snapshot(&hub.pool).await,
+        "setup": snapshot_setup_unless_standby(&hub.pool).await,
+    })
+}
+
+/// The snapshot's `hub.telegram` object (camelCase), null when no Telegram bot token is set:
+/// whether the owner id is set, whether the connector runs and polls, the HTTP 409 hint and
+/// how many Telegram messages are held as uncertain. No token and no message text.
+pub(super) async fn snapshot_telegram(pool: &ferryx_hub::goals::SqlitePool, setup: &TelegramSetup) -> Value {
+    if !setup.token {
+        return Value::Null;
+    }
+    let owner = setup.owner.is_some();
+    #[cfg(feature = "hub-telegram")]
+    let status = ferryx_hub::chat::telegram::connector_status();
+    #[cfg(not(feature = "hub-telegram"))]
+    let status = ferryx_hub::chat::telegram::ConnectorStatus::default();
+    let held = ferryx_hub::chat::telegram::uncertain_rows(pool).await.unwrap_or(0);
+    json!({
+        "configured": true,
+        "owner": owner,
+        "running": status.running,
+        "polling": status.polling,
+        "conflict": status.conflict,
+        "lastError": status.last_error,
+        "uncertainOutbox": held,
+    })
+}
+
+/// The snapshot's `setup` field. Null on standby: setup runs on the lease holder only.
+pub(super) async fn snapshot_setup_unless_standby(pool: &ferryx_hub::goals::SqlitePool) -> Value {
+    if standby_refusal().is_some() {
+        return Value::Null;
+    }
+    setup::snapshot_setup(pool).await
+}
+
+/// The snapshot's `hub` object: `base` plus the supervisor lease fields (camelCase), among
+/// them `holderPaired`, and next to it `holderPairing` (`"paired"`, `"not paired to holder"`
+/// or `"no holder"`).
+pub(super) fn snapshot_hub(mut base: Value, lease: &ferryx_hub::control::LiveLease) -> Value {
+    if let (Some(hub), Ok(Value::Object(fields))) = (base.as_object_mut(), serde_json::to_value(lease)) {
+        hub.extend(fields);
+        hub.insert("holderPairing".into(), json!(holder_pairing_state()));
+        if let Some(reason) = holder_pairing_reason() {
+            hub.insert("holderPairingReason".into(), json!(reason));
+        }
+    }
+    base
+}
+
+/// The label the panel shows for this computer.
+pub(super) const LOCAL_FLEET_LABEL: &str = "This computer";
+
+/// The panel's log window: action entries updated in the last day.
+pub(super) const PANEL_LOG_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
+
+pub(super) fn unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// This computer's sessions in the fleet shape (`GET /api/v1/fleet/sessions`).
+///
+/// This computer only, mapped exactly as the hub's `fleet::merge_sessions` maps one machine of
+/// many. A failed local list is a stale, empty machine rather than an error. Readers of the
+/// whole fleet use [`panel_autonomy::fleet_sessions`], which adds the paired hosts.
+pub async fn local_fleet_sessions(state: &Arc<RemoteGatewayState>) -> Vec<ferryx_hub::supervisor::panel_contract::FleetSession> {
+    let host_id = crate::remote::reference_chat::files::reference_host_id();
+    let entry = match crate::remote::server::agent_control_service::handle(state, AgentControlOp::List).await {
+        Ok(result) => ferryx_hub::fleet::InventoryEntry {
+            host_id: host_id.clone(),
+            sessions: result
+                .get("sessions")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+            error: None,
+            stale: false,
+        },
+        Err(error) => ferryx_hub::fleet::InventoryEntry {
+            host_id: host_id.clone(),
+            sessions: Vec::new(),
+            error: Some(error.message),
+            stale: true,
+        },
+    };
+    let labels = std::collections::HashMap::from([(host_id, LOCAL_FLEET_LABEL.to_string())]);
+    ferryx_hub::fleet::merge_sessions(&labels, &[entry], unix_ms())
+}
+
+/// One local session in the fleet shape, read now, with its pending prompt and last assistant
+/// line. Only owner-scoped event frames carry it.
+pub async fn local_fleet_session(
+    state: &Arc<RemoteGatewayState>,
+    session_id: &str,
+) -> Option<ferryx_hub::supervisor::panel_contract::FleetSession> {
+    local_fleet_session_over(state, session_id, &panel_autonomy::panel_sources()).await
+}
+
+/// [`local_fleet_session`] with its attention overlaid from `sources` (handling entries and
+/// pending decisions), the same rule the panel snapshot applies.
+pub(crate) async fn local_fleet_session_over(
+    state: &Arc<RemoteGatewayState>,
+    session_id: &str,
+    sources: &ferryx_hub::fleet::PanelSources,
+) -> Option<ferryx_hub::supervisor::panel_contract::FleetSession> {
+    let read = crate::remote::server::agent_control_service::handle(
+        state,
+        AgentControlOp::Read { session_id: session_id.to_string() },
+    )
+    .await
+    .ok()?;
+    let entry = read.get("session")?.clone();
+    let host_id = crate::remote::reference_chat::files::reference_host_id();
+    let one = ferryx_hub::fleet::InventoryEntry {
+        host_id: host_id.clone(),
+        sessions: vec![entry],
+        error: None,
+        stale: false,
+    };
+    let labels = std::collections::HashMap::from([(host_id, LOCAL_FLEET_LABEL.to_string())]);
+    let session = ferryx_hub::fleet::merge_sessions(&labels, &[one], unix_ms()).pop()?;
+    Some(ferryx_hub::fleet::overlay_attention_from_sources(session, sources, unix_ms() - PANEL_LOG_WINDOW_MS).await)
+}
+
+/// A paired host's session with this computer's handling entries and decisions overlaid, the
+/// rule the panel snapshot applies. Unchanged, and no store is read, while no autonomy service
+/// is installed.
+pub(crate) async fn overlay_paired_session(
+    session: ferryx_hub::supervisor::panel_contract::FleetSession,
+) -> ferryx_hub::supervisor::panel_contract::FleetSession {
+    let sources = panel_autonomy::panel_sources();
+    if sources.log.is_none() && sources.escalations.is_none() {
+        return session;
+    }
+    ferryx_hub::fleet::overlay_attention_from_sources(session, &sources, unix_ms() - PANEL_LOG_WINDOW_MS).await
+}
+
+/// Publishes a freshly overlaid `panel.session` for `session_ref`: its handling or decision
+/// membership changed, which moves its attention group without moving its agent state. A pane of
+/// this computer goes to the owner panel channel, a paired host's session to the desktop only
+/// ([`refresh_paired_session`]). Runs on its own task; a session that cannot be read sends
+/// nothing.
+pub(crate) fn refresh_panel_session(
+    state: std::sync::Weak<RemoteGatewayState>,
+    session_ref: &ferryx_hub::supervisor::panel_contract::SessionRef,
+    sources: ferryx_hub::fleet::PanelSources,
+) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+    if panel_autonomy::is_local_host(session_ref.host_id()) {
+        let session_id = session_ref.backend_session_id().to_string();
+        runtime.spawn(async move {
+            let Some(state) = state.upgrade() else { return };
+            let read = tokio::time::timeout(
+                crate::remote::machine_events::PANEL_SESSION_READ,
+                local_fleet_session_over(&state, &session_id, &sources),
+            );
+            if let Ok(Some(session)) = read.await {
+                publish_panel_session(&session);
+            }
+        });
+    } else {
+        let session_ref = session_ref.clone();
+        runtime.spawn(async move {
+            let Some(state) = state.upgrade() else { return };
+            refresh_paired_session(&state, &session_ref, &sources).await;
+        });
+    }
+}
+
+/// Sends a paired host's session, read from the daemon's fleet watcher and overlaid with
+/// `sources`, to this computer's desktop only. The owner panel channel would echo it to the
+/// paired hosts' own sockets, and each host pushes its own sessions to the phone. A session the
+/// watcher does not hold sends nothing.
+pub(super) async fn refresh_paired_session(
+    state: &RemoteGatewayState,
+    session_ref: &ferryx_hub::supervisor::panel_contract::SessionRef,
+    sources: &ferryx_hub::fleet::PanelSources,
+) {
+    let Some(session) = panel_autonomy::remote_fleet_session_over(state, session_ref, sources).await else {
+        return;
+    };
+    let sink = state.desktop_event_sink.read().clone();
+    if let Some(sink) = sink {
+        sink(
+            crate::daemon::server::SUPERVISOR_PANEL_EVENT,
+            json!({ "type": "panel.session", "sessionRef": session.session_ref, "session": session }),
+        );
+    }
+}
+
+/// The supervisor pause flag the panel reports. The pause route sets it.
+pub(super) static PANEL_PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Event types of the owner panel channel besides `panel.session` (see
+/// `docs/plans/SUPERVISOR_PANEL_CONTRACT.md`).
+pub const PANEL_DECISION_EVENT: &str = "panel.decision";
+
+pub const PANEL_ACTION_EVENT: &str = "panel.action";
+
+pub const PANEL_RULES_EVENT: &str = "panel.rules";
+
+pub const PANEL_PRS_EVENT: &str = "panel.prs";
+
+pub const PANEL_LANES_EVENT: &str = "panel.lanes";
+
+/// Owner-scoped panel frames on their way to owner event sockets. The supervisor workers that
+/// own decisions, the action log and rules call the `publish_panel_*` functions below; the
+/// machine events socket forwards each frame to owner subscribers only, so a prompt body never
+/// reaches any other device. A frame with no subscriber is dropped: a client re-reads
+/// `GET /api/v1/supervisor/panel` when it connects.
+pub(super) static PANEL_EVENTS: std::sync::LazyLock<tokio::sync::broadcast::Sender<Value>> =
+    std::sync::LazyLock::new(|| tokio::sync::broadcast::channel(256).0);
+
+/// A receiver of the owner panel frames published from now on.
+pub fn subscribe_panel_events() -> tokio::sync::broadcast::Receiver<Value> {
+    PANEL_EVENTS.subscribe()
+}
+
+/// An escalation appeared (`Some`) or was resolved (`None`) for `session_ref`.
+pub fn publish_panel_decision(
+    session_ref: &ferryx_hub::supervisor::panel_contract::SessionRef,
+    decision: Option<&ferryx_hub::supervisor::panel_contract::Escalation>,
+) {
+    let _ = PANEL_EVENTS.send(json!({
+        "type": PANEL_DECISION_EVENT,
+        "sessionRef": session_ref,
+        "decision": decision,
+    }));
+}
+
+/// One session's fresh fleet entry (`panel.session`), for a change that does not move its state
+/// word, such as the agent dying while its screen still shows work.
+pub fn publish_panel_session(session: &ferryx_hub::supervisor::panel_contract::FleetSession) {
+    let _ = PANEL_EVENTS.send(json!({
+        "type": "panel.session",
+        "sessionRef": session.session_ref,
+        "session": session,
+    }));
+}
+
+/// An action-log entry was created or updated in place.
+pub fn publish_panel_action(action: &ferryx_hub::supervisor::panel_contract::ActionEntry) {
+    let _ = PANEL_EVENTS.send(json!({ "type": PANEL_ACTION_EVENT, "action": action }));
+}
+
+/// The standing rules list changed; `rules` is the whole new list.
+pub fn publish_panel_rules(rules: &[ferryx_hub::supervisor::panel_contract::StandingRule]) {
+    let _ = PANEL_EVENTS.send(json!({ "type": PANEL_RULES_EVENT, "rules": rules }));
+}
+
+/// The last pull-request lane the hub fetched; `None` until the first refresh of this process.
+pub(super) static PR_LANE: std::sync::RwLock<Option<ferryx_hub::supervisor::pr_lane::PrLane>> =
+    std::sync::RwLock::new(None);
+
+/// The last fetched pull-request lane (`GET supervisor/prs`); `None` before the first refresh.
+pub fn supervisor_prs() -> Option<ferryx_hub::supervisor::pr_lane::PrLane> {
+    PR_LANE
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Stores a refreshed pull-request lane and publishes `panel.prs` when its PRs or outage moved.
+/// The frame is never a push (`push_policy::classify_frame`).
+pub fn publish_panel_prs(lane: &ferryx_hub::supervisor::pr_lane::PrLane) {
+    let changed = {
+        let mut slot = PR_LANE
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = slot.as_ref().is_none_or(|previous| !previous.same_content(lane));
+        *slot = Some(lane.clone());
+        changed
+    };
+    if changed {
+        let _ = PANEL_EVENTS.send(json!({ "type": PANEL_PRS_EVENT, "lane": lane.feed() }));
+    }
+}
+
+/// Last published lifecycle model. Reconnection still reads SQLite through the lifecycle API;
+/// this slot only suppresses unchanged republication, just like `PR_LANE`.
+pub(super) static PANEL_LANES: std::sync::LazyLock<
+    std::sync::RwLock<Option<ferryx_hub::lanes::lifecycle::LaneLifecycleModel>>,
+> = std::sync::LazyLock::new(|| std::sync::RwLock::new(None));
+
+/// Publishes rows with their canonical worktree identity, PR and effective lifecycle state.
+/// `panel.prs` keeps its existing PR-list shape for desktop and phone consumers.
+pub fn publish_panel_lanes(model: &ferryx_hub::lanes::lifecycle::LaneLifecycleModel) {
+    let changed = {
+        let mut slot = PANEL_LANES
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = slot.as_ref().is_none_or(|previous| previous != model);
+        *slot = Some(model.clone());
+        changed
+    };
+    if changed {
+        let _ = PANEL_EVENTS.send(json!({ "type": PANEL_LANES_EVENT, "model": model }));
+    }
+}
+
+/// The head branches live agent sessions are on, which mark a PR `agent_working`: the whole
+/// fleet (this computer and paired hosts), read the way the panel reads it.
+pub(super) async fn live_session_branches(state: Arc<RemoteGatewayState>) -> std::collections::HashSet<String> {
+    ferryx_hub::supervisor::pr_lane::live_branches(&panel_autonomy::fleet_sessions(&state).await)
+}
+
+/// Sets the supervisor pause flag the panel reports.
+pub fn set_panel_paused(paused: bool) {
+    PANEL_PAUSED.store(paused, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether the hub is open and its generation running in this daemon.
+pub(super) async fn hub_running(state: &RemoteGatewayState) -> bool {
+    let Some((_, running)) = supervisor_view() else {
+        #[cfg(test)]
+        return state.supervisor_test_hub.read().is_some();
+        #[cfg(not(test))]
+        {
+            let _ = state;
+            return false;
+        }
+    };
+    running.lock().await.is_some() && !HUB_TASKS.is_retired()
+}
+
+/// Everything the Supervisor panel renders, in one snapshot. With no hub running it asks for
+/// setup (`setupRequired`); the fleet still lists this computer's sessions.
+pub async fn supervisor_panel(state: &Arc<RemoteGatewayState>) -> ferryx_hub::supervisor::panel_contract::PanelSnapshot {
+    let sessions = panel_autonomy::fleet_sessions(state).await;
+    // What the panel reads besides the fleet: the current hub's stores, or empty sections.
+    let mut sources = panel_autonomy::panel_sources();
+    // The pause the owner set is the hub's persisted flag; the in-process one only covers a
+    // daemon whose hub is not open. The work list is that same hub's supervisor goals.
+    let paused = match supervisor_service(state).await {
+        Ok((pool, _, _)) => {
+            let paused = ferryx_hub::control::is_paused(&pool).await.unwrap_or(false);
+            sources.work = Some(Arc::new(ferryx_hub::supervisor::work_list::SqliteWorkList::new(pool)));
+            paused
+        }
+        Err(_) => PANEL_PAUSED.load(std::sync::atomic::Ordering::Acquire),
+    };
+    let snapshot = ferryx_hub::fleet::assemble_panel(
+        &sources,
+        sessions,
+        paused,
+        hub_running(state).await,
+        unix_ms() - PANEL_LOG_WINDOW_MS,
+    )
+    .await;
+    with_pr_lane(snapshot, supervisor_prs().as_ref())
+}
+
+/// The panel snapshot with the pull-request lane's typed feed ([`PrLane::feed`]), every PR's
+/// individual checks included; unchanged before the first lane refresh.
+///
+/// [`PrLane::feed`]: ferryx_hub::supervisor::pr_lane::PrLane::feed
+pub(super) fn with_pr_lane(
+    mut snapshot: ferryx_hub::supervisor::panel_contract::PanelSnapshot,
+    lane: Option<&ferryx_hub::supervisor::pr_lane::PrLane>,
+) -> ferryx_hub::supervisor::panel_contract::PanelSnapshot {
+    snapshot.pr_lane = lane.map(ferryx_hub::supervisor::pr_lane::PrLane::feed);
+    snapshot
+}
+
+/// This daemon's supervisor role for a local reader: `standby` with the holder, or serving.
+pub(super) fn supervisor_role() -> Value {
+    match standby_holder() {
+        Some((holder_machine_id, holder_label)) => json!({
+            "standby": true,
+            "holderMachineId": holder_machine_id,
+            "holderLabel": holder_label,
+        }),
+        None => json!({ "standby": false, "holderMachineId": null, "holderLabel": null }),
+    }
+}
+
+/// The unified supervisor's part of the snapshot: identity, engine health and every goal's
+/// run state, wait reason, next trigger and revision. Additive to the legacy lane view.
+pub(super) async fn unified_snapshot(pool: &ferryx_hub::goals::SqlitePool) -> Value {
+    let mut unified = match ferryx_hub::supervisor::request::snapshot(pool).await {
+        Ok(value) => value,
+        Err(error) => json!({ "identity": null, "goals": [], "error": error.to_json() }),
+    };
+    let health = ferryx_hub::meta::mhc_supervisor::installed()
+        .map(|engine| serde_json::to_value(engine.health()).unwrap_or(Value::Null))
+        .unwrap_or(Value::Null);
+    if let Some(fields) = unified.as_object_mut() {
+        fields.insert("health".into(), health);
+    }
+    unified
+}
