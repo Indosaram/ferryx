@@ -100,7 +100,8 @@ const row = (path: string): Worktree => ({ path, head: "abc", branch: null, bare
 const key = (path: string) => laneLifecycleKey({ workspaceId: "project", path });
 
 describe("applyLaneOrder", () => {
-  it.each([undefined, {}, { project: [] }])("reuses rows when the server has no lane order: %j", (order) => {
+  const emptyOrders: Array<Readonly<Record<string, readonly string[]>> | undefined> = [undefined, {}, { project: [] }];
+  it.each(emptyOrders)("reuses rows when the server has no lane order: %j", (order) => {
     const rows = [row("/b"), row("/a")];
     const ordered = applyLaneOrder(rows, "project", order);
     expect(ordered).toBe(rows);
@@ -302,7 +303,12 @@ describe("workspace projects auto-scope fetch", () => {
         if (path === "/api/v1/workspace/projects?scope=auto") return sidebarJson(status, { error: { code: "OVERLOADED" } });
         throw new Error(`Unexpected fallback request ${path} after status ${status}`);
       });
-      await expect(loadRemoteSidebar(fetchLike)).rejects.toThrow(`Sidebar inventory request failed (${status})`);
+      const result = await loadRemoteSidebar(fetchLike);
+      expect(result).toEqual({
+        kind: "error",
+        code: "HTTP_ERROR",
+        message: `Sidebar inventory request failed (${status})`,
+      });
       expect(fetchLike.mock.calls.map(([path]) => path)).toEqual([
         "/api/v1/workspace/sidebar",
         "/api/v1/workspace/projects?scope=auto",
