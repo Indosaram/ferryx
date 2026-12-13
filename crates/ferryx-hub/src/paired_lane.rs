@@ -76,12 +76,17 @@ pub struct CommandRun {
     /// `None` when the program ended by a signal.
     pub exit_code: Option<i32>,
     pub stdout: String,
+    pub stderr: String,
 }
 
 /// The paired-host side of a supervisor lane. See the module docs.
 #[async_trait]
 pub trait PairedLaneHost: Send + Sync {
     async fn reach(&self, host_id: &str) -> HostReach;
+
+    /// The paired host `name` names (its host id, machine id or display label), or `None` when
+    /// it names this machine. A name no usable paired host answers to is refused.
+    async fn resolve_host(&self, name: &str) -> Result<Option<String>, HostRefusal>;
 
     /// The host's own readings for a launch in `cwd` (a host path). A reading it cannot give is
     /// `None`, which holds the launch; a host that gives none at all refuses.
@@ -143,6 +148,13 @@ fn unwired() -> HostRefusal {
 impl PairedLaneHost for Unwired {
     async fn reach(&self, _host_id: &str) -> HostReach {
         HostReach::Unknown("this hub has no paired-host lane transport".to_owned())
+    }
+
+    async fn resolve_host(&self, name: &str) -> Result<Option<String>, HostRefusal> {
+        if name == crate::agent_control::LOCAL_HOST_ID {
+            return Ok(None);
+        }
+        Err(unwired())
     }
 
     async fn readings(&self, _host_id: &str, _cwd: &str) -> Result<HostReadings, HostRefusal> {
@@ -284,6 +296,7 @@ pub(crate) mod fake {
                 CommandRun {
                     exit_code: Some(exit_code),
                     stdout: stdout.to_owned(),
+                    stderr: String::new(),
                 },
             );
         }
@@ -307,6 +320,15 @@ pub(crate) mod fake {
                 Some(reason) => HostReach::Unreachable(reason.clone()),
                 None => HostReach::Reachable,
             }
+        }
+
+        /// `local` names this machine; any other name is the host id itself.
+        async fn resolve_host(&self, name: &str) -> Result<Option<String>, HostRefusal> {
+            if name == crate::agent_control::LOCAL_HOST_ID {
+                return Ok(None);
+            }
+            self.gate(name)?;
+            Ok(Some(name.to_owned()))
         }
 
         async fn readings(&self, host_id: &str, cwd: &str) -> Result<HostReadings, HostRefusal> {
@@ -377,6 +399,7 @@ pub(crate) mod fake {
                 .unwrap_or(CommandRun {
                     exit_code: Some(1),
                     stdout: String::new(),
+                    stderr: String::new(),
                 }))
         }
 

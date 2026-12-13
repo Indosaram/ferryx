@@ -33,7 +33,7 @@ use crate::paired_host::client::{ClientError, Operation, OperationRequest, Opera
 use crate::paired_host::inventory::{AuthStatus, GrantScope, HostView};
 use crate::remote::machine_protocol as m;
 
-/// Most stdout a check keeps from a program run on a paired host.
+/// Most stdout (and, separately, stderr) a check keeps from a program run on a paired host.
 const STDOUT_MAX_BYTES: usize = 1 << 20;
 
 /// A page of a file read from a paired host.
@@ -185,7 +185,7 @@ impl PairedLanes {
         timeout: Duration,
     ) -> Result<CommandRun, HostRefusal> {
         use crate::remote::exec_api::{
-            ExecClientControl, ExecServerControl, ExecStartRequest, EXEC_FRAME_STDOUT,
+            ExecClientControl, ExecServerControl, ExecStartRequest, EXEC_FRAME_STDERR, EXEC_FRAME_STDOUT,
         };
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -224,13 +224,19 @@ impl PairedLanes {
             .map_err(|error| refusal("EXEC_STREAM_CLOSED", error.to_string()))?;
         let finished = async {
             let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
             while let Some(message) = source.next().await {
                 match message {
                     Ok(WsMessage::Binary(bytes)) => {
                         if let Some((&channel, body)) = bytes.split_first() {
-                            if channel == EXEC_FRAME_STDOUT && stdout.len() < STDOUT_MAX_BYTES {
-                                let room = STDOUT_MAX_BYTES - stdout.len();
-                                stdout.extend_from_slice(&body[..body.len().min(room)]);
+                            let kept = match channel {
+                                EXEC_FRAME_STDOUT => Some(&mut stdout),
+                                EXEC_FRAME_STDERR => Some(&mut stderr),
+                                _ => None,
+                            };
+                            if let Some(kept) = kept.filter(|kept| kept.len() < STDOUT_MAX_BYTES) {
+                                let room = STDOUT_MAX_BYTES - kept.len();
+                                kept.extend_from_slice(&body[..body.len().min(room)]);
                             }
                         }
                     }
@@ -239,6 +245,7 @@ impl PairedLanes {
                             return Ok(CommandRun {
                                 exit_code,
                                 stdout: String::from_utf8_lossy(&stdout).into_owned(),
+                                stderr: String::from_utf8_lossy(&stderr).into_owned(),
                             });
                         }
                         Ok(ExecServerControl::Error { code, message }) => {
@@ -270,6 +277,48 @@ impl PairedLanes {
 
 #[async_trait]
 impl PairedLaneHost for PairedLanes {
+    async fn resolve_host(&self, name: &str) -> Result<Option<String>, HostRefusal> {
+        let name = name.trim();
+        if name == ferryx_hub::agent_control::LOCAL_HOST_ID {
+            return Ok(None);
+        }
+        // This machine is never in its own paired list: it answers to its machine id and the
+        // name it enrolled with (the identity's display name unless the owner chose another).
+        let this = crate::ipc::run_blocking(|| {
+            Ok(crate::remote::auth::canonical_identity_dir()
+                .ok()
+                .and_then(|dir| crate::remote::auth::load_or_generate_machine_identity(&dir).ok()))
+        })
+        .await
+        .ok()
+        .flatten();
+        if this.is_some_and(|this| this.machine_id == name || this.display_name.eq_ignore_ascii_case(name)) {
+            return Ok(None);
+        }
+        let hosts = self
+            .0
+            .client
+            .paired_host_list()
+            .await
+            .map_err(|error| refusal(&error.code, error.message))?;
+        let named: Vec<HostView> = hosts
+            .into_iter()
+            .filter(|host| {
+                host.host_id == name || host.machine_id == name || host.display_label.eq_ignore_ascii_case(name)
+            })
+            .collect();
+        match named.as_slice() {
+            [] => Err(refusal(PAIRED_HOST_UNREACHABLE, format!("no paired host is named {name}"))),
+            [host] => match unusable(host) {
+                Some(why) => Err(refusal(PAIRED_HOST_UNREACHABLE, format!("{name}: {why}"))),
+                None => Ok(Some(host.host_id.clone())),
+            },
+            _ => Err(refusal(
+                "AMBIGUOUS_HOST",
+                format!("{} paired hosts are named {name}; name one by its machine id", named.len()),
+            )),
+        }
+    }
     async fn reach(&self, host_id: &str) -> HostReach {
         match self.host(host_id).await {
             Ok(_) => HostReach::Reachable,

@@ -6,6 +6,11 @@
 //! Skill files are read from
 //! the Hermes skills root and prepended to that turn. `[SILENT]` and `wakeAgent: false`
 //! suppress delivery.
+//!
+//! `run_on` names the machine a job's script and monitor script run on: a paired host's machine
+//! id, display label or host id. Without it (or naming this machine) they run here, on the
+//! supervisor holder. Scheduling, the run row, the agent turn and delivery always stay on this
+//! hub; only the programs run on the named host, from `run_cwd` there (its home without one).
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
@@ -435,15 +440,7 @@ pub async fn run_payload(
     let model_id = job_model(payload);
     let script = script_from_payload(payload);
     let script_output = if let Some(script) = script.as_deref() {
-        Some(
-            run_script(
-                script,
-                timeout_secs(payload),
-                cwd.as_deref(),
-                model_id.as_deref(),
-            )
-            .await?,
-        )
+        Some(job_script(payload, script, cwd.as_deref(), model_id.as_deref()).await?)
     } else {
         None
     };
@@ -662,7 +659,7 @@ async fn monitor_hash(
     let Some(script) = script else {
         return Ok(Monitor::Absent);
     };
-    let output = run_script(script, timeout_secs(payload), cwd, model).await?;
+    let output = job_script(payload, script, cwd, model).await?;
     let hash = format!("{:x}", Sha256::digest(output.as_bytes()));
     let previous: Option<String> =
         sqlx::query_scalar("SELECT last_hash FROM cron_monitor_states WHERE job_id = ?")
@@ -712,6 +709,74 @@ async fn script_working_directory(pool: &sqlx::SqlitePool) -> Option<std::path::
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
         .map(std::path::PathBuf::from)
+}
+
+/// The machine `run_on` names for a job's scripts, when the job names one.
+fn run_on(payload: &Value) -> Option<&str> {
+    payload
+        .get("run_on")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+}
+
+/// Runs a job's script or monitor script where its `run_on` names: here, or on that paired host.
+/// A host that cannot be asked fails the run with its own reason; the script never falls back
+/// to this machine, which may lack what the job needs.
+async fn job_script(
+    payload: &Value,
+    script: &str,
+    cwd: Option<&Path>,
+    model: Option<&str>,
+) -> Result<String> {
+    let timeout = timeout_secs(payload);
+    let Some(name) = run_on(payload) else {
+        return run_script(script, timeout, cwd, model).await;
+    };
+    let transport = crate::paired_lane::current();
+    let host = transport
+        .resolve_host(name)
+        .await
+        .map_err(|refusal| HubError::message(format!("cron run_on {name}: {refusal}")))?;
+    let Some(host) = host else {
+        return run_script(script, timeout, cwd, model).await;
+    };
+    let run_cwd = payload.get("run_cwd").and_then(Value::as_str).unwrap_or("");
+    let aside_login = crate::hub_env::var_os(CRON_ASIDE_LOGIN_ENV)
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "1".to_owned());
+    // The exec stream runs a program without a shell, so `env` carries what `run_script` sets.
+    let mut argv = vec!["env".to_owned(), format!("{CRON_ASIDE_LOGIN_ENV}={aside_login}")];
+    if let Some(model) = model {
+        argv.push(format!("{CRON_MODEL_ENV}={model}"));
+    }
+    if let Some(run) = exported_run() {
+        argv.push(format!("{CRON_RUN_ENV}={run}"));
+    }
+    argv.extend(["sh".to_owned(), "-c".to_owned(), script.to_owned()]);
+    let run = transport
+        .run_command(&host, run_cwd, &argv, std::time::Duration::from_secs(timeout))
+        .await
+        .map_err(|refusal| {
+            if refusal.code == "TIMED_OUT" {
+                HubError::message(format!("cron script timed out on {name}"))
+            } else {
+                HubError::message(format!("cron script could not run on {name}: {refusal}"))
+            }
+        })?;
+    if run.exit_code != Some(0) {
+        return Err(HubError::message(format!(
+            "cron script failed on {name} with {:?}: {}",
+            run.exit_code,
+            run.stderr.trim()
+        )));
+    }
+    if let Some(line) = missing_command_line(&run.stdout).or_else(|| missing_command_line(&run.stderr)) {
+        return Err(HubError::message(format!(
+            "cron script reported a missing command on {name}: {line}"
+        )));
+    }
+    Ok(run.stdout)
 }
 
 async fn run_script(
@@ -1440,6 +1505,68 @@ mod tests {
             .unwrap();
         assert!(!second.deliver);
         assert!(second.output.is_empty());
+    }
+
+    /// The argv a `run_on` job's script is sent to its paired host as, joined like the fake keys it.
+    fn remote_argv(payload: &Value, script: &str) -> String {
+        let mut argv = vec!["env".to_owned(), format!("{CRON_ASIDE_LOGIN_ENV}=1")];
+        if let Some(model) = job_model(payload) {
+            argv.push(format!("{CRON_MODEL_ENV}={model}"));
+        }
+        argv.extend(["sh".to_owned(), "-c".to_owned(), script.to_owned()]);
+        argv.join(" ")
+    }
+
+    #[tokio::test]
+    async fn a_run_on_job_runs_its_script_on_the_named_host_and_reports_its_failure() {
+        use crate::paired_lane::{fake::FakeHost, scoped, CommandRun};
+        let pool = crate::storage::memory().await.unwrap();
+        let host = std::sync::Arc::new(FakeHost::default());
+        let payload = serde_json::json!({
+            "no_agent": true, "script": "printf remote", "run_on": "maho-mac", "run_cwd": "/srv/jobs"
+        });
+        host.answer(&remote_argv(&payload, "printf remote"), 0, "from maho-mac");
+        let ran = scoped(host.clone(), run_payload(&pool, "remote", &payload, &StaticModel(String::new()), None))
+            .await
+            .unwrap();
+        assert_eq!(ran.output, "from maho-mac");
+        let calls = host.calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(calls[0].starts_with("run maho-mac /srv/jobs env "), "{calls:?}");
+        assert!(calls[0].ends_with(&format!("sh -c printf remote {DEFAULT_SCRIPT_TIMEOUT_SECS}s")), "{calls:?}");
+
+        // A script that fails there fails the run with the host's stderr.
+        let failing = serde_json::json!({"no_agent": true, "script": "exit 3", "run_on": "maho-mac"});
+        host.commands.lock().unwrap().insert(
+            remote_argv(&failing, "exit 3"),
+            CommandRun { exit_code: Some(3), stdout: String::new(), stderr: "no token\n".to_owned() },
+        );
+        let error = scoped(host.clone(), run_payload(&pool, "failing", &failing, &StaticModel(String::new()), None))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("cron script failed on maho-mac with Some(3): no token"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_run_on_host_fails_the_run_and_local_runs_here() {
+        use crate::paired_lane::{fake::FakeHost, scoped};
+        let pool = crate::storage::memory().await.unwrap();
+        let host = std::sync::Arc::new(FakeHost::default());
+        host.set_offline("maho-mac", Some("it is offline"));
+        // The script would succeed here; an unreachable host must not fall back to this machine.
+        let offline = serde_json::json!({"no_agent": true, "script": "printf here", "run_on": "maho-mac"});
+        let error = scoped(host.clone(), run_payload(&pool, "offline", &offline, &StaticModel(String::new()), None))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("cron run_on maho-mac") && error.contains("it is offline"), "{error}");
+        let local = serde_json::json!({"no_agent": true, "script": "printf here", "run_on": "local"});
+        let ran = scoped(host.clone(), run_payload(&pool, "local", &local, &StaticModel(String::new()), None))
+            .await
+            .unwrap();
+        assert_eq!(ran.output, "here");
+        assert!(host.calls().is_empty(), "{:?}", host.calls());
     }
 
     #[tokio::test]
