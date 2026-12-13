@@ -574,24 +574,31 @@ async fn an_excluded_account_machine_peer_socket_gets_no_owner_panel_frames() {
     let _channel = PANEL_CHANNEL.lock().await;
     let (fixture, _) = fixture(DeviceAccessScope::Machine).await;
     let state = fixture.owner.remote_state().clone();
-    let witness_token = account_peer_token(&state, "mach-witness");
     let excluded_token = account_peer_token(&state, "mach-excluded");
     let excluded_id = state.auth_manager.validate_token(&excluded_token).unwrap().id;
-    state.agent_control_policy.exclude([excluded_id]);
-    let mut witness = fixture.events_socket(&witness_token).await;
+    state.agent_control_policy.exclude([excluded_id.clone()]);
     let mut excluded = fixture.events_socket(&excluded_token).await;
-    wait_for_boundary(&mut witness).await;
     wait_for_boundary(&mut excluded).await;
+    let mut handled = super::panel_frame_probe::watch(&excluded_id);
 
     let decision = escalation();
     crate::hub_runtime::publish_panel_decision(&decision.session_ref, Some(&decision));
-    // The witness proves the frame was on the channel before the transition below.
-    next_frame_of(&mut witness, "panel.decision").await;
+    // The socket has decided the decision frame (and written it, had it been an owner) before
+    // the transition below is published, so any leaked frame precedes the slim panel.session.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(frame) = handled.recv().await {
+            if frame["type"] == "panel.decision" {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the excluded socket handles the decision frame");
     state.agent_events.publish(draft("ghost-session", "p1"));
     let seen = kinds_until(&mut excluded, "panel.session", "Run the migration?").await;
     assert!(!seen.iter().any(|kind| kind == "panel.decision" || kind == "panel.resync"), "{seen:?}");
 
-    drop((witness, excluded));
+    drop(excluded);
     fixture.stop().await;
 }
 

@@ -28,6 +28,31 @@ mod machine_event_snapshot_race_tests;
 #[path = "machine_event_prompt_push_tests.rs"]
 mod machine_event_prompt_push_tests;
 
+/// Test-only: every panel-channel frame a socket finished handling (sent or withheld), per
+/// device, so a test knows a frame was decided before it publishes the next event.
+#[cfg(test)]
+pub(crate) mod panel_frame_probe {
+    use serde_json::Value;
+    use std::collections::HashMap;
+    use tokio::sync::mpsc;
+
+    static HANDLED: parking_lot::Mutex<Option<HashMap<String, mpsc::UnboundedSender<Value>>>> =
+        parking_lot::const_mutex(None);
+
+    /// Starts recording the panel frames `device` handles from now on.
+    pub(crate) fn watch(device: &str) -> mpsc::UnboundedReceiver<Value> {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        HANDLED.lock().get_or_insert_with(HashMap::new).insert(device.to_owned(), sender);
+        receiver
+    }
+
+    pub(super) fn handled(device: &str, frame: &Value) {
+        if let Some(sender) = HANDLED.lock().as_ref().and_then(|map| map.get(device)) {
+            let _ = sender.send(frame.clone());
+        }
+    }
+}
+
 /// The event type of one session's state transition for the Supervisor panel.
 pub(crate) const PANEL_SESSION_EVENT: &str = "panel.session";
 
@@ -328,6 +353,8 @@ pub(crate) async fn serve(
     // `set_enabled(false)` and `restrict_to`) stop prompt bodies at once.
     let mut panel_rx = crate::hub_runtime::subscribe_panel_events();
     let mut panel_open = true;
+    #[cfg(test)]
+    let probe_device = device.id.clone();
     let is_owner: Arc<dyn Fn() -> bool + Send + Sync> = {
         let policy = Arc::clone(&state.agent_control_policy);
         Arc::new(move || {
@@ -581,8 +608,13 @@ pub(crate) async fn serve(
                 },
                 frame = panel_rx.recv(), if panel_open => match frame {
                     Ok(frame) => {
-                        let Some(text) = owner_panel_frame(is_owner(), &frame) else { continue };
-                        if !push_text(&mut socket, text).await { return; }
+                        let sent = match owner_panel_frame(is_owner(), &frame) {
+                            Some(text) => push_text(&mut socket, text).await,
+                            None => true,
+                        };
+                        #[cfg(test)]
+                        panel_frame_probe::handled(&probe_device, &frame);
+                        if !sent { return; }
                     },
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         if is_owner() && !push_text(&mut socket, panel_resync_frame("lagged", Some(skipped), None)).await { return; }

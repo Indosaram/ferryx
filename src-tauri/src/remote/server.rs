@@ -7329,25 +7329,12 @@ async fn browser_command(
     };
     // Agent access is decided as agent control decides it: a same-account machine peer is
     // refused only by an explicit exclusion, any other device needs the switch.
-    let agent_permits = paired_agent_permits(&state.agent_control_policy, &device);
+    let agent_permits =
+        agent_control_service::machine_peer_permitted(&state.agent_control_policy, &device);
     admit_paired_browser_command(&device, agent_permits, &mut ctx)?;
     match state.browser_backend().execute_command(ctx).await {
         Ok(result) => Ok(Json(result).into_response()),
         Err(e) => Err(browser_http_error(e)),
-    }
-}
-
-/// Whether Agent access lets `device` make driver lease calls, decided exactly as agent
-/// control's `http_machine_peer` decides it: a same-account machine peer is refused only by an
-/// explicit exclusion, any other device needs the switch (and its allowlist).
-fn paired_agent_permits(
-    policy: &crate::agent_control::policy::AgentControlPolicy,
-    device: &DeviceInfo,
-) -> bool {
-    if device.account_machine_id.is_some() {
-        !policy.excludes(&device.id)
-    } else {
-        policy.permits(&device.id)
     }
 }
 
@@ -7426,10 +7413,11 @@ mod paired_browser_command_tests {
         let mut peer = device(DevicePermission::Control);
         peer.account_machine_id = Some("machine-1".into());
         // The switch is off: a plain grant is refused, a same-account peer is not.
-        assert!(!paired_agent_permits(&policy, &device(DevicePermission::Control)));
-        assert!(paired_agent_permits(&policy, &peer));
+        let permits = agent_control_service::machine_peer_permitted;
+        assert!(!permits(&policy, &device(DevicePermission::Control)));
+        assert!(permits(&policy, &peer));
         policy.exclude(["dev-real"]);
-        assert!(!paired_agent_permits(&policy, &peer));
+        assert!(!permits(&policy, &peer));
     }
 
     #[test]
