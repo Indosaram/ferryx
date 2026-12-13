@@ -1,5 +1,8 @@
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -53,6 +56,8 @@ impl Fleet {
 }
 
 const FLEET_CACHE_HEARTBEAT: Duration = Duration::from_secs(300);
+const SQLITE_IN_CHUNK_SIZE: usize = 500;
+const LIST_HOSTS_CONCURRENCY: usize = 8;
 
 /// Compares two session payloads while ignoring volatile per-poll timestamps (`observedAt`),
 /// so an unchanged host inventory does not rewrite multi-page JSON blobs on every poll.
@@ -98,21 +103,23 @@ pub async fn list_persisted(
     let mut cache = HashMap::new();
     let mut stored: HashMap<String, (Vec<Value>, Option<chrono::DateTime<chrono::Utc>>)> =
         HashMap::new();
-    for host in hosts {
-        let row: Option<(String, String)> = sqlx::query_as(
-            "SELECT sessions, updated_at FROM fleet_inventory_cache WHERE host_id = ?",
-        )
-        .bind(host)
-        .fetch_optional(pool)
-        .await
-        .unwrap_or(None);
-        if let Some((text, updated_at)) = row {
+    for chunk in hosts.chunks(SQLITE_IN_CHUNK_SIZE) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT host_id, sessions, updated_at FROM fleet_inventory_cache WHERE host_id IN ({placeholders})"
+        );
+        let mut query = sqlx::query_as::<_, (String, String, String)>(&sql);
+        for host in chunk {
+            query = query.bind(host);
+        }
+        let rows = query.fetch_all(pool).await.unwrap_or_default();
+        for (host_id, text, updated_at) in rows {
             if let Ok(sessions) = serde_json::from_str::<Vec<Value>>(&text) {
                 let ts = chrono::DateTime::parse_from_rfc3339(&updated_at)
                     .ok()
                     .map(|dt| dt.with_timezone(&chrono::Utc));
-                cache.insert(host.clone(), sessions.clone());
-                stored.insert(host.clone(), (sessions, ts));
+                cache.insert(host_id.clone(), sessions.clone());
+                stored.insert(host_id, (sessions, ts));
             }
         }
     }
@@ -159,55 +166,111 @@ pub async fn list_persisted(
     entries
 }
 
-/// Lists every host. A failure is an entry. A timeout returns `cache` for that host and marks it stale.
+/// Polls up to `concurrency` non-`'static` futures concurrently while preserving input order.
+async fn run_bounded<T, Fut>(futs: Vec<Fut>, concurrency: usize) -> Vec<T>
+where
+    Fut: Future<Output = T>,
+{
+    let total = futs.len();
+    if total == 0 {
+        return Vec::new();
+    }
+    let limit = concurrency.max(1).min(total);
+    let mut pending = futs.into_iter().enumerate();
+    let mut active: Vec<(usize, Pin<Box<Fut>>)> = Vec::with_capacity(limit);
+    let mut results: Vec<Option<T>> = (0..total).map(|_| None).collect();
+
+    std::future::poll_fn(move |cx| loop {
+        while active.len() < limit {
+            let Some((idx, fut)) = pending.next() else {
+                break;
+            };
+            active.push((idx, Box::pin(fut)));
+        }
+        if active.is_empty() {
+            let ordered: Vec<T> = results
+                .iter_mut()
+                .map(|slot| slot.take().expect("every future produced a result"))
+                .collect();
+            return Poll::Ready(ordered);
+        }
+        let mut made_progress = false;
+        let mut idx = 0;
+        while idx < active.len() {
+            match active[idx].1.as_mut().poll(cx) {
+                Poll::Ready(value) => {
+                    let (slot, _) = active.swap_remove(idx);
+                    results[slot] = Some(value);
+                    made_progress = true;
+                }
+                Poll::Pending => {
+                    idx += 1;
+                }
+            }
+        }
+        if !made_progress {
+            return Poll::Pending;
+        }
+    })
+    .await
+}
+
+/// Lists every host concurrently (bounded to [`LIST_HOSTS_CONCURRENCY`] in-flight calls).
+/// A failure is an entry. A timeout returns `cache` for that host and marks it stale.
+/// Output order always matches `hosts`.
 pub async fn list_hosts(
     control: &(impl AgentControl + ?Sized),
     hosts: &[String],
     timeout: Duration,
     cache: &mut HashMap<String, Vec<Value>>,
 ) -> Vec<InventoryEntry> {
+    if hosts.is_empty() {
+        return Vec::new();
+    }
+    let futs: Vec<_> = hosts
+        .iter()
+        .map(|host| {
+            let host_str = host.as_str();
+            async move {
+                let host_arg = (host_str != "local").then_some(host_str);
+                tokio::time::timeout(timeout, control.execute(host_arg, AgentOp::List)).await
+            }
+        })
+        .collect();
+    let outcomes = run_bounded(futs, LIST_HOSTS_CONCURRENCY).await;
     let mut entries = Vec::with_capacity(hosts.len());
-    for host in hosts {
-        entries.push(one_host(control, host, timeout, cache).await);
+    for (host, outcome) in hosts.iter().zip(outcomes) {
+        let entry = match outcome {
+            Ok(Ok(value)) => {
+                let sessions = value
+                    .get("sessions")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                cache.insert(host.clone(), sessions.clone());
+                InventoryEntry {
+                    host_id: host.clone(),
+                    sessions,
+                    error: None,
+                    stale: false,
+                }
+            }
+            Ok(Err(error)) => InventoryEntry {
+                host_id: host.clone(),
+                sessions: Vec::new(),
+                error: Some(error.to_string()),
+                stale: false,
+            },
+            Err(_) => InventoryEntry {
+                host_id: host.clone(),
+                sessions: cache.get(host).cloned().unwrap_or_default(),
+                error: Some(HubError::message(format!("host {host} timed out")).to_string()),
+                stale: true,
+            },
+        };
+        entries.push(entry);
     }
     entries
-}
-
-async fn one_host(
-    control: &(impl AgentControl + ?Sized),
-    host: &str,
-    timeout: Duration,
-    cache: &mut HashMap<String, Vec<Value>>,
-) -> InventoryEntry {
-    let host_arg = (host != "local").then_some(host);
-    match tokio::time::timeout(timeout, control.execute(host_arg, AgentOp::List)).await {
-        Ok(Ok(value)) => {
-            let sessions = value
-                .get("sessions")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            cache.insert(host.to_owned(), sessions.clone());
-            InventoryEntry {
-                host_id: host.to_owned(),
-                sessions,
-                error: None,
-                stale: false,
-            }
-        }
-        Ok(Err(error)) => InventoryEntry {
-            host_id: host.to_owned(),
-            sessions: Vec::new(),
-            error: Some(error.to_string()),
-            stale: false,
-        },
-        Err(_) => InventoryEntry {
-            host_id: host.to_owned(),
-            sessions: cache.get(host).cloned().unwrap_or_default(),
-            error: Some(HubError::message(format!("host {host} timed out")).to_string()),
-            stale: true,
-        },
-    }
 }
 
 /// Merges per-machine agent-control lists into the sessions clients render.
@@ -1161,5 +1224,110 @@ mod tests {
             expected.push(overlay_attention_from_sources(session, &ref_sources, 0).await);
         }
         assert_eq!(batched, expected);
+    }
+
+    #[tokio::test]
+    async fn list_hosts_queries_hosts_concurrently_and_preserves_input_order() {
+        struct BarrierControl {
+            barrier: Arc<tokio::sync::Barrier>,
+            alpha_done: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait]
+        impl AgentControl for BarrierControl {
+            async fn execute(&self, host_id: Option<&str>, _op: AgentOp) -> Result<Value> {
+                let host = host_id.unwrap_or("local");
+                // Both hosts must enter execute() concurrently to pass the barrier;
+                // serial execution deadlocks here until the per-host timeout fires.
+                self.barrier.wait().await;
+                if host == "zeta" {
+                    // Force "alpha" to finish before "zeta" to prove order preservation.
+                    self.alpha_done.notified().await;
+                } else if host == "alpha" {
+                    self.alpha_done.notify_one();
+                }
+                Ok(json!({ "sessions": [{ "sessionId": format!("sess-{host}") }] }))
+            }
+        }
+
+        let control = BarrierControl {
+            barrier: Arc::new(tokio::sync::Barrier::new(2)),
+            alpha_done: Arc::new(tokio::sync::Notify::new()),
+        };
+        let hosts = vec!["zeta".to_string(), "alpha".to_string()];
+        let mut cache = HashMap::new();
+        let entries = list_hosts(&control, &hosts, Duration::from_secs(2), &mut cache).await;
+
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].host_id, "zeta");
+        assert!(entries[0].error.is_none());
+        assert!(!entries[0].stale);
+        assert_eq!(entries[0].sessions[0]["sessionId"], "sess-zeta");
+
+        assert_eq!(entries[1].host_id, "alpha");
+        assert!(entries[1].error.is_none());
+        assert!(!entries[1].stale);
+        assert_eq!(entries[1].sessions[0]["sessionId"], "sess-alpha");
+
+        assert_eq!(cache["zeta"][0]["sessionId"], "sess-zeta");
+        assert_eq!(cache["alpha"][0]["sessionId"], "sess-alpha");
+    }
+
+    #[tokio::test]
+    async fn list_persisted_batches_cache_lookup_and_preserves_host_order() {
+        use std::sync::atomic::AtomicBool;
+
+        struct PerHostControl {
+            hang: AtomicBool,
+        }
+
+        #[async_trait]
+        impl AgentControl for PerHostControl {
+            async fn execute(&self, host_id: Option<&str>, _op: AgentOp) -> Result<Value> {
+                if self.hang.load(Ordering::SeqCst) {
+                    std::future::pending::<()>().await;
+                }
+                let host = host_id.unwrap_or("local");
+                Ok(json!({ "sessions": [{ "sessionId": format!("sess-{host}") }] }))
+            }
+        }
+
+        let pool = crate::storage::memory().await.unwrap();
+        let control = PerHostControl {
+            hang: AtomicBool::new(false),
+        };
+        assert!(list_persisted(&control, &pool, &[], Duration::from_millis(30))
+            .await
+            .is_empty());
+
+        let hosts = vec!["h3".to_string(), "h1".to_string(), "h2".to_string()];
+        let live = list_persisted(&control, &pool, &hosts, Duration::from_secs(2)).await;
+        assert_eq!(
+            live.iter().map(|e| e.host_id.as_str()).collect::<Vec<_>>(),
+            vec!["h3", "h1", "h2"]
+        );
+        assert_eq!(
+            live.iter()
+                .map(|e| e.sessions[0]["sessionId"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["sess-h3", "sess-h1", "sess-h2"]
+        );
+
+        // New caller with hanging hosts must hydrate every host from the batched SQLite query
+        // and preserve the exact requested host order.
+        control.hang.store(true, Ordering::SeqCst);
+        let stale = list_persisted(&control, &pool, &hosts, Duration::from_millis(30)).await;
+        assert_eq!(
+            stale.iter().map(|e| e.host_id.as_str()).collect::<Vec<_>>(),
+            vec!["h3", "h1", "h2"]
+        );
+        assert!(stale.iter().all(|e| e.stale && e.error.is_some()));
+        assert_eq!(
+            stale
+                .iter()
+                .map(|e| e.sessions[0]["sessionId"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["sess-h3", "sess-h1", "sess-h2"]
+        );
     }
 }

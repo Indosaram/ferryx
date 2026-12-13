@@ -644,13 +644,45 @@ impl WorkspaceSnapshotCache {
         // Deterministic order: `WorkspaceRegistry::list` iterates a `HashMap`, whose
         // order is unspecified and can vary between calls.
         entries.sort_by(|(a, _), (b, _)| a.cmp(b));
-        let workspaces = entries
+        if entries.len() <= 1 {
+            let workspaces = entries
+                .into_iter()
+                .map(|(workspace_id, mgr)| WorkspaceSnapshot {
+                    workspace_id,
+                    root: canonicalize_or_raw(mgr.repo_root()),
+                    worktrees: mgr.list_worktrees().unwrap_or_default(),
+                })
+                .collect();
+            return Self { workspaces };
+        }
+
+        const MAX_WORKTREE_SCAN_WORKERS: usize = 6;
+        let worker_count = entries.len().min(MAX_WORKTREE_SCAN_WORKERS);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let slots: Vec<std::sync::Mutex<Option<WorkspaceSnapshot>>> =
+            (0..entries.len()).map(|_| std::sync::Mutex::new(None)).collect();
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| loop {
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= entries.len() {
+                        break;
+                    }
+                    let (ref workspace_id, ref mgr) = entries[idx];
+                    let snapshot = WorkspaceSnapshot {
+                        workspace_id: workspace_id.clone(),
+                        root: canonicalize_or_raw(mgr.repo_root()),
+                        worktrees: mgr.list_worktrees().unwrap_or_default(),
+                    };
+                    *slots[idx]
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(snapshot);
+                });
+            }
+        });
+        let workspaces = slots
             .into_iter()
-            .map(|(workspace_id, mgr)| WorkspaceSnapshot {
-                workspace_id,
-                root: canonicalize_or_raw(mgr.repo_root()),
-                worktrees: mgr.list_worktrees().unwrap_or_default(),
-            })
+            .filter_map(|slot| slot.into_inner().unwrap_or_else(|p| p.into_inner()))
             .collect();
         Self { workspaces }
     }

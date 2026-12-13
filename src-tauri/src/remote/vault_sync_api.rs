@@ -26,7 +26,7 @@ use axum::Json;
 
 use super::machine_protocol::{decode_json, DecodeError, ErrorEnvelope, MachineError};
 use super::state::RemoteGatewayState;
-use super::workspace_api::{authorize, failure, response};
+use super::workspace_api::{authorize_async, failure, response};
 use crate::vault::device_sync::{
     normalize_sas, DeviceSyncError, VaultDeviceJoinV1, VaultSyncV1, MAX_SYNC_BATCH_BYTES,
 };
@@ -64,7 +64,7 @@ pub async fn join(
     body: Bytes,
 ) -> Response {
     let id = uuid::Uuid::new_v4().to_string();
-    if let Err(code) = authorize(&state, &headers) {
+    if let Err(code) = authorize_async(&state, &headers).await {
         return failure(&code, &id);
     }
     let request: VaultDeviceJoinV1 = match decode_json(&body, VAULT_JOIN_JSON_MAX_BYTES) {
@@ -85,7 +85,7 @@ pub async fn join_approve(
     body: Bytes,
 ) -> Response {
     let id = uuid::Uuid::new_v4().to_string();
-    if let Err(code) = authorize(&state, &headers) {
+    if let Err(code) = authorize_async(&state, &headers).await {
         return failure(&code, &id);
     }
     let request: VaultJoinApproveRequest = match decode_json(&body, VAULT_JOIN_JSON_MAX_BYTES) {
@@ -133,7 +133,7 @@ pub async fn join_reject(
     headers: HeaderMap,
 ) -> Response {
     let id = uuid::Uuid::new_v4().to_string();
-    if let Err(code) = authorize(&state, &headers) {
+    if let Err(code) = authorize_async(&state, &headers).await {
         return failure(&code, &id);
     }
     match owner_call(&state, "device.reject", serde_json::json!({})).await {
@@ -149,7 +149,7 @@ pub async fn sync_apply(
     body: Bytes,
 ) -> Response {
     let id = uuid::Uuid::new_v4().to_string();
-    if let Err(code) = authorize(&state, &headers) {
+    if let Err(code) = authorize_async(&state, &headers).await {
         return failure(&code, &id);
     }
     // Refuse on the raw body first: parsing something that cannot be a legal batch is wasted work
@@ -184,7 +184,7 @@ pub async fn sync_snapshot(
     headers: HeaderMap,
 ) -> Response {
     let id = uuid::Uuid::new_v4().to_string();
-    if let Err(code) = authorize(&state, &headers) {
+    if let Err(code) = authorize_async(&state, &headers).await {
         return failure(&code, &id);
     }
     match owner_call(&state, "device.sync_snapshot", serde_json::json!({})).await {
@@ -200,7 +200,7 @@ pub async fn device_remove(
     body: Bytes,
 ) -> Response {
     let id = uuid::Uuid::new_v4().to_string();
-    if let Err(code) = authorize(&state, &headers) {
+    if let Err(code) = authorize_async(&state, &headers).await {
         return failure(&code, &id);
     }
     let request: VaultDeviceRemoveRequest = match decode_json(&body, VAULT_JOIN_JSON_MAX_BYTES) {

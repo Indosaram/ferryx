@@ -675,7 +675,20 @@ mod child_tests {
     }
 }
 
-fn parse_rev_parse_paths(output: &str) -> Option<(String, PathBuf, String)> {
+fn resolve_git_path(root: &std::path::Path, raw: &str) -> PathBuf {
+    let path = PathBuf::from(raw);
+    let resolved = if path.is_absolute() {
+        path
+    } else {
+        root.join(path)
+    };
+    std::fs::canonicalize(&resolved).unwrap_or(resolved)
+}
+
+fn resolve_rev_parse_paths(
+    root: &std::path::Path,
+    output: &str,
+) -> Option<(PathBuf, PathBuf, String)> {
     let mut lines = output.lines();
     let top = lines.next()?;
     let git_dir = lines.next()?;
@@ -687,7 +700,12 @@ fn parse_rev_parse_paths(output: &str) -> Option<(String, PathBuf, String)> {
     {
         return None;
     }
-    Some((top.to_owned(), PathBuf::from(git_dir), common_dir.to_owned()))
+    let top = resolve_git_path(root, top);
+    let git_dir = resolve_git_path(root, git_dir);
+    let common_dir = resolve_git_path(root, common_dir)
+        .to_string_lossy()
+        .into_owned();
+    Some((top, git_dir, common_dir))
 }
 
 fn is_git_oid(value: &str) -> bool {
@@ -893,7 +911,6 @@ fn project(
                 root,
                 &[
                     "rev-parse",
-                    "--path-format=absolute",
                     "--show-toplevel",
                     "--git-dir",
                     "--git-common-dir",
@@ -906,7 +923,7 @@ fn project(
                 }
                 return Ok(());
             };
-            let (top, git_dir, common_dir) = match parse_rev_parse_paths(&rev_out) {
+            let (top, git_dir, common_dir) = match resolve_rev_parse_paths(root, &rev_out) {
                 Some(values) => values,
                 None => {
                     let Some(top) = git(root, &["rev-parse", "--show-toplevel"], context)? else {
@@ -915,12 +932,15 @@ fn project(
                         }
                         return Ok(());
                     };
-                    let common = git(
-                        root,
-                        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-                        context,
-                    )?;
-                    (top, PathBuf::new(), common.unwrap_or_default())
+                    let common = git(root, &["rev-parse", "--git-common-dir"], context)?
+                        .filter(|raw| !raw.is_empty())
+                        .map(|raw| {
+                            resolve_git_path(root, &raw)
+                                .to_string_lossy()
+                                .into_owned()
+                        })
+                        .unwrap_or_default();
+                    (resolve_git_path(root, &top), PathBuf::new(), common)
                 }
             };
             if std::fs::canonicalize(&top).ok().as_deref() != Some(root) {
@@ -1587,6 +1607,66 @@ mod project_probe_tests {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    #[test]
+    fn resolve_rev_parse_paths_resolves_relative_and_absolute_outputs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let git_dir = repo.join(".git");
+        let wt_git_dir = git_dir.join("worktrees").join("wt-feature");
+        let nested = repo.join("nested");
+        let wt = tmp.path().join("wt-feature");
+        std::fs::create_dir_all(&wt_git_dir).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+
+        let repo_canon = std::fs::canonicalize(&repo).unwrap();
+        let git_dir_canon = std::fs::canonicalize(&git_dir).unwrap();
+        let wt_git_dir_canon = std::fs::canonicalize(&wt_git_dir).unwrap();
+        let nested_canon = std::fs::canonicalize(&nested).unwrap();
+        let wt_canon = std::fs::canonicalize(&wt).unwrap();
+        let expected_common = git_dir_canon.to_string_lossy().into_owned();
+
+        // Main repo: git < 2.31 emits relative `.git` for --git-dir and --git-common-dir.
+        let main_out = format!("{}\n.git\n.git", repo_canon.display());
+        assert_eq!(
+            resolve_rev_parse_paths(&repo_canon, &main_out),
+            Some((
+                repo_canon.clone(),
+                git_dir_canon.clone(),
+                expected_common.clone(),
+            ))
+        );
+
+        // Subdirectory: relative `../.git` resolves back to the repo's canonical `.git`.
+        let nested_out = format!("{}\n../.git\n../.git", repo_canon.display());
+        let (top, resolved_gd, resolved_cd) =
+            resolve_rev_parse_paths(&nested_canon, &nested_out).unwrap();
+        assert_eq!(top, repo_canon);
+        assert_ne!(top, nested_canon);
+        assert_eq!(resolved_gd, git_dir_canon);
+        assert_eq!(resolved_cd, expected_common);
+
+        // Linked worktree: relative and absolute paths resolve identically.
+        let wt_rel = format!(
+            "{}\n../repo/.git/worktrees/wt-feature\n../repo/.git",
+            wt_canon.display()
+        );
+        let wt_abs = format!(
+            "{}\n{}\n{}",
+            wt_canon.display(),
+            wt_git_dir_canon.display(),
+            git_dir_canon.display()
+        );
+        let expected_wt = Some((wt_canon.clone(), wt_git_dir_canon, expected_common));
+        assert_eq!(resolve_rev_parse_paths(&wt_canon, &wt_rel), expected_wt);
+        assert_eq!(resolve_rev_parse_paths(&wt_canon, &wt_abs), expected_wt);
+
+        // Malformed or incomplete outputs return None so the fallback path handles them.
+        assert_eq!(resolve_rev_parse_paths(&repo_canon, "only-one-line"), None);
+        assert_eq!(resolve_rev_parse_paths(&repo_canon, "a\nb\nc\nd"), None);
+        assert_eq!(resolve_rev_parse_paths(&repo_canon, "a\n\nc"), None);
     }
 
     #[test]
