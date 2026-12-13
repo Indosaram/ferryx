@@ -79,6 +79,63 @@ fn record_rate_limit(origin: &str, retry_after: Option<&str>, now: std::time::In
         .insert(origin.to_owned(), now + pause);
 }
 
+/// First pause after the relay reports a machine offline, and the ceiling the doubling stops at.
+const MACHINE_OFFLINE_INITIAL_PAUSE: Duration = Duration::from_secs(5);
+const MACHINE_OFFLINE_MAX_PAUSE: Duration = Duration::from_secs(60);
+
+/// Per (relay origin, machine): allocations are refused locally until this instant, together
+/// with the pause that produced it. An offline machine (asleep, powered off, no control
+/// channel) keeps answering 409 however often it is asked, so each consecutive refusal doubles
+/// the pause and the machine is not dialled again until it expires.
+static MACHINE_OFFLINE_UNTIL: LazyLock<
+    Mutex<HashMap<(String, String), (std::time::Instant, Duration)>>,
+> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Next pause for a machine and whether this refusal starts a new streak.
+fn offline_gate_update(prev: Option<Duration>) -> (Duration, bool) {
+    match prev {
+        None => (MACHINE_OFFLINE_INITIAL_PAUSE, true),
+        // The entry survives its own expiry on purpose: a refusal is only ever observed after
+        // the previous pause ran out, so it has to double from the recorded streak, not restart.
+        Some(pause) => ((pause * 2).min(MACHINE_OFFLINE_MAX_PAUSE), false),
+    }
+}
+
+fn offline_gate_key(origin: &str, machine_id: &str) -> (String, String) {
+    (origin.to_owned(), machine_id.to_owned())
+}
+
+fn offline_gate_active(origin: &str, machine_id: &str, now: std::time::Instant) -> bool {
+    let gates = MACHINE_OFFLINE_UNTIL
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    gates
+        .get(&offline_gate_key(origin, machine_id))
+        .is_some_and(|(until, _)| now < *until)
+}
+
+/// Records one offline refusal; answers the pause applied and whether it opened the streak.
+fn record_machine_offline(
+    origin: &str,
+    machine_id: &str,
+    now: std::time::Instant,
+) -> (Duration, bool) {
+    let key = offline_gate_key(origin, machine_id);
+    let mut gates = MACHINE_OFFLINE_UNTIL
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let (pause, first) = offline_gate_update(gates.get(&key).map(|(_, pause)| *pause));
+    gates.insert(key, (now + pause, pause));
+    (pause, first)
+}
+
+fn clear_machine_offline(origin: &str, machine_id: &str) {
+    MACHINE_OFFLINE_UNTIL
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(&offline_gate_key(origin, machine_id));
+}
+
 /// The byte stream under a paired-host WebSocket: a network socket (direct or legacy
 /// relay, TLS is layered by `MaybeTlsStream`) or the plaintext end of an encrypted tunnel.
 pub enum PairedStream {
@@ -244,6 +301,11 @@ pub async fn allocate_e2e_session(
     if rate_limit_active(origin, std::time::Instant::now()) {
         return Err(ClientError::local("RATE_LIMITED"));
     }
+    // A machine the relay just reported offline is not asked again until its pause expires:
+    // callers already treat HOST_UNAVAILABLE as "try later" for the 409 this replaces.
+    if offline_gate_active(origin, machine_id, std::time::Instant::now()) {
+        return Err(ClientError::local("HOST_UNAVAILABLE"));
+    }
     let request = if kind == SessionKind::default() {
         serde_json::json!({ "machineId": machine_id })
     } else {
@@ -302,15 +364,43 @@ pub async fn allocate_e2e_session(
                     .map(str::to_owned)
             })
             .unwrap_or_else(|| "-".to_owned());
-        tracing::warn!(
-            machine_id = %machine_id,
-            kind = ?kind,
-            http_status = status.as_u16(),
-            relay_code = %relay_code,
-            "relay refused the egress session allocation"
-        );
+        if relay_code == "MACHINE_OFFLINE" {
+            // One WARN per offline streak: an asleep machine would otherwise warn on every
+            // retry for as long as it stays asleep.
+            let (pause, first) =
+                record_machine_offline(origin, machine_id, std::time::Instant::now());
+            if first {
+                tracing::warn!(
+                    machine_id = %machine_id,
+                    kind = ?kind,
+                    http_status = status.as_u16(),
+                    relay_code = %relay_code,
+                    offline_pause_secs = pause.as_secs(),
+                    "relay refused the egress session allocation"
+                );
+            } else {
+                tracing::debug!(
+                    machine_id = %machine_id,
+                    kind = ?kind,
+                    http_status = status.as_u16(),
+                    relay_code = %relay_code,
+                    offline_pause_secs = pause.as_secs(),
+                    "relay refused the egress session allocation"
+                );
+            }
+        } else {
+            tracing::warn!(
+                machine_id = %machine_id,
+                kind = ?kind,
+                http_status = status.as_u16(),
+                relay_code = %relay_code,
+                "relay refused the egress session allocation"
+            );
+        }
         return Err(allocation_error(status.as_u16(), &bytes));
     }
+    // The relay answered the allocation, so the offline streak for this machine is over.
+    clear_machine_offline(origin, machine_id);
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Allocated {
@@ -1480,5 +1570,135 @@ mod tests {
         assert!(!rate_limit_active("https://pause.example", now + RATE_LIMIT_MAX_COOLDOWN));
         record_rate_limit("https://default.example", Some("soon"), now);
         assert!(!rate_limit_active("https://default.example", now + RATE_LIMIT_DEFAULT_COOLDOWN));
+    }
+
+    /// A machine the relay reports offline (asleep, powered off, no control channel) answers 409
+    /// however often it is asked, so the second attempt inside the pause must not reach the wire.
+    #[tokio::test]
+    async fn offline_gate_refuses_a_repeat_allocation_without_a_request() {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&hits);
+        let app = axum::Router::new().route(
+            "/api/v1/attach/session",
+            axum::routing::post(move || {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async {
+                    (
+                        axum::http::StatusCode::CONFLICT,
+                        axum::Json(serde_json::json!({ "code": "MACHINE_OFFLINE" })),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        for _ in 0..3 {
+            let error = allocate_e2e_session(
+                &http,
+                &origin,
+                "token",
+                "sleeping-machine",
+                SessionKind::Http,
+            )
+            .await
+            .unwrap_err();
+            // The typed refusal is unchanged: callers already retry later on HOST_UNAVAILABLE.
+            assert_eq!(error.code, "HOST_UNAVAILABLE");
+        }
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Gating is decided by the stored deadline, so the expiry is asserted without waiting.
+        let now = std::time::Instant::now();
+        assert!(offline_gate_active(&origin, "sleeping-machine", now));
+        assert!(!offline_gate_active(
+            &origin,
+            "sleeping-machine",
+            now + MACHINE_OFFLINE_INITIAL_PAUSE + Duration::from_secs(1)
+        ));
+        // Another machine behind the same relay is unaffected.
+        assert!(!offline_gate_active(&origin, "awake-machine", now));
+    }
+
+    #[test]
+    fn offline_gate_doubles_up_to_the_ceiling() {
+        let mut prev = None;
+        let mut pauses = Vec::new();
+        let mut firsts = Vec::new();
+        for _ in 0..6 {
+            let (pause, first) = offline_gate_update(prev);
+            pauses.push(pause.as_secs());
+            firsts.push(first);
+            prev = Some(pause);
+        }
+        assert_eq!(pauses, [5, 10, 20, 40, 60, 60]);
+        // Only the refusal that opens a streak is worth a WARN.
+        assert_eq!(firsts, [true, false, false, false, false, false]);
+    }
+
+    /// A refusal is only ever observed after the previous pause expired, so the streak has to
+    /// outlive its own deadline or every retry would restart at the initial pause.
+    #[test]
+    fn offline_gate_keeps_the_streak_past_its_own_expiry() {
+        let origin = "https://offline-streak.example";
+        let machine = "streak-machine";
+        let t0 = std::time::Instant::now();
+
+        assert_eq!(
+            record_machine_offline(origin, machine, t0),
+            (MACHINE_OFFLINE_INITIAL_PAUSE, true)
+        );
+        let after_first = t0 + MACHINE_OFFLINE_INITIAL_PAUSE + Duration::from_secs(1);
+        assert!(!offline_gate_active(origin, machine, after_first));
+        assert_eq!(
+            record_machine_offline(origin, machine, after_first),
+            (Duration::from_secs(10), false)
+        );
+        assert_eq!(
+            record_machine_offline(origin, machine, after_first + Duration::from_secs(11)),
+            (Duration::from_secs(20), false)
+        );
+        clear_machine_offline(origin, machine);
+        assert_eq!(offline_gate_update(None), (MACHINE_OFFLINE_INITIAL_PAUSE, true));
+    }
+
+    /// The streak ends when the machine answers again: the pause and its WARN are dropped so the
+    /// next outage starts over at the initial pause.
+    #[tokio::test]
+    async fn offline_gate_is_cleared_by_a_successful_allocation() {
+        let (origin, _bodies) = allocation_relay().await;
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let machine = "recovered-machine";
+        // An elapsed pause is exactly what the retry that ends a streak sees. Seeding it in the
+        // past keeps the gate open without sleeping out the 5 s window.
+        let stale = std::time::Instant::now()
+            .checked_sub(MACHINE_OFFLINE_INITIAL_PAUSE + Duration::from_secs(1))
+            .expect("the test host has been up for more than six seconds");
+        assert_eq!(
+            record_machine_offline(&origin, machine, stale),
+            (MACHINE_OFFLINE_INITIAL_PAUSE, true)
+        );
+        assert!(!offline_gate_active(
+            &origin,
+            machine,
+            std::time::Instant::now()
+        ));
+
+        allocate_e2e_session(&http, &origin, "token", machine, SessionKind::Http)
+            .await
+            .unwrap();
+        assert!(!MACHINE_OFFLINE_UNTIL
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(&offline_gate_key(&origin, machine)));
+
+        // A fresh outage now opens a new streak instead of continuing the old one.
+        assert_eq!(
+            record_machine_offline(&origin, machine, stale),
+            (MACHINE_OFFLINE_INITIAL_PAUSE, true)
+        );
+        clear_machine_offline(&origin, machine);
     }
 }
