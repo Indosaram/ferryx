@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Check, LoaderCircle, Terminal } from "lucide-react";
+import { SuccessCheck } from "./motionPrimitives";
 import { AccountLoginPage } from "./AccountLoginPage";
 import {
   AccountSessionError,
@@ -206,7 +207,12 @@ export const ApprovePage: React.FC<ApprovePageProps> = ({ relayUrl }) => {
             {completion ? (
               <div data-testid="approve-page-done" className="space-y-2 rounded-xl border border-border bg-muted/20 p-4">
                 <p className="flex items-center gap-2 text-sm font-medium text-foreground">
-                  <Check className="size-4 text-status-success" aria-hidden="true" />
+                  {/* onDecided runs only after the backend answered, so the tick draws once for a confirmed approval. */}
+                  {completion === "approved" ? (
+                    <SuccessCheck className="size-4 text-status-success" />
+                  ) : (
+                    <Check className="size-4 text-status-success" aria-hidden="true" />
+                  )}
                   {completion === "approved" ? "Computer approved" : "Request denied"}
                 </p>
                 <p className="flex items-start gap-2 text-[13px] leading-relaxed text-muted-foreground">

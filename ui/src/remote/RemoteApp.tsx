@@ -1724,6 +1724,8 @@ export const RemoteApp: React.FC = () => {
             remoteHostStore.setActiveHost(null);
             setRemoteAuthToken(token, `local:${origin}`);
           }
+        }}
+        onContinue={() => {
           // Leave the pairing route so a reload opens the paired host, not a fresh code form.
           window.history.replaceState(null, "", "/");
           setPairRoute(false);
@@ -7480,6 +7482,7 @@ export const RemoteHostConnection: React.FC<{
         </div>
       }
       contextTitle={model.context.workspaceId ? contextName(model.context) : null}
+      loading={isAccountMode && accountInventoryLoading && accountInventoryRead !== "stalled"}
     >
       <RemoteWorkspaceMirror
         inline

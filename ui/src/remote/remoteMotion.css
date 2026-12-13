@@ -1,0 +1,97 @@
+/* Shared one-shot motion for the phone UI. Timings follow the transitions.dev recipes:
+   reveal 250ms decelerating, exit 150ms. Every rule animates opacity or transform only, and
+   each animation runs only under prefers-reduced-motion: no-preference. */
+
+/* transitions.dev thinking-states: one slot, the label swaps with an opacity crossfade. The
+   incoming and outgoing labels share a single grid cell so the slot never reflows. */
+.remote-swap {
+  display: inline-grid;
+}
+
+.remote-swap > * {
+  grid-area: 1 / 1;
+}
+
+@keyframes remote-swap-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes remote-swap-out {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .remote-swap-in {
+    animation: remote-swap-in 250ms var(--ease-out-quart) both;
+  }
+
+  .remote-swap-out {
+    animation: remote-swap-out 150ms ease-in both;
+  }
+}
+
+/* Under reduced motion the label changes at once: the outgoing copy is never drawn. */
+@media (prefers-reduced-motion: reduce) {
+  .remote-swap-out {
+    display: none;
+  }
+}
+
+/* transitions.dev success-check: the tick strokes itself in once. pathLength="1" on the path
+   makes the dash a fraction of its length. Reduced motion shows the finished tick. */
+@keyframes remote-check-draw {
+  from { stroke-dashoffset: 1; }
+  to { stroke-dashoffset: 0; }
+}
+
+.remote-success-check path {
+  stroke-dasharray: 1;
+  stroke-dashoffset: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .remote-success-check path {
+    animation: remote-check-draw 300ms var(--ease-out-quart) both;
+  }
+}
+
+/* transitions.dev panel-reveal: a disclosed panel fades in and settles 4px. No height motion. */
+@keyframes remote-panel-reveal {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: none; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .remote-panel-reveal {
+    animation: remote-panel-reveal 250ms var(--ease-out-quart) both;
+  }
+}
+
+/* A list that replaces its loading skeleton fades in. Opacity only: the same element carries
+   the pull-to-refresh transform. */
+@keyframes remote-list-arrive {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .remote-list-arrive {
+    animation: remote-list-arrive 250ms var(--ease-out-quart) both;
+  }
+}
+
+/* Bottom sheet on the panel-reveal timing: enter 250ms decelerating, exit 150ms. Only the
+   timing is set here; the keyframes and the reduced-motion fade (index.css, !important) stay. */
+.remote-sheet-panel.animate-sheet-in,
+.remote-sheet-scrim.animate-fade-in {
+  animation-duration: 250ms;
+  animation-timing-function: var(--ease-out-quart);
+}
+
+.remote-sheet-panel.animate-sheet-out,
+.remote-sheet-scrim.animate-fade-out {
+  animation-duration: 150ms;
+  animation-timing-function: ease-in;
+}
