@@ -1,0 +1,24 @@
+/* Toast entry and the success tick, after the transitions.dev toast / success-check recipes.
+   Only arriving and restacking toasts are retimed: removal, swipe-out and swiping keep sonner's
+   own rules (a swiping toast's `transition: none` still wins because only durations and the
+   curve are overridden here, never the transitioned properties). Under reduced motion sonner
+   already drops every toast transition, and the tick renders fully drawn. */
+@media (prefers-reduced-motion: no-preference) {
+  .ferryx-toaster [data-sonner-toast]:not([data-removed="true"]) {
+    /* sonner's property order: transform, opacity, height, box-shadow */
+    transition-duration: 350ms, 250ms, 350ms, 200ms;
+    transition-timing-function: cubic-bezier(0.23, 1, 0.32, 1);
+  }
+
+  .success-check-draw {
+    stroke-dasharray: 1;
+    stroke-dashoffset: 1;
+    animation: success-check-draw 300ms cubic-bezier(0.65, 0, 0.35, 1) 120ms forwards;
+  }
+}
+
+@keyframes success-check-draw {
+  to {
+    stroke-dashoffset: 0;
+  }
+}

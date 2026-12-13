@@ -11,6 +11,7 @@ import { selectUnifiedInboxItems, type UnifiedAttentionKind, type UnifiedInboxIt
 import { isEpisodeOptimisticallyAcked, recordOptimisticAck, refreshSessionStatusStore, useSessionStatusSnapshot } from "../../lib/sessionStatusStore";
 import { formatAttentionTime } from "../../features/ferryx/attention/attentionModel";
 import { IconButton } from "../ui/IconButton";
+import { SuccessCheck } from "../ui/sonner";
 import { useModalDialog } from "../useModalDialog";
 import { LiveDecision } from "../supervisorPanel/LiveDecision";
 
@@ -158,6 +159,19 @@ export function InboxPopover({
     if (onAcknowledgeAll) onAcknowledgeAll();
     else for (const item of items) onAcknowledgeItem?.(item);
   };
+  // Clearing the last item while the popup is open earns the one-shot check; opening an
+  // already-empty inbox shows the plain empty state.
+  const [caughtUp, setCaughtUp] = useState(false);
+  const hadItemsRef = useRef(false);
+  useLayoutEffect(() => {
+    if (items.length > 0) {
+      hadItemsRef.current = true;
+      setCaughtUp(false);
+    } else if (hadItemsRef.current) {
+      hadItemsRef.current = false;
+      setCaughtUp(true);
+    }
+  }, [items.length]);
   const focus = (item: UnifiedInboxItem) => {
     if (onFocusItem) onFocusItem(item);
     else if (item.sessionRef) onFocusSession(item.sessionRef);
@@ -198,6 +212,7 @@ export function InboxPopover({
       <div className="min-h-0 flex-1 overflow-y-auto px-2.5 pb-3 pt-2 text-xs scrollbar-sleek">
         {items.length === 0 ? (
           <div data-testid="inbox-empty" className="flex flex-col items-center px-4 py-6 text-center">
+            {caughtUp ? <SuccessCheck animate className="mb-2 size-6 text-status-success" /> : null}
             <p className="text-[12.5px] font-semibold text-foreground">Nothing is waiting on you.</p>
             <p className="mt-1.5 max-w-[260px] leading-relaxed text-muted-foreground">
               Agents show up here when they need your input or finish their work.

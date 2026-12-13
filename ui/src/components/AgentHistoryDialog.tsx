@@ -48,6 +48,43 @@ function createDefaultServices(): AgentHistoryServices {
   };
 }
 
+/** Placeholder with a search result row's geometry, so the real rows fade in without shifting. */
+function EntrySkeleton() {
+  return (
+    <div className="flex flex-col gap-1.5 rounded-lg border border-border bg-background/40 p-3">
+      <div className="flex h-6 items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <div className="h-4 w-12 rounded bg-muted" />
+          <div className="h-3.5 w-40 rounded bg-muted" />
+        </div>
+        <div className="h-6 w-16 rounded-md bg-muted" />
+      </div>
+      <div className="flex h-4 items-center">
+        <div className="h-3 w-2/3 rounded bg-muted/70" />
+      </div>
+    </div>
+  );
+}
+
+/** Placeholder with a preview message's geometry: role header, then `lines` body lines. */
+function MessageSkeleton({ lines }: { lines: number }) {
+  return (
+    <div className="rounded-lg border border-border/60 bg-background/50 p-2.5">
+      <div className="mb-1 flex h-4 items-center justify-between">
+        <div className="h-2.5 w-14 rounded bg-muted" />
+        <div className="h-2.5 w-6 rounded bg-muted" />
+      </div>
+      {Array.from({ length: lines }, (_, line) => (
+        <div key={line} className="flex h-[18px] items-center">
+          <div className={cn("h-3 rounded bg-muted/70", line === lines - 1 ? "w-3/5" : "w-full")} />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+const SKELETON_REVEAL = "animate-in fade-in-0 duration-200 motion-reduce:animate-none";
+
 export function AgentHistoryDialog({
   projectName,
   cwd,
@@ -377,8 +414,21 @@ export function AgentHistoryDialog({
               </div>
             ) : null}
 
+            {isSearching && entries.length === 0 && !searchError ? (
+              <div
+                role="status"
+                data-testid="agent-history-search-skeleton"
+                className="space-y-2 animate-pulse motion-reduce:animate-none"
+              >
+                <span className="sr-only">Searching conversations…</span>
+                {[0, 1, 2, 3].map((row) => (
+                  <EntrySkeleton key={row} />
+                ))}
+              </div>
+            ) : null}
+
             {entries.length > 0 ? (
-              <div className="space-y-2">
+              <div className={cn("space-y-2", SKELETON_REVEAL)}>
                 {entries.map((entry) => {
                   const isSelected = selectedEntry?.entryKey === entry.entryKey;
                   return (
@@ -480,17 +530,23 @@ export function AgentHistoryDialog({
                   </div>
                 ) : null}
 
-                {isLoadingMessages ? (
-                  <div className="flex flex-1 items-center justify-center text-muted-foreground">
-                    <Loader2 className="mr-2 size-4 animate-spin text-status-working" />
-                    <span>Loading messages…</span>
+                {isLoadingMessages && messages.length === 0 ? (
+                  <div
+                    role="status"
+                    data-testid="agent-history-messages-skeleton"
+                    className="flex-1 space-y-3 overflow-hidden pr-1 animate-pulse motion-reduce:animate-none"
+                  >
+                    <span className="sr-only">Loading messages…</span>
+                    {[2, 3, 1].map((lines, index) => (
+                      <MessageSkeleton key={index} lines={lines} />
+                    ))}
                   </div>
                 ) : messages.length === 0 && !messageError ? (
                   <div className="flex flex-1 items-center justify-center text-muted-foreground">
                     <span>No messages found in this conversation.</span>
                   </div>
                 ) : (
-                  <div className="flex-1 space-y-3 overflow-y-auto pr-1">
+                  <div className={cn("flex-1 space-y-3 overflow-y-auto pr-1", SKELETON_REVEAL)}>
                     {messages.map((msg, index) => (
                       <div
                         key={msg.id ?? `${msg.ordinal}-${index}`}
