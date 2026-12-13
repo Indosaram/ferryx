@@ -794,6 +794,12 @@ fn supervisor_refusal_codes_survive_the_projection() {
         assert!(projected.details.is_empty(), "{code}");
     }
     assert_eq!(project_remote_error(error("STORAGE", json!({}))).code, "PAIRED_HOST_REMOTE_ERROR");
+    // A prefix code passes only in the wire shape.
+    assert_eq!(project_remote_error(error("MHC_DOWN", json!({}))).code, "MHC_DOWN");
+    let long = format!("MEMORY_{}", "X".repeat(64));
+    for code in ["MHC_ bearer fixture-secret", "MEMORY_x", "MHC_\nX", long.as_str()] {
+        assert_eq!(project_remote_error(error(code, json!({}))).code, "PAIRED_HOST_REMOTE_ERROR", "{code:?}");
+    }
 }
 
 #[tokio::test]

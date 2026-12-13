@@ -213,6 +213,10 @@ async fn a_holder_or_unleased_daemon_answers_every_request_itself() {
     set_lease_gate(Some(Arc::new(FakeLease::new(false, false)) as Arc<dyn LeaseGate>));
     let pause = DaemonRequest::SupervisorSetPaused { lane_key: "l1".into(), paused: true };
     assert!(holder_response(server.remote_state(), &pause, true).await.is_none(), "pane peer");
+    // Nor does it control a holder pane through the holder's supervisor routes: it keeps the
+    // paired agent-control path the holder's agent-control switch gates.
+    let stop = agent_control(Some(&pro()), AgentControlOp::Stop { session_id: "s9".into(), request_id: None });
+    assert!(holder_response(server.remote_state(), &stop, true).await.is_none(), "pane peer agent control");
     set_lease_gate(None);
 }
 
@@ -356,6 +360,40 @@ async fn an_outdated_holder_is_reported_as_such() {
     let Some(DaemonResponse::Error { code, .. }) = answer else { panic!("{answer:?}") };
     assert_eq!(code.as_deref(), Some(ferryx_hub::holder::SUPERVISOR_HOLDER_OUTDATED));
     assert_eq!(seeded.sent().len(), 1);
+}
+
+/// An older holder without the peer routes: a pane read (list, read, wait, events) falls back to
+/// the paired agent-control path; a pane mutation is reported outdated and not sent again.
+#[tokio::test]
+async fn pane_reads_to_an_outdated_holder_take_the_agent_control_path() {
+    let standby = Standby::seeded().await;
+    let reads = [
+        AgentControlOp::List,
+        AgentControlOp::Read { session_id: "s9".into() },
+        AgentControlOp::Wait {
+            session_id: "s9".into(),
+            until: "idle".into(),
+            instance: None,
+            after_revision: None,
+            after: 0,
+            timeout_ms: 10,
+        },
+        AgentControlOp::Events { instance: None, after: 0 },
+    ];
+    for op in reads {
+        standby.hosts.sent.lock().clear();
+        standby.hosts.replies.lock().push_back(Err(ClientError::local("PAIRED_HOST_CAPABILITY_UNAVAILABLE")));
+        let answer = standby.respond(&agent_control(Some(&pro()), op.clone())).await;
+        assert!(answer.is_none(), "{op:?}: {answer:?}");
+        assert_eq!(standby.sent().len(), 1, "{op:?}: one attempt");
+    }
+    standby.hosts.sent.lock().clear();
+    standby.hosts.replies.lock().push_back(Err(ClientError::local("PAIRED_HOST_CAPABILITY_UNAVAILABLE")));
+    let send = AgentControlOp::Send { session_id: "s9".into(), text: "go".into(), request_id: Some("t1".into()) };
+    let answer = standby.respond(&agent_control(Some(&pro()), send)).await;
+    let Some(DaemonResponse::Error { code, .. }) = answer else { panic!("{answer:?}") };
+    assert_eq!(code.as_deref(), Some(ferryx_hub::holder::SUPERVISOR_HOLDER_OUTDATED));
+    assert_eq!(standby.sent().len(), 1);
 }
 
 /// The holder moves while a pause is in flight: the old holder, now a standby, refuses it,

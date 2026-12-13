@@ -26,15 +26,18 @@ pub(crate) struct HolderRoute<'a> {
 
 /// The holder's answer to a request from this machine's owner, when this daemon is on standby
 /// and the request is in the forwarding table; `None` runs it here as before. A process inside
-/// a pane (`pane_peer`) does not pause lanes through the holder, which cannot tell it from the
-/// owner: it gets this daemon's standby refusal.
+/// a pane (`pane_peer`) does not act through the holder's supervisor routes, which cannot tell
+/// it from the owner: its pause gets this daemon's standby refusal, and its agent control keeps
+/// the paired agent-control path the holder's agent-control switch gates.
 pub(crate) async fn holder_response(
     state: &RemoteGatewayState,
     request: &DaemonRequest,
     pane_peer: bool,
 ) -> Option<DaemonResponse> {
     let holder = current_holder()?;
-    if pane_peer && matches!(request, DaemonRequest::SupervisorSetPaused { .. }) {
+    if pane_peer
+        && matches!(request, DaemonRequest::SupervisorSetPaused { .. } | DaemonRequest::AgentControl { .. })
+    {
         return None;
     }
     let hosts = holder_link::DaemonPairedHosts(DaemonClient::new());
@@ -59,6 +62,18 @@ pub(crate) enum HolderCall {
 pub(crate) async fn respond(route: &HolderRoute<'_>, request: &DaemonRequest) -> Option<DaemonResponse> {
     use DaemonRequest as R;
     use SupervisorPeerControl as C;
+    // A read of a pane (list, read, wait, events) an older holder cannot serve on its supervisor
+    // routes still goes the paired agent-control path; a mutation is reported, never re-sent.
+    let pane_read = matches!(
+        request,
+        R::AgentControl {
+            request: AgentControlOp::List
+                | AgentControlOp::Read { .. }
+                | AgentControlOp::Wait { .. }
+                | AgentControlOp::Events { .. },
+            ..
+        }
+    );
     let (call, answer): (HolderCall, fn(Value) -> DaemonResponse) = match request {
         R::SupervisorReadV1 { request: SupervisorReadAction::Fleet | SupervisorReadAction::Role } => return None,
         R::SupervisorReadV1 { request } => {
@@ -124,6 +139,7 @@ pub(crate) async fn respond(route: &HolderRoute<'_>, request: &DaemonRequest) ->
     };
     Some(match forward(route, call).await {
         Ok(value) => answer(value),
+        Err(failure) if pane_read && failure.code == ferryx_hub::holder::SUPERVISOR_HOLDER_OUTDATED => return None,
         Err(failure) => DaemonResponse::Error {
             message: failure.message.clone(),
             code: Some(failure.code.clone()),

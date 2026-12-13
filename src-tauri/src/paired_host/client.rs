@@ -363,6 +363,11 @@ impl From<super::inventory::InventoryError> for ClientError {
 }
 type Result<T> = std::result::Result<T, ClientError>;
 
+/// `^[A-Z0-9_]{1,64}$`: the shape of every wire error code.
+fn is_wire_code(code: &str) -> bool {
+    (1..=64).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
 /// Remote prose and arbitrary detail keys never cross the native boundary.
 /// Request IDs have already been constrained to UUIDs by the wire decoder.
 fn project_remote_error(error: m::MachineError) -> m::MachineError {
@@ -449,8 +454,9 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
         | "SPAWN_FAILED"
         | "STALE_SUPERVISOR_FENCE" => error.code.as_str(),
         // A supervisor wire code (the hub contract maps it to a status other than 500): a
-        // standby's forwarded call reports the holder's typed refusal, not a generic one.
-        code if ferryx_hub::supervisor::request::status_for_code(code) != 500 => code,
+        // standby's forwarded call reports the holder's typed refusal, not a generic one. Only
+        // a code of the wire shape passes; the contract's prefix rules accept any suffix.
+        code if is_wire_code(code) && ferryx_hub::supervisor::request::status_for_code(code) != 500 => code,
         _ => "PAIRED_HOST_REMOTE_ERROR",
     };
     let mut details = serde_json::Map::new();

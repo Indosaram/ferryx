@@ -8476,6 +8476,12 @@ impl DaemonServer {
                     } else {
                         None
                     };
+                    // A pane process's agent control of a paired pane keeps the paired path the
+                    // holder's agent-control switch gates, on standby too.
+                    let pane_peer = pause_peer_refusal.is_some()
+                        || (is_local
+                            && matches!(req.as_ref(), Ok(DaemonRequest::AgentControl { host_id: Some(_), .. }))
+                            && self.supervisor_peer_refusal(origin).await.is_some());
                     let retirement_guard = if holds_retirement_guard {
                         match self
                             .handover_manager
@@ -8559,7 +8565,7 @@ impl DaemonServer {
                             Box::pin(crate::hub_runtime::holder_response(
                                 self.remote_state(),
                                 request,
-                                pause_peer_refusal.is_some(),
+                                pane_peer,
                             ))
                             .await
                         }
