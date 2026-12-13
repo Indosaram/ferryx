@@ -367,6 +367,44 @@ async fn retire_signals_pre_drain_predecessor_once_and_restores_its_sessions_her
 }
 
 #[tokio::test]
+async fn restored_session_leaves_the_route_of_a_dead_older_generation() {
+    let predecessor = Arc::new(predecessor(private_dir()));
+    persist_records(predecessor.daemon(), &["kept-ssh"]);
+    hold_ssh(predecessor.daemon(), "kept-ssh");
+    let (successor, peer) = successor_of(&predecessor, &["kept-ssh"]);
+    // An older generation that already died still lists the same session on its route.
+    let (_dead_dir, dead_socket) = dead_generation_socket();
+    let dead_peer = Arc::new(crate::daemon::proxy::LegacyPeer::new(dead_socket, vec!["kept-ssh".to_owned()]));
+    successor.daemon.session_router.add_legacy_peer(Arc::clone(&dead_peer));
+    assert!(dead_peer.confirmed_dead().await);
+    let signal = TestSignal::new(&predecessor);
+
+    let response = retire_with(&successor, predecessor.stand_in.pid, predecessor.stand_in.start, &["kept-ssh"], &signal).await;
+
+    let DaemonResponse::RetirePredecessorOk { results } = response else { panic!("{response:?}") };
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].outcome, RetireSessionOutcome::Restored, "{results:?}");
+    assert!(results[0].code.is_none());
+    assert_eq!(signal.calls(), 1);
+    assert!(successor.daemon.terminal_service.remote().contains("kept-ssh"));
+    assert!(peer.session_ids().is_empty());
+    assert!(dead_peer.session_ids().is_empty(), "the restored id must leave the dead generation's route");
+    assert!(successor.daemon.session_router.legacy_peers().is_empty(), "an emptied dead route is dropped");
+    assert!(successor.daemon.session_router.find_legacy_peer_for_session("kept-ssh").is_none());
+    successor.daemon.terminal_service.remote().close("kept-ssh").await.unwrap();
+}
+
+/// The socket of a generation whose process has exited: still a socket file, nobody listening.
+fn dead_generation_socket() -> (tempfile::TempDir, PathBuf) {
+    let dir = private_dir();
+    let stand_in = StandIn::spawn();
+    let socket = dir.path().join(format!("legacy-{}-1.sock", stand_in.pid));
+    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    stand_in.exit();
+    (dir, socket)
+}
+
+#[tokio::test]
 async fn retire_signals_idle_predecessor_once_and_prunes_its_route() {
     let predecessor = Arc::new(predecessor(private_dir()));
     let (successor, _peer) = successor_of(&predecessor, &[]);

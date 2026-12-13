@@ -576,7 +576,11 @@ impl DaemonSessionService {
                 .stop_predecessor(&peer, pid, start, signal, timings, &results)
                 .await?;
             for id in &remaining {
-                let restored = match self.recover_retained_session_locked(id, paired_hosts).await {
+                let recovered = self.recover_retained_session_locked(id, paired_hosts).await;
+                if recovered.is_ok() {
+                    self.prune_from_dead_peers(&peer, id).await;
+                }
+                let restored = match recovered {
                     Ok(()) if self.session_router.find_legacy_peer_for_session(id).is_none() => {
                         session_result(id, RetireSessionOutcome::Restored, None, None)
                     }
@@ -615,6 +619,27 @@ impl DaemonSessionService {
             self.session_router.remove_legacy_peer(&peer);
         }
         Ok(results)
+    }
+
+    /// A session restored here is served by this daemon now. A generation confirmed dead that still
+    /// lists it keeps a stale route to nowhere, so that route drops the id and is persisted, and a
+    /// dead generation left routing nothing is removed. This is cleanup only: the restore outcome
+    /// does not depend on it, because a restored id is served locally and no longer resolves to a
+    /// legacy route. `routed_elsewhere` already refused every live generation that claims an id
+    /// being restored, so only dead routes can remain here.
+    async fn prune_from_dead_peers(&self, peer: &Arc<LegacyPeer>, id: &str) {
+        for other in self.other_peers(peer) {
+            if !other.contains_session(id) || !other.confirmed_dead().await {
+                continue;
+            }
+            other.remove_session(id);
+            if let Err(error) = other.persist_sessions().await {
+                tracing::warn!(session_id = id, %error, "Restored a retired generation's session but could not prune a dead generation's route");
+            }
+            if other.session_ids().is_empty() {
+                self.session_router.remove_legacy_peer(&other);
+            }
+        }
     }
 
     fn other_peers(&self, peer: &Arc<LegacyPeer>) -> Vec<Arc<LegacyPeer>> {

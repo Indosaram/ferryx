@@ -6,6 +6,7 @@ import {
   MonitorCog,
   RotateCcw,
   RotateCw,
+  Server,
   TerminalSquare,
   X,
 } from "lucide-react";
@@ -38,12 +39,21 @@ import {
   getCliLauncherStatus,
   getDaemonSupervisor,
   installCliLauncher,
+  isTauriRuntime,
   setDaemonSupervisor,
 } from "../../lib/tauri";
+import {
+  listPredecessors,
+  retirePredecessor,
+  type ListPredecessorsResult,
+  type PredecessorInfo,
+  type RetireSessionResult,
+} from "../../lib/daemonPredecessors";
+import { listWorkspaceSnapshots } from "../../state/workspaceSnapshotCache";
 import { classifyNavigatorPlatform } from "../../lib/platform";
 import { saveAdvancedFeatures, useAdvancedFeatures } from "../../lib/advancedFeatures";
 import { applyStarNagEnabled } from "../../lib/starNag";
-import type { CliLauncherStatus } from "../../lib/types";
+import { isTerminalTab, type CliLauncherStatus, type LayoutState } from "../../lib/types";
 
 import { SettingRow, SettingsHeading } from "./primitives";
 import { Alert, AlertDescription } from "../ui/alert";
@@ -398,6 +408,301 @@ export function CliLauncherCard() {
   );
 }
 
+/** What each `RetirePredecessor` refusal means for the owner. Keyed on the structured code only. */
+export const PREDECESSOR_REFUSAL_COPY: Readonly<Record<string, string>> = {
+  RETAINED_RECORD_MISSING:
+    "Some of these tabs have no saved connection this version can restore, so nothing was retired.",
+  PREDECESSOR_HAS_LOCAL_SESSIONS:
+    "This service still runs local terminals that would close with it. Close them first; nothing was retired.",
+  PREDECESSOR_IDENTITY:
+    "This is no longer the service that was listed (it restarted or its process id was reused). Nothing was retired.",
+  PREDECESSOR_STILL_ALIVE:
+    "The service did not stop within 15 seconds and was not forced to quit. Tabs not listed below keep running on it.",
+  PREDECESSOR_RESPAWNED:
+    "The service started again right after it stopped, so its remaining tabs were not moved.",
+  PREDECESSOR_NOT_FOUND: "This service is no longer running.",
+  PREDECESSOR_UNREACHABLE: "Ferryx could not reach this service. Nothing was retired.",
+  PREDECESSOR_SESSION_INHERITED:
+    "Some of these tabs run on an even older service. Retire that one first; nothing was retired.",
+  PREDECESSOR_SESSION_SHARED:
+    "Another background service still uses some of these tabs. Retire it first; nothing was retired.",
+  PREDECESSOR_SIGNAL_FAILED: "Ferryx could not ask the service to stop. Nothing was retired.",
+  HOST_UNAVAILABLE: "A remote connection needed to move these tabs is unavailable. Nothing was retired.",
+};
+
+function predecessorRefusalMessage(code: string): string {
+  return Object.prototype.hasOwnProperty.call(PREDECESSOR_REFUSAL_COPY, code)
+    ? PREDECESSOR_REFUSAL_COPY[code]
+    : `The service could not be retired (${code}). Nothing is reported as moved.`;
+}
+
+function formatMemory(bytes: number | null): string {
+  if (bytes === null) return "-";
+  const mib = bytes / (1024 * 1024);
+  return mib >= 1024 ? `${(mib / 1024).toFixed(1)} GB` : `${Math.round(mib)} MB`;
+}
+
+function layoutTabTitle(layout: LayoutState, frontendSessionId: string): string | null {
+  for (const tab of layout.tabs) {
+    const panes = layout.layoutsByTabId?.[tab.id];
+    const shown = panes
+      ? Object.values(panes.sessionIdsByLeafId).includes(frontendSessionId)
+      : isTerminalTab(tab) && tab.sessionId === frontendSessionId;
+    if (shown) return (isTerminalTab(tab) && tab.customLabel) || tab.label;
+  }
+  return null;
+}
+
+/** The tab showing a daemon session in this window, by its backendSessionId; the id when unknown. */
+function sessionTabTitle(backendSessionId: string): string {
+  for (const [, state] of listWorkspaceSnapshots()) {
+    const session = Object.values(state.sessions).find((candidate) => candidate.backendSessionId === backendSessionId);
+    if (!session) continue;
+    for (const layout of [state.layout, ...Object.values(state.worktreeLayouts ?? {})]) {
+      const title = layoutTabTitle(layout, session.id);
+      if (title) return title;
+    }
+  }
+  return backendSessionId;
+}
+
+function retireOutcomeText(result: RetireSessionResult): string {
+  if (result.outcome === "drained") return "moved to this version";
+  if (result.outcome === "restored") return "reconnected on this version";
+  return `could not be reconnected (${result.code ?? "unknown"})`;
+}
+
+function retireResultsFrom(details: Record<string, unknown> | undefined): RetireSessionResult[] {
+  const results = details?.results;
+  return Array.isArray(results)
+    ? results.filter(
+        (result): result is RetireSessionResult =>
+          typeof result === "object" && result !== null && typeof (result as RetireSessionResult).sessionId === "string",
+      )
+    : [];
+}
+
+type RetireReport = { pid: number; failed: boolean; message: string; results: RetireSessionResult[] };
+
+const PREDECESSOR_UNAVAILABLE_NOTICE =
+  "The running background service no longer supports retiring older services. Nothing was retired.";
+
+const RETIRE_CONFIRM_TEXT =
+  "Remote programs keep running. These tabs reconnect on the current version. Output older than the remote buffer may be lost.";
+
+const ROW_BUTTON_CLASS =
+  "no-drag flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-border px-2.5 text-[11px] font-medium text-foreground transition-colors hover:bg-accent";
+
+/**
+ * Background services from earlier Ferryx versions that still serve tabs (or idle with none).
+ * Shown only in the desktop app, and only when the running service can list them: Windows and
+ * older services do not advertise the capability, and the group is hidden there.
+ */
+export function OlderBackgroundServicesCard() {
+  const [predecessors, setPredecessors] = useState<PredecessorInfo[]>([]);
+  const [confirming, setConfirming] = useState<PredecessorInfo | null>(null);
+  const [retiring, setRetiring] = useState<number | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [report, setReport] = useState<RetireReport | null>(null);
+  const [listError, setListError] = useState<string | null>(null);
+
+  const refresh = useCallback(async (): Promise<ListPredecessorsResult> => {
+    const listed = await listPredecessors();
+    setPredecessors(listed.status === "ok" ? listed.predecessors : []);
+    if (listed.status === "error") {
+      console.warn("Listing older background services failed", listed.error.code, listed.error);
+      setListError(listed.error.code);
+    } else {
+      setListError(null);
+    }
+    return listed;
+  }, []);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    void refresh();
+  }, [refresh]);
+
+  const retire = async (predecessor: PredecessorInfo) => {
+    setRetiring(predecessor.pid);
+    setNotice(null);
+    setReport(null);
+    try {
+      const outcome = await retirePredecessor(predecessor.pid, predecessor.start, predecessor.sessionIds);
+      setConfirming(null);
+      if (outcome.status === "sessionsChanged") {
+        const listed = await refresh();
+        if (listed.status !== "ok") {
+          setNotice(
+            listed.status === "error"
+              ? `The tabs on this service changed, and listing the services again failed (${listed.error.code}). Nothing was retired.`
+              : PREDECESSOR_UNAVAILABLE_NOTICE,
+          );
+          return;
+        }
+        const reopened = listed.predecessors.find(
+          (candidate) => candidate.pid === predecessor.pid && candidate.start === predecessor.start,
+        );
+        if (reopened) {
+          setConfirming(reopened);
+          setNotice("The tabs on this service changed. Nothing was retired; check the list and confirm again.");
+        } else {
+          setNotice(PREDECESSOR_REFUSAL_COPY.PREDECESSOR_NOT_FOUND);
+        }
+        return;
+      }
+      if (outcome.status === "unsupported") {
+        setPredecessors([]);
+        setNotice(PREDECESSOR_UNAVAILABLE_NOTICE);
+        return;
+      }
+      if (outcome.status === "refused") {
+        setReport({
+          pid: predecessor.pid,
+          failed: true,
+          message: predecessorRefusalMessage(outcome.error.code),
+          results: retireResultsFrom(outcome.error.details),
+        });
+      } else {
+        const failed = outcome.results.some((result) => result.outcome === "failed");
+        setReport({
+          pid: predecessor.pid,
+          failed,
+          message: failed
+            ? "The service was retired, but some tabs could not be reconnected."
+            : "The service was retired.",
+          results: outcome.results,
+        });
+      }
+      await refresh();
+    } finally {
+      setRetiring(null);
+    }
+  };
+
+  if (predecessors.length === 0 && !report && !notice && !listError) return null;
+
+  return (
+    <Card data-testid="settings-older-background-services" className="rounded-lg border border-border bg-card p-4">
+      <div className="flex items-center gap-2">
+        <Server className="size-4 text-muted-foreground" />
+        <h3 className="text-[12px] font-semibold">Older background services</h3>
+      </div>
+      <p className="mt-1 text-[12px] leading-5 text-muted-foreground">
+        Services from earlier Ferryx versions that still hold tabs or use memory. Retiring one moves
+        its tabs to the current version.
+      </p>
+      {listError ? (
+        <p role="status" data-testid="older-background-services-list-error" className="mt-2 text-[12px] leading-5 text-destructive">
+          Ferryx could not list older background services ({listError}).
+        </p>
+      ) : null}
+      {notice ? (
+        <p role="status" className="mt-2 text-[12px] leading-5 text-status-warning">
+          {notice}
+        </p>
+      ) : null}
+      {report ? (
+        <div role="status" data-testid="retire-predecessor-report" className="mt-2 text-[12px] leading-5">
+          <p className={report.failed ? "text-destructive" : "flex items-center gap-1.5 font-medium text-status-success"}>
+            {report.failed ? null : <CheckCircle2 className="size-3.5 shrink-0" />}
+            <span>{report.message}</span>
+          </p>
+          {report.results.length > 0 ? (
+            <ul className="mt-1 space-y-0.5 text-[11px] text-muted-foreground">
+              {report.results.map((result) => (
+                <li key={result.sessionId}>
+                  {sessionTabTitle(result.sessionId)}: {retireOutcomeText(result)}
+                </li>
+              ))}
+            </ul>
+          ) : null}
+        </div>
+      ) : null}
+      {predecessors.length > 0 ? (
+        <ul className="mt-3 divide-y divide-border border-t border-border">
+          {predecessors.map((predecessor) => {
+            const version = predecessor.version ?? "unknown version";
+            const count = predecessor.sessionIds.length;
+            const isConfirming = confirming?.pid === predecessor.pid && confirming.start === predecessor.start;
+            return (
+              <li key={`${predecessor.pid}:${predecessor.start}`} data-testid="older-background-service" className="py-3">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="text-[12px] font-medium">{version}</p>
+                    <p className="text-[11px] leading-4 text-muted-foreground">
+                      PID {predecessor.pid} · {count} {count === 1 ? "tab" : "tabs"} · Memory {formatMemory(predecessor.rssBytes)}
+                    </p>
+                  </div>
+                  {retiring === predecessor.pid ? (
+                    <span className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                      <RotateCw className="size-3 animate-spin" />
+                      Retiring…
+                    </span>
+                  ) : isConfirming || retiring !== null ? null : (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className={ROW_BUTTON_CLASS}
+                      onClick={() => {
+                        setNotice(null);
+                        setReport(null);
+                        setConfirming(predecessor);
+                      }}
+                    >
+                      Retire
+                    </Button>
+                  )}
+                </div>
+                {isConfirming && retiring === null ? (
+                  <div
+                    data-testid="retire-predecessor-confirm"
+                    className="mt-2 rounded-md border border-border bg-muted/40 p-3"
+                  >
+                    <p className="text-[12px] font-medium">Retire background service {version}?</p>
+                    {count > 0 ? (
+                      <ul className="mt-1 list-disc pl-4 text-[11px] leading-4 text-foreground">
+                        {predecessor.sessionIds.map((id) => (
+                          <li key={id}>{sessionTabTitle(id)}</li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <p className="mt-1 text-[11px] leading-4 text-muted-foreground">It holds no tabs.</p>
+                    )}
+                    <p className="mt-1 text-[11px] leading-4 text-muted-foreground">{RETIRE_CONFIRM_TEXT}</p>
+                    <div className="mt-2 flex items-center gap-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="destructive"
+                        className="h-7 text-[11px]"
+                        data-testid="retire-predecessor-confirm-button"
+                        onClick={() => void retire(predecessor)}
+                      >
+                        Retire {version}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="secondary"
+                        className="h-7 text-[11px]"
+                        onClick={() => setConfirming(null)}
+                      >
+                        Cancel
+                      </Button>
+                    </div>
+                  </div>
+                ) : null}
+              </li>
+            );
+          })}
+        </ul>
+      ) : null}
+    </Card>
+  );
+}
+
 export function GeneralSection() {
   const { settings, updateSettings } = useGeneralSettings();
   const [managedExternally, setManagedExternally] = useState<boolean>(false);
@@ -578,6 +883,7 @@ export function GeneralSection() {
             </SettingRow>
           ) : null}
         </div>
+        <OlderBackgroundServicesCard />
         <CliLauncherCard />
         <SoftwareUpdateCard />
       </div>
