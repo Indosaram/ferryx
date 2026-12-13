@@ -40,8 +40,8 @@ import {
 } from "./TerminalCopyMode";
 import { openTerminalToken } from "../lib/linkRouting";
 import { loadFileLinkEditor } from "../lib/fileLinkSettings";
+import { acknowledgeOutcomeOnce, agentOutcomeKey } from "../lib/agentOutcomeAck";
 import {
-  acknowledgeAgentOutcome,
   attachTerminal,
   isStructuredIpcError,
   onNativeTerminalCopyOrInterrupt,
@@ -145,6 +145,13 @@ export interface NativeTerminalPaneProps {
 interface GeometryState {
   bounds: TerminalBounds;
   scaleFactor: number;
+}
+
+/** Identifies an outcome the user may not have seen when the activity carries no daemon key. */
+function localOutcomeAckKey(activity: TerminalActivity | undefined): string | null {
+  if (!activity) return null;
+  const unseen = activity.state === "done" || activity.state === "waiting" || activity.failed === true || activity.outcome != null;
+  return unseen ? `local:${activity.state}:${activity.outcome ?? ""}:${activity.episodeAtMs ?? ""}` : null;
 }
 
 function isGeometryEqual(a: GeometryState | null, b: GeometryState | null): boolean {
@@ -681,6 +688,17 @@ export function NativeTerminalPane({
 }: NativeTerminalPaneProps): ReactElement {
   const sessionRef = useRef(session);
   useLayoutEffect(() => { sessionRef.current = session; }, [session]);
+  // Each outcome is acknowledged once (agentOutcomeAck); focus and input handlers read the current one.
+  // Screen-rule activity has no daemon episode or completion time, so the pane keys it locally and
+  // sends no expected episode: the daemon then clears whatever outcome the program reported.
+  const activityEpisodeId = activity?.episodeId ?? undefined;
+  const activityAckKey = agentOutcomeKey({
+    episodeId: activityEpisodeId, outcome: activity?.outcome, completedAtMs: activity?.completedAtMs,
+  }) ?? localOutcomeAckKey(activity);
+  const activityAckRef = useRef({ key: activityAckKey, episodeId: activityEpisodeId });
+  useLayoutEffect(() => {
+    activityAckRef.current = { key: activityAckKey, episodeId: activityEpisodeId };
+  }, [activityAckKey, activityEpisodeId]);
   const containerRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const scrollbarTrackRef = useRef<HTMLDivElement>(null);
@@ -1385,18 +1403,14 @@ export function NativeTerminalPane({
         if (focused && focused !== inputRef.current && isEditableElement(focused)) return;
         inputRef.current?.focus();
         if (targetSessionId && isTauri()) {
-          acknowledgeAgentOutcome(targetSessionId).catch((error: unknown) => {
-            console.warn("Could not acknowledge the agent outcome on focus", { sessionId: targetSessionId, error });
-          });
+          acknowledgeOutcomeOnce(targetSessionId, activityAckRef.current.key, activityAckRef.current.episodeId);
         }
       };
       const handleSessionInteracted = (event: Event) => {
         const interactedSessionId = (event as CustomEvent<{ sessionId?: string }>).detail?.sessionId;
         if (!interactedSessionId || interactedSessionId !== sessionRef.current?.id) return;
         if (targetSessionId && isTauri()) {
-          acknowledgeAgentOutcome(targetSessionId).catch((error: unknown) => {
-            console.warn("Could not acknowledge the agent outcome on input", { sessionId: targetSessionId, error });
-          });
+          acknowledgeOutcomeOnce(targetSessionId, activityAckRef.current.key, activityAckRef.current.episodeId);
         }
       };
       window.addEventListener("focus", handleWindowFocus);
@@ -1419,13 +1433,10 @@ export function NativeTerminalPane({
 
   // A focused pane has been read: the daemon drops the program's done/error outcome. The local
   // mark is cleared by the store marking the completion seen on the same focus.
-  const activityOutcome = activity?.outcome;
   useEffect(() => {
     if (!active || !visible || !targetSessionId || !isTauri()) return;
-    acknowledgeAgentOutcome(targetSessionId).catch((error: unknown) => {
-      console.warn("Could not acknowledge the agent outcome", { sessionId: targetSessionId, error });
-    });
-  }, [active, activityOutcome, targetSessionId, visible]);
+    acknowledgeOutcomeOnce(targetSessionId, activityAckRef.current.key, activityAckRef.current.episodeId);
+  }, [active, activityAckKey, targetSessionId, visible]);
 
   const measureGeometry = useCallback((): GeometryState | null => {
     const element = viewportRef.current;

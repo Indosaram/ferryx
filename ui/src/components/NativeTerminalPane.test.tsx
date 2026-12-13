@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 
 import type { TerminalSession } from "../lib/types";
 import type { TerminalActivity } from "../lib/activity";
+import { resetAgentOutcomeAcksForTest } from "../lib/agentOutcomeAck";
 import {
   resetNativeTerminalLifecycleForTest,
 } from "../lib/nativeTerminalLifecycle";
@@ -195,6 +196,7 @@ beforeEach(() => {
   tauriEventMocks.listeners.clear();
   persistedNativeSessions.clear();
   resetNativeTerminalLifecycleForTest();
+  resetAgentOutcomeAcksForTest();
 });
 
 vi.mock("@tauri-apps/api/window", () => ({
@@ -1754,23 +1756,47 @@ describe("NativeTerminalPane focus, keyboard, and IME prototype contract", () =>
     });
   });
 
-  it("acknowledges on focus without a cached outcome and again when an outcome arrives", async () => {
+  it("sends nothing on focus without an outcome and one acknowledgement for the first visible outcome", async () => {
     const session = createSession("term-session-ack", "daemon-pty-ack");
-    const plain: TerminalActivity = { isAgent: true, state: "done", title: "omo" };
-    const { rerender } = await renderNative(<NativeTerminalPane sessionId="term-session-ack" session={session} activity={plain} active={false} />);
-    expect(tauriCoreMocks.invoke.mock.calls.some(([cmd]) => cmd === "cmd_agent_acknowledge_outcome")).toBe(false);
+    const acknowledgements = () => tauriCoreMocks.invoke.mock.calls.filter(([cmd]) => cmd === "cmd_agent_acknowledge_outcome");
+    const working: TerminalActivity = { isAgent: true, state: "working", title: "omo" };
+    const { rerender } = await renderNative(<NativeTerminalPane sessionId="term-session-ack" session={session} activity={working} active={false} />);
+    const before = acknowledgements().length;
 
     await act(async () => {
-      rerender(<NativeTerminalPane sessionId="term-session-ack" session={session} activity={plain} active />);
+      rerender(<NativeTerminalPane sessionId="term-session-ack" session={session} activity={working} active />);
     });
-    expect(tauriCoreMocks.invoke).toHaveBeenCalledWith("cmd_agent_acknowledge_outcome", { sessionId: "daemon-pty-ack" });
-    const acknowledgements = () => tauriCoreMocks.invoke.mock.calls.filter(([cmd]) => cmd === "cmd_agent_acknowledge_outcome").length;
-    const onFocus = acknowledgements();
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    expect(acknowledgements()).toHaveLength(before);
 
+    const failed: TerminalActivity = { ...working, state: "done", outcome: "error" };
     await act(async () => {
-      rerender(<NativeTerminalPane sessionId="term-session-ack" session={session} activity={{ ...plain, outcome: "error" }} active />);
+      rerender(<NativeTerminalPane sessionId="term-session-ack" session={session} activity={failed} active />);
     });
-    expect(acknowledgements()).toBe(onFocus + 1);
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    expect(acknowledgements().slice(before)).toEqual([["cmd_agent_acknowledge_outcome", { sessionId: "daemon-pty-ack" }]]);
+  });
+
+  it("acknowledges a screen-rule outcome with no daemon key once across repeated focus", async () => {
+    const session = createSession("term-session-local-ack", "daemon-pty-local-ack");
+    const acknowledgements = () => tauriCoreMocks.invoke.mock.calls.filter(
+      ([cmd, args]) => cmd === "cmd_agent_acknowledge_outcome" && (args as { sessionId?: string })?.sessionId === "daemon-pty-local-ack",
+    );
+    const screenRule: TerminalActivity = { isAgent: true, state: "done", title: "omo", outcome: "done" };
+    const { rerender } = await renderNative(<NativeTerminalPane sessionId="term-session-local-ack" session={session} activity={screenRule} active />);
+    await waitFor(() => expect(acknowledgements()).toHaveLength(1));
+    expect(acknowledgements()[0]).toEqual(["cmd_agent_acknowledge_outcome", { sessionId: "daemon-pty-local-ack" }]);
+
+    for (let i = 0; i < 3; i += 1) {
+      await act(async () => { window.dispatchEvent(new Event("focus")); });
+      await act(async () => {
+        rerender(<NativeTerminalPane sessionId="term-session-local-ack" session={session} activity={screenRule} active={false} />);
+      });
+      await act(async () => {
+        rerender(<NativeTerminalPane sessionId="term-session-local-ack" session={session} activity={{ ...screenRule }} active />);
+      });
+    }
+    expect(acknowledgements()).toHaveLength(1);
   });
 
   it("positions the IME input sink at the native cursor receipt", async () => {
