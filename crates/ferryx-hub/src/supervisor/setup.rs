@@ -147,13 +147,14 @@ pub struct SetupOwner {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 /// The intake as clients have always read it. The unified supervisor is the only intake, so
-/// `unified_open` is always true; `legacy` is `stopped` and `origin` `cutover` on an
-/// installation with legacy history (converted at startup), `idle` and `fresh` otherwise.
+/// `unified_open` is always true. On an installation with legacy history `legacy` is `stopped`
+/// and `origin` `cutover` once the startup conversion is recorded, and `converting` /
+/// `upgrade` until then; `idle` and `fresh` without legacy history.
 pub struct SetupIntake {
     pub unified_open: bool,
-    /// `stopped` or `idle`.
+    /// `stopped`, `converting` or `idle`.
     pub legacy: String,
-    /// `fresh` or `cutover`.
+    /// `cutover`, `upgrade` or `fresh`.
     pub origin: String,
     pub legacy_history: bool,
 }
@@ -201,8 +202,12 @@ pub struct SetupStatus {
 }
 
 impl SetupIntake {
-    fn of(legacy_history: bool) -> Self {
-        let (legacy, origin) = if legacy_history { ("stopped", "cutover") } else { ("idle", "fresh") };
+    fn of(legacy_history: bool, converted: bool) -> Self {
+        let (legacy, origin) = match (legacy_history, converted) {
+            (false, _) => ("idle", "fresh"),
+            (true, true) => ("stopped", "cutover"),
+            (true, false) => ("converting", "upgrade"),
+        };
         Self {
             unified_open: true,
             legacy: legacy.to_owned(),
@@ -548,7 +553,7 @@ pub async fn setup_status(
         restart_required,
         owner,
         projects,
-        intake: SetupIntake::of(legacy_history),
+        intake: SetupIntake::of(legacy_history, super::cutover::conversion_recorded(pool).await?),
         auto_cutover: true,
         memory_import,
         adoptable,

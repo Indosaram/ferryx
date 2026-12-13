@@ -300,10 +300,10 @@ async fn a_restart_converts_nothing_twice() {
     assert_eq!(legacy_goal(&pool, "ledger").await, ledger);
 }
 
-/// A legacy turn still running in its pane is awaited: the conversion records nothing until the
-/// pane settles, and its settle (the daemon's observer calls it on idle after working) wakes
-/// the wait. No new legacy turn starts and nothing is graded: the goal's revision and turns are
-/// unchanged and no proposal is left.
+/// A legacy turn still running in its pane is awaited: the conversion records the legacy stop at
+/// once but the unified open only after the pane settles, and the settle (the daemon's observer
+/// calls it on idle after working) wakes the wait. No new legacy turn starts and nothing is
+/// graded: the goal's revision and turns are unchanged and no proposal is left.
 #[tokio::test]
 async fn a_running_legacy_turn_is_awaited_and_no_new_legacy_turn_starts() {
     let pool = upgraded_pool().await;
@@ -322,8 +322,12 @@ async fn a_running_legacy_turn_is_awaited_and_no_new_legacy_turn_starts() {
         .expect("the conversion waits for the running turn")
         .expect("the conversion is alive");
     assert_eq!(lanes, ["ledger"]);
-    // While it waits nothing is recorded and the turn is left alone.
-    assert!(conversion_log(&pool).await.is_empty());
+    // While it waits only the legacy stop is recorded (no legacy turn starts from here on), the
+    // unified open is not, and the turn is left alone.
+    assert_eq!(conversion_log(&pool).await, ["legacy_intake_stopped"]);
+    let (legacy, unified, _, _) = record(&pool).await.unwrap();
+    assert_eq!((legacy.as_str(), unified.as_str()), ("stopped", "closed"));
+    assert!(!cutover::conversion_recorded(&pool).await.unwrap(), "setup reads it as converting");
     assert_eq!(legacy_goal(&pool, "ledger").await, (revision, turns, Some("sent".to_owned())));
     // Another pane settling ends nothing.
     assert!(!cutover::settle_legacy_turn(&pool, "pane-other").await.unwrap());
@@ -409,6 +413,80 @@ async fn unadopted_legacy_lanes_stay_history_and_only_an_adoption_brings_them_ba
     admitted_goal(adopt_work(&pool, &actor("m-adopt", "adopt ledger"), &lane).await.unwrap());
     assert!(crate::supervisor::supervisor_owns_lane(&pool, "ledger").await.unwrap());
     assert!(!crate::supervisor::supervisor_owns_lane(&pool, "nightly").await.unwrap(), "nightly stays history");
+}
+
+/// The device's real leftover shape: legacy lanes left `blocked` with the id of a pane that no
+/// longer runs and no legacy goal row. Adopting through the shared request service probes the
+/// pane: a gone pane is detached and the lane adopted, so adopt-all drains to zero; a pane that
+/// still runs keeps the lane refused as live.
+#[tokio::test]
+async fn blocked_legacy_lanes_with_a_dead_pane_are_adopted_and_adopt_all_drains() {
+    let pool = fresh_pool().await;
+    cutover::note_import(&pool).await.unwrap();
+    for (key, pane) in [("slack-mobile-qa", "01a16282-dead"), ("slack-video-apps", "01a1627f-dead"), ("slack-live", "pane-live")] {
+        insert_lane(&pool, key, "Legacy lane", "lead", REPO, "file marker").await.unwrap();
+        sqlx::query("UPDATE lanes SET status = 'blocked', omo_thread_id = ? WHERE key = ?")
+            .bind(pane)
+            .bind(key)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_goal").await, 0, "no legacy goal row");
+    cutover::convert_at_startup(&pool, DEADLINE).await.unwrap();
+    assert_eq!(crate::supervisor::setup::adoptable_lanes(&pool).await.unwrap(), 3);
+
+    // Without a probe the stale pane reads as a live worker.
+    let refused = adopt_work(&pool, &actor("m-blind", "adopt it"), &AdoptWork {
+        lane_key: "slack-mobile-qa".into(),
+        project_id: None,
+        host_id: None,
+        requirements: Vec::new(),
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code(), "LEGACY_LANE_LIVE", "{refused}");
+
+    let control = Arc::new(RecordingControl::default());
+    *control.result.lock().unwrap() =
+        serde_json::json!({"sessions": [{"sessionId": "pane-live", "state": "working"}]});
+    let context = request::RequestContext {
+        principal: OWNER.into(),
+        adapter: ChannelProvider::Desktop,
+        channel_binding_id: None,
+        control: Some(control.clone()),
+        memory: None,
+    };
+    for lane in crate::supervisor::setup::adoptable_lane_keys(&pool).await.unwrap() {
+        let answer = request::handle(&pool, &context, serde_json::json!({
+            "requestId": format!("adopt-all:{lane}"), "action": "adopt", "payload": {"laneKey": lane}
+        }))
+        .await;
+        match lane.as_str() {
+            "slack-live" => assert_eq!(answer.unwrap_err().code, "LEGACY_LANE_LIVE"),
+            _ => {
+                answer.unwrap();
+            }
+        }
+    }
+    for key in ["slack-mobile-qa", "slack-video-apps"] {
+        assert!(crate::supervisor::supervisor_owns_lane(&pool, key).await.unwrap(), "{key} adopted");
+    }
+    let live: Option<String> = sqlx::query_scalar("SELECT omo_thread_id FROM lanes WHERE key = 'slack-live'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(live.as_deref(), Some("pane-live"), "a running pane is never detached");
+    assert_eq!(crate::supervisor::setup::adoptable_lanes(&pool).await.unwrap(), 1, "only the live lane is left");
+
+    // Once that pane is gone too, adopt-all drains to zero.
+    *control.result.lock().unwrap() = serde_json::json!({"sessions": []});
+    request::handle(&pool, &context, serde_json::json!({
+        "requestId": "adopt-all:slack-live", "action": "adopt", "payload": {"laneKey": "slack-live"}
+    }))
+    .await
+    .unwrap();
+    assert_eq!(crate::supervisor::setup::adoptable_lanes(&pool).await.unwrap(), 0);
 }
 
 /// A fresh hub has no legacy history: the conversion records nothing.

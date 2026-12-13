@@ -8,12 +8,17 @@
 //! legacy lane) is never reopened or sent to here: its work continues in the supervisor goal,
 //! so the owner's reply is left to normal routing, the one conversation, instead of reaching
 //! the legacy pane as a second worker or being swallowed into the fenced lane's history.
+//!
+//! A lane that is legacy history ([`super::runner::legacy_history`]: legacy origin and not
+//! adopted) is never reopened or sent to either: the legacy intake that ran it is gone. The reply
+//! is consumed, recorded `refused` with a `LEGACY_LANE_HISTORICAL` error, and the owner is told
+//! once, through the lane-event delivery, to adopt the lane or submit the work anew.
 use sqlx::SqlitePool;
 
 use super::state::reopen_unless_supervised;
 use crate::agent_control::{AgentControl, AgentOp};
 use crate::error::Result;
-use crate::storage::now_rfc3339;
+use crate::storage::{now_rfc3339, WriteTx};
 
 pub struct OwnerReply<'a> {
     pub channel: &'a str,
@@ -66,6 +71,9 @@ pub async fn intercept(
     let Some((key, status, pane, lead)) = lane else {
         return Ok(false);
     };
+    if super::runner::legacy_history(pool, &key).await? {
+        return refuse_historical(pool, reply, &key, &lead, text).await;
+    }
     let inserted = sqlx::query(
         "INSERT OR IGNORE INTO lane_owner_replies(message_id, lane_key, author_id, text, created_at) VALUES (?, ?, ?, ?, ?)",
     )
@@ -129,6 +137,49 @@ pub async fn intercept(
             .await?;
         }
     }
+    Ok(true)
+}
+
+/// Consumes an owner reply to a lane that is legacy history without reopening or sending
+/// anything: the reply is recorded `refused` and the owner is told once, as a lane event.
+async fn refuse_historical(
+    pool: &SqlitePool,
+    reply: &OwnerReply<'_>,
+    key: &str,
+    lead: &str,
+    text: &str,
+) -> Result<bool> {
+    let refusal = crate::error::HubError::LegacyLaneHistorical(format!(
+        "lane {key} is legacy history and was not reopened; adopt it to continue, or submit the work as a new request"
+    ))
+    .to_string();
+    let now = now_rfc3339();
+    let mut tx = pool.begin_write().await?;
+    let inserted = sqlx::query(
+        "INSERT OR IGNORE INTO lane_owner_replies(message_id, lane_key, author_id, text, state, error, created_at)
+         VALUES (?, ?, ?, ?, 'refused', ?, ?)",
+    )
+    .bind(reply.message_id)
+    .bind(key)
+    .bind(reply.author)
+    .bind(text)
+    .bind(&refusal)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?;
+    if inserted.rows_affected() == 1 {
+        sqlx::query(
+            "INSERT INTO lane_events(lane_key, lead_session_key, kind, body, created_at, release_at) VALUES(?,?,'owner_reply_failed',?,?,?)",
+        )
+        .bind(key)
+        .bind(lead)
+        .bind(&refusal)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
     Ok(true)
 }
 
@@ -294,6 +345,68 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    /// A closed lane of legacy origin (it existed when the startup conversion marked the history)
+    /// is never reopened or sent to: the reply is consumed, recorded refused with the typed code,
+    /// and the owner is told once; a redelivery adds nothing. Once adopted, the lane is the
+    /// supervisor's and the reply takes normal routing.
+    #[tokio::test]
+    async fn an_owner_reply_in_a_closed_legacy_lane_is_a_typed_refusal_that_revives_nothing() {
+        let pool = crate::storage::memory().await.unwrap();
+        finished_lane(&pool, "ledger", LaneStatus::Closed).await;
+        sqlx::query(
+            "INSERT OR IGNORE INTO supervisor_legacy_history(id, source, detected_at) VALUES(1, 'upgrade', ?)",
+        )
+        .bind(now_rfc3339())
+        .execute(&pool)
+        .await
+        .unwrap();
+        crate::supervisor::cutover::convert_at_startup(&pool, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        let control = RecordingControl::default();
+        for _ in 0..2 {
+            assert!(intercept(&pool, &control, &reply("UOWNER", "m1", "pick this up again"))
+                .await
+                .unwrap());
+        }
+        assert!(control.ops().is_empty(), "nothing was sent to the legacy pane");
+        let status: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key = 'ledger'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "closed");
+        let (state, error): (String, Option<String>) = sqlx::query_as(
+            "SELECT state, error FROM lane_owner_replies WHERE message_id = 'm1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(state, "refused");
+        assert!(error.unwrap().starts_with(crate::lanes::runner::LEGACY_LANE_HISTORICAL));
+        let told: Vec<String> = sqlx::query_scalar(
+            "SELECT body FROM lane_events WHERE lane_key = 'ledger' AND kind = 'owner_reply_failed'",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(told.len(), 1, "the owner is told once");
+        assert!(told[0].starts_with(crate::lanes::runner::LEGACY_LANE_HISTORICAL));
+
+        // A lane created after the conversion is not history: the owner's reply reopens it.
+        finished_lane(&pool, "fresh", LaneStatus::Failed).await;
+        sqlx::query("UPDATE lanes SET thread_channel_id = 'slack:C1:222.2' WHERE key = 'fresh'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let fresh = OwnerReply { thread_ts: "222.2", ..reply("UOWNER", "m2", "again") };
+        assert!(intercept(&pool, &control, &fresh).await.unwrap());
+        let status: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key = 'fresh'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "working");
     }
 
     #[tokio::test]

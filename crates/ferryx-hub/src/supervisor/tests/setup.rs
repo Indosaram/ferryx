@@ -333,7 +333,16 @@ mod status {
         provision_identity(&pool, OWNER).await.unwrap();
         assert_eq!(next(&pool, ready()).await, NextAction::MapProjects);
         provision_owner(&pool, OWNER, "qa-supervisor", REPO, HOST, DIR).await.unwrap();
-        // No cutover step: the legacy intake is gone, and the startup conversion records it.
+        // No cutover step: the legacy intake is gone, and the startup conversion records it. Until
+        // it is recorded the status says the conversion is still running.
+        let converting = setup_status(&pool, ready()).await.unwrap();
+        assert_eq!(
+            (converting.intake.legacy.as_str(), converting.intake.origin.as_str()),
+            ("converting", "upgrade")
+        );
+        crate::supervisor::cutover::convert_at_startup(&pool, std::time::Duration::from_secs(10))
+            .await
+            .unwrap();
         let converted = setup_status(&pool, ready()).await.unwrap();
         assert_eq!(converted.next_action, NextAction::Adopt);
         assert_eq!(converted.projects, 1);

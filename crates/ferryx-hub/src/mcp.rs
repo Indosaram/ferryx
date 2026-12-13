@@ -510,6 +510,16 @@ async fn call_tool(
             // An admitted goal's lane is driven only by the hub's supervisor dispatcher; a
             // legacy drive would launch a second worker.
             refuse_supervisor_owned(context, &key, "the hub dispatcher drives it").await?;
+            // A lane of the gone legacy intake is history until adopted: never driven here.
+            if crate::lanes::runner::legacy_history(&context.pool, &key)
+                .await
+                .map_err(|error| error.to_string())?
+            {
+                return Err(crate::error::HubError::LegacyLaneHistorical(format!(
+                    "lane {key} is legacy history and is not driven; adopt it to continue"
+                ))
+                .to_string());
+            }
             let runner = LaneRunner {
                 pool: context.pool.clone(),
                 control: Arc::clone(&context.control),
@@ -889,6 +899,48 @@ mod tests {
 
     /// Beside a standby daemon, supervisor state (reads and local writes) is refused with the
     /// holder; agent tools still act on this machine's panes.
+    /// `lane.drive` on an unadopted lane of legacy origin is a typed refusal that launches and
+    /// sends nothing and leaves the lane as it was.
+    #[tokio::test]
+    async fn lane_drive_refuses_an_unadopted_legacy_lane() {
+        use crate::lanes::state::{insert_lane, status_of, LaneStatus};
+        let control = Arc::new(RecordingControl::default());
+        let pool = crate::storage::memory().await.unwrap();
+        insert_lane(&pool, "ledger", "Ledger", "lead", "/repo", "file marker")
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT OR IGNORE INTO supervisor_legacy_history(id, source, detected_at) VALUES(1, 'upgrade', ?)",
+        )
+        .bind(crate::storage::now_rfc3339())
+        .execute(&pool)
+        .await
+        .unwrap();
+        crate::supervisor::cutover::convert_at_startup(&pool, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        let launcher = Arc::new(FixedLauncher::new("pane"));
+        let context = McpContext {
+            control: control.clone(),
+            launcher: launcher.clone(),
+            pool: pool.clone(),
+            meta_session_id: "meta".into(),
+            tracker_token: "t".into(),
+            owner_route: None,
+        };
+        let drive = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"lane.drive",
+            "arguments":{"key":"ledger"}}});
+        let refused = dispatch(&context, &drive).await;
+        assert!(
+            refused.to_string().contains(crate::lanes::runner::LEGACY_LANE_HISTORICAL),
+            "{refused}"
+        );
+        assert!(control.ops.lock().unwrap().is_empty(), "nothing reached a pane");
+        assert!(launcher.launched.lock().unwrap().is_empty(), "nothing was launched");
+        assert!(launcher.lanes.lock().unwrap().is_empty(), "no lane was launched");
+        assert_eq!(status_of(&pool, "ledger").await.unwrap(), Some(LaneStatus::Queued));
+    }
+
     #[tokio::test]
     async fn on_standby_supervisor_reads_and_writes_are_refused_with_the_holder() {
         let control = Arc::new(RecordingControl::default());

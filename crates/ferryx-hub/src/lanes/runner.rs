@@ -14,9 +14,10 @@ use super::state::{self, set_host, transition, LaneStatus};
 use crate::agent_control::{AgentControl, AgentOp, TaskLauncher};
 use crate::error::{HubError, Result};
 
-/// Code of a refused drive of a lane under a legacy goal contract. The legacy intake that drove
-/// such lanes is gone; the lane is history until an explicit adoption moves its work to the
-/// unified supervisor.
+/// Code of a refused drive, reopen or send to a legacy lane: one under a legacy goal contract, or
+/// one of legacy origin ([`crate::supervisor::cutover::legacy_history_lane`]). The legacy intake
+/// that drove such lanes is gone; the lane is history until an explicit adoption moves its work
+/// to the unified supervisor.
 pub const LEGACY_LANE_HISTORICAL: &str = "LEGACY_LANE_HISTORICAL";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,12 +49,12 @@ impl LaneRunner {
         if super::pause::is_paused(&self.pool, key).await? {
             return Err(HubError::message(format!("lane {key} is paused")));
         }
-        // A lane under a legacy goal contract was the owner's legacy supervision. That intake no
-        // longer exists, so the lane is never driven again: only an adoption moves its work.
-        // Lanes without one (cron remediation, tracker issues) keep running.
-        if supervised_by_legacy_goal(&self.pool, key).await? {
-            return Err(HubError::message(format!(
-                "{LEGACY_LANE_HISTORICAL}: lane {key} is under a legacy goal, which is history now that the legacy intake is gone; adopt it to continue"
+        // A lane of legacy origin, or under a legacy goal contract, was the owner's legacy
+        // supervision. That intake no longer exists, so the lane is never driven again: only an
+        // adoption moves its work. Lanes created since (cron remediation, tracker issues) run.
+        if legacy_history(&self.pool, key).await? {
+            return Err(HubError::LegacyLaneHistorical(format!(
+                "lane {key} is legacy history now that the legacy intake is gone; adopt it to continue"
             )));
         }
         let mut session_id = pane.unwrap_or_default();
@@ -296,13 +297,15 @@ impl LaneRunner {
 }
 
 /// The lane carries a legacy goal contract that is not off: owner supervision.
-async fn supervised_by_legacy_goal(pool: &SqlitePool, key: &str) -> Result<bool> {
-    Ok(sqlx::query_scalar(
+/// Whether lane `key` is legacy history: of legacy origin, or under a legacy goal contract.
+pub async fn legacy_history(pool: &SqlitePool, key: &str) -> Result<bool> {
+    let goal: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM lane_goal WHERE lane_key = ? AND mode <> 'off')",
     )
     .bind(key)
     .fetch_one(pool)
-    .await?)
+    .await?;
+    Ok(goal || crate::supervisor::cutover::legacy_history_lane(pool, key).await?)
 }
 
 #[cfg(test)]
@@ -556,11 +559,51 @@ mod tests {
             thresholds: GuardThresholds { load_alert: 10.0, mem_free_min_pct: 10, disk_free_min_gb: 1, lanes_max: 4 },
         };
         let refused = runner.drive("lane-goal").await.unwrap_err();
-        assert!(refused.to_string().contains(LEGACY_LANE_HISTORICAL), "{refused}");
+        assert!(matches!(refused, HubError::LegacyLaneHistorical(_)), "{refused:?}");
+        assert_eq!(refused.code(), Some(LEGACY_LANE_HISTORICAL));
         assert!(control.ops().is_empty(), "nothing was launched or sent");
         assert_eq!(state::status_of(&pool, "lane-goal").await.unwrap(), Some(LaneStatus::Queued));
         // A lane without a legacy goal (a cron remediation lane) still runs.
         let report = runner.drive("lane-cron").await.unwrap();
+        assert_eq!(report.status, LaneStatus::Working);
+    }
+
+    /// The device's lanes carry no legacy goal: a lane of legacy origin (it existed when the
+    /// startup conversion marked the history) is refused, typed, until adopted, while a lane
+    /// created after the conversion runs.
+    #[tokio::test]
+    async fn a_legacy_origin_lane_without_a_goal_is_history_and_a_later_lane_runs() {
+        let pool = crate::storage::memory().await.unwrap();
+        state::insert_lane(&pool, "lane-old", "work", "lead", "/repo", "merged acme/app#1")
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT OR IGNORE INTO supervisor_legacy_history(id, source, detected_at) VALUES(1, 'upgrade', ?)",
+        )
+        .bind(crate::storage::now_rfc3339())
+        .execute(&pool)
+        .await
+        .unwrap();
+        crate::supervisor::cutover::convert_at_startup(&pool, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        state::insert_lane(&pool, "lane-new", "work", "lead", "/repo", "merged acme/app#1")
+            .await
+            .unwrap();
+        let control = Arc::new(RecordingControl::default());
+        *control.result.lock().unwrap() = json!({"session": {"screen": {"text": "", "revision": "1"}}});
+        let runner = LaneRunner {
+            pool: pool.clone(),
+            control: control.clone(),
+            launcher: Arc::new(FixedLauncher::new("pane-x")),
+            load: HostLoad { load: 0.1, mem_free_pct: 50, disk_free_gb: 100, active_lanes: 0 },
+            thresholds: GuardThresholds { load_alert: 10.0, mem_free_min_pct: 10, disk_free_min_gb: 1, lanes_max: 4 },
+        };
+        let refused = runner.drive("lane-old").await.unwrap_err();
+        assert_eq!(refused.code(), Some(LEGACY_LANE_HISTORICAL), "{refused:?}");
+        assert!(control.ops().is_empty(), "nothing was launched or sent");
+        assert_eq!(state::status_of(&pool, "lane-old").await.unwrap(), Some(LaneStatus::Queued));
+        let report = runner.drive("lane-new").await.unwrap();
         assert_eq!(report.status, LaneStatus::Working);
     }
 
