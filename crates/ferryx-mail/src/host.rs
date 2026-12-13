@@ -148,6 +148,16 @@ pub enum MailEvent {
         content: Option<String>,
         error: Option<String>,
     },
+    /// A first-time sender arrived in Inbox and is waiting for Gatekeeper screening.
+    #[serde(rename_all = "camelCase")]
+    GatekeeperPending {
+        account_id: String,
+        sender_email: String,
+        sender_name: Option<String>,
+        email_id: String,
+        subject: String,
+        pending_count: u32,
+    },
 }
 
 pub type EventSender = tokio::sync::broadcast::Sender<MailEvent>;
@@ -457,6 +467,31 @@ fn map_event(event_type: &str, account_id: String, provider: String, reason: Str
                 event: provider,
                 content: detail.get("content").and_then(|v| v.as_str()).map(str::to_owned),
                 error: detail.get("error").and_then(|v| v.as_str()).map(str::to_owned),
+            }
+        }
+        "gatekeeperPending" => {
+            let detail: serde_json::Value = serde_json::from_str(&reason).unwrap_or_default();
+            MailEvent::GatekeeperPending {
+                account_id,
+                sender_email: provider,
+                sender_name: detail
+                    .get("senderName")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
+                email_id: detail
+                    .get("emailId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                subject: detail
+                    .get("subject")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                pending_count: detail
+                    .get("pendingCount")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or_default() as u32,
             }
         }
         other => {

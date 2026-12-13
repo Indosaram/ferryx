@@ -23,6 +23,7 @@ fn acc01_outlook_completion_replaces_existing_account_and_preserves_folder() {
             redirect_uri: "http://localhost".into(),
             expected_google_sub: None,
             reauthorize_account_id: Some("acc01-existing".into()),
+            scope_profile: None,
             created_at: Instant::now(),
         },
     );

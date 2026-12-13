@@ -244,6 +244,115 @@ pub fn set_test_root_certs_for_fixture(roots: Option<rustls::RootCertStore>) {
     }
 }
 
+/// Structured server-side IMAP `UID SEARCH` criteria (RFC 3501 §6.4.4).
+#[derive(Debug, Clone, Default)]
+pub struct ImapSearchCriteria {
+    pub text: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub subject: Option<String>,
+    pub since: Option<String>,
+    pub before: Option<String>,
+    pub is_unread: Option<bool>,
+    pub is_starred: Option<bool>,
+}
+
+fn escape_imap_quoted(value: &str) -> String {
+    let cleaned: String = value
+        .chars()
+        .filter(|ch| !matches!(ch, '\r' | '\n' | '\0'))
+        .collect();
+    let escaped = cleaned.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+fn format_imap_date(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let date = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
+        .ok()
+        .or_else(|| {
+            chrono::DateTime::parse_from_rfc3339(trimmed)
+                .ok()
+                .map(|dt| dt.date_naive())
+        })?;
+    Some(date.format("%d-%b-%Y").to_string())
+}
+
+/// Build an RFC 3501 SEARCH query string from structured criteria.
+/// Returns `None` when no criteria were provided.
+pub fn build_imap_search_query(criteria: &ImapSearchCriteria) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(from) = criteria.from.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("FROM {}", escape_imap_quoted(from)));
+    }
+    if let Some(to) = criteria.to.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("TO {}", escape_imap_quoted(to)));
+    }
+    if let Some(subject) = criteria.subject.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("SUBJECT {}", escape_imap_quoted(subject)));
+    }
+    if let Some(since) = criteria.since.as_deref().and_then(format_imap_date) {
+        parts.push(format!("SINCE {since}"));
+    }
+    if let Some(before) = criteria.before.as_deref().and_then(format_imap_date) {
+        parts.push(format!("BEFORE {before}"));
+    }
+    match criteria.is_unread {
+        Some(true) => parts.push("UNSEEN".to_string()),
+        Some(false) => parts.push("SEEN".to_string()),
+        None => {}
+    }
+    if criteria.is_starred == Some(true) {
+        parts.push("FLAGGED".to_string());
+    }
+    if let Some(text) = criteria.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("TEXT {}", escape_imap_quoted(text)));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
+fn parse_fetch_envelope(msg: &imap::types::Fetch) -> Option<ImapEnvelope> {
+    let envelope = msg.envelope()?;
+    let attachments = msg
+        .bodystructure()
+        .map(|body| collect_attachments(body, &[]))
+        .unwrap_or_default();
+    Some(ImapEnvelope {
+        uid: msg.uid.unwrap_or(0),
+        message_id: envelope
+            .message_id
+            .as_ref()
+            .map(|m| String::from_utf8_lossy(m).to_string())
+            .unwrap_or_default(),
+        in_reply_to: envelope
+            .in_reply_to
+            .as_ref()
+            .map(|m| String::from_utf8_lossy(m).to_string()),
+        subject: envelope
+            .subject
+            .as_ref()
+            .map(|s| decode_rfc2047_header(s))
+            .unwrap_or_default(),
+        from_address: extract_first_address(&envelope.from),
+        from_name: extract_first_name(&envelope.from),
+        to_addresses: extract_addresses(&envelope.to),
+        cc_addresses: extract_addresses(&envelope.cc),
+        date: envelope
+            .date
+            .as_ref()
+            .map(|d| String::from_utf8_lossy(d).to_string())
+            .unwrap_or_default(),
+        flags: msg.flags().iter().map(|f| format!("{:?}", f)).collect(),
+        size: msg.size.unwrap_or(0),
+        has_attachments: !attachments.is_empty(),
+        attachments,
+    })
+}
+
 impl ImapClient {
     /// Returns true once the underlying TCP/TLS stream has hit an I/O or EOF drop
     /// and cannot safely carry further IMAP commands.
@@ -482,46 +591,101 @@ impl ImapClient {
 
         let mut envelopes = Vec::new();
         for msg in messages.iter() {
-            if let Some(envelope) = msg.envelope() {
-                let attachments = msg
-                    .bodystructure()
-                    .map(|body| collect_attachments(body, &[]))
-                    .unwrap_or_default();
-
-                envelopes.push(ImapEnvelope {
-                    uid: msg.uid.unwrap_or(0),
-                    message_id: envelope
-                        .message_id
-                        .as_ref()
-                        .map(|m| String::from_utf8_lossy(m).to_string())
-                        .unwrap_or_default(),
-                    in_reply_to: envelope
-                        .in_reply_to
-                        .as_ref()
-                        .map(|m| String::from_utf8_lossy(m).to_string()),
-                    subject: envelope
-                        .subject
-                        .as_ref()
-                        .map(|s| decode_rfc2047_header(s))
-                        .unwrap_or_default(),
-                    from_address: extract_first_address(&envelope.from),
-                    from_name: extract_first_name(&envelope.from),
-                    to_addresses: extract_addresses(&envelope.to),
-                    cc_addresses: extract_addresses(&envelope.cc),
-                    date: envelope
-                        .date
-                        .as_ref()
-                        .map(|d| String::from_utf8_lossy(d).to_string())
-                        .unwrap_or_default(),
-                    flags: msg.flags().iter().map(|f| format!("{:?}", f)).collect(),
-                    size: msg.size.unwrap_or(0),
-                    has_attachments: !attachments.is_empty(),
-                    attachments,
-                });
+            if let Some(env) = parse_fetch_envelope(msg) {
+                envelopes.push(env);
             }
         }
 
         envelopes.reverse();
+        Ok(envelopes)
+    }
+
+    /// Read-only server-side `UID SEARCH` via `EXAMINE` (never mutates `\Seen` or mailbox state).
+    /// Returns matching UIDs sorted descending (newest first), capped at `limit`, along with UIDVALIDITY.
+    pub fn uid_search_folder(
+        &mut self,
+        folder: &str,
+        criteria: &ImapSearchCriteria,
+        limit: usize,
+    ) -> Result<(Vec<u32>, u32), AppError> {
+        let Some(query) = build_imap_search_query(criteria) else {
+            return Ok((Vec::new(), 0));
+        };
+        let mailbox = self
+            .session()
+            .examine(folder)
+            .map_err(|e| AppError::Network(format!("Failed to examine folder {folder}: {e}")))?;
+        // EXAMINE opens read-only; force subsequent write paths to re-SELECT.
+        self.selected_folder = None;
+        let uid_validity = mailbox.uid_validity.unwrap_or(0);
+        if mailbox.exists == 0 {
+            return Ok((Vec::new(), uid_validity));
+        }
+
+        let has_non_ascii = !query.is_ascii();
+        let uids = if has_non_ascii {
+            let utf8_query = format!("CHARSET UTF-8 {query}");
+            match self.session().uid_search(&utf8_query) {
+                Ok(found) => found,
+                Err(_) => {
+                    // Fallback for servers that reject CHARSET UTF-8: retry ASCII-only query if possible.
+                    let ascii_query: String = query.chars().filter(char::is_ascii).collect();
+                    let ascii_trimmed = ascii_query.trim();
+                    if ascii_trimmed.is_empty() {
+                        return Ok((Vec::new(), uid_validity));
+                    }
+                    self.session()
+                        .uid_search(ascii_trimmed)
+                        .map_err(|e| AppError::Network(format!("UID SEARCH failed: {e}")))?
+                }
+            }
+        } else {
+            self.session()
+                .uid_search(&query)
+                .map_err(|e| AppError::Network(format!("UID SEARCH failed: {e}")))?
+        };
+
+        let mut sorted: Vec<u32> = uids.into_iter().filter(|&u| u > 0).collect();
+        sorted.sort_unstable_by(|a, b| b.cmp(a));
+        if limit > 0 && sorted.len() > limit {
+            sorted.truncate(limit);
+        }
+        Ok((sorted, uid_validity))
+    }
+
+    /// Fetch envelopes for an explicit list of UIDs in read-only mode (`EXAMINE`),
+    /// chunked into batches of 100 to respect IMAP command length limits.
+    pub fn fetch_envelopes_by_uids(
+        &mut self,
+        folder: &str,
+        uids: &[u32],
+    ) -> Result<Vec<ImapEnvelope>, AppError> {
+        if uids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.session()
+            .examine(folder)
+            .map_err(|e| AppError::Network(format!("Failed to examine folder {folder}: {e}")))?;
+        self.selected_folder = None;
+
+        let mut envelopes = Vec::with_capacity(uids.len());
+        for chunk in uids.chunks(100) {
+            let uid_set = chunk
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let fetches = self
+                .session()
+                .uid_fetch(&uid_set, "(UID FLAGS ENVELOPE RFC822.SIZE BODYSTRUCTURE)")
+                .map_err(|e| AppError::Network(format!("UID FETCH by uids failed: {e}")))?;
+            for msg in fetches.iter() {
+                if let Some(env) = parse_fetch_envelope(msg) {
+                    envelopes.push(env);
+                }
+            }
+        }
+        envelopes.sort_by(|a, b| b.uid.cmp(&a.uid));
         Ok(envelopes)
     }
 
@@ -562,42 +726,8 @@ impl ImapClient {
             if uid <= since_uid {
                 continue;
             }
-            if let Some(envelope) = msg.envelope() {
-                let attachments = msg
-                    .bodystructure()
-                    .map(|body| collect_attachments(body, &[]))
-                    .unwrap_or_default();
-
-                envelopes.push(ImapEnvelope {
-                    uid,
-                    message_id: envelope
-                        .message_id
-                        .as_ref()
-                        .map(|m| String::from_utf8_lossy(m).to_string())
-                        .unwrap_or_default(),
-                    in_reply_to: envelope
-                        .in_reply_to
-                        .as_ref()
-                        .map(|m| String::from_utf8_lossy(m).to_string()),
-                    subject: envelope
-                        .subject
-                        .as_ref()
-                        .map(|s| decode_rfc2047_header(s))
-                        .unwrap_or_default(),
-                    from_address: extract_first_address(&envelope.from),
-                    from_name: extract_first_name(&envelope.from),
-                    to_addresses: extract_addresses(&envelope.to),
-                    cc_addresses: extract_addresses(&envelope.cc),
-                    date: envelope
-                        .date
-                        .as_ref()
-                        .map(|d| String::from_utf8_lossy(d).to_string())
-                        .unwrap_or_default(),
-                    flags: msg.flags().iter().map(|f| format!("{:?}", f)).collect(),
-                    size: msg.size.unwrap_or(0),
-                    has_attachments: !attachments.is_empty(),
-                    attachments,
-                });
+            if let Some(env) = parse_fetch_envelope(msg) {
+                envelopes.push(env);
             }
         }
 
@@ -694,42 +824,8 @@ impl ImapClient {
 
         let mut envelopes = Vec::new();
         for msg in messages.iter() {
-            if let Some(envelope) = msg.envelope() {
-                let attachments = msg
-                    .bodystructure()
-                    .map(|body| collect_attachments(body, &[]))
-                    .unwrap_or_default();
-
-                envelopes.push(ImapEnvelope {
-                    uid: msg.uid.unwrap_or(0),
-                    message_id: envelope
-                        .message_id
-                        .as_ref()
-                        .map(|m| String::from_utf8_lossy(m).to_string())
-                        .unwrap_or_default(),
-                    in_reply_to: envelope
-                        .in_reply_to
-                        .as_ref()
-                        .map(|m| String::from_utf8_lossy(m).to_string()),
-                    subject: envelope
-                        .subject
-                        .as_ref()
-                        .map(|s| decode_rfc2047_header(s))
-                        .unwrap_or_default(),
-                    from_address: extract_first_address(&envelope.from),
-                    from_name: extract_first_name(&envelope.from),
-                    to_addresses: extract_addresses(&envelope.to),
-                    cc_addresses: extract_addresses(&envelope.cc),
-                    date: envelope
-                        .date
-                        .as_ref()
-                        .map(|d| String::from_utf8_lossy(d).to_string())
-                        .unwrap_or_default(),
-                    flags: msg.flags().iter().map(|f| format!("{:?}", f)).collect(),
-                    size: msg.size.unwrap_or(0),
-                    has_attachments: !attachments.is_empty(),
-                    attachments,
-                });
+            if let Some(env) = parse_fetch_envelope(msg) {
+                envelopes.push(env);
             }
         }
 
@@ -1779,5 +1875,26 @@ mod tests {
         // Logout on a broken connection must settle immediately without blocking.
         client.logout().unwrap();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn test_build_imap_search_query_formats_and_escapes_criteria() {
+        assert_eq!(build_imap_search_query(&ImapSearchCriteria::default()), None);
+
+        let criteria = ImapSearchCriteria {
+            text: Some("quarterly \"report\"".to_string()),
+            from: Some("alice@example.com".to_string()),
+            to: Some("team@example.com".to_string()),
+            subject: Some("Q4\\Summary\r\n".to_string()),
+            since: Some("2026-01-15".to_string()),
+            before: Some("2026-12-31T23:59:59Z".to_string()),
+            is_unread: Some(true),
+            is_starred: Some(true),
+        };
+        let q = build_imap_search_query(&criteria).unwrap();
+        assert_eq!(
+            q,
+            "FROM \"alice@example.com\" TO \"team@example.com\" SUBJECT \"Q4\\\\Summary\" SINCE 15-Jan-2026 BEFORE 31-Dec-2026 UNSEEN FLAGGED TEXT \"quarterly \\\"report\\\"\""
+        );
     }
 }

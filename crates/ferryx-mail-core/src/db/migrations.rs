@@ -102,8 +102,246 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
     run_mig!(56, migrate_v56);
     run_mig!(57, migrate_v57);
     run_mig!(58, migrate_v58);
+    run_mig!(59, migrate_v59);
 
     let _ = ver;
+    Ok(())
+}
+
+fn table_exists(conn: &Connection, table: &str) -> bool {
+    conn.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1")
+        .and_then(|mut stmt| stmt.exists([table]))
+        .unwrap_or(false)
+}
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> bool {
+    if !table_exists(conn, table) {
+        return false;
+    }
+    let sql = format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1");
+    conn.prepare(&sql)
+        .and_then(|mut stmt| stmt.exists([column]))
+        .unwrap_or(false)
+}
+
+fn normalize_backfill_email(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let addr = if let (Some(lt), Some(gt)) = (trimmed.rfind('<'), trimmed.rfind('>')) {
+        if lt < gt {
+            &trimmed[lt + 1..gt]
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    let cleaned = addr.trim().trim_matches('"').trim_matches('\'').to_ascii_lowercase();
+    if cleaned.contains('@') && !cleaned.contains(char::is_whitespace) {
+        Some(cleaned)
+    } else {
+        None
+    }
+}
+
+/// Wave 3 schema upgrade:
+/// - Gatekeeper sender screening (`sender_screening`) with zero-false-positive backfill
+/// - Multi-resource OAuth token metadata (`account_oauth_tokens`)
+/// - Multi-provider calendar columns (`google_calendars`, `calendar_events`, `calendar_sync_state`, `accounts`)
+/// - `pending_mutations` CHECK constraint expanded with `'calendar_move'`
+pub(crate) fn migrate_v59(conn: &Connection) -> Result<(), AppError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS sender_screening (
+            account_id TEXT NOT NULL,
+            sender_email TEXT NOT NULL,
+            sender_name TEXT,
+            status TEXT NOT NULL CHECK(status IN ('pending', 'approved', 'blocked')),
+            first_email_id TEXT,
+            first_seen_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+            decided_at TEXT,
+            PRIMARY KEY (account_id, sender_email),
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_sender_screening_status
+            ON sender_screening(account_id, status);
+
+        CREATE TABLE IF NOT EXISTS account_oauth_tokens (
+            account_id TEXT NOT NULL,
+            resource TEXT NOT NULL,
+            scopes TEXT NOT NULL DEFAULT '',
+            expires_at TEXT,
+            updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+            PRIMARY KEY (account_id, resource),
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+        );",
+    )?;
+
+    // Backfill approved senders: self emails, contacts, existing non-spam/non-trash senders.
+    if table_exists(conn, "accounts") {
+        conn.execute_batch(
+            "INSERT OR IGNORE INTO sender_screening
+                 (account_id, sender_email, sender_name, status, first_seen_at, decided_at)
+             SELECT id, LOWER(TRIM(email)), display_name, 'approved',
+                    strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             FROM accounts
+             WHERE email IS NOT NULL AND TRIM(email) != '';",
+        )?;
+    }
+
+    if table_exists(conn, "contacts") {
+        conn.execute_batch(
+            "INSERT OR IGNORE INTO sender_screening
+                 (account_id, sender_email, sender_name, status, first_seen_at, decided_at)
+             SELECT account_id, LOWER(TRIM(email)), name, 'approved',
+                    strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             FROM contacts
+             WHERE email IS NOT NULL AND TRIM(email) != '';",
+        )?;
+    }
+
+    if table_exists(conn, "emails") && table_exists(conn, "folders") && table_has_column(conn, "folders", "folder_type") {
+        conn.execute_batch(
+            "INSERT OR IGNORE INTO sender_screening
+                 (account_id, sender_email, sender_name, status, first_email_id, first_seen_at, decided_at)
+             SELECT e.account_id, LOWER(TRIM(e.from_address)), MAX(e.from_name), 'approved',
+                    MIN(e.id), strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             FROM emails e
+             INNER JOIN folders f ON f.id = e.folder_id
+             WHERE LOWER(f.folder_type) NOT IN ('spam', 'trash')
+               AND e.from_address IS NOT NULL AND TRIM(e.from_address) != ''
+             GROUP BY e.account_id, LOWER(TRIM(e.from_address));",
+        )?;
+
+        // Backfill recipients from Sent folders (handles JSON arrays and legacy raw strings).
+        let sent_rows: Vec<(String, Option<String>, Option<String>)> = {
+            let mut stmt = conn.prepare(
+                "SELECT e.account_id, e.to_addresses, e.cc_addresses
+                 FROM emails e
+                 INNER JOIN folders f ON f.id = e.folder_id
+                 WHERE LOWER(f.folder_type) = 'sent'",
+            )?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        {
+            let mut insert_approved = conn.prepare(
+                "INSERT OR IGNORE INTO sender_screening
+                     (account_id, sender_email, status, first_seen_at, decided_at)
+                 VALUES (?1, ?2, 'approved', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+            )?;
+            for (account_id, to_raw, cc_raw) in sent_rows {
+                for field in [to_raw, cc_raw].into_iter().flatten() {
+                    if let Ok(list) = serde_json::from_str::<Vec<String>>(&field) {
+                        for entry in list {
+                            if let Some(addr) = normalize_backfill_email(&entry) {
+                                let _ = insert_approved.execute(rusqlite::params![&account_id, &addr]);
+                            }
+                        }
+                    } else {
+                        for part in field.split(',') {
+                            if let Some(addr) = normalize_backfill_email(part) {
+                                let _ = insert_approved.execute(rusqlite::params![&account_id, &addr]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Multi-provider calendar columns (idempotent checks; skip tables absent in partial fixtures).
+    for (table, column, ddl) in [
+        ("accounts", "caldav_url", "ALTER TABLE accounts ADD COLUMN caldav_url TEXT;"),
+        ("accounts", "caldav_username", "ALTER TABLE accounts ADD COLUMN caldav_username TEXT;"),
+        (
+            "google_calendars",
+            "provider",
+            "ALTER TABLE google_calendars ADD COLUMN provider TEXT NOT NULL DEFAULT 'google';",
+        ),
+        (
+            "google_calendars",
+            "collection_url",
+            "ALTER TABLE google_calendars ADD COLUMN collection_url TEXT;",
+        ),
+        (
+            "google_calendars",
+            "ctag",
+            "ALTER TABLE google_calendars ADD COLUMN ctag TEXT;",
+        ),
+        (
+            "google_calendars",
+            "can_edit",
+            "ALTER TABLE google_calendars ADD COLUMN can_edit INTEGER NOT NULL DEFAULT 1;",
+        ),
+        (
+            "calendar_events",
+            "etag",
+            "ALTER TABLE calendar_events ADD COLUMN etag TEXT;",
+        ),
+        (
+            "calendar_events",
+            "raw_ics",
+            "ALTER TABLE calendar_events ADD COLUMN raw_ics TEXT;",
+        ),
+        (
+            "calendar_sync_state",
+            "ctag",
+            "ALTER TABLE calendar_sync_state ADD COLUMN ctag TEXT;",
+        ),
+    ] {
+        if table_exists(conn, table) && !table_has_column(conn, table, column) {
+            conn.execute(ddl, [])?;
+        }
+    }
+
+    // Expand pending_mutations CHECK constraint to allow 'calendar_move'.
+    if table_exists(conn, "pending_mutations") {
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS pending_mutations_v59;
+            CREATE TABLE pending_mutations_v59 (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                email_uid INTEGER,
+                folder_path TEXT,
+                mutation_type TEXT NOT NULL CHECK(mutation_type IN (
+                    'mark_read', 'mark_unread', 'star', 'unstar', 'move', 'delete',
+                    'calendar_rsvp', 'calendar_rsvp_reply',
+                    'calendar_create', 'calendar_update', 'calendar_delete', 'calendar_move'
+                )),
+                target_folder TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                calendar_event_id TEXT,
+                payload_json TEXT,
+                UNIQUE(account_id, folder_path, email_uid, mutation_type)
+            );
+            INSERT INTO pending_mutations_v59
+                (id, account_id, email_uid, folder_path, mutation_type, target_folder,
+                 created_at, calendar_event_id, payload_json)
+                SELECT id, account_id, email_uid, folder_path, mutation_type,
+                       target_folder, created_at, calendar_event_id, payload_json
+                FROM pending_mutations;
+            DROP TABLE pending_mutations;
+            ALTER TABLE pending_mutations_v59 RENAME TO pending_mutations;
+            CREATE INDEX IF NOT EXISTS idx_pending_mutations_account ON pending_mutations(account_id);
+            CREATE INDEX IF NOT EXISTS idx_pending_mutations_cal_event ON pending_mutations(calendar_event_id)
+                WHERE calendar_event_id IS NOT NULL;
+            CREATE UNIQUE INDEX IF NOT EXISTS uniq_pending_mutations_cal
+                ON pending_mutations(account_id, calendar_event_id, mutation_type)
+                WHERE calendar_event_id IS NOT NULL;",
+        )?;
+    }
+
+    if table_exists(conn, "app_settings") {
+        conn.execute_batch(
+            "INSERT OR IGNORE INTO app_settings (key, value) VALUES ('mail.gatekeeper_enabled', 'false');",
+        )?;
+    }
+
+    conn.execute_batch("INSERT OR IGNORE INTO schema_version(version) VALUES(59);")?;
     Ok(())
 }
 
@@ -1767,6 +2005,79 @@ mod tests {
             .unwrap();
         assert_eq!(id, "2.1");
         assert_eq!(part_id, "2.1");
+    }
+
+    #[test]
+    fn test_migrate_v59_gatekeeper_backfill_and_calendar_move() {
+        let conn = setup_test_db();
+
+        // Verify pending_mutations accepts 'calendar_move' after v59
+        conn.execute(
+            "INSERT INTO pending_mutations (id, account_id, mutation_type, calendar_event_id, payload_json)
+             VALUES ('mut-move-1', 'acc1', 'calendar_move', 'evt-1', '{}')",
+            [],
+        )
+        .expect("calendar_move must be allowed by pending_mutations CHECK");
+
+        // Verify new columns exist
+        assert!(super::table_has_column(&conn, "accounts", "caldav_url"));
+        assert!(super::table_has_column(&conn, "accounts", "caldav_username"));
+        assert!(super::table_has_column(&conn, "google_calendars", "provider"));
+        assert!(super::table_has_column(&conn, "google_calendars", "collection_url"));
+        assert!(super::table_has_column(&conn, "google_calendars", "ctag"));
+        assert!(super::table_has_column(&conn, "google_calendars", "can_edit"));
+        assert!(super::table_has_column(&conn, "calendar_events", "etag"));
+        assert!(super::table_has_column(&conn, "calendar_events", "raw_ics"));
+        assert!(super::table_has_column(&conn, "calendar_sync_state", "ctag"));
+
+        // Seed existing account, inbox sender, spam sender, contact, and sent recipient then re-run migrate_v59
+        conn.execute(
+            "INSERT INTO accounts (id, email, display_name, imap_host, smtp_host, username)
+             VALUES ('acc-gk', 'owner@example.com', 'Owner', 'imap.example.com', 'smtp.example.com', 'owner@example.com')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO folders (id, account_id, name, path, folder_type) VALUES
+             ('f-inbox', 'acc-gk', 'INBOX', 'INBOX', 'inbox'),
+             ('f-spam', 'acc-gk', 'Spam', 'Spam', 'spam'),
+             ('f-sent', 'acc-gk', 'Sent', 'Sent', 'sent')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO contacts (id, account_id, email, name)
+             VALUES ('c1', 'acc-gk', 'Contact@Example.com', 'Contact')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO emails (id, account_id, folder_id, uid, subject, from_address, to_addresses, date) VALUES
+             ('e-in', 'acc-gk', 'f-inbox', 1, 'Hi', 'Alice@Example.com', '[]', '2026-08-01T00:00:00Z'),
+             ('e-sp', 'acc-gk', 'f-spam', 2, 'Spam', 'spammer@bad.com', '[]', '2026-08-01T00:00:00Z'),
+             ('e-sn', 'acc-gk', 'f-sent', 3, 'Out', 'owner@example.com', '[\"Bob <bob@example.com>\"]', '2026-08-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+
+        super::migrate_v59(&conn).expect("migrate_v59 must be idempotent");
+
+        let approved: Vec<String> = conn
+            .prepare("SELECT sender_email FROM sender_screening WHERE account_id = 'acc-gk' AND status = 'approved' ORDER BY sender_email")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            approved,
+            vec![
+                "alice@example.com".to_string(),
+                "bob@example.com".to_string(),
+                "contact@example.com".to_string(),
+                "owner@example.com".to_string(),
+            ]
+        );
     }
 }
 

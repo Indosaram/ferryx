@@ -40,6 +40,13 @@ pub fn row_to_email_summary(row: &rusqlite::Row) -> Result<EmailSummary, rusqlit
         is_starred: row.get("is_starred")?,
         is_draft: row.get("is_draft")?,
         has_attachments: row.get("has_attachments")?,
+        smart_category: row.get("smart_category").ok().flatten(),
+        is_pinned: row
+            .get::<_, i64>("is_pinned")
+            .map(|value| value != 0)
+            .unwrap_or(false),
+        snoozed_until: row.get("snoozed_until").ok().flatten(),
+        reminder_at: row.get("reminder_at").ok().flatten(),
     })
 }
 
@@ -51,12 +58,29 @@ pub fn list_emails(
     offset: i64,
 ) -> Result<Vec<EmailSummary>, AppError> {
     let mut stmt = conn.prepare(
-        "SELECT id, account_id, folder_id, uid, message_id, subject, from_address, from_name,
-                date, snippet, is_read, is_starred, is_draft, has_attachments
-         FROM emails
-         WHERE account_id = ?1 AND folder_id = ?2
-           AND (snoozed_until IS NULL OR julianday(snoozed_until) <= julianday('now'))
-         ORDER BY uid DESC
+        "SELECT e.id, e.account_id, e.folder_id, e.uid, e.message_id, e.subject, e.from_address, e.from_name,
+                e.date, e.snippet, e.is_read, e.is_starred, e.is_draft, e.has_attachments,
+                e.smart_category, e.is_pinned, e.snoozed_until, e.reminder_at
+         FROM emails e
+         INNER JOIN folders f ON f.id = e.folder_id
+         WHERE e.account_id = ?1 AND e.folder_id = ?2
+           AND (e.snoozed_until IS NULL OR julianday(e.snoozed_until) <= julianday('now'))
+           AND (
+               LOWER(f.folder_type) != 'inbox'
+               OR NOT EXISTS (
+                   SELECT 1 FROM sender_screening ss
+                   WHERE ss.account_id = e.account_id
+                     AND ss.sender_email = LOWER(TRIM(e.from_address))
+                     AND (
+                         ss.status = 'blocked'
+                         OR (
+                             ss.status = 'pending'
+                             AND COALESCE((SELECT value FROM app_settings WHERE key = 'mail.gatekeeper_enabled'), 'false') = 'true'
+                         )
+                     )
+               )
+           )
+         ORDER BY e.uid DESC
          LIMIT ?3 OFFSET ?4",
     )?;
     let emails = stmt
@@ -93,7 +117,8 @@ pub fn list_thread_emails(
              WHERE e.account_id = ?1
          )
           SELECT DISTINCT id, account_id, folder_id, message_id, subject, from_address, from_name,
-                 uid, date, snippet, is_read, is_starred, is_draft, has_attachments
+                 uid, date, snippet, is_read, is_starred, is_draft, has_attachments,
+                 smart_category, is_pinned, snoozed_until, reminder_at
           FROM emails
           WHERE account_id = ?1
             AND (

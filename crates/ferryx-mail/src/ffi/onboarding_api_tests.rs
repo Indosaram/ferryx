@@ -345,6 +345,7 @@ fn oauth_cancel_ffi_test() {
         redirect_uri: "http://localhost".to_string(),
         expected_google_sub: None,
         reauthorize_account_id: None,
+        scope_profile: None,
         created_at: std::time::Instant::now(),
     };
     crate::state::pending_pkce().insert(state.to_string(), entry);
