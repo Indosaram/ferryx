@@ -951,6 +951,26 @@ mod tests {
         assert_eq!(transcripts(&fx.pool).await, 1);
     }
 
+    /// A push forwarder started with a later hub generation hears that generation's reports; the
+    /// forwarder of an ended generation hears none of them.
+    #[tokio::test]
+    async fn a_report_notice_reaches_only_its_own_generations_forwarder() {
+        let fx = fixture().await;
+        let ended = crate::supervisor::SupervisorRuntime::new();
+        let current = crate::supervisor::SupervisorRuntime::new();
+        let mut ended_notices = ended.reports().subscribe();
+        let mut current_notices = current.reports().subscribe();
+        let goal_id = fx.goal(fx.request(ChannelProvider::Phone, None)).await;
+        settle(&fx.pool, &goal_id, RunState::Completed, Some("wired")).await;
+        assert!(report_settled(&fx.pool, &current, &goal_id).await.unwrap());
+        let notice = tokio::time::timeout(std::time::Duration::from_secs(5), current_notices.recv())
+            .await
+            .expect("the current generation's notice arrives")
+            .expect("the channel is open");
+        assert_eq!((notice.goal_id.as_str(), notice.state), (goal_id.as_str(), RunState::Completed));
+        assert!(ended_notices.try_recv().is_err(), "the ended generation's forwarder heard nothing");
+    }
+
     #[tokio::test]
     async fn a_desktop_goal_raises_no_push_notice() {
         let fx = fixture().await;

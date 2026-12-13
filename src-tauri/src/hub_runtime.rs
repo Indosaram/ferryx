@@ -7440,6 +7440,100 @@ mod tests {
         assert_eq!(jail.repo_root(), canonical, "a pane cwd of the lane passes the root jail");
     }
 
+    /// A paired send re-reads its claim right before the wire send: a correction committed
+    /// after the dispatcher confirmed the claim (here by another process, whose runtime revokes
+    /// nothing in this generation) refuses the send before any byte, and revokes the request in
+    /// this generation's fence so the dispatcher releases the claim.
+    #[tokio::test]
+    async fn a_paired_send_is_refused_when_the_goal_moved_after_its_claim() {
+        use ferryx_hub::goals::contract::RequirementSpec;
+        use ferryx_hub::goals::GoalMode;
+        use ferryx_hub::supervisor::{self as sv, AdmitRequest, ChannelProvider, ExecutionKind, ExecutionTarget};
+        let pool = ferryx_hub::storage::memory().await.unwrap();
+        let owner = "slack:T1:U-owner";
+        let (identity, project, _) =
+            sv::provision_owner(&pool, owner, "ferryx", "github.com/example/ferryx", "host-b", "/repo/.git")
+                .await
+                .unwrap();
+        let request = AdmitRequest {
+            supervisor_id: identity.supervisor_id,
+            owner_principal: owner.into(),
+            source_adapter: ChannelProvider::Desktop,
+            source_message_id: "paired-1".into(),
+            body: "Create result.txt containing READY.".into(),
+            project_id: project.project_id,
+            channel_binding_id: None,
+            target: ExecutionTarget { kind: ExecutionKind::Pty, host_id: "host-b".into() },
+            title: "Write result.txt".into(),
+            cwd: "/repo".into(),
+            instruction: "Create result.txt containing READY.".into(),
+            requirements: vec![RequirementSpec {
+                id: "r1".into(),
+                text: "result.txt contains READY".into(),
+                verifier: "test -f result.txt".into(),
+            }],
+            mode: GoalMode::Full,
+            turn_limit: 5,
+            operation_grant: sv::admission::OperationClass::BASELINE.to_vec(),
+        };
+        // This task holds the lease, whatever gate another test installed for the process.
+        ferryx_hub::holder::scope(Arc::new(|| true), async move {
+            let supervisor = ferryx_hub::supervisor::SupervisorRuntime::new();
+            let receipt = sv::admit_request(&pool, &supervisor, &request).await.unwrap().receipt;
+            let request_id = receipt.dispatch_request_id.clone();
+            sv::claim_dispatch(&pool, &supervisor, &request_id, 1, 1).await.unwrap();
+            sv::confirm_claim_before_transmit(&pool, &supervisor, &request_id).await.unwrap();
+            let bridge = DaemonBridge::new(DaemonClient::new(), None).for_generation(&supervisor, pool.clone());
+            assert!(bridge.paired_claim_moved(&request_id).await.is_none(), "an unchanged claim may be sent");
+
+            let elsewhere = ferryx_hub::supervisor::SupervisorRuntime::new();
+            sv::revise_goal(&pool, &elsewhere, &receipt.goal_id, 1).await.unwrap();
+            assert!(
+                supervisor.revocations().check_before_typing(&request_id).is_ok(),
+                "the correction revoked nothing in this generation"
+            );
+            let refused = bridge.paired_claim_moved(&request_id).await.expect("the moved claim is refused");
+            assert!(
+                matches!(refused, ferryx_hub::agent_control::Delivery::Refused { .. }),
+                "a pre-write refusal: {refused:?}"
+            );
+            assert!(
+                supervisor.revocations().check_before_typing(&request_id).is_err(),
+                "revoked in this generation's fence, so the dispatcher releases the claim"
+            );
+        })
+        .await;
+    }
+
+    /// Once a generation's tasks ended, nothing it installed for the process is left: no
+    /// paired-lane transport, no dispatcher fence gate, and its runtime is no longer the one
+    /// requests write through.
+    #[tokio::test]
+    async fn an_ended_generation_leaves_no_paired_transport_fence_gate_or_runtime_behind() {
+        let supervisor = ferryx_hub::supervisor::SupervisorRuntime::new();
+        let bridge = Arc::new(DaemonBridge::new(DaemonClient::new(), None));
+        ferryx_hub::paired_lane::install(Arc::new(paired_lane::PairedLanes(bridge)));
+        slot_set(
+            &FENCE_GATE,
+            Some(crate::agent_control::fence::dispatcher_fence_gate(DaemonClient::new(), None)),
+        );
+        slot_set(&SUPERVISOR_RUNTIME, Some(Arc::clone(&supervisor)));
+        assert_eq!(generation_runtime().id(), supervisor.id());
+
+        Generation { tasks: Vec::new(), mhc_supervisor: None, supervisor: Arc::clone(&supervisor) }
+            .end()
+            .await;
+
+        assert!(!ferryx_hub::paired_lane::is_installed(), "the paired-lane transport is cleared");
+        assert!(slot_get(&FENCE_GATE).is_none(), "the fence gate is cleared");
+        assert!(slot_get(&SUPERVISOR_RUNTIME).is_none(), "the runtime slot is cleared");
+        assert_ne!(
+            generation_runtime().id(),
+            supervisor.id(),
+            "a request now writes through a runtime of no generation"
+        );
+    }
+
     #[tokio::test]
     async fn an_unset_workspace_outside_the_daemon_is_a_config_error() {
         let bridge = DaemonBridge::new(DaemonClient::new(), None);
