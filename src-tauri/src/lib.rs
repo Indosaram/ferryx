@@ -1697,9 +1697,14 @@ fn start_remote_event_bridge<R: tauri::Runtime>(
     daemon_client: Arc<DaemonClient>,
 ) {
     tauri::async_runtime::spawn(async move {
+        // Retry quickly after a daemon restart or handover, backing off to 3s while it stays down.
+        const INITIAL_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
+        const MAX_RETRY: std::time::Duration = std::time::Duration::from_secs(3);
+        let mut retry = INITIAL_RETRY;
         loop {
             match daemon_client.subscribe_remote_events().await {
                 Ok(mut events) => {
+                    retry = INITIAL_RETRY;
                     let _ = app.emit("desktop_local_projects_resync", ());
                     while let Some(event) = events.recv().await {
                         crate::ipc::debug::record_webview_emit(&event.event, &event.payload);
@@ -1714,7 +1719,8 @@ fn start_remote_event_bridge<R: tauri::Runtime>(
             }
             // The daemon restarts independently of the GUI; resubscribe instead
             // of leaving remote selections permanently unroutable.
-            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            tokio::time::sleep(retry).await;
+            retry = (retry * 2).min(MAX_RETRY);
         }
     });
 }

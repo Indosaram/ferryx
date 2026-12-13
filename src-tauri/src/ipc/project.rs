@@ -189,7 +189,7 @@ fn register_canonical_project(
     // Find-or-insert under one registry write lock: two concurrent
     // registrations of the same root must resolve to one workspace ID.
     let workspace_id = registry
-        .register_unique_root(&requested_id, &repo_root)
+        .register_unique_manager(&requested_id, manager)
         .map_err(IpcError::from)?;
     let repo_root = registry.repo_root(&workspace_id).map_err(IpcError::from)?;
     Ok(RegisteredProject {

@@ -269,6 +269,36 @@ describe("ChangesPanel", () => {
     expect(commitCalls()).toBe(1);
   });
 
+  it("coalesces window focus refreshes while a status refresh is in flight", async () => {
+    const resolvers: Array<(status: Status) => void> = [];
+    const status: Status = { isDirty: true, files: [{ statusCode: " M", path: "README.md" }] };
+    mockIpc({ status: () => status });
+    const base = core.invoke.getMockImplementation()!;
+    let gate = false;
+    core.invoke.mockImplementation(async (command: string, args?: { request?: Record<string, unknown> }) =>
+      command === "cmd_worktree_changes_status" && gate
+        ? new Promise<Status>((resolve) => resolvers.push(resolve))
+        : base(command, args),
+    );
+    renderPanel();
+    await screen.findByRole("checkbox", { name: "Stage README.md" });
+
+    const statusCalls = () => core.invoke.mock.calls.filter(([command]) => command === "cmd_worktree_changes_status").length;
+    const initial = statusCalls();
+    gate = true;
+    fireEvent.focus(window);
+    fireEvent.focus(window);
+    fireEvent.focus(window);
+    expect(statusCalls()).toBe(initial + 1);
+
+    resolvers[0]!(status);
+    await waitFor(() => expect(statusCalls()).toBe(initial + 2));
+    await act(async () => {
+      resolvers[1]!(status);
+    });
+    expect(statusCalls()).toBe(initial + 2);
+  });
+
   it("shows GIT_NO_REMOTE inline when Push has nowhere to go", async () => {
     mockIpc({
       status: () => ({ isDirty: false, files: [] }),
