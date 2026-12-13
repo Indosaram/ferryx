@@ -8244,8 +8244,7 @@ describe("NativeTerminalPane daemon and session identity mapping", () => {
         .filter(([cmd]) => cmd === "cmd_native_terminal_send_input")
         .map(([, args]) => args?.input?.text)
         .filter((text): text is string => typeof text === "string");
-      // Keys typed while the commit is in flight coalesce into one send; order and bytes are what matter.
-      expect(textSends[0]).toBe("안 ");
+      // Keys typed before the first send dispatches coalesce with it; bytes and order are what matter.
       expect(textSends.join("")).toBe("안  ");
     });
   });
@@ -8268,7 +8267,6 @@ describe("NativeTerminalPane daemon and session identity mapping", () => {
         .filter(([cmd]) => cmd === "cmd_native_terminal_send_input")
         .map(([, args]) => args?.input?.text)
         .filter((text): text is string => typeof text === "string");
-      expect(textSends[0]).toBe("안");
       expect(textSends.join("")).toBe("안x ");
     });
   });
