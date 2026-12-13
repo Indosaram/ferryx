@@ -1999,6 +1999,7 @@ fn is_allowed_pane_env(key: &str) -> bool {
         | "FERRYX_GIT_HOOKS_DIR" | "FERRYX_ATTRIBUTION_BIN"
         | "FERRYX_GIT_CONFIG_START" | "FERRYX_GIT_CONFIG_LEN"
         | "CLAUDE_CONFIG_DIR" | "CODEX_HOME"
+        | "TERM_PROGRAM" | "PI_IMAGE_PROTOCOL"
     )
 }
 
@@ -2020,10 +2021,13 @@ fn apply_pane_spawn_env(command: &mut CommandBuilder, params: &Value) {
         git_hooks_dir: path("FERRYX_GIT_HOOKS_DIR"),
         attribution_bin: path("FERRYX_ATTRIBUTION_BIN"),
     };
+    // Identity, plus the terminal capabilities the client advertises for the renderer it draws
+    // the pane with; `apply_terminal_capability_env` only fills them in when absent.
     if let Some(incoming) = incoming {
         for (key, value) in incoming {
             if matches!(key.as_str(),
-                "FERRYX_WORKTREE_PATH" | "FERRYX_WORKSPACE_ID" | "FERRYX_PTY_INCARNATION") {
+                "FERRYX_WORKTREE_PATH" | "FERRYX_WORKSPACE_ID" | "FERRYX_PTY_INCARNATION"
+                | "TERM_PROGRAM" | "PI_IMAGE_PROTOCOL") {
                 if let Some(value) = value.as_str() {
                     command.env(key, value);
                 }
@@ -2080,7 +2084,7 @@ mod pane_env_tests {
 
     #[test]
     fn allowlist_rejects_near_matches_and_reserved_identity() {
-        for key in ["FERRYX_REAL_GIT", "FERRYX_GIT_SHIM_DIR", "FERRYX_GIT_HOOKS_DIR", "FERRYX_ATTRIBUTION_BIN", "FERRYX_GIT_CONFIG_START", "FERRYX_GIT_CONFIG_LEN"] {
+        for key in ["FERRYX_REAL_GIT", "FERRYX_GIT_SHIM_DIR", "FERRYX_GIT_HOOKS_DIR", "FERRYX_ATTRIBUTION_BIN", "FERRYX_GIT_CONFIG_START", "FERRYX_GIT_CONFIG_LEN", "TERM_PROGRAM", "PI_IMAGE_PROTOCOL"] {
             assert!(is_allowed_pane_env(key));
         }
         for key in ["LD_PRELOAD", "BASH_ENV", "FERRYX_SECRET", "ferryx_real_git", "FERRYX_SESSION_ID", "FERRYX_AGENT_STATE_TOKEN"] {
