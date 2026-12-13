@@ -411,8 +411,9 @@ impl LegacyPeer {
         W: tokio::io::AsyncWrite + Unpin + Send + 'static,
         R: tokio::io::AsyncRead + Unpin + Send + 'static,
     {
-        crate::daemon::perf_counters::note_legacy_attach_stream(session_id);
         let (mut reader, mut write_half) = self.connect_and_handshake().await?;
+        // Counted only once the predecessor answered: a failed connect is not a stream attach.
+        crate::daemon::perf_counters::note_legacy_attach_stream(session_id);
 
         let mut line = String::new();
         let attach_req = DaemonRequest::Attach {
@@ -875,6 +876,8 @@ impl SessionRouter {
     }
 
     /// Stops routing to a predecessor that no longer holds any session (a retired generation).
+    /// Only predecessor retirement calls it, and that exists on unix only.
+    #[cfg(unix)]
     pub(crate) fn remove_legacy_peer(&self, peer: &Arc<LegacyPeer>) {
         self.legacy_peers.write().retain(|known| !Arc::ptr_eq(known, peer));
     }
@@ -1390,6 +1393,22 @@ mod attach_snapshot_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use tokio::net::UnixListener;
+
+    #[tokio::test]
+    async fn legacy_attach_stream_is_not_counted_when_the_predecessor_cannot_be_reached() {
+        let socket_dir = tempfile::Builder::new().prefix("fx").tempdir_in("/tmp").unwrap();
+        std::fs::set_permissions(socket_dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let peer = LegacyPeer::new(socket_dir.path().join("missing.sock"), vec!["stream-unreachable".into()]);
+        let hub = Arc::new(AgentStateHub::default());
+        let states = hub.subscribe("stream-unreachable");
+        let (_client, mut writer) = tokio::io::duplex(64);
+        let (_input, mut reader) = tokio::io::duplex(64);
+        let result = peer
+            .attach_and_stream("stream-unreachable", None, &mut writer, &mut reader, states, hub)
+            .await;
+        assert!(result.is_err(), "a missing predecessor socket must fail the attach");
+        assert_eq!(crate::daemon::perf_counters::attaches_for_test("stream-unreachable"), 0);
+    }
 
     #[tokio::test]
     async fn daemon_session_service_snapshot_uses_attach_snapshot_and_closes_the_legacy_connection() {

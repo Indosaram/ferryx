@@ -240,7 +240,7 @@ import {
   type SpawnTerminalRequest,
 } from "./lib/tauri";
 import * as tauriApi from "./lib/tauri";
-import { acknowledgeOutcomeOnce, agentOutcomeKey } from "./lib/agentOutcomeAck";
+import { acknowledgeOutcomeOnce, agentOutcomeKey, localOutcomeAckKey } from "./lib/agentOutcomeAck";
 import { dagRemoteWatchTargets, useDagWatchLifecycle } from "./lib/useDagWatchLifecycle";
 import { getCachedSshHosts } from "./lib/sshHosts";
 import { useTailscaleTargetsByHost } from "./lib/tailscaleDiscovery";
@@ -1959,7 +1959,8 @@ function WorkspaceApp({
       // Local clearing above does not wait on the native bridge or an online peer.
       acknowledgeOutcomeOnce(
         backendSessionId,
-        agentOutcomeKey({ episodeId, outcome: activity?.outcome, completedAtMs: activity?.completedAtMs }),
+        agentOutcomeKey({ episodeId, outcome: activity?.outcome, completedAtMs: activity?.completedAtMs }) ??
+          localOutcomeAckKey(activity),
         episodeId,
       );
     }

@@ -1,3 +1,4 @@
+import type { TerminalActivity } from "./activity";
 import { noteAck } from "./recoveryPerf";
 import { acknowledgeAgentOutcome, isStructuredIpcError } from "./tauri";
 
@@ -7,7 +8,11 @@ const MAX_ATTEMPTS = 5;
 
 type AckState = "inflight" | "done" | "stopped";
 
-let sessions = new Map<string, Map<string, AckState>>();
+/** One acknowledgement round for a key. Its identity is the round's token: a late result only
+ * touches the map while the map still holds this same round. */
+type AckRound = { state: AckState };
+
+let sessions = new Map<string, Map<string, AckRound>>();
 const retryTimers = new Set<ReturnType<typeof setTimeout>>();
 
 /**
@@ -24,13 +29,28 @@ export function agentOutcomeKey(input: {
   return null;
 }
 
-function setState(backendSessionId: string, key: string, state: AckState): void {
-  // An evicted key stays evicted: a late result must not push out a newer outcome.
-  const keys = sessions.get(backendSessionId);
-  if (keys?.has(key)) keys.set(key, state);
+/**
+ * Identifies an outcome the user may not have seen when the activity carries no daemon key (screen-rule
+ * activity has no episode or completion time). Used as the fallback to [`agentOutcomeKey`].
+ */
+export function localOutcomeAckKey(activity: TerminalActivity | undefined): string | null {
+  if (!activity) return null;
+  const unseen = activity.state === "done" || activity.state === "waiting" || activity.failed === true || activity.outcome != null;
+  return unseen ? `local:${activity.state}:${activity.outcome ?? ""}:${activity.episodeAtMs ?? ""}` : null;
 }
 
-function send(backendSessionId: string, key: string, episodeId: string | null | undefined, attempt: number): void {
+function isCurrent(backendSessionId: string, key: string, round: AckRound): boolean {
+  // An evicted or replaced round is stale: its late result must not touch a newer round's entry.
+  return sessions.get(backendSessionId)?.get(key) === round;
+}
+
+function send(
+  backendSessionId: string,
+  key: string,
+  round: AckRound,
+  episodeId: string | null | undefined,
+  attempt: number,
+): void {
   noteAck(backendSessionId, "sent");
   let pending: Promise<void>;
   try {
@@ -42,23 +62,24 @@ function send(backendSessionId: string, key: string, episodeId: string | null | 
   pending.then(
     () => {
       noteAck(backendSessionId, "ok");
-      setState(backendSessionId, key, "done");
+      if (isCurrent(backendSessionId, key, round)) round.state = "done";
     },
     (error: unknown) => {
       const code = isStructuredIpcError(error) ? error.code : undefined;
       noteAck(backendSessionId, "error", code);
       if (code === "SESSION_NOT_FOUND") {
-        setState(backendSessionId, key, "stopped");
+        if (isCurrent(backendSessionId, key, round)) round.state = "stopped";
         return;
       }
       if (attempt >= MAX_ATTEMPTS) {
         // Give up this round but forget the key, so a later focus or input starts one new round.
-        sessions.get(backendSessionId)?.delete(key);
+        // Only this round's entry: a key evicted and added again belongs to a newer round.
+        if (isCurrent(backendSessionId, key, round)) sessions.get(backendSessionId)?.delete(key);
         return;
       }
       const timer = setTimeout(() => {
         retryTimers.delete(timer);
-        send(backendSessionId, key, episodeId, attempt + 1);
+        send(backendSessionId, key, round, episodeId, attempt + 1);
       }, RETRY_BASE_MS * 2 ** (attempt - 1));
       retryTimers.add(timer);
     },
@@ -85,9 +106,10 @@ export function acknowledgeOutcomeOnce(backendSessionId: string, key: string | n
     keys = new Map();
     sessions.set(backendSessionId, keys);
   }
-  keys.set(key, "inflight");
+  const round: AckRound = { state: "inflight" };
+  keys.set(key, round);
   if (keys.size > KEYS_PER_SESSION) keys.delete(keys.keys().next().value as string);
-  send(backendSessionId, key, episodeId, 1);
+  send(backendSessionId, key, round, episodeId, 1);
 }
 
 export function resetAgentOutcomeAcksForTest(): void {

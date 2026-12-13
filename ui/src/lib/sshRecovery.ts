@@ -455,6 +455,7 @@ export function startSshRecovery(options: {
         }
         return;
       }
+      noteProbe(status.sessionId, probeRes);
 
       // Check unchanged current owner and no newer event after await (incl same-gen connected, rebind, or close):
       if (

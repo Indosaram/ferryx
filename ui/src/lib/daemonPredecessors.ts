@@ -28,6 +28,10 @@ export type RetireSessionResult = {
 
 export const PREDECESSOR_UNSUPPORTED = "UNSUPPORTED";
 export const SESSIONS_CHANGED = "SESSIONS_CHANGED";
+/** A request the daemon may have received before the connection failed (its 120 s budget ran out,
+ * or the socket dropped): `IO_ERROR` with `details.type` `ambiguousDelivery` (`client.rs`). */
+const AMBIGUOUS_DELIVERY_CODE = "IO_ERROR";
+const AMBIGUOUS_DELIVERY_TYPE = "ambiguousDelivery";
 
 export type ListPredecessorsResult =
   | { status: "ok"; predecessors: PredecessorInfo[] }
@@ -39,6 +43,8 @@ export type RetirePredecessorResult =
   | { status: "unsupported" }
   /** The generation's own sessions differ from the confirmed ones; nothing was done. */
   | { status: "sessionsChanged"; sessionIds: string[] | null }
+  /** The request may have reached the daemon but no answer came back: the outcome is unknown. */
+  | { status: "unknown" }
   | { status: "refused"; error: StructuredIpcError };
 
 export async function listPredecessors(): Promise<ListPredecessorsResult> {
@@ -68,6 +74,9 @@ export async function retirePredecessor(
   } catch (raw) {
     const error = toIpcError(raw);
     if (error.code === PREDECESSOR_UNSUPPORTED) return { status: "unsupported" };
+    if (error.code === AMBIGUOUS_DELIVERY_CODE && error.details?.type === AMBIGUOUS_DELIVERY_TYPE) {
+      return { status: "unknown" };
+    }
     if (error.code === SESSIONS_CHANGED) {
       const ids = error.details?.sessionIds;
       return {

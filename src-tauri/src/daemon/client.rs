@@ -7299,6 +7299,33 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn predecessor_list_and_retire_are_refused_over_a_paired_connection() {
+        let directory = tempdir().unwrap();
+        let server = Arc::new(DaemonServer::new_with_paths(
+            Some(directory.path().join("config")), Some(directory.path().join("auth")),
+        ));
+        let mut requests = tunnel_handshake_requests();
+        requests.extend([
+            DaemonRequest::ListPredecessors,
+            DaemonRequest::RetirePredecessor { pid: 4242, start: 1, confirm_sessions: vec!["s1".into()] },
+        ]);
+        let responses = tunnel_capability_exchange(server, true, requests).await;
+        assert_eq!(responses.len(), 4);
+        let DaemonResponse::CapabilitiesOk { capabilities } = &responses[1] else {
+            panic!("Unexpected capability reply: {:?}", responses[1]);
+        };
+        assert!(!capabilities.iter().any(|c| c == crate::daemon::protocol::PREDECESSOR_RETIRE_CAPABILITY));
+        for response in &responses[2..] {
+            match response {
+                DaemonResponse::Error { code, .. } => {
+                    assert_eq!(code.as_deref(), Some("PREDECESSOR_RETIRE_LOCAL_ONLY"));
+                }
+                other => panic!("a paired predecessor request must be refused, got {other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn outcome_acknowledgement_errors_keep_the_daemon_code() {
         use crate::remote::backend::OutcomeAckError;
