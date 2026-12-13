@@ -1140,6 +1140,126 @@ pub(crate) fn is_retryable_paired_transport_error(code: &str) -> bool {
     )
 }
 
+pub(crate) fn is_paired_remote_absolute_path(path: &std::path::Path) -> bool {
+    let s = path.to_string_lossy();
+    path.is_absolute()
+        || s.starts_with('/')
+        || s.starts_with("\\\\")
+        || (s.len() >= 3 && s.as_bytes()[1] == b':' && matches!(s.as_bytes()[2], b'/' | b'\\'))
+}
+
+/// Whether paired-host `cmd_terminal_spawn` must fetch `Operation::Projects` before
+/// issuing `CreateSession`. Only an external absolute `cwd` outside `effective_repo_root`
+/// (with no managed worktree slug) needs the remote project list up front to match an
+/// already-registered workspace before calling `RegisterProject`. Common spawns (workspace
+/// root, managed worktree, subdir of `effective_repo_root`, or relative cwd) skip the
+/// pre-flight WAN RTT and lazily recover a rotated workspace id only if `CreateSession`
+/// rejects the stored id.
+pub(crate) fn paired_spawn_needs_preflight_projects(
+    effective_repo_root: &std::path::Path,
+    target_cwd: Option<&std::path::Path>,
+    worktree_slug: Option<&str>,
+) -> bool {
+    if worktree_slug.is_some() {
+        return false;
+    }
+    let Some(cwd_path) = target_cwd else {
+        return false;
+    };
+    if !effective_repo_root.as_os_str().is_empty()
+        && (cwd_path == effective_repo_root || cwd_path.starts_with(effective_repo_root))
+    {
+        return false;
+    }
+    is_paired_remote_absolute_path(cwd_path)
+}
+
+/// Whether a failed paired-host `CreateSession` should lazily fetch `Operation::Projects`
+/// to recover a rotated `remote_workspace_id` and retry once.
+pub(crate) fn should_attempt_paired_workspace_recovery(
+    preflight_projects_fetched: bool,
+    repo_root: &std::path::Path,
+    effective_repo_root: &std::path::Path,
+    ambiguous: bool,
+    error_code: &str,
+) -> bool {
+    !preflight_projects_fetched
+        && (!repo_root.as_os_str().is_empty() || !effective_repo_root.as_os_str().is_empty())
+        && !ambiguous
+        && matches!(
+            error_code,
+            "PROJECT_NOT_FOUND"
+                | "WORKSPACE_NOT_FOUND"
+                | "WORKSPACE_ID_MISMATCH"
+                | "INVALID_WORKSPACE"
+                | "NOT_FOUND"
+        )
+}
+
+/// Updates a paired-host `CreateSessionRequest` with a lazily recovered remote workspace id
+/// and a fresh request id (keeping `worktree.ws_id` aligned with `workspace_id`).
+pub(crate) fn apply_recovered_paired_workspace_id(
+    request: &mut crate::remote::machine_protocol::CreateSessionRequest,
+    new_workspace_id: &str,
+    new_request_id: String,
+) {
+    request.request_id = new_request_id;
+    request.workspace_id = new_workspace_id.to_owned();
+    if let Some(ref mut wt) = request.worktree {
+        wt.ws_id = new_workspace_id.to_owned();
+    }
+}
+
+#[cfg(feature = "desktop")]
+async fn send_paired_create_session(
+    daemon_client: &DaemonClient,
+    host_id: &str,
+    generation: crate::scoped_contracts::Epoch,
+    request: &crate::remote::machine_protocol::CreateSessionRequest,
+) -> Result<
+    crate::paired_host::client::OperationResponse,
+    crate::paired_host::client::ClientError,
+> {
+    let mut op_resp = daemon_client
+        .paired_host_operation(crate::paired_host::client::OperationRequest {
+            host_id: host_id.to_owned(),
+            generation,
+            operation: crate::paired_host::client::Operation::CreateSession {
+                request: request.clone(),
+            },
+        })
+        .await;
+
+    // Bounded transport retry: PAIRED_HOST_INVALID_RESPONSE / TIMEOUT / HOST_UNAVAILABLE
+    // mean the response was lost or malformed, not that the request was rejected.
+    // The host journal dedups by request id, so resubmitting the same id is
+    // idempotent; without this, a transient tunnel hiccup surfaces as a failed
+    // user action.
+    let mut resubmits = 0;
+    loop {
+        let retryable = match &op_resp {
+            Err(e) => is_retryable_paired_transport_error(&e.code),
+            Ok(_) => false,
+        };
+        if !retryable || resubmits >= 2 {
+            break;
+        }
+        resubmits += 1;
+        tokio::time::sleep(std::time::Duration::from_millis(300 * resubmits)).await;
+        op_resp = daemon_client
+            .paired_host_operation(crate::paired_host::client::OperationRequest {
+                host_id: host_id.to_owned(),
+                generation,
+                operation: crate::paired_host::client::Operation::CreateSession {
+                    request: request.clone(),
+                },
+            })
+            .await;
+    }
+
+    op_resp
+}
+
 /// A create response that never arrived intact is not proof the request was
 /// rejected — the journal may still complete it. Such codes must flow into the
 /// bounded journal reconcile instead of failing the user action outright.
@@ -4554,17 +4674,17 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
                         .unwrap_or_default();
                     (host_id.clone(), remote_workspace_id.clone(), repo_root)
                 }
-                _ => match stored_project {
-                    Some(stored) => match stored.target {
+                _ => match &stored_project {
+                    Some(stored) => match &stored.target {
                         crate::scoped_contracts::RunTarget::PairedDaemon { host_id } => (
-                            host_id,
-                            stored.remote_workspace_id,
-                            std::path::PathBuf::from(stored.metadata.repo_root),
+                            host_id.clone(),
+                            stored.remote_workspace_id.clone(),
+                            std::path::PathBuf::from(&stored.metadata.repo_root),
                         ),
                         _ => (
                             stored.remote_workspace_id.clone(),
-                            stored.remote_workspace_id,
-                            std::path::PathBuf::from(stored.metadata.repo_root),
+                            stored.remote_workspace_id.clone(),
+                            std::path::PathBuf::from(&stored.metadata.repo_root),
                         ),
                     },
                     None => {
@@ -4592,23 +4712,6 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
             ));
         }
 
-        let inventory = daemon_client
-            .paired_host_operation(crate::paired_host::client::OperationRequest {
-                host_id: host_id.clone(),
-                generation: host.generation,
-                operation: crate::paired_host::client::Operation::Projects,
-            })
-            .await
-            .map_err(|e| map_client_error(&e, Some(&host_id), Some(host.generation)))?;
-        let crate::paired_host::client::OperationResult::Projects(projects) = inventory.result else {
-            return Err(IpcError::internal("Unexpected paired project inventory response"));
-        };
-        if let Some(current_id) = crate::paired_host::projects::recover_remote_id(
-            &projects, &host_id, &remote_workspace_id, &repo_root.to_string_lossy(),
-        ) {
-            remote_workspace_id = current_id.to_owned();
-        }
-
         // The paired host journal only accepts bare hyphenated UUIDs as request
         // ids, while local flows carry descriptive ids such as
         // `shell-replacement-<uuid>` or `restart-<session>-<uuid>`. Normalize at
@@ -4621,6 +4724,7 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
         let target_cwd = request.cwd.as_deref();
         let effective_repo_root = effective_paired_repo_root(&repo_root, target_cwd);
         let worktree_slug = infer_worktree_slug(request.worktree.as_ref(), target_cwd);
+        let mut preflight_projects_fetched = false;
 
         let (target_workspace_id, create_worktree, cwd_relative): (
             String,
@@ -4635,12 +4739,6 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
             )
         } else if let Some(cwd_path) = target_cwd {
             let cwd_str = cwd_path.to_string_lossy();
-            let is_absolute = cwd_path.is_absolute()
-                || cwd_str.starts_with('/')
-                || cwd_str.starts_with("\\\\")
-                || (cwd_str.len() >= 3
-                    && cwd_str.as_bytes()[1] == b':'
-                    && matches!(cwd_str.as_bytes()[2], b'/' | b'\\'));
 
             if !effective_repo_root.as_os_str().is_empty() && cwd_path == effective_repo_root {
                 (remote_workspace_id.clone(), None, None)
@@ -4666,7 +4764,36 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
                 } else {
                     (remote_workspace_id.clone(), None, None)
                 }
-            } else if is_absolute {
+            } else if paired_spawn_needs_preflight_projects(
+                &effective_repo_root,
+                target_cwd,
+                worktree_slug.as_deref(),
+            ) {
+                let inventory = daemon_client
+                    .paired_host_operation(crate::paired_host::client::OperationRequest {
+                        host_id: host_id.clone(),
+                        generation: host.generation,
+                        operation: crate::paired_host::client::Operation::Projects,
+                    })
+                    .await
+                    .map_err(|e| map_client_error(&e, Some(&host_id), Some(host.generation)))?;
+                let crate::paired_host::client::OperationResult::Projects(projects) =
+                    inventory.result
+                else {
+                    return Err(IpcError::internal(
+                        "Unexpected paired project inventory response",
+                    ));
+                };
+                preflight_projects_fetched = true;
+                if let Some(current_id) = crate::paired_host::projects::recover_remote_id(
+                    &projects,
+                    &host_id,
+                    &remote_workspace_id,
+                    &repo_root.to_string_lossy(),
+                ) {
+                    remote_workspace_id = current_id.to_owned();
+                }
+
                 let cached_id = projects.projects.iter().find(|p| {
                     p.metadata.repo_root == cwd_str
                         && p.metadata.availability == crate::remote::machine_protocol::Availability::Ready
@@ -4797,7 +4924,7 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
             cwd_relative.clone()
         };
 
-        let create_request = crate::remote::machine_protocol::CreateSessionRequest {
+        let mut create_request = crate::remote::machine_protocol::CreateSessionRequest {
             request_id: client_request_id.clone(),
             workspace_id: target_workspace_id.clone(),
             worktree: create_worktree.clone(),
@@ -4811,42 +4938,106 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
 
         let mut active_request_id = client_request_id.clone();
 
-        let mut op_resp = daemon_client
-            .paired_host_operation(crate::paired_host::client::OperationRequest {
-                host_id: host_id.clone(),
-                generation: host.generation,
-                operation: crate::paired_host::client::Operation::CreateSession {
-                    request: create_request.clone(),
-                },
-            })
-            .await;
+        let mut op_resp = send_paired_create_session(
+            &daemon_client,
+            &host_id,
+            host.generation,
+            &create_request,
+        )
+        .await;
 
-        // Bounded transport retry: PAIRED_HOST_INVALID_RESPONSE / TIMEOUT / HOST_UNAVAILABLE
-        // mean the response was lost or malformed, not that the request was rejected.
-        // The host journal dedups by request id, so resubmitting the same id is
-        // idempotent; without this, a transient tunnel hiccup surfaces as a failed
-        // user action.
-        {
-            let mut resubmits = 0;
-            loop {
-                let retryable = match &op_resp {
-                    Err(e) => is_retryable_paired_transport_error(&e.code),
-                    Ok(_) => false,
-                };
-                if !retryable || resubmits >= 2 {
-                    break;
-                }
-                resubmits += 1;
-                tokio::time::sleep(std::time::Duration::from_millis(300 * resubmits)).await;
-                op_resp = daemon_client
+        if let Err(ref e) = op_resp {
+            if should_attempt_paired_workspace_recovery(
+                preflight_projects_fetched,
+                &repo_root,
+                &effective_repo_root,
+                e.ambiguous,
+                &e.code,
+            ) {
+                match daemon_client
                     .paired_host_operation(crate::paired_host::client::OperationRequest {
                         host_id: host_id.clone(),
                         generation: host.generation,
-                        operation: crate::paired_host::client::Operation::CreateSession {
-                            request: create_request.clone(),
-                        },
+                        operation: crate::paired_host::client::Operation::Projects,
                     })
-                    .await;
+                    .await
+                {
+                    Ok(crate::paired_host::client::OperationResponse {
+                        result: crate::paired_host::client::OperationResult::Projects(projects),
+                        ..
+                    }) => {
+                        let recovered = crate::paired_host::projects::recover_remote_id(
+                            &projects,
+                            &host_id,
+                            &remote_workspace_id,
+                            &repo_root.to_string_lossy(),
+                        )
+                        .or_else(|| {
+                            (effective_repo_root != repo_root)
+                                .then(|| {
+                                    crate::paired_host::projects::recover_remote_id(
+                                        &projects,
+                                        &host_id,
+                                        &remote_workspace_id,
+                                        &effective_repo_root.to_string_lossy(),
+                                    )
+                                })
+                                .flatten()
+                        })
+                        .map(str::to_owned);
+
+                        if let Some(current_id) = recovered {
+                            tracing::info!(
+                                host_id = %host_id,
+                                stale_remote_ws = %remote_workspace_id,
+                                recovered_remote_ws = %current_id,
+                                error = %e.code,
+                                "Lazily recovered rotated paired workspace id; retrying CreateSession"
+                            );
+                            remote_workspace_id = current_id.clone();
+                            if let Some(mut updated_project) = stored_project.clone() {
+                                updated_project.remote_workspace_id = current_id.clone();
+                                let dir = data_dir.clone();
+                                let _ = run_blocking(move || {
+                                    let _ = crate::paired_host::projects::save_stored_project(
+                                        &dir,
+                                        updated_project,
+                                    );
+                                    Ok::<_, IpcError>(())
+                                })
+                                .await;
+                            }
+                            let recovery_request_id = uuid::Uuid::new_v4().to_string();
+                            active_request_id = recovery_request_id.clone();
+                            apply_recovered_paired_workspace_id(
+                                &mut create_request,
+                                &current_id,
+                                recovery_request_id,
+                            );
+                            op_resp = send_paired_create_session(
+                                &daemon_client,
+                                &host_id,
+                                host.generation,
+                                &create_request,
+                            )
+                            .await;
+                        }
+                    }
+                    Ok(other) => {
+                        tracing::warn!(
+                            host_id = %host_id,
+                            response = ?other,
+                            "Unexpected response while lazily fetching paired projects for workspace recovery"
+                        );
+                    }
+                    Err(proj_err) => {
+                        tracing::warn!(
+                            host_id = %host_id,
+                            error = %proj_err.code,
+                            "Failed to lazily fetch paired projects for workspace recovery"
+                        );
+                    }
+                }
             }
         }
 
@@ -6993,5 +7184,125 @@ mod tests {
         )
         .expect_err("an existing cwd outside the worktree must be rejected");
         assert_eq!(err.code, IpcErrorCode::PathOutsideWorkspace);
+    }
+
+    #[test]
+    fn paired_spawn_common_paths_skip_preflight_projects_and_external_paths_require_it() {
+        let repo_root = PathBuf::from("/home/indo/ferryx");
+        let subdir = PathBuf::from("/home/indo/ferryx/src-tauri");
+        let managed_wt = PathBuf::from("/home/indo/ferryx/.ferryx-worktrees/ws-1/feat-a");
+        let relative = PathBuf::from("src-tauri/src");
+        let external_unix = PathBuf::from("/home/indo/other-repo");
+        let external_win = PathBuf::from(r"D:\work\other-repo");
+        let external_unc = PathBuf::from(r"\\server\share\repo");
+
+        // Common paths: no pre-flight Operation::Projects WAN RTT.
+        assert!(!paired_spawn_needs_preflight_projects(&repo_root, None, None));
+        assert!(!paired_spawn_needs_preflight_projects(&repo_root, Some(&repo_root), None));
+        assert!(!paired_spawn_needs_preflight_projects(&repo_root, Some(&subdir), None));
+        assert!(!paired_spawn_needs_preflight_projects(&repo_root, Some(&relative), None));
+        assert!(!paired_spawn_needs_preflight_projects(&repo_root, None, Some("feat-a")));
+        assert!(!paired_spawn_needs_preflight_projects(
+            &repo_root,
+            Some(&managed_wt),
+            Some("feat-a"),
+        ));
+
+        // External absolute paths outside repo_root still fetch Operation::Projects up front.
+        assert!(paired_spawn_needs_preflight_projects(
+            &repo_root,
+            Some(&external_unix),
+            None,
+        ));
+        assert!(paired_spawn_needs_preflight_projects(
+            &repo_root,
+            Some(&external_win),
+            None,
+        ));
+        assert!(paired_spawn_needs_preflight_projects(
+            &repo_root,
+            Some(&external_unc),
+            None,
+        ));
+        assert!(paired_spawn_needs_preflight_projects(
+            std::path::Path::new(""),
+            Some(&external_unix),
+            None,
+        ));
+    }
+
+    #[test]
+    fn paired_spawn_lazy_workspace_recovery_triggers_only_on_unfetched_missing_workspace_errors() {
+        let repo_root = PathBuf::from("/home/indo/ferryx");
+        let empty = PathBuf::new();
+
+        for code in [
+            "PROJECT_NOT_FOUND",
+            "WORKSPACE_NOT_FOUND",
+            "WORKSPACE_ID_MISMATCH",
+            "INVALID_WORKSPACE",
+            "NOT_FOUND",
+        ] {
+            assert!(
+                should_attempt_paired_workspace_recovery(false, &repo_root, &repo_root, false, code),
+                "expected lazy recovery for {code}"
+            );
+            assert!(
+                !should_attempt_paired_workspace_recovery(true, &repo_root, &repo_root, false, code),
+                "must not refetch projects when already fetched for {code}"
+            );
+            assert!(
+                !should_attempt_paired_workspace_recovery(false, &repo_root, &repo_root, true, code),
+                "must not recover on ambiguous error {code}"
+            );
+            assert!(
+                !should_attempt_paired_workspace_recovery(false, &empty, &empty, false, code),
+                "must not recover without any repo_root for {code}"
+            );
+        }
+
+        // Empty stored repo_root can still recover when effective_repo_root was inferred.
+        assert!(should_attempt_paired_workspace_recovery(
+            false,
+            &empty,
+            &repo_root,
+            false,
+            "PROJECT_NOT_FOUND",
+        ));
+
+        // Unrelated errors must not trigger Operation::Projects recovery.
+        for code in [
+            "SESSION_NOT_FOUND",
+            "WORKTREE_NOT_FOUND",
+            "TIMEOUT",
+            "UNAUTHORIZED",
+            "CAPACITY_EXCEEDED",
+        ] {
+            assert!(
+                !should_attempt_paired_workspace_recovery(false, &repo_root, &repo_root, false, code),
+                "unexpected lazy recovery for {code}"
+            );
+        }
+
+        let mut req = crate::remote::machine_protocol::CreateSessionRequest {
+            request_id: "old-req-id".into(),
+            workspace_id: "stale-ws-id".into(),
+            worktree: Some(crate::remote::machine_protocol::WorktreeIdentity {
+                ws_id: "stale-ws-id".into(),
+                slug: "feat-a".into(),
+            }),
+            worktree_path: None,
+            cols: 120,
+            rows: 40,
+            inherit_from_session_id: None,
+            cwd_relative: Some("sub".into()),
+            startup: crate::remote::machine_protocol::Startup::Shell,
+        };
+        apply_recovered_paired_workspace_id(&mut req, "fresh-ws-id", "new-req-id".into());
+        assert_eq!(req.request_id, "new-req-id");
+        assert_eq!(req.workspace_id, "fresh-ws-id");
+        let wt = req.worktree.expect("worktree preserved");
+        assert_eq!(wt.ws_id, "fresh-ws-id");
+        assert_eq!(wt.slug, "feat-a");
     }
 }

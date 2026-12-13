@@ -2167,14 +2167,64 @@ struct LocalSessionSlot {
     closed: std::sync::atomic::AtomicBool,
 }
 
+const SPAWN_CONNECTION_POOL_SIZE: usize = 6;
+
+struct SpawnConnectionPool {
+    permits: tokio::sync::Semaphore,
+    idle: parking_lot::Mutex<Vec<ActiveConnection>>,
+    generation: std::sync::atomic::AtomicU64,
+}
+
+impl SpawnConnectionPool {
+    fn new() -> Self {
+        Self {
+            permits: tokio::sync::Semaphore::new(SPAWN_CONNECTION_POOL_SIZE),
+            idle: parking_lot::Mutex::new(Vec::new()),
+            generation: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn current_generation(&self) -> u64 {
+        let _guard = self.idle.lock();
+        self.generation.load(Ordering::Acquire)
+    }
+
+    fn take_idle(&self) -> (Option<ActiveConnection>, u64) {
+        let mut idle = self.idle.lock();
+        let generation = self.generation.load(Ordering::Acquire);
+        (idle.pop(), generation)
+    }
+
+    fn put_idle(&self, conn: ActiveConnection, checkout_generation: u64) {
+        let mut idle = self.idle.lock();
+        if self.generation.load(Ordering::Acquire) == checkout_generation
+            && idle.len() < SPAWN_CONNECTION_POOL_SIZE
+        {
+            idle.push(conn);
+        }
+    }
+
+    fn clear(&self) {
+        let mut idle = self.idle.lock();
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        idle.clear();
+    }
+
+    #[cfg(test)]
+    fn idle_len(&self) -> usize {
+        self.idle.lock().len()
+    }
+}
+
 #[derive(Clone)]
 pub struct DaemonClient {
     socket_path: PathBuf,
     connection: Arc<Mutex<Option<ActiveConnection>>>,
     interactive_connection: Arc<Mutex<Option<ActiveConnection>>>,
-    /// Spawn-only connection so a new terminal never queues behind slow general
-    /// requests (listSessions/describe loops, registerWorkspace) on `connection`.
-    spawn_connection: Arc<Mutex<Option<ActiveConnection>>>,
+    /// Bounded pool of spawn-only connections so concurrent terminal spawns (such as
+    /// `cmd_terminal_spawn_batch`) execute in parallel without queuing behind slow
+    /// general requests on `connection` or behind one another.
+    spawn_connections: Arc<SpawnConnectionPool>,
     remote_connections: Arc<parking_lot::Mutex<HashMap<String, Arc<RemoteSessionSlot>>>>,
     local_connections: Arc<parking_lot::Mutex<HashMap<String, Arc<LocalSessionSlot>>>>,
     epoch: Arc<parking_lot::RwLock<Option<u64>>>,
@@ -2205,7 +2255,7 @@ impl DaemonClient {
             socket_path: Self::resolve_default_socket_path(),
             connection: Arc::new(Mutex::new(None)),
             interactive_connection: Arc::new(Mutex::new(None)),
-            spawn_connection: Arc::new(Mutex::new(None)),
+            spawn_connections: Arc::new(SpawnConnectionPool::new()),
             remote_connections: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             local_connections: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             epoch: Arc::new(parking_lot::RwLock::new(None)),
@@ -2222,7 +2272,7 @@ impl DaemonClient {
             socket_path,
             connection: Arc::new(Mutex::new(None)),
             interactive_connection: Arc::new(Mutex::new(None)),
-            spawn_connection: Arc::new(Mutex::new(None)),
+            spawn_connections: Arc::new(SpawnConnectionPool::new()),
             remote_connections: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             local_connections: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             epoch: Arc::new(parking_lot::RwLock::new(None)),
@@ -2260,7 +2310,7 @@ impl DaemonClient {
     pub async fn invalidate_cached_connections(&self) {
         *self.connection.lock().await = None;
         *self.interactive_connection.lock().await = None;
-        *self.spawn_connection.lock().await = None;
+        self.spawn_connections.clear();
         self.local_connections.lock().clear();
         self.remote_connections.lock().clear();
         self.local_control_verified.lock().clear();
@@ -3547,7 +3597,7 @@ impl DaemonClient {
             socket_path: self.socket_path.clone(),
             connection: Arc::new(Mutex::new(None)),
             interactive_connection: Arc::new(Mutex::new(None)),
-            spawn_connection: Arc::new(Mutex::new(None)),
+            spawn_connections: Arc::new(SpawnConnectionPool::new()),
             remote_connections: Arc::clone(&self.remote_connections),
             local_connections: Arc::clone(&self.local_connections),
             epoch: Arc::new(parking_lot::RwLock::new(None)),
@@ -4600,6 +4650,45 @@ impl DaemonClient {
         Ok(resp)
     }
 
+    async fn send_on_spawn_pool(
+        &self,
+        req: DaemonRequest,
+    ) -> Result<DaemonResponse, IpcError> {
+        let _permit = self
+            .spawn_connections
+            .permits
+            .acquire()
+            .await
+            .map_err(|_| IpcError::internal("Spawn connection pool closed"))?;
+        let retry_safe = request_is_retry_safe(&req);
+
+        // Pop an idle connection while awaiting the reply so cancelling this future
+        // drops the socket instead of leaving an unconsumed response in the pool.
+        let (active, checkout_gen) = self.spawn_connections.take_idle();
+        if let Some(mut conn) = active {
+            match conn.request(&req).await {
+                Ok(resp) => {
+                    self.spawn_connections.put_idle(conn, checkout_gen);
+                    return Ok(resp);
+                }
+                Err(error) => {
+                    if !retry_safe {
+                        return Err(error.into_ipc_error(&req, true));
+                    }
+                }
+            }
+        }
+
+        let fresh_gen = self.spawn_connections.current_generation();
+        let mut fresh_conn = self.connect_and_handshake().await?;
+        let resp = match fresh_conn.request(&req).await {
+            Ok(resp) => resp,
+            Err(error) => return Err(error.into_ipc_error(&req, !retry_safe)),
+        };
+        self.spawn_connections.put_idle(fresh_conn, fresh_gen);
+        Ok(resp)
+    }
+
     pub async fn sync_desktop_local_projects(
         &self,
         projects: Vec<crate::remote::workspace_catalog::DesktopLocalProject>,
@@ -4766,7 +4855,7 @@ impl DaemonClient {
     ) -> Result<DaemonSpawnResult, IpcError> {
         let crate::daemon::session_service::SpawnOptions { worktree, cwd, cols, rows, shell } = options;
         let resp = self
-            .send_on_connection(&self.spawn_connection, DaemonRequest::Spawn {
+            .send_on_spawn_pool(DaemonRequest::Spawn {
                 client_request_id,
                 workspace_id,
                 worktree,
@@ -5576,51 +5665,101 @@ impl DaemonClient {
         )
     }
 
+    async fn supports_capability(&self, capability: &str) -> Result<bool, IpcError> {
+        let mut conn_guard = self.connection.lock().await;
+
+        let (mut conn, from_cache) = match conn_guard.take() {
+            Some(conn) => (conn, true),
+            None => (self.connect_and_handshake().await?, false),
+        };
+
+        if conn.has_capability(capability) {
+            *conn_guard = Some(conn);
+            return Ok(true);
+        }
+        if !conn.needs_capability_fallback(capability) {
+            *conn_guard = Some(conn);
+            return Ok(false);
+        }
+
+        let req = DaemonRequest::GetCapabilities;
+        let resp = match conn.request(&req).await {
+            Ok(resp) => resp,
+            Err(_) if from_cache => {
+                drop(conn);
+                let mut fresh_conn = self.connect_and_handshake().await?;
+                if fresh_conn.has_capability(capability) {
+                    *conn_guard = Some(fresh_conn);
+                    return Ok(true);
+                }
+                if !fresh_conn.needs_capability_fallback(capability) {
+                    *conn_guard = Some(fresh_conn);
+                    return Ok(false);
+                }
+                match fresh_conn.request(&req).await {
+                    Ok(resp) => {
+                        conn = fresh_conn;
+                        resp
+                    }
+                    Err(error) => return Err(error.into_ipc_error(&req, false)),
+                }
+            }
+            Err(error) => return Err(error.into_ipc_error(&req, false)),
+        };
+
+        match resp {
+            DaemonResponse::CapabilitiesOk { capabilities } => {
+                conn.merge_capabilities(capabilities);
+                let supported = conn.has_capability(capability);
+                *conn_guard = Some(conn);
+                Ok(supported)
+            }
+            DaemonResponse::Error { message, .. } => {
+                *conn_guard = Some(conn);
+                Err(IpcError::new(IpcErrorCode::InternalError, message))
+            }
+            _ => {
+                *conn_guard = Some(conn);
+                Err(IpcError::internal("Unexpected daemon capabilities response"))
+            }
+        }
+    }
+
     /// Whether the daemon serves identified, cancellable pastes (`PasteWrite`/`CancelPaste`).
     /// An older daemon, or one that cannot answer, is treated as not supporting them.
     pub async fn supports_paste_cancel(&self) -> bool {
-        matches!(
-            self.send_request(DaemonRequest::GetCapabilities).await,
-            Ok(DaemonResponse::CapabilitiesOk { capabilities })
-                if capabilities.iter().any(|c| c == crate::daemon::protocol::PASTE_CANCEL_CAPABILITY)
-        )
+        self.supports_capability(crate::daemon::protocol::PASTE_CANCEL_CAPABILITY)
+            .await
+            .unwrap_or(false)
     }
 
     /// Whether the daemon spawns `TerminalStartup::AgentLaunch`. An older daemon answers that
     /// startup with an untyped malformed-request error, so callers gate on this instead.
     pub async fn supports_agent_launch(&self) -> bool {
-        matches!(
-            self.send_request(DaemonRequest::GetCapabilities).await,
-            Ok(DaemonResponse::CapabilitiesOk { capabilities })
-                if capabilities.iter().any(|c| c == crate::daemon::protocol::AGENT_LAUNCH_CAPABILITY)
-        )
+        self.supports_capability(crate::daemon::protocol::AGENT_LAUNCH_CAPABILITY)
+            .await
+            .unwrap_or(false)
     }
 
     /// Whether the daemon spawns `TerminalStartup::SetupCommand`. An older daemon cannot decode
     /// that startup, so callers gate on this instead.
     pub async fn supports_setup_command(&self) -> bool {
-        matches!(
-            self.send_request(DaemonRequest::GetCapabilities).await,
-            Ok(DaemonResponse::CapabilitiesOk { capabilities })
-                if capabilities.iter().any(|c| c == crate::daemon::protocol::SETUP_COMMAND_CAPABILITY)
-        )
+        self.supports_capability(crate::daemon::protocol::SETUP_COMMAND_CAPABILITY)
+            .await
+            .unwrap_or(false)
     }
 
     /// Whether the daemon honours `Attach { controlOnly: true }`.
     pub async fn supports_control_stream(&self) -> bool {
-        matches!(
-            self.send_request(DaemonRequest::GetCapabilities).await,
-            Ok(DaemonResponse::CapabilitiesOk { capabilities })
-                if capabilities.iter().any(|c| c == crate::daemon::protocol::CONTROL_STREAM_CAPABILITY)
-        )
+        self.supports_capability(crate::daemon::protocol::CONTROL_STREAM_CAPABILITY)
+            .await
+            .unwrap_or(false)
     }
 
     pub async fn supports_terminal_continue(&self) -> bool {
-        matches!(
-            self.send_request(DaemonRequest::GetCapabilities).await,
-            Ok(DaemonResponse::CapabilitiesOk { capabilities })
-                if capabilities.iter().any(|c| c == crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY)
-        )
+        self.supports_capability(crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY)
+            .await
+            .unwrap_or(false)
     }
 
     /// Opens a cancellable paste on a local session and returns its id for `PasteWrite` chunks.
@@ -10380,8 +10519,25 @@ mod local_split_transport_tests {
             remote_slot,
         );
 
+        #[cfg(unix)]
+        let (spawn_client_stream, spawn_server_stream) = stream_pair();
+        #[cfg(not(unix))]
+        let (spawn_client_stream, spawn_server_stream) = stream_pair().await;
+
+        let (spawn_reader, spawn_writer) = spawn_client_stream.into_split();
+        let spawn_gen = fixture.client.spawn_connections.current_generation();
+        fixture.client.spawn_connections.put_idle(
+            ActiveConnection {
+                capabilities: Vec::new(),
+                reader: BufReader::new(spawn_reader),
+                writer: spawn_writer,
+            },
+            spawn_gen,
+        );
+
         assert!(!fixture.client.local_connections.lock().is_empty());
         assert!(!fixture.client.remote_connections.lock().is_empty());
+        assert_eq!(fixture.client.spawn_connections.idle_len(), 1);
 
         fixture.client.invalidate_cached_connections().await;
 
@@ -10389,11 +10545,308 @@ mod local_split_transport_tests {
         assert!(fixture.client.remote_connections.lock().is_empty());
         assert!(fixture.client.connection.lock().await.is_none());
         assert!(fixture.client.interactive_connection.lock().await.is_none());
-        assert!(fixture.client.spawn_connection.lock().await.is_none());
+        assert_eq!(fixture.client.spawn_connections.idle_len(), 0);
 
+        drop(spawn_server_stream);
         drop(server_stream);
         drop(fixture.listener);
         fixture.root.close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn spawn_connection_pool_runs_concurrent_spawns_in_parallel_and_reuses_idle_slots() {
+        let fixture = Fixture::new().await;
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+
+        let peer = async {
+            let mut handlers = Vec::new();
+            for _ in 0..2 {
+                let (stream, _) = fixture.listener.accept().await.unwrap();
+                let barrier = Arc::clone(&barrier);
+                handlers.push(tokio::spawn(async move {
+                    let (reader, writer) = stream.into_split();
+                    let mut conn = ActiveConnection {
+                        capabilities: Vec::new(),
+                        reader: BufReader::new(reader),
+                        writer,
+                    };
+                    assert!(matches!(
+                        read_request(&mut conn).await,
+                        DaemonRequest::Handshake {
+                            version: DAEMON_PROTOCOL_VERSION,
+                            ..
+                        }
+                    ));
+                    reply(
+                        &mut conn,
+                        json!({
+                            "type": "handshakeOk",
+                            "version": DAEMON_PROTOCOL_VERSION,
+                            "pid": 1,
+                            "epoch": 7,
+                            "capabilities": [HANDSHAKE_FULL_CAPABILITIES_V1],
+                            "admissionTimeUnixMs": 1000
+                        }),
+                    )
+                    .await;
+
+                    let mut first_spawn = true;
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        let read = conn.reader.read_line(&mut line).await.unwrap();
+                        if read == 0 {
+                            break;
+                        }
+                        let req: DaemonRequest = serde_json::from_str(&line).unwrap();
+                        let client_request_id = match req {
+                            DaemonRequest::Spawn { client_request_id, .. } => client_request_id,
+                            other => panic!("unexpected spawn pool request: {other:?}"),
+                        };
+                        if first_spawn {
+                            first_spawn = false;
+                            // Both concurrent spawns must reach the server simultaneously;
+                            // serializing on a single connection deadlocks here.
+                            barrier.wait().await;
+                        }
+                        let session_id = format!("session-{client_request_id}");
+                        reply(
+                            &mut conn,
+                            json!({
+                                "type": "spawnOk",
+                                "sessionId": session_id,
+                                "epoch": 7,
+                                "session": {
+                                    "sessionId": session_id,
+                                    "workspaceId": "ws-pool",
+                                    "worktree": null,
+                                    "cwd": null,
+                                    "cols": 80,
+                                    "rows": 24,
+                                    "running": true,
+                                    "startSequence": null,
+                                    "endSequence": null
+                                }
+                            }),
+                        )
+                        .await;
+                    }
+                }));
+            }
+            for handler in handlers {
+                handler.await.unwrap();
+            }
+        };
+
+        let spawn_opts = || crate::daemon::session_service::SpawnOptions {
+            worktree: None,
+            cwd: None,
+            cols: 80,
+            rows: 24,
+            shell: None,
+        };
+
+        let action = async {
+            let (first, second) = tokio::join!(
+                fixture.client.spawn_terminal_with_startup(
+                    "req-1".into(),
+                    "ws-pool".into(),
+                    spawn_opts(),
+                    None,
+                    None,
+                ),
+                fixture.client.spawn_terminal_with_startup(
+                    "req-2".into(),
+                    "ws-pool".into(),
+                    spawn_opts(),
+                    None,
+                    None,
+                ),
+            );
+            assert_eq!(first.unwrap().session_id, "session-req-1");
+            assert_eq!(second.unwrap().session_id, "session-req-2");
+            assert_eq!(fixture.client.spawn_connections.idle_len(), 2);
+
+            // A third spawn reuses one of the two cached idle connections (no 3rd accept).
+            let third = fixture
+                .client
+                .spawn_terminal_with_startup(
+                    "req-3".into(),
+                    "ws-pool".into(),
+                    spawn_opts(),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(third.session_id, "session-req-3");
+            assert_eq!(fixture.client.spawn_connections.idle_len(), 2);
+
+            // Invalidation closes every pooled connection so server tasks observe EOF.
+            fixture.client.invalidate_cached_connections().await;
+            assert_eq!(fixture.client.spawn_connections.idle_len(), 0);
+        };
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(peer, action);
+        })
+        .await
+        .unwrap();
+
+        drop(fixture.listener);
+        fixture.root.close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn supports_capability_uses_handshake_cache_and_falls_back_once_for_legacy_daemons() {
+        // 1. Modern daemon advertising HANDSHAKE_FULL_CAPABILITIES_V1: 0 GetCapabilities RPCs.
+        {
+            let fixture = Fixture::new().await;
+            let get_caps_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let peer_calls = Arc::clone(&get_caps_calls);
+
+            let peer = async {
+                let (stream, _) = fixture.listener.accept().await.unwrap();
+                let (reader, writer) = stream.into_split();
+                let mut conn = ActiveConnection {
+                    capabilities: Vec::new(),
+                    reader: BufReader::new(reader),
+                    writer,
+                };
+                assert!(matches!(
+                    read_request(&mut conn).await,
+                    DaemonRequest::Handshake {
+                        version: DAEMON_PROTOCOL_VERSION,
+                        ..
+                    }
+                ));
+                reply(
+                    &mut conn,
+                    json!({
+                        "type": "handshakeOk",
+                        "version": DAEMON_PROTOCOL_VERSION,
+                        "pid": 1,
+                        "epoch": 7,
+                        "capabilities": [
+                            HANDSHAKE_FULL_CAPABILITIES_V1,
+                            crate::daemon::protocol::AGENT_LAUNCH_CAPABILITY,
+                            crate::daemon::protocol::CONTROL_STREAM_CAPABILITY
+                        ],
+                        "admissionTimeUnixMs": 1000
+                    }),
+                )
+                .await;
+                let mut line = String::new();
+                while conn.reader.read_line(&mut line).await.unwrap() > 0 {
+                    let req: DaemonRequest = serde_json::from_str(&line).unwrap();
+                    if matches!(req, DaemonRequest::GetCapabilities) {
+                        peer_calls.fetch_add(1, Ordering::SeqCst);
+                    }
+                    panic!("modern daemon should receive zero requests, got: {req:?}");
+                }
+            };
+
+            let action = async {
+                assert!(fixture.client.supports_agent_launch().await);
+                assert!(fixture.client.supports_control_stream().await);
+                assert!(!fixture.client.supports_paste_cancel().await);
+                assert!(!fixture.client.supports_setup_command().await);
+                assert!(!fixture.client.supports_terminal_continue().await);
+                // Repeat calls still hit cache with zero RPCs.
+                assert!(fixture.client.supports_agent_launch().await);
+                assert!(!fixture.client.supports_paste_cancel().await);
+                fixture.client.invalidate_cached_connections().await;
+            };
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(peer, action);
+            })
+            .await
+            .unwrap();
+            assert_eq!(get_caps_calls.load(Ordering::SeqCst), 0);
+            drop(fixture.listener);
+            fixture.root.close().unwrap();
+        }
+
+        // 2. Legacy daemon without HANDSHAKE_FULL_CAPABILITIES_V1: at most 1 GetCapabilities RPC.
+        {
+            let fixture = Fixture::new().await;
+            let get_caps_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let peer_calls = Arc::clone(&get_caps_calls);
+
+            let peer = async {
+                let (stream, _) = fixture.listener.accept().await.unwrap();
+                let (reader, writer) = stream.into_split();
+                let mut conn = ActiveConnection {
+                    capabilities: Vec::new(),
+                    reader: BufReader::new(reader),
+                    writer,
+                };
+                assert!(matches!(
+                    read_request(&mut conn).await,
+                    DaemonRequest::Handshake {
+                        version: DAEMON_PROTOCOL_VERSION,
+                        ..
+                    }
+                ));
+                reply(
+                    &mut conn,
+                    json!({
+                        "type": "handshakeOk",
+                        "version": DAEMON_PROTOCOL_VERSION,
+                        "pid": 1,
+                        "epoch": 7,
+                        "capabilities": [],
+                        "admissionTimeUnixMs": 1000
+                    }),
+                )
+                .await;
+
+                let mut line = String::new();
+                while conn.reader.read_line(&mut line).await.unwrap() > 0 {
+                    let req: DaemonRequest = serde_json::from_str(&line).unwrap();
+                    match req {
+                        DaemonRequest::GetCapabilities => {
+                            peer_calls.fetch_add(1, Ordering::SeqCst);
+                            reply(
+                                &mut conn,
+                                json!({
+                                    "type": "capabilitiesOk",
+                                    "capabilities": [
+                                        crate::daemon::protocol::AGENT_LAUNCH_CAPABILITY,
+                                        crate::daemon::protocol::PASTE_CANCEL_CAPABILITY
+                                    ]
+                                }),
+                            )
+                            .await;
+                        }
+                        other => panic!("unexpected legacy capability probe request: {other:?}"),
+                    }
+                    line.clear();
+                }
+            };
+
+            let action = async {
+                assert!(fixture.client.supports_agent_launch().await);
+                assert!(fixture.client.supports_paste_cancel().await);
+                assert!(!fixture.client.supports_control_stream().await);
+                assert!(!fixture.client.supports_setup_command().await);
+                assert!(!fixture.client.supports_terminal_continue().await);
+                // Repeated calls must reuse the merged capability set with no extra RPC.
+                assert!(fixture.client.supports_agent_launch().await);
+                assert!(!fixture.client.supports_control_stream().await);
+                fixture.client.invalidate_cached_connections().await;
+            };
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(peer, action);
+            })
+            .await
+            .unwrap();
+            assert_eq!(get_caps_calls.load(Ordering::SeqCst), 1);
+            drop(fixture.listener);
+            fixture.root.close().unwrap();
+        }
     }
 
     #[tokio::test]
