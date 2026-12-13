@@ -87,7 +87,7 @@ describe("DesktopSupervisorWorkspace", () => {
     expect(screen.queryByTestId("decision-confirmed")).toBeNull();
     const answered = {
       ...panelSnapshotFixture,
-      decisions: panelSnapshotFixture.decisions.filter((decision) => decision.promptId !== "prompt-relay-1"),
+      decisions: panelSnapshotFixture.decisions.filter((decision) => decision.prompt.promptId !== "prompt-relay-1"),
     };
     rerender(<DesktopSupervisorWorkspace snapshot={answered} actions={actions} nowMs={NOW} />);
     expect(screen.queryByRole("article", { name: "Decision for Fix relay reconnect" })).toBeNull();
