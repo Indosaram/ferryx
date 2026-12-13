@@ -10,42 +10,57 @@ The unified supervisor is the only intake. Supervisor admission (`submit`, `adop
 takes the request. The dispatcher starts the worker. The wake scheduler resumes, grades and
 closes goals.
 
-The legacy intake no longer exists in the binary: the omo app-server no longer answers the
-owner's Slack turns (also not when the engine is unavailable), the legacy lane goal loop is gone,
-and the kibitzer no longer wakes the owner lead (its unified digest stays). Lane events run only
-in the supervisor engine; without an engine they stay queued. A legacy goal approval is refused
-with `LEGACY_LANE_HISTORICAL`.
+The legacy intake no longer exists in the binary: the omo app-server never answers the owner
+(Slack turns, `/omo-thread`, `/omo-steer`, also not when the engine is unavailable or the owner
+has no supervisor identity yet; the owner gets a typed `SUPERVISOR_OWNER_ROUTE` or
+`SUPERVISOR_NOT_SET_UP` notice instead), the legacy lane goal loop is gone, and the kibitzer no
+longer wakes the owner lead (its unified digest stays). Lane events run in the supervisor engine;
+a hub without an engine relays each one to the owner once as received, through the same report
+delivery, instead of leaving it queued. A legacy goal approval is refused with
+`LEGACY_LANE_HISTORICAL`.
 
 ## Startup conversion
 
-Every hub generation converts the installation once when it starts, before the dispatcher runs.
-Nothing else is needed and there is no command for it.
+Every hub generation converts the installation once when it starts. The supervisor dispatcher
+waits for the conversion to finish before it starts any work. Nothing else is needed and there
+is no command for it.
 
-1. A legacy goal proposal committed `pending` was never confirmed sent. It is marked
+1. On an installation with legacy history (lanes, chat sessions or an omo import from before the
+   supervisor), the first conversion marks which lanes the legacy intake owned: every lane that
+   existed by then (or by an earlier version's recorded legacy stop), except cron remediation
+   (`cron-fix-*`) and tracker issue lanes, which the hub itself runs. The mark is written once
+   to `hub_meta` (`supervisor_legacy_lane_mark`) and never moves.
+2. The legacy stop is recorded at once (`legacy_intake_stopped` in `supervisor_cutover_log`).
+   No new legacy turn can start.
+3. A legacy goal proposal committed `pending` was never confirmed sent. It is marked
    `uncertain` and never sent.
-2. A legacy turn still running in its pane (`sent`) is awaited. No new legacy turn can start.
-   The wait ends when the daemon's agent observer sees that pane go idle after working, never on
-   a timer, and is bounded at 10 minutes. A turn still running then is marked `uncertain`.
-3. On an installation with legacy history (lanes, chat sessions or an omo import from before the
-   supervisor), the conversion is recorded in `supervisor_cutover` (migration 0027): the legacy
-   stop commits first and the unified open in a later commit, logged as
-   `legacy_intake_stopped` then `unified_intake_enabled` in `supervisor_cutover_log`. An
-   installation an earlier version rolled back is converted the same way. The table is history
-   only: no code reads it to route work.
+4. A legacy turn still running in its pane (`sent`) is awaited. The wait ends when the daemon's
+   agent observer sees that pane go idle after working, never on a timer, and is bounded at 10
+   minutes. The observer's startup sweep also settles a turn whose pane was already idle when
+   the hub started, so a turn that ended earlier never holds the conversion. A turn still running
+   at the bound is marked `uncertain`.
+5. The unified open is recorded in a later commit (`unified_intake_enabled`), so the history
+   never shows both intakes open. An installation an earlier version rolled back is converted the
+   same way. The table is history only: no code reads it to route work. Until this step,
+   `hub setup --status` reports `legacy: "converting"`.
 
 A restart runs the conversion again; it finds nothing in flight and nothing to record, and writes
 nothing.
 
 Unadopted legacy lanes are neither deleted nor revived. Their lane, contract, transcript and
-receipts stay as history, and the lane runner refuses to drive them (`LEGACY_LANE_HISTORICAL`).
-An explicit adoption ("Adopting old work" below, or adopt-all) is the only way their work comes
-back.
+receipts stay as history. The lane runner and the MCP `lane.drive` tool refuse to drive them,
+and an owner reply in such a lane's Slack thread does not reopen it or reach its pane: each is
+refused with `LEGACY_LANE_HISTORICAL` (the reply is recorded `refused` and the owner is told
+once). An explicit adoption ("Adopting old work" below, or adopt-all) is the only way their work
+comes back. Adoption probes a lane's recorded pane: a pane that no longer runs is detached (its
+id is cleared) so the lane can be adopted, and a live working pane is still refused.
 
 Non-supervisor cron jobs (`scheduled_jobs`) keep their payload, schedule and backend. The
 conversion never reads or writes them.
 
-There is no rollback. Going back to the legacy intake means restoring a hub backup taken before
-the upgrade with a binary that still has it ("Disaster recovery from the backup" below).
+There is no rollback. Going back to the legacy intake means reinstalling a binary from before
+the startup conversion and restoring a hub backup taken before the upgrade ("Disaster recovery
+from the backup" below).
 
 ## Automatic setup
 
@@ -222,7 +237,7 @@ The setup status is camelCase JSON:
 | `supervisorHealthy` | false when the engine's own health or its recorded calls say it is failing; the hub's `healthy` is unaffected |
 | `restartRequired` | the flag is on but the running generation has no engine |
 | `owner`, `projects` | `{supervisorId, ownerPrincipal}` or null, and the owner's mapped project count |
-| `intake` | `{unifiedOpen, legacy, origin, legacyHistory}`; `unifiedOpen` is always true, `legacy` is `stopped` with legacy history and `idle` without |
+| `intake` | `{unifiedOpen, legacy, origin, legacyHistory}`; `unifiedOpen` is always true; `legacy` is `idle` (origin `fresh`) without legacy history, `converting` (origin `upgrade`) until this generation's startup conversion records the unified open, then `stopped` (origin `cutover`) |
 | `autoCutover`, `memoryImport` | `autoCutover` is always true (kept for older clients); `memoryImport` is `{enabled, sessions, turns, lastAt}` |
 | `adoptable` | legacy lanes that can be adopted |
 | `nextAction` | the first unmet step: `enable_engine`, `restart_required`, `wait_engine`, `fix_engine`, `create_owner`, `map_projects`, `import_memory`, `adopt` or `none` |
@@ -296,7 +311,8 @@ cp -p ~/.ferryx/hub/env ~/.ferryx/hub/backups/env-$STAMP
 chmod 600 ~/.ferryx/hub/backups/hub-$STAMP.sqlite ~/.ferryx/hub/backups/env-$STAMP
 ```
 
-The backup is the only way back to the legacy intake (see "Disaster recovery from the backup").
+The backup, with the previous release reinstalled, is the only way back to the legacy intake
+(see "Disaster recovery from the backup").
 Take it before the first start of a binary that converts the installation.
 
 ## Verifying the startup conversion
@@ -642,15 +658,23 @@ last holder of a one-machine account starts without waiting.
 ## Disaster recovery from the backup
 
 Use this if the hub database itself is damaged, or to go back to the legacy intake: there is no
-rollback command. Restoring replaces every hub row written since the backup. Going back to the
-legacy intake also needs a binary from before the startup conversion; this binary converts the
-restored database again on its next start.
+rollback command. Restoring replaces every hub row written since the backup.
+
+Going back to the legacy intake needs both steps: reinstall the previous Ferryx release (a binary
+from before the startup conversion) and restore the backup taken before the upgrade. Restoring
+the backup alone is not enough: this binary converts the restored database again on its next
+start. Reinstall the previous release the way it was installed (its app bundle or package from
+`~/ferryx-releases/` or the release page), then restore. A reinstall that restarts the daemon
+ends its PTY sessions, so finish or hand off running work first. Only repairing a damaged
+database keeps the current binary and skips step 2.
 
 ```bash
-ferryx hub stop                       # hub tasks only; the daemon and its PTYs stay up
+ferryx hub stop                       # 1. hub tasks only; the daemon and its PTYs stay up
+# 2. (back to the legacy intake only) reinstall the previous release now; check its version:
+ferryx-cli --version
 cp -p ~/.ferryx/hub/hub.sqlite ~/.ferryx/hub/backups/hub-damaged-$(date -u +%Y%m%dT%H%M%SZ).sqlite
 rm -f ~/.ferryx/hub/hub.sqlite-wal ~/.ferryx/hub/hub.sqlite-shm
-cp -p ~/.ferryx/hub/backups/hub-$STAMP.sqlite ~/.ferryx/hub/hub.sqlite
+cp -p ~/.ferryx/hub/backups/hub-$STAMP.sqlite ~/.ferryx/hub/hub.sqlite   # 3. restore
 ferryx hub start
 ferryx hub status --check
 ferryx hub setup --status --json
@@ -660,4 +684,4 @@ ferryx hub setup --status --json
 
 - Hub tests: `cargo test --manifest-path crates/ferryx-hub/Cargo.toml supervisor::tests::cutover`
 - Isolated end-to-end run: `bun scripts/qa/unified-supervisor.mjs --scenario legacy --config .qa/unified-supervisor.json --evidence ../.evidence/unified-supervisor-20261027/legacy`
-  (evidence in `legacy/` and `task-16-cutover.log`)
+  (evidence in `legacy/` and `b2-conversion.log`)
