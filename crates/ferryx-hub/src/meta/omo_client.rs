@@ -2056,9 +2056,14 @@ def wake():
     message('background done','wake-1')
     lifecycle('done',False)
     event('agent_end',messages=[],willRetry=False)
+    finished()
 def settle_later():
     with open(root / 'release') as gate: gate.read()
     lifecycle('done',False)
+    finished()
+def finished():
+    # Tells the test this thread wrote its last file, so dropping the script cannot race it.
+    with open(root / 'released','w') as done: done.write('1')
 assert '--mode' in sys.argv and 'rpc' in sys.argv
 assert sys.argv[1:4] == ['--mode','rpc','--no-model-fallback']
 assert '--multi-session' not in sys.argv
@@ -2112,6 +2117,7 @@ for line in sys.stdin:
         lifecycle('running',True)
         if scenario=='background':
             os.mkfifo(root / 'release')
+            os.mkfifo(root / 'released')
             threading.Thread(target=wake,daemon=True).start()
         event('agent_start')
         event('extension_ui_request',id='status',method='setStatus',statusKey='test')
@@ -2160,6 +2166,7 @@ for line in sys.stdin:
             if scenario=='lingering':
                 # mhc keeps the run active through its post-turn work and settles once it ends.
                 os.mkfifo(root / 'release')
+                os.mkfifo(root / 'released')
                 threading.Thread(target=settle_later,daemon=True).start()
             else:
                 lifecycle('waiting_background' if scenario=='background' else 'done',False)
@@ -2253,10 +2260,18 @@ for line in sys.stdin:
                 .collect()
         }
         /// Lets the fixture's background task finish: its reader blocks until a writer opens.
+        /// Releases the script's background thread and returns once it has written its last
+        /// file, so the script directory can be removed without racing that write.
         pub(crate) async fn release_background(&self) {
-            let path = self.dir.join("release");
-            tokio::task::spawn_blocking(move || std::fs::write(path, b"go"))
+            let release = self.dir.join("release");
+            let released = self.dir.join("released");
+            let finished = tokio::task::spawn_blocking(move || {
+                std::fs::write(release, b"go")?;
+                std::fs::read(released)
+            });
+            tokio::time::timeout(Duration::from_secs(30), finished)
                 .await
+                .expect("the script's background thread finishes")
                 .unwrap()
                 .unwrap();
         }
