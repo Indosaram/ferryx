@@ -1,12 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const mocks = vi.hoisted(() => ({ answer: vi.fn(), enable: vi.fn(), start: vi.fn() }));
+const mocks = vi.hoisted(() => ({ answer: vi.fn(), enable: vi.fn(), start: vi.fn(), pause: vi.fn() }));
 
-vi.mock("../tauri", () => ({
+vi.mock("../tauri", async (importOriginal) => ({
   converseSupervisor: vi.fn(),
   enableAgentControlOwner: mocks.enable,
-  isStructuredIpcError: () => false,
-  setSupervisorPanelPaused: vi.fn(),
+  // The real check: a refusal's code is carried only when the daemon sent a structured error.
+  isStructuredIpcError: (await importOriginal<typeof import("../tauri")>()).isStructuredIpcError,
+  setSupervisorPanelPaused: mocks.pause,
   startSupervisor: mocks.start,
   stopSupervisedSession: vi.fn(),
   supervisorAnswer: mocks.answer,
@@ -49,7 +50,13 @@ describe("desktop supervisor panel IPC", () => {
   it("shows the daemon's reason and starts nothing when this connection is not the owner", async () => {
     const why = "process 4242 runs inside a Ferryx pane (pane job); a pane process may not change the supervisor";
     mocks.enable.mockRejectedValue({ code: "FORBIDDEN", message: why, details: {} });
-    await expect(actions().turnOn()).resolves.toEqual({ ok: false, stale: false, message: why });
+    await expect(actions().turnOn()).resolves.toEqual({ ok: false, stale: false, message: why, code: "FORBIDDEN" });
     expect(mocks.start).not.toHaveBeenCalled();
+  });
+
+  it("keeps the refusal code of a write the holder could not be reached for", async () => {
+    mocks.pause.mockRejectedValue({ code: "SUPERVISOR_UNAVAILABLE", message: "the holder did not answer", details: {} });
+    const result = await actions().setPaused(true);
+    expect(result).toMatchObject({ ok: false, stale: false, code: "SUPERVISOR_UNAVAILABLE" });
   });
 });

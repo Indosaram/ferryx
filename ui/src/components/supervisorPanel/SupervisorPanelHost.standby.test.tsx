@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { EMPTY_SNAPSHOT, resetLastUnifiedSupervisorForTest, setSupervisorSnapshotForTest } from "../../lib/supervisor";
+import { EMPTY_SNAPSHOT, getLastPanelSnapshot, resetLastUnifiedSupervisorForTest, setSupervisorSnapshotForTest } from "../../lib/supervisor";
 import { normalizeSnapshot, type SupervisorHubState } from "../../lib/supervisorModel";
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import type { PanelSnapshot, WorkItem } from "../../lib/supervisorPanel/contract";
@@ -178,6 +178,24 @@ describe("SupervisorPanelHost on a standby paired to the holder", () => {
     expect(screen.queryAllByTestId("decision-card")).toHaveLength(0);
     expect(screen.queryByText("Release notes for 11.2")).toBeNull();
     expect(banner().textContent).not.toContain("Showing what it reported");
+  });
+
+  it("drops a first read that lands after the lease moved to another holder", async () => {
+    setHub(standbyHub());
+    let resolveFirst: (panel: PanelSnapshot) => void = () => undefined;
+    const load = vi.fn(
+      (): Promise<PanelSnapshot> => Promise.reject({ code: "SUPERVISOR_UNAVAILABLE", message: "the holder did not answer" }),
+    );
+    load.mockImplementationOnce(() => new Promise<PanelSnapshot>((resolve) => { resolveFirst = resolve; }));
+    renderHost("sidebar", { load });
+    setHub(standbyHub({ holderMachineId: "mini", holderLabel: "Mac mini", holderView: { reachedAtMs: null, error: { code: "SUPERVISOR_UNAVAILABLE", message: "" } } }));
+    await waitFor(() => expect(load).toHaveBeenCalledTimes(2));
+    await act(async () => resolveFirst(HOLDER_PANEL));
+    expect(banner()).toHaveTextContent("Mac mini");
+    expect(screen.queryAllByTestId("decision-card")).toHaveLength(0);
+    expect(screen.queryByText("Release notes for 11.2")).toBeNull();
+    expect(getLastPanelSnapshot("mini")).toBeNull();
+    expect(getLastPanelSnapshot("pro")).toBeNull();
   });
 
   it("turns read-only and reads the hub again when a write is refused because the holder is unreachable", async () => {

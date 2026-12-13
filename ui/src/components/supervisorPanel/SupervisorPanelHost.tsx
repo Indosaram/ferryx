@@ -162,10 +162,17 @@ export function SupervisorPanelHost({
       })
       .catch(() => undefined);
 
+    // The first read races a lease move like any other read: when a newer read started, or the
+    // lease changed while it was in flight, its answer is not this holder's view and is dropped.
+    const seq = (reloadSeq.current += 1);
+    const startedUnder = leaseKeyNowRef.current;
+    const isStale = () => reloadSeq.current !== seq || leaseKeyNowRef.current !== startedUnder;
+    let stale = false;
     load()
       .then(
         (initial) => {
-          if (!disposed) {
+          stale = isStale();
+          if (!disposed && !stale) {
             setReadError(null);
             setReadFailure(null);
             setReadKey(leaseKeyNowRef.current);
@@ -174,7 +181,8 @@ export function SupervisorPanelHost({
           return initial;
         },
         (error: unknown) => {
-          if (!disposed) {
+          stale = isStale();
+          if (!disposed && !stale) {
             setReadError(READ_ERROR);
             setReadFailure(holderFailureOf(error));
           }
@@ -184,8 +192,9 @@ export function SupervisorPanelHost({
       .then((initial) => {
         if (disposed) return;
         loaded = true;
-        setSnapshot(early.reduce(applyPanelEvent, initial));
-        early.length = 0;
+        const pending = early.splice(0);
+        if (stale) setSnapshot((current) => (current ? pending.reduce(applyPanelEvent, current) : current));
+        else setSnapshot(pending.reduce(applyPanelEvent, initial));
       });
 
     return () => {
@@ -367,12 +376,15 @@ export function SupervisorPanelHost({
     void refreshHub();
     reload();
   }, [refreshHub, reload]);
+  // One time for the banner and the header: while the holder is out of reach it is when this
+  // panel last read the holder, or, before any read here, when the hub last reached it.
+  const holderTimeMs = holderFailure ? (fromRead ? heardAtMs : (hub.hub.holderView?.reachedAtMs ?? null)) : heardAtMs;
   const holderBanner = (variant: 'strip' | 'card') =>
     holderShown ? (
       <HolderBanner
         holder={holder}
         failure={holderFailure}
-        reachedAtMs={heardAtMs ?? hub.hub.holderView?.reachedAtMs ?? null}
+        reachedAtMs={holderTimeMs}
         showingLast={shownSnapshot !== null}
         onRetry={retry}
         lease={lease}
@@ -410,8 +422,7 @@ export function SupervisorPanelHost({
         transcript={transcript}
         voiceConversation={voiceConversation}
         connection={{
-          // While the holder is out of reach the header's age is the holder's, not "just now".
-          updatedAtMs: holderFailure ? (hub.hub.holderView?.reachedAtMs ?? null) : heardAtMs,
+          updatedAtMs: holderTimeMs,
           error: shownSnapshot || !offlineText ? shownReadError : offlineText,
           onRetry: holderShown ? retry : reload,
         }}
