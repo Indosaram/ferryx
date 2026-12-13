@@ -641,10 +641,9 @@ pub async fn adopt_work(
             .collect(),
         _ if !adopt.requirements.is_empty() => adopt.requirements.clone(),
         // A legacy lane without a goal contract (most of them: the legacy goal loop was opt-in)
-        // still has the done check it was launched with; adopt-all names no requirements, so
-        // that check is the adopted goal's one requirement. A lane without one is refused as
-        // an empty contract, and the owner states the work.
-        _ => legacy_done_requirement(&title, &done_signals).into_iter().collect(),
+        // still has the done checks it was launched with; adopt-all names no requirements, so
+        // each check becomes one typed requirement, graded like an app-requested one.
+        _ => legacy_done_requirements(lane_key, &title, &done_signals)?,
     };
     let work = SubmitWork {
         project_id: adopt.project_id.clone(),
@@ -673,15 +672,40 @@ pub async fn adopt_work(
     .await
 }
 
-/// The one requirement of an adopted legacy lane that has no goal contract: its own done check,
-/// verbatim. None when the lane has none.
-fn legacy_done_requirement(title: &str, done_signals: &str) -> Option<RequirementSpec> {
-    let check = done_signals.trim();
-    (!check.is_empty()).then(|| RequirementSpec {
-        id: "legacy-done".into(),
-        text: format!("The legacy lane's work is done: {}", title.trim()),
-        verifier: check.to_owned(),
-    })
+/// Rejection code of an adoption whose legacy lane has no done check Ferryx can run: none at
+/// all, one it cannot parse, or one admission refuses for every goal (a bare `file <path>`
+/// only proves the worker created it). The owner adopts it with requirements of his own.
+pub const LEGACY_DONE_CHECK_INVALID: &str = "LEGACY_DONE_CHECK_INVALID";
+
+/// The requirements of an adopted legacy lane that has no goal contract: one per done check
+/// the lane was launched with (`legacy-done-1`..`n`), each parsed with the done-signal parser,
+/// admitted by the same rules as every submitted check and stored in its canonical typed form
+/// ([`crate::lanes::checks::canonical`]), so the adopted lane keeps them as its done checks.
+pub(crate) fn legacy_done_requirements(
+    lane_key: &str,
+    title: &str,
+    done_signals: &str,
+) -> Result<Vec<RequirementSpec>, AdmissionError> {
+    let refuse = |why: String| AdmissionError::Refused {
+        code: LEGACY_DONE_CHECK_INVALID,
+        message: format!("legacy lane {lane_key} {why}; adopt it with requirements instead"),
+    };
+    let signals = crate::lanes::signals::parse_signals(done_signals)
+        .map_err(|error| refuse(format!("has no usable done check ({error})")))?;
+    let count = signals.len();
+    signals
+        .iter()
+        .enumerate()
+        .map(|(index, signal)| {
+            crate::lanes::checks::admit_check(signal)
+                .map_err(|reason| refuse(format!("has a done check Ferryx cannot run: {reason}")))?;
+            Ok(RequirementSpec {
+                id: format!("legacy-done-{}", index + 1),
+                text: format!("Done check {} of {count} of legacy lane {lane_key} ({}) passes", index + 1, title.trim()),
+                verifier: crate::lanes::checks::canonical(signal),
+            })
+        })
+        .collect()
 }
 
 /// The authorized history of an old channel session as untrusted context: its most recent

@@ -1803,7 +1803,7 @@ async fn an_adoption_during_a_legacy_launch_wins_and_the_legacy_drive_sends_noth
     use crate::lanes::runner::LaneRunner;
 
     let pool = owner_pool().await;
-    crate::lanes::state::insert_lane(&pool, "nightly", "Nightly", "lead", REPO, "file marker")
+    crate::lanes::state::insert_lane(&pool, "nightly", "Nightly", "lead", REPO, "merged acme/app#12")
         .await
         .unwrap();
     legacy_lane(&pool, "ledger", GoalMode::Full, 50).await;

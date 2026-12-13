@@ -420,6 +420,103 @@ mod tests {
         assert_eq!(status, "working");
     }
 
+    /// An adoption that commits between intercept's lookup and its claim, on both paths: a lane
+    /// that is not history (the reopen in `apply` refuses it, so the claim is deleted) and a lane
+    /// under a legacy goal (the history refusal re-checks ownership after its claim). The race is
+    /// driven deterministically: the adoption's `adopt:` row is hidden from the lookup and a
+    /// trigger restores it in the claim's own insert. Each reply, and its redelivery, is left to
+    /// normal routing; nothing is reopened, sent, refused or announced.
+    #[tokio::test]
+    async fn a_reply_racing_an_adoption_is_left_to_normal_routing_on_both_paths() {
+        use crate::supervisor::admission::{adopt_work, ActorContext, AdoptWork, OwnerChoices};
+        use crate::supervisor::{bind_project_host, create_project, ensure_identity, ChannelProvider};
+        const OWNER: &str = "slack:T1:UOWNER";
+        let pool = crate::storage::memory().await.unwrap();
+        let identity = ensure_identity(&pool, OWNER).await.unwrap();
+        let project = create_project(&pool, &identity.supervisor_id, "ledger", "github.com/example/ledger")
+            .await
+            .unwrap();
+        bind_project_host(&pool, &project.project_id, "host-a", "/tmp/.git").await.unwrap();
+        for (key, thread) in [("plain", "1.1"), ("goal", "2.2")] {
+            insert_lane(&pool, key, "Ledger", "lead-key", "/tmp", "merged acme/app#12")
+                .await
+                .unwrap();
+            set_pane(&pool, key, "pane-7").await.unwrap();
+            sqlx::query("UPDATE lanes SET status = 'failed', thread_channel_id = ? WHERE key = ?")
+                .bind(format!("slack:C1:{thread}"))
+                .bind(key)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        crate::goals::contract::set_contract(
+            &pool,
+            "goal",
+            &[crate::goals::contract::RequirementSpec {
+                id: "r1".into(),
+                text: "ship".into(),
+                verifier: "cargo test".into(),
+            }],
+            crate::goals::types::GoalMode::Full,
+            5,
+        )
+        .await
+        .unwrap();
+        assert!(!crate::lanes::runner::legacy_history(&pool, "plain").await.unwrap());
+        assert!(crate::lanes::runner::legacy_history(&pool, "goal").await.unwrap());
+        for key in ["plain", "goal"] {
+            let actor = ActorContext {
+                principal: OWNER.into(),
+                source_adapter: ChannelProvider::Slack,
+                source_message_id: format!("m-{key}"),
+                source_body: "adopt it".into(),
+                original_body: None,
+                channel_binding_id: None,
+                choices: OwnerChoices::default(),
+            };
+            let adopt = AdoptWork { lane_key: key.into(), project_id: None, host_id: None, requirements: Vec::new() };
+            adopt_work(&pool, &actor, &adopt).await.unwrap();
+            sqlx::query("UPDATE supervisor_requests SET source_message_id = 'hidden:' || ? WHERE source_message_id = 'adopt:' || ?")
+                .bind(key)
+                .bind(key)
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert!(!crate::supervisor::supervisor_owns_lane(&pool, key).await.unwrap());
+        }
+        sqlx::query(
+            "CREATE TRIGGER adoption_after_lookup AFTER INSERT ON lane_owner_replies BEGIN
+               UPDATE supervisor_requests SET source_message_id = 'adopt:' || NEW.lane_key
+                WHERE source_message_id = 'hidden:' || NEW.lane_key;
+             END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let control = RecordingControl::default();
+        for (key, thread) in [("plain", "1.1"), ("goal", "2.2")] {
+            let race = OwnerReply { thread_ts: thread, ..reply("UOWNER", key, "keep going") };
+            for attempt in ["first", "redelivered"] {
+                assert!(!intercept(&pool, &control, &race).await.unwrap(), "{key} {attempt}");
+            }
+            assert!(crate::supervisor::supervisor_owns_lane(&pool, key).await.unwrap(), "{key}");
+            let status: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key = ?")
+                .bind(key)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(status, "failed", "{key}: not reopened");
+        }
+        assert!(control.ops().is_empty(), "nothing reached a legacy pane");
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lane_owner_replies").fetch_one(&pool).await.unwrap();
+        assert_eq!(left, 0, "the claims are forgotten");
+        let told: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lane_events WHERE kind = 'owner_reply_failed'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(told, 0, "no history refusal was announced");
+    }
+
     #[tokio::test]
     async fn an_owner_reply_to_a_verified_lane_closes_then_reopens_it() {
         let pool = crate::storage::memory().await.unwrap();

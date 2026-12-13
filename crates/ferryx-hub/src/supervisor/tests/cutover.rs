@@ -425,7 +425,7 @@ async fn blocked_legacy_lanes_with_a_dead_pane_are_adopted_and_adopt_all_drains(
     let pool = fresh_pool().await;
     cutover::note_import(&pool).await.unwrap();
     for (key, pane) in [("slack-mobile-qa", "01a16282-dead"), ("slack-video-apps", "01a1627f-dead"), ("slack-live", "pane-live")] {
-        insert_lane(&pool, key, "Legacy lane", "lead", REPO, "file marker").await.unwrap();
+        insert_lane(&pool, key, "Legacy lane", "lead", REPO, "merged acme/app#12").await.unwrap();
         sqlx::query("UPDATE lanes SET status = 'blocked', omo_thread_id = ? WHERE key = ?")
             .bind(pane)
             .bind(key)
@@ -488,6 +488,59 @@ async fn blocked_legacy_lanes_with_a_dead_pane_are_adopted_and_adopt_all_drains(
     .await
     .unwrap();
     assert_eq!(crate::supervisor::setup::adoptable_lanes(&pool).await.unwrap(), 0);
+}
+
+/// A legacy lane without a goal contract is adopted with one typed requirement per done check
+/// it was launched with, each one Ferryx can run; a lane with no done check, or only one that
+/// proves nothing (a bare `file`), is refused with a typed code instead of an unfinishable goal.
+#[tokio::test]
+async fn a_legacy_lane_is_adopted_with_its_parsed_done_checks() {
+    use crate::supervisor::admission::{legacy_done_requirements, LEGACY_DONE_CHECK_INVALID};
+    let two = legacy_done_requirements("lane", "Lane", r#"merged acme/app#12; command ["cargo","test","-p","ferryx-hub"]"#)
+        .unwrap();
+    assert_eq!(two.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["legacy-done-1", "legacy-done-2"]);
+    for requirement in &two {
+        assert!(
+            crate::goals::evidence::verifier_signal(&requirement.verifier).is_some(),
+            "{} is a check Ferryx runs: {}",
+            requirement.id,
+            requirement.verifier
+        );
+    }
+    for unusable in ["[]", "", "file marker"] {
+        let refused = legacy_done_requirements("lane", "Lane", unusable).unwrap_err();
+        assert_eq!(refused.code(), LEGACY_DONE_CHECK_INVALID, "{unusable:?}: {refused}");
+    }
+
+    let pool = fresh_pool().await;
+    cutover::note_import(&pool).await.unwrap();
+    insert_lane(&pool, "empty", "Legacy empty", "lead", REPO, "[]").await.unwrap();
+    insert_lane(&pool, "pair", "Legacy pair", "lead", REPO, r#"merged acme/app#12; command ["cargo","test"]"#)
+        .await
+        .unwrap();
+    cutover::convert_at_startup(&pool, DEADLINE).await.unwrap();
+    let adopt = |lane_key: &str| AdoptWork {
+        lane_key: lane_key.into(),
+        project_id: None,
+        host_id: None,
+        requirements: Vec::new(),
+    };
+    let refused = adopt_work(&pool, &actor("m-empty", "adopt it"), &adopt("empty")).await.unwrap_err();
+    assert_eq!(refused.code(), LEGACY_DONE_CHECK_INVALID);
+    assert!(!crate::supervisor::supervisor_owns_lane(&pool, "empty").await.unwrap());
+    adopt_work(&pool, &actor("m-pair", "adopt it"), &adopt("pair")).await.unwrap();
+    let verifiers: Vec<String> = sqlx::query_scalar(
+        "SELECT r.verifier FROM lane_goal_requirements r
+           JOIN supervisor_goals g ON g.lane_key = r.lane_key
+           JOIN supervisor_requests q ON q.goal_id = g.goal_id
+          WHERE q.source_message_id = 'adopt:pair'
+          ORDER BY r.req_id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(verifiers.len(), 2, "{verifiers:?}");
+    assert!(verifiers.iter().all(|verifier| crate::goals::evidence::verifier_signal(verifier).is_some()));
 }
 
 /// A fresh hub has no legacy history: the conversion records nothing.

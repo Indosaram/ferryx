@@ -111,7 +111,7 @@ impl RequestFailure {
 /// 500, never a silent conflict.
 pub fn status_for_code(code: &str) -> u16 {
     match code {
-        "INVALID_REQUEST" | "WAIT_CYCLE" | "CROSS_OWNER" => 400,
+        "INVALID_REQUEST" | "WAIT_CYCLE" | "CROSS_OWNER" | admission::LEGACY_DONE_CHECK_INVALID => 400,
         "UNAUTHORIZED" | "FORBIDDEN" => 403,
         "NOT_FOUND" => 404,
         super::hold::HOLD_UNCONFIRMED => 503,
