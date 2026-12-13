@@ -5008,6 +5008,19 @@ pub(crate) async fn local_fleet_session_over(
     Some(ferryx_hub::fleet::overlay_attention_from_sources(session, sources, unix_ms() - PANEL_LOG_WINDOW_MS).await)
 }
 
+/// A paired host's session with this computer's handling entries and decisions overlaid, the
+/// rule the panel snapshot applies. Unchanged, and no store is read, while no autonomy service
+/// is installed.
+pub(crate) async fn overlay_paired_session(
+    session: ferryx_hub::supervisor::panel_contract::FleetSession,
+) -> ferryx_hub::supervisor::panel_contract::FleetSession {
+    let sources = panel_autonomy::panel_sources();
+    if sources.log.is_none() && sources.escalations.is_none() {
+        return session;
+    }
+    ferryx_hub::fleet::overlay_attention_from_sources(session, &sources, unix_ms() - PANEL_LOG_WINDOW_MS).await
+}
+
 /// Publishes a freshly overlaid `panel.session` for `session_ref` when it is a pane of this
 /// computer: its handling or decision membership changed, which moves its attention group
 /// without moving its agent state. Runs on its own task; a session that cannot be read sends

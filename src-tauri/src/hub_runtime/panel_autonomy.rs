@@ -22,6 +22,7 @@ use ferryx_hub::supervisor::Admission;
 
 use super::HubLaunch;
 use crate::agent_control::AgentControlOp;
+use crate::daemon::server::paired_fleet::{diff_remote_fleet_sessions, RemoteSessionFingerprint};
 use crate::remote::state::RemoteGatewayState;
 
 /// The autonomy service of one opened hub and everything built over its stores: the recovery
@@ -439,57 +440,6 @@ fn local_host_ids() -> Vec<String> {
 /// clients receive live `panel.session` updates for remote machines, not just the initial read.
 /// It polls only while a hub generation runs and an owner panel channel is subscribed.
 const REMOTE_FLEET_SYNC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RemoteSessionFingerprint {
-    lease_expires_at_ms: Option<i64>,
-    completed_at_ms: Option<i64>,
-    last_seen_at_ms: Option<i64>,
-    episode_id: Option<String>,
-    state: String,
-    stale: bool,
-    reason: Option<String>,
-    pending_prompt_id: Option<String>,
-    attention_group: Option<ferryx_hub::supervisor::panel_contract::AttentionGroup>,
-    health: Option<ferryx_hub::supervisor::panel_contract::HealthKind>,
-}
-
-fn remote_fingerprint(session: &FleetSession) -> RemoteSessionFingerprint {
-    RemoteSessionFingerprint {
-        lease_expires_at_ms: session.lease_expires_at_ms,
-        completed_at_ms: session.completed_at_ms,
-        last_seen_at_ms: session.last_seen_at_ms,
-        episode_id: session.episode_id.clone(),
-        state: session.state.clone(),
-        stale: session.stale,
-        reason: session.reason.clone(),
-        pending_prompt_id: session.pending_prompt.as_ref().map(|prompt| prompt.prompt_id.clone()),
-        attention_group: session.attention.as_ref().map(|attention| attention.group),
-        health: session.health.clone(),
-    }
-}
-
-/// Computes which paired-host sessions appeared or changed since `previous`, updating `previous`
-/// in place so unchanged ticks emit zero frames.
-fn diff_remote_fleet_sessions(
-    previous: &mut std::collections::HashMap<SessionRef, RemoteSessionFingerprint>,
-    next: &[FleetSession],
-    succeeded: &std::collections::HashSet<String>,
-) -> (Vec<FleetSession>, Vec<SessionRef>) {
-    let mut changed = Vec::new();
-    let next_refs: std::collections::HashSet<_> = next.iter().map(|session| session.session_ref.clone()).collect();
-    let removed: Vec<_> = previous.keys().filter(|reference| succeeded.contains(reference.host_id()) && !next_refs.contains(*reference)).cloned().collect();
-    for reference in &removed { previous.remove(reference); }
-    for session in next {
-        let fp = remote_fingerprint(session);
-        let moved = previous.get(&session.session_ref).is_none_or(|old| *old != fp);
-        if moved {
-            changed.push(session.clone());
-        }
-        previous.insert(session.session_ref.clone(), fp);
-    }
-    (changed, removed)
-}
 
 /// Reads one paired-host session overlaid with `sources`, for `refresh_panel_session`.
 pub(crate) async fn remote_fleet_session_over(
@@ -1488,88 +1438,5 @@ pub(crate) mod tests {
         assert_eq!(rows[0].incident_key, "recovery:goalquota:lane-1");
         assert!(rows[0].live, "{rows:?}");
         assert!(fixture.control.sends().is_empty());
-    }
-
-    #[test]
-    fn diff_remote_fleet_sessions_publishes_only_new_or_changed_paired_sessions() {
-        use ferryx_hub::supervisor::panel_contract::{
-            Attention, AttentionActivity, AttentionAxes, AttentionCompletion,
-            AttentionDemand, AttentionOwnership, AttentionRead,
-        };
-        let make = |id: &str, state: &str, group_unread: bool| FleetSession {
-            session_ref: SessionRef::new("https://relay.ferryx.dev/host/peer-1", id),
-            host_id: "https://relay.ferryx.dev/host/peer-1".into(),
-            host_label: "peer-1".into(),
-            title: id.into(),
-            cwd: "/work".into(),
-            agent: "claude".into(),
-            state: state.into(),
-            state_source: "provider".into(),
-            screen_readable: true,
-            event_sequence: None,
-            event_is_snapshot: false,
-            state_since_ms: Some(1),
-            screen_changed_at_ms: Some(1),
-            pending_prompt: None,
-            last_assistant_line: None,
-            updated_at_ms: 1,
-            stale: false,
-            health: None,
-            attention: Some(Attention::of(AttentionAxes {
-                demand: AttentionDemand::None,
-                activity: if state == "working" {
-                    AttentionActivity::Working
-                } else {
-                    AttentionActivity::Stopped
-                },
-                completion: if group_unread {
-                    AttentionCompletion::Reported
-                } else {
-                    AttentionCompletion::None
-                },
-                read: AttentionRead::Unread,
-                ownership: AttentionOwnership::Owner,
-            })),
-            reason: None,
-            branch: None,
-            episode_id: None,
-            completed_at_ms: None,
-            last_seen_at_ms: None,
-            lease_expires_at_ms: None,
-            outcome: None,
-            workspace_id: None,
-            settled_at_ms: None,
-            snooze_until_ms: None,
-            triage_revision: None,
-            last_action: None,
-            summary_text: None,
-            summary_updated_at_ms: None,
-            summary_stale: None,
-            account_id: None,
-            account_label: None,
-            host_resource_ref: None,
-            delivery_state: None,
-            draft_held: None,
-        };
-        let mut seen = std::collections::HashMap::new();
-        let s1 = make("s1", "working", false);
-        let online = std::collections::HashSet::from([s1.host_id.clone()]);
-        assert_eq!(diff_remote_fleet_sessions(&mut seen, std::slice::from_ref(&s1), &online).0.len(), 1);
-        assert!(diff_remote_fleet_sessions(&mut seen, std::slice::from_ref(&s1), &online).0.is_empty());
-
-        let s1_done = make("s1", "idle", true);
-        let moved = diff_remote_fleet_sessions(&mut seen, std::slice::from_ref(&s1_done), &online).0;
-        assert_eq!(moved.len(), 1);
-        assert_eq!(moved[0].state, "idle");
-        let mut heartbeat = s1.clone();
-        heartbeat.lease_expires_at_ms = Some(25_000);
-        assert_eq!(diff_remote_fleet_sessions(&mut seen, &[heartbeat.clone()], &online).0.len(), 1);
-        heartbeat.lease_expires_at_ms = Some(50_000);
-        assert_eq!(diff_remote_fleet_sessions(&mut seen, &[heartbeat], &online).0.len(), 1);
-        let failed = std::collections::HashSet::new();
-        assert!(diff_remote_fleet_sessions(&mut seen, &[], &failed).1.is_empty());
-        assert_eq!(seen.len(), 1, "a failed list retains its previous sessions");
-        assert_eq!(diff_remote_fleet_sessions(&mut seen, &[], &online).1, vec![s1.session_ref]);
-        assert!(seen.is_empty());
     }
 }

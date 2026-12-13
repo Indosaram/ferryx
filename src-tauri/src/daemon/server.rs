@@ -4,6 +4,8 @@ mod machine_gateway;
 // Server side of the frozen control-v1 channel (todo 15).
 #[path = "control_server.rs"]
 mod control_server;
+#[path = "paired_fleet.rs"]
+pub(crate) mod paired_fleet;
 #[cfg(any(unix, test))]
 use super::handover::HandoverManager;
 use super::session_service::*;
@@ -8659,6 +8661,7 @@ impl DaemonServer {
         if let Err(watcher) = self.paired_fleet.set(watcher) {
             watcher.stop();
         }
+        self.spawn_paired_fleet_forwarder();
         // Reconcile an external remote desktop worker. The in-process host starts on the first
         // request that needs it, never here. This may block on the worker pipe, so it runs on a
         // blocking worker and never delays readiness.
