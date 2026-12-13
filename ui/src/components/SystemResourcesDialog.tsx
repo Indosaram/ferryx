@@ -1066,7 +1066,9 @@ export function SystemResourcesDialog({
     <div
       className={cn(
         "fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4",
-        closing && "pointer-events-none animate-out fade-out-0 fill-mode-forwards duration-quick motion-reduce:animate-none",
+        closing
+          ? "pointer-events-none animate-out fade-out-0 fill-mode-forwards duration-quick motion-reduce:animate-none"
+          : "animate-in fade-in-0 duration-base ease-out-expo motion-reduce:animate-none",
       )}
       onMouseDown={requestClose}
     >
@@ -1081,7 +1083,7 @@ export function SystemResourcesDialog({
             "relative flex h-[82vh] max-h-[760px] w-full max-w-5xl flex-col overflow-hidden rounded-xl motion-reduce:animate-none",
             closing
               ? "animate-out fade-out-0 zoom-out-[0.96] fill-mode-forwards duration-quick ease-out-expo"
-              : "animate-enter",
+              : "animate-in fade-in-0 zoom-in-[0.96] duration-base ease-out-expo",
           ),
         )}
         onMouseDown={(event) => event.stopPropagation()}

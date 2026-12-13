@@ -85,7 +85,7 @@ export function DownloadMenu({ variant = 'hero', className, locale = getLocale('
   return (
     <div ref={menuRef} className={cn('relative inline-flex items-center', className)}>
       {variant === 'hero' ? (
-        <div className="inline-flex items-stretch rounded-full bg-ink text-page hover:bg-ink-hover transition-colors duration-150 shadow-sm">
+        <div className="inline-flex items-stretch rounded-full bg-ink text-page hover:bg-ink-hover transition-colors shadow-sm">
           <a
             href={primaryAsset.url}
             data-ferryx-location="hero_primary"
@@ -104,11 +104,11 @@ export function DownloadMenu({ variant = 'hero', className, locale = getLocale('
             aria-expanded={expanded}
             className="inline-flex items-center px-3.5 border-l border-page/15 text-page/80 hover:text-page rounded-r-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30"
           >
-            <ChevronDown className={cn('h-4 w-4 transition-transform duration-200 motion-reduce:transition-none', expanded && 'rotate-180')} />
+            <ChevronDown className={cn('h-4 w-4 transition-transform motion-reduce:transition-none', expanded && 'rotate-180')} />
           </button>
         </div>
       ) : variant === 'navbar' ? (
-        <div className="inline-flex items-center rounded-lg bg-ink text-page hover:bg-ink-hover transition-colors duration-150 shadow-sm">
+        <div className="inline-flex items-center rounded-lg bg-ink text-page hover:bg-ink-hover transition-colors shadow-sm">
           <a
             href={primaryAsset.url}
             data-ferryx-location="navbar_primary"
@@ -124,7 +124,7 @@ export function DownloadMenu({ variant = 'hero', className, locale = getLocale('
             aria-expanded={expanded}
             className="inline-flex items-center px-2 py-1.5 border-l border-page/15 text-page/80 hover:text-page rounded-r-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30"
           >
-            <ChevronDown className={cn('h-3.5 w-3.5 transition-transform duration-200 motion-reduce:transition-none', expanded && 'rotate-180')} />
+            <ChevronDown className={cn('h-3.5 w-3.5 transition-transform motion-reduce:transition-none', expanded && 'rotate-180')} />
           </button>
         </div>
       ) : (
@@ -132,11 +132,11 @@ export function DownloadMenu({ variant = 'hero', className, locale = getLocale('
           type="button"
           onClick={toggleMenu}
           aria-expanded={expanded}
-          className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-ink bg-surface border border-line rounded-lg hover:border-line-strong hover:bg-page-raised transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30"
+          className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-ink bg-surface border border-line rounded-lg hover:border-line-strong hover:bg-page-raised transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30"
         >
           <Download className="h-4 w-4" />
           <span>{locale.download.all}</span>
-          <ChevronDown className={cn('h-3.5 w-3.5 transition-transform duration-200 motion-reduce:transition-none', expanded && 'rotate-180')} />
+          <ChevronDown className={cn('h-3.5 w-3.5 transition-transform motion-reduce:transition-none', expanded && 'rotate-180')} />
         </button>
       )}
 
