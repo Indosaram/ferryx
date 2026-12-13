@@ -753,6 +753,15 @@ async fn admit(
         _ => {
             let mut adopt: AdoptWork = payload(&envelope.payload)?;
             with_project(&mut adopt.project_id, project)?;
+            // A legacy lane left with the id of a pane that is gone is detached, not live: the
+            // pane is probed and a dead one cleared, so the adoption below can take the lane. A
+            // live pane stays and the adoption refuses it (LEGACY_LANE_LIVE).
+            if let Some(control) = &context.control {
+                let probe = crate::lanes::reconcile::AgentControlProbe(Arc::clone(control));
+                crate::lanes::reconcile::detach_dead_pane(pool, &adopt.lane_key, &probe)
+                    .await
+                    .map_err(|error| RequestFailure::new("INTERNAL", error.to_string()))?;
+            }
             let body = format!("adopt {}", adopt.lane_key);
             admission::adopt_work(pool, &actor(body), &adopt).await?
         }
