@@ -3523,6 +3523,7 @@ mod lead_sleep {
         let admission = admitted_goal(&pool, &identity).await;
         let wake = crate::supervisor::wakes::report(
             &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
             &admission.goal_id,
             "evt-1",
             chrono::Utc::now(),

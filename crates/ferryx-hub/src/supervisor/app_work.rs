@@ -1353,6 +1353,7 @@ pub(crate) fn proposal_text(work: &SubmitWork) -> String {
 /// The submit with the project and host the owner's turn resolves to, unless the proposal or the
 /// owner's choices already named them. A turn whose owner has no supervisor identity resolves
 /// nothing and leaves the scope to admission.
+#[allow(clippy::too_many_arguments)]
 async fn resolve_for_turn(
     pool: &SqlitePool,
     turns: &TurnRegistry,

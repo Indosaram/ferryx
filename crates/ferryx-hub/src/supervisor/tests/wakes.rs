@@ -16,7 +16,7 @@ use tokio::time::timeout;
 use crate::goals::contract::RequirementSpec;
 use crate::goals::types::GoalMode;
 use crate::supervisor::wakes::{
-    add_dependency, report, schedule_deadline, wake_signal, Deferral, DependencyError,
+    add_dependency, report, schedule_deadline, Deferral, DependencyError,
     StateHandler, WakeAck, WakeClock, WakeHandler, WakeJudge, WakeScheduler, WakeTurn,
     DEADLINE_PASSED, DEPENDENCIES_MET, DEPENDENCY_FAILED, STALE_SETTLE, WAKE_LIMIT,
 };
@@ -408,7 +408,7 @@ async fn reports_batch_on_the_oldest_and_an_owner_pause_skips_the_window() {
     let t0 = epoch() + secs(100);
     for (offset, event_id) in [(0, "rep-0"), (1, "rep-1"), (2, "rep-2"), (3, "rep-3")] {
         let at = t0 + secs(offset);
-        report(pool, &goal, event_id, at).await.unwrap();
+        report(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal, event_id, at).await.unwrap();
         let tick = scheduler.tick(at).await.unwrap();
         assert!(tick.delivered.is_empty(), "{event_id}: inside the window");
         assert_eq!(tick.deferred, vec![(goal.clone(), Deferral::Batching)]);
@@ -463,7 +463,7 @@ async fn reports_batch_on_the_oldest_and_an_owner_pause_skips_the_window() {
     );
 
     let t1 = t0 + secs(60);
-    report(pool, &goal, "rep-4", t1).await.unwrap();
+    report(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal, "rep-4", t1).await.unwrap();
     pause(pool, &goal).await;
     let paused = scheduler.tick(t1).await.unwrap();
     assert_eq!(paused.delivered.len(), 1, "the pause has zero batch delay");
@@ -497,7 +497,7 @@ async fn a_report_batch_is_judged_once_per_event_set_revision_and_generation() {
     scheduler.tick(epoch()).await.unwrap();
 
     let t0 = epoch() + secs(100);
-    report(pool, &goal, "rep-a", t0).await.unwrap();
+    report(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal, "rep-a", t0).await.unwrap();
     handler.busy_left.store(1, Ordering::SeqCst);
     let busy = scheduler.tick(t0 + secs(30)).await.unwrap();
     assert!(busy.delivered.is_empty());
@@ -520,7 +520,7 @@ async fn a_report_batch_is_judged_once_per_event_set_revision_and_generation() {
     let quiet = Recorder::plain();
     let skipping = WakeScheduler::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), quiet.clone()).with_judge(low.clone());
     let t1 = t0 + secs(200);
-    report(pool, &goal, "rep-b", t1).await.unwrap();
+    report(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal, "rep-b", t1).await.unwrap();
     let skipped = skipping.tick(t1 + secs(30)).await.unwrap();
     assert_eq!(skipped.skipped.len(), 1);
     assert!(
@@ -571,7 +571,7 @@ async fn a_parent_waits_without_decisions_and_resumes_once_when_its_children_fin
         .contains(&(parent.clone(), Deferral::Dependencies)));
     assert!(handler.turns_for(&parent).is_empty());
 
-    report(pool, &parent, "progress-1", now).await.unwrap();
+    report(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &parent, "progress-1", now).await.unwrap();
     for minute in 1..=3 {
         let tick = scheduler.tick(now + secs(60 * minute)).await.unwrap();
         assert!(tick
@@ -958,7 +958,7 @@ async fn the_loop_recovers_at_start_and_delivers_an_owner_pause_without_delay() 
     let start = timeout(DEADLINE, ticks.recv()).await.unwrap().unwrap();
     assert_eq!(start.delivered, vec![first.turn_id]);
 
-    report(pool, &goal, "rep-0", epoch()).await.unwrap();
+    report(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal, "rep-0", epoch()).await.unwrap();
     wake.notify_one();
     let batching = timeout(DEADLINE, ticks.recv()).await.unwrap().unwrap();
     assert!(batching.delivered.is_empty());
@@ -1355,7 +1355,7 @@ async fn a_failing_judge_keeps_doubling_backoff_across_restarts() {
     assert_eq!(calls(), 0, "a settle is never judged");
 
     let t0 = epoch() + secs(100);
-    report(pool, &goal, "rep-0", t0).await.unwrap();
+    report(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal, "rep-0", t0).await.unwrap();
     clock.set(t0 + secs(30));
     let failed = scheduler.tick(clock.now()).await.unwrap();
     assert_eq!(
@@ -1476,7 +1476,7 @@ async fn a_wake_turns_model_call_carries_its_cause_and_merged_event_ids() {
     scheduler.tick(epoch()).await.unwrap();
     let t0 = epoch() + secs(100);
     for (offset, event_id) in [(0, "rep-a"), (1, "rep-b")] {
-        report(pool, &goal, event_id, t0 + secs(offset)).await.unwrap();
+        report(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal, event_id, t0 + secs(offset)).await.unwrap();
     }
     let due = scheduler.tick(t0 + secs(30)).await.unwrap();
     assert_eq!(due.delivered.len(), 1);

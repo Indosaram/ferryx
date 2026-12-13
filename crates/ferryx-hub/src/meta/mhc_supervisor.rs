@@ -3444,7 +3444,7 @@ impl ModelTurn for MhcModel {
         result.map_err(TurnFault::Supervisor)
     }
 
-    /// Every supervisor turn is bounded by [`MhcTimeouts::turn`](super::mhc_profile::MhcTimeouts)
+    /// Every supervisor turn is bounded by [`MhcTimeouts::turn`](crate::meta::mhc_profile::MhcTimeouts)
     /// and reports a typed timeout itself.
     fn owns_deadline(&self) -> bool {
         true
@@ -3563,7 +3563,7 @@ pub(crate) async fn configured_model_with(
 }
 
 /// Whether this hub's supervisor is mhc, from shared sources only:
-/// [`super::mhc_profile::ENABLE_KEY`] in the hub env file entries (`shared_env`), or a live
+/// [`crate::meta::mhc_profile::ENABLE_KEY`] in the hub env file entries (`shared_env`), or a live
 /// engine owner holding the profile lock under `state_dir` (covers a daemon that still runs the
 /// engine after the file changed).
 pub fn configured_in(shared_env: &BTreeMap<String, String>, state_dir: Option<&Path>) -> bool {

@@ -143,14 +143,15 @@ mod tests {
     #[tokio::test]
     async fn a_paused_lane_keeps_its_status_and_reopen_keeps_the_hold() {
         let pool = crate::storage::memory().await.unwrap();
+        let rt = crate::supervisor::SupervisorRuntime::of_test_thread();
         insert_lane(&pool, "ledger", "Ledger", "lead", "/tmp", "file marker")
             .await
             .unwrap();
         transition(&pool, "ledger", LaneStatus::Working, Some("launched"))
             .await
             .unwrap();
-        assert!(pause(&pool, "ledger", "session:lead").await.unwrap());
-        assert!(!pause(&pool, "ledger", "session:lead").await.unwrap());
+        assert!(pause(&pool, &rt, "ledger", "session:lead").await.unwrap());
+        assert!(!pause(&pool, &rt, "ledger", "session:lead").await.unwrap());
         assert!(is_paused(&pool, "ledger").await.unwrap());
         assert!(paused_keys(&pool).await.unwrap().contains("ledger"));
         let status: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key = 'ledger'")
@@ -160,10 +161,10 @@ mod tests {
         assert_eq!(status, "working");
         assert!(resume(&pool, "ledger").await.unwrap());
         assert!(!resume(&pool, "ledger").await.unwrap());
-        assert!(pause(&pool, "nope", "x").await.is_err());
+        assert!(pause(&pool, &rt, "nope", "x").await.is_err());
 
         // Paused, then force-closed: the pause survives the close, and a reopen clears it.
-        assert!(pause(&pool, "ledger", "session:lead").await.unwrap());
+        assert!(pause(&pool, &rt, "ledger", "session:lead").await.unwrap());
         transition(
             &pool,
             "ledger",
@@ -173,7 +174,7 @@ mod tests {
         .await
         .unwrap();
         assert!(is_paused(&pool, "ledger").await.unwrap());
-        assert!(pause(&pool, "ledger", "x").await.is_err());
+        assert!(pause(&pool, &rt, "ledger", "x").await.is_err());
         transition(&pool, "ledger", LaneStatus::Working, Some("note: reopened"))
             .await
             .unwrap();

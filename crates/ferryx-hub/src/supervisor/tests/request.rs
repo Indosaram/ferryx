@@ -600,6 +600,7 @@ async fn approve_cannot_restore_a_revoked_grant_or_raise_the_budget() {
     let spent = admit(&fixture, "a3").await;
     transition_goal(
         &fixture.pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &spent,
         1,
         RunState::Ready,

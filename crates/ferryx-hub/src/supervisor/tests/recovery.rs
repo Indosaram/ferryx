@@ -599,6 +599,7 @@ async fn a_degraded_goal_gets_no_model_call_over_an_hour_of_reports() {
     for n in 0..4 {
         report(
             &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
             &goal_id,
             &format!("report-{n}"),
             start + chrono::Duration::seconds(n),

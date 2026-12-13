@@ -1882,6 +1882,7 @@ impl Dispatcher {
 /// Holds the goal of a run whose end can no longer be observed: `degraded` with the code,
 /// while that run is still the goal's live run and the goal is still `running`. The dispatch
 /// stays started (in flight), so nothing is sent until the owner decides.
+#[allow(clippy::too_many_arguments)]
 async fn hold_unobserved(
     pool: &SqlitePool,
     rt: &SupervisorRuntime,

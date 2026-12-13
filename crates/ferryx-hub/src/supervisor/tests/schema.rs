@@ -2029,23 +2029,24 @@ async fn apply_step(
     let goal = goal_of(pool, goal_id).await.unwrap().unwrap();
     let rows = walk_rows(pool, goal_id, goal.revision).await;
     let (rev, state) = (goal.revision, goal.run_state);
+    let rt = crate::supervisor::SupervisorRuntime::of_test_thread();
     let run = |index: usize| format!("run-{index}");
     match step {
         Step::Claim => {
             let request_id = match rows.iter().find(|row| row.state == "ready") {
                 Some(row) => Some(row.request_id.clone()),
-                None => enqueue_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, rev, "Next step.")
+                None => enqueue_dispatch(pool, &rt, goal_id, rev, "Next step.")
                     .await
                     .map(|dispatch| dispatch.request_id)
                     .map_err(|error| refused::<()>(Err(error), path))
                     .ok(),
             };
             if let Some(request_id) = request_id {
-                refused(claim_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id, rev, 1).await, path);
+                refused(claim_dispatch(pool, &rt, &request_id, rev, 1).await, path);
             }
         }
         Step::Confirm(index) => {
-            let outcome = confirm_claim_before_transmit(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &rows[index].request_id).await;
+            let outcome = confirm_claim_before_transmit(pool, &rt, &rows[index].request_id).await;
             if !refused(outcome, path) {
                 transmitted.insert(index);
             }
@@ -2053,22 +2054,22 @@ async fn apply_step(
         Step::Accepted(index) => {
             let receipt = Receipt::Accepted;
             refused(
-                record_receipt(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &rows[index].request_id, 1, &receipt).await,
+                record_receipt(pool, &rt, &rows[index].request_id, 1, &receipt).await,
                 path,
             );
         }
         Step::Started(index) => {
             let receipt = started(&run(index), WALK_SESSION);
             refused(
-                record_receipt(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &rows[index].request_id, 1, &receipt).await,
+                record_receipt(pool, &rt, &rows[index].request_id, 1, &receipt).await,
                 path,
             );
         }
         Step::Settled(index) => {
             let receipt = settled(&run(index), WALK_SESSION);
-            let outcome = record_receipt(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &rows[index].request_id, 1, &receipt).await;
+            let outcome = record_receipt(pool, &rt, &rows[index].request_id, 1, &receipt).await;
             if !refused(outcome, path) && state == RunState::Running {
-                let moved = transition_goal(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, rev, state, RunState::Verifying, None);
+                let moved = transition_goal(pool, &rt, goal_id, rev, state, RunState::Verifying, None);
                 refused(moved.await, path);
             }
         }
@@ -2076,39 +2077,39 @@ async fn apply_step(
             let receipt = Receipt::Uncertain {
                 code: "SEND_TIMEOUT".into(),
             };
-            let outcome = record_receipt(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &rows[index].request_id, 1, &receipt).await;
+            let outcome = record_receipt(pool, &rt, &rows[index].request_id, 1, &receipt).await;
             if !refused(outcome, path)
                 && matches!(state, RunState::Dispatching | RunState::Running)
             {
                 let to = RunState::DeliveryUncertain;
                 refused(
-                    transition_goal(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, rev, state, to, None).await,
+                    transition_goal(pool, &rt, goal_id, rev, state, to, None).await,
                     path,
                 );
             }
         }
         Step::Pause => {
-            let outcome = transition_goal(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, rev, state, RunState::Paused, None);
+            let outcome = transition_goal(pool, &rt, goal_id, rev, state, RunState::Paused, None);
             refused(outcome.await, path);
         }
         Step::Resume => {
-            let running = transition_goal(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, rev, state, RunState::Running, None);
+            let running = transition_goal(pool, &rt, goal_id, rev, state, RunState::Running, None);
             if refused(running.await, path)
                 && matches!(
                     state,
                     RunState::Paused | RunState::DeliveryUncertain | RunState::Verifying
                 )
             {
-                let ready = transition_goal(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, rev, state, RunState::Ready, None);
+                let ready = transition_goal(pool, &rt, goal_id, rev, state, RunState::Ready, None);
                 refused(ready.await, path);
             }
         }
         Step::Resolve => {
-            let outcome = resolve_uncertain_delivery(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, rev, state, None);
+            let outcome = resolve_uncertain_delivery(pool, &rt, goal_id, rev, state, None);
             refused(outcome.await, path);
         }
         Step::Restart => {
-            refused(reconcile_claims_after_restart(pool, &crate::supervisor::SupervisorRuntime::of_test_thread()).await, path);
+            refused(reconcile_claims_after_restart(pool, &rt).await, path);
         }
     }
 }

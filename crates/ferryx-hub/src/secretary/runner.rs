@@ -213,6 +213,7 @@ async fn run_job(pool: &SqlitePool, rt: &crate::supervisor::SupervisorRuntime, j
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_schedule(
     pool: &SqlitePool,
     rt: &crate::supervisor::SupervisorRuntime,
@@ -271,6 +272,7 @@ async fn run_schedule(
 
 /// Admits the scheduled goal as if the owner had asked for it in the job's conversation. The
 /// source message id names the occurrence, so a restart re-admitting it finds the same request.
+#[allow(clippy::too_many_arguments)]
 async fn admit_goal(
     pool: &SqlitePool,
     rt: &crate::supervisor::SupervisorRuntime,
