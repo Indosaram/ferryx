@@ -147,6 +147,11 @@ export function isLocalHostId(hostId: string): boolean {
   return hostId === LOCAL_HOST_ID;
 }
 
+/** A paired session its host watcher can no longer reach: it keeps its last group, drawn as stale. */
+export function isPairedSessionStale(session: Pick<FleetSession, "hostId" | "stale">): boolean {
+  return !isLocalHostId(session.hostId) && session.stale;
+}
+
 /** The judged sessions of a panel snapshot, keyed by backend session id. */
 export function attentionBySessionIdOf(sessions: readonly FleetSession[]): AttentionBySessionId {
   const result: Record<string, SessionAttention> = {};
@@ -158,7 +163,7 @@ export function attentionBySessionIdOf(sessions: readonly FleetSession[]): Atten
         group: session.attention.group,
         episodeId, completedAtMs, lastSeenAtMs, leaseExpiresAtMs, outcome,
         ...(session.health?.type === "failed" ? { failed: true } : {}),
-        ...(!isLocalHostId(session.hostId) && session.stale ? { stale: true } : {}),
+        ...(isPairedSessionStale(session) ? { stale: true } : {}),
         read: session.attention.axes?.read === "read",
         ...(session.pendingPrompt ? { kind: session.pendingPrompt.kind === "question" ? "question" : "permission" } as const : {}),
       };

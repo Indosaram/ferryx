@@ -4,6 +4,7 @@ use ferryx_hub::supervisor::panel_contract::{
 };
 use serde_json::json;
 use std::collections::VecDeque;
+use std::path::Path;
 use tokio::sync::{mpsc, Semaphore};
 
 const HOST: &str = "https://relay.ferryx.dev/host/peer-1";
@@ -544,6 +545,29 @@ async fn a_rate_limited_attach_waits_out_retry_after() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn failure_and_rate_limit_backoffs_add_up_to_a_quarter_of_jitter() {
+    let fake = Fake::new(vec![entry("s1", "working", None)]);
+    fake.plans.lock().push_back(Plan::Refuse(AttachError::RateLimited {
+        retry_after: Duration::from_secs(30),
+    }));
+    let _watcher = PairedFleetWatcher::spawn_jittered(
+        Arc::clone(&fake) as Arc<dyn FleetTransport>,
+        None,
+        || true,
+        || 1.0,
+    );
+    let mut attempts = Vec::new();
+    for count in 1..=9 {
+        attempts.push(fake.attached(count).await);
+        fake.close_newest_socket();
+    }
+    let expected = [37_500, 2_500, 5_000, 10_000, 20_000, 40_000, 75_000, 75_000];
+    for (pair, millis) in attempts.windows(2).zip(expected) {
+        assert_near(pair[1] - pair[0], Duration::from_millis(millis));
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_hung_attach_and_a_hung_list_are_bounded() {
     let fake = Fake::new(vec![entry("s1", "working", None)]);
     fake.plans.lock().push_back(Plan::Hang);
@@ -586,6 +610,50 @@ async fn a_forgotten_host_loses_its_rows() {
     *fake.hosts.lock() = Some(Vec::new());
     assert_eq!(next(&mut changes).await, FleetChange::Removed(reference("s1")));
     assert!(watcher.snapshot().is_empty());
+}
+
+/// `hosts` lists every followed host, one with no session too: stale while it is offline, fresh
+/// once it answers again, gone once it is forgotten.
+#[tokio::test(start_paused = true)]
+async fn hosts_lists_every_followed_host_with_its_reachability() {
+    let fake = Fake::new(vec![entry("s1", "working", None)]);
+    let watcher = start(&fake);
+    let mut changes = connect(&fake, &watcher, &["s1"]).await;
+    let view = |watcher: &PairedFleetWatcher| -> Vec<(String, bool, usize)> {
+        watcher.hosts().into_iter().map(|host| (host.host_id, host.stale, host.sessions.len())).collect()
+    };
+    assert_eq!(view(&watcher), vec![(HOST.to_owned(), false, 1)]);
+
+    fake.set_online(false);
+    assert!(upserted(&mut changes).await.stale);
+    assert_eq!(view(&watcher), vec![(HOST.to_owned(), true, 1)]);
+
+    // Back online with no session left: the host is still followed, fresh and empty.
+    fake.sessions.lock().clear();
+    fake.set_online(true);
+    fake.attached(2).await;
+    fake.send(boundary(&[]));
+    assert_eq!(next(&mut changes).await, FleetChange::Removed(reference("s1")));
+    assert_eq!(view(&watcher), vec![(HOST.to_owned(), false, 0)]);
+
+    // The paused clock runs the next inventory refresh before this sleep returns.
+    *fake.hosts.lock() = Some(Vec::new());
+    tokio::time::sleep(HOST_REFRESH * 2).await;
+    assert!(watcher.hosts().is_empty(), "a forgotten host is not followed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn touch_announces_a_held_row_again_and_nothing_for_an_unknown_one() {
+    let fake = Fake::new(vec![entry("s1", "working", None)]);
+    let watcher = start(&fake);
+    let mut changes = connect(&fake, &watcher, &["s1"]).await;
+
+    watcher.touch(&reference("s9"));
+    watcher.touch(&reference("s1"));
+    let row = upserted(&mut changes).await;
+    assert_eq!(row.session_ref, reference("s1"));
+    assert_eq!(row, watcher.snapshot().remove(0), "the row is announced unchanged");
+    assert!(drain(&mut changes).is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -707,6 +775,33 @@ async fn a_restart_restores_persisted_rows_as_stale() {
         .find(|row| row.session_ref == reference("s1"))
         .expect("s1");
     assert_eq!(s1.lease_expires_at_ms, Some(2));
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn the_persisted_rows_are_owner_only_and_leave_no_staging_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join(SNAPSHOT_FILE_NAME);
+    let fake = Fake::new(vec![entry("s1", "working", None)]);
+    let watcher =
+        PairedFleetWatcher::spawn_with(Arc::clone(&fake) as Arc<dyn FleetTransport>, Some(path.clone()), || true);
+    let mut writes = watcher.persisted_writes();
+    let _changes = connect(&fake, &watcher, &["s1"]).await;
+    tokio::time::timeout(WAIT, writes.wait_for(|count| *count >= 1))
+        .await
+        .expect("first write")
+        .expect("open");
+    let mode = std::fs::metadata(&path).expect("snapshot").permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "{mode:o}");
+    let staged: Vec<_> = std::fs::read_dir(directory.path())
+        .expect("dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".tmp"))
+        .collect();
+    assert!(staged.is_empty(), "{staged:?}");
+    watcher.stop();
 }
 
 #[tokio::test(start_paused = true)]
@@ -884,24 +979,9 @@ async fn a_read_answer_older_than_an_applied_frame_is_dropped() {
     assert!(row.pending_prompt.is_none());
 }
 
-/// The daemon's watcher reads its hosts from the paired-host service on every refresh, so a
-/// host another process pairs (`ferryx-cli cloud`) is followed without a restart, and a fenced
-/// inventory comes back as soon as the file is valid again.
-#[tokio::test]
-async fn the_daemon_transport_follows_hosts_another_process_writes() {
+fn cloud_box(root: &Path) -> crate::paired_host::inventory::HostView {
     use crate::paired_host::inventory::{GrantScope, Inventory, Pairing};
-    let root = tempfile::tempdir().expect("temp dir");
-    let file = root.path().join("paired-hosts.v1.json");
-    let transport = DaemonTransport {
-        service: PairedHostService::open(root.path().to_path_buf()),
-        client: MachineClient::new(),
-    };
-    let followed = |hosts: Option<Vec<WatchedHost>>| -> Vec<String> {
-        hosts.expect("the inventory is readable").into_iter().map(|host| host.host_id).collect()
-    };
-    assert_eq!(followed(transport.hosts().await), Vec::<String>::new());
-
-    let host = Inventory::open(root.path())
+    Inventory::open(root)
         .unwrap()
         .pair(&Pairing {
             relay_origin: "https://relay.example".into(),
@@ -910,12 +990,106 @@ async fn the_daemon_transport_follows_hosts_another_process_writes() {
             grant_scope: GrantScope::Machine,
             device_token: "fixture-token-cloud-box".into(),
         })
-        .unwrap();
+        .unwrap()
+}
+
+fn daemon_transport(root: &Path) -> DaemonTransport {
+    DaemonTransport {
+        service: PairedHostService::open(root.to_path_buf()),
+        client: MachineClient::new(),
+    }
+}
+
+/// The daemon's watcher reads its hosts from the paired-host service on every refresh, so a
+/// host another process pairs (`ferryx-cli cloud`) is followed without a restart. A fenced
+/// inventory answers nothing, so the rows stay, and it comes back as soon as the file is valid
+/// again; a host another process forgets leaves the list.
+#[tokio::test]
+async fn the_daemon_transport_follows_hosts_another_process_writes() {
+    use crate::paired_host::inventory::Inventory;
+    let root = tempfile::tempdir().expect("temp dir");
+    let file = root.path().join("paired-hosts.v1.json");
+    let transport = daemon_transport(root.path());
+    let followed = |hosts: Option<Vec<WatchedHost>>| -> Vec<String> {
+        hosts.expect("the inventory is readable").into_iter().map(|host| host.host_id).collect()
+    };
+    assert_eq!(followed(transport.hosts().await), Vec::<String>::new());
+
+    let host = cloud_box(root.path());
     assert_eq!(followed(transport.hosts().await), vec![host.host_id.clone()]);
 
     let valid = std::fs::read(&file).unwrap();
     std::fs::write(&file, b"{not json").unwrap();
-    assert_eq!(followed(transport.hosts().await), Vec::<String>::new(), "a fenced inventory grants no host");
+    assert_eq!(transport.hosts().await, None, "a fenced inventory says nothing about which hosts are gone");
     std::fs::write(&file, &valid).unwrap();
-    assert_eq!(followed(transport.hosts().await), vec![host.host_id]);
+    assert_eq!(followed(transport.hosts().await), vec![host.host_id.clone()]);
+
+    Inventory::open(root.path()).unwrap().forget(&host.host_id, host.generation).unwrap();
+    assert_eq!(followed(transport.hosts().await), Vec::<String>::new(), "a forgotten host leaves the fleet");
+}
+
+/// Counts the host reads of the daemon transport it wraps.
+struct CountingHosts {
+    inner: DaemonTransport,
+    calls: watch::Sender<usize>,
+}
+
+#[async_trait]
+impl FleetTransport for CountingHosts {
+    async fn hosts(&self) -> Option<Vec<WatchedHost>> {
+        let hosts = self.inner.hosts().await;
+        self.calls.send_modify(|calls| *calls += 1);
+        hosts
+    }
+
+    async fn list(&self, host_id: &str) -> Result<Value, String> {
+        self.inner.list(host_id).await
+    }
+
+    async fn read(&self, host_id: &str, session_id: &str) -> Result<Value, String> {
+        self.inner.read(host_id, session_id).await
+    }
+
+    async fn attach(&self, host_id: &str) -> Result<HostEvents, AttachError> {
+        self.inner.attach(host_id).await
+    }
+}
+
+/// A fenced inventory (another process wrote an invalid file) keeps the paired rows, stale,
+/// instead of removing every host and persisting an empty fleet.
+#[tokio::test(start_paused = true)]
+async fn a_fenced_inventory_keeps_the_rows_stale() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let host = cloud_box(root.path());
+    let transport = daemon_transport(root.path());
+    assert!(transport.hosts().await.is_some(), "the inventory is loaded and readable");
+    std::fs::write(root.path().join("paired-hosts.v1.json"), b"{not json").unwrap();
+
+    let watched = WatchedHost { host_id: host.host_id.clone(), label: "Cloud box".into(), online: true };
+    let snapshot = root.path().join(SNAPSHOT_FILE_NAME);
+    let persisted = PersistedFleet {
+        version: SNAPSHOT_VERSION,
+        hosts: BTreeMap::from([(host.host_id.clone(), rows_of(&watched, vec![entry("s1", "working", None)]))]),
+    };
+    std::fs::write(&snapshot, serde_json::to_vec(&persisted).unwrap()).unwrap();
+
+    let (calls, mut counted) = watch::channel(0);
+    let counting = Arc::new(CountingHosts { inner: transport, calls });
+    let watcher = PairedFleetWatcher::spawn_with(counting as Arc<dyn FleetTransport>, Some(snapshot), || true);
+    let mut changes = watcher.subscribe();
+    // The second read starts only after the first answer was applied.
+    tokio::time::timeout(WAIT, counted.wait_for(|calls| *calls >= 2))
+        .await
+        .expect("two inventory reads")
+        .expect("open");
+    let removed: Vec<_> = drain(&mut changes)
+        .into_iter()
+        .filter(|change| matches!(change, FleetChange::Removed(_)))
+        .collect();
+    assert!(removed.is_empty(), "{removed:?}");
+    let rows = watcher.snapshot();
+    assert_eq!(rows.len(), 1, "a fenced inventory blanks no host: {rows:?}");
+    assert_eq!(rows[0].session_ref, SessionRef::new(&host.host_id, "s1"));
+    assert!(rows[0].stale);
+    watcher.stop();
 }

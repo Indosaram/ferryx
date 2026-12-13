@@ -731,6 +731,15 @@ impl PairedHostService {
     pub async fn list(&self) -> Result<Vec<HostView>> {
         self.run(|store| Ok(store.list())).await
     }
+    /// The hosts, or the fence error while the file is invalid. One read checks both, so a file
+    /// that turns invalid between a fence check and a list cannot list every host as unknown.
+    pub async fn list_unfenced(&self) -> Result<Vec<HostView>> {
+        self.run(|store| {
+            store.generation_snapshot()?;
+            Ok(store.list())
+        })
+        .await
+    }
     /// The private directory holding this inventory; daemon state about paired hosts lives
     /// beside it. `None` when the inventory lock is poisoned.
     pub(crate) async fn data_directory(&self) -> Option<PathBuf> {
@@ -1653,12 +1662,14 @@ mod inventory_retry_tests {
         assert!(!service.available().await);
         assert_eq!(events.try_recv().unwrap().r#type, "reset");
         assert!(!service.available().await, "still fenced while the file is invalid");
+        assert!(service.list_unfenced().await.is_err(), "a fenced list is refused, not all-unknown");
         assert!(events.try_recv().is_err(), "a fence is announced once");
         assert_eq!(std::fs::read(&file).unwrap(), b"{not json");
 
         std::fs::write(&file, &valid).unwrap();
         assert!(service.available().await, "a valid write lifts the fence");
         assert_eq!(events.try_recv().unwrap().r#type, "reset");
-        assert_eq!(service.list().await.unwrap(), vec![b]);
+        assert_eq!(service.list().await.unwrap(), vec![b.clone()]);
+        assert_eq!(service.list_unfenced().await.unwrap(), vec![b]);
     }
 }

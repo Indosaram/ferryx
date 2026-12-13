@@ -879,8 +879,12 @@ pub(super) async fn spawn_generation(
     tasks.push(tokio::spawn(ferryx_hub::inbox_cards::approval::run_age_sweep(
         launch.hub.pool.clone(),
     )));
-    // `/api/agent/sessions` lists and drives panes through the hub's control.
-    ferryx_hub::sessions::live::install(launch.bridge.clone());
+    // `/api/agent/sessions` lists and drives panes through the hub's control; the paired hosts
+    // it shows are the daemon's fleet watcher's.
+    ferryx_hub::sessions::live::install(
+        launch.bridge.clone(),
+        Arc::new(panel_autonomy::PairedFleet { state: Arc::clone(launch.server.remote_state()) }),
+    );
     // The pull-request lane: refreshed every minute with the owner's gh sign-in, published as
     // `panel.prs` and served by `GET supervisor/prs`. Only the lease holder's generation runs it.
     {

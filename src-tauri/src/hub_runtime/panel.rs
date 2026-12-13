@@ -187,55 +187,33 @@ pub(crate) async fn overlay_paired_session(
 
 /// Publishes a freshly overlaid `panel.session` for `session_ref`: its handling or decision
 /// membership changed, which moves its attention group without moving its agent state. A pane of
-/// this computer goes to the owner panel channel, a paired host's session to the desktop only
-/// ([`refresh_paired_session`]). Runs on its own task; a session that cannot be read sends
-/// nothing.
+/// this computer goes to the owner panel channel from its own task; a session that cannot be read
+/// sends nothing. A paired host's session is announced again on the daemon's fleet watcher, whose
+/// desktop forwarder overlays it and sends it to the desktop only, so that one task is the only
+/// sender of paired `panel.session` frames.
 pub(crate) fn refresh_panel_session(
     state: std::sync::Weak<RemoteGatewayState>,
     session_ref: &ferryx_hub::supervisor::panel_contract::SessionRef,
     sources: ferryx_hub::fleet::PanelSources,
 ) {
-    let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
-    if panel_autonomy::is_local_host(session_ref.host_id()) {
-        let session_id = session_ref.backend_session_id().to_string();
-        runtime.spawn(async move {
-            let Some(state) = state.upgrade() else { return };
-            let read = tokio::time::timeout(
-                crate::remote::machine_events::PANEL_SESSION_READ,
-                local_fleet_session_over(&state, &session_id, &sources),
-            );
-            if let Ok(Some(session)) = read.await {
-                publish_panel_session(&session);
-            }
-        });
-    } else {
-        let session_ref = session_ref.clone();
-        runtime.spawn(async move {
-            let Some(state) = state.upgrade() else { return };
-            refresh_paired_session(&state, &session_ref, &sources).await;
-        });
-    }
-}
-
-/// Sends a paired host's session, read from the daemon's fleet watcher and overlaid with
-/// `sources`, to this computer's desktop only. The owner panel channel would echo it to the
-/// paired hosts' own sockets, and each host pushes its own sessions to the phone. A session the
-/// watcher does not hold sends nothing.
-pub(super) async fn refresh_paired_session(
-    state: &RemoteGatewayState,
-    session_ref: &ferryx_hub::supervisor::panel_contract::SessionRef,
-    sources: &ferryx_hub::fleet::PanelSources,
-) {
-    let Some(session) = panel_autonomy::remote_fleet_session_over(state, session_ref, sources).await else {
+    if !panel_autonomy::is_local_host(session_ref.host_id()) {
+        if let Some(watcher) = state.upgrade().and_then(|state| state.paired_fleet()) {
+            watcher.touch(session_ref);
+        }
         return;
-    };
-    let sink = state.desktop_event_sink.read().clone();
-    if let Some(sink) = sink {
-        sink(
-            crate::daemon::server::SUPERVISOR_PANEL_EVENT,
-            json!({ "type": "panel.session", "sessionRef": session.session_ref, "session": session }),
-        );
     }
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+    let session_id = session_ref.backend_session_id().to_string();
+    runtime.spawn(async move {
+        let Some(state) = state.upgrade() else { return };
+        let read = tokio::time::timeout(
+            crate::remote::machine_events::PANEL_SESSION_READ,
+            local_fleet_session_over(&state, &session_id, &sources),
+        );
+        if let Ok(Some(session)) = read.await {
+            publish_panel_session(&session);
+        }
+    });
 }
 
 /// The supervisor pause flag the panel reports. The pause route sets it.
