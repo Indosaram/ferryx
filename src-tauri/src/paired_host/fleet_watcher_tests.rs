@@ -754,7 +754,7 @@ async fn a_frame_during_a_read_is_not_lost_to_the_older_answer() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn two_watchers_in_one_process_are_independent() {
+async fn watchers_from_spawn_with_are_independent_of_each_other() {
     let first_host = Fake::new(vec![entry("s1", "working", None)]);
     let second_host = Fake::new(vec![entry("s2", "idle", None)]);
     let first = start(&first_host);
@@ -844,4 +844,37 @@ async fn an_answering_event_socket_stays_open_past_the_silence_limit() {
     );
     assert!(pings.load(std::sync::atomic::Ordering::SeqCst) >= 5);
     peer.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_answer_older_than_an_applied_frame_is_dropped() {
+    let fake = Fake::new(vec![entry("s1", "working", None)]);
+    fake.reads.lock().insert("s1".into(), entry("s1", "blocked", Some("p1")));
+    let gate = Arc::new(Semaphore::new(0));
+    *fake.read_gate.lock() = Some(Arc::clone(&gate));
+    let watcher = start(&fake);
+    let mut changes = connect(&fake, &watcher, &["s1"]).await;
+
+    fake.send(slim("local", "s1", "blocked", Some("p1")));
+    assert_eq!(upserted(&mut changes).await.state, "blocked");
+    let mut idle = slim("local", "s1", "idle", None);
+    idle["completedAtMs"] = json!(60_000);
+    fake.send(idle);
+    assert_eq!(upserted(&mut changes).await.state, "idle");
+    // The follow-up read fails, so only the first, older answer could change the row.
+    fake.reads.lock().remove("s1");
+    gate.add_permits(2);
+    let mut reads = fake.read_calls.subscribe();
+    tokio::time::timeout(WAIT, reads.wait_for(|calls| calls.len() >= 2))
+        .await
+        .expect("the follow-up read")
+        .expect("open");
+    tokio::time::sleep(AGENT_CALL_TIMEOUT * 2).await;
+    for change in drain(&mut changes) {
+        assert!(!matches!(change, FleetChange::Upserted(ref row) if row.state != "idle"), "{change:?}");
+    }
+    let row = watcher.snapshot().remove(0);
+    assert_eq!(row.state, "idle");
+    assert_eq!(row.completed_at_ms, Some(60_000));
+    assert!(row.pending_prompt.is_none());
 }

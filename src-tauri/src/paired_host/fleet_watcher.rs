@@ -244,6 +244,10 @@ impl PairedFleetWatcher {
         }
     }
 
+    fn has_row(&self, host_id: &str, id: &str) -> bool {
+        self.rows.lock().get(host_id).is_some_and(|sessions| sessions.contains_key(id))
+    }
+
     /// Changes one row in place; answers the row as it was, `None` when there is none.
     fn update(
         &self,
@@ -939,6 +943,12 @@ impl HostTask {
             return;
         }
         let host = self.host();
+        // A frame applied while the read ran is newer than its answer: the answer may only fill
+        // a row the watcher does not have yet, and a fresh read follows.
+        if flight.again && self.watcher.has_row(&host.host_id, &id) {
+            self.start_read(&id);
+            return;
+        }
         if let Ok(value) = read {
             let entry = value.get("session").cloned().unwrap_or(value);
             if let Some(session) = rows_of(&host, vec![entry]).into_iter().next() {

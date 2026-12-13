@@ -7032,12 +7032,12 @@ impl DaemonServer {
         }))
     }
 
-    /// True while the server is alive and has not handed its authority to a successor.
     /// This daemon's paired-host fleet watcher, once the daemon has booted.
     pub fn paired_fleet(&self) -> Option<&Arc<crate::paired_host::fleet_watcher::PairedFleetWatcher>> {
         self.paired_fleet.get()
     }
 
+    /// True while the server is alive and has not handed its authority to a successor.
     fn owns_paired_host_inventory(server: &std::sync::Weak<Self>) -> bool {
         server.upgrade().is_some_and(|server| {
             !matches!(
@@ -8653,7 +8653,7 @@ impl DaemonServer {
         self.spawn_paired_host_route_forwarder();
         // Paired hosts' agent sessions, watched whatever the hub or the supervisor lease does.
         let fleet_owner = Arc::downgrade(&self);
-let watcher = crate::paired_host::fleet_watcher::start(self.paired_hosts.clone(), move || {
+        let watcher = crate::paired_host::fleet_watcher::start(self.paired_hosts.clone(), move || {
             Self::owns_paired_host_inventory(&fleet_owner)
         });
         if let Err(watcher) = self.paired_fleet.set(watcher) {
