@@ -163,6 +163,16 @@ fn core_paragraphs(body: &str) -> Vec<String> {
 /// in name order keeps a shared content.
 fn scan(home: &Path) -> Scan {
     let root = home.join(".omo").join("memory");
+    // The stored reference is `/`-separated on every OS: it is an identifier shared by every
+    // host's mirror and index, not a local path.
+    fn memory_ref(agent: &str, relative: &Path) -> String {
+        let mut shown = format!("agents/{agent}/repo");
+        for part in relative.components() {
+            shown.push('/');
+            shown.push_str(&part.as_os_str().to_string_lossy());
+        }
+        shown
+    }
     let mut scan = Scan::default();
     let Ok(agents) = std::fs::read_dir(root.join("agents")) else { return scan };
     let mut agents: Vec<_> = agents.flatten().collect();
@@ -197,14 +207,12 @@ fn scan(home: &Path) -> Scan {
                     }
                     let first = relative.components().next().and_then(|part| part.as_os_str().to_str());
                     let kind = if first == Some("people") { MemoryKind::Person } else { MemoryKind::System };
-                    let shown = Path::new("agents").join(&agent_name).join("repo").join(relative);
-                    scan.files.push(MirrorFile { path: shown.to_string_lossy().into_owned(), kind, paragraphs });
+                    scan.files.push(MirrorFile { path: memory_ref(&agent_name, relative), kind, paragraphs });
                 }
                 Class::Reference => {
                     let (frontmatter, body) = split_frontmatter(&text);
                     let description = without_secret_lines(&description(frontmatter));
-                    let shown = Path::new("agents").join(&agent_name).join("repo").join(relative);
-                    let shown = shown.to_string_lossy().into_owned();
+                    let shown = memory_ref(&agent_name, relative);
                     let keyed = without_secret_lines(&format!("{shown}\n{description}\n{}", head(body, INDEX_BODY_BYTES)));
                     scan.docs.push(ReferenceDoc {
                         path: shown,

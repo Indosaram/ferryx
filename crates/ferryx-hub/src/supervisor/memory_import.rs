@@ -18,7 +18,6 @@ mod breaker;
 pub use breaker::{daily_cap, daily_tokens, DailyTokens, DailyTokensTime};
 
 use std::collections::HashSet;
-use std::path::Path;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -195,15 +194,17 @@ fn source_message_id(provider: &str, session_id: &str, ordinal: usize) -> String
 }
 
 /// The project whose git common dir on some host is exactly `cwd/.git` (or `cwd` itself);
-/// `None` unless exactly one project matches.
+/// `None` unless exactly one project matches. Either separator counts: the cwd and the git dir
+/// are paths on the session's host, which need not share the hub's OS.
 async fn project_for_cwd(pool: &SqlitePool, cwd: &str) -> Result<Option<String>, SupervisorError> {
-    let dot_git = Path::new(cwd).join(".git").to_string_lossy().into_owned();
+    let root = cwd.trim_end_matches(['/', '\\']);
     let projects: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT project_id FROM supervisor_project_hosts
-          WHERE git_common_dir = ? OR git_common_dir = ? LIMIT 2",
+          WHERE git_common_dir IN (?, ?, ?) LIMIT 2",
     )
-    .bind(cwd)
-    .bind(&dot_git)
+    .bind(root)
+    .bind(format!("{root}/.git"))
+    .bind(format!("{root}\\.git"))
     .fetch_all(pool)
     .await?;
     Ok(match projects.as_slice() {
