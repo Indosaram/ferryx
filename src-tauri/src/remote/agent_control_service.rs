@@ -1900,17 +1900,22 @@ impl reference_prompts::ReferenceAnswerScreenReader for AuthorizingScreenReader 
     }
 }
 
-struct AuthorizingInputWriter<'a> {
-    inner: reference_input::ReferenceSessionWriter<'a>,
+struct AuthorizingClock {
+    inner: reference_input::SystemReferenceClock,
     auth: Arc<AsyncAnswerAuthState>,
 }
 
-impl reference_input::ReferenceInputWriter for AuthorizingInputWriter<'_> {
-    fn write<'a>(&'a self, session_id: &'a str, data: &'a [u8]) -> BoxFuture<'a, Result<(), String>> {
+impl reference_input::ReferenceInputClock for AuthorizingClock {
+    fn now_ms(&self) -> u64 {
+        self.inner.now_ms()
+    }
+
+    fn sleep_ms(&self, ms: u64) -> BoxFuture<'static, ()> {
+        let inner = self.inner;
+        let auth = Arc::clone(&self.auth);
         Box::pin(async move {
-            reference_input::ReferenceInputWriter::write(&self.inner, session_id, data).await?;
-            self.auth.refresh().await;
-            Ok(())
+            inner.sleep_ms(ms).await;
+            auth.refresh().await;
         })
     }
 }
@@ -2083,15 +2088,15 @@ async fn deliver_durable_answer(
             },
             auth: Arc::clone(&auth_state),
         };
-        let writer = AuthorizingInputWriter {
-            inner: reference_input::ReferenceSessionWriter::new(
-                state_owned.session_backend.as_ref(),
-                &state_owned.agent_events,
-                &request_id,
-            ),
+        let writer = reference_input::ReferenceSessionWriter::new(
+            state_owned.session_backend.as_ref(),
+            &state_owned.agent_events,
+            &request_id,
+        );
+        let clock = AuthorizingClock {
+            inner: reference_input::SystemReferenceClock,
             auth: Arc::clone(&auth_state),
         };
-        let clock = reference_input::SystemReferenceClock;
         let outcome = runtime.answers.answer(&request, &step, &screen, &writer, &clock).await;
         let card = payload.prompt_id;
         let session = target.target.backend_session_id.clone();

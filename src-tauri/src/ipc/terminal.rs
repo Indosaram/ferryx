@@ -1094,18 +1094,22 @@ pub(crate) fn resolve_paired_spawn_target(
         let sub_rel = if let Some(cwd_path) = target_cwd {
             let cwd_str = cwd_path.to_string_lossy();
             let cwd_norm = cwd_str.replace('\\', "/");
+            let repo_root_str = effective_repo_root.to_string_lossy();
             // Only the part below the repo root is matched, so a managed dir name further up the
-            // repo path itself is never mistaken for this worktree.
-            let rel_owned = strip_paired_remote_prefix(
-                &cwd_str,
-                &effective_repo_root.to_string_lossy(),
-            );
+            // repo path itself is never mistaken for this worktree. Reject `..` segments and
+            // external absolute paths instead of leaking unstripped paths into `managed_worktree_subdir`.
+            let rel_owned = strip_paired_remote_prefix(&cwd_str, &repo_root_str);
             let rel = match &rel_owned {
-                Some(Some(sub)) => sub.as_str(),
-                Some(None) => "",
-                None => cwd_norm.as_str(),
+                Some(Some(sub)) => Some(sub.as_str()),
+                Some(None) => Some(""),
+                None if (repo_root_str.is_empty() || !is_paired_remote_absolute_path(&cwd_str))
+                    && !cwd_norm.split('/').any(|seg| seg == "..") =>
+                {
+                    Some(cwd_norm.as_str())
+                }
+                None => None,
             };
-            crate::worktree::naming::managed_worktree_subdir(rel, slug).flatten()
+            rel.and_then(|r| crate::worktree::naming::managed_worktree_subdir(r, slug).flatten())
         } else {
             None
         };
@@ -7538,5 +7542,25 @@ mod tests {
             Some(&win_traversal),
             None
         ));
+    }
+
+    #[test]
+    fn resolve_paired_spawn_target_rejects_traversal_and_external_worktree_paths() {
+        let win_repo = PathBuf::from(r"C:\Users\sook\ferryx");
+        let traversal = PathBuf::from(r"C:\Users\sook\ferryx\.ferryx-worktrees\ws\feat-a\..\other");
+        let (_, _, sub_rel) =
+            resolve_paired_spawn_target("ws", &win_repo, Some("feat-a"), Some(&traversal));
+        assert_eq!(sub_rel, None);
+
+        let unix_repo = PathBuf::from("/home/.ferryx-worktrees/ws/feat-a/repo");
+        let external = PathBuf::from("/home/.ferryx-worktrees/ws/feat-a/other/sub");
+        let (_, _, external_sub) =
+            resolve_paired_spawn_target("ws", &unix_repo, Some("feat-a"), Some(&external));
+        assert_eq!(external_sub, None);
+
+        let valid = PathBuf::from(r"C:\Users\sook\ferryx\.ferryx-worktrees\ws\feat-a\src-tauri");
+        let (_, _, valid_sub) =
+            resolve_paired_spawn_target("ws", &win_repo, Some("feat-a"), Some(&valid));
+        assert_eq!(valid_sub.as_deref(), Some("src-tauri"));
     }
 }
