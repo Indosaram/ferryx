@@ -1,49 +1,116 @@
-import { useState } from 'react';
+import {
+  Ban,
+  ChevronRight,
+  CircleCheck,
+  MessageSquare,
+  Play,
+  RotateCw,
+  SlidersHorizontal,
+  Square,
+  TriangleAlert,
+  type LucideIcon,
+} from 'lucide-react';
+import { useId, useState } from 'react';
 
+import type { ActionKind } from '../../lib/supervisorPanel/contract';
 import { cn } from '../../lib/cn';
 import { SUPERVISOR_COPY } from './copy';
-import { StatusGlyph } from './StatusGlyph';
 import type { ActionLogLine, ActionLogProps } from './types';
 
 const LINK =
   'rounded-sm text-muted-foreground underline underline-offset-2 transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring';
 
+const KIND_ICON: Record<ActionKind, { icon: LucideIcon; label: string; tone: string }> = {
+  answered: { icon: MessageSquare, label: 'Answered', tone: 'text-status-working' },
+  retried: { icon: RotateCw, label: 'Retried', tone: 'text-status-working' },
+  resumed: { icon: Play, label: 'Resumed', tone: 'text-status-working' },
+  cancelled: { icon: Ban, label: 'Cancelled', tone: 'text-muted-foreground' },
+  stopped: { icon: Square, label: 'Stopped', tone: 'text-muted-foreground' },
+  ruleChanged: { icon: SlidersHorizontal, label: 'Rule changed', tone: 'text-muted-foreground' },
+  finished: { icon: CircleCheck, label: 'Finished', tone: 'text-status-success' },
+  escalated: { icon: TriangleAlert, label: 'Escalated', tone: 'text-status-warning' },
+};
+
+/**
+ * One timeline entry: kind icon on the rail, the summary with its times, then Why (the basis,
+ * folded) and Undo. The rail runs from this icon to the next entry's; the last entry has none.
+ */
 function LogLine({ line, touch, onUndo }: { line: ActionLogLine; touch?: boolean; onUndo: (id: number) => void }) {
   const [why, setWhy] = useState(false);
+  const basisId = useId();
+  const kind = KIND_ICON[line.kind];
+  const Icon = kind.icon;
   return (
-    <li data-testid="action-log-line" className={cn('flex flex-col gap-1 leading-snug text-muted-foreground', touch ? 'text-sm' : 'text-xs')}>
-      <div className="flex items-start gap-2">
-        <StatusGlyph state="done" className="mt-0.5 text-muted-foreground" />
-        <span className="min-w-0 flex-1">
-          <span className="text-foreground">{line.summary}</span>
-          {line.unverified ? (
-            <span className="ml-1.5 rounded-sm bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">Unverified</span>
-          ) : null}
-        </span>
-        <span className="shrink-0 whitespace-nowrap text-xs">{line.timeLabel}</span>
-      </div>
-      <div className={cn('flex items-center gap-3 pl-6', touch && 'gap-1')}>
-        <button
-          type="button"
-          aria-expanded={why}
-          aria-label={`Why: ${line.summary}`}
-          onClick={() => setWhy((v) => !v)}
-          className={cn(LINK, touch && 'min-h-11 min-w-11 px-2')}
-        >
-          Why
-        </button>
-        {line.undoable ? (
+    <li
+      data-testid="action-log-line"
+      data-kind={line.kind}
+      className={cn(
+        'group/line relative flex gap-2.5 pb-3 leading-snug text-muted-foreground last:pb-0',
+        touch ? 'text-sm' : 'text-xs',
+      )}
+    >
+      <span
+        aria-hidden
+        className="absolute bottom-0 left-[9.5px] top-6 w-px bg-border group-last/line:hidden"
+      />
+      <span
+        role="img"
+        aria-label={kind.label}
+        className={cn('relative grid size-5 shrink-0 place-items-center rounded-full border border-border bg-muted', kind.tone)}
+      >
+        <Icon aria-hidden className="size-3" />
+      </span>
+      <div className="flex min-w-0 flex-1 flex-col gap-1">
+        <div className="flex items-start gap-2">
+          <p className="min-w-0 flex-1 pt-0.5">
+            <span className="font-medium text-foreground">{line.summary}</span>
+            {line.unverified ? (
+              <span className="ml-1.5 rounded-sm bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">Unverified</span>
+            ) : null}
+          </p>
+          <span className="shrink-0 whitespace-nowrap pt-0.5 text-xs tabular-nums" title={line.timeLabel}>
+            {line.ageLabel}
+          </span>
+        </div>
+        <div className={cn('flex items-center gap-3 text-xs', touch && 'gap-1 text-sm')}>
+          <span className="tabular-nums">{line.timeLabel}</span>
           <button
             type="button"
-            aria-label={`Undo: ${line.summary}`}
-            onClick={() => onUndo(line.id)}
-            className={cn(LINK, touch && 'min-h-11 min-w-11 px-2')}
+            aria-expanded={why}
+            aria-controls={why ? basisId : undefined}
+            aria-label={`Why: ${line.summary}`}
+            onClick={() => setWhy((v) => !v)}
+            className={cn(
+              'inline-flex items-center gap-0.5 rounded-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+              touch && 'min-h-11 min-w-11 px-2',
+            )}
           >
-            Undo
+            <ChevronRight
+              aria-hidden
+              className={cn('size-3 transition-transform motion-reduce:transition-none', why && 'rotate-90')}
+            />
+            Why
           </button>
+          {line.undoable ? (
+            <button
+              type="button"
+              aria-label={`Undo: ${line.summary}`}
+              onClick={() => onUndo(line.id)}
+              className={cn(LINK, touch && 'min-h-11 min-w-11 px-2')}
+            >
+              Undo
+            </button>
+          ) : null}
+        </div>
+        {why ? (
+          <p
+            id={basisId}
+            className="animate-enter rounded-md border-l-2 border-border bg-muted/50 px-2.5 py-1.5 text-muted-foreground motion-reduce:animate-none"
+          >
+            {line.basis}
+          </p>
         ) : null}
       </div>
-      {why ? <p className="pl-6">{line.basis}</p> : null}
     </li>
   );
 }
@@ -68,11 +135,11 @@ export function ActionLog({ entries, touch, onUndo }: ActionLogProps) {
           </button>
         ) : null}
       </div>
-      <ul className="flex flex-col gap-2">
+      <ol className="flex flex-col">
         {shown.map((line) => (
           <LogLine key={line.id} line={line} touch={touch} onUndo={onUndo} />
         ))}
-      </ul>
+      </ol>
     </section>
   );
 }

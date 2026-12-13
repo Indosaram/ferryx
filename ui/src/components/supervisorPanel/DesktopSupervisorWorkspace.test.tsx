@@ -72,6 +72,73 @@ describe("DesktopSupervisorWorkspace", () => {
     );
   });
 
+  const answerRelayThenDrop = async () => {
+    const actions = actionsMock();
+    const { rerender } = render(<DesktopSupervisorWorkspace snapshot={panelSnapshotFixture} actions={actions} nowMs={NOW} />);
+    const card = screen.getByRole("article", { name: "Decision for Fix relay reconnect" });
+    card.focus();
+    fireEvent.keyDown(card, { key: "Enter" });
+    await act(async () => fireEvent.click(within(card).getByRole("button", { name: "Send now" })));
+    // Settle the accepted answer, which the workspace remembers for its confirmation.
+    await act(async () => {
+      await vi.mocked(actions.answer).mock.results[0]?.value;
+    });
+    // Still asked on the hub's last screen: the live card stays, no confirmation yet.
+    expect(screen.queryByTestId("decision-confirmed")).toBeNull();
+    const answered = {
+      ...panelSnapshotFixture,
+      decisions: panelSnapshotFixture.decisions.filter((decision) => decision.promptId !== "prompt-relay-1"),
+    };
+    rerender(<DesktopSupervisorWorkspace snapshot={answered} actions={actions} nowMs={NOW} />);
+    expect(screen.queryByRole("article", { name: "Decision for Fix relay reconnect" })).toBeNull();
+    expect(screen.getByTestId("decision-confirmed")).toHaveTextContent("Answered Fix relay reconnect · Allow");
+  };
+
+  it("confirms an answered question in Needs you, then fades it out", async () => {
+    vi.useFakeTimers();
+    try {
+      await answerRelayThenDrop();
+      await act(async () => {
+        vi.advanceTimersByTime(1600);
+      });
+      expect(screen.getByTestId("decision-confirmed")).toHaveClass("opacity-0");
+      await act(async () => {
+        vi.advanceTimersByTime(150);
+      });
+      expect(screen.queryByTestId("decision-confirmed")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("drops the confirmation without a fade under reduced motion", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("matchMedia", vi.fn((query: string) => ({ matches: query.includes("prefers-reduced-motion") })));
+    try {
+      await answerRelayThenDrop();
+      await act(async () => {
+        vi.advanceTimersByTime(1600);
+      });
+      expect(screen.queryByTestId("decision-confirmed")).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows a waiting session as a card with Open terminal as its primary action", () => {
+    const actions = actionsMock();
+    const noRobloxQuestion = {
+      ...panelSnapshotFixture,
+      decisions: panelSnapshotFixture.decisions.filter((decision) => decision.sessionRef !== "win:roblox"),
+    };
+    render(<DesktopSupervisorWorkspace snapshot={noRobloxQuestion} actions={actions} nowMs={NOW} />);
+    const card = screen.getByRole("article", { name: "Roblox build is waiting" });
+    expect(card).toHaveAttribute("data-testid", "waiting-row");
+    fireEvent.click(within(card).getByRole("button", { name: "Open Roblox build terminal" }));
+    expect(actions.openSession).toHaveBeenCalledWith("win:roblox");
+  });
+
   it("selects a session from the list to show its details, and opens the terminal only on request", async () => {
     const actions = actionsMock();
     render(<DesktopSupervisorWorkspace snapshot={panelSnapshotFixture} actions={actions} nowMs={NOW} />);
