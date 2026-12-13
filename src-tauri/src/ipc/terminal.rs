@@ -401,14 +401,19 @@ pub fn start_managed_pump_token<R: Runtime>(
         // Fixed per batch: armed when the batch receives its first bytes, never pushed out by
         // later messages, so a steady trickle cannot postpone the 10 ms flush.
         let mut flush_deadline = tokio::time::Instant::now();
+        // A small first chunk after an idle period (typically one keystroke's echo) is flushed at
+        // once instead of waiting out the batch window; bursts still coalesce on the 10 ms / 32 KB rule.
+        const IDLE_FLUSH_MAX_BYTES: usize = 1024;
 
         loop {
-            let next = if buffer.is_empty() {
+            let (next, idle_wake) = if buffer.is_empty() {
+                let idle_since = tokio::time::Instant::now();
                 let msg = messages.recv().await;
-                flush_deadline = tokio::time::Instant::now() + BATCH_FLUSH_INTERVAL;
-                msg
+                let now = tokio::time::Instant::now();
+                flush_deadline = now + BATCH_FLUSH_INTERVAL;
+                (msg, now.duration_since(idle_since) >= BATCH_FLUSH_INTERVAL)
             } else {
-                tokio::select! {
+                let msg = tokio::select! {
                     msg = messages.recv() => msg,
                     _ = tokio::time::sleep_until(flush_deadline) => {
                         if !pump_binding_is_current(&session_id_clone, token) {
@@ -422,7 +427,8 @@ pub fn start_managed_pump_token<R: Runtime>(
                         );
                         continue;
                     }
-                }
+                };
+                (msg, false)
             };
 
             if !pump_binding_is_current(&session_id_clone, token) {
@@ -538,7 +544,10 @@ pub fn start_managed_pump_token<R: Runtime>(
                             Err(_) => break,
                         }
                     }
-                    if buffer.len() >= BATCH_MAX_BYTES {
+                    // The drain stopped short of the cap only when the channel was momentarily empty.
+                    if buffer.len() >= BATCH_MAX_BYTES
+                        || (idle_wake && buffer.len() <= IDLE_FLUSH_MAX_BYTES)
+                    {
                         flush_terminal_output(
                             &session_id_clone,
                             &mut buffer,
@@ -679,8 +688,12 @@ fn terminal_cell_metrics_for_scale(scale_factor: f64) -> TerminalCellMetricsResp
 
 #[cfg(all(feature = "desktop", feature = "native-terminal"))]
 #[tauri::command]
-pub fn cmd_terminal_cell_metrics(scale_factor: f64) -> TerminalCellMetricsResponse {
-    terminal_cell_metrics_for_scale(scale_factor)
+pub async fn cmd_terminal_cell_metrics(
+    scale_factor: f64,
+) -> Result<TerminalCellMetricsResponse, IpcError> {
+    // The font manager may load terminal preferences, import the Ghostty config and build the
+    // font system on first use; keep that off the main thread.
+    run_blocking(move || Ok(terminal_cell_metrics_for_scale(scale_factor))).await
 }
 
 #[cfg(any(feature = "desktop", test))]

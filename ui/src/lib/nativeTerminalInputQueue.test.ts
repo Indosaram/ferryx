@@ -856,7 +856,7 @@ describe("NativeTerminalInputQueueManager", () => {
     }
   });
 
-  describe("printable text coalescing at the entry cap", () => {
+  describe("printable text coalescing behind an in-flight item", () => {
     type TextSender = NonNullable<NativeTerminalEnqueueOptions["coalesceText"]>["send"];
 
     function textSender(sent: string[], head?: Promise<void>): TextSender {
@@ -877,18 +877,33 @@ describe("NativeTerminalInputQueueManager", () => {
         { coalesceText: { text, send } });
     }
 
-    it("appends text to the queued tail at the cap and never exceeds the entry bound", async () => {
+    it("sends three keys typed during an in-flight send as exactly one further send, in order", async () => {
+      const head = createDeferred<void>();
+      const sent: string[] = [];
+      const send = textSender(sent, head.promise);
+      const first = enqueueText("s", null, "a", send);
+      expect(sent).toEqual(["a"]);
+      const typed = ["b", "c", "d"].map((key) => enqueueText("s", null, key, send));
+      // One in flight plus one queued tail that absorbed "c" and "d".
+      expect(queue.getQueuedCount("s")).toBe(2);
+      head.resolve();
+      await expect(Promise.all([first, ...typed])).resolves.toEqual(["a", "bcd", "bcd", "bcd"]);
+      expect(sent).toEqual(["a", "bcd"]);
+      expect(queue.getQueuedCount("s")).toBe(0);
+    });
+
+    it("appends text to the queued tail and never exceeds the entry bound", async () => {
       const head = createDeferred<void>();
       const sent: string[] = [];
       const send = textSender(sent, head.promise);
       const burst = "abcdefghij";
       const results = Array.from(burst, (key) => enqueueText("s", null, key, send));
-      // Cap is 4: one in flight, three queued; the queued tail absorbs keys 5..10.
-      expect(queue.getQueuedCount("s")).toBe(4);
+      // One in flight; the queued tail absorbs keys 3..10.
+      expect(queue.getQueuedCount("s")).toBe(2);
       expect(queue.getQueuedBytes("s")).toBe(burst.length);
       head.resolve();
       await Promise.all(results);
-      expect(sent).toEqual(["a", "b", "c", "defghij"]);
+      expect(sent).toEqual(["a", "bcdefghij"]);
       expect(sent.join("")).toBe(burst);
       expect(queue.getQueuedCount("s")).toBe(0);
       expect(queue.getQueuedBytes("s")).toBe(0);
@@ -905,28 +920,38 @@ describe("NativeTerminalInputQueueManager", () => {
       const items = [
         enqueueText("s", null, "a", send),
         enqueueText("s", null, "b", send),
-        enqueueText("s", null, "c", send),
         queue.enqueue("s", null, 32, async () => {
           order.push("<Enter>");
+        }),
+        queue.enqueue("s", null, 32, async () => {
+          order.push("<Tab>");
         }),
       ];
       await expect(enqueueText("s", null, "d", send)).rejects.toBeInstanceOf(NativeTerminalQueueOverflowError);
       head.resolve();
       await Promise.all(items);
-      expect(order).toEqual(["a", "b", "c", "<Enter>"]);
+      expect(order).toEqual(["a", "b", "<Enter>", "<Tab>"]);
     });
 
-    it("does not merge non-coalescable input into a text tail", async () => {
+    it("does not merge text queued after non-coalescable input into an earlier text tail", async () => {
       const head = createDeferred<void>();
-      const sent: string[] = [];
-      const send = textSender(sent, head.promise);
-      const items = ["a", "b", "c", "d"].map((key) => enqueueText("s", null, key, send));
-      const control = vi.fn(async () => undefined);
-      await expect(queue.enqueue("s", null, 1, control)).rejects.toBeInstanceOf(NativeTerminalQueueOverflowError);
+      const order: string[] = [];
+      const send = async (text: string) => {
+        order.push(text);
+        if (order.length === 1) await head.promise;
+        return text;
+      };
+      const items = [
+        ...["a", "b", "c", "d"].map((key) => enqueueText("s", null, key, send)),
+        queue.enqueue("s", null, 1, async () => {
+          order.push("<Enter>");
+        }),
+        enqueueText("s", null, "e", send),
+        enqueueText("s", null, "f", send),
+      ];
       head.resolve();
       await Promise.all(items);
-      expect(control).not.toHaveBeenCalled();
-      expect(sent).toEqual(["a", "b", "c", "d"]);
+      expect(order).toEqual(["a", "bcd", "<Enter>", "ef"]);
     });
 
     it("does not merge across a generation change and rejects the merged keys with the stale tail", async () => {
@@ -936,7 +961,8 @@ describe("NativeTerminalInputQueueManager", () => {
       const items = ["a", "b", "c", "d"].map((key) => enqueueText("s", 1, key, send));
       const mergedIntoTail = enqueueText("s", 1, "e", send);
       // A newer generation never merges into an older-generation tail.
-      await expect(enqueueText("s", 2, "x", send)).rejects.toBeInstanceOf(NativeTerminalQueueOverflowError);
+      const newer = enqueueText("s", 2, "x", send);
+      expect(queue.getQueuedCount("s")).toBe(3);
       queue.invalidateOldGenerations("s", 2);
       await expect(items[1]).rejects.toBeInstanceOf(NativeTerminalStaleGenerationError);
       await expect(items[2]).rejects.toBeInstanceOf(NativeTerminalStaleGenerationError);
@@ -944,7 +970,8 @@ describe("NativeTerminalInputQueueManager", () => {
       await expect(mergedIntoTail).rejects.toBeInstanceOf(NativeTerminalStaleGenerationError);
       head.resolve();
       await items[0];
-      expect(sent).toEqual(["a"]);
+      await expect(newer).resolves.toBe("x");
+      expect(sent).toEqual(["a", "x"]);
       expect(queue.getQueuedBytes("s")).toBe(0);
     });
 
@@ -970,7 +997,7 @@ describe("NativeTerminalInputQueueManager", () => {
       const sent: string[] = [];
       let failOnce = true;
       const send: TextSender = async (text) => {
-        if (text === "de" && failOnce) {
+        if (text === "bcde" && failOnce) {
           failOnce = false;
           throw new Error("not written");
         }
@@ -986,8 +1013,8 @@ describe("NativeTerminalInputQueueManager", () => {
       const items = ["a", "b", "c", "d", "e"].map(enqueue);
       head.resolve();
       await Promise.all(items);
-      // Cap 4: "e" merges into the queued tail "d"; the recovered retry resends "de" whole.
-      expect(sent).toEqual(["a", "b", "c", "de"]);
+      // "c".."e" merge into the queued tail "b"; the recovered retry resends "bcde" whole.
+      expect(sent).toEqual(["a", "bcde"]);
     });
   });
 
@@ -1216,10 +1243,10 @@ describe("NativeTerminalInputQueueManager", () => {
           order.push("ctrl-c");
         }),
       ];
-      await expect(enqueueText("d")).rejects.toBeInstanceOf(NativeTerminalQueueOverflowError);
+      const late = enqueueText("d");
       paste.resolve();
-      await Promise.all(items);
-      expect(order).toEqual(["paste", "a", "b", "c", "ctrl-c"]);
+      await Promise.all([...items, late]);
+      expect(order).toEqual(["paste", "abc", "ctrl-c", "d"]);
     });
   });
 });

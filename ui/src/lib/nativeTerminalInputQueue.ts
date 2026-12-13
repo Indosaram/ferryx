@@ -167,8 +167,9 @@ export interface NativeTerminalEnqueueOptions {
   readonly recover?: (error: unknown) => Promise<boolean>;
   /**
    * Plain printable text whose bytes are identical whether written alone or appended to the
-   * previous text write. When the entry cap is reached, it is appended to the queued tail item
-   * (same session and generation, also carrying coalesceText) instead of being rejected.
+   * previous text write. While an earlier item holds the session (so the queued tail cannot
+   * dispatch yet), it is appended to that queued tail item (same session and generation, also
+   * carrying coalesceText) instead of waiting for its own round trip or being rejected at the cap.
    */
   readonly coalesceText?: {
     readonly text: string;
@@ -448,13 +449,10 @@ export class NativeTerminalInputQueueManager {
     const pointer = options?.pointer === true;
     const lane = pointer ? undefined : options?.lane;
     const coalesceText = pointer || lane ? undefined : options?.coalesceText;
-    if (
-      coalesceText &&
-      state.allocatedEntries >= this.maxQueueEntries &&
-      state.allocatedBytes + boundedBytes <= this.maxQueueBytes
-    ) {
+    if (coalesceText && state.allocatedBytes + boundedBytes <= this.maxQueueBytes) {
       // Only the queued tail is a merge target, so a merge never reorders input. Items in
-      // state.items are never running (pump shifts the head out before dispatch).
+      // state.items are never running (pump shifts the head out before dispatch), so a queued
+      // tail means an earlier item is in flight: appending saves this text its own round trip.
       const tail = state.items[state.items.length - 1];
       const lastControl = state.controlItems[state.controlItems.length - 1];
       if (
