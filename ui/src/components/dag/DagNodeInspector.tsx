@@ -1,4 +1,4 @@
-import { useEffect, useState, useMemo, useCallback } from "react";
+import { Suspense, lazy, useEffect, useState, useMemo, useCallback } from "react";
 import {
   X,
   Copy,
@@ -16,7 +16,11 @@ import {
 } from "lucide-react";
 import type { DagNodeSnapshot } from "../../lib/dagTypes";
 import { dagReadNodeArtifact } from "../../lib/tauri";
+import { tokenUsageChartHeight, tokenUsageRows } from "../charts/tokenUsage";
 import { formatRouteText, getNodeStateGlyph } from "./dagViewUtils";
+
+// Recharts loads only when a node's stats tab has a token breakdown to draw.
+const TokenUsageChart = lazy(() => import("../charts/TokenUsageChart"));
 
 export type DagNodeInspectorProps = {
   readonly node: DagNodeSnapshot | null;
@@ -137,6 +141,7 @@ export function DagNodeInspector({
   const displayLabel = node.label || node.id;
   const routeText = formatRouteText(node.route);
   const glyph = getNodeStateGlyph(node.state);
+  const tokenRows = node.runStats ? tokenUsageRows(node.runStats) : [];
 
   return (
     <aside
@@ -392,6 +397,18 @@ export function DagNodeInspector({
           <div className="space-y-4">
             {node.runStats ? (
               <>
+                {node.runStats.costUsd !== undefined && node.runStats.costUsd !== null && (
+                  <div className="rounded-lg border border-border/60 bg-card p-3" data-testid="dag-node-cost-kpi">
+                    <div className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+                      <Coins className="size-3.5 text-status-warning" />
+                      <span>Cost Estimate</span>
+                    </div>
+                    <div className="mt-1 font-mono text-2xl font-semibold tabular-nums text-foreground">
+                      ${node.runStats.costUsd.toFixed(4)} USD
+                    </div>
+                  </div>
+                )}
+
                 <div className="rounded-lg border border-border/60 bg-card p-3 space-y-2">
                   <div className="flex items-center gap-1.5 font-medium text-foreground">
                     <Cpu className="size-4 text-indigo-400" />
@@ -423,6 +440,13 @@ export function DagNodeInspector({
                       </span>
                     </div>
                   </div>
+                  {tokenRows.length > 0 ? (
+                    <div style={{ height: tokenUsageChartHeight(tokenRows.length) }}>
+                      <Suspense fallback={null}>
+                        <TokenUsageChart rows={tokenRows} height={tokenUsageChartHeight(tokenRows.length)} />
+                      </Suspense>
+                    </div>
+                  ) : null}
                 </div>
 
                 <div className="rounded-lg border border-border/60 bg-card p-3 space-y-2">
@@ -459,18 +483,6 @@ export function DagNodeInspector({
                     </div>
                   </div>
                 </div>
-
-                {node.runStats.costUsd !== undefined && node.runStats.costUsd !== null && (
-                  <div className="rounded-lg border border-border/60 bg-card p-3 space-y-1">
-                    <div className="flex items-center gap-1.5 font-medium text-foreground">
-                      <Coins className="size-4 text-amber-400" />
-                      <span>Cost Estimate</span>
-                    </div>
-                    <div className="font-mono text-sm font-semibold text-foreground">
-                      ${node.runStats.costUsd.toFixed(4)} USD
-                    </div>
-                  </div>
-                )}
               </>
             ) : (
               <div className="py-12 text-center text-muted-foreground">

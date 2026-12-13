@@ -218,6 +218,25 @@ describe("SystemResourcesDialog", () => {
     expect(screen.getByTestId("sparkline-mem")).toBeInTheDocument();
   });
 
+  it("opens a CPU and memory history chart from the sparklines", async () => {
+    fetchSystemResources.mockResolvedValue(snapshot);
+    render(<SystemResourcesDialog onClose={() => undefined} />);
+    await screen.findAllByTestId("resource-session-row");
+    expect(screen.queryByTestId("resource-history")).not.toBeInTheDocument();
+
+    const toggle = screen.getByRole("button", { name: "Show CPU and memory history for This machine" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(toggle);
+
+    const region = screen.getByRole("region", { name: "This machine CPU and memory history" });
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(toggle).toHaveAttribute("aria-controls", region.id);
+    expect(await screen.findByTestId("resource-history-chart")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Hide CPU and memory history for This machine" }));
+    expect(screen.queryByTestId("resource-history")).not.toBeInTheDocument();
+  });
+
   it("marks a metric the host could not report instead of showing zero", async () => {
     fetchSystemResources.mockResolvedValue({
       ...snapshot,

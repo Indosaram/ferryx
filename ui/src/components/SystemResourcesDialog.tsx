@@ -1,4 +1,15 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import {
+  Suspense,
+  lazy,
+  memo,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import {
   Activity,
   AlertCircle,
@@ -43,6 +54,10 @@ import { remoteHostStore, type HostEndpoint } from "../state/remoteHostStore";
 import { cn } from "../lib/cn";
 import { floatingSurface } from "../lib/surface";
 import { IconButton } from "./ui/IconButton";
+
+// Recharts stays out of the initial bundle: it loads the first time a history view is opened.
+const ResourceHistoryChart = lazy(() => import("./charts/ResourceHistoryChart"));
+const HISTORY_CHART_HEIGHT = 140;
 
 const LOCAL_KEY = "local";
 /** SSH samples share the pane with paired ones, so their keys are namespaced apart. */
@@ -327,6 +342,8 @@ const MachineSection = memo(function MachineSection({
   onToggle: (key: string) => void;
 }) {
   const isCollapsed = collapsed.has(machineKey);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const historyId = useId();
   const groups = useMemo(
     () => (snapshot ? groupSessionsByWorktree(snapshot.sessions, sort) : []),
     [snapshot, sort],
@@ -354,7 +371,7 @@ const MachineSection = memo(function MachineSection({
       <div
         className={cn(
           "flex flex-wrap items-center gap-x-3 gap-y-2 bg-muted/35 px-4 py-3",
-          !isCollapsed && "border-b border-border",
+          (!isCollapsed || (history && historyOpen)) && "border-b border-border",
         )}
       >
         <button
@@ -390,7 +407,14 @@ const MachineSection = memo(function MachineSection({
         </button>
 
         {history ? (
-          <span className="ml-auto flex shrink-0 items-center gap-3.5">
+          <button
+            type="button"
+            onClick={() => setHistoryOpen((open) => !open)}
+            aria-expanded={historyOpen}
+            aria-controls={historyId}
+            aria-label={`${historyOpen ? "Hide" : "Show"} CPU and memory history for ${title}`}
+            className="ml-auto flex min-h-7 shrink-0 items-center gap-3.5 rounded-md px-1 transition-colors hover:bg-surface-hover/40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          >
             <Sparkline
               label="CPU"
               samples={history.cpu}
@@ -403,9 +427,41 @@ const MachineSection = memo(function MachineSection({
               tone="memory"
               valueText={snapshot ? formatPercent(memRatio) : undefined}
             />
-          </span>
+          </button>
         ) : null}
       </div>
+
+      {history && historyOpen ? (
+        <div
+          id={historyId}
+          role="region"
+          aria-label={`${title} CPU and memory history`}
+          data-testid="resource-history"
+          className={cn(
+            "animate-enter bg-background/40 px-4 py-3 motion-reduce:animate-none",
+            !isCollapsed && "border-b border-border",
+          )}
+        >
+          <div className="mb-2 flex items-center gap-3 text-[10.5px] text-muted-foreground">
+            <span className="flex items-center gap-1.5">
+              <span aria-hidden="true" className="h-0.5 w-3 rounded-full bg-status-working" />
+              CPU
+            </span>
+            <span className="flex items-center gap-1.5">
+              <span aria-hidden="true" className="h-0.5 w-3 rounded-full bg-status-success" />
+              Memory
+            </span>
+            <span className="ml-auto tabular-nums">
+              Last {history.cpu.length} {history.cpu.length === 1 ? "sample" : "samples"}
+            </span>
+          </div>
+          <div style={{ height: HISTORY_CHART_HEIGHT }}>
+            <Suspense fallback={null}>
+              <ResourceHistoryChart history={history} height={HISTORY_CHART_HEIGHT} />
+            </Suspense>
+          </div>
+        </div>
+      ) : null}
 
       {isCollapsed ? null : (
         <div>

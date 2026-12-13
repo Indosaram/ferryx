@@ -97,7 +97,7 @@ describe("DagNodeInspector", () => {
     expect(screen.getByText("TASK: Compile native binary. DELIVERABLE: bin/out. SCOPE: src.")).toBeInTheDocument();
   });
 
-  it("switches to stats tab and renders token and throughput details", () => {
+  it("switches to stats tab and renders token and throughput details", async () => {
     render(
       <DagNodeInspector
         node={mockNode()}
@@ -113,7 +113,11 @@ describe("DagNodeInspector", () => {
     expect(screen.getByText("15,000")).toBeInTheDocument();
     expect(screen.getByText("15,600")).toBeInTheDocument();
     expect(screen.getByText("750 tok/s")).toBeInTheDocument();
-    expect(screen.getByText("$0.0032 USD")).toBeInTheDocument();
+    expect(screen.getByTestId("dag-node-cost-kpi")).toHaveTextContent("$0.0032 USD");
+    expect(await screen.findByTestId("token-usage-chart")).toHaveAttribute(
+      "aria-label",
+      "Input 15,000 tokens, Output 600 tokens, Cache read 10,000 tokens, Cache write 1,200 tokens",
+    );
   });
 
   it("renders error tab automatically on failed node", () => {
