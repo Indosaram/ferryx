@@ -652,6 +652,7 @@ async fn directory_http_fixture(inject_send_failure: bool) {
             "resourceUsageV1",
             "terminalCreateV1",
             "terminalStreamV1",
+            "externalWorktreeSpawnV1",
             "terminalContinueV1",
             "referenceHistoryDeltaV1",
             "referencePayloadV1",
@@ -668,6 +669,7 @@ async fn directory_http_fixture(inject_send_failure: bool) {
             "agentControlEpisodeAckV1",
             "supervisorFenceV1",
             "agentControlSpawnV1",
+            "panelSessionEventsV1",
             "browserRemoteV1",
         ];
         #[cfg(feature = "remote-desktop")]
@@ -675,6 +677,8 @@ async fn directory_http_fixture(inject_send_failure: bool) {
             expected_capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_CAPABILITY);
         }
         expected_capabilities.extend(crate::daemon::protocol::TEAM_MACHINE_CAPABILITIES);
+        // This device is the host owner (Machine+Control, no account machine id), so mail is offered.
+        expected_capabilities.push(crate::daemon::mail_service::MAIL_CAPABILITY);
         assert_eq!(
             capabilities["capabilities"],
             serde_json::json!(expected_capabilities)
