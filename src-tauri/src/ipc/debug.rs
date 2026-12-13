@@ -822,7 +822,8 @@ fn close_cached_switch_debug_files() {
     *SINK_FILES.lock().unwrap_or_else(|p| p.into_inner()) = None;
 }
 
-/// Most entries one `cmd_switch_debug_log_batch` call may carry; the webview flushes at 32.
+/// Most entries one `cmd_switch_debug_log_batch` call may carry; the webview flushes at this size
+/// or once per second, whichever comes first.
 pub const MAX_SWITCH_DEBUG_BATCH_ENTRIES: usize = 256;
 
 #[cfg(feature = "desktop")]

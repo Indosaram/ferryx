@@ -126,11 +126,19 @@ const runId = safeRandomUUID();
 export const switchDebugRunId = runId;
 const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 let sinkTail = Promise.resolve();
-/** Entries buffered or in flight to the backend; capped so a stalled IPC cannot grow memory. */
+/**
+ * Entries buffered or in flight to the backend; capped so a stalled IPC cannot grow memory. Four
+ * full batches, so a startup burst of a few hundred entries is delivered whole.
+ */
 let pendingSinkCount = 0;
-const MAX_PENDING_SINK_ENTRIES = 64;
-const SINK_BATCH_ENTRIES = 32;
-const SINK_FLUSH_DELAY_MS = 250;
+const MAX_PENDING_SINK_ENTRIES = 1024;
+/** Matches the backend's `MAX_SWITCH_DEBUG_BATCH_ENTRIES`; only a burst fills a batch early. */
+const SINK_BATCH_ENTRIES = 256;
+/**
+ * Steady traffic (an idle dev GUI traces several entries a second) is flushed at most once per
+ * window, so it costs at most one IPC per second however its entries are spaced.
+ */
+const SINK_FLUSH_DELAY_MS = 1000;
 let sinkBuffer: SwitchDebugEntry[] = [];
 let sinkFlushTimer: ReturnType<typeof setTimeout> | null = null;
 
