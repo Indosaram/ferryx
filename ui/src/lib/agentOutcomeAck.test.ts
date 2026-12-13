@@ -124,6 +124,23 @@ describe("acknowledgeOutcomeOnce", () => {
     expect(ack).toHaveBeenCalledTimes(1);
   });
 
+  it("does not send twice when an old round that ran out of retries ends after its key came back", async () => {
+    ack.mockImplementation((_id, episodeId) =>
+      episodeId === "new" || episodeId === "filler" ? Promise.resolve() : Promise.reject(transient),
+    );
+    acknowledgeOutcomeOnce("backend-1", "done:1", "old");
+    await vi.advanceTimersByTimeAsync(0);
+    for (let i = 0; i < 8; i += 1) acknowledgeOutcomeOnce("backend-1", `filler-${i}`, "filler");
+    acknowledgeOutcomeOnce("backend-1", "done:1", "new");
+    await vi.runAllTimersAsync();
+    expect(ack.mock.calls.filter(([, episodeId]) => episodeId === "old")).toHaveLength(5);
+    expect(ack.mock.calls.filter(([, episodeId]) => episodeId === "new")).toHaveLength(1);
+
+    acknowledgeOutcomeOnce("backend-1", "done:1", "new");
+    await vi.runAllTimersAsync();
+    expect(ack.mock.calls.filter(([, episodeId]) => episodeId === "new")).toHaveLength(1);
+  });
+
   it("does not retry SESSION_NOT_FOUND", async () => {
     ack.mockRejectedValue({ code: "SESSION_NOT_FOUND", message: "gone", details: {} });
     acknowledgeOutcomeOnce("backend-1", "ep-1", "ep-1");
