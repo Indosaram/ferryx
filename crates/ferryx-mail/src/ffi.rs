@@ -342,6 +342,84 @@ pub fn emit_rsvp_reply_event(account_id: &str, state: &str, event_id: &str, summ
     emit_event("rsvpReply", account_id, state, &reason);
 }
 
+pub fn emit_unread_changed_event(total_unread: u64) {
+    emit_event("unreadChanged", "", &total_unread.to_string(), "");
+}
+
+pub fn emit_unread_changed_for_ctx(ctx: &AppCtx) {
+    if let Ok(total_unread) = crate::read::total_inbox_unread(ctx) {
+        emit_unread_changed_event(total_unread);
+    }
+}
+
+pub fn emit_otp_detected_event(
+    account_id: &str,
+    email_id: &str,
+    sender: &str,
+    subject: &str,
+    code: &str,
+    expires_at_ms: i64,
+) {
+    let reason = serde_json::json!({
+        "emailId": email_id,
+        "sender": sender,
+        "subject": subject,
+        "expiresAtMs": expires_at_ms,
+    })
+    .to_string();
+    emit_event("otpDetected", account_id, code, &reason);
+}
+
+pub fn emit_backfill_event(account_id: &str, state: &str, completed: u32, total: u32, error: Option<&str>) {
+    let reason = serde_json::json!({
+        "completed": completed,
+        "total": total,
+        "error": error,
+    })
+    .to_string();
+    emit_event("backfill", account_id, state, &reason);
+}
+
+pub fn emit_outbox_event(account_id: &str, state: &str, count: u32, error: Option<&str>) {
+    let reason = serde_json::json!({
+        "count": count,
+        "error": error,
+    })
+    .to_string();
+    emit_event("outbox", account_id, state, &reason);
+}
+
+pub fn emit_import_progress_event(
+    account_id: &str,
+    state: &str,
+    processed: u32,
+    total: u32,
+    imported: u32,
+    error: Option<&str>,
+) {
+    let reason = serde_json::json!({
+        "processed": processed,
+        "total": total,
+        "imported": imported,
+        "error": error,
+    })
+    .to_string();
+    emit_event("importProgress", account_id, state, &reason);
+}
+
+pub fn emit_behavior_prefs_changed_event() {
+    emit_event("behaviorPrefsChanged", "", "", "");
+}
+
+pub fn emit_agent_stream_event(session_id: &str, event: &str, content: Option<&str>, error: Option<&str>) {
+    let reason = serde_json::json!({
+        "content": content,
+        "error": error,
+    })
+    .to_string();
+    emit_event("agentStream", session_id, event, &reason);
+}
+
 pub fn emit_new_mail_event(
     account_id: &str,
     email_id: &str,

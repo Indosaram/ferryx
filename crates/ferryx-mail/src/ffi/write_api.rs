@@ -125,6 +125,7 @@ fn apply_flag_change(
         queued
     };
     deliver_queued(ctx, &queued);
+    crate::ffi::emit_unread_changed_for_ctx(ctx);
     Ok(())
 }
 
@@ -423,6 +424,7 @@ fn batch_mark_read_impl(
         }
     }
 
+    crate::ffi::emit_unread_changed_for_ctx(ctx);
     Ok(json!({ "batched": true }))
 }
 
@@ -590,6 +592,7 @@ fn mutate_location(
     if let Some(pending) = pending {
         deliver_queued(ctx, std::slice::from_ref(&pending));
     }
+    crate::ffi::emit_unread_changed_for_ctx(ctx);
     Ok(())
 }
 

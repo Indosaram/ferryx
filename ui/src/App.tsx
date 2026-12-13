@@ -98,6 +98,7 @@ import { NativeTerminalVisibilityProvider } from "./lib/nativeTerminalVisibility
 import { PRIMARY_WINDOW_LABEL, currentWindowLabel, isPrimaryWindow, windowScopedStorageKey } from "./lib/windowIdentity";
 import {
   forwardNotificationTarget,
+  raiseThisWindow,
   routeNotificationTarget,
   subscribeForwardedNotificationTargets,
 } from "./lib/notificationForwarding";
@@ -325,6 +326,9 @@ import { layoutSyncHostTransport, useLayoutSync, usePairedLayoutAdapter } from "
 import { publishPersistedLayouts } from "./state/layoutSync";
 import { listPairedProjectWorktrees } from "./state/pairedProjectWorktrees";
 import { useMailUnreadCount } from "./mail/unreadStore";
+import { useMailShellMonitor } from "./mail/useMailShellMonitor";
+import { requestOpenMailEmail, type MailOpenTarget } from "./mail/shellTransport";
+import { MailOtpBanner } from "./components/MailOtpBanner";
 import { getCloseBatchTabIds, getTabById, getTabLayoutById, getTabSessionIds, hasNavigableSession, selectNotificationWorkspaceLabel, selectSessionActivity, selectWorktreeActivitySummaries, setLocalRecoveryPersistence, wakeLocalSessionRecovery, useWorkspaceStore, useWorkspaceActivity, LANE_LIFECYCLE_UNDO_MS, pendingLaneLifecycleState, type LaneLifecycleAction, type PendingLaneLifecycle, type WorkspaceActivitySource, type WorkspaceActivityViews, type WorkspaceState } from "./state/workspaceStore";
 import { useExternalSelector } from "./state/workspaceStateStore";
 import { activityStateOfGroup, groupOf, type AttentionBySessionId } from "./lib/attentionGroup";
@@ -3576,6 +3580,16 @@ function WorkspaceApp({
   const handleOpenMail = useCallback(() => {
     selectActivityMode("mail");
   }, [selectActivityMode]);
+  const handleOpenMailTarget = useCallback((target: MailOpenTarget) => {
+    selectActivityMode("mail");
+    requestOpenMailEmail(target);
+    raiseThisWindow();
+  }, [selectActivityMode]);
+  const mailShell = useMailShellMonitor({
+    enabled: isNativeRuntime,
+    isPrimary,
+    onOpenEmail: handleOpenMailTarget,
+  });
   const [revealGroupRequest, setRevealGroupRequest] = useState<{ groupId: string; id: number } | null>(null);
   const revealGroupRequestIdRef = useRef(0);
   const [deleteTarget, setDeleteTarget] = useState<Worktree | null>(null);
@@ -4041,7 +4055,12 @@ function WorkspaceApp({
 
   const handleNotificationTarget = useCallback(
     (target: NotificationTarget) => {
-      if (!target || !target.workspaceId || !target.sessionId) return;
+      if (!target) return;
+      if (target.mail?.emailId) {
+        handleOpenMailTarget(target.mail);
+        return;
+      }
+      if (!target.workspaceId || !target.sessionId) return;
       const project = projectsRef.current.find((candidate) => candidate.workspaceId === target.workspaceId);
       // An unregistered/removed project is stale: never navigate or fall back to another pane.
       if (!project) return;
@@ -4067,7 +4086,7 @@ function WorkspaceApp({
       handleSelectProject(project);
       setPendingNotificationTarget(target);
     },
-    [dispatchWorkspaceAction, handleSelectProject],
+    [dispatchWorkspaceAction, handleOpenMailTarget, handleSelectProject],
   );
 
   // A Supervisor panel row names a session by `<hostId>:<backendSessionId>`; focus the pane that
@@ -4241,13 +4260,14 @@ function WorkspaceApp({
   // This window's store holds the clicked session: same checks as handleNotificationTarget, so a
   // click is only ever navigated by the window that can actually focus it.
   const ownsNotificationTarget = useCallback((target: NotificationTarget) => {
+    if (target?.mail?.emailId) return isPrimary;
     if (!target?.workspaceId || !target.sessionId) return false;
     if (!projectsRef.current.some((candidate) => candidate.workspaceId === target.workspaceId)) return false;
     const live = target.workspaceId === activeProjectRef.current.workspaceId
       ? stateRef.current
       : getHmrWorkspaceState(target.workspaceId) ?? getWorkspaceSnapshot(target.workspaceId);
     return Boolean(live && hasNavigableSession(live, target.sessionId));
-  }, []);
+  }, [isPrimary]);
   // The activation queue is app-global and draining consumes it, so only the primary window
   // drains (exactly once). It navigates the clicks it owns and forwards the rest to the other
   // windows, where the owner navigates and raises itself; a secondary window never drains.
@@ -7687,6 +7707,11 @@ function WorkspaceApp({
         </Suspense>
       ) : null}
       <RemoteDesktopConsentDialog />
+      <MailOtpBanner
+        otp={mailShell.activeOtp}
+        onDismiss={mailShell.dismissOtp}
+        onOpenEmail={mailShell.openOtpEmail}
+      />
       {!activeRemoteHost && onboardingSteps && onboardingSteps.length > 0 ? (
         <Suspense fallback={null}>
           <WelcomeWizard

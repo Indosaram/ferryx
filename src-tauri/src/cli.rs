@@ -5971,6 +5971,13 @@ pub fn run_daemon_headless(
                         }
                     });
                 }
+                // Auto-open an already-configured mail store after readiness so background IMAP
+                // IDLE, scheduled sends/reminders/snoozes, and live unread/OTP events stay active
+                // from daemon boot without touching the OS keystore on non-mail machines.
+                tokio::spawn(async {
+                    let opened = crate::daemon::mail_service::open_if_configured().await;
+                    tracing::debug!(opened, "daemon boot mail auto-open completed");
+                });
             }
             Err(_) => {
                 // If ready_tx dropped, server_task must have returned an error

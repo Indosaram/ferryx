@@ -42,6 +42,69 @@ pub fn list_accounts(ctx: &AppCtx) -> Result<Vec<AccountSummary>> {
     ferryx_mail_core::services::account::list_accounts(&conn).map_err(Into::into)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountUnreadCount {
+    pub account_id: String,
+    pub unread: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnreadSummary {
+    pub total_unread: u64,
+    pub by_account: Vec<AccountUnreadCount>,
+}
+
+/// Fast inbox-only unread summary across all accounts for the desktop/remote shell badge.
+/// Excludes drafts and actively snoozed messages so the rail badge always reflects actionable mail.
+pub fn get_unread_summary(ctx: &AppCtx) -> Result<UnreadSummary> {
+    ctx.with_db(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT e.account_id, COUNT(*)
+             FROM emails e
+             INNER JOIN folders f ON e.folder_id = f.id
+             WHERE LOWER(f.folder_type) = 'inbox'
+               AND e.is_read = 0
+               AND e.is_draft = 0
+               AND (e.snoozed_until IS NULL OR julianday(e.snoozed_until) <= julianday('now'))
+             GROUP BY e.account_id
+             ORDER BY e.account_id",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                let account_id: String = row.get(0)?;
+                let unread: i64 = row.get(1)?;
+                Ok(AccountUnreadCount {
+                    account_id,
+                    unread: unread.max(0) as u64,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let total_unread = rows.iter().map(|entry| entry.unread).sum();
+        Ok(UnreadSummary {
+            total_unread,
+            by_account: rows,
+        })
+    })
+}
+
+/// Total unread inbox messages across every account (excluding drafts and active snoozes).
+pub fn total_inbox_unread(ctx: &AppCtx) -> Result<u64> {
+    ctx.with_db(|conn| {
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*)
+             FROM emails e
+             INNER JOIN folders f ON e.folder_id = f.id
+             WHERE LOWER(f.folder_type) = 'inbox'
+               AND e.is_read = 0
+               AND e.is_draft = 0
+               AND (e.snoozed_until IS NULL OR julianday(e.snoozed_until) <= julianday('now'))",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as u64)
+    })
+}
+
 /// One inbox message of any account, with what the Ferryx inbox and the unified mail list show.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct InboxMessage {

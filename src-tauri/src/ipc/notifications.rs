@@ -489,10 +489,12 @@ mod tests {
         activations.push(NotificationTarget {
             workspace_id: "ws-1".into(),
             session_id: "fe-1".into(),
+            mail: None,
         });
         activations.push(NotificationTarget {
             workspace_id: "ws-2".into(),
             session_id: "fe-2".into(),
+            mail: None,
         });
 
         let drained = cmd_notification_take_activations(app.state())
@@ -930,6 +932,7 @@ mod tests {
         NotificationTarget {
             workspace_id: format!("ws-ipc-withdraw-{suffix}"),
             session_id: format!("fe-ipc-withdraw-{suffix}"),
+            mail: None,
         }
     }
 

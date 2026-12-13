@@ -25,6 +25,20 @@ export interface MutationFailedEvent {
 
 export type AgentSendEventKind = "queued" | "sent" | "cancelled" | "failed";
 
+export interface BackfillProgressEvent {
+  account_id: string;
+  state: "started" | "progress" | "completed" | "error";
+  completed: number;
+  total: number;
+  error?: string;
+}
+
+export interface OutboxStatusEvent {
+  account_id: string;
+  count: number;
+  error?: string;
+}
+
 interface UseAutoSyncOptions {
   onNewEmails?: (accountId: string, messageIds: string[]) => void;
   onSyncStarted?: (accountId: string | null) => void;
@@ -38,6 +52,8 @@ interface UseAutoSyncOptions {
   onSendLaterUncertain?: (data: ScheduledItemEvent) => void;
   onAgentSendEvent?: (kind: AgentSendEventKind, data: ScheduledItemEvent) => void;
   onMutationFailed?: (data: MutationFailedEvent) => void;
+  onBackfillEvent?: (event: BackfillProgressEvent) => void;
+  onOutboxEvent?: (kind: "queued" | "flushed" | "failed", data: OutboxStatusEvent) => void;
 }
 
 type SyncErrorPayload = SyncErrorEvent | string;
@@ -110,6 +126,20 @@ export function useAutoSync(options: UseAutoSyncOptions) {
         if (!(await add<ScheduledItemEvent>(name, (p) => o().onAgentSendEvent?.(kind, p)))) return;
       }
       if (!(await add<MutationFailedEvent>("mutation-failed", (p) => o().onMutationFailed?.(p)))) return;
+      if (o().onBackfillEvent) {
+        for (const state of ["started", "progress", "completed", "error"] as const) {
+          if (
+            !(await add<BackfillProgressEvent>(`backfill-${state}`, (p) =>
+              o().onBackfillEvent?.({ ...p, state }),
+            ))
+          ) return;
+        }
+      }
+      if (o().onOutboxEvent) {
+        for (const kind of ["queued", "flushed", "failed"] as const) {
+          if (!(await add<OutboxStatusEvent>(`outbox-${kind}`, (p) => o().onOutboxEvent?.(kind, p)))) return;
+        }
+      }
     };
 
     void setup();

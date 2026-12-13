@@ -640,6 +640,7 @@ pub(crate) async fn send_now(
                     }
                     Err(retry_err) if is_network_error(&retry_err) => {
                         ctx.with_db(|conn| queue_to_outbox(conn, &request))?;
+                        crate::ffi::emit_outbox_event(&request.account_id, "queued", 1, None);
                         Ok(serde_json::json!({"status": "queued"}).to_string())
                     }
                     Err(retry_err) => Err(retry_err),
@@ -653,6 +654,7 @@ pub(crate) async fn send_now(
         }
         Err(err) if is_network_error(&err) => {
             ctx.with_db(|conn| queue_to_outbox(conn, &request))?;
+            crate::ffi::emit_outbox_event(&request.account_id, "queued", 1, None);
             Ok(serde_json::json!({"status": "queued"}).to_string())
         }
         Err(err) => Err(err),
@@ -903,6 +905,7 @@ pub extern "C" fn MahoMailQueueEmail(
                     request.references.as_deref(),
                     attachments_json.as_deref(),
                 )?;
+                crate::ffi::emit_outbox_event(&request.account_id, "queued", 1, None);
                 Ok(item)
             })
         })
@@ -980,6 +983,7 @@ pub extern "C" fn MahoMailRetryOutboxItem(
                     "UPDATE outbox SET status = 'queued', updated_at = datetime('now') WHERE id = ?1 AND status = 'failed'",
                     rusqlite::params![item_id],
                 )?;
+                crate::ffi::emit_outbox_event("", "queued", 1, None);
                 Ok("{}".to_string())
             })
         })
@@ -1006,10 +1010,225 @@ pub extern "C" fn MahoMailDeleteOutboxItem(
                     "DELETE FROM outbox WHERE id = ?1",
                     rusqlite::params![item_id],
                 )?;
+                crate::ffi::emit_outbox_event("", "flushed", 0, None);
                 Ok("{}".to_string())
             })
         })
     })
+}
+
+pub(crate) async fn flush_outbox_for_account(
+    ctx: &crate::state::AppCtx,
+    account_filter: Option<&str>,
+) -> Result<u32> {
+    // The connection guard is `!Send`: each database step takes it
+    // for that step only, so it is never held across an SMTP send.
+    ctx.with_db(recover_interrupted_outbox)?;
+    let filter_owned = account_filter.map(str::to_string);
+    let pending = ctx.with_db(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT id, account_id, to_addresses, cc_addresses, bcc_addresses, subject, body_html, body_text, in_reply_to, email_references, attachments_json
+             FROM outbox
+             WHERE (status = 'queued' OR (status = 'failed' AND retry_count < max_retries))
+               AND (?1 IS NULL OR account_id = ?1)",
+        )?;
+        #[allow(clippy::type_complexity)]
+        let rows: Vec<(
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )> = stmt
+            .query_map(rusqlite::params![filter_owned], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                    row.get(10)?,
+                ))
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+        Ok(rows)
+    })?;
+
+    if pending.is_empty() {
+        return Ok(0);
+    }
+
+    let mut by_account: std::collections::HashMap<String, Vec<_>> =
+        std::collections::HashMap::new();
+    for item in pending {
+        by_account.entry(item.1.clone()).or_default().push(item);
+    }
+
+    let mut total_sent_count = 0u32;
+
+    for (account_id, items) in by_account {
+        if !try_start_flush(&account_id) {
+            continue;
+        }
+
+        let _guard = AccountFlushGuard(account_id.clone());
+        let mut account_sent = 0u32;
+        let mut last_error: Option<String> = None;
+
+        for (
+            id,
+            _,
+            to_json,
+            cc_json,
+            bcc_json,
+            subject,
+            body_html,
+            body_text,
+            in_reply_to,
+            email_references,
+            attachments_json,
+        ) in items
+        {
+            let to: Vec<String> = serde_json::from_str(&to_json).unwrap_or_default();
+            let cc: Vec<String> = cc_json
+                .as_ref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+            let bcc: Vec<String> = bcc_json
+                .as_ref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+            let attachments: Vec<ferryx_mail_core::smtp_client::ComposeAttachment> =
+                attachments_json
+                    .as_ref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_default();
+
+            let (creds, use_xoauth2, from) = {
+                let claimed = ctx.with_db(|conn| {
+                    conn.execute(
+                        "UPDATE outbox SET status = 'sending', updated_at = datetime('now') WHERE id = ?1 AND (status = 'queued' OR (status = 'failed' AND retry_count < max_retries))",
+                        rusqlite::params![id],
+                    )
+                    .map_err(MailFfiError::from)
+                })?;
+                if claimed == 0 {
+                    continue;
+                }
+
+                match smtp_credentials_async(ctx, &account_id).await {
+                    Ok(c) => {
+                        let xoauth2 = matches!(&c.auth, ImapAuth::OAuth2 { .. });
+                        let from_addr = c.email.clone();
+                        (c, xoauth2, from_addr)
+                    }
+                    Err(e) => {
+                        let err_msg = e.to_string();
+                        last_error = Some(err_msg.clone());
+                        let _ = ctx.with_db(|conn| {
+                            Ok(conn.execute(
+                                "UPDATE outbox SET status = 'failed', last_error = ?1, retry_count = retry_count + 1, updated_at = datetime('now') WHERE id = ?2",
+                                rusqlite::params![err_msg, id],
+                            ))
+                        });
+                        continue;
+                    }
+                }
+            };
+
+            match send_smtp_message(
+                creds,
+                use_xoauth2,
+                from,
+                to,
+                cc,
+                bcc,
+                subject.clone(),
+                body_text.clone(),
+                body_html.clone(),
+                in_reply_to.clone(),
+                email_references.clone(),
+                None,
+                attachments,
+                None,
+            )
+            .await
+            {
+                Ok(()) => {
+                    let _ = ctx.with_db(|conn| {
+                        Ok(conn.execute(
+                            "UPDATE outbox SET status = 'sent', updated_at = datetime('now') WHERE id = ?1",
+                            rusqlite::params![id],
+                        ))
+                    });
+                    account_sent += 1;
+                    total_sent_count += 1;
+                    log::info!("Outbox: sent email {}", id);
+                }
+                Err(MailFfiError::Core(ferryx_mail_core::error::AppError::DeliveryUncertain(error))) => {
+                    last_error = Some(error.clone());
+                    ctx.with_db(|conn| {
+                        conn.execute(
+                            "UPDATE outbox SET status='uncertain', last_error=?1, updated_at=datetime('now') WHERE id=?2",
+                            rusqlite::params![error, id],
+                        )
+                        .map_err(MailFfiError::from)
+                    })?;
+                }
+                Err(e) => {
+                    last_error = Some(e.to_string());
+                    if is_auth_error(&e) {
+                        let _ = ctx.with_db(|conn| {
+                            Ok(conn.execute(
+                                "UPDATE outbox SET status = 'failed', last_error = ?1, retry_count = max_retries, updated_at = datetime('now') WHERE id = ?2",
+                                rusqlite::params![e.to_string(), id],
+                            ))
+                        });
+                        log::warn!(
+                            "Outbox: auth error for email {}, exhausting retries: {}",
+                            id,
+                            e
+                        );
+                    } else {
+                        let _ = ctx.with_db(|conn| {
+                            Ok(conn.execute(
+                                "UPDATE outbox SET status = 'failed', last_error = ?1, retry_count = retry_count + 1, updated_at = datetime('now') WHERE id = ?2",
+                                rusqlite::params![e.to_string(), id],
+                            ))
+                        });
+                        log::error!("Outbox: failed to send email {}: {}", id, e);
+                    }
+                }
+            }
+        }
+
+        if account_sent > 0 {
+            crate::ffi::emit_outbox_event(&account_id, "flushed", account_sent, None);
+        } else if let Some(err) = last_error {
+            crate::ffi::emit_outbox_event(&account_id, "failed", 0, Some(&err));
+        }
+    }
+
+    let _ = ctx.with_db(|conn| {
+        Ok(conn.execute(
+            "DELETE FROM outbox WHERE status = 'sent' AND updated_at < datetime('now', '-7 days')",
+            [],
+        ))
+    });
+
+    Ok(total_sent_count)
 }
 
 #[no_mangle]
@@ -1020,199 +1239,7 @@ pub extern "C" fn MahoMailFlushOutbox(
     accept_read_call(move || {
         accept_read(callback, user_data, move |ctx| {
             Box::pin(async move {
-                // The connection guard is `!Send`: each database step takes it
-                // for that step only, so it is never held across an SMTP send.
-                ctx.with_db(recover_interrupted_outbox)?;
-                let pending = ctx.with_db(|conn| {
-                    let mut stmt = conn.prepare(
-                        "SELECT id, account_id, to_addresses, cc_addresses, bcc_addresses, subject, body_html, body_text, in_reply_to, email_references, attachments_json
-                         FROM outbox
-                         WHERE status = 'queued' OR (status = 'failed' AND retry_count < max_retries)",
-                    )?;
-                    #[allow(clippy::type_complexity)]
-                    let rows: Vec<(
-                        String,
-                        String,
-                        String,
-                        Option<String>,
-                        Option<String>,
-                        String,
-                        Option<String>,
-                        Option<String>,
-                        Option<String>,
-                        Option<String>,
-                        Option<String>,
-                    )> = stmt
-                        .query_map([], |row| {
-                            Ok((
-                                row.get(0)?,
-                                row.get(1)?,
-                                row.get(2)?,
-                                row.get(3)?,
-                                row.get(4)?,
-                                row.get(5)?,
-                                row.get(6)?,
-                                row.get(7)?,
-                                row.get(8)?,
-                                row.get(9)?,
-                                row.get(10)?,
-                            ))
-                        })?
-                        .filter_map(|r| r.ok())
-                        .collect();
-                    Ok(rows)
-                })?;
-
-                if pending.is_empty() {
-                    return serde_json::to_string(&0u32).map_err(MailFfiError::from);
-                }
-
-                let mut by_account: std::collections::HashMap<String, Vec<_>> =
-                    std::collections::HashMap::new();
-                for item in pending {
-                    by_account.entry(item.1.clone()).or_default().push(item);
-                }
-
-                let mut total_sent_count = 0;
-
-                for (account_id, items) in by_account {
-                    if !try_start_flush(&account_id) {
-                        continue;
-                    }
-
-                    let _guard = AccountFlushGuard(account_id.clone());
-
-                    for (
-                        id,
-                        _,
-                        to_json,
-                        cc_json,
-                        bcc_json,
-                        subject,
-                        body_html,
-                        body_text,
-                        in_reply_to,
-                        email_references,
-                        attachments_json,
-                    ) in items
-                    {
-                        let to: Vec<String> = serde_json::from_str(&to_json).unwrap_or_default();
-                        let cc: Vec<String> = cc_json
-                            .as_ref()
-                            .and_then(|s| serde_json::from_str(s).ok())
-                            .unwrap_or_default();
-                        let bcc: Vec<String> = bcc_json
-                            .as_ref()
-                            .and_then(|s| serde_json::from_str(s).ok())
-                            .unwrap_or_default();
-                        let attachments: Vec<ferryx_mail_core::smtp_client::ComposeAttachment> =
-                            attachments_json
-                                .as_ref()
-                                .and_then(|s| serde_json::from_str(s).ok())
-                                .unwrap_or_default();
-
-                        let (creds, use_xoauth2, from) = {
-                            let claimed = ctx.with_db(|conn| {
-                                conn.execute(
-                                    "UPDATE outbox SET status = 'sending', updated_at = datetime('now') WHERE id = ?1 AND (status = 'queued' OR (status = 'failed' AND retry_count < max_retries))",
-                                    rusqlite::params![id],
-                                )
-                                .map_err(MailFfiError::from)
-                            })?;
-                            if claimed == 0 {
-                                continue;
-                            }
-
-                            match smtp_credentials_async(&ctx, &account_id).await {
-                                Ok(c) => {
-                                    let xoauth2 = matches!(&c.auth, ImapAuth::OAuth2 { .. });
-                                    let from_addr = c.email.clone();
-                                    (c, xoauth2, from_addr)
-                                }
-                                Err(e) => {
-                                    let err_msg = e.to_string();
-                                    let _ = ctx.with_db(|conn| {
-                                        Ok(conn.execute(
-                                            "UPDATE outbox SET status = 'failed', last_error = ?1, retry_count = retry_count + 1, updated_at = datetime('now') WHERE id = ?2",
-                                            rusqlite::params![err_msg, id],
-                                        ))
-                                    });
-                                    continue;
-                                }
-                            }
-                        };
-
-                        match send_smtp_message(
-                            creds,
-                            use_xoauth2,
-                            from,
-                            to,
-                            cc,
-                            bcc,
-                            subject.clone(),
-                            body_text.clone(),
-                            body_html.clone(),
-                            in_reply_to.clone(),
-                            email_references.clone(),
-                            None,
-                            attachments,
-                            None,
-                        )
-                        .await
-                        {
-                            Ok(()) => {
-                                let _ = ctx.with_db(|conn| {
-                                    Ok(conn.execute(
-                                        "UPDATE outbox SET status = 'sent', updated_at = datetime('now') WHERE id = ?1",
-                                        rusqlite::params![id],
-                                    ))
-                                });
-                                total_sent_count += 1;
-                                log::info!("Outbox: sent email {}", id);
-                            }
-                            Err(MailFfiError::Core(ferryx_mail_core::error::AppError::DeliveryUncertain(error))) => {
-                                ctx.with_db(|conn| {
-                                    conn.execute(
-                                        "UPDATE outbox SET status='uncertain', last_error=?1, updated_at=datetime('now') WHERE id=?2",
-                                        rusqlite::params![error, id],
-                                    )
-                                    .map_err(MailFfiError::from)
-                                })?;
-                            }
-                            Err(e) => {
-                                if is_auth_error(&e) {
-                                    let _ = ctx.with_db(|conn| {
-                                        Ok(conn.execute(
-                                            "UPDATE outbox SET status = 'failed', last_error = ?1, retry_count = max_retries, updated_at = datetime('now') WHERE id = ?2",
-                                            rusqlite::params![e.to_string(), id],
-                                        ))
-                                    });
-                                    log::warn!(
-                                        "Outbox: auth error for email {}, exhausting retries: {}",
-                                        id,
-                                        e
-                                    );
-                                } else {
-                                    let _ = ctx.with_db(|conn| {
-                                        Ok(conn.execute(
-                                            "UPDATE outbox SET status = 'failed', last_error = ?1, retry_count = retry_count + 1, updated_at = datetime('now') WHERE id = ?2",
-                                            rusqlite::params![e.to_string(), id],
-                                        ))
-                                    });
-                                    log::error!("Outbox: failed to send email {}: {}", id, e);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                let _ = ctx.with_db(|conn| {
-                    Ok(conn.execute(
-                        "DELETE FROM outbox WHERE status = 'sent' AND updated_at < datetime('now', '-7 days')",
-                        [],
-                    ))
-                });
-
+                let total_sent_count = flush_outbox_for_account(&ctx, None).await?;
                 serde_json::to_string(&total_sent_count).map_err(MailFfiError::from)
             })
         })

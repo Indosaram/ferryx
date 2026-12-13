@@ -376,6 +376,7 @@ pub const METHODS: &[&str] = &[
     "GetPendingMutationCount",
     "GetReplyContext",
     "GetReplyDraft",
+    "GetUnreadSummary",
     "GoogleCalendarFreeBusy",
     "GoogleCalendarMoveEvent",
     "ImportCalendarEvent",
@@ -1115,6 +1116,15 @@ pub async fn dispatch(method: &str, args: Value) -> Result<Value, DispatchError>
             call(method, |cb, ud| {
                 MahoMailGetReplyDraft(account_id.as_ptr(), request_json.as_ptr(), cb, ud)
             })
+        }
+        "GetUnreadSummary" => {
+            let ctx = crate::state::ctx().map_err(|e| DispatchError::Failed(e.to_string()))?;
+            let summary = tokio::task::spawn_blocking(move || crate::read::get_unread_summary(&ctx))
+                .await
+                .map_err(|e| DispatchError::Failed(format!("GetUnreadSummary join error: {e}")))?
+                .map_err(|e| DispatchError::Failed(e.to_string()))?;
+            return serde_json::to_value(summary)
+                .map_err(|e| DispatchError::Failed(e.to_string()));
         }
         "GoogleCalendarFreeBusy" => {
             let request_json = cstr(args.str(0, "request_json")?)?;

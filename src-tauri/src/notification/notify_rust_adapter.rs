@@ -260,7 +260,7 @@ pub fn submit_with_click_routing(
     // place, or it would race `show()` and the banner would outlive it.
     #[cfg(target_os = "linux")]
     let registration = target.as_ref().map(|target| {
-        let key = (target.workspace_id.clone(), target.session_id.clone());
+        let key = target.fence_key();
         let (token, cancel_rx) = linux_registry().register(key.clone());
         (key, token, cancel_rx)
     });
@@ -360,7 +360,7 @@ pub fn submit_with_click_routing(
 pub fn withdraw_routed_notification(target: &NotificationTarget) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
-        linux_registry().withdraw(&(target.workspace_id.clone(), target.session_id.clone()));
+        linux_registry().withdraw(&target.fence_key());
         Ok(())
     }
     #[cfg(target_os = "windows")]
@@ -398,10 +398,7 @@ fn route_action(
     target: &NotificationTarget,
     activations: &NotificationActivations,
 ) -> bool {
-    let json = serde_json::json!({
-        "workspaceId": target.workspace_id, "sessionId": target.session_id,
-    })
-    .to_string();
+    let json = serde_json::to_string(target).unwrap_or_default();
     route_activation(activations, action, Some(&json))
 }
 
@@ -414,6 +411,7 @@ mod tests {
         NotificationTarget {
             workspace_id: "ws".into(),
             session_id: "fe".into(),
+            mail: None,
         }
     }
 

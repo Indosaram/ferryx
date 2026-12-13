@@ -13,6 +13,12 @@ import {
   parseMailAccounts,
 } from '../common/mail/mail_onboarding_api';
 import { handler, callbackRouter } from './mojo_client';
+import {
+  isShellOwningMailAlerts,
+  MAIL_SELECT_EMAIL_EVENT,
+  takePendingOpenMailEmail,
+  type MailOpenTarget,
+} from '../shellTransport';
 import { isMailAuthError, isMailNoTrash, isMailRsvpReplyQueued } from './mail_errors';
 import { deleteOrConfirmPermanent, discardDraft } from './delete_flow';
 import { queueUndoableSend, undoQueuedSend, type UndoOutcome } from './undo_send';
@@ -162,14 +168,14 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
   const ownsAlerts = useOwnsMailAlerts(ownsSurface);
   const { playSound: playNotificationSound } = useNotificationSound(settings.soundEnabled);
   const playSound = useCallback(() => {
-    if (ownsAlerts()) playNotificationSound();
+    if (!isShellOwningMailAlerts() && ownsAlerts()) playNotificationSound();
   }, [ownsAlerts, playNotificationSound]);
   const { notify: notifySurface } = useNotifications({
     enabled: settings.desktopNotifications,
   });
   const notify = useCallback(
     (title: string, body: string) => {
-      if (ownsAlerts()) void notifySurface(title, body);
+      if (!isShellOwningMailAlerts() && ownsAlerts()) void notifySurface(title, body);
     },
     [notifySurface, ownsAlerts],
   );
@@ -271,6 +277,32 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
     void mail.selectEmail(emailId);
   }, [mail.accountFolders.length, mail.changeAccount, mail.selectEmail]);
 
+  // Open an email requested by an OS notification click or OTP banner (both live and queued pre-mount).
+  useEffect(() => {
+    const openTarget = (target: MailOpenTarget) => {
+      if (!target.emailId) return;
+      setSyntheticView(null);
+      if (target.accountId) {
+        mail.changeAccount(target.accountId);
+      }
+      void mail.selectEmail(target.emailId);
+    };
+    if (mail.accountFolders.length > 0) {
+      const pending = takePendingOpenMailEmail();
+      if (pending) openTarget(pending);
+    }
+    const onSelectEvent = (ev: Event) => {
+      const detail = (ev as CustomEvent<MailOpenTarget>).detail;
+      if (detail?.emailId) {
+        // Consume queued copy if present so it won't re-fire on next folder reload.
+        takePendingOpenMailEmail();
+        openTarget(detail);
+      }
+    };
+    window.addEventListener(MAIL_SELECT_EMAIL_EVENT, onSelectEvent);
+    return () => window.removeEventListener(MAIL_SELECT_EMAIL_EVENT, onSelectEvent);
+  }, [mail.accountFolders.length, mail.changeAccount, mail.selectEmail]);
+
   const handleComposeToRecipient = useCallback((email: string) => {
     setComposeReplyTo(undefined);
     setComposeForward(undefined);
@@ -340,8 +372,9 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
   useEffect(() => () => arrivalBatcherRef.current?.dispose(), []);
   // Accounts with a sync in flight: the indicator stays on until every account finished.
   const syncingAccountsRef = useRef<Set<string>>(new Set());
-  // Bumped on scheduler events so the outgoing panel reloads its queues.
+  // Bumped on scheduler/outbox events so the outgoing panel reloads its queues.
   const [outgoingRefresh, setOutgoingRefresh] = useState(0);
+  const [backfillStatus, setBackfillStatus] = useState<{ completed: number; total: number } | null>(null);
   const scheduledToast = (kind: "success" | "error" | "warning" | "info", message: string) => {
     // Every mounted surface hears the same daemon event; one of them reports it.
     if (ownsSurface()) toast(kind, message);
@@ -409,6 +442,19 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
       scheduledToast("error", t("app.mutationFailed", { count: data.email_ids.length, error: data.error }));
       void mail.loadAllFolders();
       void mail.syncCurrentFolder();
+    },
+    onBackfillEvent: (ev) => {
+      if (ev.state === "completed" || ev.state === "error") {
+        setBackfillStatus(null);
+      } else if (ev.total > 0) {
+        setBackfillStatus({ completed: ev.completed, total: ev.total });
+      }
+    },
+    onOutboxEvent: (kind, data) => {
+      setOutgoingRefresh((n) => n + 1);
+      if (kind === "failed" && data.error) {
+        scheduledToast("error", data.error);
+      }
     },
   });
 
@@ -1696,6 +1742,18 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
           refreshKey={outgoingRefresh}
           accountLabel={(accountId) => mail.accounts.find((account) => account.id === accountId)?.email}
         />
+        {backfillStatus && backfillStatus.total > 0 && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="flex items-center justify-between gap-2 border-b border-border bg-secondary/40 px-3 py-1 text-[11px] text-muted-foreground"
+          >
+            <span>Indexing message bodies for offline search…</span>
+            <span className="tabular-nums">
+              {backfillStatus.completed}/{backfillStatus.total}
+            </span>
+          </div>
+        )}
 
         <div className="mail-workspace flex min-h-0 flex-1">
           {syntheticView === "calendar" ? null : (
