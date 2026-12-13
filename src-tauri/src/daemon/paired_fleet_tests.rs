@@ -147,7 +147,7 @@ async fn a_watcher_change_reaches_the_desktop_without_a_hub_generation() {
     // Nothing about this host went to the owner channel, which echoes to peers: the marker
     // published now is the first frame naming it there.
     let marker = host.reference("marker");
-    crate::hub_runtime::publish_panel_session_removed(&marker);
+    crate::hub_runtime::publish_panel_decision(&marker, None);
     let first = tokio::time::timeout(WAIT, async {
         loop {
             match owner_channel.recv().await {

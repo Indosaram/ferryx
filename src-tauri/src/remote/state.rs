@@ -884,6 +884,10 @@ pub struct RemoteGatewayState {
     /// The daemon's paired-host service, set once by the daemon. The HTTP gateway forwards a
     /// paired computer's stop or decision answer through it in-process, as the calling device.
     paired_hosts: RwLock<Option<crate::paired_host::service::PairedHostService>>,
+    /// The daemon's watcher over its paired hosts' agent sessions, set once at boot. The panel and
+    /// fleet routes read paired sessions from it whether or not a hub runs. Held weakly: the
+    /// daemon owns it, and a gateway that outlives the daemon must not keep its feed open.
+    paired_fleet: RwLock<Option<std::sync::Weak<crate::paired_host::fleet_watcher::PairedFleetWatcher>>>,
     /// The daemon generation's vault broker slot, set once by the daemon.
     ///
     /// Every `vaultSyncV1` route needs it: enrollment and sync are owner operations, and the
@@ -1288,6 +1292,7 @@ impl RemoteGatewayState {
             admission_controller: Arc::new(AdmissionController::new()),
             browser_service_epoch: AtomicU64::new(1),
             paired_hosts: RwLock::new(None),
+            paired_fleet: RwLock::new(None),
             snapshot_cache: RwLock::new(None),
             snapshot_lock: tokio::sync::Mutex::new(()),
             #[cfg(test)]
@@ -1305,6 +1310,17 @@ impl RemoteGatewayState {
 
     pub(crate) fn paired_hosts(&self) -> Option<crate::paired_host::service::PairedHostService> {
         self.paired_hosts.read().clone()
+    }
+
+    pub(crate) fn set_paired_fleet(
+        &self,
+        watcher: &Arc<crate::paired_host::fleet_watcher::PairedFleetWatcher>,
+    ) {
+        *self.paired_fleet.write() = Some(Arc::downgrade(watcher));
+    }
+
+    pub(crate) fn paired_fleet(&self) -> Option<Arc<crate::paired_host::fleet_watcher::PairedFleetWatcher>> {
+        self.paired_fleet.read().as_ref().and_then(std::sync::Weak::upgrade)
     }
 
     #[cfg(test)]

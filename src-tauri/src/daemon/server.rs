@@ -304,7 +304,7 @@ fn emit_panel_resync(desktop: &broadcast::Sender<DaemonRemoteEvent>, reason: &st
 }
 
 /// The desktop event name the UI's `onSupervisorPanelEvent` listens for.
-const SUPERVISOR_PANEL_EVENT: &str = "supervisor_panel_event";
+pub(crate) const SUPERVISOR_PANEL_EVENT: &str = "supervisor_panel_event";
 
 /// The desktop event for one `agentPromptChanged` frame. A frame that is not a JSON object is
 /// logged and skipped: relaying it as a null payload would tell no row anything.
@@ -8660,6 +8660,9 @@ impl DaemonServer {
         });
         if let Err(watcher) = self.paired_fleet.set(watcher) {
             watcher.stop();
+        }
+        if let Some(watcher) = self.paired_fleet.get() {
+            self.remote_state.set_paired_fleet(watcher);
         }
         self.spawn_paired_fleet_forwarder();
         // Reconcile an external remote desktop worker. The in-process host starts on the first
