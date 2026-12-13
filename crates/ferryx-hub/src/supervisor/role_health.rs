@@ -10,7 +10,11 @@
 //! This is status, not a breaker: nothing here skips or delays a call (the model availability
 //! breaker is `model_health`'s). Following acard todo 10, entering and leaving `failing` is
 //! logged (`warn` once on entry, `info` once on recovery) and listed in hub status
-//! (`supervisorRoles`, readiness-style code [`ROLE_FAILING`]); no owner notice is queued.
+//! (`supervisorRoles`, readiness-style code [`ROLE_FAILING`]). The owner is told too, once on
+//! entry and once on recovery ([`alert_owner`], run by the owner alert delivery tick, which
+//! knows the owner session): the last alert per role is kept in `hub_meta`
+//! ([`ALERT_KEY_PREFIX`]), so a restart while a role fails, or after it recovered, does not
+//! ring again.
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
@@ -25,6 +29,12 @@ pub const FAILING_AFTER: i64 = 3;
 pub const IGNORED_OUTCOMES: [&str; 1] = ["MHC_CANCELLED"];
 /// Status code of a failing role, in the style of the readiness codes.
 pub const ROLE_FAILING: &str = "SUPERVISOR_ROLE_FAILING";
+/// `hub_meta` key prefix of the last owner alert about a role: the value is
+/// `failing:<failingSince>` once the owner was told the role fails, `ok` once he was told it
+/// recovered.
+pub const ALERT_KEY_PREFIX: &str = "supervisor_role_alert:";
+/// Value prefix of an [`ALERT_KEY_PREFIX`] entry of a failure alert.
+const ALERTED_FAILING: &str = "failing:";
 
 /// One role's model health.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -139,7 +149,7 @@ pub fn note(health: &RoleHealth) -> Option<Transition> {
 }
 
 /// Re-reads `role` after one of its calls was recorded and logs a transition once: `warn` on
-/// entering failure, `info` on recovery. Never queues an owner notice (acard todo 10).
+/// entering failure, `info` on recovery. The owner hears about it from [`alert_owner`].
 pub async fn observe(pool: &SqlitePool, name: &str) {
     if !ROLES.contains(&name) {
         return;
@@ -166,6 +176,67 @@ pub async fn observe(pool: &SqlitePool, name: &str) {
         ),
         None => {}
     }
+}
+
+/// Tells the owner, through the owner alert path ([`crate::owner_alert::notify_owner`]), once
+/// when a role enters `failing` and once when it answers again. What he was last told is kept
+/// per role in `hub_meta` ([`ALERT_KEY_PREFIX`]); a failure episode is named by its
+/// `failingSince`, so a later episode is told again and the same one never is, whatever the
+/// restarts in between. The line is queued before the mark is written, so a crash between them
+/// at worst repeats a line the report gate then drops as an identical one. Returns how many
+/// lines were queued.
+pub async fn alert_owner(pool: &SqlitePool, owner_session: &str) -> crate::error::Result<usize> {
+    let mut told = 0;
+    for health in roles(pool).await? {
+        let key = format!("{ALERT_KEY_PREFIX}{}", health.role);
+        let last: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+            .bind(&key)
+            .fetch_optional(pool)
+            .await?;
+        let (mark, text) = if health.failing() {
+            let since = health.failing_since.as_deref().unwrap_or("?");
+            let mark = format!("{ALERTED_FAILING}{since}");
+            if last.as_deref() == Some(mark.as_str()) {
+                continue;
+            }
+            let (role, failures) = (&health.role, health.consecutive_failures);
+            let error = health.last_error.as_deref().unwrap_or("?");
+            let text = crate::locale::text(
+                &format!("수퍼바이저 모델 역할 `{role}`의 호출이 `{since}` 이후 {failures}번 연속 실패했습니다 (마지막 오류 `{error}`). 이 역할이 필요한 작업은 멈춘 채 자동으로 다시 시도됩니다. 역할의 모델이나 계정을 확인해 주세요."),
+                &format!("Supervisor model role `{role}` has failed {failures} calls in a row since `{since}` (last error `{error}`). Work that needs it waits and is retried automatically; check the role's model or its account."),
+            );
+            (mark, text)
+        } else if health.state == "ok" {
+            let Some(since) = last.as_deref().and_then(|last| last.strip_prefix(ALERTED_FAILING))
+            else {
+                continue;
+            };
+            let role = &health.role;
+            let text = crate::locale::text(
+                &format!("수퍼바이저 모델 역할 `{role}`이 다시 응답합니다 (`{since}`부터 실패했었음)."),
+                &format!("Supervisor model role `{role}` answers again (it was failing since `{since}`)."),
+            );
+            ("ok".to_owned(), text)
+        } else {
+            continue;
+        };
+        crate::owner_alert::notify_owner(pool, owner_session, &text).await?;
+        sqlx::query(
+            "INSERT INTO hub_meta(key, value) VALUES(?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(&key)
+        .bind(&mark)
+        .execute(pool)
+        .await?;
+        if health.failing() {
+            tracing::warn!(role = %health.role, code = ROLE_FAILING, "the owner was told a supervisor role is failing");
+        } else {
+            tracing::info!(role = %health.role, "the owner was told a supervisor role recovered");
+        }
+        told += 1;
+    }
+    Ok(told)
 }
 
 #[cfg(test)]
@@ -249,5 +320,53 @@ mod tests {
         assert_eq!(note(&health("ok")), None);
         let fresh = RoleHealth { role: "transition-test-fresh".into(), ..health("failing") };
         assert_eq!(note(&fresh), Some(Transition::EnteredFailure), "a failing first sighting logs once");
+    }
+
+    async fn owner_lines(pool: &SqlitePool) -> Vec<String> {
+        sqlx::query_scalar("SELECT text FROM chat_outbox ORDER BY id")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    /// The owner hears a role fail once and recover once. Every pass after that, including the
+    /// first one after a restart (nothing is kept in memory), rings nothing.
+    #[tokio::test]
+    async fn the_owner_is_told_once_when_a_role_fails_and_once_when_it_recovers() {
+        const OWNER_DM: &str = "owner-dm";
+        let pool = crate::storage::memory().await.unwrap();
+        call(&pool, "decision", "ok", "2026-12-09T08:00:00+00:00").await;
+        call(&pool, "decision", "MHC_PROVIDER", "2026-12-09T09:00:00+00:00").await;
+        call(&pool, "decision", "MHC_TIMEOUT", "2026-12-09T09:10:00+00:00").await;
+        assert_eq!(alert_owner(&pool, OWNER_DM).await.unwrap(), 0, "not failing yet");
+        assert!(owner_lines(&pool).await.is_empty());
+
+        call(&pool, "decision", "MHC_QUOTA", "2026-12-09T09:20:00+00:00").await;
+        assert_eq!(alert_owner(&pool, OWNER_DM).await.unwrap(), 1);
+        let lines = owner_lines(&pool).await;
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("`decision`"), "{lines:?}");
+        assert!(lines[0].contains("`MHC_QUOTA`"), "{lines:?}");
+
+        // A restart, and another failure of the same episode: still the one line.
+        assert_eq!(alert_owner(&pool, OWNER_DM).await.unwrap(), 0);
+        call(&pool, "decision", "MHC_PROVIDER", "2026-12-09T09:30:00+00:00").await;
+        assert_eq!(alert_owner(&pool, OWNER_DM).await.unwrap(), 0);
+        assert_eq!(owner_lines(&pool).await.len(), 1);
+
+        call(&pool, "decision", "ok", "2026-12-09T10:00:00+00:00").await;
+        assert_eq!(alert_owner(&pool, OWNER_DM).await.unwrap(), 1);
+        let lines = owner_lines(&pool).await;
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].contains("`decision`"), "{lines:?}");
+        assert_ne!(lines[1], lines[0]);
+        assert_eq!(alert_owner(&pool, OWNER_DM).await.unwrap(), 0, "a restart after recovery");
+        assert_eq!(owner_lines(&pool).await.len(), 2);
+        let stored: String = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+            .bind(format!("{ALERT_KEY_PREFIX}decision"))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(stored, "ok");
     }
 }

@@ -111,8 +111,13 @@ for anything that parses them.
 A failing role adds a `SUPERVISOR_ROLE_FAILING: ...` line to `warnings` and turns
 `supervisorHealthy` false; `healthy` and `--check` are unchanged. Following acard todo 10 (the
 judge-breaker rule), entering and leaving failure is logged once each way (`warn`, then `info`)
-when the call is recorded, and no owner notice is queued. This is status only: the model
-availability breaker that skips an unavailable model is separate (`model_health`).
+when the call is recorded. The owner is told too, once on entry and once on recovery, through
+the owner alert path (`role_health::alert_owner`, run every minute by the owner alert delivery
+tick). What he was last told per role is kept in `hub_meta` under
+`supervisor_role_alert:<role>` (`failing:<failingSince>` or `ok`), so a restart never rings
+either alert again and a new failure episode (a new `failingSince`) is told afresh. This is
+status only: the model availability breaker that skips an unavailable model is separate
+(`model_health`).
 
 `ownerMemory` carries the owner-memory row counts per kind, the queued owner messages and the
 last digest (`supervisor/owner_memory.rs`).
@@ -131,6 +136,32 @@ day         model  fail%  judge  cap%  goal  open  shut  rej  rem  hold  exit wa
 ```
 
 `fail%` and `cap%` are integer percentages rounded half-up; a zero denominator prints `-`.
+
+### Completion judge failures
+
+When grading a settled run fails (the assessment or the blind convergence check:
+`JUDGE_UNAVAILABLE` or `SUPERVISOR_DEGRADED`), the goal stays `verifying` and is graded again
+after a backoff of 30 seconds, doubled per consecutive failure and capped at 30 minutes
+(`supervisor/completion.rs`). The streak is stored on the goal row (migration
+`0083_supervisor_verify_judge_backoff.sql`), so it survives a restart:
+
+| column | meaning |
+| --- | --- |
+| `verify_judge_failures` | consecutive failed gradings |
+| `verify_judge_retry_at_ms` | when the next grading may run (epoch ms) |
+| `verify_judge_first_failed_at_ms` | when the streak began |
+| `verify_judge_alerted_at_ms` | when the goal's conversation was told about the streak |
+
+The streak ends only after the whole grading answered, so an assessment that answers followed
+by a failing convergence check keeps counting. A grading the owner or the hub cancelled
+(`MHC_CANCELLED`) neither counts nor ends it. After 5 consecutive failures, or 15 minutes after
+the first, the conversation the goal came from gets one line (`goal_report::report_line`: the
+owner alert outbox for a chat origin, the app transcript otherwise), keyed
+`goal-judge-failing:<goal>:<first failed ms>`; the first grading that answers after it sends one
+recovery line (`goal-judge-recovered:<goal>:<first failed ms>`) and clears all four columns.
+The goal's run state never changes because of the alert. The columns are unrelated to the
+report-only wake judge's `wake_judge_*` (migration 0060), and writing them is no state event
+(the 0023 trigger fires on `run_state` and `revision` only).
 
 ## Baselines
 

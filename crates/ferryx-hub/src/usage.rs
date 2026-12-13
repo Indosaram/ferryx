@@ -348,7 +348,8 @@ pub async fn record_call(pool: &SqlitePool, call: &ModelCall) -> Result<()> {
     .bind(chrono::Utc::now().to_rfc3339())
     .execute(pool)
     .await?;
-    // A role entering or leaving model failure is logged once (status only, no owner notice).
+    // A role entering or leaving model failure is logged once; the owner alert delivery tick
+    // tells the owner (`role_health::alert_owner`).
     crate::supervisor::role_health::observe(pool, &call.role).await;
     Ok(())
 }

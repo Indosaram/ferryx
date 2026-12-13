@@ -2522,3 +2522,48 @@ async fn a_row_the_widened_checks_still_refuse_fails_0074_without_losing_it() {
         0
     );
 }
+
+/// Migration 0083 gives every existing goal an empty completion judge streak, and writing the
+/// streak columns logs no state event: the 0023 trigger fires only on run_state and revision,
+/// so a judge failure never wakes the goal it backs off.
+#[tokio::test]
+async fn the_completion_judge_streak_upgrades_empty_and_its_writes_wake_nothing() {
+    let pool = bare_memory_pool().await;
+    Migrator::new(SchemaUpTo(82))
+        .await
+        .unwrap()
+        .run(&pool)
+        .await
+        .unwrap();
+    let fixture = fixture_on(pool).await;
+    let receipt = admit(&fixture, "m-1").await;
+    let pool = &fixture.pool;
+
+    crate::storage::migrate(pool).await.unwrap();
+
+    let streak_sql = "SELECT verify_judge_failures, verify_judge_retry_at_ms,
+                             verify_judge_first_failed_at_ms, verify_judge_alerted_at_ms
+                        FROM supervisor_goals WHERE goal_id = ?";
+    let streak: (i64, Option<i64>, Option<i64>, Option<i64>) = sqlx::query_as(streak_sql)
+        .bind(&receipt.goal_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(streak, (0, None, None, None));
+    let events = count(pool, "SELECT COUNT(*) FROM supervisor_state_events").await;
+    sqlx::query(
+        "UPDATE supervisor_goals
+            SET verify_judge_failures = 3, verify_judge_retry_at_ms = 1,
+                verify_judge_first_failed_at_ms = 1, verify_judge_alerted_at_ms = 1
+          WHERE goal_id = ?",
+    )
+    .bind(&receipt.goal_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        count(pool, "SELECT COUNT(*) FROM supervisor_state_events").await,
+        events,
+        "a streak write is not a state event"
+    );
+}

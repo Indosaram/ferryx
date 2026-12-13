@@ -37,6 +37,16 @@
 //!   [`SUPERVISOR_DEGRADED`] detail and keeps its wake pending; the wake scheduler re-offers
 //!   it, but the judge is asked again only after [`JUDGE_RETRY`] (doubled per consecutive
 //!   failure, capped at [`JUDGE_RETRY_MAX`]). Never completed, never a model call per tick.
+//!   The streak lives on the goal row (`verify_judge_*`, migration 0083), so a restart keeps
+//!   the backoff. A grading fails when the assessment or the blind convergence check fails,
+//!   and the streak ends only once the whole grading answered: an assessment that answers
+//!   followed by a failing convergence check keeps counting. A cancelled grading (the owner
+//!   or the hub ended the turn, [`JUDGE_CANCELLED`]) neither counts nor ends the streak.
+//! - After [`JUDGE_ALERT_FAILURES`] consecutive failures, or [`JUDGE_ALERT_AFTER`] since the
+//!   first, the conversation the goal came from hears one line
+//!   ([`super::goal_report::report_line`], keyed [`judge_failing_key`]); the first grading that
+//!   answers after it is told once more ([`judge_recovered_key`]). The goal stays `verifying`
+//!   throughout: the alert changes no run state.
 //! - A run whose instruction carried the final-report contract
 //!   ([`super::admission::REPORT_CONTRACT`]) is graded only once its worker filed the typed
 //!   final report (a `lane_report` of kind `finished`, [`crate::lanes::evidence::finished_report`])
@@ -56,9 +66,8 @@
 //! - Completion records its provenance (project, goal revision, host, run, request, session and
 //!   source revision, the latter only for a run on this machine) in the goal's state detail and
 //!   on every met requirement.
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -81,6 +90,7 @@ use crate::goals::types::{Decision, GoalError, GoalMode, RequirementStatus, Stop
 use crate::goals::{assess, evidence, turns};
 use crate::judge::Judge;
 use crate::lanes::signals::DoneSignal;
+use crate::meta::mhc_fault::SupervisorFault;
 use crate::storage::{now_rfc3339, WriteTx};
 
 /// State-detail prefix of a completed goal; the rest is its [`RunEvidence`] as JSON.
@@ -121,6 +131,38 @@ pub const OWNER_CONFIRMS: &str = "OWNER_CONFIRMS";
 /// [`JUDGE_RETRY_MAX`].
 pub const JUDGE_RETRY: Duration = Duration::from_secs(30);
 pub const JUDGE_RETRY_MAX: Duration = Duration::from_secs(30 * 60);
+/// Consecutive judge failures of one goal after which its conversation is told, once.
+pub const JUDGE_ALERT_FAILURES: i64 = 5;
+/// Time since a goal's first judge failure after which its conversation is told, once, however
+/// few failures there were.
+pub const JUDGE_ALERT_AFTER: Duration = Duration::from_secs(15 * 60);
+/// Skip code of a grading the owner or the hub cancelled: not a judge failure, so nothing is
+/// counted or written and the wake stays pending.
+pub const JUDGE_CANCELLED: &str = "JUDGE_CANCELLED";
+
+/// The key of the line telling a goal's conversation that its grading keeps failing: one per
+/// failure streak, named by when the streak began.
+pub fn judge_failing_key(goal_id: &str, first_failed_at_ms: i64) -> String {
+    format!("goal-judge-failing:{goal_id}:{first_failed_at_ms}")
+}
+
+/// The key of the line telling a goal's conversation that grading works again after
+/// [`judge_failing_key`] of the same streak.
+pub fn judge_recovered_key(goal_id: &str, first_failed_at_ms: i64) -> String {
+    format!("goal-judge-recovered:{goal_id}:{first_failed_at_ms}")
+}
+
+fn millis(duration: Duration) -> i64 {
+    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+}
+
+/// When a failure streak's first failure happened, as the owner reads it.
+fn since_text(at_ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(at_ms).map_or_else(
+        || at_ms.to_string(),
+        |at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    )
+}
 
 /// What a completion is attached to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,14 +238,23 @@ struct SettledRun {
     instruction: String,
 }
 
+/// What a grading that answered decided: the assessment's stop or continue, or for its
+/// `complete` the blind convergence check's outcome.
+enum Judged {
+    Stop(StopReason),
+    Continue {
+        instruction: String,
+        gap_ids: Vec<String>,
+    },
+    Converge(ConvergenceOutcome),
+}
+
 pub struct CompletionDriver {
     pool: SqlitePool,
     judge: Arc<Judge>,
     control: Arc<dyn AgentControl>,
     /// The host id agent control reaches without a host argument.
     local_host_id: String,
-    /// Per goal: consecutive judge failures and when the next grading is due.
-    retries: Mutex<HashMap<String, (u32, Instant)>>,
 }
 
 impl CompletionDriver {
@@ -218,37 +269,20 @@ impl CompletionDriver {
             judge,
             control,
             local_host_id: local_host_id.into(),
-            retries: Mutex::new(HashMap::new()),
         }
     }
 
-    fn retry_due(&self, goal_id: &str) -> bool {
-        let retries = self
-            .retries
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        retries
-            .get(goal_id)
-            .is_none_or(|(_, due)| Instant::now() >= *due)
-    }
-
-    fn note_judge_failure(&self, goal_id: &str) {
-        let mut retries = self
-            .retries
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let failures = retries.get(goal_id).map_or(0, |(count, _)| *count) + 1;
-        let delay = JUDGE_RETRY
-            .saturating_mul(1u32 << (failures - 1).min(10))
-            .min(JUDGE_RETRY_MAX);
-        retries.insert(goal_id.to_owned(), (failures, Instant::now() + delay));
-    }
-
-    fn clear_retry(&self, goal_id: &str) {
-        self.retries
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .remove(goal_id);
+    /// Whether the goal may be graded: it has no failure streak, or the streak's persisted
+    /// retry time has passed.
+    async fn retry_due(&self, goal_id: &str) -> Result<bool, SupervisorError> {
+        let retry_at = sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT verify_judge_retry_at_ms FROM supervisor_goals WHERE goal_id = ?",
+        )
+        .bind(goal_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten();
+        Ok(retry_at.is_none_or(|due| super::transcript::now_ms() >= due))
     }
 
     /// Grades the goal's settled run once, if the goal is `verifying` (or `degraded` by an
@@ -271,7 +305,7 @@ impl CompletionDriver {
         if super::settlement::claim_open(&self.pool, &goal).await? {
             return Ok(skipped(SETTLE_PENDING));
         }
-        if !self.retry_due(goal_id) {
+        if !self.retry_due(goal_id).await? {
             return Ok(skipped(RETRY_NOT_DUE));
         }
         let Some(binding) = execution_binding_of(&self.pool, goal_id).await? else {
@@ -431,9 +465,26 @@ impl CompletionDriver {
             Ok(assessment) => assessment,
             Err(error) => return self.judge_failed(&goal, error).await,
         };
-        self.clear_retry(goal_id);
-        match assessment.decision {
-            Decision::Stop { reason } => {
+        // The blind check of a `complete` is part of the grading: contract and attested
+        // evidence only, in a fresh context. Only once it answered too does a failure streak end.
+        let judged = match assessment.decision {
+            Decision::Stop { reason } => Judged::Stop(reason),
+            Decision::Continue {
+                instruction,
+                gap_ids,
+                ..
+            } => Judged::Continue {
+                instruction,
+                gap_ids,
+            },
+            Decision::Complete => match converge::converge(&self.judge, &contract, &bundle).await {
+                Ok(outcome) => Judged::Converge(outcome),
+                Err(error) => return self.judge_failed(&goal, error).await,
+            },
+        };
+        self.judge_answered(&goal).await?;
+        match judged {
+            Judged::Stop(reason) => {
                 let gaps: Vec<&str> = assessment
                     .gaps
                     .iter()
@@ -452,10 +503,9 @@ impl CompletionDriver {
                 }
                 held
             }
-            Decision::Continue {
+            Judged::Continue {
                 instruction,
                 gap_ids,
-                ..
             } => {
                 let mut unmet: Vec<String> = assessment
                     .gaps
@@ -467,24 +517,20 @@ impl CompletionDriver {
                 unmet.dedup();
                 self.correct(&goal, &instruction, unmet).await
             }
-            // The blind check: contract and attested evidence only, in a fresh context.
-            Decision::Complete => match converge::converge(&self.judge, &contract, &bundle).await {
-                Err(error) => self.judge_failed(&goal, error).await,
-                Ok(ConvergenceOutcome::Diverged { unmet_ids, .. }) => {
-                    self.correct(&goal, &verification_instruction(&unmet_ids), unmet_ids)
+            Judged::Converge(ConvergenceOutcome::Diverged { unmet_ids, .. }) => {
+                self.correct(&goal, &verification_instruction(&unmet_ids), unmet_ids)
+                    .await
+            }
+            Judged::Converge(ConvergenceOutcome::Converged { verdicts }) => {
+                let unchecked = unproven_by_ferryx(&contract, &verdicts, &bundle);
+                if unchecked.is_empty() {
+                    self.claim(&goal, &binding, &run, &contract, &verdicts, &confirms, report)
+                        .await
+                } else {
+                    self.correct(&goal, &verification_instruction(&unchecked), unchecked)
                         .await
                 }
-                Ok(ConvergenceOutcome::Converged { verdicts }) => {
-                    let unchecked = unproven_by_ferryx(&contract, &verdicts, &bundle);
-                    if unchecked.is_empty() {
-                        self.claim(&goal, &binding, &run, &contract, &verdicts, &confirms, report)
-                            .await
-                    } else {
-                        self.correct(&goal, &verification_instruction(&unchecked), unchecked)
-                            .await
-                    }
-                }
-            },
+            }
         }
     }
 
@@ -631,12 +677,20 @@ impl CompletionDriver {
         }
     }
 
+    /// Records one failed grading on the goal row: the visible reason, the failure count, the
+    /// streak's start and the next retry time (doubling from [`JUDGE_RETRY`] up to
+    /// [`JUDGE_RETRY_MAX`]), fenced on the decision's revision and `verifying`. A cancelled
+    /// grading is not a failure and writes nothing. Past an alert threshold the goal's
+    /// conversation is told once ([`Self::alert_judge_failing`]).
     async fn judge_failed(
         &self,
         goal: &SupervisorGoal,
         error: GoalError,
     ) -> Result<Verification, SupervisorError> {
         let (code, detail) = match error {
+            GoalError::SupervisorFault(SupervisorFault::Cancelled) => {
+                return Ok(skipped(JUDGE_CANCELLED));
+            }
             GoalError::JudgeUnavailable => (
                 JUDGE_UNAVAILABLE,
                 format!(
@@ -649,22 +703,123 @@ impl CompletionDriver {
             ),
             other => return Err(SupervisorError::Goal(other)),
         };
-        self.note_judge_failure(&goal.goal_id);
         // The visible reason is a supervisor write too: only the lease holder records it.
         super::require_holder(&goal.goal_id)?;
         // The goal stays verifying with a visible reason; its wake stays pending and the judge
-        // is asked again only once the backoff is due.
-        sqlx::query(
-            "UPDATE supervisor_goals SET state_detail = ?, updated_at = ?
-              WHERE goal_id = ? AND revision = ? AND run_state = 'verifying'",
+        // is asked again only once the backoff is due. SQLite evaluates every assignment
+        // against the old row: the first failure waits JUDGE_RETRY, and the delay then doubles.
+        let now = super::transcript::now_ms();
+        let streak: Option<(i64, i64, Option<i64>)> = sqlx::query_as(
+            "UPDATE supervisor_goals
+                SET verify_judge_retry_at_ms =
+                        ? + min(? * (1 << min(verify_judge_failures, 10)), ?),
+                    verify_judge_failures = verify_judge_failures + 1,
+                    verify_judge_first_failed_at_ms = coalesce(verify_judge_first_failed_at_ms, ?),
+                    state_detail = ?, updated_at = ?
+              WHERE goal_id = ? AND revision = ? AND run_state = 'verifying'
+              RETURNING verify_judge_failures, verify_judge_first_failed_at_ms,
+                        verify_judge_alerted_at_ms",
         )
+        .bind(now)
+        .bind(millis(JUDGE_RETRY))
+        .bind(millis(JUDGE_RETRY_MAX))
+        .bind(now)
         .bind(&detail)
         .bind(now_rfc3339())
         .bind(&goal.goal_id)
         .bind(goal.revision)
+        .fetch_optional(&self.pool)
+        .await?;
+        if let Some((failures, first_failed_at_ms, None)) = streak {
+            if failures >= JUDGE_ALERT_FAILURES
+                || now.saturating_sub(first_failed_at_ms) >= millis(JUDGE_ALERT_AFTER)
+            {
+                self.alert_judge_failing(goal, failures, first_failed_at_ms, code).await?;
+            }
+        }
+        Ok(skipped(code))
+    }
+
+    /// Tells the goal's conversation once that its grading keeps failing, then records the
+    /// alert on the goal row so the streak is not announced again, across restarts too. The
+    /// line is keyed by the streak ([`judge_failing_key`]), so a crash between the two writes
+    /// cannot repeat it. The goal's run state is untouched.
+    async fn alert_judge_failing(
+        &self,
+        goal: &SupervisorGoal,
+        failures: i64,
+        first_failed_at_ms: i64,
+        code: &str,
+    ) -> Result<(), SupervisorError> {
+        let title = self.lane_title(goal).await?;
+        let since = since_text(first_failed_at_ms);
+        let body = crate::locale::text(
+            &format!("\"{title}\" 채점이 `{since}` 이후 {failures}번 실패했습니다 (`{code}`). 목표는 검증 대기 상태로 남고 자동으로 다시 채점됩니다."),
+            &format!("Grading of \"{title}\" has failed {failures} times since `{since}` (`{code}`). The goal stays verifying and is graded again automatically."),
+        );
+        let key = judge_failing_key(&goal.goal_id, first_failed_at_ms);
+        super::goal_report::report_line(&self.pool, &goal.goal_id, &key, &body).await?;
+        tracing::warn!(goal = %goal.goal_id, failures, code, "a goal's grading keeps failing; its conversation was told");
+        sqlx::query(
+            "UPDATE supervisor_goals SET verify_judge_alerted_at_ms = ?
+              WHERE goal_id = ? AND verify_judge_first_failed_at_ms = ?
+                AND verify_judge_alerted_at_ms IS NULL",
+        )
+        .bind(super::transcript::now_ms())
+        .bind(&goal.goal_id)
+        .bind(first_failed_at_ms)
         .execute(&self.pool)
         .await?;
-        Ok(skipped(code))
+        Ok(())
+    }
+
+    /// The whole grading answered: the goal's failure streak ends and all four `verify_judge_*`
+    /// columns are cleared. When the streak was announced, its conversation is told once that
+    /// grading works again ([`judge_recovered_key`]) before the streak is cleared.
+    async fn judge_answered(&self, goal: &SupervisorGoal) -> Result<(), SupervisorError> {
+        let streak: Option<(Option<i64>, Option<i64>)> = sqlx::query_as(
+            "SELECT verify_judge_first_failed_at_ms, verify_judge_alerted_at_ms
+               FROM supervisor_goals WHERE goal_id = ?",
+        )
+        .bind(&goal.goal_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((Some(first_failed_at_ms), alerted)) = streak else {
+            return Ok(());
+        };
+        super::require_holder(&goal.goal_id)?;
+        if alerted.is_some() {
+            let title = self.lane_title(goal).await?;
+            let body = crate::locale::text(
+                &format!("\"{title}\" 채점이 다시 정상으로 돌아왔습니다. 목표는 계속 진행됩니다."),
+                &format!("Grading of \"{title}\" works again; the goal continues."),
+            );
+            let key = judge_recovered_key(&goal.goal_id, first_failed_at_ms);
+            super::goal_report::report_line(&self.pool, &goal.goal_id, &key, &body).await?;
+            tracing::info!(goal = %goal.goal_id, "a goal's grading recovered; its conversation was told");
+        }
+        sqlx::query(
+            "UPDATE supervisor_goals
+                SET verify_judge_failures = 0, verify_judge_retry_at_ms = NULL,
+                    verify_judge_first_failed_at_ms = NULL, verify_judge_alerted_at_ms = NULL
+              WHERE goal_id = ? AND verify_judge_first_failed_at_ms = ?",
+        )
+        .bind(&goal.goal_id)
+        .bind(first_failed_at_ms)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The title of the goal's lane, as its conversation knows the goal; its key without one.
+    async fn lane_title(&self, goal: &SupervisorGoal) -> Result<String, SupervisorError> {
+        let title: Option<String> = sqlx::query_scalar("SELECT title FROM lanes WHERE key = ?")
+            .bind(&goal.lane_key)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(title
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| goal.lane_key.clone()))
     }
 
     /// One corrective run ([`correct_goal`]) with the [`VERIFIER_FAILED`] detail.
@@ -775,7 +930,6 @@ impl CompletionDriver {
             cwd.as_deref().unwrap_or(""),
         )
         .await?;
-        self.clear_retry(&goal.goal_id);
         Ok(match claimed {
             super::settlement::Claimed::Open { close_at } => Verification::Claimed { close_at },
             super::settlement::Claimed::Skipped(code) => skipped(code),
@@ -1266,7 +1420,7 @@ impl WakeHandler for CompletionHandler {
         match self.driver.verify(&turn.goal_id).await {
             Ok(Verification::Skipped { code }) if code == REVISION_CONFLICT => WakeAck::Busy,
             // Kept pending and re-offered: a paused lane until it resumes, a pane not idle
-            // until it is, a judge failure until its backoff is due.
+            // until it is, a judge failure until its backoff is due, a cancelled grading at once.
             Ok(Verification::Skipped { code })
                 if [
                     LANE_PAUSED,
@@ -1274,6 +1428,7 @@ impl WakeHandler for CompletionHandler {
                     RETRY_NOT_DUE,
                     JUDGE_UNAVAILABLE,
                     SUPERVISOR_DEGRADED,
+                    JUDGE_CANCELLED,
                 ]
                 .contains(&code.as_str()) =>
             {

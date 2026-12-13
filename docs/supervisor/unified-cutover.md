@@ -179,10 +179,12 @@ fallback applies. With no model at all, every role runs on the engine default.
 `FERRYX_HUB_MHC_BIN` names the engine binary, and `FERRYX_HUB_MHC_SUPERVISOR` turns the engine on
 from the shared env file only; a process value can switch it off but never on.
 
-`FERRYX_HUB_NUDGE_AFTER_MIN` (default 15) is the silence threshold of an owned session, in
-minutes (`supervisor::ownership`). A pane the supervisor owns that reports nothing for that long
-gets one nudge; a second full threshold without a report escalates the stall to the owner. The
-turn budget is separate: it comes from the goal, not from this variable.
+Silence of an owned session is watched by lane oversight alone (`lanes::oversight`, with the
+owner's per-goal pause kept by `supervisor::ownership`); there is no environment variable for
+it. A worker that is idle with no new evidence gets a reminder at 10 and at 20 quiet minutes (at
+most two), and the lead gets one stall alert at 40 (`REMINDER_MINUTES`, `STALL_MINUTES`). Quiet
+is measured from the run's last new evidence, never from screen output. The turn budget is
+separate: it comes from the goal.
 
 ### `supervisorHealthy`
 
