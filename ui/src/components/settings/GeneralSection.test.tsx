@@ -428,4 +428,48 @@ describe("GeneralSection older background services", () => {
     const report = await screen.findByTestId("retire-predecessor-report");
     expect(report).toHaveTextContent("api server: moved to this version");
   });
+
+  it("a list failure shows its code with no action and is logged", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    predecessors.listPredecessors.mockResolvedValue({
+      status: "error",
+      error: { code: "DAEMON_BUSY", message: "busy", details: {} },
+    });
+    render(<GeneralSection />);
+    const line = await screen.findByTestId("older-background-services-list-error");
+    expect(line).toHaveTextContent("DAEMON_BUSY");
+    expect(screen.getByText("Older background services")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retire" })).toBeNull();
+    expect(screen.queryAllByTestId("older-background-service")).toHaveLength(0);
+    expect(warn).toHaveBeenCalledWith(expect.any(String), "DAEMON_BUSY", expect.anything());
+    warn.mockRestore();
+  });
+
+  it("SESSIONS_CHANGED whose re-list fails says the re-list failed, not that the service is gone", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    predecessors.listPredecessors
+      .mockResolvedValueOnce({ status: "ok", predecessors: [older] })
+      .mockResolvedValueOnce({ status: "error", error: { code: "DAEMON_BUSY", message: "busy", details: {} } });
+    predecessors.retirePredecessor.mockResolvedValueOnce({ status: "sessionsChanged", sessionIds: ["backend-a"] });
+    await openConfirm();
+    fireEvent.click(screen.getByTestId("retire-predecessor-confirm-button"));
+
+    expect(await screen.findByText(/listing the services again failed \(DAEMON_BUSY\)/)).toBeInTheDocument();
+    expect(screen.queryByText(PREDECESSOR_REFUSAL_COPY.PREDECESSOR_NOT_FOUND)).toBeNull();
+    expect(screen.queryByTestId("retire-predecessor-confirm")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Retire" })).toBeNull();
+    warn.mockRestore();
+  });
+
+  it("retire answering UNSUPPORTED midway explains itself instead of removing the group", async () => {
+    predecessors.listPredecessors.mockResolvedValue({ status: "ok", predecessors: [older] });
+    predecessors.retirePredecessor.mockResolvedValueOnce({ status: "unsupported" });
+    await openConfirm();
+    fireEvent.click(screen.getByTestId("retire-predecessor-confirm-button"));
+
+    expect(await screen.findByText(/no longer supports retiring older services/)).toBeInTheDocument();
+    expect(screen.getByText("Older background services")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retire" })).toBeNull();
+    expect(screen.queryByTestId("retire-predecessor-report")).toBeNull();
+  });
 });

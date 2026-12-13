@@ -45,6 +45,7 @@ import {
 import {
   listPredecessors,
   retirePredecessor,
+  type ListPredecessorsResult,
   type PredecessorInfo,
   type RetireSessionResult,
 } from "../../lib/daemonPredecessors";
@@ -483,6 +484,9 @@ function retireResultsFrom(details: Record<string, unknown> | undefined): Retire
 
 type RetireReport = { pid: number; failed: boolean; message: string; results: RetireSessionResult[] };
 
+const PREDECESSOR_UNAVAILABLE_NOTICE =
+  "The running background service no longer supports retiring older services. Nothing was retired.";
+
 const RETIRE_CONFIRM_TEXT =
   "Remote programs keep running. These tabs reconnect on the current version. Output older than the remote buffer may be lost.";
 
@@ -500,12 +504,18 @@ export function OlderBackgroundServicesCard() {
   const [retiring, setRetiring] = useState<number | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [report, setReport] = useState<RetireReport | null>(null);
+  const [listError, setListError] = useState<string | null>(null);
 
-  const refresh = useCallback(async (): Promise<PredecessorInfo[]> => {
+  const refresh = useCallback(async (): Promise<ListPredecessorsResult> => {
     const listed = await listPredecessors();
-    const next = listed.status === "ok" ? listed.predecessors : [];
-    setPredecessors(next);
-    return next;
+    setPredecessors(listed.status === "ok" ? listed.predecessors : []);
+    if (listed.status === "error") {
+      console.warn("Listing older background services failed", listed.error.code, listed.error);
+      setListError(listed.error.code);
+    } else {
+      setListError(null);
+    }
+    return listed;
   }, []);
 
   useEffect(() => {
@@ -521,7 +531,16 @@ export function OlderBackgroundServicesCard() {
       const outcome = await retirePredecessor(predecessor.pid, predecessor.start, predecessor.sessionIds);
       setConfirming(null);
       if (outcome.status === "sessionsChanged") {
-        const reopened = (await refresh()).find(
+        const listed = await refresh();
+        if (listed.status !== "ok") {
+          setNotice(
+            listed.status === "error"
+              ? `The tabs on this service changed, and listing the services again failed (${listed.error.code}). Nothing was retired.`
+              : PREDECESSOR_UNAVAILABLE_NOTICE,
+          );
+          return;
+        }
+        const reopened = listed.predecessors.find(
           (candidate) => candidate.pid === predecessor.pid && candidate.start === predecessor.start,
         );
         if (reopened) {
@@ -534,6 +553,7 @@ export function OlderBackgroundServicesCard() {
       }
       if (outcome.status === "unsupported") {
         setPredecessors([]);
+        setNotice(PREDECESSOR_UNAVAILABLE_NOTICE);
         return;
       }
       if (outcome.status === "refused") {
@@ -560,7 +580,7 @@ export function OlderBackgroundServicesCard() {
     }
   };
 
-  if (predecessors.length === 0 && !report && !notice) return null;
+  if (predecessors.length === 0 && !report && !notice && !listError) return null;
 
   return (
     <Card data-testid="settings-older-background-services" className="rounded-lg border border-border bg-card p-4">
@@ -572,6 +592,11 @@ export function OlderBackgroundServicesCard() {
         Services from earlier Ferryx versions that still hold tabs or use memory. Retiring one moves
         its tabs to the current version.
       </p>
+      {listError ? (
+        <p role="status" data-testid="older-background-services-list-error" className="mt-2 text-[12px] leading-5 text-destructive">
+          Ferryx could not list older background services ({listError}).
+        </p>
+      ) : null}
       {notice ? (
         <p role="status" className="mt-2 text-[12px] leading-5 text-status-warning">
           {notice}

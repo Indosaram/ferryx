@@ -622,9 +622,11 @@ impl DaemonSessionService {
     }
 
     /// A session restored here is served by this daemon now. A generation confirmed dead that still
-    /// lists it would keep a route to nowhere and make the restore look failed, so its route drops
-    /// the id (and the generation, once it routes nothing). `routed_elsewhere` already refused every
-    /// live generation that claims an id being restored, so only dead routes can remain here.
+    /// lists it keeps a stale route to nowhere, so that route drops the id and is persisted, and a
+    /// dead generation left routing nothing is removed. This is cleanup only: the restore outcome
+    /// does not depend on it, because a restored id is served locally and no longer resolves to a
+    /// legacy route. `routed_elsewhere` already refused every live generation that claims an id
+    /// being restored, so only dead routes can remain here.
     async fn prune_from_dead_peers(&self, peer: &Arc<LegacyPeer>, id: &str) {
         for other in self.other_peers(peer) {
             if !other.contains_session(id) || !other.confirmed_dead().await {
