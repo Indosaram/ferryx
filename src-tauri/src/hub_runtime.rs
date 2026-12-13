@@ -6240,19 +6240,33 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
         // Every engine call (decision, convergence, conversation, ingest) is recorded with its
         // cause and usage in this hub's `supervisor_model_calls`.
         runtime.set_usage_sink(launch.hub.pool.clone()).await;
-        // The app conversation calls the typed work tools as the installation's owner
-        // (`AppWorkTools`, independent of Slack), and so do the hub's own events in the system
-        // scope (`SystemWorkTools`) and the owner's Telegram chats (`TelegramWorkTools`, the
-        // same path per chat scope); Slack owner conversations go to the Slack handler, which
-        // acts only for the authenticated Slack turn in flight.
+        // Each conversation scope has exactly one work-tool handler, registered with the router:
+        // the app conversation (`AppWorkTools`, independent of Slack), the hub's own events in the
+        // system scope (`SystemWorkTools`), the owner's Telegram and Discord chats
+        // (`TelegramWorkTools`), and Slack owner conversations (the Slack handler, which acts only
+        // for the authenticated Slack turn in flight). A scope with no handler is refused.
+        use ferryx_hub::meta::mhc_supervisor::{WorkScopeKind, WorkToolRouter};
         let sessions = panel_autonomy::session_tools();
         let mut work_tools = ferryx_hub::supervisor::app_work::AppWorkTools::new(launch.hub.pool.clone());
         let mut system_tools = ferryx_hub::supervisor::system_work::SystemWorkTools::new(launch.hub.pool.clone());
-        let mut telegram_tools = ferryx_hub::chat::telegram::TelegramWorkTools::new(launch.hub.pool.clone());
         if let Some(sessions) = &sessions {
             work_tools = work_tools.with_sessions(sessions.clone());
             system_tools = system_tools.with_sessions(sessions.clone());
-            telegram_tools = telegram_tools.with_sessions(sessions.clone());
+        }
+        let mut router = WorkToolRouter::default();
+        router.register(WorkScopeKind::App, std::sync::Arc::new(work_tools));
+        router.register(WorkScopeKind::System, std::sync::Arc::new(system_tools));
+        #[cfg(any(feature = "hub-telegram", feature = "hub-discord"))]
+        {
+            let mut chats = ferryx_hub::chat::telegram::TelegramWorkTools::new(launch.hub.pool.clone());
+            if let Some(sessions) = &sessions {
+                chats = chats.with_sessions(sessions.clone());
+            }
+            let chats = std::sync::Arc::new(chats);
+            #[cfg(feature = "hub-telegram")]
+            router.register(WorkScopeKind::Telegram, chats.clone());
+            #[cfg(feature = "hub-discord")]
+            router.register(WorkScopeKind::Discord, chats);
         }
         #[cfg(feature = "hub-slack")]
         {
@@ -6260,11 +6274,9 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
             if let Some(sessions) = sessions {
                 slack = slack.with_sessions(sessions);
             }
-            telegram_tools = telegram_tools.with_fallback(std::sync::Arc::new(slack));
+            router.register(WorkScopeKind::Slack, std::sync::Arc::new(slack));
         }
-        system_tools = system_tools.with_fallback(std::sync::Arc::new(telegram_tools));
-        work_tools = work_tools.with_fallback(std::sync::Arc::new(system_tools));
-        runtime.set_work_handler(std::sync::Arc::new(work_tools));
+        runtime.set_work_handler(std::sync::Arc::new(router));
         // What keeps the lead awake: an open lane, an open owner question, a waking message
         // nobody consumed. With nothing outstanding the lead sleeps after five idle minutes and
         // the next message relaunches it into the same sessions.

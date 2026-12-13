@@ -35,6 +35,9 @@
 //!   reports [`SupervisorFault::NotRunning`] instead of using another model.
 mod compaction;
 pub mod pending;
+mod work_tools;
+
+pub use work_tools::{WorkScopeKind, WorkToolRouter};
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};

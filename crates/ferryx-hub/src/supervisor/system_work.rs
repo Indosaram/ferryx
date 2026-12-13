@@ -56,7 +56,7 @@ pub fn system_scope() -> ConversationScope {
     SYSTEM_TURNS.scope()
 }
 
-/// The work tools of the system conversation, with an optional handler for every other scope.
+/// The work tools of the system conversation. Other scopes are refused, never delegated.
 pub struct SystemWorkTools(AppWorkTools);
 
 impl SystemWorkTools {
@@ -67,11 +67,6 @@ impl SystemWorkTools {
     /// Serves the session tools (list, read, answer, send, stop) too.
     pub fn with_sessions(self, sessions: Arc<SessionTools>) -> Self {
         Self(self.0.with_sessions(sessions))
-    }
-
-    /// Answers requests of every scope but the system's (the Slack handler).
-    pub fn with_fallback(self, fallback: Arc<dyn WorkToolHandler>) -> Self {
-        Self(self.0.with_fallback(fallback))
     }
 }
 
@@ -702,23 +697,27 @@ pub(crate) mod tests {
     }
 
     #[derive(Default)]
-    struct Fallback {
+    struct OtherScope {
         calls: AtomicUsize,
     }
 
     #[async_trait]
-    impl WorkToolHandler for Fallback {
+    impl WorkToolHandler for OtherScope {
         async fn handle(&self, _request: WorkToolRequest) -> Result<Value, WorkToolRejection> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(json!({ "handledBy": "fallback" }))
+            Ok(json!({ "handledBy": "slack" }))
         }
     }
 
     #[tokio::test]
-    async fn a_system_scope_call_never_reaches_the_fallback() {
+    async fn router_keeps_system_scope_refusals_with_the_system_handler() {
+        use crate::meta::mhc_supervisor::{WorkScopeKind, WorkToolRouter};
+
         let pool = owner_pool(None).await;
-        let fallback = Arc::new(Fallback::default());
-        let tools = SystemWorkTools::new(pool.clone()).with_fallback(fallback.clone());
+        let other_handler = Arc::new(OtherScope::default());
+        let mut tools = WorkToolRouter::default();
+        tools.register(WorkScopeKind::System, Arc::new(SystemWorkTools::new(pool.clone())));
+        tools.register(WorkScopeKind::Slack, other_handler.clone());
         let submit = WorkToolCall::Submit {
             title: "ship it".into(),
             requirements: vec!["tests pass | check: command [\"cargo\",\"test\"]".into()],
@@ -740,11 +739,10 @@ pub(crate) mod tests {
             let refused = tools.handle(request(system_scope(), turn)).await.unwrap_err();
             assert_eq!(refused.code, "SUPERVISOR_WORK_SCOPE");
         }
-        assert_eq!(fallback.calls.load(Ordering::SeqCst), 0);
-        // Another scope is the next handler's.
+        assert_eq!(other_handler.calls.load(Ordering::SeqCst), 0);
         let other = ConversationScope { project_id: None, channel_key: "slack:T1:C1".into() };
         tools.handle(request(other, None)).await.unwrap();
-        assert_eq!(fallback.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(other_handler.calls.load(Ordering::SeqCst), 1);
         assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 0);
     }
 }

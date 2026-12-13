@@ -319,7 +319,7 @@ pub fn scope(chat_id: &str) -> ConversationScope {
 }
 
 /// The Telegram channel `scope` belongs to; `None` for every other scope.
-fn channel_of_scope(scope: &ConversationScope) -> Option<OwnerChannel> {
+pub(crate) fn channel_of_scope(scope: &ConversationScope) -> Option<OwnerChannel> {
     let chat = scope.channel_key.strip_prefix(CHANNEL_PREFIX)?;
     let numeric = !chat.is_empty() && chat.bytes().all(|byte| byte.is_ascii_digit());
     (scope.project_id.is_none() && numeric).then(|| owner_channel(chat))
@@ -329,11 +329,10 @@ fn channel_of_scope(scope: &ConversationScope) -> Option<OwnerChannel> {
 /// `telegram:<chat id>` or `discord:<channel id>` scope is
 /// answered by the app's handler on that chat's channel ([`AppWorkTools`]): the same
 /// scope-to-actor path as the app and the hub's own events, acting only for the live Telegram
-/// turn the request carries. Every other scope goes to the fallback.
+/// turn the request carries. Every other scope is refused.
 pub struct TelegramWorkTools {
     pool: SqlitePool,
     sessions: Option<Arc<SessionTools>>,
-    fallback: Option<Arc<dyn WorkToolHandler>>,
 }
 
 impl TelegramWorkTools {
@@ -341,7 +340,6 @@ impl TelegramWorkTools {
         Self {
             pool,
             sessions: None,
-            fallback: None,
         }
     }
 
@@ -350,29 +348,20 @@ impl TelegramWorkTools {
         self.sessions = Some(sessions);
         self
     }
-
-    /// Answers requests of every scope that is not a Telegram chat's.
-    pub fn with_fallback(mut self, fallback: Arc<dyn WorkToolHandler>) -> Self {
-        self.fallback = Some(fallback);
-        self
-    }
 }
 
 #[async_trait]
 impl WorkToolHandler for TelegramWorkTools {
     async fn handle(&self, request: WorkToolRequest) -> std::result::Result<Value, WorkToolRejection> {
         // A Discord owner channel (`discord:<channel id>`) takes the same path: the owner chats
-        // share one scope-to-actor handler, so the hub's work-tool chain needs no Discord link.
+        // share one scope-to-actor handler, registered separately for both kinds by the router.
         let Some(channel) = channel_of_scope(&request.scope)
             .or_else(|| super::discord_supervisor::channel_of_scope(&request.scope))
         else {
-            return match &self.fallback {
-                Some(other) => other.handle(request).await,
-                None => Err(WorkToolRejection::new(
-                    "SUPERVISOR_WORK_SCOPE",
-                    "no authenticated owner message is in flight for this conversation turn",
-                )),
-            };
+            return Err(WorkToolRejection::new(
+                "SUPERVISOR_WORK_SCOPE",
+                "no authenticated owner message is in flight for this conversation turn",
+            ));
         };
         // The live turn says whether this is the owner's own message or one he forwarded.
         let channel = crate::supervisor::app_work::live_turn_channel(request.turn)

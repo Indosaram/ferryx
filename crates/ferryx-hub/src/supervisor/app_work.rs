@@ -1380,12 +1380,11 @@ async fn resolve_for_turn(
     Ok(work)
 }
 
-/// The work tools of the app conversation, with an optional handler for every other scope.
+/// The work tools of the app conversation. Other scopes are refused, never delegated.
 pub struct AppWorkTools {
     pool: SqlitePool,
     channel: OwnerChannel,
     sessions: Option<Arc<SessionTools>>,
-    fallback: Option<Arc<dyn WorkToolHandler>>,
 }
 
 impl AppWorkTools {
@@ -1399,19 +1398,12 @@ impl AppWorkTools {
             pool,
             channel,
             sessions: None,
-            fallback: None,
         }
     }
 
     /// Serves the session tools (list, read, answer, send, stop) too.
     pub fn with_sessions(mut self, sessions: Arc<SessionTools>) -> Self {
         self.sessions = Some(sessions);
-        self
-    }
-
-    /// Answers requests of every scope but this channel's (the next handler of the chain).
-    pub fn with_fallback(mut self, fallback: Arc<dyn WorkToolHandler>) -> Self {
-        self.fallback = Some(fallback);
         self
     }
 
@@ -1436,10 +1428,7 @@ impl AppWorkTools {
 impl WorkToolHandler for AppWorkTools {
     async fn handle(&self, request: WorkToolRequest) -> Result<Value, WorkToolRejection> {
         if request.scope != self.channel.scope() {
-            return match &self.fallback {
-                Some(other) => other.handle(request).await,
-                None => Err(no_turn()),
-            };
+            return Err(no_turn());
         }
         if !self.channel.owner_authored && !hub_event_tool(&request.call) {
             return Err(WorkToolRejection::new(
@@ -2868,23 +2857,27 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct Fallback {
+    struct OtherScope {
         calls: AtomicUsize,
     }
 
     #[async_trait]
-    impl WorkToolHandler for Fallback {
+    impl WorkToolHandler for OtherScope {
         async fn handle(&self, _request: WorkToolRequest) -> Result<Value, WorkToolRejection> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(json!({ "handledBy": "fallback" }))
+            Ok(json!({ "handledBy": "slack" }))
         }
     }
 
     #[tokio::test]
-    async fn other_scopes_go_to_the_fallback_and_the_app_scope_never_does() {
+    async fn router_keeps_app_calls_with_the_app_handler() {
+        use crate::meta::mhc_supervisor::{WorkScopeKind, WorkToolRouter};
+
         let pool = owner_pool().await;
-        let fallback = Arc::new(Fallback::default());
-        let tools = AppWorkTools::new(pool).with_fallback(fallback.clone());
+        let other = Arc::new(OtherScope::default());
+        let mut tools = WorkToolRouter::default();
+        tools.register(WorkScopeKind::App, Arc::new(AppWorkTools::new(pool)));
+        tools.register(WorkScopeKind::Slack, other.clone());
         let slack = ConversationScope {
             project_id: None,
             channel_key: "slack:T1:UBOT:D1:".into(),
@@ -2893,16 +2886,15 @@ mod tests {
             .handle(request(slack, Some(1), WorkToolCall::ListSessions))
             .await
             .unwrap();
-        assert_eq!(reply["handledBy"], "fallback");
-        assert_eq!(fallback.calls.load(Ordering::SeqCst), 1);
-        // An app call stays with the app handler, whatever the fallback would answer.
+        assert_eq!(reply["handledBy"], "slack");
+        assert_eq!(other.calls.load(Ordering::SeqCst), 1);
         let turn = AppTurnGuard::begin("req-8", WORK);
         let refused = tools
             .handle(app(Some(turn.token()), WorkToolCall::ListSessions))
             .await
             .unwrap_err();
         assert_eq!(refused.code, "SUPERVISOR_SESSIONS_UNAVAILABLE");
-        assert_eq!(fallback.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(other.calls.load(Ordering::SeqCst), 1);
     }
 
     /// Rule 1: Authenticated owner choice beats conflicting model proposal hint.
