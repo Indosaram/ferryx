@@ -1013,6 +1013,7 @@ mod tests {
             tasks: vec![task],
             mhc_supervisor: None,
             supervisor: ferryx_hub::supervisor::SupervisorRuntime::new(),
+            installed: Default::default(),
         }));
         assert!(restart_if_running(&running, start).await.unwrap());
         assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 1);

@@ -5006,6 +5006,15 @@ impl DaemonServer {
         );
         session_service.install_agent_watch(Arc::clone(&remote_state.agent_observers));
         remote_state.start_panel_push_dispatch();
+        // Reports written through no generation's runtime (between generations) are pushed
+        // for the daemon's whole life; each generation forwards its own. Built outside a Tokio
+        // runtime (sync tests), nothing is started.
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let fallback = ferryx_hub::supervisor::SupervisorRuntime::fallback();
+            drop(remote_state.spawn_goal_report_push(&fallback));
+        } else {
+            tracing::warn!("goal report push not started: no async runtime");
+        }
 
         let (binary_path, binary_mtime_ms) = resolve_binary_identity();
         remote_state

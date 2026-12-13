@@ -401,9 +401,13 @@ impl DaemonBridge {
     /// generation, which sends no supervisor dispatch).
     async fn paired_claim_moved(&self, request_id: &str) -> Option<ferryx_hub::agent_control::Delivery> {
         let generation = self.generation.as_ref()?;
-        let error = ferryx_hub::supervisor::claim_still_current(&generation.pool, request_id)
-            .await
-            .err()?;
+        let error = match ferryx_hub::supervisor::claim_still_current(&generation.pool, request_id).await {
+            Ok(()) => return None,
+            // Not a supervisor dispatch (a lane oversight reminder, an owner send): nothing to
+            // re-check, it goes as it always did.
+            Err(ferryx_hub::supervisor::SupervisorError::NotFound { kind: "dispatch", .. }) => return None,
+            Err(error) => error,
+        };
         if matches!(error, ferryx_hub::supervisor::SupervisorError::NotClaimable { .. }) {
             generation.revocations.revoke([request_id]);
         }
@@ -5899,6 +5903,16 @@ struct Generation {
     /// This generation's supervisor state ([`ferryx_hub::supervisor::SupervisorRuntime`]):
     /// every task above acts in it, and none of it reaches the next generation.
     supervisor: Arc<ferryx_hub::supervisor::SupervisorRuntime>,
+    /// The process-wide transports this generation installed, cleared at its end only while
+    /// they are still the installed ones.
+    installed: Installed,
+}
+
+/// See [`Generation::installed`].
+#[derive(Default)]
+struct Installed {
+    paired: Option<Arc<dyn ferryx_hub::paired_lane::PairedLaneHost>>,
+    fence_gate: Option<Arc<ferryx_hub::supervisor::fence_gate::FenceGate>>,
 }
 
 hub_slot! {
@@ -5912,7 +5926,7 @@ hub_slot! {
 /// reach its views. With no generation running, one nothing listens to: the write is durable
 /// and the next generation's start-up scan and rescans read it.
 fn generation_runtime() -> Arc<ferryx_hub::supervisor::SupervisorRuntime> {
-    slot_get(&SUPERVISOR_RUNTIME).unwrap_or_else(ferryx_hub::supervisor::SupervisorRuntime::new)
+    slot_get(&SUPERVISOR_RUNTIME).unwrap_or_else(ferryx_hub::supervisor::SupervisorRuntime::current)
 }
 
 impl Generation {
@@ -5931,11 +5945,20 @@ impl Generation {
         for task in self.tasks {
             let _ = task.await;
         }
-        ferryx_hub::paired_lane::clear();
-        slot_set(&FENCE_GATE, None);
+        // Only what this generation installed: a generation started while this one was
+        // still ending (a lease promotion) keeps its own transport and fence gate.
+        if let Some(paired) = &self.installed.paired {
+            ferryx_hub::paired_lane::clear_if(paired);
+        }
+        if let Some(mine) = &self.installed.fence_gate {
+            if slot_get(&FENCE_GATE).is_some_and(|current| Arc::ptr_eq(&current, mine)) {
+                slot_set(&FENCE_GATE, None);
+            }
+        }
         if slot_get(&SUPERVISOR_RUNTIME).is_some_and(|current| current.id() == self.supervisor.id()) {
             slot_set(&SUPERVISOR_RUNTIME, None);
         }
+        ferryx_hub::supervisor::SupervisorRuntime::clear_current(self.supervisor.id());
         if let Some(mhc) = self.mhc_supervisor {
             if tokio::time::timeout(
                 std::time::Duration::from_secs(2),
@@ -6261,6 +6284,7 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
         ..launch.clone()
     };
     slot_set(&SUPERVISOR_RUNTIME, Some(Arc::clone(&supervisor)));
+    ferryx_hub::supervisor::SupervisorRuntime::install_current(&supervisor);
     let mut tasks = Vec::new();
     #[cfg(feature = "hub-discord")]
     {
@@ -6348,6 +6372,10 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
         conversion_done.send_replace(true);
     }));
     tasks.push(spawn_supervisor_dispatcher(launch, &supervisor, idle, converted));
+    let installed = Installed {
+        paired: ferryx_hub::paired_lane::installed_host(),
+        fence_gate: slot_get(&FENCE_GATE),
+    };
     tasks.push(spawn_supervisor_change_forwarder(launch, &supervisor));
     tasks.push(launch.server.remote_state().spawn_goal_report_push(&supervisor));
     tasks.push(spawn_supervisor_wakes(launch, &supervisor));
@@ -6446,7 +6474,6 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
         tracing::info!(cwd = %runtime.profile().cwd().display(), "mhc supervisor engine is configured");
         // Every engine call (decision, convergence, conversation, ingest) is recorded with its
         // cause and usage in this hub's `supervisor_model_calls`.
-        runtime.set_usage_sink(launch.hub.pool.clone(), Arc::clone(&supervisor)).await;
         // Each conversation scope has exactly one work-tool handler, registered with the router:
         // the app conversation (`AppWorkTools`, independent of Slack), the hub's own events in the
         // system scope (`SystemWorkTools`), the owner's Telegram and Discord chats
@@ -6488,6 +6515,9 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
             router.register(WorkScopeKind::Slack, std::sync::Arc::new(slack));
         }
         runtime.set_work_handler(std::sync::Arc::new(router), Arc::clone(&supervisor));
+        // Bound with no await since the engine was configured, and before any connector of
+        // this generation starts: a turn always takes this generation's runtime.
+        runtime.set_usage_sink(launch.hub.pool.clone(), Arc::clone(&supervisor)).await;
         // What keeps the lead awake: an open lane, an open owner question, a waking message
         // nobody consumed. With nothing outstanding the lead sleeps after five idle minutes and
         // the next message relaunches it into the same sessions.
@@ -6846,6 +6876,7 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
         tasks,
         mhc_supervisor,
         supervisor,
+        installed,
     }
 }
 
@@ -7521,9 +7552,30 @@ mod tests {
         slot_set(&SUPERVISOR_RUNTIME, Some(Arc::clone(&supervisor)));
         assert_eq!(generation_runtime().id(), supervisor.id());
 
-        Generation { tasks: Vec::new(), mhc_supervisor: None, supervisor: Arc::clone(&supervisor) }
+        let mine = Installed {
+            paired: ferryx_hub::paired_lane::installed_host(),
+            fence_gate: slot_get(&FENCE_GATE),
+        };
+        // A real task, aborted by end(): it still sees the transport installed when it stops.
+        let (seen_tx, seen) = tokio::sync::oneshot::channel::<bool>();
+        struct OnStop(Option<tokio::sync::oneshot::Sender<bool>>);
+        impl Drop for OnStop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(ferryx_hub::paired_lane::is_installed());
+                }
+            }
+        }
+        // Built before the spawn, so a task aborted before its first poll still drops it and sends.
+        let stop = OnStop(Some(seen_tx));
+        let task = tokio::spawn(async move {
+            let _stop = stop;
+            std::future::pending::<()>().await;
+        });
+        Generation { tasks: vec![task], mhc_supervisor: None, supervisor: Arc::clone(&supervisor), installed: mine }
             .end()
             .await;
+        assert!(seen.await.unwrap(), "the transport was cleared only after the tasks finished");
 
         assert!(!ferryx_hub::paired_lane::is_installed(), "the paired-lane transport is cleared");
         assert!(slot_get(&FENCE_GATE).is_none(), "the fence gate is cleared");
@@ -7533,6 +7585,43 @@ mod tests {
             supervisor.id(),
             "a request now writes through a runtime of no generation"
         );
+    }
+
+    /// A generation that ends while a newer one already installed its transport and fence
+    /// gate (a lease promotion overlapping the stand-down) leaves the newer ones in place.
+    #[tokio::test]
+    async fn an_ending_generation_keeps_a_newer_generations_transport_and_fence_gate() {
+        let old = ferryx_hub::supervisor::SupervisorRuntime::new();
+        let old_host: Arc<dyn ferryx_hub::paired_lane::PairedLaneHost> =
+            Arc::new(paired_lane::PairedLanes(Arc::new(DaemonBridge::new(DaemonClient::new(), None))));
+        let old_gate = crate::agent_control::fence::dispatcher_fence_gate(DaemonClient::new(), None);
+        let new_host: Arc<dyn ferryx_hub::paired_lane::PairedLaneHost> =
+            Arc::new(paired_lane::PairedLanes(Arc::new(DaemonBridge::new(DaemonClient::new(), None))));
+        let new_gate = crate::agent_control::fence::dispatcher_fence_gate(DaemonClient::new(), None);
+        ferryx_hub::paired_lane::install(Arc::clone(&new_host));
+        slot_set(&FENCE_GATE, Some(Arc::clone(&new_gate)));
+        Generation {
+            tasks: vec![tokio::spawn(std::future::pending::<()>())],
+            mhc_supervisor: None,
+            supervisor: old,
+            installed: Installed { paired: Some(old_host), fence_gate: Some(old_gate) },
+        }
+        .end()
+        .await;
+        let kept = ferryx_hub::paired_lane::installed_host().expect("the newer transport is kept");
+        assert!(std::ptr::addr_eq(Arc::as_ptr(&kept), Arc::as_ptr(&new_host)));
+        assert!(slot_get(&FENCE_GATE).is_some_and(|gate| Arc::ptr_eq(&gate, &new_gate)));
+        ferryx_hub::paired_lane::clear_if(&new_host);
+    }
+
+    /// A paired send that is no supervisor dispatch (a lane oversight reminder) is not
+    /// re-checked against the dispatch table: it goes as before.
+    #[tokio::test]
+    async fn a_paired_send_that_is_no_dispatch_is_not_refused() {
+        let pool = ferryx_hub::storage::memory().await.unwrap();
+        let supervisor = ferryx_hub::supervisor::SupervisorRuntime::new();
+        let bridge = DaemonBridge::new(DaemonClient::new(), None).for_generation(&supervisor, pool);
+        assert!(bridge.paired_claim_moved("lane-oversight-lane-a-1").await.is_none());
     }
 
     #[tokio::test]
@@ -8933,6 +9022,7 @@ mod tests {
                 tasks: vec![task],
                 mhc_supervisor: None,
                 supervisor: ferryx_hub::supervisor::SupervisorRuntime::new(),
+                installed: Default::default(),
             },
             ended,
         )
@@ -8946,6 +9036,7 @@ mod tests {
             tasks: Vec::new(),
             mhc_supervisor: None,
             supervisor: ferryx_hub::supervisor::SupervisorRuntime::new(),
+            installed: Default::default(),
         }
     }
 
@@ -9350,6 +9441,7 @@ mod tests {
                             tasks: Vec::new(),
                             mhc_supervisor: None,
                             supervisor: ferryx_hub::supervisor::SupervisorRuntime::new(),
+                            installed: Default::default(),
                         })
                     }
                 },
@@ -9379,6 +9471,7 @@ mod tests {
                     tasks: Vec::new(),
                     mhc_supervisor: None,
                     supervisor: ferryx_hub::supervisor::SupervisorRuntime::new(),
+                    installed: Default::default(),
                 })
             },
         )
@@ -9404,6 +9497,7 @@ mod tests {
                     tasks: Vec::new(),
                     mhc_supervisor: None,
                     supervisor: ferryx_hub::supervisor::SupervisorRuntime::new(),
+                    installed: Default::default(),
                 })
             }
         }));
@@ -9518,6 +9612,7 @@ mod tests {
                 tasks: Vec::new(),
                 mhc_supervisor: None,
                 supervisor: ferryx_hub::supervisor::SupervisorRuntime::new(),
+                installed: Default::default(),
             }
         }
     }
@@ -9597,7 +9692,7 @@ mod tests {
                 TOKEN.to_owned(),
                 telegram.serve(),
             ));
-            let running = Generation { tasks: vec![poller], mhc_supervisor: None, supervisor: ferryx_hub::supervisor::SupervisorRuntime::new() };
+            let running = Generation { tasks: vec![poller], mhc_supervisor: None, supervisor: ferryx_hub::supervisor::SupervisorRuntime::new(), installed: Default::default() };
             let bot = tokio::time::timeout(std::time::Duration::from_secs(30), polled.recv())
                 .await
                 .unwrap_or_else(|_| {
@@ -10025,6 +10120,7 @@ mod tests {
                 tasks: Vec::new(),
                 mhc_supervisor: None,
                 supervisor: ferryx_hub::supervisor::SupervisorRuntime::new(),
+                installed: Default::default(),
             }
         }
     }

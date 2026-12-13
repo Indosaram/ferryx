@@ -94,7 +94,12 @@ impl DueDriver {
                 }
             };
             let Some((key, cwd, due)) = next else {
-                wake.notified().await;
+                // Bounded: a claim recorded through another generation's runtime pokes no wake
+                // here, so the store is read again after the dispatcher's rescan interval.
+                tokio::select! {
+                    () = tokio::time::sleep(crate::supervisor::dispatcher::DISPATCH_RESCAN) => {}
+                    () = wake.notified() => {}
+                }
                 continue;
             };
             if due > now {

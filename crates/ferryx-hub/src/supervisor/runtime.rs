@@ -21,9 +21,21 @@
 //! A process that runs no generation (`ferryx-cli mcp`, the CLI) writes through a runtime of
 //! its own that nothing listens to: its writes are picked up by the daemon's rescans, as before.
 //! What stays process-wide on purpose is not here: compiled regex caches and the one retained
-//! mhc engine (`meta::mhc_supervisor`), which generations share and rebind.
+//! mhc engine (`meta::mhc_supervisor`), which generations share and rebind. Also process-wide
+//! on purpose, because none of them carries state a later generation could act on wrongly:
+//!
+//! - `lanes::oversight::WAKE`: a wake only, the tick re-reads the store;
+//! - `secretary::poke`: a wake only, the secretary tick re-reads the store;
+//! - `cutover::LEGACY_TURN_SETTLED`: the one-shot startup conversion's settle signal;
+//! - `chat::slack_supervisor` turns: guarded by their own generation counter;
+//! - `chat::turns`: per-thread Slack turn bookkeeping keyed by thread, not by generation.
+//!
+//! [`SupervisorRuntime::current`] names the running generation's runtime for code reached from
+//! outside any generation's context (cron recovery): it is the live generation's while one runs,
+//! else [`SupervisorRuntime::fallback`], whose report notices the daemon forwards for its whole
+//! life, so a phone report written between generations is still pushed.
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use tokio::sync::Notify;
 
@@ -122,7 +134,39 @@ impl SupervisorRuntime {
     pub fn roles(&self) -> &RoleObservations {
         &self.roles
     }
+
+    /// The running generation's runtime, else [`Self::fallback`]. See the module documentation.
+    pub fn current() -> Arc<Self> {
+        CURRENT
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(Self::fallback)
+    }
+
+    /// The runtime of no generation: one per process, so whoever forwards its notices hears
+    /// every write made through it.
+    pub fn fallback() -> Arc<Self> {
+        static FALLBACK: OnceLock<Arc<SupervisorRuntime>> = OnceLock::new();
+        Arc::clone(FALLBACK.get_or_init(Self::new))
+    }
+
+    /// Publishes `runtime` as the running generation's ([`Self::current`]).
+    pub fn install_current(runtime: &Arc<Self>) {
+        *CURRENT.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(runtime));
+    }
+
+    /// Withdraws the generation `id` from [`Self::current`], unless a later one replaced it.
+    pub fn clear_current(id: u64) {
+        let mut current = CURRENT.write().unwrap_or_else(PoisonError::into_inner);
+        if current.as_ref().is_some_and(|runtime| runtime.id == id) {
+            *current = None;
+        }
+    }
 }
+
+/// See [`SupervisorRuntime::current`].
+static CURRENT: RwLock<Option<Arc<SupervisorRuntime>>> = RwLock::new(None);
 
 #[cfg(test)]
 impl SupervisorRuntime {
