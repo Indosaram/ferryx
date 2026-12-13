@@ -40,8 +40,8 @@ import {
 } from "./TerminalCopyMode";
 import { openTerminalToken } from "../lib/linkRouting";
 import { loadFileLinkEditor } from "../lib/fileLinkSettings";
+import { acknowledgeOutcomeOnce, agentOutcomeKey } from "../lib/agentOutcomeAck";
 import {
-  acknowledgeAgentOutcome,
   attachTerminal,
   isStructuredIpcError,
   onNativeTerminalCopyOrInterrupt,
@@ -681,6 +681,15 @@ export function NativeTerminalPane({
 }: NativeTerminalPaneProps): ReactElement {
   const sessionRef = useRef(session);
   useLayoutEffect(() => { sessionRef.current = session; }, [session]);
+  // Each outcome is acknowledged once (agentOutcomeAck); focus and input handlers read the current one.
+  const activityEpisodeId = activity?.episodeId ?? undefined;
+  const activityAckKey = agentOutcomeKey({
+    episodeId: activityEpisodeId, outcome: activity?.outcome, completedAtMs: activity?.completedAtMs,
+  });
+  const activityAckRef = useRef({ key: activityAckKey, episodeId: activityEpisodeId });
+  useLayoutEffect(() => {
+    activityAckRef.current = { key: activityAckKey, episodeId: activityEpisodeId };
+  }, [activityAckKey, activityEpisodeId]);
   const containerRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const scrollbarTrackRef = useRef<HTMLDivElement>(null);
@@ -1385,18 +1394,14 @@ export function NativeTerminalPane({
         if (focused && focused !== inputRef.current && isEditableElement(focused)) return;
         inputRef.current?.focus();
         if (targetSessionId && isTauri()) {
-          acknowledgeAgentOutcome(targetSessionId).catch((error: unknown) => {
-            console.warn("Could not acknowledge the agent outcome on focus", { sessionId: targetSessionId, error });
-          });
+          acknowledgeOutcomeOnce(targetSessionId, activityAckRef.current.key, activityAckRef.current.episodeId);
         }
       };
       const handleSessionInteracted = (event: Event) => {
         const interactedSessionId = (event as CustomEvent<{ sessionId?: string }>).detail?.sessionId;
         if (!interactedSessionId || interactedSessionId !== sessionRef.current?.id) return;
         if (targetSessionId && isTauri()) {
-          acknowledgeAgentOutcome(targetSessionId).catch((error: unknown) => {
-            console.warn("Could not acknowledge the agent outcome on input", { sessionId: targetSessionId, error });
-          });
+          acknowledgeOutcomeOnce(targetSessionId, activityAckRef.current.key, activityAckRef.current.episodeId);
         }
       };
       window.addEventListener("focus", handleWindowFocus);
@@ -1419,13 +1424,10 @@ export function NativeTerminalPane({
 
   // A focused pane has been read: the daemon drops the program's done/error outcome. The local
   // mark is cleared by the store marking the completion seen on the same focus.
-  const activityOutcome = activity?.outcome;
   useEffect(() => {
     if (!active || !visible || !targetSessionId || !isTauri()) return;
-    acknowledgeAgentOutcome(targetSessionId).catch((error: unknown) => {
-      console.warn("Could not acknowledge the agent outcome", { sessionId: targetSessionId, error });
-    });
-  }, [active, activityOutcome, targetSessionId, visible]);
+    acknowledgeOutcomeOnce(targetSessionId, activityAckRef.current.key, activityAckRef.current.episodeId);
+  }, [active, activityAckKey, targetSessionId, visible]);
 
   const measureGeometry = useCallback((): GeometryState | null => {
     const element = viewportRef.current;
