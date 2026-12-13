@@ -478,9 +478,8 @@ export function reportLocalRegistrationFailure(project: RegisteredProject, error
   });
 }
 
-// Restored workspace tabs spawn as soon as the shell mounts, so every stored local project
-// must be registered before the bootstrap is published; otherwise the spawn races the
-// registration and fails with WORKSPACE_NOT_FOUND.
+// Restored workspace tabs spawn as soon as the shell mounts. Boot awaits the active project
+// before publishing the bootstrap, then heals the inactive projects in the background.
 export async function ensureLocalProjectsRegistered(projects: RegisteredProject[]): Promise<void> {
   if (!isTauriRuntime()) return;
   const pending = projects.filter(
@@ -793,13 +792,14 @@ export function App() {
       ]);
       return loadSession().catch(() => null);
     };
+    const savedSessionPromise = loadSessionAfterSubscription();
     void bootTrace("initial.start");
     void withTimeout(getInitialProject(), STARTUP_TIMEOUT_MS, "cmd_project_initial")
       .then(async (startup) => {
         void bootTrace("initial.ok");
         const storedBootstrap = loadProjectBootstrap();
         // loadSession is window-scoped by the backend: a secondary window reads only its own file.
-        const savedSession = await loadSessionAfterSubscription();
+        const savedSession = await savedSessionPromise;
         const recovered = recoverProjectBootstrap(savedSession);
         const prepared = isPrimary
           ? canonicalizeProjectBootstrap(
@@ -813,7 +813,7 @@ export function App() {
         }
         await preloadWorkspaceSnapshots(
           prepared.projects.map((project) => project.workspaceId),
-          async () => savedSession,
+          savedSession,
         ).catch(
           (error) => {
             console.warn("Workspace session preload skipped:", error);
@@ -821,26 +821,29 @@ export function App() {
         );
         triggerSshRegistrationHeal(prepared.projects);
         await withTimeout(
-          ensureLocalProjectsRegistered(prepared.projects),
+          ensureLocalProjectsRegistered(prepared.projects.filter((project) => project.workspaceId === prepared.activeProjectId)),
           STARTUP_TIMEOUT_MS,
           "local workspace registration heal",
         ).catch((error) => {
           console.warn("Local workspace registration heal skipped:", error);
         });
-        if (!cancelled) setBootstrap(prepared);
+        if (!cancelled) {
+          setBootstrap(prepared);
+          void ensureLocalProjectsRegistered(prepared.projects.filter((project) => project.workspaceId !== prepared.activeProjectId));
+        }
       })
       .catch(async (error) => {
         const errorMsg = (error as { message?: string } | null)?.message ?? String(error);
         void bootTrace("initial.error", { message: String(errorMsg).slice(0, 200), details: error });
         if (!cancelled) {
           const storedBootstrap = loadProjectBootstrap();
-          const savedSession = await loadSessionAfterSubscription();
+          const savedSession = await savedSessionPromise;
           const recovered = recoverProjectBootstrap(savedSession);
           if (!isPrimary) {
             const prepared = secondaryWindowBootstrap(storedBootstrap, recovered);
             await preloadWorkspaceSnapshots(
               prepared.projects.map((project) => project.workspaceId),
-              async () => savedSession,
+              savedSession,
             ).catch((preloadError) => {
               console.warn("Workspace session preload fallback skipped:", preloadError);
             });
@@ -869,19 +872,22 @@ export function App() {
             : { projects: [], activeProjectId: "" };
           await preloadWorkspaceSnapshots(
             prepared.projects.map((project) => project.workspaceId),
-            async () => savedSession,
+            savedSession,
           ).catch((preloadError) => {
             console.warn("Workspace session preload fallback skipped:", preloadError);
           });
           triggerSshRegistrationHeal(prepared.projects);
           await withTimeout(
-            ensureLocalProjectsRegistered(prepared.projects),
+            ensureLocalProjectsRegistered(prepared.projects.filter((project) => project.workspaceId === prepared.activeProjectId)),
             STARTUP_TIMEOUT_MS,
             "local workspace registration heal",
           ).catch((error) => {
             console.warn("Local workspace registration heal skipped:", error);
           });
-          if (!cancelled) setBootstrap(prepared);
+          if (!cancelled) {
+            setBootstrap(prepared);
+            void ensureLocalProjectsRegistered(prepared.projects.filter((project) => project.workspaceId !== prepared.activeProjectId));
+          }
         }
       });
     return () => {
@@ -1073,8 +1079,34 @@ function sameStrings(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((value, index) => value === b[index]);
 }
 
-function sameJson(a: unknown, b: unknown): boolean {
-  return a === b || JSON.stringify(a) === JSON.stringify(b);
+function sameOptionalItems<T>(a: readonly T[] | undefined, b: readonly T[] | undefined, equal: (left: T, right: T) => boolean): boolean {
+  return a === b || (a !== undefined && b !== undefined && a.length === b.length && a.every((value, index) => {
+    const other = b[index];
+    return other !== undefined && equal(value, other);
+  }));
+}
+
+function sameTerminalTab(a: NonNullable<FocusedTerminalPayload["tabs"]>[number], b: NonNullable<FocusedTerminalPayload["tabs"]>[number]): boolean {
+  return a === b || (
+    a.id === b.id && a.label === b.label && a.activityState === b.activityState &&
+    a.agentType === b.agentType && a.worktreeSlug === b.worktreeSlug &&
+    a.worktreeLabel === b.worktreeLabel && a.sessionId === b.sessionId && a.running === b.running &&
+    a.providerSession?.key === b.providerSession?.key && a.providerSession?.id === b.providerSession?.id &&
+    a.providerSession?.transcriptPath === b.providerSession?.transcriptPath &&
+    a.providerSession?.launcher === b.providerSession?.launcher
+  );
+}
+
+export function sameFocusedTerminalPayload(a: FocusedTerminalPayload | null, b: FocusedTerminalPayload | null): boolean {
+  if (a === b) return true;
+  if (a === null || b === null) return false;
+  return a.workspaceId === b.workspaceId && a.worktreeSlug === b.worktreeSlug &&
+    a.worktreeLabel === b.worktreeLabel && a.backendSessionId === b.backendSessionId &&
+    a.activeTabId === b.activeTabId && a.tabId === b.tabId &&
+    sameOptionalItems(a.attentionInventory, b.attentionInventory, sameShallow) &&
+    sameOptionalItems(a.sessionAttention, b.sessionAttention, sameShallow) &&
+    sameOptionalItems(a.tabs, b.tabs, sameTerminalTab) &&
+    (a.tabs === a.terminalTabs && b.tabs === b.terminalTabs || sameOptionalItems(a.terminalTabs, b.terminalTabs, sameTerminalTab));
 }
 
 /** The live state when it is the rendered workspace's, else the rendered state of a switch in flight. */
@@ -1082,17 +1114,20 @@ function liveStateOf(views: WorkspaceActivityViews, rendered: WorkspaceState): W
   return views.state.workspaceId === rendered.workspaceId ? views.state : rendered;
 }
 
-const focusedTerminalCache = new WeakMap<WorkspaceActivityViews, {
+const focusedTerminalCache = new WeakMap<WorkspaceState, {
+  parkedSnapshots: WorkspaceActivityViews["parkedSnapshots"];
+  attentionBySessionId: WorkspaceActivityViews["attentionBySessionId"];
   workspaceId: string;
   rendered: WorkspaceState;
   payload: FocusedTerminalPayload | null;
 }>();
 
-function focusedTerminalOf(views: WorkspaceActivityViews, workspaceId: string, rendered: WorkspaceState): FocusedTerminalPayload | null {
-  const cached = focusedTerminalCache.get(views);
-  if (cached && cached.workspaceId === workspaceId && cached.rendered === rendered) return cached.payload;
+export function focusedTerminalOf(views: WorkspaceActivityViews, workspaceId: string, rendered: WorkspaceState): FocusedTerminalPayload | null {
+  const cached = focusedTerminalCache.get(views.state);
+  if (cached && cached.workspaceId === workspaceId && cached.rendered === rendered &&
+    cached.parkedSnapshots === views.parkedSnapshots && cached.attentionBySessionId === views.attentionBySessionId) return cached.payload;
   const payload = deriveFocusedTerminal(workspaceId, liveStateOf(views, rendered), views.parkedSnapshots, views.attentionBySessionId);
-  focusedTerminalCache.set(views, { workspaceId, rendered, payload });
+  focusedTerminalCache.set(views.state, { workspaceId, rendered, parkedSnapshots: views.parkedSnapshots, attentionBySessionId: views.attentionBySessionId, payload });
   return payload;
 }
 
@@ -1354,30 +1389,37 @@ function FocusedTerminalPublisher({
   windowStateVersion: number;
   reportRuntimeError: (error: unknown) => void;
 }): null {
-  const focusedTerminalPayload = useWorkspaceActivity(activity, (views) => focusedTerminalOf(views, workspaceId, state), sameJson);
-  const publishedTerminalPayloadKey = useRef<string | null>(null);
+  const focusedTerminalPayload = useWorkspaceActivity(activity, (views) => focusedTerminalOf(views, workspaceId, state), sameFocusedTerminalPayload);
+  const publishedTerminalPayloadRef = useRef<FocusedTerminalPayload | null>(null);
+  const hasPublishedRef = useRef(false);
+  const retryDelayRef = useRef(100);
   const [focusedTerminalRetry, setFocusedTerminalRetry] = useState(0);
 
   useEffect(() => {
     // One active-desktop selection per app: the focused window publishes it, else the primary.
     if (!isAppStateLeader()) {
-      publishedTerminalPayloadKey.current = null;
+      hasPublishedRef.current = false;
       return;
     }
-    const key = JSON.stringify(focusedTerminalPayload);
-    if (publishedTerminalPayloadKey.current === key) return;
-    publishedTerminalPayloadKey.current = key;
+    if (hasPublishedRef.current && sameFocusedTerminalPayload(publishedTerminalPayloadRef.current, focusedTerminalPayload)) return;
+    publishedTerminalPayloadRef.current = focusedTerminalPayload;
+    hasPublishedRef.current = true;
     let retry: ReturnType<typeof setTimeout> | undefined;
     let settled = false;
-    void Promise.resolve(publishFocusedTerminal(focusedTerminalPayload)).catch((error: unknown) => {
+    void Promise.resolve(publishFocusedTerminal(focusedTerminalPayload)).then(() => {
+      if (!settled) retryDelayRef.current = 100;
+    }).catch((error: unknown) => {
       // An unpublished selection must not count as published, or the remote view keeps the old
       // one until the focus moves again.
-      if (publishedTerminalPayloadKey.current === key) publishedTerminalPayloadKey.current = null;
+      if (publishedTerminalPayloadRef.current === focusedTerminalPayload) hasPublishedRef.current = false;
       const code = toIpcError(error).code;
       // A daemon handing over to its successor answers busy for a moment; the selection is
       // published again once it settles instead of surfacing an error.
       if (code === "DAEMON_BUSY" || code === "HANDOVER_BUSY") {
-        if (!settled) retry = setTimeout(() => setFocusedTerminalRetry((value) => value + 1), 1000);
+        if (!settled) {
+          retry = setTimeout(() => setFocusedTerminalRetry((value) => value + 1), retryDelayRef.current);
+          retryDelayRef.current = Math.min(retryDelayRef.current * 2, 1000);
+        }
         return;
       }
       reportRuntimeError(error);

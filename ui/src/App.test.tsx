@@ -757,14 +757,16 @@ describe("App project workspace flow", () => {
     }));
   });
 
-  it("awaits the local registration heal before publishing the bootstrap in both boot branches", () => {
+  it("awaits the active local registration heal before publishing the bootstrap in both boot branches", () => {
     const appSource = readFileSync(resolve(import.meta.dirname ?? ".", "App.tsx"), "utf-8");
     const branches = appSource.split("triggerSshRegistrationHeal(prepared.projects);").slice(1);
     expect(branches).toHaveLength(2);
     for (const branch of branches) {
       const upToBootstrap = branch.slice(0, branch.indexOf("setBootstrap(prepared)"));
       expect(upToBootstrap).toContain("await withTimeout(");
-      expect(upToBootstrap).toContain("ensureLocalProjectsRegistered(prepared.projects)");
+      expect(upToBootstrap).toContain("ensureLocalProjectsRegistered(prepared.projects.filter((project) => project.workspaceId === prepared.activeProjectId))");
+      const afterBootstrap = branch.slice(branch.indexOf("setBootstrap(prepared)"));
+      expect(afterBootstrap).toContain("ensureLocalProjectsRegistered(prepared.projects.filter((project) => project.workspaceId !== prepared.activeProjectId))");
     }
   });
 

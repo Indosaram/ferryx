@@ -182,13 +182,13 @@ function prepareDiskRestoredState(workspaceId: string, state: WorkspaceState): W
 
 export async function preloadWorkspaceSnapshots(
   workspaceIds: readonly string[],
-  loadSessionFn: () => Promise<unknown> = loadSession,
+  session: PersistedWorkspaceSession | null | (() => Promise<unknown>) = loadSession,
   listLiveBackendSessionIdsFn: UseWorkspaceRestoreOptions["listLiveBackendSessionIdsFn"] =
     defaultListLiveBackendSessionIds,
   hostBootTimeMsFn: () => Promise<number | null> = getHostBootTimeMs,
 ): Promise<void> {
   switchDebug("workspace.preload.start", { workspaceIds });
-  const persistedSession = (await loadSessionFn()) as PersistedWorkspaceSession | null;
+  const persistedSession = (typeof session === "function" ? await session() : session) as PersistedWorkspaceSession | null;
   if (!persistedSession) {
     switchDebug("workspace.preload.empty", { workspaceIds });
     for (const workspaceId of workspaceIds) {

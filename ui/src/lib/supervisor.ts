@@ -2,7 +2,7 @@
 // daemon emits `supervisor_changed`. Never polls; a short timer only expires the "acting" glow.
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { EMPTY_SNAPSHOT, nextSupervisionExpiry, normalizeSnapshot, type SupervisorSnapshot } from "./supervisorModel";
 import { moveRefusal, type SupervisorCallResult, type SupervisorMoveResult, type UnifiedSupervisorClient, type UnifiedSupervisorView } from "./unifiedSupervisor";
 
@@ -218,17 +218,25 @@ export function resetLastUnifiedSupervisorForTest() {
 export function useSupervisor(): { snapshot: SupervisorSnapshot; now: number; lastUnified: UnifiedSupervisorView | null } {
   const current = useSyncExternalStore(subscribe, () => snapshot, () => snapshot);
   const [now, setNow] = useState(() => Date.now());
+  const hadActiveExpiryRef = useRef(false);
   useEffect(() => {
     void startSupervisorFeed();
   }, []);
   useEffect(() => {
-    // A new snapshot restarts the clock once; the expiry timer below only advances it.
-    setNow(Date.now());
+    const currentNow = Date.now();
+    const hasActiveExpiry = nextSupervisionExpiry(current, currentNow) !== null;
+    if (hasActiveExpiry || hadActiveExpiryRef.current) setNow(currentNow);
+    hadActiveExpiryRef.current = hasActiveExpiry;
   }, [current]);
   useEffect(() => {
-    const expiry = nextSupervisionExpiry(current, now);
+    const currentNow = Date.now();
+    const expiry = nextSupervisionExpiry(current, currentNow);
     if (expiry === null) return;
-    const timer = setTimeout(() => setNow(Date.now()), expiry - now + 16);
+    const timer = setTimeout(() => {
+      const expiredNow = Date.now();
+      hadActiveExpiryRef.current = nextSupervisionExpiry(current, expiredNow) !== null;
+      setNow(expiredNow);
+    }, expiry - currentNow + 16);
     return () => clearTimeout(timer);
   }, [current, now]);
   return { snapshot: current, now, lastUnified };
