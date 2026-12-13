@@ -5218,6 +5218,9 @@ pub enum SupervisorGoalError {
     Invalid(String),
     #[error("{0}")]
     Storage(String),
+    /// A legacy goal action on a lane that is legacy history: only an adoption moves its work.
+    #[error("{0}")]
+    LegacyLaneHistorical(String),
 }
 
 impl SupervisorGoalError {
@@ -5226,6 +5229,7 @@ impl SupervisorGoalError {
             Self::Unavailable => "SUPERVISOR_UNAVAILABLE",
             Self::NotFound(_) => "NOT_FOUND",
             Self::Conflict(_) => "REQUEST_CONFLICT",
+            Self::LegacyLaneHistorical(_) => ferryx_hub::lanes::runner::LEGACY_LANE_HISTORICAL,
             Self::Invalid(_) => "INVALID_REQUEST",
             Self::Storage(_) => "INTERNAL",
         }
@@ -5475,9 +5479,8 @@ async fn apply_goal_action(
         Action::Approve { lane_key } => {
             // The legacy goal loop that sent an approved proposal is gone: an unadopted legacy
             // lane is history, and only an adoption moves its work on. Nothing is sent.
-            return Err(SupervisorGoalError::Conflict(format!(
-                "{}: lane {lane_key} is under a legacy goal, which is history; adopt it to continue",
-                ferryx_hub::lanes::runner::LEGACY_LANE_HISTORICAL
+            return Err(SupervisorGoalError::LegacyLaneHistorical(format!(
+                "lane {lane_key} is under a legacy goal, which is history; adopt it to continue"
             )));
         }
         Action::Discard { lane_key } => {
@@ -5860,6 +5863,7 @@ impl Generation {
 fn spawn_supervisor_dispatcher(
     launch: &HubLaunch,
     idle: Arc<ferryx_hub::supervisor::receipts::IdleLedger>,
+    mut converted: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     // Each generation is one holder term: its fence reaches every daemon before a dispatch.
     let fence_gate = crate::agent_control::fence::dispatcher_fence_gate(
@@ -5880,7 +5884,12 @@ fn spawn_supervisor_dispatcher(
     }));
     // Lanes on a paired host are launched, checked and overseen through that host.
     ferryx_hub::paired_lane::install(Arc::new(paired_lane::PairedLanes(launch.bridge.clone())));
-    tokio::spawn(dispatcher.run(ferryx_hub::supervisor::dispatcher::dispatch_wake()))
+    tokio::spawn(async move {
+        // Not before the generation's startup conversion finished (bounded by its drain). A
+        // conversion task that ended without a word (the generation is stopping) frees it too.
+        let _ = converted.wait_for(|done| *done).await;
+        dispatcher.run(ferryx_hub::supervisor::dispatcher::dispatch_wake()).await;
+    })
 }
 
 /// Settles the supervisor PTY run bound to a local pane from an idle reading of it. Noted in
@@ -6038,14 +6047,56 @@ fn settles_of(
     }
 }
 
-/// Clears the legacy turn of a pane that settled and wakes a waiting startup conversion.
-fn settle_legacy_turn(pool: &ferryx_hub::goals::SqlitePool, session_id: String) {
+/// Clears the legacy turn of a pane that settled and wakes a waiting startup conversion. Once
+/// the generation's conversion finished no legacy turn can be running (it waited for each one
+/// or marked it `uncertain`, and nothing sends a new one), so `converted` skips the write.
+fn settle_legacy_turn(
+    pool: &ferryx_hub::goals::SqlitePool,
+    converted: &tokio::sync::watch::Receiver<bool>,
+    session_id: String,
+) {
+    if *converted.borrow() {
+        return;
+    }
     let pool = pool.clone();
     tokio::spawn(async move {
         if let Err(error) = ferryx_hub::supervisor::cutover::settle_legacy_turn(&pool, &session_id).await {
             tracing::warn!(%error, session_id = %session_id, "a settled legacy turn was not cleared");
         }
     });
+}
+
+/// The settles of the latest reading of every pane: at generation start (readings published
+/// while no generation listened) and after the observer lagged (readings it dropped). A pane
+/// working or blocked now is remembered in `worked`, so its next idle reading ends its turn. A
+/// pane idle now, without a pending prompt, settles its supervisor run (`settle_run`) and
+/// whatever legacy turn was sent to it: no code sends a legacy turn any more, so an idle pane's
+/// legacy turn has ended, whether it ended before this generation or while readings were lost.
+/// The legacy clears are awaited, so a waiting startup conversion sees them before it rereads.
+async fn sweep_latest(
+    pool: &ferryx_hub::goals::SqlitePool,
+    worked: &mut std::collections::HashSet<String>,
+    converted: &tokio::sync::watch::Receiver<bool>,
+    readings: impl IntoIterator<Item = crate::agent_control::events::AgentObservation>,
+    mut settle_run: impl FnMut(&crate::agent_control::events::AgentObservation),
+) {
+    for latest in readings {
+        if matches!(latest.state, AgentControlState::Working | AgentControlState::Blocked) {
+            worked.insert(latest.session_id.clone());
+            continue;
+        }
+        if !matches!(latest.state, AgentControlState::Idle) || latest.prompt_id.is_some() {
+            continue;
+        }
+        worked.remove(&latest.session_id);
+        settle_run(&latest);
+        if *converted.borrow() {
+            continue;
+        }
+        if let Err(error) = ferryx_hub::supervisor::cutover::settle_legacy_turn(pool, &latest.session_id).await {
+            tracing::warn!(%error, session_id = %latest.session_id, "a settled legacy turn was not cleared");
+        }
+    }
 }
 
 /// Lane oversight, the one silence system of every supervised lane (dispatched or handed
@@ -6104,19 +6155,22 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
     // observer leaves them to it instead of sending a second notice under the pane id.
     let omo_polled = ferryx_hub::sessions::omo_poll::enabled();
     tasks.push(tokio::spawn(ferryx_hub::sessions::omo_poll::run(Arc::clone(&launch.hub))));
+    // The generation's one-shot conversion from the legacy intake. `converted` turns true once it
+    // finished; the dispatcher waits for it, and the observer stops clearing legacy turns then.
+    let (conversion_done, converted) = tokio::sync::watch::channel(false);
+    let watch_converted = converted.clone();
     tasks.push(tokio::spawn(async move {
         let mut agents = std::collections::HashMap::new();
         let mut runs = std::collections::HashMap::new();
         let mut worked = std::collections::HashSet::new();
-        // Subscribed above, before this sweep: an idle reading that ended a supervisor run
-        // while no hub generation was listening (a hub stop and start under a running daemon)
-        // still settles it. A reading published after the subscription is also seen by the
-        // loop; a second settle of the same run is a no-op.
-        for latest in watch_bus.snapshot() {
-            if matches!(latest.state, AgentControlState::Idle) && latest.prompt_id.is_none() {
-                settle_pty_run(&watch_hub.pool, &watch_idle, &instance, &latest);
-            }
-        }
+        // Subscribed above, before this sweep: an idle reading that ended a supervisor run or a
+        // legacy turn while no hub generation was listening (a hub stop and start under a
+        // running daemon) still settles it, and a pane already working is remembered. A reading
+        // published after the subscription is also seen by the loop; a second settle is a no-op.
+        sweep_latest(&watch_hub.pool, &mut worked, &watch_converted, watch_bus.snapshot(), |latest| {
+            settle_pty_run(&watch_hub.pool, &watch_idle, &instance, latest);
+        })
+        .await;
         loop {
             match events.recv().await {
                 Ok(observation) => {
@@ -6126,7 +6180,7 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
                         settle_pty_run(&watch_hub.pool, &watch_idle, &instance, &observation);
                     }
                     if settles.legacy_turn {
-                        settle_legacy_turn(&watch_hub.pool, observation.session_id.clone());
+                        settle_legacy_turn(&watch_hub.pool, &watch_converted, observation.session_id.clone());
                     }
                     panel_autonomy::observed(watch_server.remote_state(), &observation);
                     let run = state_run(&mut runs, &observation);
@@ -6135,23 +6189,22 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    // Readings were dropped, maybe an idle one that ends a supervisor run:
+                    // Readings were dropped, maybe an idle one that ends a run or a legacy turn:
                     // settle against the latest reading of every pane instead.
-                    for latest in watch_bus.snapshot() {
-                        if matches!(latest.state, AgentControlState::Idle) && latest.prompt_id.is_none() {
-                            settle_pty_run(&watch_hub.pool, &watch_idle, &instance, &latest);
-                        }
-                    }
+                    sweep_latest(&watch_hub.pool, &mut worked, &watch_converted, watch_bus.snapshot(), |latest| {
+                        settle_pty_run(&watch_hub.pool, &watch_idle, &instance, latest);
+                    })
+                    .await;
                     continue;
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
     }));
-    // The one-shot conversion from the legacy intake: started after the observer above, which
-    // clears each legacy turn still running in a pane when that pane settles and so ends the
-    // conversion's wait. Nothing waits for it: no code starts a legacy turn, and the dispatcher
-    // and wakes below consult no intake record.
+    // Started after the observer above, which clears each legacy turn still running in a pane
+    // when that pane settles and so ends the conversion's wait (bounded by LEGACY_TURN_DRAIN).
+    // No worker is dispatched until it finished: a new worker never shares a cwd with a legacy
+    // turn the conversion is still waiting for.
     let conversion_pool = launch.hub.pool.clone();
     tasks.push(tokio::spawn(async move {
         if let Err(error) =
@@ -6159,8 +6212,9 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
         {
             tracing::warn!(%error, "the legacy intake conversion did not finish; the next hub start retries it");
         }
+        conversion_done.send_replace(true);
     }));
-    tasks.push(spawn_supervisor_dispatcher(launch, idle));
+    tasks.push(spawn_supervisor_dispatcher(launch, idle, converted));
     tasks.push(spawn_supervisor_change_forwarder(launch));
     tasks.push(spawn_supervisor_wakes(launch));
     tasks.push(spawn_claim_due_driver(launch));
@@ -6515,15 +6569,20 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
             }
         }));
     }
-    // Lane events run only in the supervisor engine with its work tools, whatever chat platform
-    // is configured. Without an engine (a hub without `FERRYX_HUB_MHC_SUPERVISOR`) they stay
-    // queued: no other model answers them.
-    if let Some(engine) = mhc_supervisor.clone() {
+    // Lane events run as model turns only in the supervisor engine with its work tools, whatever
+    // chat platform is configured. Without an engine (a hub without `FERRYX_HUB_MHC_SUPERVISOR`)
+    // they go to the owner through the report gate as received: no other model answers them,
+    // and none is stranded.
+    {
         let pool = launch.hub.pool.clone();
         let (owner, fallback) = (lead_owner.clone(), lead_fallback.clone());
+        let engine = mhc_supervisor.clone();
         tasks.push(tokio::spawn(async move {
             let lead = ferryx_hub::lanes::lead::resolve(&pool, &owner, &fallback).await;
-            ferryx_hub::supervisor::system_work::serve(pool, engine, lead).await;
+            match engine {
+                Some(engine) => ferryx_hub::supervisor::system_work::serve(pool, engine, lead).await,
+                None => ferryx_hub::supervisor::system_work::serve_without_engine(pool, lead).await,
+            }
         }));
     }
     // The Slack side of delivery: commitment and report-lesson sweeps and the Slack outbox.
@@ -7867,11 +7926,8 @@ mod tests {
         let refused = apply_goal_action(&pool, Action::Approve { lane_key: "ledger".into() })
             .await
             .unwrap_err();
-        assert!(
-            matches!(&refused, SupervisorGoalError::Conflict(message)
-                if message.starts_with(ferryx_hub::lanes::runner::LEGACY_LANE_HISTORICAL)),
-            "{refused}"
-        );
+        assert!(matches!(&refused, SupervisorGoalError::LegacyLaneHistorical(_)), "{refused}");
+        assert_eq!(refused.code(), ferryx_hub::lanes::runner::LEGACY_LANE_HISTORICAL);
         assert_eq!(contract_of(&pool, "ledger").await.unwrap().unwrap(), before);
     }
 
@@ -9597,6 +9653,80 @@ mod tests {
         asking.state = AgentControlState::Idle;
         asking.prompt_id = Some("p1".into());
         assert_eq!(settles_of(&mut worked, &asking), none);
+    }
+
+    /// A legacy turn that ended while no generation listened (its pane is already idle at start)
+    /// is settled by the generation's startup sweep, so the conversion that waits for it ends at
+    /// once instead of at its 10-minute drain; a pane already working is remembered, so its idle
+    /// reading in the loop ends its turn too. After the conversion nothing is cleared any more.
+    #[tokio::test]
+    async fn the_startup_sweep_settles_a_legacy_turn_that_ended_before_the_generation() {
+        use crate::agent_control::events::AgentObservation;
+        use crate::agent_control::{AgentStateSource, AgentTier};
+        use ferryx_hub::goals::contract::{contract_of, set_contract, set_proposal, RequirementSpec};
+        use ferryx_hub::goals::{GoalMode, ProposalState};
+        let reading = |session: &str, state: AgentControlState| AgentObservation {
+            sequence: 1,
+            session_id: session.into(),
+            state,
+            state_source: AgentStateSource::Provider,
+            tier: AgentTier::Native,
+            prompt_id: None,
+            kind: None,
+            screen_revision: None,
+            state_since_ms: None,
+            screen_changed_at_ms: None,
+            read: false,
+            completed_at_ms: None,
+            last_seen_at_ms: None,
+            lease_expires_at_ms: None,
+        };
+        let pool = ferryx_hub::storage::memory().await.unwrap();
+        for (lane, pane) in [("ledger", "pane-done"), ("nightly", "pane-busy")] {
+            ferryx_hub::lanes::state::insert_lane(&pool, lane, "Legacy", "lead", "/repo", "file marker")
+                .await
+                .unwrap();
+            let requirement = RequirementSpec { id: "r1".into(), text: "runs".into(), verifier: "true".into() };
+            set_contract(&pool, lane, &[requirement], GoalMode::Full, 5).await.unwrap();
+            ferryx_hub::lanes::state::set_pane(&pool, lane, pane).await.unwrap();
+            set_proposal(&pool, lane, "run the tests", &[], ProposalState::Sent, None).await.unwrap();
+        }
+        let (done, converted) = tokio::sync::watch::channel(false);
+        let mut worked = std::collections::HashSet::new();
+        let mut runs = Vec::new();
+        sweep_latest(
+            &pool,
+            &mut worked,
+            &converted,
+            [reading("pane-done", AgentControlState::Idle), reading("pane-busy", AgentControlState::Working)],
+            |latest| runs.push(latest.session_id.clone()),
+        )
+        .await;
+        assert_eq!(runs, ["pane-done"], "the idle pane's run settles");
+        assert!(worked.contains("pane-busy"), "the working pane is remembered");
+        assert!(contract_of(&pool, "ledger").await.unwrap().unwrap().proposal.is_none(), "the ended turn is cleared");
+
+        // The working pane's idle reading in the loop ends its turn; the conversion that waited
+        // for it then finishes long before its drain, with nothing expired.
+        let conversion = tokio::spawn({
+            let pool = pool.clone();
+            async move { ferryx_hub::supervisor::cutover::convert_at_startup(&pool, LEGACY_TURN_DRAIN).await }
+        });
+        let idle = reading("pane-busy", AgentControlState::Idle);
+        assert_eq!(settles_of(&mut worked, &idle), Settles { pty_run: true, legacy_turn: true });
+        assert!(ferryx_hub::supervisor::cutover::settle_legacy_turn(&pool, "pane-busy").await.unwrap());
+        let finished = tokio::time::timeout(std::time::Duration::from_secs(10), conversion)
+            .await
+            .expect("the conversion ends with the settle, not the drain")
+            .unwrap()
+            .unwrap();
+        assert!(finished.expired.is_empty(), "{finished:?}");
+
+        // After the conversion the sweep clears nothing.
+        done.send_replace(true);
+        set_proposal(&pool, "ledger", "left over", &[], ProposalState::Sent, None).await.unwrap();
+        sweep_latest(&pool, &mut worked, &converted, [reading("pane-done", AgentControlState::Idle)], |_| {}).await;
+        assert!(contract_of(&pool, "ledger").await.unwrap().unwrap().proposal.is_some(), "no write after the conversion");
     }
 
     /// approve_rerun is holder-only on control.sock; the status read and a serving daemon are
