@@ -435,13 +435,15 @@ fn batch_mark_read_impl(
             .pool
             .get()
             .map_err(|e| MailFfiError::Pool(e.to_string()))?;
+        let tx = conn.unchecked_transaction()?;
         for account_id in &succeeded_accounts {
             if let Some(ids) = outbox_ids_by_account.get(account_id) {
                 for id in ids {
-                    ferryx_mail_core::services::offline_queue::remove_mutation(&conn, id)?;
+                    ferryx_mail_core::services::offline_queue::remove_mutation(&tx, id)?;
                 }
             }
         }
+        tx.commit()?;
     }
 
     Ok(json!({ "batched": true }))

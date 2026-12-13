@@ -19,6 +19,20 @@ fn attachment_cache_dir(ctx: &crate::state::AppCtx) -> Result<PathBuf> {
     Ok(mail_root.join("AttachmentCache"))
 }
 
+/// Runs one synchronous SQLite step on Tokio's blocking pool so async compose
+/// and outbox tasks never acquire the global pool mutex or perform disk I/O on
+/// a runtime worker thread.
+async fn with_db_blocking<T, F>(ctx: &std::sync::Arc<crate::state::AppCtx>, work: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&rusqlite::Connection) -> Result<T> + Send + 'static,
+{
+    let ctx = std::sync::Arc::clone(ctx);
+    tokio::task::spawn_blocking(move || ctx.with_db(work))
+        .await
+        .map_err(|e| MailFfiError::Internal(format!("compose db join error: {e}")))?
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ComposeEmailRequest {
     pub account_id: String,
@@ -607,12 +621,16 @@ pub(crate) async fn send_now(
     {
         Ok(()) => Ok(serde_json::json!({"status": "sent"}).to_string()),
         Err(err) if use_xoauth2 && is_oauth_auth_error(&err) => {
-            let _ = ctx.with_db(|conn| {
-                Ok(conn.execute(
-                    "UPDATE accounts SET oauth2_expires_at = '1970-01-01T00:00:00Z' WHERE id = ?1",
-                    [&request.account_id],
-                ))
-            });
+            let _ = with_db_blocking(&ctx, {
+                let account_id = request.account_id.clone();
+                move |conn| {
+                    Ok(conn.execute(
+                        "UPDATE accounts SET oauth2_expires_at = '1970-01-01T00:00:00Z' WHERE id = ?1",
+                        [&account_id],
+                    ))
+                }
+            })
+            .await;
             if let Ok(refreshed_creds) =
                 smtp_credentials_async(&ctx, &request.account_id).await
             {
@@ -636,10 +654,10 @@ pub(crate) async fn send_now(
                 {
                     Ok(()) => Ok(serde_json::json!({"status": "sent"}).to_string()),
                     Err(MailFfiError::Core(ferryx_mail_core::error::AppError::DeliveryUncertain(error))) => {
-                        ctx.with_db(|conn| queue_uncertain_delivery(conn, &request, &error))
+                        with_db_blocking(&ctx, move |conn| queue_uncertain_delivery(conn, &request, &error)).await
                     }
                     Err(retry_err) if is_network_error(&retry_err) => {
-                        ctx.with_db(|conn| queue_to_outbox(conn, &request))?;
+                        with_db_blocking(&ctx, move |conn| queue_to_outbox(conn, &request)).await?;
                         Ok(serde_json::json!({"status": "queued"}).to_string())
                     }
                     Err(retry_err) => Err(retry_err),
@@ -649,10 +667,10 @@ pub(crate) async fn send_now(
             }
         }
         Err(MailFfiError::Core(ferryx_mail_core::error::AppError::DeliveryUncertain(error))) => {
-            ctx.with_db(|conn| queue_uncertain_delivery(conn, &request, &error))
+            with_db_blocking(&ctx, move |conn| queue_uncertain_delivery(conn, &request, &error)).await
         }
         Err(err) if is_network_error(&err) => {
-            ctx.with_db(|conn| queue_to_outbox(conn, &request))?;
+            with_db_blocking(&ctx, move |conn| queue_to_outbox(conn, &request)).await?;
             Ok(serde_json::json!({"status": "queued"}).to_string())
         }
         Err(err) => Err(err),
@@ -1020,10 +1038,10 @@ pub extern "C" fn MahoMailFlushOutbox(
     accept_read_call(move || {
         accept_read(callback, user_data, move |ctx| {
             Box::pin(async move {
-                // The connection guard is `!Send`: each database step takes it
-                // for that step only, so it is never held across an SMTP send.
-                ctx.with_db(recover_interrupted_outbox)?;
-                let pending = ctx.with_db(|conn| {
+                // Each database step runs on the blocking pool so it never holds
+                // the connection mutex on a Tokio worker or across an SMTP send.
+                let pending = with_db_blocking(&ctx, |conn| {
+                    recover_interrupted_outbox(conn)?;
                     let mut stmt = conn.prepare(
                         "SELECT id, account_id, to_addresses, cc_addresses, bcc_addresses, subject, body_html, body_text, in_reply_to, email_references, attachments_json
                          FROM outbox
@@ -1061,7 +1079,8 @@ pub extern "C" fn MahoMailFlushOutbox(
                         .filter_map(|r| r.ok())
                         .collect();
                     Ok(rows)
-                })?;
+                })
+                .await?;
 
                 if pending.is_empty() {
                     return serde_json::to_string(&0u32).map_err(MailFfiError::from);
@@ -1112,13 +1131,17 @@ pub extern "C" fn MahoMailFlushOutbox(
                                 .unwrap_or_default();
 
                         let (creds, use_xoauth2, from) = {
-                            let claimed = ctx.with_db(|conn| {
-                                conn.execute(
-                                    "UPDATE outbox SET status = 'sending', updated_at = datetime('now') WHERE id = ?1 AND (status = 'queued' OR (status = 'failed' AND retry_count < max_retries))",
-                                    rusqlite::params![id],
-                                )
-                                .map_err(MailFfiError::from)
-                            })?;
+                            let claimed = with_db_blocking(&ctx, {
+                                let id = id.clone();
+                                move |conn| {
+                                    conn.execute(
+                                        "UPDATE outbox SET status = 'sending', updated_at = datetime('now') WHERE id = ?1 AND (status = 'queued' OR (status = 'failed' AND retry_count < max_retries))",
+                                        rusqlite::params![id],
+                                    )
+                                    .map_err(MailFfiError::from)
+                                }
+                            })
+                            .await?;
                             if claimed == 0 {
                                 continue;
                             }
@@ -1131,12 +1154,16 @@ pub extern "C" fn MahoMailFlushOutbox(
                                 }
                                 Err(e) => {
                                     let err_msg = e.to_string();
-                                    let _ = ctx.with_db(|conn| {
-                                        Ok(conn.execute(
-                                            "UPDATE outbox SET status = 'failed', last_error = ?1, retry_count = retry_count + 1, updated_at = datetime('now') WHERE id = ?2",
-                                            rusqlite::params![err_msg, id],
-                                        ))
-                                    });
+                                    let _ = with_db_blocking(&ctx, {
+                                        let id = id.clone();
+                                        move |conn| {
+                                            Ok(conn.execute(
+                                                "UPDATE outbox SET status = 'failed', last_error = ?1, retry_count = retry_count + 1, updated_at = datetime('now') WHERE id = ?2",
+                                                rusqlite::params![err_msg, id],
+                                            ))
+                                        }
+                                    })
+                                    .await;
                                     continue;
                                 }
                             }
@@ -1161,44 +1188,62 @@ pub extern "C" fn MahoMailFlushOutbox(
                         .await
                         {
                             Ok(()) => {
-                                let _ = ctx.with_db(|conn| {
-                                    Ok(conn.execute(
-                                        "UPDATE outbox SET status = 'sent', updated_at = datetime('now') WHERE id = ?1",
-                                        rusqlite::params![id],
-                                    ))
-                                });
+                                let _ = with_db_blocking(&ctx, {
+                                    let id = id.clone();
+                                    move |conn| {
+                                        Ok(conn.execute(
+                                            "UPDATE outbox SET status = 'sent', updated_at = datetime('now') WHERE id = ?1",
+                                            rusqlite::params![id],
+                                        ))
+                                    }
+                                })
+                                .await;
                                 total_sent_count += 1;
                                 log::info!("Outbox: sent email {}", id);
                             }
                             Err(MailFfiError::Core(ferryx_mail_core::error::AppError::DeliveryUncertain(error))) => {
-                                ctx.with_db(|conn| {
-                                    conn.execute(
-                                        "UPDATE outbox SET status='uncertain', last_error=?1, updated_at=datetime('now') WHERE id=?2",
-                                        rusqlite::params![error, id],
-                                    )
-                                    .map_err(MailFfiError::from)
-                                })?;
+                                with_db_blocking(&ctx, {
+                                    let id = id.clone();
+                                    move |conn| {
+                                        conn.execute(
+                                            "UPDATE outbox SET status='uncertain', last_error=?1, updated_at=datetime('now') WHERE id=?2",
+                                            rusqlite::params![error, id],
+                                        )
+                                        .map_err(MailFfiError::from)
+                                    }
+                                })
+                                .await?;
                             }
                             Err(e) => {
                                 if is_auth_error(&e) {
-                                    let _ = ctx.with_db(|conn| {
-                                        Ok(conn.execute(
-                                            "UPDATE outbox SET status = 'failed', last_error = ?1, retry_count = max_retries, updated_at = datetime('now') WHERE id = ?2",
-                                            rusqlite::params![e.to_string(), id],
-                                        ))
-                                    });
+                                    let err_msg = e.to_string();
+                                    let _ = with_db_blocking(&ctx, {
+                                        let id = id.clone();
+                                        move |conn| {
+                                            Ok(conn.execute(
+                                                "UPDATE outbox SET status = 'failed', last_error = ?1, retry_count = max_retries, updated_at = datetime('now') WHERE id = ?2",
+                                                rusqlite::params![err_msg, id],
+                                            ))
+                                        }
+                                    })
+                                    .await;
                                     log::warn!(
                                         "Outbox: auth error for email {}, exhausting retries: {}",
                                         id,
                                         e
                                     );
                                 } else {
-                                    let _ = ctx.with_db(|conn| {
-                                        Ok(conn.execute(
-                                            "UPDATE outbox SET status = 'failed', last_error = ?1, retry_count = retry_count + 1, updated_at = datetime('now') WHERE id = ?2",
-                                            rusqlite::params![e.to_string(), id],
-                                        ))
-                                    });
+                                    let err_msg = e.to_string();
+                                    let _ = with_db_blocking(&ctx, {
+                                        let id = id.clone();
+                                        move |conn| {
+                                            Ok(conn.execute(
+                                                "UPDATE outbox SET status = 'failed', last_error = ?1, retry_count = retry_count + 1, updated_at = datetime('now') WHERE id = ?2",
+                                                rusqlite::params![err_msg, id],
+                                            ))
+                                        }
+                                    })
+                                    .await;
                                     log::error!("Outbox: failed to send email {}: {}", id, e);
                                 }
                             }
@@ -1206,12 +1251,13 @@ pub extern "C" fn MahoMailFlushOutbox(
                     }
                 }
 
-                let _ = ctx.with_db(|conn| {
+                let _ = with_db_blocking(&ctx, |conn| {
                     Ok(conn.execute(
                         "DELETE FROM outbox WHERE status = 'sent' AND updated_at < datetime('now', '-7 days')",
                         [],
                     ))
-                });
+                })
+                .await;
 
                 serde_json::to_string(&total_sent_count).map_err(MailFfiError::from)
             })
@@ -1248,14 +1294,19 @@ pub extern "C" fn MahoMailDownloadAttachment(
                 // is never held across the IMAP fetch below.
                 let temp_dir = attachment_cache_dir(&ctx)?;
 
-                let (folder_path, epoch): (String, i64) = ctx.with_db(|conn| {
-                    conn.query_row(
-                        "SELECT path, uid_validity FROM folders WHERE id = ?1 AND account_id = ?2",
-                        rusqlite::params![folder_id, account_id],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .map_err(MailFfiError::from)
-                })?;
+                let (folder_path, epoch): (String, i64) = with_db_blocking(&ctx, {
+                    let folder_id = folder_id.clone();
+                    let account_id = account_id.clone();
+                    move |conn| {
+                        conn.query_row(
+                            "SELECT path, uid_validity FROM folders WHERE id = ?1 AND account_id = ?2",
+                            rusqlite::params![folder_id, account_id],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .map_err(MailFfiError::from)
+                    }
+                })
+                .await?;
                 let uid = u32::try_from(email_uid).ok().filter(|uid| *uid > 0)
                     .ok_or(MailFfiError::InvalidArg("email_uid"))?;
                 let safe_filename =
@@ -1312,12 +1363,16 @@ pub extern "C" fn MahoMailDownloadAttachment(
                         if resolved.account.auth_type.starts_with("oauth2")
                             && is_oauth_auth_error(&err) =>
                     {
-                        let _ = ctx.with_db(|conn| {
-                            Ok(conn.execute(
-                                "UPDATE accounts SET oauth2_expires_at = '1970-01-01T00:00:00Z' WHERE id = ?1",
-                                [&account_id],
-                            ))
-                        });
+                        let _ = with_db_blocking(&ctx, {
+                            let account_id = account_id.clone();
+                            move |conn| {
+                                Ok(conn.execute(
+                                    "UPDATE accounts SET oauth2_expires_at = '1970-01-01T00:00:00Z' WHERE id = ?1",
+                                    [&account_id],
+                                ))
+                            }
+                        })
+                        .await;
                         let refreshed = tokio::task::spawn_blocking({
                             let pool = ctx.pool.clone();
                             let key = ctx.credential_key;
@@ -1620,19 +1675,23 @@ pub extern "C" fn MahoMailDelegateEmail(
             Box::pin(async move {
                 // The connection guard is `!Send`: taken per database step so it
                 // is never held across the SMTP send below.
-                let (subject, from_address, body_text, body_html) = ctx.with_db(|conn| {
-                    conn.query_row(
-                        "SELECT subject, from_address, COALESCE(body_text, snippet), body_html FROM emails WHERE id = ?1",
-                        [&request.email_id],
-                        |row| Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, Option<String>>(2)?,
-                            row.get::<_, Option<String>>(3)?,
-                        )),
-                    )
-                    .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e)))
-                })?;
+                let (subject, from_address, body_text, body_html) = with_db_blocking(&ctx, {
+                    let email_id = request.email_id.clone();
+                    move |conn| {
+                        conn.query_row(
+                            "SELECT subject, from_address, COALESCE(body_text, snippet), body_html FROM emails WHERE id = ?1",
+                            [&email_id],
+                            |row| Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, Option<String>>(2)?,
+                                row.get::<_, Option<String>>(3)?,
+                            )),
+                        )
+                        .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e)))
+                    }
+                })
+                .await?;
 
                 let fwd_subject = if subject.to_lowercase().starts_with("fwd:") {
                     subject
@@ -1691,30 +1750,35 @@ pub extern "C" fn MahoMailDelegateEmail(
                 )
                 .await?;
 
-                let info: Option<(String, String)> = ctx.with_db(|conn| {
-                    Ok(conn
-                        .query_row("SELECT provider, model FROM ai_configs LIMIT 1", [], |row| {
-                            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                        })
-                        .ok())
-                })?;
-                let (prov, mdl) = info
-                    .as_ref()
-                    .map(|(p, m)| (p.as_str(), m.as_str()))
-                    .unwrap_or(("unknown", ""));
-                let id = uuid::Uuid::new_v4().to_string();
-                let input_summary = if fwd_subject.len() > 100 {
-                    &fwd_subject[..100]
-                } else {
-                    &fwd_subject
-                };
-                let output_summary = format!("Delegated to {}", request.delegate_to);
-                let _ = ctx.with_db(|conn| {
-                    Ok(conn.execute(
-                        "INSERT INTO ai_action_log (id, account_id, email_id, action_type, provider, model, input_summary, output_summary, status) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                        rusqlite::params![id, request.account_id, request.email_id, "delegation", prov, mdl, input_summary, output_summary, "success"],
-                    ))
-                });
+                let _ = with_db_blocking(&ctx, {
+                    let account_id = request.account_id.clone();
+                    let email_id = request.email_id.clone();
+                    let delegate_to = request.delegate_to.clone();
+                    move |conn| {
+                        let info: Option<(String, String)> = conn
+                            .query_row("SELECT provider, model FROM ai_configs LIMIT 1", [], |row| {
+                                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                            })
+                            .ok();
+                        let (prov, mdl) = info
+                            .as_ref()
+                            .map(|(p, m)| (p.as_str(), m.as_str()))
+                            .unwrap_or(("unknown", ""));
+                        let id = uuid::Uuid::new_v4().to_string();
+                        let input_summary = if fwd_subject.len() > 100 {
+                            &fwd_subject[..100]
+                        } else {
+                            &fwd_subject
+                        };
+                        let output_summary = format!("Delegated to {}", delegate_to);
+                        let _ = conn.execute(
+                            "INSERT INTO ai_action_log (id, account_id, email_id, action_type, provider, model, input_summary, output_summary, status) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                            rusqlite::params![id, account_id, email_id, "delegation", prov, mdl, input_summary, output_summary, "success"],
+                        );
+                        Ok(())
+                    }
+                })
+                .await;
 
                 Ok("{}".to_string())
             })
@@ -1745,20 +1809,24 @@ pub extern "C" fn MahoMailSendMdnReceipt(
             Box::pin(async move {
                 // The connection guard is `!Send`: taken for this read only, so
                 // it is never held across the SMTP send below.
-                let (original_message_id, mdn_requested, from_address) = ctx.with_db(|conn| {
-                    conn.query_row(
-                        "SELECT message_id, mdn_requested, from_address FROM emails WHERE id = ?1",
-                        [&request.email_id],
-                        |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, Option<String>>(1)?,
-                                row.get::<_, String>(2)?,
-                            ))
-                        },
-                    )
-                    .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e)))
-                })?;
+                let (original_message_id, mdn_requested, from_address) = with_db_blocking(&ctx, {
+                    let email_id = request.email_id.clone();
+                    move |conn| {
+                        conn.query_row(
+                            "SELECT message_id, mdn_requested, from_address FROM emails WHERE id = ?1",
+                            [&email_id],
+                            |row| {
+                                Ok((
+                                    row.get::<_, String>(0)?,
+                                    row.get::<_, Option<String>>(1)?,
+                                    row.get::<_, String>(2)?,
+                                ))
+                            },
+                        )
+                        .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e)))
+                    }
+                })
+                .await?;
 
                 let report_to = match mdn_requested {
                     Some(addr) if !addr.is_empty() => addr,
@@ -1835,43 +1903,49 @@ pub extern "C" fn MahoMailGetForwardedAttachments(
             Box::pin(async move {
                 // The connection guard is `!Send`: taken per database step so it
                 // is never held across the IMAP fetches below.
-                let (folder_path, attachment_metas) = ctx.with_db(|conn| {
-                    let folder_path: String = conn
-                        .query_row(
-                            "SELECT path FROM folders WHERE id = ?1",
-                            [&request.folder_id],
+                let (folder_path, attachment_metas) = with_db_blocking(&ctx, {
+                    let folder_id = request.folder_id.clone();
+                    let account_id = request.account_id.clone();
+                    let email_uid = request.email_uid;
+                    move |conn| {
+                        let folder_path: String = conn
+                            .query_row(
+                                "SELECT path FROM folders WHERE id = ?1",
+                                [&folder_id],
+                                |row| row.get(0),
+                            )
+                            .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e)))?;
+
+                        let email_id: String = conn.query_row(
+                            "SELECT id FROM emails WHERE account_id = ?1 AND uid = ?2 AND folder_id = ?3",
+                            rusqlite::params![account_id, email_uid, folder_id],
                             |row| row.get(0),
                         )
                         .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e)))?;
 
-                    let email_id: String = conn.query_row(
-                        "SELECT id FROM emails WHERE account_id = ?1 AND uid = ?2 AND folder_id = ?3",
-                        rusqlite::params![request.account_id, request.email_uid, request.folder_id],
-                        |row| row.get(0),
-                    )
-                    .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e)))?;
-
-                    let mut stmt = conn
-                        .prepare(
-                            "SELECT id, filename, mime_type FROM attachments WHERE email_id = ?1",
-                        )
-                        .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e)))?;
-                    let metas: Vec<AttachmentMeta> = stmt
-                        .query_map([&email_id], |row| {
-                            Ok(AttachmentMeta {
-                                part_id: row.get("id")?,
-                                filename: row
-                                    .get::<_, Option<String>>("filename")?
-                                    .unwrap_or_else(|| "attachment".to_string()),
-                                mime_type: row.get("mime_type")?,
+                        let mut stmt = conn
+                            .prepare(
+                                "SELECT id, filename, mime_type FROM attachments WHERE email_id = ?1",
+                            )
+                            .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e)))?;
+                        let metas: Vec<AttachmentMeta> = stmt
+                            .query_map([&email_id], |row| {
+                                Ok(AttachmentMeta {
+                                    part_id: row.get("id")?,
+                                    filename: row
+                                        .get::<_, Option<String>>("filename")?
+                                        .unwrap_or_else(|| "attachment".to_string()),
+                                    mime_type: row.get("mime_type")?,
+                                })
                             })
-                        })
-                        .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e)))?
-                        .filter_map(|r| r.ok())
-                        .collect();
+                            .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e)))?
+                            .filter_map(|r| r.ok())
+                            .collect();
 
-                    Ok((folder_path, metas))
-                })?;
+                        Ok((folder_path, metas))
+                    }
+                })
+                .await?;
 
                 if attachment_metas.is_empty() {
                     return Ok("[]".to_string());
@@ -1916,12 +1990,16 @@ pub extern "C" fn MahoMailGetForwardedAttachments(
                         if resolved.account.auth_type.starts_with("oauth2")
                             && is_oauth_auth_error(&err) =>
                     {
-                        let _ = ctx.with_db(|conn| {
-                            Ok(conn.execute(
-                                "UPDATE accounts SET oauth2_expires_at = '1970-01-01T00:00:00Z' WHERE id = ?1",
-                                [&request.account_id],
-                            ))
-                        });
+                        let _ = with_db_blocking(&ctx, {
+                            let account_id = request.account_id.clone();
+                            move |conn| {
+                                Ok(conn.execute(
+                                    "UPDATE accounts SET oauth2_expires_at = '1970-01-01T00:00:00Z' WHERE id = ?1",
+                                    [&account_id],
+                                ))
+                            }
+                        })
+                        .await;
                         let refreshed = tokio::task::spawn_blocking({
                             let pool = ctx.pool.clone();
                             let key = ctx.credential_key;

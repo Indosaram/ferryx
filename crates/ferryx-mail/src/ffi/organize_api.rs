@@ -2086,6 +2086,25 @@ pub extern "C" fn MahoMailStopScheduler(
 
 // === [W-E] ===
 
+fn apply_smart_categories(
+    conn: &rusqlite::Connection,
+    updates: &[(String, String)],
+) -> Result<()> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    {
+        let mut stmt =
+            tx.prepare_cached("UPDATE emails SET smart_category = ?1 WHERE id = ?2")?;
+        for (id, category) in updates {
+            let _ = stmt.execute(rusqlite::params![category, id]);
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 #[no_mangle]
 pub extern "C" fn MahoMailClassifyEmailsSmart(
     account_id: *const c_char,
@@ -2098,82 +2117,87 @@ pub extern "C" fn MahoMailClassifyEmailsSmart(
         };
         accept_read(callback, user_data, move |ctx| {
             Box::pin(async move {
-                let emails = {
-                    let db = ctx
-                        .pool
-                        .get()
-                        .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                    let mut stmt = db
-                        .prepare(
-                            "SELECT id, from_address, subject, snippet FROM emails
-                         WHERE account_id = ?1 AND smart_category IS NULL
-                         LIMIT 200",
-                        )
-                        .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e)))?;
+                let pool = ctx.pool.clone();
+                let emails = tokio::task::spawn_blocking(
+                    move || -> Result<Vec<(String, String, String, String)>> {
+                        let db = pool
+                            .get()
+                            .map_err(|e| MailFfiError::Pool(e.to_string()))?;
+                        let mut stmt = db
+                            .prepare(
+                                "SELECT id, from_address, subject, snippet FROM emails
+                             WHERE account_id = ?1 AND smart_category IS NULL
+                             LIMIT 200",
+                            )
+                            .map_err(|e| {
+                                MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e))
+                            })?;
 
-                    let rows = stmt
-                        .query_map([&account_id], |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, String>(2)?,
-                                row.get::<_, String>(3)?,
-                            ))
-                        })
-                        .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e)))?;
+                        let rows = stmt
+                            .query_map([&account_id], |row| {
+                                Ok((
+                                    row.get::<_, String>(0)?,
+                                    row.get::<_, String>(1)?,
+                                    row.get::<_, String>(2)?,
+                                    row.get::<_, String>(3)?,
+                                ))
+                            })
+                            .map_err(|e| {
+                                MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e))
+                            })?;
 
-                    let mut res = Vec::new();
-                    for val in rows.flatten() {
-                        res.push(val);
-                    }
-                    res
-                };
+                        let mut res = Vec::new();
+                        for val in rows.flatten() {
+                            res.push(val);
+                        }
+                        Ok(res)
+                    },
+                )
+                .await
+                .map_err(|e| MailFfiError::Internal(format!("classify fetch task: {e}")))??;
 
                 if emails.is_empty() {
                     return Ok("{}".to_string());
                 }
 
-                if let Ok(ai_results) = try_ai_classify_impl(&ctx, &emails).await {
-                    let db = ctx
-                        .pool
-                        .get()
-                        .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                    for (id, category) in &ai_results {
-                        let _ = db.execute(
-                            "UPDATE emails SET smart_category = ?1 WHERE id = ?2",
-                            rusqlite::params![category, id],
-                        );
-                    }
-
-                    let classified_ids: std::collections::HashSet<&str> =
-                        ai_results.iter().map(|(id, _)| id.as_str()).collect();
-                    let remaining: Vec<_> = emails
-                        .iter()
-                        .filter(|(id, _, _, _)| !classified_ids.contains(id.as_str()))
-                        .collect();
-
-                    if !remaining.is_empty() {
-                        for (id, from_addr, subject, _) in remaining {
-                            let category = heuristic_classify(from_addr, subject);
-                            let _ = db.execute(
-                                "UPDATE emails SET smart_category = ?1 WHERE id = ?2",
-                                rusqlite::params![category, id],
-                            );
+                let updates: Vec<(String, String)> = match try_ai_classify_impl(&ctx, &emails).await
+                {
+                    Ok(ai_results) => {
+                        let classified_ids: std::collections::HashSet<&str> =
+                            ai_results.iter().map(|(id, _)| id.as_str()).collect();
+                        let mut remaining_updates = Vec::new();
+                        for (id, from_addr, subject, _) in &emails {
+                            if !classified_ids.contains(id.as_str()) {
+                                remaining_updates.push((
+                                    id.clone(),
+                                    heuristic_classify(from_addr, subject).to_string(),
+                                ));
+                            }
                         }
+                        let mut all = ai_results;
+                        all.extend(remaining_updates);
+                        all
                     }
-                } else {
-                    let db = ctx
-                        .pool
+                    Err(_) => emails
+                        .iter()
+                        .map(|(id, from_addr, subject, _)| {
+                            (
+                                id.clone(),
+                                heuristic_classify(from_addr, subject).to_string(),
+                            )
+                        })
+                        .collect(),
+                };
+
+                let pool = ctx.pool.clone();
+                tokio::task::spawn_blocking(move || -> Result<()> {
+                    let db = pool
                         .get()
                         .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                    for (id, from_addr, subject, _) in &emails {
-                        let category = heuristic_classify(from_addr, subject);
-                        let _ = db.execute(
-                            "UPDATE emails SET smart_category = ?1 WHERE id = ?2",
-                            rusqlite::params![category, id],
-                        );
-                    }
-                }
+                    apply_smart_categories(&db, &updates)
+                })
+                .await
+                .map_err(|e| MailFfiError::Internal(format!("classify persist task: {e}")))??;
 
                 Ok("{}".to_string())
             })
@@ -2383,5 +2407,33 @@ mod email_note_tests {
         let pool = crate::test_support::pool_with_seeded_data();
         let conn = pool.get().unwrap();
         assert!(set_email_note(&conn, "missing", "x").is_err());
+    }
+
+    #[test]
+    fn smart_category_batch_updates_in_single_transaction() {
+        let pool = crate::test_support::pool_with_seeded_data();
+        let conn = pool.get().unwrap();
+        let updates = vec![
+            ("em1".to_string(), "personal".to_string()),
+            ("em2".to_string(), "newsletter".to_string()),
+        ];
+        super::apply_smart_categories(&conn, &updates).unwrap();
+        let cat1: Option<String> = conn
+            .query_row(
+                "SELECT smart_category FROM emails WHERE id = 'em1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let cat2: Option<String> = conn
+            .query_row(
+                "SELECT smart_category FROM emails WHERE id = 'em2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cat1.as_deref(), Some("personal"));
+        assert_eq!(cat2.as_deref(), Some("newsletter"));
+        super::apply_smart_categories(&conn, &[]).unwrap();
     }
 }

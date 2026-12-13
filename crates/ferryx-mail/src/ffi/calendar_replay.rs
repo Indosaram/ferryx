@@ -191,13 +191,27 @@ pub(crate) async fn flush(ctx: &AppCtx, account: &str) -> Result<usize> {
 
 /// Persist immediately before transport, after payload/credential validation.
 /// Cancellation or process exit after this point requires reconciliation.
-pub(super) fn mark_sending(ctx: &AppCtx, mutation: &PendingMutation) -> Result<()> {
-    let mut payload: serde_json::Value = serde_json::from_str(mutation.payload_json.as_deref().unwrap_or(""))?;
-    let object = payload.as_object_mut().ok_or_else(|| AppError::Validation("RSVP payload must be an object".into()))?;
+pub(crate) async fn mark_sending(ctx: &AppCtx, mutation: &PendingMutation) -> Result<()> {
+    let mut payload: serde_json::Value =
+        serde_json::from_str(mutation.payload_json.as_deref().unwrap_or(""))?;
+    let object = payload
+        .as_object_mut()
+        .ok_or_else(|| AppError::Validation("RSVP payload must be an object".into()))?;
     object.insert("delivery_state".into(), "uncertain".into());
-    let db = ctx.pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
-    db.execute("UPDATE pending_mutations SET payload_json=?1 WHERE id=?2 AND account_id=?3",
-        params![payload.to_string(), mutation.id, mutation.account_id])?;
+    let payload_str = payload.to_string();
+    let pool = ctx.pool.clone();
+    let id = mutation.id.clone();
+    let account_id = mutation.account_id.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let db = pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
+        db.execute(
+            "UPDATE pending_mutations SET payload_json=?1 WHERE id=?2 AND account_id=?3",
+            params![payload_str, id, account_id],
+        )?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| MailFfiError::Internal(format!("calendar replay mark_sending task: {e}")))??;
     Ok(())
 }
 
@@ -296,6 +310,9 @@ mod tests {
                 payload_json: Some("{}".to_string()),
             };
             let _guard = lock(&ctx, "acc1").await.expect("account lock");
+            mark_sending(&ctx, &missing)
+                .await
+                .expect("mark_sending offloads via spawn_blocking");
             let replayed = replay_locked(&ctx, &missing)
                 .await
                 .expect("missing snapshot returns false");
