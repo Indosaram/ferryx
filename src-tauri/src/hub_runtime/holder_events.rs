@@ -10,13 +10,16 @@
 //! The socket follows the lease role: a new holder reconnects at once, holding the lease (or no
 //! lease) closes it and relays nothing. A socket that fails or closes (the relay ends every
 //! socket after an hour) is reopened after 1 s, doubling to 30 s, reset by a successful open.
+//! The holder sends nothing on a quiet socket, so this side pings it every
+//! [`HOLDER_EVENTS_PING`]; a socket that answers nothing for [`HOLDER_EVENTS_IDLE`] is dead
+//! (a NAT or proxy dropped it) and is reopened the same way.
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use ferryx_hub::supervisor::request::RequestFailure;
 use futures_util::stream::BoxStream;
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::sync::watch;
 
@@ -32,14 +35,20 @@ pub(crate) const BACKOFF_FIRST: Duration = Duration::from_secs(1);
 /// The longest reconnect delay.
 pub(crate) const BACKOFF_MAX: Duration = Duration::from_secs(30);
 
+/// How often a quiet holder socket is pinged: inside the ~100 s idle limit of common proxies.
+pub(crate) const HOLDER_EVENTS_PING: Duration = Duration::from_secs(30);
+/// How long a holder socket may answer nothing (no frame, no pong) before it is reopened:
+/// three missed pings.
+pub(crate) const HOLDER_EVENTS_IDLE: Duration = Duration::from_secs(90);
+
 /// The desktop event the UI's `onSupervisorPanelEvent` listens for.
 pub(crate) const SUPERVISOR_PANEL_EVENT: &str = "supervisor_panel_event";
 
-/// One open holder events socket: its text frames until it closes, and the names its refs are
-/// put in.
+/// One open holder events socket until it closes: `Some` for each text frame, `None` for any
+/// other sign of life (a pong), and the names its refs are put in.
 pub(crate) struct HolderEvents {
     pub names: HolderNames,
-    pub frames: BoxStream<'static, String>,
+    pub frames: BoxStream<'static, Option<String>>,
 }
 
 /// Opens the holder's events socket: the paired channel in production, a fake in tests.
@@ -63,29 +72,52 @@ pub(crate) async fn relay_holder_events(service: PairedHostService, desktop: Arc
 /// reads): `None` while this machine holds the lease or no lease client runs. A rebound client
 /// (a replaced relay) is followed from its install on.
 async fn follow_lease_holder(holders: watch::Sender<Option<Holder>>) {
-    let mut own_machine_id: Option<String> = None;
+    let installed = &super::lease::LEASE_INSTALLED;
     loop {
-        // Armed before the handle is read, so a client installed from here on wakes the loop.
-        let installed = super::lease::LEASE_INSTALLED.notified();
+        let first = installed.notified();
+        tokio::pin!(first);
+        first.as_mut().enable();
+        if super::lease_handle().is_some() {
+            break;
+        }
+        first.await;
+    }
+    let own_machine_id = super::lease_machine_id().await;
+    let clients = LeaseClients { current: || super::lease_handle().map(|handle| handle.subscribe()), installed };
+    follow_roles(&holders, &own_machine_id, &clients).await;
+}
+
+/// The lease client to follow now, and the signal that a new one was installed.
+pub(crate) struct LeaseClients<'a, F> {
+    pub current: F,
+    pub installed: &'a tokio::sync::Notify,
+}
+
+/// Publishes the holder each lease client's role names. A client whose role sender ended
+/// leaves no holder (nothing is relayed for a role nobody reports) until the next is installed.
+pub(crate) async fn follow_roles<F>(holders: &watch::Sender<Option<Holder>>, own_machine_id: &str, clients: &LeaseClients<'_, F>)
+where
+    F: Fn() -> Option<watch::Receiver<crate::daemon::supervisor_lease_role::Role>>,
+{
+    let publish = |holder: Option<Holder>| {
+        holders.send_if_modified(|known| {
+            let moved = *known != holder;
+            *known = holder;
+            moved
+        });
+    };
+    loop {
+        // Armed before the client is read, so a client installed from here on wakes the loop.
+        let installed = clients.installed.notified();
         tokio::pin!(installed);
         installed.as_mut().enable();
-        let mut roles = super::lease_handle().map(|handle| handle.subscribe());
+        let mut roles = (clients.current)();
         loop {
-            let holder = match roles.as_mut() {
-                Some(roles) => {
-                    if own_machine_id.is_none() {
-                        own_machine_id = Some(super::lease_machine_id().await);
-                    }
-                    let role = roles.borrow_and_update().clone();
-                    super::lease::holder_of_role(&role, own_machine_id.as_deref().unwrap_or_default())
-                }
-                None => None,
-            };
-            holders.send_if_modified(|known| {
-                let moved = *known != holder;
-                *known = holder;
-                moved
+            let holder = roles.as_mut().and_then(|roles| {
+                let role = roles.borrow_and_update().clone();
+                super::lease::holder_of_role(&role, own_machine_id)
             });
+            publish(holder);
             let role_changed = async {
                 match roles.as_mut() {
                     Some(roles) => roles.changed().await.is_ok(),
@@ -98,8 +130,8 @@ async fn follow_lease_holder(holders: watch::Sender<Option<Holder>>) {
             };
             match changed {
                 Some(true) => {}
-                // No client, or it ended: parked until a client (a rebind) is installed.
                 Some(false) => {
+                    publish(None);
                     installed.as_mut().await;
                     break;
                 }
@@ -161,18 +193,30 @@ pub(crate) async fn relay(mut holders: watch::Receiver<Option<Holder>>, source: 
     }
 }
 
+/// Relays one socket's frames until it closes or answers nothing for [`HOLDER_EVENTS_IDLE`].
 async fn pump(events: HolderEvents, desktop: &DesktopSink) {
     let HolderEvents { names, mut frames } = events;
-    while let Some(frame) = frames.next().await {
-        if let Some((event, payload)) = relayed(&names, &frame) {
-            desktop(event, payload);
+    loop {
+        match tokio::time::timeout(HOLDER_EVENTS_IDLE, frames.next()).await {
+            Ok(Some(Some(frame))) => {
+                if let Some((event, payload)) = relayed(&names, &frame) {
+                    desktop(event, payload);
+                }
+            }
+            Ok(Some(None)) => {}
+            Ok(None) => return,
+            Err(_) => {
+                tracing::debug!("holder events socket silent; reopening");
+                return;
+            }
         }
     }
 }
 
 /// The desktop event one holder frame becomes, in this machine's names; `None` for a frame the
-/// desktop does not take from the holder (no panel or supervisor change, or one of this
-/// machine's own panes).
+/// desktop does not take from the holder: no panel or supervisor change, or a session entry
+/// (`panel.session`, `panel.sessionRemoved`) of one of this machine's own panes, which the local
+/// panel relay sends. Decisions and resyncs about this machine's panes are the holder's and pass.
 pub(crate) fn relayed(names: &HolderNames, frame: &str) -> Option<(&'static str, Value)> {
     let mut value: Value = serde_json::from_str(frame).ok()?;
     let kind = value.get("type").and_then(Value::as_str)?.to_owned();
@@ -185,12 +229,21 @@ pub(crate) fn relayed(names: &HolderNames, frame: &str) -> Option<(&'static str,
         return None;
     }
     names.localize(&mut value);
-    let own_pane = value
-        .get("sessionRef")
-        .and_then(Value::as_str)
-        .and_then(|raw| ferryx_hub::supervisor::panel_contract::SessionRef::parse(raw).ok())
-        .is_some_and(|parsed| parsed.host_id() == ferryx_hub::agent_control::LOCAL_HOST_ID);
+    let session_entry = matches!(kind.as_str(), "panel.session" | "panel.sessionRemoved");
+    let own_pane = session_entry
+        && value
+            .get("sessionRef")
+            .and_then(Value::as_str)
+            .and_then(|raw| ferryx_hub::supervisor::panel_contract::SessionRef::parse(raw).ok())
+            .is_some_and(|parsed| is_own_host(parsed.host_id()));
     (!own_pane).then_some((SUPERVISOR_PANEL_EVENT, value))
+}
+
+/// Whether a localized host is this machine: the host id its local panel relay names its own
+/// panes by ([`crate::remote::reference_chat::files::reference_host_id`]), or `local`, the name
+/// [`HolderNames::localize`] gives it.
+fn is_own_host(host: &str) -> bool {
+    host == ferryx_hub::agent_control::LOCAL_HOST_ID || host == crate::remote::reference_chat::files::reference_host_id()
 }
 
 /// The holder's events socket over this daemon's paired-host service. The names come from a
@@ -212,17 +265,30 @@ impl HolderEventSource for PairedEvents {
             .open_supervisor_events(&self.0, host.host_id, host.generation)
             .await
             .map_err(|error| holder_link::failure_of(error, holder, false))?;
-        let frames = socket
-            .take_while(|message| std::future::ready(message.is_ok()))
-            .filter_map(move |message| {
-                // The lease rides with the stream, keeping it bound to the generation that opened it.
-                let _bound = &lease;
-                std::future::ready(match message {
-                    Ok(tokio_tungstenite::tungstenite::Message::Text(text)) => Some(text.as_str().to_owned()),
-                    _ => None,
-                })
-            })
-            .boxed();
+        let (sink, stream) = socket.split();
+        let ping = tokio::time::interval_at(tokio::time::Instant::now() + HOLDER_EVENTS_PING, HOLDER_EVENTS_PING);
+        // The lease rides with the stream, keeping it bound to the generation that opened it.
+        let frames = futures_util::stream::unfold((sink, stream, ping, lease), |(mut sink, mut stream, mut ping, lease)| async move {
+            use tokio_tungstenite::tungstenite::Message;
+            loop {
+                tokio::select! {
+                    _ = ping.tick() => {
+                        if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                            return None;
+                        }
+                    }
+                    message = stream.next() => {
+                        let item = match message? {
+                            Ok(Message::Text(text)) => Some(text.as_str().to_owned()),
+                            Ok(Message::Close(_)) | Err(_) => return None,
+                            Ok(_) => None,
+                        };
+                        return Some((item, (sink, stream, ping, lease)));
+                    }
+                }
+            }
+        })
+        .boxed();
         Ok(HolderEvents { names, frames })
     }
 }

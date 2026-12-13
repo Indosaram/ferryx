@@ -4,6 +4,7 @@ use std::sync::Mutex;
 use serde_json::json;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
+use std::time::Duration;
 
 use super::*;
 
@@ -46,7 +47,7 @@ impl HolderEventSource for FakeSource {
             Some(Open::Socket(frames)) => Ok(HolderEvents {
                 names: names(),
                 frames: futures_util::stream::unfold(frames, |mut frames| async move {
-                    frames.recv().await.map(|frame| (frame, frames))
+                    frames.recv().await.map(|frame| (Some(frame), frames))
                 })
                 .boxed(),
             }),
@@ -91,22 +92,24 @@ async fn holder_frames_reach_the_desktop_in_order_in_this_machines_names() {
         json!({"type": "panel.session", "sessionRef": "local:p1", "session": {"sessionRef": "local:p1"}}),
         json!({"type": "inventoryInvalidated", "payload": {}}),
         json!({"type": "panel.session", "sessionRef": format!("{AIR_ON_PRO}:a1")}),
-        json!({"type": "panel.decision", "decision": {"sessionRef": format!("{AIR_ON_PRO}:a1")}}),
+        json!({"type": "panel.decision", "sessionRef": format!("{AIR_ON_PRO}:a1"), "decision": {"question": "Run it?"}}),
+        json!({"type": "panel.resync", "reason": "sessionUnavailable", "sessionRef": format!("{AIR_ON_PRO}:a1")}),
         json!({"sequence": "7", "type": "supervisorChanged", "payload": {"sessionId": "p1"}}),
         json!({"type": "panel.sessionRemoved", "sessionRef": "local:p2"}),
     ] {
         frames.send(frame.to_string()).unwrap();
     }
     let mut seen = Vec::new();
-    for _ in 0..5 {
+    for _ in 0..6 {
         seen.push(harness.desktop.recv().await.unwrap());
     }
     assert!(is_resync(&seen[0]), "a connect resyncs first: {:?}", seen[0]);
     assert_eq!(seen[1], (SUPERVISOR_PANEL_EVENT, json!({"type": "panel.session", "sessionRef": format!("{PRO}:p1"), "session": {"sessionRef": format!("{PRO}:p1")}})));
-    // Air's own pane session frame is dropped; a holder decision naming it is kept, localized.
-    assert_eq!(seen[2], (SUPERVISOR_PANEL_EVENT, json!({"type": "panel.decision", "decision": {"sessionRef": "local:a1"}})));
-    assert_eq!(seen[3], (SUPERVISOR_CHANGED_EVENT, json!({"sessionId": "p1"})));
-    assert_eq!(seen[4], (SUPERVISOR_PANEL_EVENT, json!({"type": "panel.sessionRemoved", "sessionRef": format!("{PRO}:p2")})));
+    // Air's own pane session entry is dropped; the holder's decision and resync for it are kept.
+    assert_eq!(seen[2], (SUPERVISOR_PANEL_EVENT, json!({"type": "panel.decision", "sessionRef": "local:a1", "decision": {"question": "Run it?"}})));
+    assert_eq!(seen[3], (SUPERVISOR_PANEL_EVENT, json!({"type": "panel.resync", "reason": "sessionUnavailable", "sessionRef": "local:a1"})));
+    assert_eq!(seen[4], (SUPERVISOR_CHANGED_EVENT, json!({"sessionId": "p1"})));
+    assert_eq!(seen[5], (SUPERVISOR_PANEL_EVENT, json!({"type": "panel.sessionRemoved", "sessionRef": format!("{PRO}:p2")})));
     assert!(harness.desktop.try_recv().is_err());
 }
 
@@ -182,4 +185,67 @@ fn a_frame_that_is_no_json_object_or_no_panel_frame_is_not_relayed() {
     assert_eq!(relayed(&names, "not json"), None);
     assert_eq!(relayed(&names, "[]"), None);
     assert_eq!(relayed(&names, &json!({"type": "agentPromptChanged"}).to_string()), None);
+}
+
+#[test]
+fn only_session_entries_of_this_machines_panes_are_dropped() {
+    let names = names();
+    let air = format!("{AIR_ON_PRO}:a1");
+    for kind in ["panel.session", "panel.sessionRemoved"] {
+        assert_eq!(relayed(&names, &json!({"type": kind, "sessionRef": air}).to_string()), None, "{kind}");
+    }
+    let decision = relayed(&names, &json!({"type": "panel.decision", "sessionRef": air, "decision": null}).to_string());
+    assert_eq!(decision.map(|(_, payload)| payload["sessionRef"].clone()), Some(json!("local:a1")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_socket_is_reopened_after_the_idle_bound() {
+    let (frames, open) = socket();
+    let (_second, reopen) = socket();
+    let mut harness = start(Some(holder("mach-pro")), vec![open, reopen]);
+    let (_, opened_at) = harness.opened.recv().await.unwrap();
+    assert!(is_resync(&harness.desktop.recv().await.unwrap()));
+    tokio::time::sleep(HOLDER_EVENTS_IDLE - Duration::from_secs(30)).await;
+    frames.send(json!({"type": "panel.session", "sessionRef": "local:p1"}).to_string()).unwrap();
+    assert_eq!(harness.desktop.recv().await.unwrap().1["sessionRef"], format!("{PRO}:p1"));
+    let (_, reopened_at) = harness.opened.recv().await.unwrap();
+    assert_eq!(
+        reopened_at - opened_at,
+        HOLDER_EVENTS_IDLE - Duration::from_secs(30) + HOLDER_EVENTS_IDLE + BACKOFF_FIRST,
+        "a frame restarts the idle bound; silence past it reopens after the first backoff"
+    );
+    assert!(frames.is_closed(), "the silent socket is dropped");
+    assert!(is_resync(&harness.desktop.recv().await.unwrap()));
+}
+
+fn standby_under(machine: &str) -> crate::daemon::supervisor_lease_role::Role {
+    crate::daemon::supervisor_lease_role::Role::Standby {
+        holder_machine_id: Some(machine.to_owned()),
+        holder_label: Some(machine.to_owned()),
+        fence: Some(1),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lease_client_that_ends_leaves_no_holder_until_the_next_is_installed() {
+    let installed = std::sync::Arc::new(tokio::sync::Notify::new());
+    let slot = std::sync::Arc::new(Mutex::new(None));
+    let (roles_tx, roles) = watch::channel(standby_under("mach-pro"));
+    *slot.lock().unwrap() = Some(roles);
+    let (holders_tx, mut holders) = watch::channel(None);
+    let (follow_slot, follow_installed) = (slot.clone(), installed.clone());
+    tokio::spawn(async move {
+        let clients = LeaseClients { current: || follow_slot.lock().unwrap().take(), installed: &*follow_installed };
+        follow_roles(&holders_tx, "mach-air", &clients).await;
+    });
+    holders.changed().await.unwrap();
+    assert_eq!(*holders.borrow_and_update(), Some(holder("mach-pro")));
+    drop(roles_tx);
+    holders.changed().await.unwrap();
+    assert_eq!(*holders.borrow_and_update(), None, "an ended client names no holder");
+    let (_next_tx, next) = watch::channel(standby_under("mach-win"));
+    *slot.lock().unwrap() = Some(next);
+    installed.notify_waiters();
+    holders.changed().await.unwrap();
+    assert_eq!(*holders.borrow_and_update(), Some(holder("mach-win")));
 }
