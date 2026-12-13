@@ -259,6 +259,31 @@ and advertises `supervisor_work_correct`.
 Reading: the eval exits 0. With a tool that sends `correct`, every follow-up reached the running
 goal as revision 2 instead of a second goal.
 
+### 2026-12-13 (idle rescan cost, daemon `2026.1208.2-f51563c7`)
+
+The dispatcher and the wake scheduler each rescan every 5 seconds when nothing wakes them
+(`supervisor/dispatcher.rs`, `supervisor/wakes.rs`). This reading decides whether that idle
+polling is worth changing. The whole daemon process was sampled with `ps` every 30 seconds for
+120 seconds while the supervisor had no actionable work; the hub database was read read-only.
+
+| measure | value |
+| --- | --- |
+| daemon CPU over 120 s | 2.06 s (**1.7% of one core**), 0.50-0.54 s per 30 s |
+| open goals | 3, all `awaiting_owner` (held: revisited each tick, never judged) |
+| ready dispatches / pending waits | 0 / 0 |
+| unconsumed wakes | 3, all `report` |
+| SELECTs per idle minute (from source, not instrumented) | about 264 |
+| WAL writes on an empty tick | none in the inspected paths |
+
+Reading: the 1.7% is an upper bound for the whole daemon, not the rescans' own share, and it is
+negligible, so the 5-second rescans stay. The Air's 135-210% daemon load
+(`docs/research/air-daemon-load-2026-12-13/`) comes from event and attach amplification, not from
+these loops. A CLI or MCP admission does not wait for a rescan: it is forwarded to the daemon as
+`SupervisorRequestV1`, and admission pokes the dispatcher after it commits. If an installation
+with no open goals is ever measured to matter, the change is to rescan every 60 s while no goal is
+nonterminal (held goals count as open), keeping the subscribe-before-tick order and the earlier
+deadline bounds.
+
 ## What is not measured yet
 
 - Lane quiet-reminder counts per day (per-run counter, no timestamp; see above).
