@@ -1,6 +1,6 @@
 import type { TerminalActivity } from "./activity";
 import { backendSessionIdOf, groupOf, sessionLeaseExpiresAtMs, withAttention, type SessionAttention } from "./attentionGroup";
-import { effectiveSessionAttentionGroup, isEpisodeOptimisticallyAcked, isSessionLeaseStale } from "./sessionStatusStore";
+import { effectiveSessionAttentionGroup, isEpisodeOptimisticallyAcked, isPairedSessionStale, isSessionLeaseStale } from "./sessionStatusStore";
 import type { PanelSnapshot } from "./supervisorPanel/contract";
 import { buildPanelView, type DecisionView } from "./supervisorPanel/model";
 
@@ -104,7 +104,8 @@ export function selectUnifiedInboxItems(input: UnifiedInboxInput): UnifiedInboxI
       const judged = daemon?.attention ? { ...daemon.attention, episodeId: daemon.episodeId,
         completedAtMs: daemon.completedAtMs, lastSeenAtMs: daemon.lastSeenAtMs,
         leaseExpiresAtMs: sessionLeaseExpiresAtMs(daemon), read: daemon.attention.axes?.read === "read" } : undefined;
-      if (daemon && isSessionLeaseStale(daemon, nowMs)
+      // An unreachable paired host can't be answered: its demand counts nowhere, like the sidebar.
+      if (daemon && (isSessionLeaseStale(daemon, nowMs) || isPairedSessionStale(daemon))
         && (groupOf(daemon) === "working" || groupOf(daemon) === "needsYou")) continue;
       const activity = withAttention(workspace.activityBySessionId?.[session.sessionId],
         judged ?? workspace.attentionBySessionId?.[session.sessionId]);
@@ -141,6 +142,7 @@ export function selectUnifiedInboxItems(input: UnifiedInboxInput): UnifiedInboxI
   for (const session of fleet.values()) {
     const group = effectiveSessionAttentionGroup(session, nowMs);
     if (group !== "needsYou" && group !== "unread") continue;
+    if (group === "needsYou" && isPairedSessionStale(session)) continue;
     const decision = decisionByRef.get(session.sessionRef) ?? null;
     put({ ...base(session.sessionRef), sessionRef: session.sessionRef,
       backendSessionId: backendSessionIdOf(session.sessionRef), workspaceId: session.workspaceId ?? null,
@@ -154,7 +156,7 @@ export function selectUnifiedInboxItems(input: UnifiedInboxInput): UnifiedInboxI
   for (const item of peerWindowItems) put(item);
   for (const decision of decisions) {
     const session = fleet.get(decision.sessionRef);
-    if (session && (isSessionLeaseStale(session, nowMs) || effectiveSessionAttentionGroup(session, nowMs) === "working")) continue;
+    if (session && (isSessionLeaseStale(session, nowMs) || isPairedSessionStale(session) || effectiveSessionAttentionGroup(session, nowMs) === "working")) continue;
     if (isAcknowledged(decision.sessionRef, undefined, decision.promptId)) continue;
     const previous = rows.get(decision.sessionRef);
     const escalation = snapshot.decisions.find((entry) => entry.sessionRef === decision.sessionRef && entry.prompt.promptId === decision.promptId);

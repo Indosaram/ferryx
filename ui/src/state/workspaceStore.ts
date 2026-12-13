@@ -11,7 +11,7 @@ import {
   type TerminalActivityState,
 } from "../lib/activity";
 import { resolveAgentLogo } from "../lib/agentIcon";
-import { attentionBySessionIdOf, backendSessionIdOf, withAttention, type AttentionBySessionId } from "../lib/attentionGroup";
+import { attentionBySessionIdOf, backendSessionIdOf, LOCAL_HOST_ID, withAttention, type AttentionBySessionId } from "../lib/attentionGroup";
 import { effectiveSessionAttentionGroup, getSessionStatusSnapshot, isPairedSessionStale, startSessionStatusStore, subscribeSessionStatusStore, type SessionStatusSnapshot } from "../lib/sessionStatusStore";
 import { agentDisplayNameForType, classifyTerminalTitleActivity, formatTabLabelFromTitle, isBareAgentTitle, normalizeTerminalTitle, parseAgentTitle } from "../lib/agentTitle";
 import { workspaceName } from "../lib/branchFilter";
@@ -4352,7 +4352,7 @@ function workspaceHostId(workspaceId: string, projects: readonly RegisteredProje
   if (target && target.kind !== "local") return target.hostId;
   if (isPairedWorkspaceId(workspaceId)) return workspaceId.slice("daemon:".length);
   if (isRemoteWorkspaceId(workspaceId)) return workspaceId.slice("ssh:".length);
-  return "local";
+  return LOCAL_HOST_ID;
 }
 
 const scopedAttentionMaps = new WeakMap<AttentionBySessionId, boolean>();

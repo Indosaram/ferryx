@@ -34,6 +34,8 @@ export type SessionAttention = Pick<Attention, "group"> & {
   readonly kind?: TerminalActivity["kind"];
   /** Positive process-exit evidence, not inferred from an idle or Seen snapshot. */
   readonly exited?: boolean;
+  /** A paired session its host watcher can't reach: drawn as stale, never as live work. */
+  readonly stale?: boolean;
 };
 
 export type AttentionBySessionId = Readonly<Record<string, SessionAttention>>;
@@ -135,7 +137,14 @@ export function backendSessionIdOf(sessionRef: string): string {
  * local session's lease counts; a paired session follows its host watcher's `stale` flag instead.
  */
 export function sessionLeaseExpiresAtMs(session: Pick<FleetSession, "hostId" | "leaseExpiresAtMs">): number | null | undefined {
-  return session.hostId === "local" ? session.leaseExpiresAtMs : undefined;
+  return isLocalHostId(session.hostId) ? session.leaseExpiresAtMs : undefined;
+}
+
+/** The host id this machine's own sessions carry. */
+export const LOCAL_HOST_ID = "local";
+
+export function isLocalHostId(hostId: string): boolean {
+  return hostId === LOCAL_HOST_ID;
 }
 
 /** The judged sessions of a panel snapshot, keyed by backend session id. */
@@ -149,6 +158,7 @@ export function attentionBySessionIdOf(sessions: readonly FleetSession[]): Atten
         group: session.attention.group,
         episodeId, completedAtMs, lastSeenAtMs, leaseExpiresAtMs, outcome,
         ...(session.health?.type === "failed" ? { failed: true } : {}),
+        ...(!isLocalHostId(session.hostId) && session.stale ? { stale: true } : {}),
         read: session.attention.axes?.read === "read",
         ...(session.pendingPrompt ? { kind: session.pendingPrompt.kind === "question" ? "question" : "permission" } as const : {}),
       };

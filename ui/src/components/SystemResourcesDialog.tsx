@@ -58,6 +58,7 @@ import { closeTerminal } from "../lib/tauri";
 import { listSshHosts, type SshHost } from "../lib/sshHosts";
 import { remoteHostStore, type HostEndpoint } from "../state/remoteHostStore";
 import { cn } from "../lib/cn";
+import { StatusDot } from "./ui/StatusDot";
 import { floatingSurface } from "../lib/surface";
 import { IconButton } from "./ui/IconButton";
 import { Switch } from "./ui/switch";
@@ -225,7 +226,7 @@ function MachineStatusDot({ status }: { status: MachineStatus }) {
   if (status === "loading") {
     return <span aria-hidden="true" className="size-2 shrink-0 rounded-full bg-status-idle" />;
   }
-  return <span aria-hidden="true" className="size-2 shrink-0 rounded-full border border-muted-foreground/70 bg-transparent" />;
+  return <StatusDot state="stale" />;
 }
 
 function MachineStatusPill({ status }: { status: MachineStatus }) {

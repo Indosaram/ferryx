@@ -38,6 +38,15 @@ describe("unified attention projection", () => {
     expect(items[0]).toMatchObject({ key: "mac:relay", workspaceId: "parked", sessionId: "pane", tabId: "tab" });
   });
 
+  it("keeps an unreachable paired host's demand out of the Inbox and badge until it is fresh again", () => {
+    const waiting = { ...panelSnapshotFixture.sessions[0]!, hostId: "studio", sessionRef: "studio:relay" };
+    const decision = { ...panelSnapshotFixture.decisions[0]!, sessionRef: "studio:relay" };
+    const stale = { ...emptyPanelSnapshot(), sessions: [{ ...waiting, stale: true }], decisions: [decision] };
+    expect(selectUnifiedInboxItems({ snapshot: stale })).toEqual([]);
+    expect(selectUnifiedAttentionCounts([]).dockBadge).toBe(0);
+    expect(selectUnifiedInboxItems({ snapshot: { ...stale, sessions: [waiting] } })).toHaveLength(1);
+  });
+
   it("includes local and parked attention with supervisor off, sorting urgency then return time then key", () => {
     const snapshot = emptyPanelSnapshot();
     const workspace = {

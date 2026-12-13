@@ -90,11 +90,17 @@ export function summarizeActivities(
   let doneCount = 0;
   let bestRank = 0;
   let failedCount = 0;
+  let hasStale = false;
   let agentType: string | undefined = undefined;
   let outcome: AgentOutcome | undefined = undefined;
 
   for (const activity of activities) {
     const group = groupOf(activity);
+    // Live work on an unreachable paired host is drawn as stale, never counted as running or waiting.
+    if (activity.attention?.stale && (group === "working" || group === "needsYou")) {
+      hasStale = true;
+      continue;
+    }
     const failed = group !== "seen" && (activity.failed === true || activity.attention?.failed === true
       || (group === "needsYou" && (activity.outcome === "error" || activity.attention?.outcome === "error")));
     if (failed) {
@@ -130,6 +136,7 @@ export function summarizeActivities(
     hasFailed: failedCount > 0,
     agentType,
     ...(outcome ? { outcome } : {}),
+    ...(hasStale ? { hasStale } : {}),
   };
 }
 
