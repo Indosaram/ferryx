@@ -225,6 +225,35 @@ async function withShell(channel, body) {
     });
   }
 
+  let cleanupPromise = null;
+  const runCleanups = () => {
+    if (!cleanupPromise) {
+      cleanupPromise = (async () => {
+        const errors = [];
+        for (const cleanup of cleanups) {
+          try {
+            await cleanup();
+          } catch (error) {
+            errors.push(error.message);
+          }
+        }
+        return errors;
+      })();
+    }
+    return cleanupPromise;
+  };
+
+  const signalCodes = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 };
+  let signalHandled = false;
+  const onSignal = (sig) => {
+    if (signalHandled) return;
+    signalHandled = true;
+    runCleanups().finally(() => {
+      process.exit(signalCodes[sig] || 1);
+    });
+  };
+  for (const sig of Object.keys(signalCodes)) process.on(sig, onSignal);
+
   let failure = null;
   let outcome;
   try {
@@ -262,14 +291,8 @@ async function withShell(channel, body) {
     failure = error;
   }
 
-  const cleanupErrors = [];
-  for (const cleanup of cleanups) {
-    try {
-      await cleanup();
-    } catch (error) {
-      cleanupErrors.push(error.message);
-    }
-  }
+  const cleanupErrors = await runCleanups();
+  for (const sig of Object.keys(signalCodes)) process.off(sig, onSignal);
   if (failure) {
     if (cleanupErrors.length > 0) failure.message += `\nRelay cleanup also failed: ${cleanupErrors.join("; ")}`;
     throw failure;
