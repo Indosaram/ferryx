@@ -115,9 +115,10 @@ pub(crate) struct CandidateOutcome {
     /// `handover::HANDOVER_BUSY` when the predecessor refused the commit with its retryable busy
     /// outcome, else [`OUTCOME_ABORTED`].
     pub code: String,
-    /// Expiry of the handover request this candidate was admitted under. A GUI reads only a record
-    /// whose request was written after it sent RequestUpgrade, so a record left by an earlier run
-    /// is never mistaken for the current attempt's.
+    /// Expiry of the handover request this candidate was admitted under: the predecessor's receipt
+    /// of RequestUpgrade plus [`REQUEST_TTL_MS`]. A request written for the GUI's current attempt
+    /// therefore expires no earlier than its send time plus the TTL; a GUI accepts only such a
+    /// record, so one left by an earlier request (up to a TTL before) is never mistaken for it.
     pub request_expires_at_unix_ms: u64,
 }
 
@@ -159,8 +160,9 @@ pub(crate) async fn record_candidate_outcome(
 }
 
 /// Reads and removes the outcome for `generation_key` when its request was written at or after
-/// `requested_at_unix_ms` (its expiry is at least that). An older record is removed and ignored.
-/// Blocking.
+/// `requested_at_unix_ms`, i.e. its expiry is at least `requested_at_unix_ms + REQUEST_TTL_MS`
+/// (the predecessor sets expiry = its receipt + TTL, and receipt follows the send). Any record
+/// expiring earlier belongs to an earlier request; it is removed and ignored. Blocking.
 pub(crate) fn take_outcome(
     runtime_dir: &Path,
     generation_key: &str,
@@ -178,7 +180,7 @@ pub(crate) fn take_outcome(
     };
     let _ = std::fs::remove_file(&path);
     (outcome.generation_key == generation_key
-        && outcome.request_expires_at_unix_ms >= requested_at_unix_ms)
+        && outcome.request_expires_at_unix_ms >= requested_at_unix_ms.saturating_add(REQUEST_TTL_MS))
         .then_some(outcome)
 }
 
@@ -417,6 +419,14 @@ mod tests {
         write_outcome(dir.path(), &outcome(1_000)).unwrap();
         assert_eq!(take_outcome(dir.path(), KEY, 2_000), None, "a record from before the request");
         assert!(!outcome_path(dir.path(), KEY).exists(), "the stale record is removed");
+
+        // Written for a request received after 2_000 - REQUEST_TTL_MS but before 2_000: its expiry
+        // falls inside (requested_at, requested_at + TTL), so it is an earlier request's record.
+        for expires in [2_001, 2_000 + REQUEST_TTL_MS - 1] {
+            write_outcome(dir.path(), &outcome(expires)).unwrap();
+            assert_eq!(take_outcome(dir.path(), KEY, 2_000), None, "expires {expires} predates the request");
+            assert!(!outcome_path(dir.path(), KEY).exists(), "the stale record is removed");
+        }
 
         write_outcome(dir.path(), &outcome(32_000)).unwrap();
         assert_eq!(take_outcome(dir.path(), "other-key", 2_000), None);

@@ -1931,6 +1931,23 @@ pub(crate) fn handover_retry_delay(
     }
 }
 
+/// Whether the control endpoint in `runtime_dir` answers Hello as `generation_key` (the requested
+/// generation took over). Any failure to ask, bounded at 2 s, is false.
+async fn control_reports_generation(runtime_dir: &Path, generation_key: &str) -> bool {
+    use crate::daemon::control::{self, ControlConnection, ControlReply, ControlRequest};
+    let hello = tokio::time::timeout(Duration::from_secs(2), async {
+        match control::connect(runtime_dir).await {
+            Ok(ControlConnection::Connected(mut client)) => client.call(&ControlRequest::Hello).await.ok(),
+            _ => None,
+        }
+    })
+    .await;
+    matches!(
+        hello,
+        Ok(Some(ControlReply::Hello(hello))) if hello.generation_key.as_deref() == Some(generation_key)
+    )
+}
+
 /// Watches an accepted RequestUpgrade until the candidate recorded an outcome or the control
 /// endpoint answers as `generation_key`, polling once a second for at most `window`.
 pub(crate) async fn await_handover_result(
@@ -1939,7 +1956,6 @@ pub(crate) async fn await_handover_result(
     requested_at_unix_ms: u64,
     window: Duration,
 ) -> HandoverResult {
-    use crate::daemon::control::{self, ControlConnection, ControlReply, ControlRequest};
     let deadline = tokio::time::Instant::now() + window;
     loop {
         let dir = runtime_dir.to_path_buf();
@@ -1953,17 +1969,8 @@ pub(crate) async fn await_handover_result(
             Ok(None) => {}
             Err(error) => tracing::warn!(%error, "Could not read the handover outcome"),
         }
-        let hello = tokio::time::timeout(Duration::from_secs(2), async {
-            match control::connect(runtime_dir).await {
-                Ok(ControlConnection::Connected(mut client)) => client.call(&ControlRequest::Hello).await.ok(),
-                _ => None,
-            }
-        })
-        .await;
-        if let Ok(Some(ControlReply::Hello(hello))) = hello {
-            if hello.generation_key.as_deref() == Some(generation_key) {
-                return HandoverResult::TookOver;
-            }
+        if control_reports_generation(runtime_dir, generation_key).await {
+            return HandoverResult::TookOver;
         }
         if tokio::time::Instant::now() >= deadline {
             return HandoverResult::Unknown;
@@ -3870,6 +3877,12 @@ impl DaemonClient {
                             "Daemon upgrade commit was refused busy; asking again after a delay"
                         );
                         tokio::time::sleep(delay).await;
+                        // A late commit or another GUI may have completed this handover during
+                        // the delay; asking again would only hand over to the same generation.
+                        if control_reports_generation(&control_dir, &generation_key).await {
+                            tracing::info!(busy_retries, "Requested daemon generation took over; no retry needed");
+                            return;
+                        }
                         continue;
                     }
                     tracing::info!(?result, busy_retries, "Daemon upgrade attempt settled");
