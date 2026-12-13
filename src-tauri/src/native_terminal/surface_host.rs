@@ -5158,6 +5158,12 @@ impl NativeTerminalSurfaceHostState {
         }
         let remote_gen_notify = Arc::new(tokio::sync::Notify::new());
         let remote_gen_notify_pump = Arc::clone(&remote_gen_notify);
+        // Shared by this attach's pump and writer, so a synthetic disconnect from the writer is
+        // followed by the pump's next real status; a reattach starts a fresh one.
+        let remote_status = Arc::new(Mutex::new(
+            crate::terminal::remote_status_key::RemoteStatusDedup::default(),
+        ));
+        let remote_status_pump = Arc::clone(&remote_status);
         let pump_task = tokio::spawn(async move {
             let schedule_render = || {
                 if render_coordinator.schedule_render() {
@@ -5858,7 +5864,13 @@ impl NativeTerminalSurfaceHostState {
                             sess.terminal.set_remote_generation(Some(generation));
                         });
                         remote_gen_notify_pump.notify_waiters();
-                        if let Some(app) = app_handle.as_ref() {
+                        let changed = remote_status_pump.lock().should_emit(
+                            &session_id_owned,
+                            crate::terminal::remote_status_key::RemoteStatusKey::from_parts(
+                                &state, generation, &failure, &replay_gap, &descriptor,
+                            ),
+                        );
+                        if let Some(app) = app_handle.as_ref().filter(|_| changed) {
                             if let Err(error) = emit_to_session_owner(
                                 app,
                                 &session_id_owned,
@@ -5916,6 +5928,7 @@ impl NativeTerminalSurfaceHostState {
             let id = session_id.to_string();
             let app_handle_for_writer = app.clone();
             let remote_gen_notify_writer = Arc::clone(&remote_gen_notify);
+            let remote_status_writer = Arc::clone(&remote_status);
             Some(tokio::spawn(async move {
                 while let Some(record) = rx.recv().await {
                     let crate::native_terminal::bell::PtyWriteRecord {
@@ -6001,13 +6014,21 @@ impl NativeTerminalSurfaceHostState {
                                             session_id = %id,
                                             "Exhausted busy retries (2s) delivering VT response to remote session; remote control stalled"
                                         );
-                                        if let Some(app) = app_handle_for_writer.as_ref() {
+                                        let failure = serde_json::json!({ "kind": "network", "message": "Remote terminal control connection timed out" });
+                                        let changed = remote_status_writer.lock().should_emit(
+                                            &id,
+                                            crate::terminal::remote_status_key::RemoteStatusKey::from_parts(
+                                                &"disconnected", target_gen, &failure,
+                                                &serde_json::Value::Null, &serde_json::Value::Null,
+                                            ),
+                                        );
+                                        if let Some(app) = app_handle_for_writer.as_ref().filter(|_| changed) {
                                             let _ = emit_to_session_owner(app, &id, "terminal_remote_status", serde_json::json!({
                                                 "sessionId": id,
                                                 "state": "disconnected",
                                                 "generation": target_gen,
                                                 "replayGap": null,
-                                                "failure": { "kind": "network", "message": "Remote terminal control connection timed out" },
+                                                "failure": failure,
                                             }));
                                         }
                                         break;
@@ -9275,6 +9296,36 @@ mod tests {
         assert_eq!(payload["state"], "connected");
         assert_eq!(payload["generation"], 11);
         assert_eq!(payload["descriptor"], descriptor);
+        harness._app.unlisten(listener);
+    }
+
+    #[tokio::test]
+    async fn remote_status_key_native_pump_emits_each_change_once() {
+        use tauri::Listener;
+        let harness = DirectRenderHarness::new(vec![]);
+        let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let listener = harness._app.listen("terminal_remote_status", move |event| {
+            sender.send(event.payload().to_string()).unwrap();
+        });
+        let status = |generation: u64, cursor: &str| DaemonStreamMessage::RemoteStatus {
+            session_id: harness.request.session_id.clone().into(),
+            state: crate::terminal::remote::RemoteConnectionState::Connected,
+            generation,
+            failure: None,
+            replay_gap: None,
+            descriptor: Some(serde_json::json!({ "hostId": "h", "remoteCursor": cursor })),
+        };
+        for frame in [status(4, "1"), status(4, "1"), status(4, "2"), status(5, "2")] {
+            harness._output.send(frame).await.unwrap();
+        }
+        for expected in [4, 5] {
+            let payload = tokio::time::timeout(std::time::Duration::from_secs(3), received.recv())
+                .await
+                .expect("native pump must forward each changed status")
+                .unwrap();
+            let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            assert_eq!(payload["generation"], expected, "repeats of generation 4 must not be emitted");
+        }
         harness._app.unlisten(listener);
     }
 

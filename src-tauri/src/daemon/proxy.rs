@@ -471,6 +471,7 @@ impl LegacyPeer {
         }
 
         let mut client_disconnect_buf = [0u8; 1];
+        let mut remote_status = crate::terminal::remote_status_key::RemoteStatusDedup::default();
         let mut lines = reader.lines();
         loop {
             tokio::select! {
@@ -541,6 +542,20 @@ impl LegacyPeer {
                                 outcome,
                                 kind,
                             }, is_snapshot);
+                        }
+                        Ok(DaemonStreamMessage::RemoteStatus { state, generation, failure, replay_gap, descriptor, .. }) => {
+                            // A predecessor re-sends its status with every output read; only a
+                            // change reaches the client.
+                            let key = crate::terminal::remote_status_key::RemoteStatusKey::from_parts(
+                                &state, generation, &failure, &replay_gap, &descriptor,
+                            );
+                            if remote_status.should_emit(session_id, key) {
+                                crate::daemon::perf_counters::increment(crate::daemon::perf_counters::Counter::LegacyStatusForwarded);
+                                client_writer.write_all(line.as_bytes()).await.map_err(|error| error.to_string())?;
+                                client_writer.flush().await.map_err(|error| error.to_string())?;
+                            } else {
+                                crate::daemon::perf_counters::increment(crate::daemon::perf_counters::Counter::LegacyStatusSuppressed);
+                            }
                         }
                         Ok(DaemonStreamMessage::Exit { .. }) => {
                             agent_state_hub.remove(session_id);
