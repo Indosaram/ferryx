@@ -59,6 +59,17 @@ pub(crate) async fn holder_response_via(
     respond(route, request).await
 }
 
+/// Whether this daemon is on standby (a lease holder other than itself is named).
+pub(crate) fn on_standby() -> bool {
+    current_holder().is_some()
+}
+
+/// A holder answer without the field the desktop's reply needs: reported, never defaulted.
+fn undecodable(field: &str) -> DaemonResponse {
+    let failure = RequestFailure::new("INTERNAL", format!("the supervisor holder's answer has no {field}"));
+    DaemonResponse::Error { message: failure.message.clone(), code: Some(failure.code.clone()), details: Some(failure.to_json()) }
+}
+
 /// One forwarded call before it is put in the holder's names.
 #[derive(Debug, Clone)]
 pub(crate) enum HolderCall {
@@ -100,7 +111,10 @@ pub(crate) async fn respond(route: &HolderRoute<'_>, request: &DaemonRequest) ->
         ),
         R::SupervisorSetPaused { lane_key, paused } => (
             HolderCall::Control(C::SetPaused { lane_key: lane_key.clone(), paused: *paused }),
-            |value| DaemonResponse::SupervisorSetPausedOk { paused: value["paused"].as_bool().unwrap_or_default() },
+            |value| match value["paused"].as_bool() {
+                Some(paused) => DaemonResponse::SupervisorSetPausedOk { paused },
+                None => undecodable("paused"),
+            },
         ),
         R::SupervisorGlobalPause { paused } => {
             (HolderCall::Control(C::GlobalPause { paused: *paused }), |result| DaemonResponse::SupervisorControlOk { result })
@@ -114,8 +128,9 @@ pub(crate) async fn respond(route: &HolderRoute<'_>, request: &DaemonRequest) ->
                 session_id: session_id.clone(),
                 instruction: instruction.clone(),
             }),
-            |value| DaemonResponse::SupervisorHandOverOk {
-                goal_id: value["goalId"].as_str().unwrap_or_default().to_owned(),
+            |value| match value["goalId"].as_str() {
+                Some(goal_id) => DaemonResponse::SupervisorHandOverOk { goal_id: goal_id.to_owned() },
+                None => undecodable("goalId"),
             },
         ),
         R::SupervisorActionUndo { id } => {
@@ -193,12 +208,23 @@ pub(crate) async fn forward(route: &HolderRoute<'_>, call: HolderCall) -> Result
 pub(super) async fn read_holder_snapshot(route: &HolderRoute<'_>) -> Result<HolderSeen, RequestFailure> {
     let read = Operation::SupervisorRead { request: SupervisorReadAction::Snapshot };
     let mut snapshot = route.link.forward(route.holder, route.hosts, route.account, read).await?;
-    let own = route.hosts.list().await.unwrap_or_default();
-    let holder_host = own
+    let own = route
+        .hosts
+        .list()
+        .await
+        .map_err(|error| RequestFailure::new("INVENTORY_INCOMPLETE", format!("this machine's paired hosts could not be read: {error}")))?;
+    // The holder answered, so it is paired; gone from the inventory now, it moved or was
+    // unpaired in between: report it like an unpaired holder, never cache names without it.
+    let Some(holder_host) = own
         .iter()
         .find(|host| route.holder.machine_id.as_deref() == Some(host.machine_id.as_str()))
         .map(|host| host.host_id.clone())
-        .unwrap_or_default();
+    else {
+        return Err(ferryx_hub::holder::standby_failure(
+            route.holder.machine_id.as_deref(),
+            route.holder.label.as_deref(),
+        ));
+    };
     let names = HolderNames::of(&holder_host, &own, &snapshot);
     names.localize(&mut snapshot);
     let seen = HolderSeen {

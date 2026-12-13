@@ -126,8 +126,8 @@ pub async fn set_lane_paused_gated(
     set_lane_paused_local(state, lane_key, paused, by, gate).await
 }
 
-/// [`set_lane_paused_gated`] on this daemon's own hub only (never forwards): the holder's side
-/// of a standby's `setPaused` peer control.
+/// The same call as [`set_lane_paused_gated`] (which runs here too; a standby forwards before
+/// either is reached): the name the holder's `setPaused` peer control uses.
 pub async fn set_lane_paused_local(
     state: &RemoteGatewayState,
     lane_key: &str,
@@ -270,7 +270,8 @@ pub async fn set_supervisor_paused(
     set_supervisor_paused_local(state, paused, by).await
 }
 
-/// [`set_supervisor_paused`] on this daemon's own hub only (never forwards).
+/// The same call as [`set_supervisor_paused`] (which runs here too; a standby forwards before
+/// either is reached): the name the holder's peer control uses.
 pub async fn set_supervisor_paused_local(
     state: &RemoteGatewayState,
     paused: bool,
@@ -298,7 +299,8 @@ pub async fn supervisor_settings(
     supervisor_settings_local(state, enabled).await
 }
 
-/// [`supervisor_settings`] on this daemon's own hub only (never forwards).
+/// The same call as [`supervisor_settings`] (which runs here too; a standby forwards before
+/// either is reached): the name the holder's peer control uses.
 pub async fn supervisor_settings_local(
     state: &RemoteGatewayState,
     enabled: Option<bool>,
@@ -367,7 +369,8 @@ pub async fn undo_supervisor_action(
     undo_supervisor_action_local(state, id).await
 }
 
-/// [`undo_supervisor_action`] on this daemon's own hub only (never forwards).
+/// The same call as [`undo_supervisor_action`] (which runs here too; a standby forwards before
+/// either is reached): the name the holder's peer control uses.
 pub async fn undo_supervisor_action_local(
     state: &RemoteGatewayState,
     id: i64,
@@ -570,7 +573,8 @@ pub async fn supervisor_dispatch(
     supervisor_dispatch_local(state, action).await
 }
 
-/// [`supervisor_dispatch`] on this daemon's own hub only (never forwards).
+/// The same call as [`supervisor_dispatch`] (which runs here too; a standby forwards before
+/// either is reached): the name the holder's peer control uses.
 pub async fn supervisor_dispatch_local(
     state: &RemoteGatewayState,
     action: crate::daemon::protocol::SupervisorDispatchAction,

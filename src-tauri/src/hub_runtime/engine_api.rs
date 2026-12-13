@@ -194,8 +194,8 @@ pub async fn supervisor_engine(
     supervisor_engine_local(state, action).await
 }
 
-/// [`supervisor_engine`] on this daemon only (never forwards): the holder's side of a
-/// standby's `supervisor/peer/control` engine action.
+/// The same call as [`supervisor_engine`] (which runs here too; a standby forwards before
+/// either is reached): the name the holder's `supervisor/peer/control` engine action uses.
 pub async fn supervisor_engine_local(
     state: &RemoteGatewayState,
     action: crate::daemon::protocol::SupervisorEngineAction,
@@ -422,8 +422,8 @@ pub async fn supervisor_converse(
     supervisor_converse_local(state, caller, input).await
 }
 
-/// [`supervisor_converse`] on this daemon's own hub only (never forwards): the holder's side
-/// of a standby's `supervisor/peer/converse`.
+/// The same call as [`supervisor_converse`] (which runs here too; a standby forwards before
+/// either is reached): the name the holder's `supervisor/peer/converse` uses.
 pub async fn supervisor_converse_local(
     state: &RemoteGatewayState,
     caller: SupervisorCaller,

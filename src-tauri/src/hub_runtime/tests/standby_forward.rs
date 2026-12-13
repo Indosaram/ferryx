@@ -437,3 +437,43 @@ async fn a_holder_change_mid_flight_applies_nothing_twice() {
     assert!(standby.link.seen_from(&new_holder).is_none(), "the old holder's names are not the new one's");
     assert!(standby.link.seen_from(&standby.holder).is_none(), "and are dropped");
 }
+
+/// The holder's names need this machine's inventory: unreadable, the snapshot read fails
+/// INVENTORY_INCOMPLETE and nothing is cached for later calls.
+#[tokio::test]
+async fn an_unreadable_inventory_fails_the_holder_view_instead_of_caching_broken_names() {
+    let standby = Standby::paired();
+    *standby.hosts.list_after_send.lock() = Some(Err("relay unreachable".into()));
+    standby.hosts.replies.lock().push_back(Ok(holder_snapshot_reply()));
+    let answer = standby.respond(&DaemonRequest::SupervisorReadV1 { request: SupervisorReadAction::Snapshot }).await;
+    let Some(DaemonResponse::Error { code, .. }) = answer else { panic!("{answer:?}") };
+    assert_eq!(code.as_deref(), Some("INVENTORY_INCOMPLETE"));
+    assert!(standby.link.seen_from(&standby.holder).is_none(), "no names cached");
+}
+
+/// A holder gone from the inventory between its answer and the names is refused like an
+/// unpaired holder, naming it, and nothing is cached.
+#[tokio::test]
+async fn a_holder_missing_from_the_inventory_is_refused_not_named_empty() {
+    let standby = Standby::paired();
+    *standby.hosts.list_after_send.lock() = Some(Ok(vec![paired_host("mach-win")]));
+    standby.hosts.replies.lock().push_back(Ok(holder_snapshot_reply()));
+    let answer = standby.respond(&DaemonRequest::SupervisorReadV1 { request: SupervisorReadAction::Snapshot }).await;
+    let Some(DaemonResponse::Error { code, details, .. }) = answer else { panic!("{answer:?}") };
+    assert_eq!(code.as_deref(), Some(ferryx_hub::holder::SUPERVISOR_STANDBY));
+    assert_eq!(details.expect("details")["holderMachineId"], "mach-b");
+    assert!(standby.link.seen_from(&standby.holder).is_none(), "no names cached");
+}
+
+/// A holder answer without the field the desktop reply carries is INTERNAL, never a default.
+#[tokio::test]
+async fn an_undecodable_holder_answer_is_internal_not_a_default() {
+    let standby = Standby::seeded().await;
+    standby.hosts.replies.lock().push_back(Ok(json!({ "ok": true })));
+    let pause = standby.respond(&DaemonRequest::SupervisorSetPaused { lane_key: "l1".into(), paused: true }).await;
+    assert!(matches!(pause, Some(DaemonResponse::Error { ref code, .. }) if code.as_deref() == Some("INTERNAL")), "{pause:?}");
+    standby.hosts.replies.lock().push_back(Ok(json!({ "ok": true })));
+    let hand = DaemonRequest::SupervisorHandOver { host_id: pro(), session_id: "s1".into(), instruction: "go".into() };
+    let answer = standby.respond(&hand).await;
+    assert!(matches!(answer, Some(DaemonResponse::Error { ref code, .. }) if code.as_deref() == Some("INTERNAL")), "{answer:?}");
+}

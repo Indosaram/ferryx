@@ -12,7 +12,7 @@ mod holder_events;
 
 pub(crate) use holder_events::relay_holder_events;
 
-pub(crate) use holder_forward::holder_response;
+pub(crate) use holder_forward::{holder_response, on_standby};
 
 use async_trait::async_trait;
 use ferryx_hub::agent_control::{AgentControl, AgentOp, TaskLauncher};

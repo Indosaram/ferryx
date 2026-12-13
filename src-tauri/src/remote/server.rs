@@ -12474,8 +12474,9 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
                 crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
             )),
         )
-        // A standby desktop of the same account, over the paired end-to-end channel only
-        // (`relay_server::E2E_ONLY_ROUTES`).
+        // A standby desktop of the same account. End-to-end transport is enforced by the
+        // standby's client (`e2e_only`) and the relay's plaintext allowlist
+        // (`relay_server::E2E_ONLY_ROUTES`); this gateway does not check the transport.
         .route(
             "/api/v1/supervisor/peer/read",
             post(supervisor_api::peer::http_peer_read).layer(axum::extract::DefaultBodyLimit::max(

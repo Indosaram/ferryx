@@ -8489,6 +8489,7 @@ impl DaemonServer {
                     let pane_peer = pause_peer_refusal.is_some()
                         || (is_local
                             && matches!(req.as_ref(), Ok(DaemonRequest::AgentControl { host_id: Some(_), .. }))
+                            && crate::hub_runtime::on_standby()
                             && self.supervisor_peer_refusal(origin).await.is_some());
                     let retirement_guard = if holds_retirement_guard {
                         match self

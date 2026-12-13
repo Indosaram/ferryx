@@ -639,11 +639,18 @@ pub(crate) mod tests {
         /// The holder's next answers, in order, once the refusals above are spent; a plain
         /// `{ok: true}` after them.
         pub replies: parking_lot::Mutex<std::collections::VecDeque<Result<Value, ClientError>>>,
+        /// What the inventory reads once anything was sent (the inventory changing under a call).
+        pub list_after_send: parking_lot::Mutex<Option<Result<Vec<HostView>, String>>>,
     }
 
     #[async_trait]
     impl PairedHosts for FakeHosts {
         async fn list(&self) -> Result<Vec<HostView>, String> {
+            if !self.sent.lock().is_empty() {
+                if let Some(listing) = self.list_after_send.lock().clone() {
+                    return listing;
+                }
+            }
             Ok(self.hosts.lock().clone())
         }
         async fn redeem(&self, request: RedeemGrantRequest) -> Result<HostView, String> {
