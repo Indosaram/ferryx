@@ -367,7 +367,9 @@ describe("SettingsDialog", () => {
       expect(titleEl).toBeInTheDocument();
       const row = titleEl.closest(".min-h-10") ?? (titleEl.parentElement?.parentElement as HTMLElement);
       expect(row).not.toBeNull();
-      expect(within(row as HTMLElement).getByText(shortcutLabel(shortcut.id, isMac, {}, isMac ? "default" : "terminal-first"))).toBeInTheDocument();
+      // An action with no default chord (the global summon hotkey) is shown as "Unbound".
+      const label = shortcutLabel(shortcut.id, isMac, {}, isMac ? "default" : "terminal-first");
+      expect(within(row as HTMLElement).getByText(label || "Unbound")).toBeInTheDocument();
     }
     expect(screen.getByRole("region", { name: "Keyboard Shortcuts" })).toBeInTheDocument();
   });
