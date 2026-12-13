@@ -456,7 +456,7 @@ impl DaemonSessionService {
             .await
         {
             Ok(results) => DaemonResponse::RetirePredecessorOk { results },
-            Err(refused) => refused,
+            Err(refused) => *refused,
         }
     }
 
@@ -468,7 +468,7 @@ impl DaemonSessionService {
         paired_hosts: &crate::paired_host::service::PairedHostService,
         signal: &Arc<dyn PredecessorSignal>,
         timings: RetireTimings,
-    ) -> Result<Vec<RetireSessionResult>, DaemonResponse> {
+    ) -> Result<Vec<RetireSessionResult>, Box<DaemonResponse>> {
         let peer = self
             .session_router
             .legacy_peers()
@@ -494,7 +494,7 @@ impl DaemonSessionService {
             .filter(|id| sessions.inherited.contains(*id))
             .collect();
         if !inherited.is_empty() {
-            return Err(refusal(
+            return Err(Box::new(refusal(
                 PREDECESSOR_SESSION_INHERITED,
                 "Some confirmed sessions belong to an older generation this one only routes to",
                 Some(serde_json::json!({
@@ -502,11 +502,11 @@ impl DaemonSessionService {
                     "sessionIds": inherited,
                     "inheritedSessionIds": sessions.inherited,
                 })),
-            ));
+            )));
         }
         let listed: BTreeSet<String> = sessions.own.keys().cloned().collect();
         if listed.iter().collect::<BTreeSet<_>>() != confirmed {
-            return Err(refusal(
+            return Err(Box::new(refusal(
                 SESSIONS_CHANGED,
                 "The older daemon generation's sessions changed since they were confirmed",
                 Some(serde_json::json!({
@@ -514,7 +514,7 @@ impl DaemonSessionService {
                     "sessionIds": listed,
                     "inheritedSessionIds": sessions.inherited,
                 })),
-            ));
+            )));
         }
         let local: Vec<&String> = sessions
             .own
@@ -532,18 +532,18 @@ impl DaemonSessionService {
             }
         }
         if !local.is_empty() {
-            return Err(refusal(
+            return Err(Box::new(refusal(
                 PREDECESSOR_HAS_LOCAL_SESSIONS,
                 "The older daemon generation still runs local terminals that would end with it",
                 Some(serde_json::json!({ "pid": pid, "sessionIds": local })),
-            ));
+            )));
         }
         if !missing.is_empty() {
-            return Err(refusal(
+            return Err(Box::new(refusal(
                 RETAINED_RECORD_MISSING,
                 "Some sessions of the older daemon generation have no record this daemon can restore",
                 Some(serde_json::json!({ "pid": pid, "sessionIds": missing })),
-            ));
+            )));
         }
         // An inherited session this daemon reaches only through `peer` would be cut off by the
         // signal: the older generation that runs it must be routed here directly first.
@@ -554,20 +554,20 @@ impl DaemonSessionService {
             .filter(|id| peer.contains_session(id) && !others.iter().any(|other| other.contains_session(id)))
             .collect();
         if !stranded.is_empty() {
-            return Err(refusal(
+            return Err(Box::new(refusal(
                 PREDECESSOR_SESSION_INHERITED,
                 "Some sessions routed through this generation run in an older one this daemon does not route to",
                 Some(serde_json::json!({ "pid": pid, "inheritedSessionIds": stranded })),
-            ));
+            )));
         }
         let shared = self.routed_elsewhere(&peer, &listed).await;
         if !shared.is_empty() {
             let (ids, owners): (Vec<_>, Vec<_>) = shared.into_iter().unzip();
-            return Err(refusal(
+            return Err(Box::new(refusal(
                 PREDECESSOR_SESSION_SHARED,
                 "Another daemon generation still routes some of these sessions; retire it first",
                 Some(serde_json::json!({ "pid": pid, "sessionIds": ids, "routedBy": owners })),
-            ));
+            )));
         }
 
         let mut results = Vec::new();
@@ -714,7 +714,7 @@ impl DaemonSessionService {
         signal: &Arc<dyn PredecessorSignal>,
         timings: RetireTimings,
         drained: &[RetireSessionResult],
-    ) -> Result<tokio::net::UnixStream, DaemonResponse> {
+    ) -> Result<tokio::net::UnixStream, Box<DaemonResponse>> {
         let path = peer.socket_path().to_path_buf();
         crate::ipc::run_blocking(move || {
             crate::daemon::server::validate_runtime_socket_path(&path)
@@ -729,11 +729,11 @@ impl DaemonSessionService {
             })?;
         let served_by = signal.peer_pid(&pin);
         if served_by != Some(pid) {
-            return Err(refusal(
+            return Err(Box::new(refusal(
                 PREDECESSOR_IDENTITY,
                 "The older daemon generation's socket is served by another process",
                 Some(serde_json::json!({ "pid": pid, "peerPid": served_by })),
-            ));
+            )));
         }
         let executable = crate::ipc::run_blocking(move || Ok(executable_path(pid)))
             .await
@@ -747,11 +747,11 @@ impl DaemonSessionService {
         // still names the process the owner confirmed.
         let process = check_identity(pid, start).await?;
         if process.executable != executable {
-            return Err(refusal(
+            return Err(Box::new(refusal(
                 PREDECESSOR_IDENTITY,
                 "The older daemon generation's executable changed while it was being checked",
                 Some(serde_json::json!({ "pid": pid })),
-            ));
+            )));
         }
 
         signal.terminate(pid).map_err(|error| {
@@ -762,11 +762,11 @@ impl DaemonSessionService {
         let deadline = tokio::time::Instant::now() + timings.exit_timeout;
         while !peer.confirmed_dead().await {
             if tokio::time::Instant::now() >= deadline {
-                return Err(refusal(
+                return Err(Box::new(refusal(
                     PREDECESSOR_STILL_ALIVE,
                     "The older daemon generation did not exit after SIGTERM",
                     Some(serde_json::json!({ "pid": pid, "results": drained })),
-                ));
+                )));
             }
             tokio::time::sleep(timings.poll_interval).await;
         }
@@ -778,11 +778,11 @@ impl DaemonSessionService {
                 .filter(|other| !existing.contains(other) && *other != std::process::id())
                 .collect();
             if !respawned.is_empty() {
-                return Err(refusal(
+                return Err(Box::new(refusal(
                     PREDECESSOR_RESPAWNED,
                     "The older daemon generation was started again after it exited",
                     Some(serde_json::json!({ "pid": pid, "pids": respawned, "results": drained })),
-                ));
+                )));
             }
         }
         Ok(pin)
@@ -790,24 +790,24 @@ impl DaemonSessionService {
 }
 
 #[cfg(unix)]
-async fn check_identity(pid: u32, start: u64) -> Result<ProcessView, DaemonResponse> {
+async fn check_identity(pid: u32, start: u64) -> Result<ProcessView, Box<DaemonResponse>> {
     match inspect_blocking(pid).await {
         Ok(process) if process.start == start => Ok(process),
-        Ok(process) => Err(refusal(
+        Ok(process) => Err(Box::new(refusal(
             PREDECESSOR_IDENTITY,
             "The pid now names a different process than the one confirmed",
             Some(serde_json::json!({ "pid": pid, "expectedStart": start, "actualStart": process.start })),
-        )),
-        Err(ProcError::Vanished) => Err(refusal(
+        ))),
+        Err(ProcError::Vanished) => Err(Box::new(refusal(
             PREDECESSOR_NOT_FOUND,
             "The older daemon generation has already exited",
             Some(serde_json::json!({ "pid": pid })),
-        )),
-        Err(ProcError::Unreadable) => Err(refusal(
+        ))),
+        Err(ProcError::Unreadable) => Err(Box::new(refusal(
             PREDECESSOR_IDENTITY,
             "The older daemon generation's process cannot be read",
             Some(serde_json::json!({ "pid": pid })),
-        )),
+        ))),
     }
 }
 
