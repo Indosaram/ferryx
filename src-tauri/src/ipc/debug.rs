@@ -581,9 +581,12 @@ pub const WEBVIEW_TRAFFIC_EVENT: &str = "app.perf.webview_traffic";
 /// A summary is written once this much time has passed since the window opened, on the next
 /// counted call, so an idle app writes nothing.
 const TRAFFIC_SUMMARY_INTERVAL_MS: u64 = 30_000;
-/// Names listed per kind; the rest are only in the totals, which keeps a record under
-/// [`MAX_ENTRY_BYTES`].
+/// Most names listed per kind; the rest are only in the `other*Count` totals.
 const TRAFFIC_SUMMARY_TOP: usize = 32;
+/// The sink drops an entry over [`MAX_ENTRY_BYTES`], and 32 + 32 rows with long names serialize
+/// past it, so tail rows are folded into the `other*Count` totals until the details fit this
+/// budget, which leaves room for the entry envelope.
+const TRAFFIC_DETAILS_BUDGET_BYTES: usize = 3_200;
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 struct Traffic {
@@ -647,8 +650,8 @@ fn traffic_summary(
     if emits.is_empty() && invokes.is_empty() {
         return None;
     }
-    /// The top rows by count, and the summed count of the rows beyond them.
-    fn top(map: &HashMap<String, Traffic>, with_bytes: bool) -> (Vec<Value>, u64) {
+    /// The top rows by count as `(count, row)`, and the summed count of the rows beyond them.
+    fn top(map: &HashMap<String, Traffic>, with_bytes: bool) -> (Vec<(u64, Value)>, u64) {
         let mut rows: Vec<(&String, &Traffic)> = map.iter().collect();
         rows.sort_by(|a, b| b.1.count.cmp(&a.1.count).then_with(|| a.0.cmp(b.0)));
         let other = rows.iter().skip(TRAFFIC_SUMMARY_TOP).map(|(_, traffic)| traffic.count).sum();
@@ -656,31 +659,50 @@ fn traffic_summary(
             .into_iter()
             .take(TRAFFIC_SUMMARY_TOP)
             .map(|(name, traffic)| {
-                if with_bytes {
+                let row = if with_bytes {
                     serde_json::json!({ "name": name, "count": traffic.count, "bytes": traffic.bytes })
                 } else {
                     serde_json::json!({ "name": name, "count": traffic.count })
-                }
+                };
+                (traffic.count, row)
             })
             .collect();
         (listed, other)
     }
-    let (top_emits, other_emit_count) = top(emits, true);
-    let (top_invokes, other_invoke_count) = top(invokes, false);
-    Some(serde_json::json!({
-        "event": WEBVIEW_TRAFFIC_EVENT,
-        "details": {
+    let (mut top_emits, mut other_emit_count) = top(emits, true);
+    let (mut top_invokes, mut other_invoke_count) = top(invokes, false);
+    let mut truncated = emits.len() > TRAFFIC_SUMMARY_TOP || invokes.len() > TRAFFIC_SUMMARY_TOP;
+    let emit_count = emits.values().map(|t| t.count).sum::<u64>();
+    let emit_bytes = emits.values().map(|t| t.bytes).sum::<u64>();
+    let invoke_count = invokes.values().map(|t| t.count).sum::<u64>();
+    loop {
+        let rows = |listed: &[(u64, Value)]| listed.iter().map(|(_, row)| row.clone()).collect::<Vec<_>>();
+        let details = serde_json::json!({
             "intervalMs": interval_ms,
-            "emitCount": emits.values().map(|t| t.count).sum::<u64>(),
-            "emitBytes": emits.values().map(|t| t.bytes).sum::<u64>(),
-            "invokeCount": invokes.values().map(|t| t.count).sum::<u64>(),
-            "emits": top_emits,
-            "invokes": top_invokes,
+            "emitCount": emit_count,
+            "emitBytes": emit_bytes,
+            "invokeCount": invoke_count,
+            "emits": rows(&top_emits),
+            "invokes": rows(&top_invokes),
             "otherEmitCount": other_emit_count,
             "otherInvokeCount": other_invoke_count,
-            "truncated": emits.len() > TRAFFIC_SUMMARY_TOP || invokes.len() > TRAFFIC_SUMMARY_TOP,
-        },
-    }))
+            "truncated": truncated,
+        });
+        let fits = details.to_string().len() <= TRAFFIC_DETAILS_BUDGET_BYTES;
+        if fits || (top_emits.is_empty() && top_invokes.is_empty()) {
+            return Some(serde_json::json!({ "event": WEBVIEW_TRAFFIC_EVENT, "details": details }));
+        }
+        // Drop the lowest-count row of the longer list into its kind's total.
+        let (listed, other) = if top_emits.len() >= top_invokes.len() {
+            (&mut top_emits, &mut other_emit_count)
+        } else {
+            (&mut top_invokes, &mut other_invoke_count)
+        };
+        if let Some((count, _)) = listed.pop() {
+            *other += count;
+        }
+        truncated = true;
+    }
 }
 
 static TRAFFIC: Mutex<Option<TrafficWindow>> = Mutex::new(None);
@@ -1120,6 +1142,63 @@ mod tests {
         assert!(serde_json::to_string(&summary).unwrap().len() < MAX_ENTRY_BYTES);
         assert!(should_persist_to_disk_entry(false, WEBVIEW_TRAFFIC_EVENT));
         assert!(should_persist_to_disk_entry(false, "app.perf.frontend"));
+    }
+
+    #[test]
+    fn traffic_summary_with_long_names_fits_the_entry_cap_and_persists() {
+        let long = |kind: &str, index: u64| format!("{kind}_{}_{index:02}", "n".repeat(120));
+        let mut emits = HashMap::new();
+        let mut invokes = HashMap::new();
+        for index in 0..TRAFFIC_SUMMARY_TOP as u64 {
+            emits.insert(long("emit", index), Traffic { count: index + 1, bytes: u64::MAX / 64 });
+            invokes.insert(long("invoke", index), Traffic { count: index + 1, bytes: 0 });
+        }
+        let summary = traffic_summary(u64::MAX, &emits, &invokes).expect("a summary");
+        let details = sanitize_switch_debug_details(WEBVIEW_TRAFFIC_EVENT, &summary["details"]);
+        assert_eq!(details, summary["details"], "every summary key is allowlisted");
+        assert_eq!(details["truncated"], true, "rows were folded to fit the budget");
+        let listed = |key: &str| -> (usize, u64) {
+            let rows = details[key].as_array().expect("rows");
+            (rows.len(), rows.iter().map(|row| row["count"].as_u64().expect("count")).sum())
+        };
+        let (emit_rows, listed_emits) = listed("emits");
+        let (invoke_rows, listed_invokes) = listed("invokes");
+        assert!(emit_rows < TRAFFIC_SUMMARY_TOP && invoke_rows < TRAFFIC_SUMMARY_TOP);
+        let total: u64 = (1..=TRAFFIC_SUMMARY_TOP as u64).sum();
+        assert_eq!(details["emitCount"], total);
+        assert_eq!(details["invokeCount"], total);
+        assert_eq!(listed_emits + details["otherEmitCount"].as_u64().unwrap(), total, "emit counts conserved");
+        assert_eq!(
+            listed_invokes + details["otherInvokeCount"].as_u64().unwrap(),
+            total,
+            "invoke counts conserved"
+        );
+        assert!(details.to_string().len() <= TRAFFIC_DETAILS_BUDGET_BYTES);
+
+        // The widest envelope the native sink can wrap it in must still be written.
+        let _slots = SINK_METRICS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let drops_before = debug_sink_drop_count();
+        let root = tempfile::tempdir().expect("owned sink root");
+        let entry = SwitchDebugEntry {
+            run_id: "native-0123abcd".into(),
+            sequence: u64::MAX,
+            event: WEBVIEW_TRAFFIC_EVENT.into(),
+            wall_time_ms: 1_765_612_345_678.123_4,
+            details: details.clone(),
+        };
+        let file_name = switch_debug_file_for_event(WEBVIEW_TRAFFIC_EVENT);
+        append_switch_debug_entry(root.path(), file_name, &entry).expect("the summary is persisted");
+        assert_eq!(debug_sink_drop_count(), drops_before, "the size cap dropped nothing");
+        let text = std::fs::read_to_string(switch_debug_path(root.path(), file_name)).expect("read sink");
+        let written: Vec<SwitchDebugEntry> =
+            text.lines().map(|line| serde_json::from_str(line).expect("JSONL record")).collect();
+        assert_eq!(written.len(), 1, "exactly the one summary line");
+        assert_eq!(
+            (written[0].event.as_str(), written[0].sequence, &written[0].details),
+            (WEBVIEW_TRAFFIC_EVENT, u64::MAX, &details)
+        );
+        close_cached_switch_debug_files();
+        root.close().expect("remove owned sink");
     }
 
     #[test]
