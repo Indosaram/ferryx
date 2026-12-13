@@ -40,6 +40,8 @@ export function computeHelperSourceClosure(repoRoot = REPO_ROOT) {
     "src-tauri/src/dag/paths.rs",
     "src-tauri/src/fd_limit.rs",
     "src-tauri/src/scoped_contracts.rs",
+    // helper.rs pulls this in as `mod pane_spawn_env` through `#[path]`.
+    "src-tauri/src/terminal/spawn_env.rs",
     "src-tauri/src/worktree/naming.rs",
   ];
   const sshDir = join(repoRoot, "src-tauri/src/ferryx_scope/ssh");
