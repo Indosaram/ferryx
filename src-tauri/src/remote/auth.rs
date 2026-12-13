@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -653,10 +653,57 @@ struct PersistedAuthState {
     pairing_failures: PairingFailureBudget,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FileFingerprint {
+    Missing,
+    Present {
+        len: u64,
+        modified: SystemTime,
+        #[cfg(unix)]
+        dev: u64,
+        #[cfg(unix)]
+        ino: u64,
+        #[cfg(unix)]
+        changed: (i64, i64),
+    },
+}
+
+impl FileFingerprint {
+    fn read(path: &Path) -> std::io::Result<Self> {
+        let metadata = match std::fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Self::Missing),
+            Err(error) => return Err(error),
+        };
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        Ok(Self::Present {
+            len: metadata.len(),
+            modified: metadata.modified()?,
+            #[cfg(unix)]
+            dev: metadata.dev(),
+            #[cfg(unix)]
+            ino: metadata.ino(),
+            #[cfg(unix)]
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+
+    fn reusable(&self) -> bool {
+        // Without inode identity, allow coarse filesystem timestamps to settle.
+        #[cfg(not(unix))]
+        if let Self::Present { modified, .. } = self {
+            return modified.elapsed().is_ok_and(|age| age >= Duration::from_secs(1));
+        }
+        true
+    }
+}
+
 #[derive(Clone)]
 pub struct AuthManager {
     pairing_window: Arc<RwLock<PairingWindow>>,
     transaction: Arc<Mutex<()>>,
+    validation: Arc<RwLock<()>>,
     devices: Arc<RwLock<HashMap<String, DeviceInfo>>>,
     /// Device Bearer Tokens: long-lived credentials issued to paired remote
     /// control clients. Maps token -> owning device id.
@@ -673,7 +720,10 @@ pub struct AuthManager {
     /// (push subscriptions) drop that device's records too.
     revocation_hooks: Arc<RwLock<Vec<RevocationHook>>>,
     persistence_path: Option<PathBuf>,
+    loaded_fingerprint: Arc<RwLock<Option<FileFingerprint>>>,
     last_persisted_at: Arc<RwLock<Instant>>,
+    #[cfg(test)]
+    reload_count: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     injected_snapshot_failure: Arc<std::sync::atomic::AtomicBool>,
     /// Test clock in unix seconds; zero means the real clock.
@@ -695,9 +745,20 @@ impl AuthManager {
     }
 
     pub fn with_persistence(persistence_path: Option<PathBuf>) -> Self {
+        let before = persistence_path
+            .as_deref()
+            .and_then(|path| FileFingerprint::read(path).ok());
+        let mut loaded_fingerprint = None;
         let mut persisted = match persistence_path.as_deref().map(load_persisted_auth) {
-            Some(Ok(Some(state))) => state,
-            Some(Ok(None)) => PersistedAuthState::default(),
+            Some(Ok(state)) => {
+                let after = persistence_path
+                    .as_deref()
+                    .and_then(|path| FileFingerprint::read(path).ok());
+                if before == after {
+                    loaded_fingerprint = after;
+                }
+                state.unwrap_or_default()
+            }
             Some(Err(err)) => {
                 tracing::error!("failed to load persisted auth state: {err}");
                 PersistedAuthState::default()
@@ -712,6 +773,7 @@ impl AuthManager {
                 ..PairingWindow::default()
             })),
             transaction: Arc::new(Mutex::new(())),
+            validation: Arc::new(RwLock::new(())),
             devices: Arc::new(RwLock::new(persisted.devices)),
             tokens: Arc::new(RwLock::new(persisted.tokens)),
             token_meta: Arc::new(RwLock::new(persisted.token_meta)),
@@ -719,7 +781,10 @@ impl AuthManager {
             revocations: Arc::new(RwLock::new(HashMap::new())),
             revocation_hooks: Arc::new(RwLock::new(Vec::new())),
             persistence_path,
+            loaded_fingerprint: Arc::new(RwLock::new(loaded_fingerprint)),
             last_persisted_at: Arc::new(RwLock::new(Instant::now())),
+            #[cfg(test)]
+            reload_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
             injected_snapshot_failure: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
@@ -1244,6 +1309,48 @@ impl AuthManager {
     }
 
     pub fn validate_token(&self, token: &str) -> Result<DeviceInfo, AuthError> {
+        // Keep transactions from changing the maps during a fast validation.
+        let validation = self.validation.read();
+        let loaded = self.loaded_fingerprint.read();
+        let unchanged = match self.persistence_path.as_deref() {
+            None => true,
+            Some(path) => loaded.as_ref().is_some_and(|fingerprint| {
+                fingerprint.reusable()
+                    && FileFingerprint::read(path).as_ref().ok() == Some(fingerprint)
+                    // A failed snapshot write can leave a durable revocation without
+                    // changing the JSON file. Never bypass that fail-closed journal.
+                    && matches!(std::fs::metadata(revocation_journal_path(path)),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+            }),
+        };
+        if unchanged && self.last_persisted_at.read().elapsed() < LAST_SEEN_PERSIST_INTERVAL {
+            let tokens = self.tokens.read();
+            let device_id = tokens.get(token).ok_or(AuthError::Unauthorized)?;
+            let issued_at = self.token_meta.read().get(token).map(|meta| meta.issued_at);
+            if let Some(issued_at) = issued_at {
+                let now = self.now();
+                if token_expired(issued_at, now) {
+                    return Err(AuthError::TokenExpired);
+                }
+                let devices = self.devices.read();
+                let device = devices.get(device_id).ok_or(AuthError::Unauthorized)?;
+                if device.revoked || now.saturating_sub(device.last_seen_at) > DEVICE_IDLE_EXPIRY_SECS {
+                    return Err(AuthError::Unauthorized);
+                }
+                if now <= device.last_seen_at {
+                    return Ok(device.clone());
+                }
+                drop(devices);
+                let mut devices = self.devices.write();
+                let device = devices.get_mut(device_id).ok_or(AuthError::Unauthorized)?;
+                if now > device.last_seen_at {
+                    device.last_seen_at = now;
+                }
+                return Ok(device.clone());
+            }
+        }
+        drop(loaded);
+        drop(validation);
         let _transaction = self.begin_transaction()?;
         let device_id = {
             let tokens = self.tokens.read();
@@ -1280,6 +1387,18 @@ impl AuthManager {
         }
 
         Ok(result)
+    }
+
+    /// Persistent validation includes filesystem metadata even on the fast path.
+    pub async fn validate_token_async(self: &Arc<Self>, token: &str) -> Result<DeviceInfo, AuthError> {
+        if self.persistence_path.is_none() {
+            return self.validate_token(token);
+        }
+        let manager = Arc::clone(self);
+        let token = token.to_owned();
+        tokio::task::spawn_blocking(move || manager.validate_token(&token))
+            .await
+            .map_err(|error| AuthError::Storage(format!("auth validation worker failed: {error}")))?
     }
 
     /// Cheap in-memory check: is this token inside the last week of its absolute lifetime?
@@ -1623,8 +1742,19 @@ impl AuthManager {
     // and serializes reload/mutation/save across both clones and independent processes.
     // It uses a distinct sidecar extension ("tx.lock") so holding a transaction does not
     // deadlock with the low-level store lock ("lock") acquired during write_private_json.
-    fn begin_transaction(&self) -> Result<(MutexGuard<'_, ()>, Option<std::fs::File>), AuthError> {
+    fn begin_transaction(
+        &self,
+    ) -> Result<
+        (
+            MutexGuard<'_, ()>,
+            parking_lot::RwLockWriteGuard<'_, ()>,
+            Option<std::fs::File>,
+        ),
+        AuthError,
+    > {
         let guard = self.transaction.lock();
+        let validation = self.validation.write();
+        *self.loaded_fingerprint.write() = None;
         let file = if let Some(path) = self.persistence_path.as_deref() {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| {
@@ -1647,6 +1777,10 @@ impl AuthManager {
                 .map_err(|e| AuthError::Storage(format!("open remote auth lock: {e}")))?;
             file.lock()
                 .map_err(|e| AuthError::Storage(format!("lock remote auth state: {e}")))?;
+            let before = FileFingerprint::read(path).ok();
+            #[cfg(test)]
+            self.reload_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if let Some(mut state) = load_persisted_auth(path)? {
                 prune_revoked_and_idle_devices(&mut state, self.now());
                 {
@@ -1660,18 +1794,21 @@ impl AuthManager {
                 *self.tokens.write() = state.tokens;
                 *self.token_meta.write() = state.token_meta;
             }
+            let after = FileFingerprint::read(path).ok();
+            if before == after {
+                *self.loaded_fingerprint.write() = after;
+            }
             Some(file)
         } else {
             None
         };
-        Ok((guard, file))
+        Ok((guard, validation, file))
     }
 
     fn persist_durable(&self) -> Result<(), AuthError> {
         let Some(path) = self.persistence_path.as_deref() else {
             return Ok(());
         };
-        *self.last_persisted_at.write() = Instant::now();
         let tokens = self.tokens.read().clone();
         let token_meta = self
             .token_meta
@@ -1699,6 +1836,8 @@ impl AuthManager {
         write_private_json(path, &snapshot).map_err(|error| {
             AuthError::Storage(format!("failed to persist remote auth state: {error}"))
         })?;
+        *self.loaded_fingerprint.write() = FileFingerprint::read(path).ok();
+        *self.last_persisted_at.write() = Instant::now();
         Ok(())
     }
 
@@ -3262,6 +3401,107 @@ mod persistence_tests {
             manager.validate_token("live-token").expect("live token").id,
             "live-id"
         );
+    }
+
+    #[test]
+    fn validate_token_reuses_unchanged_snapshot_without_reloading() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remote-auth.json");
+        let manager = AuthManager::with_persistence(Some(path.clone()));
+        let code = manager.create_pairing_code(DevicePermission::Control);
+        let (token, device) = manager.exchange_pairing_code(&code, "Phone").unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(2)).unwrap();
+        let reader = AuthManager::with_persistence(Some(path));
+        reader.clock.store(device.last_seen_at, std::sync::atomic::Ordering::SeqCst);
+
+        for _ in 0..20 {
+            assert_eq!(reader.validate_token(&token).unwrap().id, device.id);
+            assert!(matches!(reader.validate_token("unknown"), Err(AuthError::Unauthorized)));
+        }
+
+        assert_eq!(reader.reload_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn validate_token_observes_immediate_cross_process_revocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remote-auth.json");
+        let manager = AuthManager::with_persistence(Some(path.clone()));
+        let code = manager.create_pairing_code(DevicePermission::Control);
+        let (token, device) = manager.exchange_pairing_code(&code, "Phone").unwrap();
+        let other = AuthManager::with_persistence(Some(path));
+        assert!(manager.validate_token(&token).is_ok());
+
+        assert!(other.revoke_device(&device.id).unwrap());
+
+        assert!(matches!(manager.validate_token(&token), Err(AuthError::Unauthorized)));
+    }
+
+    #[test]
+    fn validate_token_detects_same_length_atomic_replacement_with_preserved_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remote-auth.json");
+        let manager = AuthManager::with_persistence(Some(path.clone()));
+        let code = manager.create_pairing_code(DevicePermission::Control);
+        let (token, _) = manager.exchange_pairing_code(&code, "Phone").unwrap();
+        let old_time = SystemTime::now() - Duration::from_secs(2);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(old_time).unwrap();
+        let reader = AuthManager::with_persistence(Some(path.clone()));
+        let mut state = load_persisted_auth(&path).unwrap().unwrap();
+        state.devices.values_mut().next().unwrap().name = "Other".into();
+        let len = std::fs::metadata(&path).unwrap().len();
+
+        write_private_json(&path, &state).unwrap();
+        #[cfg(unix)]
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(old_time).unwrap();
+
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), len);
+        assert_eq!(reader.validate_token(&token).unwrap().name, "Other");
+        assert_eq!(reader.reload_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn validate_token_observes_journal_when_cross_process_snapshot_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remote-auth.json");
+        let manager = AuthManager::with_persistence(Some(path.clone()));
+        let code = manager.create_pairing_code(DevicePermission::Control);
+        let (token, device) = manager.exchange_pairing_code(&code, "Phone").unwrap();
+        let other = AuthManager::with_persistence(Some(path));
+        other.set_injected_snapshot_failure(true);
+
+        assert!(matches!(other.revoke_device(&device.id), Err(AuthError::Storage(_))));
+
+        assert!(matches!(manager.validate_token(&token), Err(AuthError::Unauthorized)));
+    }
+
+    #[tokio::test]
+    async fn validate_token_async_accepts_valid_and_rejects_unknown_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        for path in [None, Some(dir.path().join("remote-auth.json"))] {
+            let manager = Arc::new(AuthManager::with_persistence(path));
+            let code = manager.create_pairing_code(DevicePermission::Control);
+            let (token, device) = manager.exchange_pairing_code(&code, "Phone").unwrap();
+
+            assert_eq!(manager.validate_token_async(&token).await.unwrap().id, device.id);
+            assert!(matches!(manager.validate_token_async("unknown").await, Err(AuthError::Unauthorized)));
+        }
+    }
+
+    #[tokio::test]
+    async fn validate_token_async_observes_cross_process_revocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remote-auth.json");
+        let manager = Arc::new(AuthManager::with_persistence(Some(path.clone())));
+        let code = manager.create_pairing_code(DevicePermission::Control);
+        let (token, device) = manager.exchange_pairing_code(&code, "Phone").unwrap();
+        let other = AuthManager::with_persistence(Some(path));
+        assert!(manager.validate_token_async(&token).await.is_ok());
+
+        assert!(other.revoke_device(&device.id).unwrap());
+
+        assert!(matches!(manager.validate_token_async(&token).await, Err(AuthError::Unauthorized)));
     }
 
     #[test]

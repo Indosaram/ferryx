@@ -62,7 +62,7 @@ pub(crate) async fn http_status(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(response) = agent_control_service::http_device(&state, &headers, false) {
+    if let Err(response) = agent_control_service::http_device_async(&state, &headers, false).await {
         return response;
     }
     no_store_value(crate::ipc::voice_call::cmd_voice_call_status())
@@ -74,7 +74,7 @@ pub(crate) async fn http_transcribe(
     headers: HeaderMap,
     body: Result<Json<TranscribeBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    if let Err(response) = agent_control_service::http_device(&state, &headers, true) {
+    if let Err(response) = agent_control_service::http_device_async(&state, &headers, true).await {
         return response;
     }
     let Ok(Json(body)) = body else {
@@ -95,7 +95,7 @@ pub(crate) async fn http_speak(
     headers: HeaderMap,
     body: Result<Json<SpeakBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    if let Err(response) = agent_control_service::http_device(&state, &headers, true) {
+    if let Err(response) = agent_control_service::http_device_async(&state, &headers, true).await {
         return response;
     }
     let Ok(Json(body)) = body else {

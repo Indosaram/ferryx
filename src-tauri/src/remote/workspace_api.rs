@@ -944,7 +944,7 @@ pub async fn list(state: State<Arc<RemoteGatewayState>>, headers: HeaderMap) -> 
 /// Lifecycle state cannot depend on a desktop being connected to republish its cached snapshot.
 pub async fn sidebar(State(state): State<Arc<RemoteGatewayState>>, headers: HeaderMap) -> Response {
     // The same owner permission as `panel.lanes`; other sidebar readers retain the old shape.
-    let lifecycle = if super::server::agent_control_service::http_device(&state, &headers, true).is_ok() {
+    let lifecycle = if super::server::agent_control_service::http_device_async(&state, &headers, true).await.is_ok() {
         match crate::hub_runtime::lane_lifecycle_local("read", serde_json::Value::Null).await {
             Ok((200, model)) => Some(model),
             Ok((status, error)) => {

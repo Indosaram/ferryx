@@ -54,7 +54,8 @@ pub(super) async fn ws_tcp_forward_handler(
     .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
     let device = state
         .auth_manager
-        .validate_token(&token)
+        .validate_token_async(&token)
+        .await
         .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
     if device.access_scope != DeviceAccessScope::Machine
         || device.permission != DevicePermission::Control

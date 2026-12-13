@@ -2436,7 +2436,7 @@ pub(crate) async fn http_supervisor_fence(
     headers: HeaderMap,
     body: Result<Json<FenceBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let device = match http_machine_peer(&state, &headers, true) {
+    let device = match http_machine_peer_async(&state, &headers, true).await {
         Ok(device) => device,
         Err(response) => return *response,
     };
@@ -2482,12 +2482,32 @@ pub(crate) fn http_device(
     let device = state.auth_manager.validate_token(&token).map_err(|_| {
         reference_chat_error(ScopeErrorCode::Unauthorized, "invalid or revoked token")
     })?;
+    authorize_http_device(state, device, mutation).map_err(|error| reference_chat_refusal(&error))
+}
+
+pub(crate) async fn http_device_async(
+    state: &RemoteGatewayState,
+    headers: &HeaderMap,
+    mutation: bool,
+) -> Result<DeviceInfo, Response> {
+    let token = extract_token(headers)
+        .ok_or_else(|| reference_chat_error(ScopeErrorCode::Unauthorized, "missing auth token"))?;
+    let device = state.auth_manager.validate_token_async(&token).await.map_err(|_| {
+        reference_chat_error(ScopeErrorCode::Unauthorized, "invalid or revoked token")
+    })?;
+    authorize_http_device(state, device, mutation).map_err(|error| reference_chat_refusal(&error))
+}
+
+fn authorize_http_device(
+    state: &RemoteGatewayState,
+    device: DeviceInfo,
+    mutation: bool,
+) -> Result<DeviceInfo, ScopeError> {
     authorize_agent_control(
         &device,
         mutation,
         state.agent_control_policy.permits(&device.id),
-    )
-    .map_err(|error| reference_chat_refusal(&error))?;
+    )?;
     Ok(device)
 }
 
@@ -2509,6 +2529,28 @@ pub(crate) fn http_machine_peer(
     let device = state.auth_manager.validate_token(&token).map_err(|_| {
         Box::new(reference_chat_error(ScopeErrorCode::Unauthorized, "invalid or revoked token"))
     })?;
+    authorize_http_machine_peer(state, device, mutation)
+}
+
+pub(crate) async fn http_machine_peer_async(
+    state: &RemoteGatewayState,
+    headers: &HeaderMap,
+    mutation: bool,
+) -> Result<DeviceInfo, Box<Response>> {
+    let token = extract_token(headers).ok_or_else(|| {
+        Box::new(reference_chat_error(ScopeErrorCode::Unauthorized, "missing auth token"))
+    })?;
+    let device = state.auth_manager.validate_token_async(&token).await.map_err(|_| {
+        Box::new(reference_chat_error(ScopeErrorCode::Unauthorized, "invalid or revoked token"))
+    })?;
+    authorize_http_machine_peer(state, device, mutation)
+}
+
+fn authorize_http_machine_peer(
+    state: &RemoteGatewayState,
+    device: DeviceInfo,
+    mutation: bool,
+) -> Result<DeviceInfo, Box<Response>> {
     let allowed = if device.account_machine_id.is_some() {
         !state.agent_control_policy.excludes(&device.id)
     } else {
@@ -2631,7 +2673,7 @@ pub(crate) async fn http_sessions(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(response) = http_device(&state, &headers, false) {
+    if let Err(response) = http_device_async(&state, &headers, false).await {
         return response;
     }
     control_finish(handle(&state, AgentControlOp::List).await)
@@ -2642,7 +2684,7 @@ pub(crate) async fn http_session(
     headers: HeaderMap,
     AxumPath(session_id): AxumPath<String>,
 ) -> Response {
-    if let Err(response) = http_device(&state, &headers, false) {
+    if let Err(response) = http_device_async(&state, &headers, false).await {
         return response;
     }
     control_finish(handle(&state, AgentControlOp::Read { session_id }).await)
@@ -2653,7 +2695,7 @@ pub(crate) async fn http_events(
     headers: HeaderMap,
     query: Result<Query<EventsQuery>, QueryRejection>,
 ) -> Response {
-    if let Err(response) = http_device(&state, &headers, false) {
+    if let Err(response) = http_device_async(&state, &headers, false).await {
         return response;
     }
     let query = match query {
@@ -2685,7 +2727,7 @@ pub(crate) async fn http_ack(
     AxumPath(session_id): AxumPath<String>,
     body: axum::body::Bytes,
 ) -> Response {
-    let device = match http_device(&state, &headers, true) {
+    let device = match http_device_async(&state, &headers, true).await {
         Ok(device) => device,
         Err(response) => return response,
     };
@@ -2704,7 +2746,7 @@ pub(crate) async fn http_wait(
     AxumPath(session_id): AxumPath<String>,
     query: Result<Query<WaitQuery>, QueryRejection>,
 ) -> Response {
-    if let Err(response) = http_device(&state, &headers, false) {
+    if let Err(response) = http_device_async(&state, &headers, false).await {
         return response;
     }
     let query = match query {
@@ -2733,7 +2775,7 @@ pub(crate) async fn http_send(
     AxumPath(session_id): AxumPath<String>,
     body: Result<Json<SendBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let device = match http_device(&state, &headers, true) {
+    let device = match http_device_async(&state, &headers, true).await {
         Ok(device) => device,
         Err(response) => return response,
     };
@@ -2808,7 +2850,7 @@ pub(crate) async fn http_spawn(
     headers: HeaderMap,
     body: Result<Json<SpawnBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let device = match http_device(&state, &headers, true) {
+    let device = match http_device_async(&state, &headers, true).await {
         Ok(device) => device,
         Err(response) => return response,
     };
@@ -2846,7 +2888,7 @@ pub(crate) async fn http_answer(
     AxumPath(session_id): AxumPath<String>,
     body: Result<Json<AnswerBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let device = match http_device(&state, &headers, true) {
+    let device = match http_device_async(&state, &headers, true).await {
         Ok(device) => device,
         Err(response) => return response,
     };
@@ -2883,7 +2925,7 @@ pub(crate) async fn http_stop(
     AxumPath(session_id): AxumPath<String>,
     body: Result<Json<StopBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let device = match http_device(&state, &headers, true) {
+    let device = match http_device_async(&state, &headers, true).await {
         Ok(device) => device,
         Err(response) => return response,
     };
@@ -3071,7 +3113,7 @@ pub(crate) async fn http_session_ref_stop(
     AxumPath(session_ref): AxumPath<String>,
     body: Result<Json<StopBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let device = match http_device(&state, &headers, true) {
+    let device = match http_device_async(&state, &headers, true).await {
         Ok(device) => device,
         Err(response) => return response,
     };
@@ -3114,7 +3156,7 @@ pub(crate) async fn http_decision_answer(
     AxumPath(session_ref): AxumPath<String>,
     body: Result<Json<DecisionAnswerBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let device = match http_device(&state, &headers, true) {
+    let device = match http_device_async(&state, &headers, true).await {
         Ok(device) => device,
         Err(response) => return response,
     };

@@ -55,6 +55,13 @@ enum CachedFile {
 }
 
 impl CachedFile {
+    fn as_hosts(&self) -> Option<SshHostStore> {
+        match self {
+            Self::Hosts(hosts) => Some(hosts.clone()),
+            Self::Projects(_) => None,
+        }
+    }
+
     fn as_projects(&self) -> Option<BTreeMap<String, RemoteProject>> {
         match self {
             Self::Projects(projects) => Some(projects.clone()),
@@ -274,6 +281,12 @@ pub fn resolve(
             "Remote project is not registered",
         )
     })?;
+    validate_project(&project, workspace_id)?;
+    let host = enabled_host(host_store, &project.host_id)?;
+    Ok((project, host))
+}
+
+fn validate_project(project: &RemoteProject, workspace_id: &str) -> Result<(), IpcError> {
     if project.workspace_id != workspace_id
         || identity(&project.host_id, &project.repo_root) != workspace_id
     {
@@ -285,9 +298,41 @@ pub fn resolve(
     project
         .platform
         .unwrap_or(super::runtime::RemotePlatform::Posix)
-        .validate_path(&project.repo_root)?;
-    let host = enabled_host(host_store, &project.host_id)?;
-    Ok((project, host))
+        .validate_path(&project.repo_root)
+}
+
+pub fn list_enabled_with_hosts(host_store: &Path) -> Result<Vec<(RemoteProject, SshHost)>, IpcError> {
+    let projects = read_projects(host_store)?;
+    let Some((id, project)) = projects.first_key_value() else {
+        return Ok(Vec::new());
+    };
+    validate_project(project, id)?;
+    let store = memoized_read(
+        host_store,
+        MemoKind::Hosts,
+        CachedFile::as_hosts,
+        |bytes| parse_host_store(bytes).map(CachedFile::Hosts),
+    )?;
+    let mut hosts = HashMap::with_capacity(store.hosts.len());
+    for host in &store.hosts {
+        hosts.entry(host.id.as_str()).or_insert(host);
+    }
+    let mut enabled = Vec::with_capacity(projects.len());
+    for (id, project) in projects {
+        validate_project(&project, &id)?;
+        let Some(host) = hosts.get(project.host_id.as_str()).copied() else {
+            continue;
+        };
+        if host.disabled == Some(true) {
+            continue;
+        }
+        match direct::validate_host(host) {
+            Ok(()) => enabled.push((project, host.clone())),
+            Err(error) if error.code == IpcErrorCode::WorkspaceNotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(enabled)
 }
 
 fn save(host_store: &Path, projects: &BTreeMap<String, RemoteProject>) -> Result<(), IpcError> {
@@ -399,6 +444,67 @@ mod memo_tests {
         .unwrap();
         std::fs::write(&host_path, hosts_json).unwrap();
         (dir, host_path, host)
+    }
+
+    #[test]
+    fn list_enabled_with_hosts_matches_resolve_and_skips_unavailable_hosts() {
+        let _guard = MUTATION.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, host_store, host) = test_fixture();
+        let mut disabled = host.clone();
+        disabled.id = "disabled".into();
+        disabled.disabled = Some(true);
+        std::fs::write(&host_store, serde_json::to_vec(&SshHostStore {
+            hosts: vec![host.clone(), disabled],
+            tombstones: vec![],
+        }).unwrap()).unwrap();
+        let projects: BTreeMap<_, _> = [host.id.as_str(), "disabled", "missing"].into_iter().map(|id| {
+            let project = RemoteProject {
+                workspace_id: identity(id, "/repo"),
+                host_id: id.into(),
+                repo_root: "/repo".into(),
+                git_root: None,
+                git_remote: None,
+                git_branch: None,
+                git_head: None,
+                platform: None,
+            };
+            (project.workspace_id.clone(), project)
+        }).collect();
+        std::fs::write(store_path(&host_store), serde_json::to_vec(&projects).unwrap()).unwrap();
+        let expected: Vec<_> = projects.keys().filter_map(|id| match resolve(&host_store, id) {
+            Ok((project, host)) => Some((project, host.id)),
+            Err(error) if error.code == IpcErrorCode::WorkspaceNotFound => None,
+            Err(error) => panic!("unexpected resolution error: {error:?}"),
+        }).collect();
+
+        let actual = list_enabled_with_hosts(&host_store).unwrap();
+
+        assert_eq!(actual.len(), 1);
+        assert_eq!(actual.into_iter().map(|(project, host)| (project, host.id)).collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn list_enabled_with_hosts_preserves_corrupt_identity_error_for_missing_host() {
+        let _guard = MUTATION.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, host_store, _host) = test_fixture();
+        let project = RemoteProject {
+            workspace_id: identity("missing", "/repo"),
+            host_id: "missing".into(),
+            repo_root: "/repo".into(),
+            git_root: None,
+            git_remote: None,
+            git_branch: None,
+            git_head: None,
+            platform: None,
+        };
+        let projects = BTreeMap::from([("corrupt-key", project)]);
+        std::fs::write(store_path(&host_store), serde_json::to_vec(&projects).unwrap()).unwrap();
+        let expected = resolve(&host_store, "corrupt-key").unwrap_err();
+
+        let actual = list_enabled_with_hosts(&host_store).unwrap_err();
+
+        assert_eq!(expected.code, IpcErrorCode::ParseError);
+        assert_eq!(actual.code, expected.code);
     }
 
     #[test]

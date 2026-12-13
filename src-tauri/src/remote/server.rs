@@ -324,7 +324,7 @@ async fn issue_socket_ticket(
         .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".to_string()))?;
     // Authorize with the real device store, so a revoked or unknown bearer cannot
     // trade an unusable token for a working ticket.
-    state.auth_manager.validate_token(&token).map_err(|_| {
+    state.auth_manager.validate_token_async(&token).await.map_err(|_| {
         (
             StatusCode::UNAUTHORIZED,
             "Invalid or revoked token".to_string(),
@@ -1024,7 +1024,8 @@ async fn list_legacy_sessions(
         extract_token(&headers).ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
     let _device = state
         .auth_manager
-        .validate_token(&token)
+        .validate_token_async(&token)
+        .await
         .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
 
     let cache = state
@@ -1052,7 +1053,8 @@ async fn get_workspace_state(
         extract_token(&headers).ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
     let device = state
         .auth_manager
-        .validate_token(&token)
+        .validate_token_async(&token)
+        .await
         .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
 
     let cache = state
@@ -1653,7 +1655,7 @@ async fn get_agent_history(
             Json(serde_json::json!({ "error": "UNAUTHORIZED" })),
         )
     })?;
-    let _device = state.auth_manager.validate_token(&token).map_err(|_| {
+    let _device = state.auth_manager.validate_token_async(&token).await.map_err(|_| {
         (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "error": "UNAUTHORIZED" })),
@@ -1847,7 +1849,8 @@ async fn select_workspace(
         extract_token(&headers).ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
     let device = state
         .auth_manager
-        .validate_token(&token)
+        .validate_token_async(&token)
+        .await
         .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
 
     if device.permission != DevicePermission::Control {
@@ -2101,7 +2104,8 @@ async fn list_devices(
         extract_token(&headers).ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
     let _device = state
         .auth_manager
-        .validate_token(&token)
+        .validate_token_async(&token)
+        .await
         .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
 
     Ok(Json(state.auth_manager.list_devices()))
@@ -2116,7 +2120,8 @@ async fn revoke_device(
         extract_token(&headers).ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
     let device = state
         .auth_manager
-        .validate_token(&token)
+        .validate_token_async(&token)
+        .await
         .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
 
     if device.permission != DevicePermission::Control && device.id != device_id {
@@ -2151,7 +2156,8 @@ async fn set_device_permission(
         extract_token(&headers).ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
     let device = state
         .auth_manager
-        .validate_token(&token)
+        .validate_token_async(&token)
+        .await
         .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
     if device.permission != DevicePermission::Control {
         return Err((
@@ -2199,7 +2205,8 @@ async fn ws_events_handler(
         .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
     let device = state
         .auth_manager
-        .validate_token(&token)
+        .validate_token_async(&token)
+        .await
         .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
     let mut revocation = state
         .auth_manager
@@ -2414,7 +2421,8 @@ async fn ws_terminal_handler(
     .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
     let device = state
         .auth_manager
-        .validate_token(&token)
+        .validate_token_async(&token)
+        .await
         .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
     let mut revocation = state
         .auth_manager
@@ -5091,7 +5099,7 @@ struct PushUnsubscribeRequest {
 }
 
 /// The calling paired device, or the 401 every push route answers without a valid bearer.
-fn push_device(
+async fn push_device(
     state: &RemoteGatewayState,
     headers: &HeaderMap,
 ) -> Result<DeviceInfo, (StatusCode, String)> {
@@ -5099,7 +5107,8 @@ fn push_device(
         extract_token(headers).ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
     state
         .auth_manager
-        .validate_token(&token)
+        .validate_token_async(&token)
+        .await
         .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))
 }
 
@@ -5137,7 +5146,7 @@ async fn push_vapid_public_key(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
 ) -> Result<Json<VapidPublicKeyResponse>, (StatusCode, String)> {
-    push_device(&state, &headers)?;
+    push_device(&state, &headers).await?;
     let keys = state
         .push
         .vapid()
@@ -5153,7 +5162,7 @@ async fn push_subscribe(
     headers: HeaderMap,
     Json(payload): Json<crate::remote::push::PushSubscribeRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let device = push_device(&state, &headers)?;
+    let device = push_device(&state, &headers).await?;
     push_store_write(&state, move |store| store.subscribe(&device.id, payload)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -5166,7 +5175,7 @@ async fn push_apns_subscribe(
     Json(payload): Json<crate::remote::push::PushApnsSubscribeRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     use crate::remote::apns::ApnsEnvironment;
-    let device = push_device(&state, &headers)?;
+    let device = push_device(&state, &headers).await?;
     let environment = if payload.sandbox {
         ApnsEnvironment::Sandbox
     } else {
@@ -5189,7 +5198,7 @@ async fn push_unsubscribe(
     headers: HeaderMap,
     Json(payload): Json<PushUnsubscribeRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let device = push_device(&state, &headers)?;
+    let device = push_device(&state, &headers).await?;
     push_store_write(&state, move |store| {
         store.unsubscribe(&device.id, &payload.endpoint)
     })
@@ -5205,7 +5214,7 @@ async fn push_apns_unsubscribe(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let device = push_device(&state, &headers)?;
+    let device = push_device(&state, &headers).await?;
     push_store_write(&state, move |store| store.revoke_apns_device(&device.id)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -5215,7 +5224,7 @@ async fn push_preferences(
     headers: HeaderMap,
     Json(payload): Json<crate::remote::push::PushPreferences>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let device = push_device(&state, &headers)?;
+    let device = push_device(&state, &headers).await?;
     let updated = push_store_write(&state, move |store| {
         store.set_preferences(&device.id, &payload)
     })
@@ -5243,7 +5252,7 @@ async fn push_session_mute(
     headers: HeaderMap,
     Json(payload): Json<SessionMuteRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let device = push_device(&state, &headers)?;
+    let device = push_device(&state, &headers).await?;
     if device.permission != DevicePermission::Control {
         return Err((StatusCode::FORBIDDEN, "Control permission required".into()));
     }
@@ -5272,7 +5281,7 @@ async fn push_panel_presence(
     headers: HeaderMap,
     Json(payload): Json<PanelPresenceRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let device = push_device(&state, &headers)?;
+    let device = push_device(&state, &headers).await?;
     state.set_panel_visible(&device.id, payload.visible);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -5292,7 +5301,7 @@ async fn push_test(
     headers: HeaderMap,
 ) -> Result<Json<PushTestResponse>, (StatusCode, String)> {
     use crate::remote::push::{AgentStateNotification, SendOutcome};
-    let device = push_device(&state, &headers)?;
+    let device = push_device(&state, &headers).await?;
     let targets = state.push.store.for_device(&device.id);
     // An iOS install has no PushManager and registers only an APNs token, so a Web Push only
     // lookup would answer 404 to exactly the phone whose settings button asked.
@@ -5442,6 +5451,22 @@ pub(super) fn authenticate_machine_request(
     state
         .auth_manager
         .validate_token(&token)
+        .map_err(|_| Box::new(machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED")))
+}
+
+pub(super) async fn authenticate_machine_request_async(
+    state: &RemoteGatewayState,
+    headers: &HeaderMap,
+) -> Result<DeviceInfo, Box<Response>> {
+    if let Ok(device) = DESKTOP_REFERENCE_TRUST.try_with(DeviceInfo::clone) {
+        return Ok(device);
+    }
+    let token = extract_token(headers)
+        .ok_or_else(|| Box::new(machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED")))?;
+    state
+        .auth_manager
+        .validate_token_async(&token)
+        .await
         .map_err(|_| Box::new(machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED")))
 }
 
@@ -5728,9 +5753,9 @@ async fn get_capabilities(
 ) -> Result<Response, Refusal> {
     // Authentication precedes even the identity-file lookup. No workspace or
     // session service is probed or advertised until its implementation ships.
-    authenticate_machine_request(&state, &headers).map_err(|response| *response)?;
+    authenticate_machine_request_async(&state, &headers).await.map_err(|response| *response)?;
     let identity = load_gateway_identity(Arc::clone(&state)).await?;
-    let device = authenticate_machine_request(&state, &headers).map_err(|response| *response)?;
+    let device = authenticate_machine_request_async(&state, &headers).await.map_err(|response| *response)?;
     let browser_caps = state.browser_backend().capabilities().await;
     // The reference-chat host id this host publishes for itself. A mutation target names it;
     // `machineId` is a different value and never stands in for it.
@@ -6026,7 +6051,7 @@ async fn worktree_list_boundary(
         Some(t) => t,
         None => return machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED"),
     };
-    let device = match state.auth_manager.validate_token(&token) {
+    let device = match state.auth_manager.validate_token_async(&token).await {
         Ok(d) => d,
         Err(_) => return machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED"),
     };
@@ -6256,8 +6281,8 @@ async fn unregister_project_boundary(
 
 /// Authenticates without an admission slot: the layout GET long-polls for 25 s and the layout
 /// PUT only touches an in-memory map, so neither may hold a project read/mutation permit.
-fn layout_device(state: &RemoteGatewayState, headers: &HeaderMap) -> Result<DeviceInfo, Refusal> {
-    let device = authenticate_machine_request(state, headers)
+async fn layout_device(state: &RemoteGatewayState, headers: &HeaderMap) -> Result<DeviceInfo, Refusal> {
+    let device = authenticate_machine_request_async(state, headers).await
         .map_err(|response| Refusal::from(*response))?;
     if device.access_scope != DeviceAccessScope::Machine
         || device.permission != DevicePermission::Control
@@ -6279,7 +6304,7 @@ async fn layout_get_boundary(
     query: Result<Query<super::workspace_api::layout::LayoutQuery>, QueryRejection>,
     headers: HeaderMap,
 ) -> Result<Response, Refusal> {
-    layout_device(&state, &headers)?;
+    layout_device(&state, &headers).await?;
     let query = query.map_err(|_| machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST"))?;
     Ok(super::workspace_api::layout::get(State(state), query, headers).await)
 }
@@ -6289,7 +6314,7 @@ async fn layout_put_boundary(
     headers: HeaderMap,
     request: axum::extract::Request,
 ) -> Result<Response, Refusal> {
-    layout_device(&state, &headers)?;
+    layout_device(&state, &headers).await?;
     let body = axum::body::to_bytes(
         request.into_body(),
         super::machine_protocol::MACHINE_JSON_MAX_BYTES,
@@ -7152,7 +7177,8 @@ async fn browser_command(
         extract_token(&headers).ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
     let device = state
         .auth_manager
-        .validate_token(&token)
+        .validate_token_async(&token)
+        .await
         .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
 
     // A command acts on one browser inside the desktop's published scope, so an absent scope
@@ -7420,7 +7446,8 @@ async fn list_browser_sessions(
         extract_token(&headers).ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
     let _device = state
         .auth_manager
-        .validate_token(&token)
+        .validate_token_async(&token)
+        .await
         .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
 
     // The query scope is deliberately discarded: only the server-derived desktop
@@ -7455,7 +7482,8 @@ async fn identify_browser_session(
         extract_token(&headers).ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
     let _device = state
         .auth_manager
-        .validate_token(&token)
+        .validate_token_async(&token)
+        .await
         .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
 
     let (scope, inventory) = match authorized_browser_inventory(&state).await {
@@ -7500,7 +7528,8 @@ async fn ws_browser_handler(
         .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
     let device = state
         .auth_manager
-        .validate_token(&token)
+        .validate_token_async(&token)
+        .await
         .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
 
     // Attachment is validated against the authoritative desktop inventory, not the
@@ -8516,7 +8545,7 @@ async fn reference_chat_read_context_with(
     registry_required: bool,
     require_live: bool,
 ) -> Result<ReferenceChatRead, Refusal> {
-    let device = authenticate_machine_request(state, headers).map_err(|response| *response)?;
+    let device = authenticate_machine_request_async(state, headers).await.map_err(|response| *response)?;
     if let Some(named) = query
         .backend_session_id
         .as_deref()
@@ -8584,7 +8613,7 @@ async fn reference_chat_mutation_context<P>(
     session_id: &str,
     body: &ReferenceChatMutation<P>,
 ) -> Result<(DeviceInfo, reference_types::ReferenceTargetRef), Refusal> {
-    let device = authenticate_machine_request(state, headers).map_err(|response| *response)?;
+    let device = authenticate_machine_request_async(state, headers).await.map_err(|response| *response)?;
     if body.request_id.trim().is_empty() {
         return Err(reference_chat_error(
             ScopeErrorCode::InvalidRequest,
@@ -9119,7 +9148,7 @@ async fn reference_chat_mutation_body<P: serde::de::DeserializeOwned>(
 ) -> Result<(HeaderMap, P), Refusal> {
     let (parts, body) = request.into_parts();
     let headers = parts.headers;
-    authenticate_machine_request(state, &headers).map_err(|response| *response)?;
+    authenticate_machine_request_async(state, &headers).await.map_err(|response| *response)?;
     let bytes = axum::body::to_bytes(body, REFERENCE_CHAT_MUTATION_MAX_BYTES)
         .await
         .map_err(|_| {
@@ -9607,7 +9636,7 @@ async fn reference_chat_acknowledge_outcome(
             "a view-only device cannot acknowledge an agent outcome",
         );
     }
-    if let Err(response) = authenticate_machine_request(&state, &headers) {
+    if let Err(response) = authenticate_machine_request_async(&state, &headers).await {
         return *response;
     }
     // The phone's acknowledgement marks the daemon's read state too; a pane without a program
@@ -10924,7 +10953,7 @@ async fn reference_chat_control(
             Ok(parsed) => parsed,
             Err(response) => return response.into(),
         };
-    let device = match authenticate_machine_request(&state, &headers) {
+    let device = match authenticate_machine_request_async(&state, &headers).await {
         Ok(device) => device,
         Err(response) => return *response,
     };
@@ -11095,11 +11124,11 @@ fn structured_chat_ok(data: serde_json::Value) -> Response {
 }
 
 /// The device a structured-chat request runs as, with Control required for mutations.
-fn structured_chat_admit_mutation(
+async fn structured_chat_admit_mutation(
     state: &Arc<RemoteGatewayState>,
     headers: &HeaderMap,
 ) -> Result<DeviceInfo, Refusal> {
-    let device = authenticate_machine_request(state, headers).map_err(|response| *response)?;
+    let device = authenticate_machine_request_async(state, headers).await.map_err(|response| *response)?;
     if device.permission != DevicePermission::Control {
         return Err(machine_error(StatusCode::FORBIDDEN, "FORBIDDEN").into());
     }
@@ -11137,7 +11166,7 @@ async fn structured_chat_create(
     headers: HeaderMap,
     request: axum::extract::Request,
 ) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers)?;
+    structured_chat_admit_mutation(&state, &headers).await?;
     let body: CreateSessionBody = structured_chat_body(request).await?;
     let store = structured_chat_store().await?;
     let workspaces = state
@@ -11182,7 +11211,7 @@ async fn structured_chat_list_sessions(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
 ) -> Result<Response, Refusal> {
-    authenticate_machine_request(&state, &headers).map_err(|response| *response)?;
+    authenticate_machine_request_async(&state, &headers).await.map_err(|response| *response)?;
     let store = structured_chat_store().await?;
     Ok(structured_chat_ok(
         serde_json::json!({"sessions": store.list_sessions().await}),
@@ -11196,7 +11225,7 @@ async fn structured_chat_turn(
     axum::extract::Path(session_id): axum::extract::Path<String>,
     request: axum::extract::Request,
 ) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers)?;
+    structured_chat_admit_mutation(&state, &headers).await?;
     let body: TurnBody = structured_chat_body(request).await?;
     let store = structured_chat_store().await?;
     let seq = store
@@ -11220,7 +11249,7 @@ async fn structured_chat_history(
         axum::extract::rejection::QueryRejection,
     >,
 ) -> Result<Response, Refusal> {
-    authenticate_machine_request(&state, &headers).map_err(|response| *response)?;
+    authenticate_machine_request_async(&state, &headers).await.map_err(|response| *response)?;
     let query = structured_chat_query(query)?;
     let store = structured_chat_store().await?;
     let page = store
@@ -11272,7 +11301,7 @@ async fn structured_chat_events(
         axum::extract::rejection::QueryRejection,
     >,
 ) -> Result<Response, Refusal> {
-    authenticate_machine_request(&state, &headers).map_err(|response| *response)?;
+    authenticate_machine_request_async(&state, &headers).await.map_err(|response| *response)?;
     let query = structured_chat_query(query)?;
     let store = structured_chat_store().await?;
     let parts = store
@@ -11289,7 +11318,7 @@ async fn structured_chat_steer(
     axum::extract::Path(session_id): axum::extract::Path<String>,
     request: axum::extract::Request,
 ) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers)?;
+    structured_chat_admit_mutation(&state, &headers).await?;
     let body: SteerBody = structured_chat_body(request).await?;
     let store = structured_chat_store().await?;
     let seq = store
@@ -11305,7 +11334,7 @@ async fn structured_chat_interrupt(
     headers: HeaderMap,
     axum::extract::Path(session_id): axum::extract::Path<String>,
 ) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers)?;
+    structured_chat_admit_mutation(&state, &headers).await?;
     let store = structured_chat_store().await?;
     store
         .interrupt(&session_id)
@@ -11321,7 +11350,7 @@ async fn structured_chat_rollback(
     axum::extract::Path(session_id): axum::extract::Path<String>,
     request: axum::extract::Request,
 ) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers)?;
+    structured_chat_admit_mutation(&state, &headers).await?;
     let body: RollbackBody = structured_chat_body(request).await?;
     let store = structured_chat_store().await?;
     store
@@ -11338,7 +11367,7 @@ async fn structured_chat_answer_approval(
     axum::extract::Path((session_id, request_id)): axum::extract::Path<(String, String)>,
     request: axum::extract::Request,
 ) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers)?;
+    structured_chat_admit_mutation(&state, &headers).await?;
     let body: ApprovalBody = structured_chat_body(request).await?;
     let store = structured_chat_store().await?;
     store
@@ -11355,7 +11384,7 @@ async fn structured_chat_update_settings(
     axum::extract::Path(session_id): axum::extract::Path<String>,
     request: axum::extract::Request,
 ) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers)?;
+    structured_chat_admit_mutation(&state, &headers).await?;
     let body: SessionSettings = structured_chat_body(request).await?;
     let store = structured_chat_store().await?;
     let settings = store
@@ -11373,7 +11402,7 @@ async fn structured_chat_capabilities(
     headers: HeaderMap,
     axum::extract::Path(session_id): axum::extract::Path<String>,
 ) -> Result<Response, Refusal> {
-    authenticate_machine_request(&state, &headers).map_err(|response| *response)?;
+    authenticate_machine_request_async(&state, &headers).await.map_err(|response| *response)?;
     let store = structured_chat_store().await?;
     let capabilities = store
         .capabilities(&session_id)
@@ -11390,7 +11419,7 @@ async fn structured_chat_clear(
     headers: HeaderMap,
     axum::extract::Path(session_id): axum::extract::Path<String>,
 ) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers)?;
+    structured_chat_admit_mutation(&state, &headers).await?;
     let store = structured_chat_store().await?;
     let seq = store
         .clear(&session_id)
@@ -11405,7 +11434,7 @@ async fn structured_chat_compact(
     axum::extract::Path(session_id): axum::extract::Path<String>,
     request: axum::extract::Request,
 ) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers)?;
+    structured_chat_admit_mutation(&state, &headers).await?;
     let body: crate::structured_chat::CompactBody =
         structured_chat_body(request).await.unwrap_or_default();
     let store = structured_chat_store().await?;
@@ -11421,7 +11450,7 @@ async fn structured_chat_commands(
     headers: HeaderMap,
     axum::extract::Path(session_id): axum::extract::Path<String>,
 ) -> Result<Response, Refusal> {
-    authenticate_machine_request(&state, &headers).map_err(|response| *response)?;
+    authenticate_machine_request_async(&state, &headers).await.map_err(|response| *response)?;
     let store = structured_chat_store().await?;
     let commands = store
         .commands(&session_id)
@@ -11438,7 +11467,7 @@ async fn structured_chat_answer_extension_ui(
     axum::extract::Path((session_id, request_id)): axum::extract::Path<(String, String)>,
     request: axum::extract::Request,
 ) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers)?;
+    structured_chat_admit_mutation(&state, &headers).await?;
     let body: crate::structured_chat::ExtensionUiResponseBody =
         structured_chat_body(request).await?;
     let store = structured_chat_store().await?;
@@ -11454,7 +11483,7 @@ async fn structured_chat_tree(
     headers: HeaderMap,
     axum::extract::Path(session_id): axum::extract::Path<String>,
 ) -> Result<Response, Refusal> {
-    authenticate_machine_request(&state, &headers).map_err(|response| *response)?;
+    authenticate_machine_request_async(&state, &headers).await.map_err(|response| *response)?;
     let store = structured_chat_store().await?;
     let tree = store
         .tree(&session_id)
@@ -11471,7 +11500,7 @@ async fn structured_chat_navigate_tree(
     axum::extract::Path(session_id): axum::extract::Path<String>,
     request: axum::extract::Request,
 ) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers)?;
+    structured_chat_admit_mutation(&state, &headers).await?;
     let body: crate::structured_chat::NavigateTreeBody = structured_chat_body(request).await?;
     let store = structured_chat_store().await?;
     store
@@ -11487,7 +11516,7 @@ async fn structured_chat_fork(
     axum::extract::Path(session_id): axum::extract::Path<String>,
     request: axum::extract::Request,
 ) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers)?;
+    structured_chat_admit_mutation(&state, &headers).await?;
     let body: crate::structured_chat::ForkBody = structured_chat_body(request).await?;
     let store = structured_chat_store().await?;
     let result = store
@@ -11504,7 +11533,7 @@ async fn structured_chat_clone(
     headers: HeaderMap,
     axum::extract::Path(session_id): axum::extract::Path<String>,
 ) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers)?;
+    structured_chat_admit_mutation(&state, &headers).await?;
     let store = structured_chat_store().await?;
     let result = store
         .clone_session(&session_id)
@@ -11521,7 +11550,7 @@ async fn structured_chat_edit_message(
     axum::extract::Path(session_id): axum::extract::Path<String>,
     request: axum::extract::Request,
 ) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers)?;
+    structured_chat_admit_mutation(&state, &headers).await?;
     let body: crate::structured_chat::EditMessageBody = structured_chat_body(request).await?;
     let store = structured_chat_store().await?;
     store
@@ -11537,7 +11566,7 @@ async fn structured_chat_rename(
     axum::extract::Path(session_id): axum::extract::Path<String>,
     request: axum::extract::Request,
 ) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers)?;
+    structured_chat_admit_mutation(&state, &headers).await?;
     let body: crate::structured_chat::RenameSessionBody = structured_chat_body(request).await?;
     let store = structured_chat_store().await?;
     store
@@ -11552,7 +11581,7 @@ async fn structured_chat_stats(
     headers: HeaderMap,
     axum::extract::Path(session_id): axum::extract::Path<String>,
 ) -> Result<Response, Refusal> {
-    authenticate_machine_request(&state, &headers).map_err(|response| *response)?;
+    authenticate_machine_request_async(&state, &headers).await.map_err(|response| *response)?;
     let store = structured_chat_store().await?;
     let stats = store
         .stats(&session_id)
@@ -11568,7 +11597,7 @@ async fn structured_chat_reload(
     headers: HeaderMap,
     axum::extract::Path(session_id): axum::extract::Path<String>,
 ) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers)?;
+    structured_chat_admit_mutation(&state, &headers).await?;
     let store = structured_chat_store().await?;
     store
         .reload(&session_id)
@@ -11586,7 +11615,7 @@ async fn structured_chat_media(
         u32,
     )>,
 ) -> Result<Response, Refusal> {
-    authenticate_machine_request(&state, &headers).map_err(|response| *response)?;
+    authenticate_machine_request_async(&state, &headers).await.map_err(|response| *response)?;
     let store = structured_chat_store().await?;
     let media = store
         .get_media(&session_id, &tool_call_id, content_index)
@@ -11602,7 +11631,7 @@ async fn structured_chat_clear_queue(
     headers: HeaderMap,
     axum::extract::Path(session_id): axum::extract::Path<String>,
 ) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers)?;
+    structured_chat_admit_mutation(&state, &headers).await?;
     let store = structured_chat_store().await?;
     store
         .clear_queue(&session_id)
@@ -11617,7 +11646,7 @@ async fn structured_chat_model_preferences(
     axum::extract::Path(session_id): axum::extract::Path<String>,
     request: axum::extract::Request,
 ) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers)?;
+    structured_chat_admit_mutation(&state, &headers).await?;
     let body: crate::structured_chat::ModelPreferencesBody = structured_chat_body(request).await?;
     let store = structured_chat_store().await?;
     store
@@ -11637,7 +11666,7 @@ async fn structured_chat_resume(
     headers: HeaderMap,
     axum::extract::Path(session_id): axum::extract::Path<String>,
 ) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers)?;
+    structured_chat_admit_mutation(&state, &headers).await?;
     let store = structured_chat_store().await?;
     store
         .resume(&session_id)
@@ -11652,7 +11681,7 @@ async fn structured_chat_close_session(
     headers: HeaderMap,
     axum::extract::Path(session_id): axum::extract::Path<String>,
 ) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers)?;
+    structured_chat_admit_mutation(&state, &headers).await?;
     let store = structured_chat_store().await?;
     store
         .close_session(&session_id)
@@ -11706,7 +11735,7 @@ async fn vault_remote_lease_request(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Response, Refusal> {
-    let device = authenticate_machine_request(&state, &headers).map_err(Refusal)?;
+    let device = authenticate_machine_request_async(&state, &headers).await.map_err(Refusal)?;
     if device.access_scope != DeviceAccessScope::Machine
         || device.permission != DevicePermission::Control
     {
@@ -11803,7 +11832,7 @@ async fn vault_remote_revocations_page(
     headers: HeaderMap,
     query: Result<Query<VaultRevocationPageQuery>, QueryRejection>,
 ) -> Result<Response, Refusal> {
-    let device = authenticate_machine_request(&state, &headers).map_err(Refusal)?;
+    let device = authenticate_machine_request_async(&state, &headers).await.map_err(Refusal)?;
     if device.access_scope != DeviceAccessScope::Machine
         || device.permission != DevicePermission::Control
     {
@@ -11831,7 +11860,7 @@ async fn vault_remote_revocations_stream(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
 ) -> Result<Response, Refusal> {
-    let device = authenticate_machine_request(&state, &headers).map_err(Refusal)?;
+    let device = authenticate_machine_request_async(&state, &headers).await.map_err(Refusal)?;
     if device.access_scope != DeviceAccessScope::Machine
         || device.permission != DevicePermission::Control
     {
