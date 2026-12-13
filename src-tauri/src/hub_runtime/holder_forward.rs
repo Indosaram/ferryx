@@ -35,18 +35,28 @@ pub(crate) async fn holder_response(
     pane_peer: bool,
 ) -> Option<DaemonResponse> {
     let holder = current_holder()?;
+    let hosts = holder_link::DaemonPairedHosts(DaemonClient::new());
+    let route = HolderRoute { link: &holder_link::LINK, holder: &holder, hosts: &hosts, account: &holder_link::AccountService };
+    holder_response_via(&route, state, request, pane_peer).await
+}
+
+/// [`holder_response`] on a standby whose holder link is `route`.
+pub(crate) async fn holder_response_via(
+    route: &HolderRoute<'_>,
+    state: &RemoteGatewayState,
+    request: &DaemonRequest,
+    pane_peer: bool,
+) -> Option<DaemonResponse> {
     if pane_peer
         && matches!(request, DaemonRequest::SupervisorSetPaused { .. } | DaemonRequest::AgentControl { .. })
     {
         return None;
     }
-    let hosts = holder_link::DaemonPairedHosts(DaemonClient::new());
-    let route = HolderRoute { link: &holder_link::LINK, holder: &holder, hosts: &hosts, account: &holder_link::AccountService };
     if matches!(request, DaemonRequest::SupervisorSnapshot) {
         let local = supervisor_snapshot(state).await;
-        return Some(DaemonResponse::SupervisorSnapshotOk { snapshot: holder_snapshot(&route, local).await });
+        return Some(DaemonResponse::SupervisorSnapshotOk { snapshot: holder_snapshot(route, local).await });
     }
-    respond(&route, request).await
+    respond(route, request).await
 }
 
 /// One forwarded call before it is put in the holder's names.

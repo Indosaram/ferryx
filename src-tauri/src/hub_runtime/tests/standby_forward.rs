@@ -6,7 +6,7 @@ use crate::daemon::protocol::{
     SupervisorSetupAction,
 };
 use crate::paired_host::client::ClientError;
-use crate::hub_runtime::holder_forward::{holder_snapshot, respond, HolderRoute};
+use crate::hub_runtime::holder_forward::{holder_response_via, holder_snapshot, respond, HolderRoute};
 use crate::hub_runtime::holder_link::tests::{holder, FakeAccount, FakeHosts};
 use crate::hub_runtime::holder_link::{Holder, HolderLink};
 
@@ -213,11 +213,27 @@ async fn a_holder_or_unleased_daemon_answers_every_request_itself() {
     set_lease_gate(Some(Arc::new(FakeLease::new(false, false)) as Arc<dyn LeaseGate>));
     let pause = DaemonRequest::SupervisorSetPaused { lane_key: "l1".into(), paused: true };
     assert!(holder_response(server.remote_state(), &pause, true).await.is_none(), "pane peer");
-    // Nor does it control a holder pane through the holder's supervisor routes: it keeps the
-    // paired agent-control path the holder's agent-control switch gates.
-    let stop = agent_control(Some(&pro()), AgentControlOp::Stop { session_id: "s9".into(), request_id: None });
-    assert!(holder_response(server.remote_state(), &stop, true).await.is_none(), "pane peer agent control");
     set_lease_gate(None);
+}
+
+/// A pane process's agent control of a holder pane never rides the holder's supervisor routes:
+/// nothing is sent and the request falls through to the paired agent-control path the holder's
+/// agent-control switch gates. The owner's same request is sent once, as Team.
+#[tokio::test]
+async fn pane_origin_agent_control_never_rides_the_peer_route() {
+    let standby = Standby::seeded().await;
+    let server = DaemonServer::new();
+    let stop = agent_control(Some(&pro()), AgentControlOp::Stop { session_id: "s9".into(), request_id: None });
+    let pane = holder_response_via(&standby.route(), server.remote_state(), &stop, true).await;
+    assert!(pane.is_none(), "pane peer: {pane:?}");
+    assert!(standby.sent().is_empty(), "a pane process sends nothing to the holder");
+
+    let owner = holder_response_via(&standby.route(), server.remote_state(), &stop, false).await;
+    assert!(matches!(owner, Some(DaemonResponse::AgentControlOk { .. })), "owner: {owner:?}");
+    let sent = standby.sent();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0]["control"]["action"], "team");
+    assert_eq!(sent[0]["control"]["operation"]["op"], "stop");
 }
 
 /// Triage of a holder pane reaches the holder with its own `local` host and the bare backend
