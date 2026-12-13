@@ -69,11 +69,6 @@ impl RemoteStatusDedup {
         self.0.insert(session_id.to_owned(), key);
         true
     }
-
-    /// Drops the session's last key, so its next status is emitted.
-    pub fn forget(&mut self, session_id: &str) {
-        self.0.remove(session_id);
-    }
 }
 
 #[cfg(test)]
@@ -203,15 +198,13 @@ mod tests {
     }
 
     #[test]
-    fn remote_status_key_dedup_emits_again_after_forget_and_on_a_fresh_instance() {
+    fn remote_status_key_dedup_emits_again_on_a_fresh_instance() {
         let status = key(&details());
         let mut dedup = RemoteStatusDedup::default();
         assert!(dedup.should_emit("ssh-1", status.clone()));
         assert!(!dedup.should_emit("ssh-1", status.clone()));
         assert!(dedup.should_emit("ssh-2", status.clone()), "sessions are independent");
-        dedup.forget("ssh-1");
-        assert!(dedup.should_emit("ssh-1", status.clone()));
-        assert!(!dedup.should_emit("ssh-2", status.clone()), "forget drops only its session");
+        assert!(!dedup.should_emit("ssh-2", status.clone()));
         assert!(RemoteStatusDedup::default().should_emit("ssh-1", status));
     }
 }

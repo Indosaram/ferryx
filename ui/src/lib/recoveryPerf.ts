@@ -84,7 +84,7 @@ function flush(): void {
 export function noteRecovery(
   backendSessionId: string,
   event: RecoveryEvent,
-  detail?: { state?: string; failureKind?: string; blockedReason?: string },
+  detail?: { state?: string; failureKind?: string },
 ): void {
   let counts = recoveries.get(backendSessionId);
   if (!counts) {
