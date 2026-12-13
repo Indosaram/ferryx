@@ -46,6 +46,8 @@ pub struct DueDriver {
     pub clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
     /// Notified each time the driver parks on a deadline.
     pub armed: Arc<Notify>,
+    /// Notified each time the driver parks with nothing due.
+    pub idle: Arc<Notify>,
     /// Notified after each settlement pass.
     pub settled: Arc<Notify>,
 }
@@ -62,6 +64,7 @@ impl DueDriver {
             stopper,
             clock: Arc::new(Utc::now),
             armed: Arc::new(Notify::new()),
+            idle: Arc::new(Notify::new()),
             settled: Arc::new(Notify::new()),
         }
     }
@@ -96,6 +99,7 @@ impl DueDriver {
             let Some((key, cwd, due)) = next else {
                 // Bounded: a claim recorded through another generation's runtime pokes no wake
                 // here, so the store is read again after the dispatcher's rescan interval.
+                self.idle.notify_one();
                 tokio::select! {
                     () = tokio::time::sleep(crate::supervisor::dispatcher::DISPATCH_RESCAN) => {}
                     () = wake.notified() => {}

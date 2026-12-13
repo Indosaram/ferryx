@@ -971,6 +971,30 @@ mod tests {
         assert!(ended_notices.try_recv().is_err(), "the ended generation's forwarder heard nothing");
     }
 
+    /// With no generation running, a report is written through the fallback runtime, whose
+    /// notices the daemon forwards for its whole life: the phone push is not lost.
+    #[tokio::test]
+    async fn a_report_written_between_generations_reaches_the_fallback_forwarder() {
+        let _current = crate::supervisor::runtime::CURRENT_TESTS.lock().await;
+        let fx = fixture().await;
+        let mut forwarded = crate::supervisor::SupervisorRuntime::fallback().reports().subscribe();
+        let goal_id = fx.goal(fx.request(ChannelProvider::Phone, None)).await;
+        settle(&fx.pool, &goal_id, RunState::Completed, Some("wired")).await;
+        let between = crate::supervisor::SupervisorRuntime::current();
+        assert_eq!(between.id(), crate::supervisor::SupervisorRuntime::fallback().id());
+        assert!(report_settled(&fx.pool, &between, &goal_id).await.unwrap());
+        let notice = loop {
+            let notice = tokio::time::timeout(std::time::Duration::from_secs(5), forwarded.recv())
+                .await
+                .expect("the notice reaches the fallback forwarder")
+                .expect("the channel is open");
+            if notice.goal_id == goal_id {
+                break notice;
+            }
+        };
+        assert_eq!(notice.state, RunState::Completed);
+    }
+
     #[tokio::test]
     async fn a_desktop_goal_raises_no_push_notice() {
         let fx = fixture().await;

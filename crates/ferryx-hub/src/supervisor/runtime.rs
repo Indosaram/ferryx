@@ -165,8 +165,18 @@ impl SupervisorRuntime {
     }
 }
 
-/// See [`SupervisorRuntime::current`].
+/// The running generation's runtime ([`SupervisorRuntime::current`]). Process-wide on purpose:
+/// code outside any generation's context (cron recovery, a rerun, the native cron socket) must
+/// reach the generation that is running now. Lifecycle: `hub_runtime`'s `spawn_generation`
+/// installs its runtime before it starts any task; `Generation::end` withdraws it after its
+/// tasks finished, only while it is still this one, so an overlapping newer generation keeps
+/// its own. Empty between generations and in a process that runs none, where
+/// [`SupervisorRuntime::fallback`] (created on first use, never dropped) stands in.
 static CURRENT: RwLock<Option<Arc<SupervisorRuntime>>> = RwLock::new(None);
+
+/// Serializes the tests that install or read [`CURRENT`], which every test thread shares.
+#[cfg(test)]
+pub(crate) static CURRENT_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
 impl SupervisorRuntime {

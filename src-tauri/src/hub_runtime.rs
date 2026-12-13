@@ -7524,9 +7524,18 @@ mod tests {
                 supervisor.revocations().check_before_typing(&request_id).is_ok(),
                 "the correction revoked nothing in this generation"
             );
-            let refused = bridge.paired_claim_moved(&request_id).await.expect("the moved claim is refused");
+            // Through the bridge's own deliver path to the paired host, so the test fails if
+            // the re-check before the wire send is removed.
+            let send = ferryx_hub::agent_control::WorkerSend {
+                host_id: Some("host-b".into()),
+                session_id: "pane-1".into(),
+                text: "Create result.txt containing READY.".into(),
+                request_id: request_id.clone(),
+            };
+            let refused = ferryx_hub::agent_control::AgentControl::deliver(&bridge, &send).await;
             assert!(
-                matches!(refused, ferryx_hub::agent_control::Delivery::Refused { .. }),
+                matches!(&refused, ferryx_hub::agent_control::Delivery::Refused { code }
+                    if code.message().is_some_and(|message| message.starts_with(ferryx_hub::supervisor::delivery::SEND_REVOKED))),
                 "a pre-write refusal: {refused:?}"
             );
             assert!(

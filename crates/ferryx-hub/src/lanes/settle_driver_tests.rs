@@ -84,6 +84,49 @@ async fn a_claim_without_a_supervisor_goal_settles_when_its_window_elapses() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// A claim recorded through another generation's runtime pokes no wake of this driver; its
+/// bounded rescan still finds it.
+#[tokio::test]
+async fn a_claim_recorded_through_another_runtime_is_found_by_the_rescan() {
+    let pool = crate::storage::memory().await.unwrap();
+    let root = repo();
+    working_lane(&pool, "lane-a", &root).await;
+    let start = tokio::time::Instant::now();
+    let base = Utc::now();
+    let clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync> = Arc::new(move || {
+        base + chrono::Duration::from_std(tokio::time::Instant::now() - start).unwrap()
+    });
+    let mut driver = DueDriver::new(pool.clone(), crate::supervisor::SupervisorRuntime::new(), None);
+    driver.clock = clock.clone();
+    let (armed, idle) = (driver.armed.clone(), driver.idle.clone());
+    let task = tokio::spawn(driver.run(Arc::new(Notify::new())));
+    // The driver read the store, found nothing due and parked.
+    idle.notified().await;
+    let cwd = root.to_string_lossy().into_owned();
+    let elsewhere = crate::supervisor::SupervisorRuntime::new();
+    claim_done(
+        &pool,
+        &elsewhere,
+        ClaimRequest {
+            target: crate::lanes::settle::SettleTarget { key: "lane-a", cwd: &cwd },
+            evidence: "marker exists",
+            advisory: None,
+        },
+        clock(),
+    )
+    .await
+    .unwrap();
+    // Frozen only for the advance, as above.
+    tokio::time::pause();
+    tokio::time::advance(crate::supervisor::dispatcher::DISPATCH_RESCAN).await;
+    tokio::time::resume();
+    tokio::time::timeout(Duration::from_secs(10), armed.notified())
+        .await
+        .expect("the rescan found the claim and parked on its deadline");
+    task.abort();
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 #[tokio::test]
 async fn a_crash_after_a_goal_commit_resumes_a_working_lane_to_verified_done() {
     // Given a lane still Working whose close intent was committed (completion.rs crashed)

@@ -2067,6 +2067,39 @@ async fn a_scheduled_success_cancels_the_goal_recovered() {
     let _ = std::fs::remove_dir_all(checkout);
 }
 
+/// A natural recovery recorded with no generation context at hand cancels the goal through
+/// the running generation's runtime: a send of the goal it had already claimed is refused by
+/// that generation's typing fence.
+#[tokio::test]
+async fn a_natural_recovery_revokes_a_claimed_send_in_the_running_generation() {
+    let _current = crate::supervisor::runtime::CURRENT_TESTS.lock().await;
+    let checkout = job_checkout(true);
+    let cwd = checkout.join("jobs");
+    let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report").await;
+    quiet_hub(&pool, &checkout).on_problem(id, "meta").await.unwrap();
+    let (goal_id, ..) = the_goal(&pool).await;
+    let (request_id, revision, generation): (String, i64, i64) = sqlx::query_as(
+        "SELECT d.request_id, d.goal_revision, b.generation FROM supervisor_dispatches d
+           JOIN supervisor_execution_bindings b ON b.goal_id = d.goal_id
+          WHERE d.goal_id = ? ORDER BY d.id DESC LIMIT 1",
+    )
+    .bind(&goal_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let live = crate::supervisor::SupervisorRuntime::new();
+    crate::supervisor::claim_dispatch(&pool, &live, &request_id, revision, generation).await.unwrap();
+    crate::supervisor::SupervisorRuntime::install_current(&live);
+    clean_run(&pool, "nightly-report", "s1", crate::schedule::STARTED_BY_SCHEDULED).await;
+    crate::supervisor::SupervisorRuntime::clear_current(live.id());
+    assert_eq!(the_goal(&pool).await.2, "cancelled");
+    assert!(
+        live.revocations().check_before_typing(&request_id).is_err(),
+        "the running generation's fence refuses the claimed send"
+    );
+    let _ = std::fs::remove_dir_all(checkout);
+}
+
 #[tokio::test]
 async fn a_cron_problem_follows_its_goal() {
     let checkout = job_checkout(true);
