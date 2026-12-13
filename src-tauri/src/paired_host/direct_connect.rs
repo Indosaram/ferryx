@@ -208,8 +208,11 @@ pub(crate) fn offer_url(base_url: &str) -> Result<Url, DirectConnectError> {
 
 async fn stun_servers() -> Vec<SocketAddr> {
     let mut out = Vec::new();
-    for name in DEFAULT_STUN_SERVERS {
-        if let Ok(addrs) = tokio::net::lookup_host(name).await {
+    let lookups = DEFAULT_STUN_SERVERS.into_iter().map(|name| {
+        tokio::time::timeout(Duration::from_millis(1500), tokio::net::lookup_host(name))
+    });
+    for result in futures_util::future::join_all(lookups).await {
+        if let Ok(Ok(addrs)) = result {
             out.extend(addrs.filter(SocketAddr::is_ipv4));
         }
     }

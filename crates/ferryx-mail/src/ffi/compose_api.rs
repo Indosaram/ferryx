@@ -1247,8 +1247,6 @@ pub extern "C" fn MahoMailDownloadAttachment(
                 // The connection guard is `!Send`: taken per database step so it
                 // is never held across the IMAP fetch below.
                 let temp_dir = attachment_cache_dir(&ctx)?;
-                std::fs::create_dir_all(&temp_dir)
-                    .map_err(|e| MailFfiError::Internal(e.to_string()))?;
 
                 let (folder_path, epoch): (String, i64) = ctx.with_db(|conn| {
                     conn.query_row(
@@ -1267,14 +1265,30 @@ pub extern "C" fn MahoMailDownloadAttachment(
                 let cache_key = format!("{:x}_{}", Sha256::digest(identity), safe_filename);
                 let file_path = temp_dir.join(&cache_key);
 
-                if file_path.exists() {
+                let cached = tokio::task::spawn_blocking({
+                    let temp_dir = temp_dir.clone();
+                    let file_path = file_path.clone();
+                    move || {
+                        std::fs::create_dir_all(&temp_dir)
+                            .map_err(|e| MailFfiError::Internal(e.to_string()))?;
+                        Ok::<_, MailFfiError>(file_path.exists())
+                    }
+                })
+                .await
+                .map_err(|e| MailFfiError::Internal(e.to_string()))??;
+                if cached {
                     return serde_json::to_string(&file_path.to_string_lossy().to_string())
                         .map_err(MailFfiError::from);
                 }
 
-                let resolved = ctx.with_db(|conn| {
-                    resolve_account_auth(conn, &ctx.credential_key, &account_id)
-                })?;
+                let resolved = tokio::task::spawn_blocking({
+                    let pool = ctx.pool.clone();
+                    let key = ctx.credential_key;
+                    let account_id = account_id.clone();
+                    move || crate::account::resolve_account_auth_pooled(&pool, &key, &account_id)
+                })
+                .await
+                .map_err(|e| MailFfiError::Internal(e.to_string()))??;
 
                 let part_id_clone = part_id.clone();
                 let folder_path_clone = folder_path.clone();
@@ -1304,9 +1318,14 @@ pub extern "C" fn MahoMailDownloadAttachment(
                                 [&account_id],
                             ))
                         });
-                        let refreshed = ctx.with_db(|conn| {
-                            resolve_account_auth(conn, &ctx.credential_key, &account_id)
-                        })?;
+                        let refreshed = tokio::task::spawn_blocking({
+                            let pool = ctx.pool.clone();
+                            let key = ctx.credential_key;
+                            let account_id = account_id.clone();
+                            move || crate::account::resolve_account_auth_pooled(&pool, &key, &account_id)
+                        })
+                        .await
+                        .map_err(|e| MailFfiError::Internal(e.to_string()))??;
                         tokio::task::spawn_blocking(move || {
                             let mut client = crate::account::connect_imap(&refreshed)?;
                             client
@@ -1319,11 +1338,16 @@ pub extern "C" fn MahoMailDownloadAttachment(
                     Err(err) => return Err(err),
                 };
 
-                std::fs::write(&file_path, &raw_data)
-                    .map_err(|e| MailFfiError::Internal(e.to_string()))?;
+                tokio::task::spawn_blocking({
+                    let file_path = file_path.clone();
+                    move || std::fs::write(file_path, raw_data)
+                })
+                .await
+                .map_err(|e| MailFfiError::Internal(e.to_string()))?
+                .map_err(|e| MailFfiError::Internal(e.to_string()))?;
 
                 let cache_dir = temp_dir.clone();
-                tokio::spawn(async move {
+                tokio::task::spawn_blocking(move || {
                     enforce_cache_limit(&cache_dir, DEFAULT_CACHE_LIMIT_BYTES);
                 });
 
@@ -1853,9 +1877,14 @@ pub extern "C" fn MahoMailGetForwardedAttachments(
                     return Ok("[]".to_string());
                 }
 
-                let resolved = ctx.with_db(|conn| {
-                    resolve_account_auth(conn, &ctx.credential_key, &request.account_id)
-                })?;
+                let resolved = tokio::task::spawn_blocking({
+                    let pool = ctx.pool.clone();
+                    let key = ctx.credential_key;
+                    let account_id = request.account_id.clone();
+                    move || crate::account::resolve_account_auth_pooled(&pool, &key, &account_id)
+                })
+                .await
+                .map_err(|e| MailFfiError::Internal(e.to_string()))??;
                 let uid = request.email_uid as u32;
                 let folder_path_clone = folder_path.clone();
                 let metas_clone = attachment_metas.clone();
@@ -1893,9 +1922,14 @@ pub extern "C" fn MahoMailGetForwardedAttachments(
                                 [&request.account_id],
                             ))
                         });
-                        let refreshed = ctx.with_db(|conn| {
-                            resolve_account_auth(conn, &ctx.credential_key, &request.account_id)
-                        })?;
+                        let refreshed = tokio::task::spawn_blocking({
+                            let pool = ctx.pool.clone();
+                            let key = ctx.credential_key;
+                            let account_id = request.account_id.clone();
+                            move || crate::account::resolve_account_auth_pooled(&pool, &key, &account_id)
+                        })
+                        .await
+                        .map_err(|e| MailFfiError::Internal(e.to_string()))??;
                         tokio::task::spawn_blocking(move || {
                             let mut client = crate::account::connect_imap(&refreshed)?;
                             let engine = base64::engine::general_purpose::STANDARD;

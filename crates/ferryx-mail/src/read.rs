@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use rusqlite::OptionalExtension;
 
-use crate::account::{connect_imap, resolve_account_auth, safe_logout};
+use crate::account::{connect_imap, safe_logout};
 use crate::error::{MailFfiError, Result};
 use crate::state::AppCtx;
 
@@ -422,7 +422,7 @@ fn get_email_with_connector(
     if needs_fetch {
         let uid = u32::try_from(email.uid).ok().filter(|uid| *uid > 0)
             .ok_or(MailFfiError::InvalidArg("email has no valid IMAP UID"))?;
-        let (folder_path, epoch, resolved) = ctx.with_db(|conn| {
+        let (folder_path, epoch) = ctx.with_db(|conn| {
             let (folder_path, epoch): (String, Option<u32>) = conn.query_row(
                 "SELECT path, uid_validity FROM folders WHERE id = ?1 AND account_id = ?2",
                 rusqlite::params![email.folder_id, email.account_id],
@@ -430,9 +430,13 @@ fn get_email_with_connector(
             )?;
             let epoch = epoch.filter(|epoch| *epoch > 0)
                 .ok_or(MailFfiError::InvalidArg("mailbox epoch is unavailable"))?;
-            let resolved = resolve_account_auth(conn, &ctx.credential_key, &email.account_id)?;
-            Ok((folder_path, epoch, resolved))
+            Ok((folder_path, epoch))
         })?;
+        let resolved = crate::account::resolve_account_auth_pooled(
+            &ctx.pool,
+            &ctx.credential_key,
+            &email.account_id,
+        )?;
         let mut client = connect(&resolved)?;
         let fetched = (|| -> Result<_> {
             if client.get_uid_validity(&folder_path)? != epoch {
@@ -485,6 +489,67 @@ mod read_query_tests;
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn body_reader_releases_database_during_oauth_refresh() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let ctx = crate::test_support::ctx(crate::test_support::pool_with_seeded_data());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let token_url = format!("http://{}", listener.local_addr().unwrap());
+        ctx.with_db(|conn| {
+            conn.execute_batch(
+                "UPDATE emails SET body_text=NULL,body_html=NULL,body_fetched_at=NULL WHERE id='em1';
+                 UPDATE folders SET uid_validity=1234 WHERE id='fold1';",
+            )?;
+            conn.execute(
+                "UPDATE accounts SET auth_type='oauth2_gmail',oauth2_client_id='review-loopback',
+                 smtp_host=?1,oauth2_refresh_token='refresh',oauth2_access_token=NULL,
+                 oauth2_expires_at='2000-01-01T00:00:00Z' WHERE id='acc1'",
+                [token_url],
+            )?;
+            Ok(())
+        }).unwrap();
+        let pool = ctx.pool.clone();
+        let token_server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut wire = BufReader::new(socket);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                assert!(wire.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" { break; }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse::<usize>().unwrap();
+                }
+            }
+            wire.read_exact(&mut vec![0; length]).unwrap();
+            let (done, received) = mpsc::channel();
+            let database_reader = std::thread::spawn(move || {
+                let conn = pool.get().unwrap();
+                let count: i64 = conn.query_row("SELECT COUNT(*) FROM emails", [], |row| row.get(0)).unwrap();
+                done.send(count).unwrap();
+            });
+            let available = received.recv_timeout(Duration::from_secs(2));
+            let payload = r#"{"access_token":"fresh-token","expires_in":3600}"#;
+            write!(wire.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", payload.len(), payload).unwrap();
+            drop(wire);
+            database_reader.join().unwrap();
+            available
+        });
+
+        let result = get_email_with_connector(&ctx, "em1", |auth| {
+            assert!(matches!(&auth.auth, crate::account::ImapAuth::OAuth2 { access_token } if access_token == "fresh-token"));
+            Err(MailFfiError::InvalidArg("test stops before IMAP"))
+        });
+
+        assert!(matches!(result, Err(MailFfiError::InvalidArg("test stops before IMAP"))));
+        assert!(token_server.join().unwrap().is_ok(), "database must be available before the HTTP refresh responds");
+    }
 
     #[test]
     fn list_local_emails_returns_seeded_messages() {
