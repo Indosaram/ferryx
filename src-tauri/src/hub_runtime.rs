@@ -24,7 +24,7 @@ mod setup;
 mod seed;
 mod omo_memory;
 pub use setup::{
-    agent_memory_block, supervisor_adopt_all, supervisor_setup, supervisor_setup_run, supervisor_setup_status, SetupError, SetupProject,
+    agent_memory_block, supervisor_adopt_all, supervisor_setup, supervisor_setup_local, supervisor_setup_run, supervisor_setup_status, SetupError, SetupProject,
     SetupRunRequest, SLACK_TEAM_UNRESOLVED,
 };
 

@@ -5700,6 +5700,7 @@ fn gateway_capability_names(
             capabilities.push(supervisor_api::SUPERVISOR_CAPABILITY);
             capabilities.push(supervisor_api::SUPERVISOR_OBSERVE_CAPABILITY);
             capabilities.push(supervisor_api::SUPERVISOR_LANE_LIFECYCLE_CAPABILITY);
+            capabilities.push(supervisor_api::SUPERVISOR_PEER_CAPABILITY);
         }
     } else if control && terminal_ready {
         capabilities.extend(reference_chat_control_capabilities());
@@ -12470,6 +12471,26 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         .route(
             "/api/v1/supervisor/lane-lifecycle",
             post(supervisor_api::http_lane_lifecycle).layer(axum::extract::DefaultBodyLimit::max(
+                crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+            )),
+        )
+        // A standby desktop of the same account, over the paired end-to-end channel only
+        // (`relay_server::E2E_ONLY_ROUTES`).
+        .route(
+            "/api/v1/supervisor/peer/read",
+            post(supervisor_api::peer::http_peer_read).layer(axum::extract::DefaultBodyLimit::max(
+                crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+            )),
+        )
+        .route(
+            "/api/v1/supervisor/peer/converse",
+            post(supervisor_api::peer::http_peer_converse).layer(axum::extract::DefaultBodyLimit::max(
+                crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+            )),
+        )
+        .route(
+            "/api/v1/supervisor/peer/control",
+            post(supervisor_api::peer::http_peer_control).layer(axum::extract::DefaultBodyLimit::max(
                 crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
             )),
         )

@@ -377,7 +377,7 @@ pub(super) fn standby_holder() -> Option<(Option<String>, Option<String>)> {
 }
 
 /// SUPERVISOR_STANDBY (409) naming the holder, when this daemon is on standby.
-pub(super) fn standby_refusal() -> Option<ferryx_hub::supervisor::request::RequestFailure> {
+pub(crate) fn standby_refusal() -> Option<ferryx_hub::supervisor::request::RequestFailure> {
     standby_holder().map(|(id, label)| ferryx_hub::holder::standby_failure(id.as_deref(), label.as_deref()))
 }
 

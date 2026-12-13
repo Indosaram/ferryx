@@ -123,6 +123,18 @@ pub async fn set_lane_paused_gated(
     by: &str,
     gate: PauseGate,
 ) -> Result<bool, LanePauseError> {
+    set_lane_paused_local(state, lane_key, paused, by, gate).await
+}
+
+/// [`set_lane_paused_gated`] on this daemon's own hub only (never forwards): the holder's side
+/// of a standby's `setPaused` peer control.
+pub async fn set_lane_paused_local(
+    state: &RemoteGatewayState,
+    lane_key: &str,
+    paused: bool,
+    by: &str,
+    gate: PauseGate,
+) -> Result<bool, LanePauseError> {
     use ferryx_hub::lanes::state::LaneStatus;
     use ferryx_hub::supervisor::request::{self, RequestContext, RequestFailure};
     // Every lane, supervisor-owned or legacy, is paused on the holder.
@@ -255,6 +267,15 @@ pub async fn set_supervisor_paused(
     paused: bool,
     by: &str,
 ) -> Result<bool, SupervisorControlError> {
+    set_supervisor_paused_local(state, paused, by).await
+}
+
+/// [`set_supervisor_paused`] on this daemon's own hub only (never forwards).
+pub async fn set_supervisor_paused_local(
+    state: &RemoteGatewayState,
+    paused: bool,
+    by: &str,
+) -> Result<bool, SupervisorControlError> {
     let pool = control_pool(state).await?;
     let was = ferryx_hub::control::is_paused(&pool).await.map_err(control_storage)?;
     ferryx_hub::control::set_paused(&pool, paused).await.map_err(control_storage)?;
@@ -271,6 +292,14 @@ pub async fn set_supervisor_paused(
 /// `<home>/.omo`). `requested` is the stored switch alone. `removeAll` defaults off.
 /// With `enabled` set, the switch is saved first (stamping the current owner home).
 pub async fn supervisor_settings(
+    state: &RemoteGatewayState,
+    enabled: Option<bool>,
+) -> Result<Value, SupervisorControlError> {
+    supervisor_settings_local(state, enabled).await
+}
+
+/// [`supervisor_settings`] on this daemon's own hub only (never forwards).
+pub async fn supervisor_settings_local(
     state: &RemoteGatewayState,
     enabled: Option<bool>,
 ) -> Result<Value, SupervisorControlError> {
@@ -332,6 +361,14 @@ pub(super) fn undo_hub(
 /// one is `NOT_FOUND`; a hub without its autonomy service is `SUPERVISOR_UNAVAILABLE`, checked
 /// before the log is read (see [`undo_hub`]).
 pub async fn undo_supervisor_action(
+    state: &RemoteGatewayState,
+    id: i64,
+) -> Result<(), SupervisorControlError> {
+    undo_supervisor_action_local(state, id).await
+}
+
+/// [`undo_supervisor_action`] on this daemon's own hub only (never forwards).
+pub async fn undo_supervisor_action_local(
     state: &RemoteGatewayState,
     id: i64,
 ) -> Result<(), SupervisorControlError> {
@@ -452,6 +489,16 @@ pub async fn supervisor_goal(
     state: &RemoteGatewayState,
     action: crate::daemon::protocol::SupervisorGoalAction,
 ) -> Result<Value, SupervisorGoalError> {
+    supervisor_goal_local(state, SupervisorCaller::Desktop, action).await
+}
+
+/// [`supervisor_goal`] on this daemon's own hub only (never forwards), its change attributed
+/// to `caller` (`by` in the refetch payload).
+pub async fn supervisor_goal_local(
+    state: &RemoteGatewayState,
+    caller: SupervisorCaller,
+    action: crate::daemon::protocol::SupervisorGoalAction,
+) -> Result<Value, SupervisorGoalError> {
     ensure_open().await;
     let Some((hub, _)) = supervisor_view() else {
         return Err(SupervisorGoalError::Unavailable);
@@ -462,6 +509,9 @@ pub async fn supervisor_goal(
         let mut payload = json!({ "laneKey": lane_key });
         if let (Some(payload), Value::Object(extra)) = (payload.as_object_mut(), changed) {
             payload.extend(extra);
+        }
+        if let (Some(fields), Some(by)) = (payload.as_object_mut(), caller.by()) {
+            fields.insert("by".into(), json!(by));
         }
         crate::remote::server::agent_control_service::publish_supervisor_changed(state, payload);
     }
@@ -514,6 +564,14 @@ impl From<ferryx_hub::supervisor::SupervisorError> for SupervisorDispatchError {
 /// is any same-uid local process; it is admitted as the installation owner, as MCP
 /// `supervisor.request` is. `status` only reads.
 pub async fn supervisor_dispatch(
+    state: &RemoteGatewayState,
+    action: crate::daemon::protocol::SupervisorDispatchAction,
+) -> Result<Value, SupervisorDispatchError> {
+    supervisor_dispatch_local(state, action).await
+}
+
+/// [`supervisor_dispatch`] on this daemon's own hub only (never forwards).
+pub async fn supervisor_dispatch_local(
     state: &RemoteGatewayState,
     action: crate::daemon::protocol::SupervisorDispatchAction,
 ) -> Result<Value, SupervisorDispatchError> {

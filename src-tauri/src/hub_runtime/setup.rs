@@ -545,13 +545,22 @@ pub async fn supervisor_setup(
     state: &std::sync::Arc<RemoteGatewayState>,
     request: crate::daemon::protocol::SupervisorSetupAction,
 ) -> Result<Value, SetupError> {
+    supervisor_setup_local(state, super::SupervisorCaller::Desktop, request).await
+}
+
+/// [`supervisor_setup`] on this daemon's own hub only (never forwards), adopting as `caller`.
+pub async fn supervisor_setup_local(
+    state: &std::sync::Arc<RemoteGatewayState>,
+    caller: super::SupervisorCaller,
+    request: crate::daemon::protocol::SupervisorSetupAction,
+) -> Result<Value, SetupError> {
     use crate::daemon::protocol::SupervisorSetupAction;
     match request {
         SupervisorSetupAction::Status => supervisor_setup_status(state).await,
         SupervisorSetupAction::Run { import_memory, projects } => {
             supervisor_setup_run(state, SetupRunRequest { import_memory, projects }).await
         }
-        SupervisorSetupAction::AdoptAll => supervisor_adopt_all(state, super::SupervisorCaller::Desktop).await,
+        SupervisorSetupAction::AdoptAll => supervisor_adopt_all(state, caller).await,
         SupervisorSetupAction::ProjectMemory => project_memory_switches(state).await,
         SupervisorSetupAction::SetProjectMemory { repo_identity, enabled } => {
             let (pool, _) = hub_pool(state).await?;

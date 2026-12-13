@@ -36,23 +36,48 @@ pub const SUPERVISOR_REQUEST_CAPABILITY: &str = "supervisorRequestV1";
 /// request's source adapter. The principal is always the installation owner, derived by the
 /// daemon: `Desktop` is the desktop app, `Cli` the owner's `ferryx-cli` and `Mcp` the
 /// `ferryx-cli mcp` server forwarding for an MCP client (all over the owner socket, behind
-/// its pane peer check); `Remote` a paired device the gateway authorized.
+/// its pane peer check); `Remote` a paired device the gateway authorized; `Peer` a
+/// same-account machine (a standby desktop) the gateway admitted on a `supervisor/peer/*`
+/// route, acting for the owner at that machine's desktop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SupervisorCaller {
     Desktop,
     Cli,
     Mcp,
     Remote { device_id: String },
+    Peer { machine_id: String },
 }
 
 impl SupervisorCaller {
     pub(super) fn adapter(&self) -> ferryx_hub::supervisor::ChannelProvider {
         use ferryx_hub::supervisor::ChannelProvider;
         match self {
-            Self::Desktop => ChannelProvider::Desktop,
+            // A standby's owner works at that machine's desktop app.
+            Self::Desktop | Self::Peer { .. } => ChannelProvider::Desktop,
             Self::Cli => ChannelProvider::Cli,
             Self::Mcp => ChannelProvider::Mcp,
             Self::Remote { .. } => ChannelProvider::Phone,
+        }
+    }
+
+    /// The owner's own processes on this machine: only their calls go to a lease holder from a
+    /// standby. A phone is told to switch, and a peer's call never leaves the machine it
+    /// reached, so a request cannot bounce between machines.
+    pub(super) fn is_local(&self) -> bool {
+        match self {
+            Self::Desktop | Self::Cli | Self::Mcp => true,
+            Self::Remote { .. } | Self::Peer { .. } => false,
+        }
+    }
+
+    /// Who a change is attributed to in the `supervisor_changed` payload and the audit:
+    /// `remote:<deviceId>` for a phone, `peer:<machineId>` for a standby; `None` for this
+    /// machine's own callers.
+    pub fn by(&self) -> Option<String> {
+        match self {
+            Self::Desktop | Self::Cli | Self::Mcp => None,
+            Self::Remote { device_id } => Some(format!("remote:{device_id}")),
+            Self::Peer { machine_id } => Some(format!("peer:{machine_id}")),
         }
     }
 }
@@ -166,6 +191,15 @@ pub async fn supervisor_engine(
     state: &RemoteGatewayState,
     action: crate::daemon::protocol::SupervisorEngineAction,
 ) -> Result<Value, SupervisorEngineError> {
+    supervisor_engine_local(state, action).await
+}
+
+/// [`supervisor_engine`] on this daemon only (never forwards): the holder's side of a
+/// standby's `supervisor/peer/control` engine action.
+pub async fn supervisor_engine_local(
+    state: &RemoteGatewayState,
+    action: crate::daemon::protocol::SupervisorEngineAction,
+) -> Result<Value, SupervisorEngineError> {
     ensure_open().await;
     let pool = supervisor_view().map(|(hub, _)| hub.pool.clone());
     let control = supervisor_view().map(|(hub, _)| Arc::clone(&hub.control));
@@ -245,7 +279,7 @@ pub async fn supervisor_request(
     request::parse_envelope(envelope.clone())?;
     // On standby the owner's CLI/MCP request runs on the holder over the paired channel; a
     // phone is answered 409 with the holder instead, so it switches to it.
-    if let (Some(holder), false) = (current_holder(), matches!(caller, SupervisorCaller::Remote { .. })) {
+    if let (Some(holder), true) = (current_holder(), caller.is_local()) {
         let hosts = holder_link::DaemonPairedHosts(DaemonClient::new());
         return holder_link::LINK
             .forward(
@@ -277,10 +311,8 @@ pub async fn supervisor_request(
     if let (Some(fields), Some(goal)) = (payload.as_object_mut(), answer.get("goalId")) {
         fields.insert("goalId".into(), goal.clone());
     }
-    if let SupervisorCaller::Remote { device_id } = &caller {
-        if let Some(fields) = payload.as_object_mut() {
-            fields.insert("by".into(), json!(format!("remote:{device_id}")));
-        }
+    if let (Some(fields), Some(by)) = (payload.as_object_mut(), caller.by()) {
+        fields.insert("by".into(), json!(by));
     }
     crate::remote::server::agent_control_service::publish_supervisor_changed(state, payload);
     Ok(answer)
@@ -387,6 +419,16 @@ pub async fn supervisor_converse(
     caller: SupervisorCaller,
     input: ferryx_hub::supervisor::transcript::ConverseInput,
 ) -> Result<Value, ferryx_hub::supervisor::request::RequestFailure> {
+    supervisor_converse_local(state, caller, input).await
+}
+
+/// [`supervisor_converse`] on this daemon's own hub only (never forwards): the holder's side
+/// of a standby's `supervisor/peer/converse`.
+pub async fn supervisor_converse_local(
+    state: &RemoteGatewayState,
+    caller: SupervisorCaller,
+    input: ferryx_hub::supervisor::transcript::ConverseInput,
+) -> Result<Value, ferryx_hub::supervisor::request::RequestFailure> {
     use ferryx_hub::supervisor::request::{RequestContext, RequestFailure};
     use ferryx_hub::supervisor::transcript;
     let (pool, owner, _) = supervisor_service(state).await?;
@@ -415,10 +457,8 @@ pub async fn supervisor_converse(
     };
     let announce = || {
         let mut payload = json!({ "supervisorConverse": input.request_id });
-        if let SupervisorCaller::Remote { device_id } = &caller {
-            if let Some(fields) = payload.as_object_mut() {
-                fields.insert("by".into(), json!(format!("remote:{device_id}")));
-            }
+        if let (Some(fields), Some(by)) = (payload.as_object_mut(), caller.by()) {
+            fields.insert("by".into(), json!(by));
         }
         crate::remote::server::agent_control_service::publish_supervisor_changed(state, payload);
     };
@@ -567,13 +607,24 @@ pub async fn supervisor_read(
     state: &Arc<RemoteGatewayState>,
     request: crate::daemon::protocol::SupervisorReadAction,
 ) -> Result<Value, ferryx_hub::supervisor::request::RequestFailure> {
+    supervisor_read_local(state, SupervisorCaller::Desktop, request).await
+}
+
+/// [`supervisor_read`] on this daemon only (never forwards), as `caller`: the conversation and
+/// memory views are attributed to its surface. A standby's `supervisor/peer/read` lands here.
+pub async fn supervisor_read_local(
+    state: &Arc<RemoteGatewayState>,
+    caller: SupervisorCaller,
+    request: crate::daemon::protocol::SupervisorReadAction,
+) -> Result<Value, ferryx_hub::supervisor::request::RequestFailure> {
     use crate::daemon::protocol::SupervisorReadAction;
     match request {
         SupervisorReadAction::Conversation { project_id, after } => {
-            supervisor_conversation(state, SupervisorCaller::Desktop, &project_id, after.unwrap_or(0)).await
+            supervisor_conversation(state, caller, &project_id, after.unwrap_or(0)).await
         }
-        SupervisorReadAction::Memory => supervisor_memory(state, SupervisorCaller::Desktop).await,
+        SupervisorReadAction::Memory => supervisor_memory(state, caller).await,
         SupervisorReadAction::Transcript { cursor } => supervisor_transcript(state, cursor.unwrap_or(0)).await,
+        SupervisorReadAction::Snapshot => Ok(supervisor_snapshot(state).await),
         SupervisorReadAction::Panel => Ok(json!(supervisor_panel(state).await)),
         SupervisorReadAction::Prs => Ok(json!(supervisor_prs().unwrap_or(
             ferryx_hub::supervisor::pr_lane::PrLane {

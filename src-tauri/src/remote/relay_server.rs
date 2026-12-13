@@ -3585,15 +3585,19 @@ async fn browser_identify_http_handler(
     .await
 }
 
-/// Mail routes exclusive to authenticated Noise IK transports (never plaintext relay).
-pub const MAIL_E2E_ONLY_ROUTES: &[(&str, &[&str])] = &[
+/// Routes exclusive to authenticated Noise IK transports (never plaintext relay): Mail, and a
+/// standby desktop's supervisor peer routes.
+pub const E2E_ONLY_ROUTES: &[(&str, &[&str])] = &[
     ("POST", &["mail", "call"]),
     ("GET", &["mail", "status"]),
     ("GET", &["mail", "events"]),
     ("GET", &["mail", "attachments", "download"]),
+    ("POST", &["supervisor", "peer", "read"]),
+    ("POST", &["supervisor", "peer", "converse"]),
+    ("POST", &["supervisor", "peer", "control"]),
 ];
 
-/// Plaintext proxy allowlist; routes in [`MAIL_E2E_ONLY_ROUTES`] must stay excluded.
+/// Plaintext proxy allowlist; routes in [`E2E_ONLY_ROUTES`] must stay excluded.
 pub(super) fn allowed_http_route(method: &Method, path: &str) -> bool {
     let parts: Vec<_> = path.split('/').collect();
     // Only the session ref of a direct stop or a decision tap may carry %XX escapes: a paired
@@ -6350,9 +6354,9 @@ mod tests {
     }
 
     #[test]
-    fn test_mail_routes_denied_on_plaintext_relay() {
-        assert_eq!(MAIL_E2E_ONLY_ROUTES.len(), 4);
-        for &(method, parts) in MAIL_E2E_ONLY_ROUTES {
+    fn test_e2e_only_routes_denied_on_plaintext_relay() {
+        assert_eq!(E2E_ONLY_ROUTES.len(), 7);
+        for &(method, parts) in E2E_ONLY_ROUTES {
             let method = Method::from_bytes(method.as_bytes()).unwrap();
             let path = parts.join("/");
             assert!(!allowed_http_route(&method, &path), "{method} {path}");

@@ -2538,3 +2538,62 @@ fn agent_control_codes_survive_remote_error_projection_without_leaking_prose() {
         assert_eq!(err2.code, code, "expected bare {code} to survive");
     }
 }
+
+/// The three standby peer operations ride their own `supervisor/peer/*` POST routes behind
+/// `supervisorPeerV1`, end-to-end only; a read is idempotent, a converse or control is not.
+#[test]
+fn supervisor_peer_operations_ride_end_to_end_only_peer_routes() {
+    use crate::daemon::protocol::SupervisorReadAction;
+    let peer = crate::remote::server::supervisor_api::SUPERVISOR_PEER_CAPABILITY;
+    let read = Operation::SupervisorRead { request: SupervisorReadAction::Snapshot };
+    let converse = Operation::SupervisorConverse { input: json!({"text": "hi", "mentions": [], "requestId": "r1"}) };
+    let control = Operation::SupervisorControl { action: json!({"action": "setPaused", "laneKey": "l", "paused": true}) };
+    for (operation, path, body) in [
+        (&read, "read", json!({"view": "snapshot"})),
+        (&converse, "converse", json!({"text": "hi", "mentions": [], "requestId": "r1"})),
+        (&control, "control", json!({"action": "setPaused", "laneKey": "l", "paused": true})),
+    ] {
+        let route = operation.route().expect("peer route");
+        assert_eq!(route.segments, vec!["supervisor", "peer", path]);
+        assert_eq!(route.method, Method::POST);
+        assert_eq!(route.capability, Some(peer));
+        assert!(route.e2e_only, "{path} must never ride the plaintext relay");
+        let sent: serde_json::Value = serde_json::from_slice(route.body.as_ref().unwrap()).unwrap();
+        assert_eq!(sent, body, "{path}");
+    }
+    assert!(!read.is_mutation() && read.route().unwrap().idempotent);
+    assert!(converse.is_mutation() && !converse.route().unwrap().idempotent);
+    assert!(control.is_mutation() && !control.route().unwrap().idempotent);
+    let decoded: SupervisorReadAction = serde_json::from_slice(read.route().unwrap().body.as_ref().unwrap()).unwrap();
+    assert_eq!(decoded, SupervisorReadAction::Snapshot);
+}
+
+/// A pairing without the host's end-to-end attach key refuses a peer operation with
+/// `REPAIR_REQUIRED` before the capability probe: the holder receives no request at all.
+#[tokio::test]
+async fn a_peer_operation_without_an_attach_key_is_refused_before_anything_is_sent() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let hits = std::sync::Arc::new(AtomicUsize::new(0));
+    let counted = hits.clone();
+    let peer_route = Router::new().route(
+        "/host/a/api/v1/supervisor/peer/read",
+        post(move || {
+            let counted = counted.clone();
+            async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Json(json!({"lanes": []}))
+            }
+        }),
+    );
+    let (root, service, host, task) = fixture_identity_capabilities(
+        peer_route,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        vec![crate::remote::server::supervisor_api::SUPERVISOR_PEER_CAPABILITY],
+    )
+    .await;
+    let operation = Operation::SupervisorRead { request: crate::daemon::protocol::SupervisorReadAction::Snapshot };
+    let error = MachineClient::new().execute(&service, request(&host, operation)).await.unwrap_err();
+    cleanup(root, task).await;
+    assert_eq!(error.code, "REPAIR_REQUIRED");
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "a peer read must not reach the plaintext relay");
+}

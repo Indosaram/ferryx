@@ -262,10 +262,10 @@ impl HolderLink {
         };
         match hosts.send(&host, operation.clone()).await {
             Err(error) if is_forbidden(&error) => match self.repair_refused(holder, hosts, account, &host).await {
-                Some(repaired) => hosts.send(&repaired, operation).await.map_err(failure_of),
-                None => Err(failure_of(error)),
+                Some(repaired) => hosts.send(&repaired, operation).await.map_err(|error| failure_of(error, holder)),
+                None => Err(failure_of(error, holder)),
             },
-            sent => sent.map_err(failure_of),
+            sent => sent.map_err(|error| failure_of(error, holder)),
         }
     }
 }
@@ -284,9 +284,22 @@ fn is_forbidden(error: &ClientError) -> bool {
     })
 }
 
+/// The code a standby reports when its grant on the holder predates end-to-end attach, so an
+/// end-to-end-only supervisor route was refused before anything was sent: the owner re-pairs.
+pub(crate) const SUPERVISOR_HOLDER_REPAIR_REQUIRED: &str = "SUPERVISOR_HOLDER_REPAIR_REQUIRED";
+
 /// The holder's refusal as this machine reports it; a transport failure is unavailable.
-fn failure_of(error: ClientError) -> RequestFailure {
+fn failure_of(error: ClientError, holder: &Holder) -> RequestFailure {
     let Some(machine) = error.machine_error else {
+        if error.code == "REPAIR_REQUIRED" {
+            let mut failure = RequestFailure::new(
+                SUPERVISOR_HOLDER_REPAIR_REQUIRED,
+                "this machine's pairing with the supervisor holder has no end-to-end key; pair it again",
+            );
+            failure.status = 409;
+            failure.holder = Some((holder.machine_id.clone(), holder.label.clone()));
+            return failure;
+        }
         return RequestFailure::new(
             "SUPERVISOR_UNAVAILABLE",
             format!("the supervisor holder could not be reached: {}", error.code),
@@ -861,6 +874,17 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(hosts.sent.lock().len(), 1, "the next request goes out on the same grant");
+    }
+
+    /// Without the holder's end-to-end attach key a peer route is refused locally; the standby
+    /// reports a re-pair naming the holder, not an unreachable supervisor.
+    #[test]
+    fn a_local_repair_refusal_is_reported_as_holder_repair_required() {
+        let failure = failure_of(ClientError::local("REPAIR_REQUIRED"), &holder());
+        assert_eq!(failure.code, SUPERVISOR_HOLDER_REPAIR_REQUIRED);
+        assert_eq!(failure.holder, Some((Some("mach-b".into()), Some("Laptop B".into()))));
+        assert_eq!(failure.to_json()["holderLabel"], "Laptop B");
+        assert_eq!(failure_of(ClientError::local("TIMEOUT"), &holder()).code, "SUPERVISOR_UNAVAILABLE");
     }
 
     /// Without an account session the not-paired state carries the fix: `ferryx account login`.
