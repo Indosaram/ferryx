@@ -8,7 +8,8 @@ import type { PanelEvent, PanelSnapshot, WorkItem } from "../../lib/supervisorPa
 import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
 import { holderFailureText } from "./HolderBanner";
 import { localTimeLabel } from "./PanelSurface";
-import { SupervisorPanelHost, type SupervisorPanelHostProps } from "./SupervisorPanelHost";
+import { SupervisorPanelHost, watchClientHolderFailures, type SupervisorPanelHostProps } from "./SupervisorPanelHost";
+import type { SupervisorCallResult, UnifiedSupervisorClient } from "../../lib/unifiedSupervisor";
 
 afterEach(() => {
   cleanup();
@@ -305,5 +306,33 @@ describe("normalizeSnapshot holder fields", () => {
 
   it("leaves the holder view out for a daemon that does not send it", () => {
     expect(normalizeSnapshot({ hub: { role: "standby" } }).hub.holderView).toBeUndefined();
+  });
+});
+
+describe("watchClientHolderFailures", () => {
+  const refused: SupervisorCallResult = { kind: "error", code: "SUPERVISOR_UNAVAILABLE", message: "the holder did not answer", status: null };
+  const conflict: SupervisorCallResult = { kind: "error", code: "REVISION_CONFLICT", message: "moved", status: 409 };
+  const client = (result: SupervisorCallResult): UnifiedSupervisorClient => ({
+    request: vi.fn(async () => result),
+    remember: vi.fn(async () => result),
+    conversation: vi.fn(async () => result),
+    memory: vi.fn(async () => result),
+    refresh: vi.fn(),
+  });
+
+  it("reports a goal, hand-over or lane request the holder could not be reached for, and passes the result on", async () => {
+    const onFailure = vi.fn();
+    const watched = watchClientHolderFailures(client(refused), onFailure);
+    await expect(watched.request({ type: "goal" } as never)).resolves.toBe(refused);
+    await expect(watched.remember({ type: "teach" } as never)).resolves.toBe(refused);
+    expect(onFailure).toHaveBeenCalledTimes(2);
+    expect(onFailure).toHaveBeenCalledWith({ code: "SUPERVISOR_UNAVAILABLE", message: "the holder did not answer" });
+  });
+
+  it("reports nothing for a success or a refusal that is not about reaching the holder", async () => {
+    const onFailure = vi.fn();
+    await watchClientHolderFailures(client(conflict), onFailure).request({ type: "goal" } as never);
+    await watchClientHolderFailures(client({ kind: "ok", value: {} }), onFailure).request({ type: "goal" } as never);
+    expect(onFailure).not.toHaveBeenCalled();
   });
 });

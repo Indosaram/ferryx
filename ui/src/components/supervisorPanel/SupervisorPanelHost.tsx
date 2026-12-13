@@ -12,7 +12,7 @@ import { useTranscript } from '../../lib/supervisorPanel/useTranscript';
 import { adoptArchivedGoals, desktopUnifiedClient, getLastPanelSnapshot, getLastUnifiedSupervisor, moveSupervisorHere, refreshSupervisor, rememberPanelSnapshot, useSupervisor } from '../../lib/supervisor';
 import { SupervisorCallButton } from '../supervisor/SupervisorCallButton';
 import { isStandbyRole } from '../../lib/supervisorModel';
-import type { SupervisorCallResult, SupervisorMoveResult } from '../../lib/unifiedSupervisor';
+import type { SupervisorCallResult, SupervisorMoveResult, UnifiedSupervisorClient } from '../../lib/unifiedSupervisor';
 import { getSupervisorPanel, getSupervisorPrs, listWorktrees, onSupervisorPanelEvent } from '../../lib/tauri';
 import type { PrLane } from '../../lib/supervisorPanel/contract';
 import type { WorktreeOnBranch } from '../../lib/supervisorPanel/prLane';
@@ -40,6 +40,8 @@ export type SupervisorPanelHostProps = {
   adoptArchived?: (goalIds: readonly string[]) => Promise<SupervisorCallResult>;
   /** Reads the hub snapshot again (a standby's holder view with it); the default is the daemon's. */
   refreshHub?: () => Promise<void>;
+  /** The supervisor client the call button drives (goals, hand-overs, lane lifecycle). */
+  unifiedClient?: UnifiedSupervisorClient;
   /** The per-project "give my project decisions to agents" switches (setup surface). */
   projectMemory?: ProjectMemoryActions;
   /** The hub's PR lane; the default reads it from this daemon. */
@@ -86,6 +88,28 @@ function watchHolderFailures(actions: PanelActions, onFailure: (failure: HolderF
   };
 }
 
+/**
+ * The same for the supervisor client the call button drives: its goal, hand-over and lane
+ * lifecycle requests (and memory writes) go to the holder too, and a refusal for being out of
+ * reach turns the view read-only like any other write.
+ */
+export function watchClientHolderFailures(
+  client: UnifiedSupervisorClient,
+  onFailure: (failure: HolderFailure) => void,
+): UnifiedSupervisorClient {
+  const watch = async (call: Promise<SupervisorCallResult>): Promise<SupervisorCallResult> => {
+    const result = await call;
+    const failure = result.kind === 'error' ? holderFailureOf(result) : null;
+    if (failure) onFailure(failure);
+    return result;
+  };
+  return {
+    ...client,
+    request: (envelope) => watch(client.request(envelope)),
+    remember: (envelope) => watch(client.remember(envelope)),
+  };
+}
+
 async function adoptResult(call: Promise<SupervisorCallResult>): Promise<LeaseAdoptResult> {
   const result = await call;
   return result.kind === 'ok' ? { kind: 'ok' } : { kind: 'error', message: result.message };
@@ -106,6 +130,7 @@ export function SupervisorPanelHost({
   moveHere = moveSupervisorHere,
   adoptArchived = adoptArchivedGoals,
   refreshHub = refreshSupervisor,
+  unifiedClient: unifiedClientProp = desktopUnifiedClient,
   projectMemory = desktopProjectMemoryActions,
   loadPrs = getSupervisorPrs,
   loadWorktrees,
@@ -307,12 +332,17 @@ export function SupervisorPanelHost({
     void refreshHubRef.current();
     reload();
   };
+  const onHolderFailure = useCallback((failure: HolderFailure) => {
+    setReadFailure(failure);
+    void refreshHubRef.current();
+  }, []);
   const actions = useMemo(
-    () => watchHolderFailures(actionsFor({ openSession: onFocusSession, onChanged: reload }), (failure) => {
-      setReadFailure(failure);
-      void refreshHubRef.current();
-    }),
-    [actionsFor, onFocusSession, reload],
+    () => watchHolderFailures(actionsFor({ openSession: onFocusSession, onChanged: reload }), onHolderFailure),
+    [actionsFor, onFocusSession, reload, onHolderFailure],
+  );
+  const unifiedClient = useMemo(
+    () => watchClientHolderFailures(unifiedClientProp, onHolderFailure),
+    [unifiedClientProp, onHolderFailure],
   );
   const [voicePort] = useState(() => desktopVoicePort());
   const voiceConversation = useVoiceConversation({
@@ -406,7 +436,7 @@ export function SupervisorPanelHost({
     ) : null;
   const call =
     lastUnified && !holderFailure
-      ? { view: lastUnified, client: desktopUnifiedClient, projectId: lastUnified.projects[0]?.projectId ?? null }
+      ? { view: lastUnified, client: unifiedClient, projectId: lastUnified.projects[0]?.projectId ?? null }
       : undefined;
 
   if (layout === 'workspace') {
