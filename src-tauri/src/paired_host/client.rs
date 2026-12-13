@@ -1461,6 +1461,19 @@ pub struct PairedDagStream {
     pub lease: CredentialLease,
 }
 
+/// A live holder events socket for a standby's supervisor relay
+/// ([`MachineClient::open_supervisor_events`]). Holding the lease keeps it bound to the
+/// generation that authorized it.
+pub struct PairedEventsStream {
+    pub socket: super::secure_http::PairedSocket,
+    pub lease: CredentialLease,
+}
+
+/// Gateway socket target of the machine events stream.
+const SUPERVISOR_EVENTS_TARGET: &str = "/api/v1/events";
+/// Largest events frame a standby accepts: an owner `panel.*` frame carries a fleet session.
+const SUPERVISOR_EVENTS_MAX_FRAME_BYTES: usize = 1024 * 1024;
+
 /// Transport route taken by a remote desktop socket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoteDesktopRoute {
@@ -2076,6 +2089,38 @@ impl MachineClient {
             .current_generation(host.host_id.clone(), generation)
             .await?;
         Ok(PairedDagStream { socket, lease })
+    }
+
+    /// The paired host's `/api/v1/events` machine socket for a standby desktop's supervisor
+    /// relay, over end-to-end transport only: a generation paired without the machine attach
+    /// key is refused (`REPAIR_REQUIRED`) before anything is opened, never downgraded to the
+    /// plaintext relay socket [`Self::open_relay_socket`] falls back to.
+    pub async fn open_supervisor_events(
+        &self,
+        service: &PairedHostService,
+        host_id: String,
+        generation: Epoch,
+    ) -> Result<PairedEventsStream> {
+        let (host, lease) = service.capture_operation(host_id, generation).await?;
+        if lease.attach().is_none() {
+            return Err(ClientError::local("REPAIR_REQUIRED"));
+        }
+        let (socket, _) = self
+            .open_socket(
+                &host,
+                &lease,
+                &["api", "v1", "events"].map(str::to_owned),
+                &[],
+                SUPERVISOR_EVENTS_TARGET,
+                SUPERVISOR_EVENTS_MAX_FRAME_BYTES,
+            )
+            .await?;
+        // A forget or re-pair during the upgrade must not leave a live stream authorized by a
+        // retired credential.
+        service
+            .current_generation(host.host_id.clone(), generation)
+            .await?;
+        Ok(PairedEventsStream { socket, lease })
     }
 
     /// Opens a ticketed WebSocket on the paired host. The ticket and the socket

@@ -8,6 +8,9 @@ use std::sync::Arc;
 pub(crate) mod holder_link;
 mod holder_forward;
 pub(crate) mod holder_refs;
+mod holder_events;
+
+pub(crate) use holder_events::relay_holder_events;
 
 pub(crate) use holder_forward::holder_response;
 

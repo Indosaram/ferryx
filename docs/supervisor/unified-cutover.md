@@ -490,6 +490,13 @@ The holder serves three routes to a standby desktop of the same account:
   sends into the holder's. A pane host the holder has no name for is refused before anything is
   sent: `REMOTE_HOST_UNMAPPED` (on the holder: 409 with `details.hostId`), or
   `INVENTORY_INCOMPLETE` when the holder could not read its paired-host inventory.
+- **Live updates.** The standby daemon keeps the holder's `/api/v1/events` socket open over the
+  end-to-end paired channel only (no attach key: no socket, `SUPERVISOR_HOLDER_REPAIR_REQUIRED`)
+  and relays its `panel.*` frames as `supervisor_panel_event` and `supervisorChanged` as
+  `supervisor_changed`, in its own session refs; frames about its own panes come from its local
+  panel relay only. Every connect emits `panel.resync`; it reconnects at once on a new holder,
+  after 1 s doubling to 30 s on failure or close (the relay ends the socket hourly), and stops
+  when this machine holds the lease.
 - **Offline and outdated holder.** The snapshot on a standby keeps this machine's lease fields
   in `hub` and takes `lanes`, `watched`, `actions` and `supervisor` from the holder. When the
   holder cannot be read, the last holder view read stays in place and `hub.holderView` says

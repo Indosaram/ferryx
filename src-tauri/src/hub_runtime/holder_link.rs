@@ -341,7 +341,7 @@ fn is_outdated_holder(error: &ClientError) -> bool {
 
 /// The holder's refusal as this machine reports it; a transport failure is unavailable. A
 /// holder that cannot serve a peer operation (`peer`) is reported outdated, naming it.
-fn failure_of(error: ClientError, holder: &Holder, peer: bool) -> RequestFailure {
+pub(super) fn failure_of(error: ClientError, holder: &Holder, peer: bool) -> RequestFailure {
     let named = |code: &str, message: &str| {
         let mut failure = RequestFailure::new(code, message);
         failure.holder = Some((holder.machine_id.clone(), holder.label.clone()));

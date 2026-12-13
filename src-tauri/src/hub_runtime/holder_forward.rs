@@ -180,7 +180,7 @@ pub(crate) async fn forward(route: &HolderRoute<'_>, call: HolderCall) -> Result
 }
 
 /// The holder's snapshot read, localized and kept as the names for the calls after it.
-async fn read_holder_snapshot(route: &HolderRoute<'_>) -> Result<HolderSeen, RequestFailure> {
+pub(super) async fn read_holder_snapshot(route: &HolderRoute<'_>) -> Result<HolderSeen, RequestFailure> {
     let read = Operation::SupervisorRead { request: SupervisorReadAction::Snapshot };
     let mut snapshot = route.link.forward(route.holder, route.hosts, route.account, read).await?;
     let own = route.hosts.list().await.unwrap_or_default();

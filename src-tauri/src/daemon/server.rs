@@ -5079,6 +5079,14 @@ impl DaemonServer {
                     }
                 }
             });
+            // On a standby, the lease holder's panel frames reach the desktop the same way.
+            let holder_tx = remote_event_tx.clone();
+            runtime.spawn(crate::hub_runtime::relay_holder_events(
+                paired_hosts.clone(),
+                Arc::new(move |event: &'static str, payload: serde_json::Value| {
+                    let _ = holder_tx.send(DaemonRemoteEvent { event: event.to_owned(), payload });
+                }),
+            ));
             // A session's state transition (a new session included) reaches the desktop panel as
             // `panel.session` with its fresh fleet entry, as owner machine sockets get it. It goes
             // straight to the desktop, not the owner channel, which machine sockets also forward.

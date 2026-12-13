@@ -2631,3 +2631,28 @@ async fn a_peer_operation_without_an_attach_key_is_refused_before_anything_is_se
     assert_eq!(error.code, "REPAIR_REQUIRED");
     assert_eq!(hits.load(Ordering::SeqCst), 0, "a peer read must not reach the plaintext relay");
 }
+
+/// A holder events socket for the standby supervisor relay is refused with `REPAIR_REQUIRED`
+/// when the pairing has no end-to-end attach key: no ticket is minted and no socket opened, so
+/// the panel frames never ride the plaintext relay.
+#[tokio::test]
+async fn supervisor_events_without_an_attach_key_open_no_socket() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let hits = std::sync::Arc::new(AtomicUsize::new(0));
+    let counted = hits.clone();
+    let any_route = Router::new().fallback(move || {
+        let counted = counted.clone();
+        async move {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Json(json!({"ticket": "t"}))
+        }
+    });
+    let (root, service, host, task) =
+        fixture_identity_capabilities(any_route, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), vec![])
+            .await;
+    hits.store(0, Ordering::SeqCst);
+    let opened = MachineClient::new().open_supervisor_events(&service, host.host_id.clone(), host.generation).await;
+    cleanup(root, task).await;
+    assert_eq!(opened.err().map(|error| error.code), Some("REPAIR_REQUIRED".to_owned()));
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "the events socket must not reach the plaintext relay");
+}
