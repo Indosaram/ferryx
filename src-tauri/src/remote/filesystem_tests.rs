@@ -2,6 +2,23 @@ use super::*;
 use futures_util::FutureExt;
 use std::{sync::Arc, time::Duration};
 
+/// Whether a gateway whose serve task has returned still answers HTTP at `addr`. A bare
+/// `connect` is no proof: macOS has no atomic close-on-exec for sockets, so a child another
+/// test spawns between `socket()` and `FD_CLOEXEC` can inherit the listener and keep the port
+/// accepting after the server dropped its copy. Nothing serves through that copy, so a request
+/// errors (refused, or no answer within the bound) unless this gateway is still running.
+async fn stopped_gateway_answers(addr: std::net::SocketAddr) -> bool {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap()
+        .get(format!("http://{addr}/api/v1/health"))
+        .send()
+        .await
+        .is_ok()
+}
+
 #[test]
 fn a06_budget_inspected_children_exact_cutoff() {
     use std::sync::atomic::AtomicBool;
@@ -333,7 +350,7 @@ async fn auth_boundary_fixture(revoke: bool, inject: bool) {
         .await
         .unwrap()
         .unwrap();
-    assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+    assert!(!stopped_gateway_answers(addr).await, "the stopped gateway still serves");
     limits.4.lock().take();
     tokio::time::timeout(Duration::from_secs(5), async {
         while done_rx.recv().await.is_some() {
@@ -923,7 +940,7 @@ async fn r6_http_disconnect_retains_worker_slot() {
         .await
         .unwrap()
         .unwrap();
-    assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+    assert!(!stopped_gateway_answers(addr).await, "the stopped gateway still serves");
     drop(state);
     drop(daemon);
     fixture.close().unwrap();
@@ -1033,7 +1050,7 @@ async fn service_less_fixture(inject_failure: bool) {
         .await
         .unwrap()
         .unwrap();
-    assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+    assert!(!stopped_gateway_answers(addr).await, "the stopped gateway still serves");
     println!(
         "R6 service-less cleanup: listener joined, connection refused, injected={inject_failure}"
     );
