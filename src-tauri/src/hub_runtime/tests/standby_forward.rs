@@ -368,7 +368,7 @@ async fn a_holder_change_mid_flight_applies_nothing_twice() {
         reqwest::StatusCode::CONFLICT,
         Some(&reqwest::header::HeaderValue::from_static("application/json")),
         None,
-        br#"{"error":{"code":"SUPERVISOR_STANDBY","message":"standby","retryable":false,"requestId":"r","details":{"holderMachineId":"mach-c","holderLabel":"Laptop C"}}}"#,
+        br#"{"error":{"code":"SUPERVISOR_STANDBY","message":"standby","retryable":false,"requestId":"3941b9de-b16d-4d9a-ae0a-118f90fd91f4","details":{"holderMachineId":"mach-c","holderLabel":"Laptop C"}}}"#,
     );
     standby.hosts.replies.lock().push_back(Err(moved));
     let answer = standby.respond(&DaemonRequest::SupervisorGlobalPause { paused: true }).await;

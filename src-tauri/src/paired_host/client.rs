@@ -448,9 +448,20 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
         | "HANDOVER_BUSY"
         | "SPAWN_FAILED"
         | "STALE_SUPERVISOR_FENCE" => error.code.as_str(),
+        // A supervisor wire code (the hub contract maps it to a status other than 500): a
+        // standby's forwarded call reports the holder's typed refusal, not a generic one.
+        code if ferryx_hub::supervisor::request::status_for_code(code) != 500 => code,
         _ => "PAIRED_HOST_REMOTE_ERROR",
     };
     let mut details = serde_json::Map::new();
+    // A standby refusal names the holder to switch to (machine id and label only).
+    if code == ferryx_hub::holder::SUPERVISOR_STANDBY {
+        for key in ["holderMachineId", "holderLabel"] {
+            if let Some(value) = error.details.get(key).and_then(serde_json::Value::as_str) {
+                details.insert(key.into(), value.into());
+            }
+        }
+    }
     // The agent-control access refusal's fixed marker (no remote prose): a standby keys its
     // grant repair on it.
     if code == "FORBIDDEN" && crate::agent_control::policy::is_agent_control_refusal(&error.details)

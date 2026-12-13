@@ -768,6 +768,34 @@ fn the_agent_control_refusal_marker_survives_the_projection() {
     assert!(not_forbidden.details.is_empty());
 }
 
+/// A holder's typed supervisor refusal reaches the standby as its code; a standby refusal keeps
+/// only the holder it names. A code outside the supervisor contract stays generic.
+#[test]
+fn supervisor_refusal_codes_survive_the_projection() {
+    let error = |code: &str, details: serde_json::Value| m::MachineError {
+        code: code.into(),
+        message: "Bearer fixture-secret".into(),
+        retryable: false,
+        request_id: "3941b9de-b16d-4d9a-ae0a-118f90fd91f4".into(),
+        details: details.as_object().cloned().unwrap_or_default(),
+    };
+    let standby = project_remote_error(error(
+        "SUPERVISOR_STANDBY",
+        json!({"holderMachineId": "mach-c", "holderLabel": "Laptop C", "secret": "fixture-secret"}),
+    ));
+    assert_eq!(standby.code, "SUPERVISOR_STANDBY");
+    assert_eq!(
+        serde_json::to_value(&standby.details).unwrap(),
+        json!({"holderMachineId": "mach-c", "holderLabel": "Laptop C"})
+    );
+    for code in ["REMOTE_HOST_UNMAPPED", "REVISION_CONFLICT", "SUPERVISOR_OWNED", "INVENTORY_INCOMPLETE"] {
+        let projected = project_remote_error(error(code, json!({"secret": "fixture-secret"})));
+        assert_eq!(projected.code, code);
+        assert!(projected.details.is_empty(), "{code}");
+    }
+    assert_eq!(project_remote_error(error("STORAGE", json!({}))).code, "PAIRED_HOST_REMOTE_ERROR");
+}
+
 #[tokio::test]
 async fn gatefix_journal_error_uses_the_same_safe_projection() {
     let id = "3941b9de-b16d-4d9a-ae0a-118f90fd91f4";

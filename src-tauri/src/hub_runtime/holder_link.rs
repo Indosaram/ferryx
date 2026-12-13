@@ -979,7 +979,7 @@ pub(crate) mod tests {
             reqwest::StatusCode::NOT_FOUND,
             Some(&reqwest::header::HeaderValue::from_static("application/json")),
             None,
-            br#"{"error":{"code":"NOT_FOUND","message":"no such goal","retryable":false,"requestId":"r","details":{}}}"#,
+            br#"{"error":{"code":"NOT_FOUND","message":"no such goal","retryable":false,"requestId":"3941b9de-b16d-4d9a-ae0a-118f90fd91f4","details":{}}}"#,
         );
         assert_eq!(failure_of(typed, &holder(), true).code, "NOT_FOUND");
         assert_eq!(
