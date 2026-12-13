@@ -75,7 +75,7 @@ async fn a_retried_answer_after_a_restart_replays_under_a_new_runtime_and_a_revo
     .expect("the restarted pane is readable");
     assert!(moved["session"]["pending"].is_null(), "the screen moved past the card: {moved}");
 
-    let revoked: Arc<dyn Fn() -> Result<(), ScopeError> + Send + Sync> = Arc::new(|| {
+    let revoked: AsyncAuthorizer = Arc::new(|| {
         Err(reference_chat_scope(
             ScopeErrorCode::Unauthorized,
             "the caller's device is no longer authorized",
