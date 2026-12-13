@@ -75,24 +75,10 @@ fn mail_error_without_code(
     error
 }
 
-/// The folder the mail backend writes fetched attachments to (`<data>/mail/AttachmentCache`).
-fn attachment_cache() -> Result<std::path::PathBuf, IpcError> {
-    crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key))
-        .map(|dir| ferryx_mail::host::attachment_cache_dir(&dir))
-        .ok_or_else(|| IpcError::new(IpcErrorCode::IoError, "no Ferryx data directory"))
-}
-
 /// `path` (an answer of the backend's `DownloadAttachment`) if it is a file inside the
 /// attachment cache; the webview never hands an arbitrary path to the system opener.
 fn cached_attachment(path: &str) -> Result<std::path::PathBuf, IpcError> {
-    let invalid = || IpcError::new(IpcErrorCode::InvalidArgument, "not a fetched mail attachment");
-    let cache = attachment_cache()?.canonicalize().map_err(|_| invalid())?;
-    let file = std::path::Path::new(path).canonicalize().map_err(|_| invalid())?;
-    if file.starts_with(&cache) && file.is_file() {
-        Ok(file)
-    } else {
-        Err(invalid())
-    }
+    crate::daemon::mail_service::cached_attachment(path)
 }
 
 /// Extensions whose default handler runs code, installs something, or opens a page that can
