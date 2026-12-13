@@ -1,7 +1,8 @@
 // allow: SIZE_OK — Daemon client UDS connection management, retries, and streaming channels
 use crate::daemon::protocol::{
     DaemonRemoteEvent, DaemonRemoteStatus, DaemonRequest, DaemonResponse, DaemonSessionDetails,
-    DaemonStreamMessage, TerminalStartup, DAEMON_PROTOCOL_VERSION,
+    DaemonStreamMessage, SessionSummaryEntry, TerminalStartup, DAEMON_PROTOCOL_VERSION,
+    LIST_SESSION_SUMMARIES_CAPABILITY,
 };
 use crate::daemon::protocol::{
     LocalSplitEnvelope, PreparedLocalSplit, SplitDelivery, SplitIdentity, SplitOperationResult,
@@ -48,9 +49,134 @@ const DAEMON_READY_TOKEN: &str = "FERRYX_DAEMON_READY";
 #[cfg(all(test, unix))]
 mod paired_host_compatibility_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn session_summaries_use_one_request_and_follow_connection_capabilities() {
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("summaries.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let client = DaemonClient::new_with_socket(socket);
+        let expected = vec![
+            SessionSummaryEntry {
+                session_id: "owned".into(), cwd: Some("/workspace".into()), running: true,
+                daemon_epoch: Some("9007199254740993".into()), incarnation: Some("inc-1".into()),
+            },
+            SessionSummaryEntry {
+                session_id: "legacy".into(), cwd: None, running: false,
+                daemon_epoch: None, incarnation: None,
+            },
+        ];
+        for capable in [true, false, true] {
+            let peer = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (reader, mut writer) = stream.into_split();
+                let mut lines = BufReader::new(reader).lines();
+                let request: DaemonRequest = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert!(matches!(request, DaemonRequest::Handshake { .. }));
+                let capabilities = if capable { vec![LIST_SESSION_SUMMARIES_CAPABILITY] } else { vec!["oldCapability"] };
+                let handshake = json!({
+                    "type": "handshakeOk", "version": DAEMON_PROTOCOL_VERSION,
+                    "pid": std::process::id(), "epoch": 1, "capabilities": capabilities,
+                });
+                writer.write_all(format!("{handshake}\n").as_bytes()).await.unwrap();
+                let request: DaemonRequest = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                let response = if capable {
+                    assert!(matches!(request, DaemonRequest::ListSessionSummaries));
+                    DaemonResponse::ListSessionSummariesOk { epoch: 41, sessions: expected.clone() }
+                } else {
+                    assert!(matches!(request, DaemonRequest::Ping), "legacy peer received an unknown request");
+                    DaemonResponse::Pong
+                };
+                writer.write_all(format!("{}\n", serde_json::to_string(&response).unwrap()).as_bytes()).await.unwrap();
+                assert!(lines.next_line().await.unwrap().is_none(), "only one request after handshake");
+            };
+            let action = async {
+                let summaries = client.list_session_summaries().await.unwrap();
+                if capable {
+                    assert_eq!(summaries.as_ref(), Some(&expected));
+                    assert_eq!(*client.epoch.read(), Some(41));
+                } else {
+                    assert_eq!(summaries, None);
+                    assert!(matches!(client.send_request(DaemonRequest::Ping).await.unwrap(), DaemonResponse::Pong));
+                }
+                drop(client.connection.lock().await.take());
+            };
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(peer, action) }).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn paired_host_lists_negotiate_once_on_the_request_connection() {
+        use futures_util::FutureExt;
+        for fallback in [false, true] {
+            for supported in [false, true] {
+                for kind in 0..4 {
+                    let root = tempfile::tempdir().unwrap();
+                    let socket = root.path().join("paired-lists.sock");
+                    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+                    let required = match kind {
+                        0 => crate::paired_host::reachability::PAIRED_HOST_REACHABILITY_CAPABILITY,
+                        1 => crate::paired_host::platform_view::PAIRED_HOST_PLATFORM_CAPABILITY,
+                        2 => crate::paired_host::route_view::PAIRED_HOST_ROUTE_CAPABILITY,
+                        _ => "pairedHostInventoryV1",
+                    };
+                    let mut capabilities = vec!["pairedHostInventoryV1".to_string()];
+                    if supported { capabilities.push(required.into()); }
+                    let peer = async {
+                        let (stream, _) = listener.accept().await.unwrap();
+                        let (reader, mut writer) = stream.into_split();
+                        let mut lines = BufReader::new(reader).lines();
+                        let handshake: DaemonRequest = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                        assert!(matches!(handshake, DaemonRequest::Handshake { .. }));
+                        let response = json!({
+                            "type": "handshakeOk", "version": DAEMON_PROTOCOL_VERSION,
+                            "pid": 1, "epoch": 1,
+                            "capabilities": if fallback { Vec::<String>::new() } else { capabilities.clone() },
+                        });
+                        writer.write_all(format!("{response}\n").as_bytes()).await.unwrap();
+                        if fallback {
+                            let request: DaemonRequest = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                            assert!(matches!(request, DaemonRequest::GetCapabilities));
+                            let response = DaemonResponse::CapabilitiesOk { capabilities: capabilities.clone() };
+                            writer.write_all(format!("{}\n", serde_json::to_string(&response).unwrap()).as_bytes()).await.unwrap();
+                        }
+                        if supported || kind == 3 {
+                            let request: DaemonRequest = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                            let response = match (kind, request) {
+                                (0, DaemonRequest::PairedHostReachabilityList) => DaemonResponse::PairedHostReachabilityListOk { entries: Vec::new() },
+                                (1, DaemonRequest::PairedHostPlatformList) => DaemonResponse::PairedHostPlatformListOk { entries: Vec::new() },
+                                (2, DaemonRequest::PairedHostRouteList) => DaemonResponse::PairedHostRouteListOk { entries: Vec::new() },
+                                (3, DaemonRequest::PairedHostList) => DaemonResponse::PairedHostListOk { hosts: Vec::new() },
+                                other => panic!("unexpected exchange: {other:?}"),
+                            };
+                            writer.write_all(format!("{}\n", serde_json::to_string(&response).unwrap()).as_bytes()).await.unwrap();
+                        }
+                        assert!(lines.next_line().await.unwrap().is_none(), "unsupported request must never be sent");
+                        assert!(listener.accept().now_or_never().is_none(), "only one connection per list");
+                    };
+                    let client = DaemonClient::new_with_socket(socket);
+                    let action = async {
+                        let present = match kind {
+                            0 => client.paired_host_reachability_list().await.unwrap().map(|entries| { assert!(entries.is_empty()); }),
+                            1 => client.paired_host_platform_list().await.unwrap().map(|entries| { assert!(entries.is_empty()); }),
+                            2 => client.paired_host_route_list().await.unwrap().map(|entries| { assert!(entries.is_empty()); }),
+                            _ => { assert!(client.paired_host_list().await.unwrap().is_empty()); Some(()) },
+                        };
+                        assert_eq!(present.is_some(), supported || kind == 3);
+                    };
+                    tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(peer, action) }).await.unwrap();
+                    assert!(!client.upgrade_requested.load(Ordering::SeqCst));
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn lifecycle_negotiates_before_sending_on_the_same_connection() {
-        for advertised in [None, Some(false), Some(true)] {
+        for (advertised, handshake_capabilities) in [
+            (None, false), (Some(false), false), (Some(true), false),
+            (Some(false), true), (Some(true), true),
+        ] {
             let root = tempfile::tempdir().expect("socket directory");
             let socket = root.path().join("lifecycle.sock");
             let listener = tokio::net::UnixListener::bind(&socket).expect("bind peer");
@@ -61,19 +187,27 @@ mod paired_host_compatibility_tests {
                 let mut line = String::new();
                 reader.read_line(&mut line).await.expect("handshake");
                 assert!(matches!(serde_json::from_str::<DaemonRequest>(&line).expect("handshake request"), DaemonRequest::Handshake { .. }));
-                writer.write_all(format!("{{\"type\":\"handshakeOk\",\"version\":{DAEMON_PROTOCOL_VERSION},\"pid\":1,\"epoch\":1}}\n").as_bytes()).await.expect("handshake reply");
-                line.clear();
-                reader.read_line(&mut line).await.expect("capability query");
-                assert!(matches!(serde_json::from_str::<DaemonRequest>(&line).expect("query"), DaemonRequest::GetCapabilities));
-                let response = match advertised {
-                    None => DaemonResponse::Error { message: "unknown request".into(), code: None, details: None },
-                    Some(supports) => DaemonResponse::CapabilitiesOk {
-                        capabilities: if supports { vec![crate::daemon::protocol::LANE_LIFECYCLE_CAPABILITY.into()] } else { Vec::new() },
-                    },
-                };
-                let mut bytes = serde_json::to_vec(&response).expect("serialize capabilities");
-                bytes.push(b'\n');
-                writer.write_all(&bytes).await.expect("capability reply");
+                let capabilities = if handshake_capabilities {
+                    if advertised == Some(true) { vec![crate::daemon::protocol::LANE_LIFECYCLE_CAPABILITY] }
+                    else { vec!["oldCapability"] }
+                } else { Vec::new() };
+                let handshake = json!({"type": "handshakeOk", "version": DAEMON_PROTOCOL_VERSION,
+                    "pid": 1, "epoch": 1, "capabilities": capabilities});
+                writer.write_all(format!("{handshake}\n").as_bytes()).await.expect("handshake reply");
+                if !handshake_capabilities {
+                    line.clear();
+                    reader.read_line(&mut line).await.expect("capability query");
+                    assert!(matches!(serde_json::from_str::<DaemonRequest>(&line).expect("query"), DaemonRequest::GetCapabilities));
+                    let response = match advertised {
+                        None => DaemonResponse::Error { message: "unknown request".into(), code: None, details: None },
+                        Some(supports) => DaemonResponse::CapabilitiesOk {
+                            capabilities: if supports { vec![crate::daemon::protocol::LANE_LIFECYCLE_CAPABILITY.into()] } else { Vec::new() },
+                        },
+                    };
+                    let mut bytes = serde_json::to_vec(&response).expect("serialize capabilities");
+                    bytes.push(b'\n');
+                    writer.write_all(&bytes).await.expect("capability reply");
+                }
                 line.clear();
                 let count = reader.read_line(&mut line).await.expect("next request or EOF");
                 if advertised == Some(true) {
@@ -783,6 +917,7 @@ fn request_is_retry_safe(req: &DaemonRequest) -> bool {
             | DaemonRequest::Suspend { .. }
             | DaemonRequest::Resume { .. }
             | DaemonRequest::ListSessions
+            | DaemonRequest::ListSessionSummaries
             | DaemonRequest::DescribeLiveSessions
             | DaemonRequest::SpawnOperationStatus { .. }
             | DaemonRequest::ResourceUsage
@@ -862,6 +997,7 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::Suspend { .. } => "suspend",
         DaemonRequest::Resume { .. } => "resume",
         DaemonRequest::ListSessions => "listSessions",
+        DaemonRequest::ListSessionSummaries => "listSessionSummaries",
         DaemonRequest::DescribeLiveSessions => "describeLiveSessions",
         DaemonRequest::DescribeSession { .. } => "describeSession",
         DaemonRequest::DiscoverAgentSession { .. } => "discoverAgentSession",
@@ -1184,6 +1320,7 @@ where
 struct ActiveConnection {
     reader: BufReader<OwnedReadHalf>,
     writer: OwnedWriteHalf,
+    capabilities: Vec<String>,
 }
 
 /// Default budget for one daemon request/response exchange.
@@ -1958,6 +2095,7 @@ impl DaemonClient {
         .await?;
         let (reader, writer) = stream.into_split();
         let mut connection = ActiveConnection {
+            capabilities: Vec::new(),
             reader: BufReader::new(reader),
             writer,
         };
@@ -1997,6 +2135,7 @@ impl DaemonClient {
                         SplitDelivery::NotSent,
                     ));
                 }
+                connection.capabilities = capabilities;
                 Ok((connection, epoch, admission_time_unix_ms))
             }
             DaemonResponse::HandshakeOk { version, .. } => Err(split_transport_error(
@@ -2572,21 +2711,61 @@ impl DaemonClient {
     ) -> crate::paired_host::service::Result<DaemonResponse> {
         use crate::paired_host::service::ServiceError;
         tokio::time::timeout(timeout, async {
-            let socket_path = self.socket_path.clone();
-            crate::ipc::run_blocking(move || Self::validate_existing_socket_path(&socket_path)).await.map_err(|_| ServiceError::unavailable())?;
-            // The credential is read before the port is, the order the daemon publishes them in:
-            // the token presented can then never be newer than the port it is presented to.
-            let credential = read_transport_token_for(&self.socket_path);
-            let stream = Self::connect_socket(&self.socket_path).await.map_err(|_| ServiceError::unavailable())?;
-            let (reader, writer) = stream.into_split();
-            let mut connection = ActiveConnection { reader: BufReader::new(reader), writer };
-            let handshake = Self::paired_host_exchange(&mut connection, &DaemonRequest::Handshake { version: DAEMON_PROTOCOL_VERSION, token: credential }).await?;
-            if !matches!(handshake, DaemonResponse::HandshakeOk { version: DAEMON_PROTOCOL_VERSION, .. }) { return Err(ServiceError::unavailable()); }
-            let capabilities = Self::paired_host_exchange(&mut connection, &DaemonRequest::GetCapabilities).await?;
-            if !matches!(capabilities, DaemonResponse::CapabilitiesOk { ref capabilities } if capabilities.iter().any(|c| c == "pairedHostInventoryV1")) { return Err(ServiceError::unavailable()); }
+            let mut connection = self.paired_host_connection().await?;
             match Self::paired_host_exchange(&mut connection, &request).await? {
                 DaemonResponse::PairedHostError { error } => Err(error),
                 response => Ok(response),
+            }
+        }).await.map_err(|_| ServiceError::new("TIMEOUT", "operation timed out"))?
+    }
+
+    async fn paired_host_connection(&self) -> crate::paired_host::service::Result<ActiveConnection> {
+        use crate::paired_host::service::ServiceError;
+        let socket_path = self.socket_path.clone();
+        crate::ipc::run_blocking(move || Self::validate_existing_socket_path(&socket_path))
+            .await.map_err(|_| ServiceError::unavailable())?;
+        let credential = read_transport_token_for(&self.socket_path);
+        let stream = Self::connect_socket(&self.socket_path).await
+            .map_err(|_| ServiceError::unavailable())?;
+        let (reader, writer) = stream.into_split();
+        let mut connection = ActiveConnection {
+            reader: BufReader::new(reader), writer, capabilities: Vec::new(),
+        };
+        connection.capabilities = match Self::paired_host_exchange(
+            &mut connection,
+            &DaemonRequest::Handshake { version: DAEMON_PROTOCOL_VERSION, token: credential },
+        ).await? {
+            DaemonResponse::HandshakeOk { version: DAEMON_PROTOCOL_VERSION, capabilities, .. } => capabilities,
+            _ => return Err(ServiceError::unavailable()),
+        };
+        if connection.capabilities.is_empty() {
+            connection.capabilities = match Self::paired_host_exchange(
+                &mut connection, &DaemonRequest::GetCapabilities,
+            ).await? {
+                DaemonResponse::CapabilitiesOk { capabilities } => capabilities,
+                _ => return Err(ServiceError::unavailable()),
+            };
+        }
+        if !connection.capabilities.iter().any(|c| c == "pairedHostInventoryV1") {
+            return Err(ServiceError::unavailable());
+        }
+        Ok(connection)
+    }
+
+    async fn paired_host_optional_request(
+        &self,
+        required_capability: &str,
+        request: DaemonRequest,
+    ) -> crate::paired_host::service::Result<Option<DaemonResponse>> {
+        use crate::paired_host::service::ServiceError;
+        tokio::time::timeout(Self::outer_deadline_for_request(&request), async {
+            let mut connection = self.paired_host_connection().await?;
+            if !connection.capabilities.iter().any(|c| c == required_capability) {
+                return Ok(None);
+            }
+            match Self::paired_host_exchange(&mut connection, &request).await? {
+                DaemonResponse::PairedHostError { error } => Err(error),
+                response => Ok(Some(response)),
             }
         }).await.map_err(|_| ServiceError::new("TIMEOUT", "operation timed out"))?
     }
@@ -2714,18 +2893,15 @@ impl DaemonClient {
     ) -> crate::paired_host::service::Result<
         Option<Vec<crate::paired_host::reachability::HostReachability>>,
     > {
-        let capabilities = self.paired_daemon_capabilities().await?;
-        if !capabilities
-            .iter()
-            .any(|c| c == crate::paired_host::reachability::PAIRED_HOST_REACHABILITY_CAPABILITY)
-        {
-            return Ok(None);
-        }
         match self
-            .paired_host_request(DaemonRequest::PairedHostReachabilityList)
+            .paired_host_optional_request(
+                crate::paired_host::reachability::PAIRED_HOST_REACHABILITY_CAPABILITY,
+                DaemonRequest::PairedHostReachabilityList,
+            )
             .await?
         {
-            DaemonResponse::PairedHostReachabilityListOk { entries } => Ok(Some(entries)),
+            Some(DaemonResponse::PairedHostReachabilityListOk { entries }) => Ok(Some(entries)),
+            None => Ok(None),
             _ => Err(crate::paired_host::service::ServiceError::unavailable()),
         }
     }
@@ -2733,12 +2909,12 @@ impl DaemonClient {
     pub async fn paired_host_platform_list(
         &self,
     ) -> crate::paired_host::service::Result<Option<Vec<crate::paired_host::platform_view::HostPlatformView>>> {
-        let capabilities = self.paired_daemon_capabilities().await?;
-        if !capabilities.iter().any(|c| c == crate::paired_host::platform_view::PAIRED_HOST_PLATFORM_CAPABILITY) {
-            return Ok(None);
-        }
-        match self.paired_host_request(DaemonRequest::PairedHostPlatformList).await? {
-            DaemonResponse::PairedHostPlatformListOk { entries } => Ok(Some(entries)),
+        match self.paired_host_optional_request(
+            crate::paired_host::platform_view::PAIRED_HOST_PLATFORM_CAPABILITY,
+            DaemonRequest::PairedHostPlatformList,
+        ).await? {
+            Some(DaemonResponse::PairedHostPlatformListOk { entries }) => Ok(Some(entries)),
+            None => Ok(None),
             _ => Err(crate::paired_host::service::ServiceError::unavailable()),
         }
     }
@@ -2748,18 +2924,15 @@ impl DaemonClient {
     pub async fn paired_host_route_list(
         &self,
     ) -> crate::paired_host::service::Result<Option<Vec<crate::paired_host::route_view::HostRoute>>> {
-        let capabilities = self.paired_daemon_capabilities().await?;
-        if !capabilities
-            .iter()
-            .any(|c| c == crate::paired_host::route_view::PAIRED_HOST_ROUTE_CAPABILITY)
-        {
-            return Ok(None);
-        }
         match self
-            .paired_host_request(DaemonRequest::PairedHostRouteList)
+            .paired_host_optional_request(
+                crate::paired_host::route_view::PAIRED_HOST_ROUTE_CAPABILITY,
+                DaemonRequest::PairedHostRouteList,
+            )
             .await?
         {
-            DaemonResponse::PairedHostRouteListOk { entries } => Ok(Some(entries)),
+            Some(DaemonResponse::PairedHostRouteListOk { entries }) => Ok(Some(entries)),
+            None => Ok(None),
             _ => Err(crate::paired_host::service::ServiceError::unavailable()),
         }
     }
@@ -3713,6 +3886,7 @@ impl DaemonClient {
                 epoch,
                 binary_mtime_ms,
                 daemon_version,
+                capabilities,
                 ..
             } => {
                 if version != DAEMON_PROTOCOL_VERSION && self.existing_only.is_some() {
@@ -3730,6 +3904,7 @@ impl DaemonClient {
                     self.maybe_trigger_upgrade_if_stale(daemon_version, binary_mtime_ms);
                 }
                 Ok(ActiveConnection {
+                    capabilities,
                     reader,
                     writer: write_half,
                 })
@@ -3768,15 +3943,17 @@ impl DaemonClient {
         request: DaemonRequest,
     ) -> Result<Option<DaemonResponse>, IpcError> {
         let mut conn = self.connect_and_handshake().await?;
-        let query = DaemonRequest::GetCapabilities;
-        match conn.request(&query).await.map_err(|error| error.into_ipc_error(&query, false))? {
-            DaemonResponse::CapabilitiesOk { capabilities } => {
-                if !capabilities.iter().any(|c| c == required) {
-                    return Ok(None);
-                }
-            }
-            DaemonResponse::Error { .. } => return Ok(None),
-            _ => return Err(IpcError::internal("Unexpected daemon capabilities response")),
+        if conn.capabilities.is_empty() {
+            let query = DaemonRequest::GetCapabilities;
+            conn.capabilities = match conn.request(&query).await
+                .map_err(|error| error.into_ipc_error(&query, false))? {
+                DaemonResponse::CapabilitiesOk { capabilities } => capabilities,
+                DaemonResponse::Error { .. } => return Ok(None),
+                _ => return Err(IpcError::internal("Unexpected daemon capabilities response")),
+            };
+        }
+        if !conn.capabilities.iter().any(|c| c == required) {
+            return Ok(None);
         }
         conn.request(&request).await
             .map(Some)
@@ -4565,6 +4742,7 @@ impl DaemonClient {
         let ActiveConnection {
             mut reader,
             writer: mut write_half,
+            ..
         } = self.connect_and_handshake().await?;
 
         {
@@ -4657,7 +4835,7 @@ impl DaemonClient {
     pub async fn subscribe_grid(
         &self, session_id: &str, cols: u16, rows: u16,
     ) -> Result<Option<GridSubscription>, IpcError> {
-        let ActiveConnection { mut reader, mut writer } = self.connect_and_handshake().await?;
+        let ActiveConnection { mut reader, mut writer, .. } = self.connect_and_handshake().await?;
         let mut line = String::new();
         for request in [DaemonRequest::GetCapabilities, DaemonRequest::SubscribeGrid {
             session_id: session_id.to_string(), cols, rows,
@@ -4710,7 +4888,7 @@ impl DaemonClient {
     pub async fn subscribe_mail(
         &self,
     ) -> Result<Option<mpsc::Receiver<ferryx_mail::host::MailEvent>>, IpcError> {
-        let ActiveConnection { mut reader, writer: mut write_half } = self.connect_and_handshake().await?;
+        let ActiveConnection { mut reader, writer: mut write_half, .. } = self.connect_and_handshake().await?;
         let exchange = |req: &DaemonRequest| {
             let mut json = serde_json::to_string(req).unwrap_or_default();
             json.push('\n');
@@ -4783,6 +4961,7 @@ impl DaemonClient {
         let ActiveConnection {
             mut reader,
             writer: mut write_half,
+            ..
         } = self.connect_and_handshake().await?;
 
         {
@@ -4914,6 +5093,7 @@ impl DaemonClient {
         let ActiveConnection {
             mut reader,
             writer: mut write_half,
+            ..
         } = self.connect_and_handshake().await?;
         let mut line = String::new();
 
@@ -5592,6 +5772,30 @@ impl DaemonClient {
         }
     }
 
+    pub async fn list_session_summaries(&self) -> Result<Option<Vec<SessionSummaryEntry>>, IpcError> {
+        let mut slot = self.connection.lock().await;
+        let mut conn = match slot.take() {
+            Some(conn) => conn,
+            None => self.connect_and_handshake().await?,
+        };
+        if !conn.capabilities.iter().any(|c| c == LIST_SESSION_SUMMARIES_CAPABILITY) {
+            *slot = Some(conn);
+            return Ok(None);
+        }
+        let request = DaemonRequest::ListSessionSummaries;
+        let response = conn.request(&request).await
+            .map_err(|error| error.into_ipc_error(&request, false))?;
+        *slot = Some(conn);
+        match response {
+            DaemonResponse::ListSessionSummariesOk { epoch, sessions } => {
+                *self.epoch.write() = Some(epoch);
+                Ok(Some(sessions))
+            }
+            DaemonResponse::Error { message, .. } => Err(IpcError::internal(message)),
+            _ => Err(IpcError::internal("Unexpected daemon session summaries response")),
+        }
+    }
+
     pub async fn list_sessions(&self) -> Result<Vec<String>, IpcError> {
         let resp = self.send_request(DaemonRequest::ListSessions).await?;
 
@@ -6001,7 +6205,7 @@ mod local_control_isolation_tests {
         let (client_stream, server_stream) = stream_pair().await;
         let (reader, writer) = client_stream.into_split();
         let key_slot = client.local_connection_for_session(session_id).unwrap();
-        *key_slot.connection.lock().await = Some(ActiveConnection { reader: BufReader::new(reader), writer });
+        *key_slot.connection.lock().await = Some(ActiveConnection { capabilities: Vec::new(), reader: BufReader::new(reader), writer });
         let paste_slot = paste.local_connection_for_session(session_id).unwrap();
         let held_paste = paste_slot.connection.lock().await;
         let server = tokio::spawn(async move {
@@ -6045,7 +6249,7 @@ mod local_control_isolation_tests {
         let (client_stream, server_stream) = stream_pair().await;
         let (reader, writer) = client_stream.into_split();
         let key_slot = client.local_connection_for_session(session_id).unwrap();
-        *key_slot.connection.lock().await = Some(ActiveConnection { reader: BufReader::new(reader), writer });
+        *key_slot.connection.lock().await = Some(ActiveConnection { capabilities: Vec::new(), reader: BufReader::new(reader), writer });
         let paste_slot = paste.local_connection_for_session(session_id).unwrap();
         let held = paste_slot.connection.lock().await;
         let server = tokio::spawn(async move {
@@ -6079,6 +6283,7 @@ mod local_control_isolation_tests {
             session_id.into(),
             Arc::new(LocalSessionSlot {
                 connection: Mutex::new(Some(ActiveConnection {
+                    capabilities: Vec::new(),
                     reader: BufReader::new(reader),
                     writer,
                 })),
@@ -6156,6 +6361,7 @@ mod local_control_isolation_tests {
             "partial-write".into(),
             Arc::new(LocalSessionSlot {
                 connection: Mutex::new(Some(ActiveConnection {
+                    capabilities: Vec::new(),
                     reader: BufReader::new(reader), writer,
                 })),
                 active_refs: std::sync::atomic::AtomicUsize::new(0),
@@ -6215,6 +6421,7 @@ mod local_control_isolation_tests {
             session_a.into(),
             Arc::new(LocalSessionSlot {
                 connection: Mutex::new(Some(ActiveConnection {
+                    capabilities: Vec::new(),
                     reader: BufReader::new(reader_a),
                     writer: writer_a,
                 })),
@@ -6228,6 +6435,7 @@ mod local_control_isolation_tests {
             session_b.into(),
             Arc::new(LocalSessionSlot {
                 connection: Mutex::new(Some(ActiveConnection {
+                    capabilities: Vec::new(),
                     reader: BufReader::new(reader_b),
                     writer: writer_b,
                 })),
@@ -6406,6 +6614,7 @@ mod local_control_isolation_tests {
             session_id.into(),
             Arc::new(LocalSessionSlot {
                 connection: Mutex::new(Some(ActiveConnection {
+                    capabilities: Vec::new(),
                     reader: BufReader::new(reader),
                     writer,
                 })),
@@ -9316,6 +9525,7 @@ mod local_split_transport_tests {
             let (stream, _) = self.listener.accept().await.unwrap();
             let (reader, writer) = stream.into_split();
             let mut connection = ActiveConnection {
+                capabilities: Vec::new(),
                 reader: BufReader::new(reader),
                 writer,
             };
@@ -9520,6 +9730,7 @@ mod local_split_transport_tests {
                     let (stream, _) = fixture.listener.accept().await.unwrap();
                     let (reader, writer) = stream.into_split();
                     let mut connection = ActiveConnection {
+                        capabilities: Vec::new(),
                         reader: BufReader::new(reader),
                         writer,
                     };
@@ -9902,6 +10113,7 @@ mod local_split_transport_tests {
             session_id.into(),
             Arc::new(LocalSessionSlot {
                 connection: Mutex::new(Some(ActiveConnection {
+                    capabilities: Vec::new(),
                     reader: BufReader::new(reader),
                     writer,
                 })),
@@ -9957,6 +10169,7 @@ mod local_split_transport_tests {
             session_id.into(),
             Arc::new(LocalSessionSlot {
                 connection: Mutex::new(Some(ActiveConnection {
+                    capabilities: Vec::new(),
                     reader: BufReader::new(reader),
                     writer,
                 })),

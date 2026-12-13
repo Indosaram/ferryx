@@ -14,6 +14,18 @@ use std::path::PathBuf;
 
 /// Local owner sockets serve `SubscribeGrid` frames from the daemon's shared screen mirror.
 pub const GRID_FRAMES_CAPABILITY: &str = "gridFramesV1";
+/// Batched terminal identities for listing without per-session requests.
+pub const LIST_SESSION_SUMMARIES_CAPABILITY: &str = "listSessionSummariesV1";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSummaryEntry {
+    pub session_id: String,
+    pub cwd: Option<String>,
+    pub running: bool,
+    pub daemon_epoch: Option<String>,
+    pub incarnation: Option<String>,
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1504,6 +1516,7 @@ pub enum DaemonRequest {
         rows: u16,
     },
     ListSessions,
+    ListSessionSummaries,
     /// Read-only live identity of every session: local PTY child pid and start time,
     /// host-scoped remote pid, reader and connection state. ListSessions is unchanged.
     DescribeLiveSessions,
@@ -2511,6 +2524,11 @@ pub enum DaemonResponse {
         sessions: Vec<String>,
     },
     #[serde(rename_all = "camelCase")]
+    ListSessionSummariesOk {
+        epoch: u64,
+        sessions: Vec<SessionSummaryEntry>,
+    },
+    #[serde(rename_all = "camelCase")]
     DescribeLiveSessionsOk {
         epoch: u64,
         sessions: Vec<LiveSessionInfo>,
@@ -3381,6 +3399,38 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn list_session_summaries_request_and_response_roundtrip() {
+        let request = serde_json::to_string(&DaemonRequest::ListSessionSummaries).unwrap();
+        assert_eq!(request, r#"{"type":"listSessionSummaries"}"#);
+        assert!(matches!(
+            serde_json::from_str::<DaemonRequest>(&request).unwrap(),
+            DaemonRequest::ListSessionSummaries
+        ));
+        let sessions = vec![
+            SessionSummaryEntry {
+                session_id: "local".into(), cwd: Some("/workspace".into()), running: true,
+                daemon_epoch: Some("7".into()), incarnation: Some("inc-1".into()),
+            },
+            SessionSummaryEntry {
+                session_id: "legacy".into(), cwd: None, running: false,
+                daemon_epoch: None, incarnation: None,
+            },
+        ];
+        let response = serde_json::to_string(&DaemonResponse::ListSessionSummariesOk {
+            epoch: 9, sessions: sessions.clone(),
+        }).unwrap();
+        assert!(response.contains("\"daemonEpoch\":\"7\""));
+        assert!(response.contains("\"sessionId\":\"local\""));
+        match serde_json::from_str::<DaemonResponse>(&response).unwrap() {
+            DaemonResponse::ListSessionSummariesOk { epoch, sessions: decoded } => {
+                assert_eq!(epoch, 9);
+                assert_eq!(decoded, sessions);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+    }
 
     #[test]
     fn describe_live_sessions_request_is_additive_and_roundtrips() {

@@ -5879,6 +5879,15 @@ pub async fn cmd_terminal_list(
     daemon_client: State<'_, Arc<DaemonClient>>,
 ) -> Result<Vec<TerminalSessionSummary>, IpcError> {
     use futures_util::stream::{self, StreamExt};
+    if let Some(entries) = daemon_client.list_session_summaries().await? {
+        return Ok(entries.into_iter().map(|entry| TerminalSessionSummary {
+            session_id: entry.session_id,
+            worktree_path: entry.cwd.map(PathBuf::from),
+            running: entry.running,
+            daemon_epoch: entry.daemon_epoch,
+            incarnation: entry.incarnation,
+        }).collect());
+    }
     const DESCRIBE_CONCURRENCY: usize = 8;
     let session_ids = daemon_client.list_sessions().await?;
     let client = daemon_client.inner();
@@ -6147,74 +6156,95 @@ mod tests {
 
     #[tokio::test]
     async fn owner_identity_terminal_list_preserves_owner_and_unknown_legacy() {
-        use crate::daemon::protocol::{DaemonRequest, DaemonResponse, DaemonSessionDetails, DAEMON_PROTOCOL_VERSION};
+        use crate::daemon::protocol::{DaemonRequest, DaemonResponse, DaemonSessionDetails, SessionSummaryEntry, DAEMON_PROTOCOL_VERSION, LIST_SESSION_SUMMARIES_CAPABILITY};
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("owner-list");
-        #[cfg(unix)]
-        let listener = tokio::net::UnixListener::bind(&path).unwrap();
-        #[cfg(not(unix))]
-        let listener = {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            std::fs::write(&path, listener.local_addr().unwrap().port().to_string()).unwrap();
-            // The daemon publishes daemon.token beside its port, and a client bound to this
-            // endpoint presents the token found beside it (read_transport_token_for). This fake
-            // daemon does not check it, but without one the client refuses the pair as stale.
-            std::fs::write(path.with_file_name("daemon.token"), "fixture-transport-token").unwrap();
-            listener
-        };
-        let peer = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let (read, mut write) = stream.into_split();
-            let mut lines = BufReader::new(read).lines();
-            for step in 0..4 {
-                let request: DaemonRequest = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-                let mut details = DaemonSessionDetails::new(crate::daemon::protocol::DaemonSessionDetailsParams {
-                    session_id: "owned".into(),
-                    workspace_id: None,
-                    worktree: None,
-                    cwd: None,
-                    cols: 80,
-                    rows: 24,
-                    running: true,
-                    start_sequence: None,
-                    end_sequence: None,
-                    last_output_age_ms: None,
-                    suspended: false,
-                });
-                details.incarnation = Some("owner-incarnation".into());
-                let response = match (step, request) {
-                    (0, DaemonRequest::Handshake { .. }) => DaemonResponse::HandshakeOk {
-                        version: DAEMON_PROTOCOL_VERSION, pid: std::process::id(), epoch: 41,
-                        binary_path: None, binary_mtime_ms: None, daemon_version: None,
-                        capabilities: Vec::new(), admission_time_unix_ms: None,
-                    },
-                    (1, DaemonRequest::ListSessions) => DaemonResponse::ListSessionsOk {
-                        epoch: 41, sessions: vec!["owned".into(), "legacy".into()],
-                    },
-                    (2, DaemonRequest::DescribeSession { session_id }) if session_id == "owned" =>
-                        DaemonResponse::DescribeSessionOk { session: details,
-                            daemon_epoch: Some("9007199254740993".into()) },
-                    (3, DaemonRequest::DescribeSession { session_id }) if session_id == "legacy" => {
-                        details.session_id = session_id;
-                        details.incarnation = Some("legacy-incarnation".into());
-                        DaemonResponse::DescribeSessionOk { session: details, daemon_epoch: None }
-                    }
-                    other => panic!("unexpected exchange: {other:?}"),
-                };
-                write.write_all(format!("{}\n", serde_json::to_string(&response).unwrap()).as_bytes()).await.unwrap();
+        for batched in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("owner-list");
+            #[cfg(unix)]
+            let listener = tokio::net::UnixListener::bind(&path).unwrap();
+            #[cfg(not(unix))]
+            let listener = {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                std::fs::write(&path, listener.local_addr().unwrap().port().to_string()).unwrap();
+                // The daemon publishes daemon.token beside its port, and a client bound to this
+                // endpoint presents the token found beside it (read_transport_token_for). This fake
+                // daemon does not check it, but without one the client refuses the pair as stale.
+                std::fs::write(path.with_file_name("daemon.token"), "fixture-transport-token").unwrap();
+                listener
+            };
+            let peer = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut lines = BufReader::new(read).lines();
+                for step in 0..if batched { 2 } else { 4 } {
+                    let request: DaemonRequest = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                    let mut details = DaemonSessionDetails::new(crate::daemon::protocol::DaemonSessionDetailsParams {
+                        session_id: "owned".into(),
+                        workspace_id: None,
+                        worktree: None,
+                        cwd: None,
+                        cols: 80,
+                        rows: 24,
+                        running: true,
+                        start_sequence: None,
+                        end_sequence: None,
+                        last_output_age_ms: None,
+                        suspended: false,
+                    });
+                    details.incarnation = Some("owner-incarnation".into());
+                    let response = match (step, request) {
+                        (0, DaemonRequest::Handshake { .. }) => DaemonResponse::HandshakeOk {
+                            version: DAEMON_PROTOCOL_VERSION, pid: std::process::id(), epoch: 41,
+                            binary_path: None, binary_mtime_ms: None, daemon_version: None,
+                            capabilities: if batched { vec![LIST_SESSION_SUMMARIES_CAPABILITY.into()] } else { Vec::new() }, admission_time_unix_ms: None,
+                        },
+                        (1, DaemonRequest::ListSessionSummaries) if batched => DaemonResponse::ListSessionSummariesOk {
+                            epoch: 41, sessions: vec![
+                                SessionSummaryEntry {
+                                    session_id: "owned".into(), cwd: Some("/workspace".into()), running: true,
+                                    daemon_epoch: Some("9007199254740993".into()), incarnation: Some("owner-incarnation".into()),
+                                },
+                                SessionSummaryEntry {
+                                    session_id: "legacy".into(), cwd: None, running: false,
+                                    daemon_epoch: None, incarnation: Some("legacy-incarnation".into()),
+                                },
+                            ],
+                        },
+                        (1, DaemonRequest::ListSessions) => DaemonResponse::ListSessionsOk {
+                            epoch: 41, sessions: vec!["owned".into(), "legacy".into()],
+                        },
+                        (2, DaemonRequest::DescribeSession { session_id }) if session_id == "owned" =>
+                            DaemonResponse::DescribeSessionOk { session: details,
+                                daemon_epoch: Some("9007199254740993".into()) },
+                        (3, DaemonRequest::DescribeSession { session_id }) if session_id == "legacy" => {
+                            details.session_id = session_id;
+                            details.incarnation = Some("legacy-incarnation".into());
+                            DaemonResponse::DescribeSessionOk { session: details, daemon_epoch: None }
+                        }
+                        other => panic!("unexpected exchange: {other:?}"),
+                    };
+                    write.write_all(format!("{}\n", serde_json::to_string(&response).unwrap()).as_bytes()).await.unwrap();
+                }
+            });
+            let app = tauri::test::mock_builder().manage(Arc::new(DaemonClient::new_with_socket(path)))
+                .build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap();
+            let summaries = tokio::time::timeout(Duration::from_secs(10),
+                cmd_terminal_list(app.state::<Arc<DaemonClient>>())).await.unwrap().unwrap();
+            assert_eq!(summaries[0].daemon_epoch.as_deref(), Some("9007199254740993"));
+            assert_eq!(summaries[0].incarnation.as_deref(), Some("owner-incarnation"));
+            assert_eq!(summaries[1].daemon_epoch, None);
+            assert_eq!(summaries[1].incarnation.as_deref(), Some("legacy-incarnation"));
+            assert_eq!(serde_json::to_value(&summaries).unwrap()[0]["daemonEpoch"], "9007199254740993");
+            assert_eq!(summaries[0].session_id, "owned");
+            assert!(summaries[0].running);
+            if batched {
+                assert_eq!(summaries[0].worktree_path, Some(PathBuf::from("/workspace")));
+                assert!(!summaries[1].running);
+                assert_eq!(summaries[1].worktree_path, None);
             }
-        });
-        let app = tauri::test::mock_builder().manage(Arc::new(DaemonClient::new_with_socket(path)))
-            .build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap();
-        let summaries = tokio::time::timeout(Duration::from_secs(10),
-            cmd_terminal_list(app.state::<Arc<DaemonClient>>())).await.unwrap().unwrap();
-        assert_eq!(summaries[0].daemon_epoch.as_deref(), Some("9007199254740993"));
-        assert_eq!(summaries[0].incarnation.as_deref(), Some("owner-incarnation"));
-        assert_eq!(summaries[1].daemon_epoch, None);
-        assert_eq!(summaries[1].incarnation.as_deref(), Some("legacy-incarnation"));
-        assert_eq!(serde_json::to_value(&summaries).unwrap()[0]["daemonEpoch"], "9007199254740993");
-        peer.await.unwrap();
+            peer.await.unwrap();
+        }
     }
 
     #[tokio::test]

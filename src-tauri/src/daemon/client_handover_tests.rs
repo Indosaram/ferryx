@@ -213,6 +213,7 @@ async fn a_cached_slot_whose_peer_closed_is_reconnected_and_the_write_lands_once
             connection: Mutex::new(Some(ActiveConnection {
                 reader: BufReader::new(reader),
                 writer,
+                capabilities: Vec::new(),
             })),
             active_refs: std::sync::atomic::AtomicUsize::new(0),
             closed: AtomicBool::new(false),

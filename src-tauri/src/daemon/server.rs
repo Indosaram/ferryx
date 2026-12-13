@@ -5421,6 +5421,65 @@ impl DaemonServer {
         }
     }
 
+    async fn capabilities(&self, is_local: bool) -> Vec<String> {
+        let mut capabilities: Vec<String> = capability_vector(is_local, Target::current())
+            .into_iter().map(str::to_owned).collect();
+        if self.paired_hosts.available().await {
+            capabilities.push("pairedHostInventoryV1".into());
+            capabilities.push(crate::paired_host::reachability::PAIRED_HOST_REACHABILITY_CAPABILITY.into());
+            capabilities.push(crate::paired_host::platform_view::PAIRED_HOST_PLATFORM_CAPABILITY.into());
+            capabilities.push(crate::paired_host::route_view::PAIRED_HOST_ROUTE_CAPABILITY.into());
+            capabilities.push("pairedHostE2EV1".into());
+        }
+        capabilities.push(crate::paired_host::file_read::PAIRED_FILE_READ_PROXY_CAPABILITY.into());
+        capabilities.push(crate::paired_host::file_write::PAIRED_FILE_WRITE_PROXY_CAPABILITY.into());
+        capabilities.push(crate::paired_host::file_tree::PAIRED_FILE_LIST_PROXY_CAPABILITY.into());
+        capabilities.push(crate::paired_host::file_tree::PAIRED_FILE_MKDIR_PROXY_CAPABILITY.into());
+        #[cfg(unix)]
+        capabilities.push("sessionOwnershipTransferV1".into());
+        capabilities.push(crate::agent_control::AGENT_CONTROL_CAPABILITY.into());
+        capabilities.push(crate::agent_control::AGENT_CONTROL_REMOTE_CAPABILITY.into());
+        capabilities.push(crate::agent_control::AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY.into());
+        capabilities.push(crate::agent_control::AGENT_CONTROL_RECEIPTS_CAPABILITY.into());
+        capabilities.push(crate::agent_control::AGENT_CONTROL_ACK_CAPABILITY.into());
+        capabilities.push(crate::agent_control::AGENT_CONTROL_EPISODE_ACK_CAPABILITY.into());
+        capabilities.push(crate::agent_control::AGENT_CONTROL_SPAWN_CAPABILITY.into());
+        capabilities.push(crate::hub_runtime::SUPERVISOR_DISPATCH_CAPABILITY.into());
+        capabilities.push(crate::hub_runtime::SUPERVISOR_GOAL_CAPABILITY.into());
+        capabilities.push(crate::hub_runtime::SUPERVISOR_REQUEST_CAPABILITY.into());
+        capabilities.push(crate::hub_runtime::SUPERVISOR_READ_CAPABILITY.into());
+        if is_local {
+            capabilities.push(super::mail_service::MAIL_CAPABILITY.into());
+            capabilities.push(super::protocol::GRID_FRAMES_CAPABILITY.into());
+        }
+        capabilities.push(crate::daemon::protocol::LANE_LIFECYCLE_CAPABILITY.into());
+        capabilities.push(crate::hub_runtime::SUPERVISOR_CONVERSE_CAPABILITY.into());
+        capabilities.push(crate::hub_runtime::SUPERVISOR_SETUP_CAPABILITY.into());
+        capabilities.push(crate::daemon::protocol::PASTE_CANCEL_CAPABILITY.into());
+        capabilities.push(crate::hub_runtime::SUPERVISOR_ENGINE_CAPABILITY.into());
+        capabilities.push(crate::hub_runtime::SUPERVISOR_CONTROL_CAPABILITY.into());
+        capabilities.push(crate::daemon::protocol::AGENT_PROMPT_CAPABILITY.into());
+        capabilities.push(crate::daemon::protocol::AGENT_PROMPT_RESOLVE_AMBIGUOUS_CAPABILITY.into());
+        capabilities.push(crate::daemon::protocol::AGENT_LAUNCH_CAPABILITY.into());
+        capabilities.push(crate::daemon::protocol::SETUP_COMMAND_CAPABILITY.into());
+        capabilities.push(crate::daemon::protocol::AGENT_MEMORY_BLOCK_CAPABILITY.into());
+        capabilities.push(crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY.into());
+        capabilities.push(crate::daemon::protocol::CONTROL_STREAM_CAPABILITY.into());
+        capabilities.push(crate::remote::reference_chat::REFERENCE_HISTORY_DELTA_V1.into());
+        capabilities.push(crate::remote::reference_chat::REFERENCE_PAYLOAD_V1.into());
+        #[cfg(feature = "remote-desktop")]
+        capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_CAPABILITY.into());
+        // Advertised only while this generation holds the broker's writer lock, so a
+        // client that sees it can act on the vault instead of retrying.
+        if self.vault.is_ready() {
+            capabilities.push(crate::daemon::protocol::VAULT_BROKER_CAPABILITY.into());
+        }
+        capabilities.push(super::protocol::LIST_SESSION_SUMMARIES_CAPABILITY.into());
+        capabilities.push(super::protocol::LOCAL_SPLIT_LIFECYCLE_CAPABILITY.into());
+        capabilities.push(super::control::CONTROL_CAPABILITY.into());
+        capabilities
+    }
+
     pub(crate) async fn describe_session_identity(&self, session_id: &str) -> DaemonResponse {
         if self.session_router.is_local_session(session_id) {
             match self.handle_describe_session(session_id) {
@@ -8514,14 +8573,7 @@ impl DaemonServer {
                             binary_path: self.binary_path.clone(),
                             binary_mtime_ms: self.binary_mtime_ms,
                             daemon_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-                            capabilities: capability_vector(is_local, Target::current())
-                                .into_iter()
-                                .chain([
-                                    crate::daemon::protocol::LOCAL_SPLIT_LIFECYCLE_CAPABILITY,
-                                    crate::daemon::control::CONTROL_CAPABILITY,
-                                ])
-                                .map(str::to_owned)
-                                .collect(),
+                            capabilities: self.capabilities(is_local).await,
                             admission_time_unix_ms: Some(
                                 std::time::SystemTime::now()
                                     .duration_since(std::time::UNIX_EPOCH)
@@ -9425,6 +9477,40 @@ impl DaemonServer {
                         sessions,
                     }
                 }
+                Ok(DaemonRequest::ListSessionSummaries) => {
+                    use futures_util::stream::{self, StreamExt};
+                    let sessions = stream::iter(self.session_router.list_sessions().await)
+                        .map(|session_id| async move {
+                            let legacy_guard = if self.session_router.find_legacy_peer_for_session(&session_id).is_some() {
+                                Some(self.session_router.recovery_lock.lock().await)
+                            } else { None };
+                            if !self.handover_manager.session_not_owned(&session_id) {
+                                let recovery = if legacy_guard.is_some() {
+                                    self.session_service.recover_retained_session_locked(&session_id, &self.paired_hosts).await
+                                } else {
+                                    self.session_service.recover_retained_session(&session_id, &self.paired_hosts).await
+                                };
+                                if recovery.is_err() { return None; }
+                            }
+                            match self.describe_session_identity(&session_id).await {
+                                DaemonResponse::DescribeSessionOk { session, daemon_epoch } => {
+                                    Some(super::protocol::SessionSummaryEntry {
+                                        session_id,
+                                        cwd: session.cwd,
+                                        running: session.running,
+                                        daemon_epoch,
+                                        incarnation: session.incarnation,
+                                    })
+                                }
+                                _ => None,
+                            }
+                        })
+                        .buffered(8)
+                        .filter_map(std::future::ready)
+                        .collect()
+                        .await;
+                    DaemonResponse::ListSessionSummariesOk { epoch: self.epoch, sessions }
+                }
                 Ok(DaemonRequest::DescribeLiveSessions) => {
                     let service = Arc::clone(&self.terminal_service);
                     match crate::ipc::run_blocking(move || {
@@ -10022,59 +10108,7 @@ impl DaemonServer {
                     DaemonResponse::PairedHostForgetOk
                 }
                 Ok(DaemonRequest::GetCapabilities) => {
-                    let mut capabilities: Vec<String> = capability_vector(is_local, Target::current())
-                        .into_iter().map(str::to_owned).collect();
-                    if self.paired_hosts.available().await {
-                        capabilities.push("pairedHostInventoryV1".into());
-                        capabilities.push(crate::paired_host::reachability::PAIRED_HOST_REACHABILITY_CAPABILITY.into());
-                        capabilities.push(crate::paired_host::platform_view::PAIRED_HOST_PLATFORM_CAPABILITY.into());
-                        capabilities.push(crate::paired_host::route_view::PAIRED_HOST_ROUTE_CAPABILITY.into());
-                        capabilities.push("pairedHostE2EV1".into());
-                    }
-                    capabilities.push(crate::paired_host::file_read::PAIRED_FILE_READ_PROXY_CAPABILITY.into());
-                    capabilities.push(crate::paired_host::file_write::PAIRED_FILE_WRITE_PROXY_CAPABILITY.into());
-                    capabilities.push(crate::paired_host::file_tree::PAIRED_FILE_LIST_PROXY_CAPABILITY.into());
-                    capabilities.push(crate::paired_host::file_tree::PAIRED_FILE_MKDIR_PROXY_CAPABILITY.into());
-                    #[cfg(unix)]
-                    capabilities.push("sessionOwnershipTransferV1".into());
-                    capabilities.push(crate::agent_control::AGENT_CONTROL_CAPABILITY.into());
-                    capabilities.push(crate::agent_control::AGENT_CONTROL_REMOTE_CAPABILITY.into());
-                    capabilities.push(crate::agent_control::AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY.into());
-                    capabilities.push(crate::agent_control::AGENT_CONTROL_RECEIPTS_CAPABILITY.into());
-                    capabilities.push(crate::agent_control::AGENT_CONTROL_ACK_CAPABILITY.into());
-                    capabilities.push(crate::agent_control::AGENT_CONTROL_EPISODE_ACK_CAPABILITY.into());
-                    capabilities.push(crate::agent_control::AGENT_CONTROL_SPAWN_CAPABILITY.into());
-                    capabilities.push(crate::hub_runtime::SUPERVISOR_DISPATCH_CAPABILITY.into());
-                    capabilities.push(crate::hub_runtime::SUPERVISOR_GOAL_CAPABILITY.into());
-                    capabilities.push(crate::hub_runtime::SUPERVISOR_REQUEST_CAPABILITY.into());
-                    capabilities.push(crate::hub_runtime::SUPERVISOR_READ_CAPABILITY.into());
-                    if is_local {
-                        capabilities.push(super::mail_service::MAIL_CAPABILITY.into());
-                        capabilities.push(super::protocol::GRID_FRAMES_CAPABILITY.into());
-                    }
-                    capabilities.push(crate::daemon::protocol::LANE_LIFECYCLE_CAPABILITY.into());
-                    capabilities.push(crate::hub_runtime::SUPERVISOR_CONVERSE_CAPABILITY.into());
-                    capabilities.push(crate::hub_runtime::SUPERVISOR_SETUP_CAPABILITY.into());
-                    capabilities.push(crate::daemon::protocol::PASTE_CANCEL_CAPABILITY.into());
-                    capabilities.push(crate::hub_runtime::SUPERVISOR_ENGINE_CAPABILITY.into());
-                    capabilities.push(crate::hub_runtime::SUPERVISOR_CONTROL_CAPABILITY.into());
-                    capabilities.push(crate::daemon::protocol::AGENT_PROMPT_CAPABILITY.into());
-                    capabilities.push(crate::daemon::protocol::AGENT_PROMPT_RESOLVE_AMBIGUOUS_CAPABILITY.into());
-                    capabilities.push(crate::daemon::protocol::AGENT_LAUNCH_CAPABILITY.into());
-                    capabilities.push(crate::daemon::protocol::SETUP_COMMAND_CAPABILITY.into());
-                    capabilities.push(crate::daemon::protocol::AGENT_MEMORY_BLOCK_CAPABILITY.into());
-                    capabilities.push(crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY.into());
-                    capabilities.push(crate::daemon::protocol::CONTROL_STREAM_CAPABILITY.into());
-                    capabilities.push(crate::remote::reference_chat::REFERENCE_HISTORY_DELTA_V1.into());
-                    capabilities.push(crate::remote::reference_chat::REFERENCE_PAYLOAD_V1.into());
-                    #[cfg(feature = "remote-desktop")]
-                    capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_CAPABILITY.into());
-                    // Advertised only while this generation holds the broker's writer lock, so a
-                    // client that sees it can act on the vault instead of retrying.
-                    if self.vault.is_ready() {
-                        capabilities.push(crate::daemon::protocol::VAULT_BROKER_CAPABILITY.into());
-                    }
-                    DaemonResponse::CapabilitiesOk { capabilities }
+                    DaemonResponse::CapabilitiesOk { capabilities: self.capabilities(is_local).await }
                 },
                 Ok(request @ (DaemonRequest::RemoteDesktopHostGet
                     | DaemonRequest::RemoteDesktopHostSet { .. }
