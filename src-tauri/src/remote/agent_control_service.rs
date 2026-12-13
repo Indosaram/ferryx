@@ -269,7 +269,14 @@ async fn observe_entry(
         .await
         .map_err(|message| reference_chat_scope(ScopeErrorCode::NotFound, message))?;
     let target = control_target(state, session_id);
-    let screen = reference_chat_snapshot_screen(state, &target).await.ok();
+    // List and Read only poll; every mutation path observes without the line and must see the
+    // pane as it is now.
+    let screen = if with_last_line {
+        reference_chat_poll_screen(state, &target).await
+    } else {
+        reference_chat_snapshot_screen(state, &target).await
+    }
+    .ok();
     let provider = provider_report(state, session_id);
     let detection = screen.as_ref().and_then(|snapshot| {
         let input = crate::agent_detect::ScreenInput {

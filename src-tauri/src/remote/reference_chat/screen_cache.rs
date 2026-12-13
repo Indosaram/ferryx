@@ -15,8 +15,10 @@
 //! A backend that does not resume by sequence (a legacy-owned session) answers a resume with its
 //! whole history. That answer is replayed only when it ends past the cached read; when it ends
 //! where the cached read did, the cached snapshot is current. For [`WHOLE_HISTORY_THROTTLE`]
-//! after such an answer, reads of the same geometry return the cached snapshot without asking
-//! the backend again.
+//! after such an answer, a passive read ([`ReferenceScreenCache::read_passive`], a route that
+//! polls the screen) of the same geometry returns the cached snapshot without asking the backend
+//! again. [`ReferenceScreenCache::read`] is never throttled: a caller that wrote input, or decides
+//! whether to write, must see the screen as it is now.
 //!
 //! A session's reconstruction is dropped after [`REFERENCE_SCREEN_CACHE_TTL`] without reads.
 
@@ -35,8 +37,8 @@ use super::types::ReferenceScreenSnapshot;
 /// How long a session's reconstruction is kept without a read.
 pub const REFERENCE_SCREEN_CACHE_TTL: Duration = Duration::from_secs(60);
 
-/// How long a read answered by a backend's whole history is served from the memo without
-/// asking the backend again.
+/// How long a read answered by a backend's whole history is served from the memo to passive
+/// reads without asking the backend again.
 pub const WHOLE_HISTORY_THROTTLE: Duration = Duration::from_secs(2);
 
 /// Which step of a screen read failed; callers map each to their own refusal.
@@ -119,10 +121,33 @@ impl ReferenceScreenCache {
     }
 
     /// The pane's screen, as an uncached replay of its retained history would render it.
+    ///
+    /// Never throttled: the answer and control flows read after their own keystrokes, and the
+    /// mutation guards read before deciding to type.
     pub async fn read(
         self: &Arc<Self>,
         backend: &dyn RemoteSessionBackend,
         session_id: &str,
+    ) -> Result<ReferenceScreenSnapshot, ReferenceScreenReadError> {
+        self.read_with(backend, session_id, false).await
+    }
+
+    /// [`Self::read`] for a route that only polls the screen. Within [`WHOLE_HISTORY_THROTTLE`]
+    /// of a whole-history answer it returns the memo, so it may be up to that long behind the
+    /// pane. Never use it for a read that must observe input or decide whether to write.
+    pub async fn read_passive(
+        self: &Arc<Self>,
+        backend: &dyn RemoteSessionBackend,
+        session_id: &str,
+    ) -> Result<ReferenceScreenSnapshot, ReferenceScreenReadError> {
+        self.read_with(backend, session_id, true).await
+    }
+
+    async fn read_with(
+        self: &Arc<Self>,
+        backend: &dyn RemoteSessionBackend,
+        session_id: &str,
+        passive: bool,
     ) -> Result<ReferenceScreenSnapshot, ReferenceScreenReadError> {
         let details = backend
             .describe_session(session_id)
@@ -134,9 +159,10 @@ impl ReferenceScreenCache {
         let cached = guard.take().filter(|cached| cached.geometry == geometry);
 
         if let Some(mut cached) = cached {
-            if cached
-                .last_whole_at
-                .is_some_and(|answered| answered.elapsed() < WHOLE_HISTORY_THROTTLE)
+            if passive
+                && cached
+                    .last_whole_at
+                    .is_some_and(|answered| answered.elapsed() < WHOLE_HISTORY_THROTTLE)
             {
                 increment(Counter::ScreenLegacyThrottled);
                 let snapshot = cached.snapshot.clone();
@@ -165,6 +191,7 @@ impl ReferenceScreenCache {
                         }
                     }
                     Resume::Whole(history) => {
+                        // Counts every whole-history answer, including the shortcut below.
                         increment(Counter::ScreenWhole);
                         let answered = tokio::time::Instant::now();
                         if history.history_end_sequence == Some(end) {
@@ -556,12 +583,14 @@ mod tests {
             self.attaches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.inner.attach_with_sequence(session_id, None)
         }
+        /// Echoes the input as pane output, as a terminal does.
         fn write_input<'a>(
             &'a self,
-            session_id: &'a str,
+            _session_id: &'a str,
             data: &'a [u8],
         ) -> BoxFuture<'a, Result<(), String>> {
-            self.inner.write_input(session_id, data)
+            self.inner.publish(data);
+            Box::pin(async { Ok(()) })
         }
         fn resize<'a>(
             &'a self,
@@ -588,7 +617,7 @@ mod tests {
         let expected = uncached(&backend.inner).await;
 
         for _ in 0..100 {
-            assert_eq!(cache.read(&backend, SESSION).await.expect("read"), expected);
+            assert_eq!(cache.read_passive(&backend, SESSION).await.expect("read"), expected);
             tokio::time::sleep(Duration::from_secs(3)).await;
         }
 
@@ -607,7 +636,7 @@ mod tests {
 
         let started = tokio::time::Instant::now();
         for _ in 0..100 {
-            assert_eq!(cache.read(&backend, SESSION).await.expect("read"), expected);
+            assert_eq!(cache.read_passive(&backend, SESSION).await.expect("read"), expected);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
@@ -621,23 +650,61 @@ mod tests {
         let backend = WholeHistoryBackend::new(40, 8);
         backend.inner.publish(b"line one\r\nline two\r\n");
         let cache = ReferenceScreenCache::new();
-        cache.read(&backend, SESSION).await.expect("first");
+        cache.read_passive(&backend, SESSION).await.expect("first");
         tokio::time::sleep(Duration::from_secs(3)).await;
 
         backend.inner.publish(b"\x1b]2;renamed\x07line three\r\n\x1b[2;1H\x1b[2Kreplaced two");
-        let changed = cache.read(&backend, SESSION).await.expect("changed");
+        let changed = cache.read_passive(&backend, SESSION).await.expect("changed");
         assert_eq!(changed, uncached(&backend.inner).await);
         assert!(changed.text.contains("replaced two"));
         assert_eq!(cache.mirrors_built(), 2, "a whole history that ends later is replayed");
 
-        // Inside the throttle the memo answers, even though output arrived.
+        // Inside the throttle a passive poll gets the memo, even though output arrived...
         backend.inner.publish(b"\r\nline four");
-        assert_eq!(cache.read(&backend, SESSION).await.expect("throttled"), changed);
-
+        assert_eq!(cache.read_passive(&backend, SESSION).await.expect("throttled"), changed);
+        // ...and once it has passed, the poll catches up.
         tokio::time::sleep(WHOLE_HISTORY_THROTTLE).await;
-        let caught_up = cache.read(&backend, SESSION).await.expect("caught up");
+        let caught_up = cache.read_passive(&backend, SESSION).await.expect("caught up");
         assert_eq!(caught_up, uncached(&backend.inner).await);
         assert!(caught_up.text.contains("line four"));
+
+        // An interactive read is never throttled, even right after a whole-history answer.
+        backend.inner.publish(b"\r\nline five");
+        let interactive = cache.read(&backend, SESSION).await.expect("interactive");
+        assert_eq!(interactive, uncached(&backend.inner).await);
+        assert!(interactive.text.contains("line five"));
+    }
+
+    /// The answer flow: a fresh read, a keystroke, then polls every 50 ms for up to 1.5 s until
+    /// the form opens. On a legacy-owned session every one of those reads lands inside the
+    /// throttle window of the read before it, and each must still show the pane as it is.
+    #[tokio::test(start_paused = true)]
+    async fn an_interactive_read_after_an_input_write_sees_the_new_screen_inside_the_throttle() {
+        let backend = WholeHistoryBackend::new(50, 10);
+        backend.inner.publish(b"Approve the command?\r\n> 1. Yes\r\n  2. No\r\n");
+        let cache = ReferenceScreenCache::new();
+        cache.read_passive(&backend, SESSION).await.expect("poll");
+        let before = cache.read_passive(&backend, SESSION).await.expect("whole answer arms the throttle");
+        let before_answer = cache.read(&backend, SESSION).await.expect("fresh read before the keystroke");
+        assert_eq!(before_answer, before);
+
+        backend.write_input(SESSION, b"\r\nanswered: yes\r\n$ ").await.expect("keystroke");
+        let mut seen = None;
+        for poll in 1..=30 {
+            let screen = cache.read(&backend, SESSION).await.expect("poll after the keystroke");
+            if screen.text.contains("answered: yes") {
+                seen = Some((poll, screen));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let (poll, after) = seen.expect("the answer flow never saw its own keystroke within 1.5 s");
+        assert_eq!(poll, 1, "the first read after the keystroke was served from the memo");
+        assert_ne!(after, before);
+        assert_eq!(after, uncached(&backend.inner).await);
+        // A passive poll right after is served the newer screen, not the pre-keystroke one.
+        assert_eq!(cache.read_passive(&backend, SESSION).await.expect("passive poll"), after);
     }
 
     #[tokio::test(start_paused = true)]
@@ -645,12 +712,12 @@ mod tests {
         let backend = WholeHistoryBackend::new(40, 8);
         backend.inner.publish(b"before resize\r\n");
         let cache = ReferenceScreenCache::new();
-        cache.read(&backend, SESSION).await.expect("first");
-        cache.read(&backend, SESSION).await.expect("whole answer arms the throttle");
+        cache.read_passive(&backend, SESSION).await.expect("first");
+        cache.read_passive(&backend, SESSION).await.expect("whole answer arms the throttle");
 
         backend.inner.resize(30, 6);
         backend.inner.publish(b"after resize");
-        let resized = cache.read(&backend, SESSION).await.expect("resized");
+        let resized = cache.read_passive(&backend, SESSION).await.expect("resized");
 
         assert_eq!(resized, uncached(&backend.inner).await);
         assert_eq!((resized.cols, resized.rows), (30, 6));
