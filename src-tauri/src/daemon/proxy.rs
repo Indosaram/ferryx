@@ -708,7 +708,6 @@ impl LegacyPeer {
         &self,
         id: &str,
     ) -> Result<Option<crate::remote::backend::RecoveryStream>, String> {
-        use crate::remote::backend::RemoteRecoveryStatus;
         let details = match self
             .send_request(&DaemonRequest::RemoteSessionDetails {
                 session_id: id.into(),
@@ -750,6 +749,7 @@ impl LegacyPeer {
                     session_id: id.into(),
                     after_sequence: None,
                     control_only: false,
+                    binary_output: false,
                 };
                 let mut wire = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
                 wire.push(b'\n');
