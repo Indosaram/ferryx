@@ -917,11 +917,11 @@ export const RemoteWorkspaceMirror: React.FC<RemoteWorkspaceMirrorProps> = ({
   const [dictateSessionId, setDictateSessionId] = useState<string | null>(null);
   const activeSessionId = model.context.activeTerminal?.sessionId ?? null;
   const sessionRows = sessionVoice && voiceSessions.length > 0 ? (
-    <div data-testid="remote-session-rows" role="list" aria-label="Sessions" className="flex shrink-0 flex-col gap-0.5 border-b border-chat-border px-2 py-2">
+    <ul data-testid="remote-session-rows" aria-label="Sessions" className="m-0 flex shrink-0 list-none flex-col gap-0.5 border-b border-chat-border px-2 py-2">
       {voiceSessions.map((session) => {
         const tab = paneTabs.find((candidate) => candidate.sessionId === session.sessionId);
         return (
-          <div role="listitem" key={session.sessionId}>
+          <li key={session.sessionId}>
             <RemoteSessionRow
               sessionId={session.sessionId}
               title={session.label}
@@ -934,10 +934,10 @@ export const RemoteWorkspaceMirror: React.FC<RemoteWorkspaceMirrorProps> = ({
               }}
               onDictate={() => setDictateSessionId(session.sessionId)}
             />
-          </div>
+          </li>
         );
       })}
-    </div>
+    </ul>
   ) : null;
   const voiceSheet = sessionVoice ? (
     <MultiTargetVoiceSheet
