@@ -47,8 +47,13 @@ function send(backendSessionId: string, key: string, episodeId: string | null | 
     (error: unknown) => {
       const code = isStructuredIpcError(error) ? error.code : undefined;
       noteAck(backendSessionId, "error", code);
-      if (code === "SESSION_NOT_FOUND" || attempt >= MAX_ATTEMPTS) {
+      if (code === "SESSION_NOT_FOUND") {
         setState(backendSessionId, key, "stopped");
+        return;
+      }
+      if (attempt >= MAX_ATTEMPTS) {
+        // Give up this round but forget the key, so a later focus or input starts one new round.
+        sessions.get(backendSessionId)?.delete(key);
         return;
       }
       const timer = setTimeout(() => {
@@ -62,13 +67,17 @@ function send(backendSessionId: string, key: string, episodeId: string | null | 
 
 /**
  * Tells the daemon the user has seen this outcome, once per `key`: repeat calls for an outcome that
- * is sent, acknowledged or given up on are skipped. A transient failure retries after 2, 4, 8 and
- * 16 s; a session the daemon no longer knows is not retried.
+ * is in flight, acknowledged or gone from the daemon are skipped, and refresh its recency. A transient
+ * failure retries after 2, 4, 8 and 16 s; after the fifth the key is forgotten, so the next trigger
+ * starts a new bounded round. A session the daemon no longer knows is never retried.
  */
 export function acknowledgeOutcomeOnce(backendSessionId: string, key: string | null, episodeId?: string | null): void {
   if (key === null) return;
   let keys = sessions.get(backendSessionId);
-  if (keys?.has(key)) {
+  const known = keys?.get(key);
+  if (keys && known !== undefined) {
+    keys.delete(key);
+    keys.set(key, known);
     noteAck(backendSessionId, "skipped");
     return;
   }

@@ -92,8 +92,25 @@ describe("acknowledgeOutcomeOnce", () => {
     );
 
     acknowledgeOutcomeOnce("backend-1", "ep-1", "ep-1");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ack).toHaveBeenCalledTimes(6);
+  });
+
+  it("starts one new bounded round for a key whose transient retries ran out", async () => {
+    ack.mockRejectedValue(transient);
+    acknowledgeOutcomeOnce("backend-1", "done:1");
     await vi.runAllTimersAsync();
     expect(ack).toHaveBeenCalledTimes(5);
+
+    ack.mockReset().mockResolvedValue(undefined);
+    acknowledgeOutcomeOnce("backend-1", "done:1");
+    acknowledgeOutcomeOnce("backend-1", "done:1");
+    await vi.runAllTimersAsync();
+    expect(ack).toHaveBeenCalledTimes(1);
+
+    acknowledgeOutcomeOnce("backend-1", "done:1");
+    await vi.runAllTimersAsync();
+    expect(ack).toHaveBeenCalledTimes(1);
   });
 
   it("does not retry SESSION_NOT_FOUND", async () => {
@@ -136,5 +153,22 @@ describe("acknowledgeOutcomeOnce", () => {
     await vi.runAllTimersAsync();
     expect(ack).toHaveBeenCalledTimes(10);
     expect(ack).toHaveBeenLastCalledWith("backend-1", "ep-0");
+  });
+
+  it("keeps a recently skipped key over older ones", async () => {
+    for (let i = 0; i < 8; i += 1) acknowledgeOutcomeOnce("backend-1", `ep-${i}`, `ep-${i}`);
+    acknowledgeOutcomeOnce("backend-1", "ep-0", "ep-0");
+    acknowledgeOutcomeOnce("backend-1", "ep-8", "ep-8");
+    await vi.runAllTimersAsync();
+    expect(ack).toHaveBeenCalledTimes(9);
+
+    acknowledgeOutcomeOnce("backend-1", "ep-0", "ep-0");
+    await vi.runAllTimersAsync();
+    expect(ack).toHaveBeenCalledTimes(9);
+
+    acknowledgeOutcomeOnce("backend-1", "ep-1", "ep-1");
+    await vi.runAllTimersAsync();
+    expect(ack).toHaveBeenCalledTimes(10);
+    expect(ack).toHaveBeenLastCalledWith("backend-1", "ep-1");
   });
 });

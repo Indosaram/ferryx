@@ -147,6 +147,13 @@ interface GeometryState {
   scaleFactor: number;
 }
 
+/** Identifies an outcome the user may not have seen when the activity carries no daemon key. */
+function localOutcomeAckKey(activity: TerminalActivity | undefined): string | null {
+  if (!activity) return null;
+  const unseen = activity.state === "done" || activity.state === "waiting" || activity.failed === true || activity.outcome != null;
+  return unseen ? `local:${activity.state}:${activity.outcome ?? ""}:${activity.episodeAtMs ?? ""}` : null;
+}
+
 function isGeometryEqual(a: GeometryState | null, b: GeometryState | null): boolean {
   if (!a || !b) return false;
   return (
@@ -682,10 +689,12 @@ export function NativeTerminalPane({
   const sessionRef = useRef(session);
   useLayoutEffect(() => { sessionRef.current = session; }, [session]);
   // Each outcome is acknowledged once (agentOutcomeAck); focus and input handlers read the current one.
+  // Screen-rule activity has no daemon episode or completion time, so the pane keys it locally and
+  // sends no expected episode: the daemon then clears whatever outcome the program reported.
   const activityEpisodeId = activity?.episodeId ?? undefined;
   const activityAckKey = agentOutcomeKey({
     episodeId: activityEpisodeId, outcome: activity?.outcome, completedAtMs: activity?.completedAtMs,
-  });
+  }) ?? localOutcomeAckKey(activity);
   const activityAckRef = useRef({ key: activityAckKey, episodeId: activityEpisodeId });
   useLayoutEffect(() => {
     activityAckRef.current = { key: activityAckKey, episodeId: activityEpisodeId };
