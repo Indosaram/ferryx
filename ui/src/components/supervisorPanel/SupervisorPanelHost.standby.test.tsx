@@ -7,6 +7,7 @@ import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import type { PanelSnapshot, WorkItem } from "../../lib/supervisorPanel/contract";
 import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
 import { holderFailureText } from "./HolderBanner";
+import { localTimeLabel } from "./PanelSurface";
 import { SupervisorPanelHost, type SupervisorPanelHostProps } from "./SupervisorPanelHost";
 
 afterEach(() => {
@@ -212,12 +213,18 @@ describe("SupervisorPanelHost on a standby paired to the holder", () => {
     expect(composer()).toBeDisabled();
   });
 
-  it("dates the workspace header by the holder's last answer while it is unreachable", async () => {
-    setHub(standbyHub({ holderView: { reachedAtMs: NOW - 300_000, error: { code: "SUPERVISOR_UNAVAILABLE", message: "" } } }));
+  it("dates the header and the banner by the holder's last answer while it is unreachable", async () => {
+    setHub(standbyHub());
     renderHost("workspace");
     await screen.findAllByTestId("work-row");
-    const header = screen.getByTestId("supervisor-connection");
-    expect(header.textContent).not.toContain("just now");
+    cleanup();
+    setHub(standbyHub({ holderView: { reachedAtMs: NOW - 300_000, error: { code: "SUPERVISOR_UNAVAILABLE", message: "" } } }));
+    const load = vi.fn(() => Promise.reject({ code: "SUPERVISOR_UNAVAILABLE", message: "the holder did not answer" }));
+    renderHost("workspace", { load });
+    await waitFor(() => expect(load).toHaveBeenCalled());
+    await screen.findAllByTestId("work-row");
+    expect(screen.getByTestId("supervisor-connection")).toHaveTextContent("Updated 5 min ago");
+    expect(banner()).toHaveTextContent(`Showing what it reported at ${localTimeLabel(NOW - 300_000)}`);
   });
 
   it("asks to re-pair when the holder refuses with SUPERVISOR_HOLDER_REPAIR_REQUIRED", async () => {
