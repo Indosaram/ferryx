@@ -766,9 +766,10 @@ impl LegacyPeer {
                 }
                 let (feed, receiver) = tokio::sync::watch::channel(None);
                 let feed = Arc::new(feed);
-                self.recovery_feeds
-                    .lock()
-                    .insert(id.to_owned(), Arc::downgrade(&feed));
+                let mut feeds = self.recovery_feeds.lock();
+                feeds.retain(|_, feed| feed.strong_count() > 0);
+                feeds.insert(id.to_owned(), Arc::downgrade(&feed));
+                drop(feeds);
                 // The attach stream supplies its own initial status, avoiding a stale independent
                 // Describe snapshot racing the subscription. The task owns both halves, so the
                 // predecessor subscription closes as soon as the task ends.
