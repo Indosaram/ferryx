@@ -391,7 +391,10 @@ once that renew is granted. No other machine sees a free lease during the handov
   nothing.
 - Phone routes (`POST /api/v1/supervisor/start`, supervisor requests, conversation, memory,
   pause) answer HTTP 409 `SUPERVISOR_STANDBY` with details `{holderMachineId, holderLabel}`, and
-  the phone switches to the holder.
+  the phone switches to the holder. Phones and the web app never use the peer routes below.
+- The desktop app on a standby is a full remote view of the holder's supervisor: it reads,
+  converses and controls the holder over the paired channel (see "The desktop app on a
+  standby" below). Its own daemon never opens the hub database for these calls.
 - `supervisor.request` from the owner's CLI or MCP is forwarded to the holder, and so are
   observations of this machine's own panes (keystrokes, relayed input, worker reports;
   `POST /api/v1/supervisor/observe` on the holder). The holder supervises the standby's panes.
@@ -433,6 +436,70 @@ once that renew is granted. No other machine sees a free lease during the handov
   device cannot pull a checkpoint), and excluding the device in Settings still refuses it.
   Phones and the web app keep following the switch and the allowlist on every route,
   including these.
+
+#### The desktop app on a standby
+
+The holder serves three routes to a standby desktop of the same account:
+
+| route | body | what it runs on the holder |
+| --- | --- | --- |
+| `POST /api/v1/supervisor/peer/read` | one supervisor read `{view, ...}` | the snapshot, panel, PR lane, conversation pages, memory or transcript |
+| `POST /api/v1/supervisor/peer/converse` | `{text, mentions, requestId, questionId}` | one owner message from the standby's composer, answered on the app channel once the turn ends (300 s budget) |
+| `POST /api/v1/supervisor/peer/control` | one tagged `{action, ...}` | `setPaused`, `globalPause`, `goal`, `handOver`, `answer`, `stop`, `team` (any other agent-control operation on a pane), `undo`, `setup`, `settings`, `engine`, `dispatch` |
+
+- **Transport.** The routes are end-to-end only (`relay_server::E2E_ONLY_ROUTES`, with Mail):
+  the relay's plaintext proxy refuses them and the standby never sends them to a direct origin.
+  They are advertised as the `supervisorPeerV1` capability. A grant without the machine attach
+  key is refused on the standby before anything is sent, as 409
+  `SUPERVISOR_HOLDER_REPAIR_REQUIRED` naming the holder: pair the machine again.
+- **Who is served.** The same-account machine rule of `http_machine_peer`: an enrolled machine
+  of this account is served even with "allow agent control" off and outside the restricted
+  allowlist, unless the owner excluded it in Settings; any other device follows the switch and
+  its allowlist. Scope and permission still apply (a view-only device cannot converse or
+  control). The holder's `/api/v1/events` machine socket decides prompt bodies on
+  `panel.session` frames by the same rule (`machine_peer_permitted`), asked again for every
+  frame, and so do paired browser commands. A daemon that is itself on standby answers these
+  routes with `SUPERVISOR_STANDBY`.
+- **Attribution.** The holder runs each call on its own hub, never forwarding it again, and
+  records it as the caller machine (`peer:<machineId>`, adapter `desktop`). A goal change
+  pushed to the holder's clients carries that `by`.
+- **Forwarding table.** On a standby the daemon sends these desktop calls to the holder, once
+  each through the holder link (its single grant repair is the only retry; a lost answer is
+  reported, never resent):
+
+  | desktop call | peer route |
+  | --- | --- |
+  | supervisor snapshot; supervisor reads except `fleet` and `role` | `read` |
+  | converse | `converse` |
+  | lane pause/resume (not from a process inside a pane), global pause, goal steer, hand-over, action undo, setup, settings, engine, dispatch | `control` |
+  | the owner's own agent control (answer, stop, other operations) on a pane of the holder, or of a machine only the holder has paired | `control` (`team`) |
+
+  `fleet` and `role` reads, agent control of a machine this standby has paired itself, and fenced
+  supervisor requests stay local. Lane lifecycle and `supervisor.request` keep their own
+  forwarding paths. Nothing is forwarded when this machine is the holder or unleased.
+- **Session refs.** The holder names its own panes `local:<id>`, this standby by
+  `selfHostIdOnHolder` and every other machine by its own paired-host id; the standby names the
+  holder by its paired-host id and itself `local`. The holder's `peer/read` snapshot carries
+  `hostMachines` (`{hostId: machineId}`) and `selfHostIdOnHolder`; the standby uses the last
+  snapshot it read to rewrite holder answers into its own names and every host or mention it
+  sends into the holder's. A pane host the holder has no name for is refused before anything is
+  sent: `REMOTE_HOST_UNMAPPED` (on the holder: 409 with `details.hostId`), or
+  `INVENTORY_INCOMPLETE` when the holder could not read its paired-host inventory.
+- **Offline and outdated holder.** The snapshot on a standby keeps this machine's lease fields
+  in `hub` and takes `lanes`, `watched`, `actions` and `supervisor` from the holder. When the
+  holder cannot be read, the last holder view read stays in place and `hub.holderView` says
+  when it was read and why the holder is not reached now; the panel is never blanked. Calls
+  fail with typed codes naming the holder where known:
+  - `SUPERVISOR_UNAVAILABLE`: the holder could not be reached;
+  - `SUPERVISOR_HOLDER_OUTDATED`: the holder runs a release without the peer routes (no
+    `supervisorPeerV1`, or a route answered an untyped 404/405); update it;
+  - `SUPERVISOR_HOLDER_REPAIR_REQUIRED`: the grant has no end-to-end key; pair again;
+  - `SUPERVISOR_STANDBY`: this machine is not paired to the holder (see the pairing bullets
+    above).
+
+  The holder's own typed refusals (for example `NOT_FOUND` for a goal, or `SUPERVISOR_STANDBY`
+  with `{holderMachineId, holderLabel}` from a holder that just lost the lease) cross the paired
+  channel with their code.
 
 #### The saved account session
 
@@ -586,6 +653,8 @@ The supervisor snapshot's `hub` object reports:
 | `unreachableHosts` | `[{host, reason}]`, `host` null for this machine | machines the holder could not push its fence to; their sessions wait |
 | `unmappedHosts` | `[string]` | host ids from an imported checkpoint this machine cannot map |
 | `adoptable` | `[{goalId, title, supervisorId, fromMachine}]`; absent when empty | open goals of this machine's archived supervisor not adopted yet |
+| `holderView` | `{reachedAtMs, error}`; standby only | when the holder's view shown was read (`reachedAtMs`, ms since the epoch; null if never) and why the last read failed (`error` `{code, message}`; null when it succeeded) |
+| `selfHostIdOnHolder` | string or null; standby only | this machine's paired-host id on the holder, from the last holder snapshot read; null when the holder has not paired it or was never read |
 
 The fields marked "absent" are omitted, not null. A daemon without lease support sends none of
 these fields and runs its own supervisor as before.
