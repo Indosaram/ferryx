@@ -183,6 +183,22 @@ pub enum Operation {
         operation: String,
         body: serde_json::Value,
     },
+    /// A standby desktop's read of the holder's supervisor (`POST supervisor/peer/read`,
+    /// `supervisorPeerV1`): the snapshot, panel, PR lane, conversation, memory or transcript.
+    /// End-to-end only, like the other two peer operations.
+    SupervisorRead {
+        request: crate::daemon::protocol::SupervisorReadAction,
+    },
+    /// One owner message from a standby desktop's composer for the holder's supervisor
+    /// (`POST supervisor/peer/converse`): `{text, mentions, requestId, questionId}`.
+    SupervisorConverse {
+        input: serde_json::Value,
+    },
+    /// One panel control from a standby desktop run on the holder
+    /// (`POST supervisor/peer/control`): a tagged `action` such as `setPaused` or `handOver`.
+    SupervisorControl {
+        action: serde_json::Value,
+    },
     /// Sealed remote vault lease request (`POST /api/v1/vault/lease`, `vaultRemoteLeaseV1`).
     VaultLeaseRequest {
         request: crate::vault::remote_lease::VaultLeaseRequestV1,
@@ -347,6 +363,11 @@ impl From<super::inventory::InventoryError> for ClientError {
 }
 type Result<T> = std::result::Result<T, ClientError>;
 
+/// `^[A-Z0-9_]{1,64}$`: the shape of every wire error code.
+fn is_wire_code(code: &str) -> bool {
+    (1..=64).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
 /// Remote prose and arbitrary detail keys never cross the native boundary.
 /// Request IDs have already been constrained to UUIDs by the wire decoder.
 fn project_remote_error(error: m::MachineError) -> m::MachineError {
@@ -432,9 +453,21 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
         | "HANDOVER_BUSY"
         | "SPAWN_FAILED"
         | "STALE_SUPERVISOR_FENCE" => error.code.as_str(),
+        // A supervisor wire code (the hub contract maps it to a status other than 500): a
+        // standby's forwarded call reports the holder's typed refusal, not a generic one. Only
+        // a code of the wire shape passes; the contract's prefix rules accept any suffix.
+        code if is_wire_code(code) && ferryx_hub::supervisor::request::status_for_code(code) != 500 => code,
         _ => "PAIRED_HOST_REMOTE_ERROR",
     };
     let mut details = serde_json::Map::new();
+    // A standby refusal names the holder to switch to (machine id and label only).
+    if code == ferryx_hub::holder::SUPERVISOR_STANDBY {
+        for key in ["holderMachineId", "holderLabel"] {
+            if let Some(value) = error.details.get(key).and_then(serde_json::Value::as_str) {
+                details.insert(key.into(), value.into());
+            }
+        }
+    }
     // The agent-control access refusal's fixed marker (no remote prose): a standby keys its
     // grant repair on it.
     if code == "FORBIDDEN" && crate::agent_control::policy::is_agent_control_refusal(&error.details)
@@ -537,6 +570,10 @@ struct Route {
     /// Set by the transport when the host answered the conflict status this route accepts, so
     /// the decoder can tell an accepted write from a stale-base answer carrying the same shape.
     saw_conflict: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Carried only inside the host's end-to-end encrypted session: a lease without the machine
+    /// attach key is refused (`REPAIR_REQUIRED`) before anything is sent, never downgraded to
+    /// the relay's plaintext proxy or a direct origin.
+    e2e_only: bool,
 }
 impl Operation {
     pub fn is_mutation(&self) -> bool {
@@ -555,6 +592,8 @@ impl Operation {
                 | Self::SupervisorRequest { .. }
                 | Self::SupervisorObserve { .. }
                 | Self::LaneLifecycle { .. }
+                | Self::SupervisorConverse { .. }
+                | Self::SupervisorControl { .. }
         )
     }
 
@@ -582,6 +621,7 @@ impl Operation {
             budget_secs: None,
             conflict_is_answer: false,
             saw_conflict: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            e2e_only: false,
         };
         let mut path;
         match self {
@@ -638,6 +678,24 @@ impl Operation {
                 r.capability = Some(
                     crate::remote::server::supervisor_api::SUPERVISOR_LANE_LIFECYCLE_CAPABILITY,
                 );
+            }
+            Self::SupervisorRead { .. } => {
+                path = "supervisor/peer/read";
+                r.capability = Some(crate::remote::server::supervisor_api::SUPERVISOR_PEER_CAPABILITY);
+                r.e2e_only = true;
+            }
+            Self::SupervisorConverse { .. } => {
+                path = "supervisor/peer/converse";
+                r.capability = Some(crate::remote::server::supervisor_api::SUPERVISOR_PEER_CAPABILITY);
+                r.e2e_only = true;
+                // The holder answers once the supervisor's turn ends, as the desktop's own
+                // converse does.
+                r.budget_secs = Some(300);
+            }
+            Self::SupervisorControl { .. } => {
+                path = "supervisor/peer/control";
+                r.capability = Some(crate::remote::server::supervisor_api::SUPERVISOR_PEER_CAPABILITY);
+                r.e2e_only = true;
             }
             Self::Directories {
                 path: p,
@@ -1040,10 +1098,18 @@ impl Operation {
                 );
             }
             Self::SupervisorRequest { envelope: body }
-            | Self::SupervisorObserve { observation: body } => {
+            | Self::SupervisorObserve { observation: body }
+            | Self::SupervisorConverse { input: body }
+            | Self::SupervisorControl { action: body } => {
                 r.method = Method::POST;
                 r.body = Some(
                     serde_json::to_vec(body).map_err(|_| ClientError::local("INVALID_REQUEST"))?,
+                );
+            }
+            Self::SupervisorRead { request } => {
+                r.method = Method::POST;
+                r.body = Some(
+                    serde_json::to_vec(request).map_err(|_| ClientError::local("INVALID_REQUEST"))?,
                 );
             }
             Self::LaneLifecycle { operation, body } => {
@@ -1105,6 +1171,7 @@ impl Operation {
                     | Self::FileWrite { .. }
                     | Self::FileList { .. }
                     | Self::FileMkdir { .. }
+                    | Self::SupervisorRead { .. }
             )
             || matches!(
                 self,
@@ -1446,6 +1513,14 @@ pub struct PairedMachineEvents {
     pub reference_host_id: Option<String>,
 }
 
+/// A live holder events socket for a standby's supervisor relay
+/// ([`MachineClient::open_supervisor_events`]). Holding the lease keeps it bound to the
+/// generation that authorized it.
+pub struct PairedEventsStream {
+    pub socket: super::secure_http::PairedSocket,
+    pub lease: CredentialLease,
+}
+
 /// Transport route taken by a remote desktop socket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoteDesktopRoute {
@@ -1545,6 +1620,7 @@ impl MachineClient {
             budget_secs: Some(30),
             conflict_is_answer: false,
             saw_conflict: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            e2e_only: false,
         };
         super::direct_client::ensure_direct(
             &self.http,
@@ -2062,6 +2138,38 @@ impl MachineClient {
         Ok(PairedDagStream { socket, lease })
     }
 
+    /// The paired host's `/api/v1/events` machine socket for a standby desktop's supervisor
+    /// relay, over end-to-end transport only: a generation paired without the machine attach
+    /// key is refused (`REPAIR_REQUIRED`) before anything is opened, never downgraded to the
+    /// plaintext relay socket [`Self::open_relay_socket`] falls back to.
+    pub async fn open_supervisor_events(
+        &self,
+        service: &PairedHostService,
+        host_id: String,
+        generation: Epoch,
+    ) -> Result<PairedEventsStream> {
+        let (host, lease) = service.capture_operation(host_id, generation).await?;
+        if lease.attach().is_none() {
+            return Err(ClientError::local("REPAIR_REQUIRED"));
+        }
+        let (socket, _) = self
+            .open_socket(
+                &host,
+                &lease,
+                &["api", "v1", "events"].map(str::to_owned),
+                &[],
+                MACHINE_EVENTS_SOCKET_TARGET,
+                MACHINE_EVENTS_MAX_FRAME_BYTES,
+            )
+            .await?;
+        // A forget or re-pair during the upgrade must not leave a live stream authorized by a
+        // retired credential.
+        service
+            .current_generation(host.host_id.clone(), generation)
+            .await?;
+        Ok(PairedEventsStream { socket, lease })
+    }
+
     /// Opens the paired host's machine event socket (`/api/v1/events`).
     ///
     /// The capability round trip runs through the same executor as every machine operation,
@@ -2370,6 +2478,12 @@ impl MachineClient {
         route: &Route,
         directory: bool,
     ) -> Result<(Vec<u8>, Option<String>)> {
+        if route.e2e_only {
+            let attach = lease
+                .attach()
+                .ok_or_else(|| ClientError::local("REPAIR_REQUIRED"))?;
+            return self.http_secure(host, attach, lease, route, directory).await;
+        }
         let base = super::direct_client::request_base(host)?;
         if base.direct_epoch.is_none() {
             return self
@@ -2749,6 +2863,10 @@ impl MachineClient {
         let (host, lease) = service
             .capture_operation(request.host_id.clone(), request.generation)
             .await?;
+        // Checked before the capability probe, so nothing at all leaves for such a host.
+        if route.e2e_only && lease.attach().is_none() {
+            return Err(ClientError::local("REPAIR_REQUIRED"));
+        }
         let cache_key = capabilities_cache_key(&host);
         let bypass_cache = matches!(request.operation, Operation::Capabilities);
         let (caps, from_cache) = match (!bypass_cache)
@@ -3293,7 +3411,10 @@ fn map_result(
         Operation::Browser { .. } => OperationResult::Browser(decode(bytes)?),
         Operation::SupervisorRequest { .. }
         | Operation::SupervisorObserve { .. }
-        | Operation::LaneLifecycle { .. } => OperationResult::Supervisor(decode(bytes)?),
+        | Operation::LaneLifecycle { .. }
+        | Operation::SupervisorRead { .. }
+        | Operation::SupervisorConverse { .. }
+        | Operation::SupervisorControl { .. } => OperationResult::Supervisor(decode(bytes)?),
         Operation::VaultLeaseRequest { .. } => OperationResult::VaultLeaseGrant(decode(bytes)?),
         Operation::VaultRevocationPage { .. } => {
             OperationResult::VaultRevocationPage(decode(bytes)?)

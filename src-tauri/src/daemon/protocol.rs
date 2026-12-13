@@ -877,6 +877,10 @@ pub enum SupervisorReadAction {
         #[serde(default)]
         cursor: Option<i64>,
     },
+    /// The supervisor snapshot (`DaemonRequest::SupervisorSnapshot`'s answer): lanes, watched
+    /// panes, actions and the unified supervisor. A holder serving a standby's paired read adds
+    /// `selfHostIdOnHolder` and `hostMachines` to it.
+    Snapshot,
     /// The panel snapshot (`PanelSnapshot`): sessions, handling, log, rules, decisions.
     Panel,
     /// The pull-request lane (`PrLane`): PRs ordered by who acts next, plus the `gh` outage.

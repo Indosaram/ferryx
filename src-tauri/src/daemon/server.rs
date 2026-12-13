@@ -5541,6 +5541,14 @@ impl DaemonServer {
                     }
                 }
             });
+            // On a standby, the lease holder's panel frames reach the desktop the same way.
+            let holder_tx = remote_event_tx.clone();
+            runtime.spawn(crate::hub_runtime::relay_holder_events(
+                paired_hosts.clone(),
+                Arc::new(move |event: &'static str, payload: serde_json::Value| {
+                    let _ = holder_tx.send(DaemonRemoteEvent { event: event.to_owned(), payload });
+                }),
+            ));
             // A session's state transition (a new session included) reaches the desktop panel as
             // `panel.session` with its fresh fleet entry, as owner machine sockets get it. It goes
             // straight to the desktop, not the owner channel, which machine sockets also forward.
@@ -9211,6 +9219,13 @@ impl DaemonServer {
                     } else {
                         None
                     };
+                    // A pane process's agent control of a paired pane keeps the paired path the
+                    // holder's agent-control switch gates, on standby too.
+                    let pane_peer = pause_peer_refusal.is_some()
+                        || (is_local
+                            && matches!(req.as_ref(), Ok(DaemonRequest::AgentControl { host_id: Some(_), .. }))
+                            && crate::hub_runtime::on_standby()
+                            && self.supervisor_peer_refusal(origin).await.is_some());
                     let retirement_guard = if holds_retirement_guard {
                         match self
                             .handover_manager
@@ -9283,10 +9298,29 @@ impl DaemonServer {
                     } else { None };
                     let mut commit_reply_sent: Option<tokio::sync::oneshot::Sender<()>> = None;
                     let mut caller_gone = false;
+                    // On standby the lease holder answers the owner's supervisor calls; a
+                    // refused or busy request never goes out. Boxed for the poll frame size.
+                    let mut holder_answer = match req.as_ref() {
+                        Ok(request)
+                            if is_local
+                                && busy_refusal.is_none()
+                                && recovery_refusal.is_none()
+                                && peer_refusal.is_none() =>
+                        {
+                            Box::pin(crate::hub_runtime::holder_response(
+                                self.remote_state(),
+                                request,
+                                pane_peer,
+                            ))
+                            .await
+                        }
+                        _ => None,
+                    };
                     let resp = match req {
                 _ if busy_refusal.is_some() => busy_refusal.take().expect("checked above"),
                 _ if recovery_refusal.is_some() => recovery_refusal.expect("checked above"),
                 _ if peer_refusal.is_some() => peer_refusal.expect("checked above"),
+                _ if holder_answer.is_some() => holder_answer.take().expect("checked above"),
                 // A committed predecessor never serves a local session it transferred: the
                 // successor is that session's only owner (todo 8).
                 Ok(ref request) if request_session_id(request)

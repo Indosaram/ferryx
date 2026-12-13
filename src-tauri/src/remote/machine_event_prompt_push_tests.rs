@@ -493,6 +493,119 @@ async fn an_owner_transition_whose_session_cannot_be_read_is_a_resync_not_a_sess
     fixture.stop().await;
 }
 
+/// A device from an account grant the account vouched was requested by `machine_id`, an
+/// enrolled machine of this account: a standby desktop paired to the holder.
+fn account_peer_token(state: &crate::remote::state::RemoteGatewayState, machine_id: &str) -> String {
+    let auth = &state.auth_manager;
+    let pairing = format!("peer-grant-{machine_id}");
+    auth.register_account_machine_capability(
+        &pairing,
+        DevicePermission::Control,
+        DeviceAccessScope::Machine,
+        None,
+        Some(machine_id.to_owned()),
+    )
+    .unwrap();
+    auth.exchange_pairing_code_with_installation(&pairing, "standby", Some(machine_id))
+        .unwrap()
+        .0
+}
+
+/// Frame types `socket` receives up to and including the first `stop` frame; fails the test if
+/// any of them carries `secret`.
+async fn kinds_until<S>(socket: &mut S, stop: &str, secret: &str) -> Vec<String>
+where
+    S: futures_util::Stream<
+            Item = Result<
+                tokio_tungstenite::tungstenite::Message,
+                tokio_tungstenite::tungstenite::Error,
+            >,
+        > + Unpin,
+{
+    let mut seen = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let message = socket.next().await.unwrap().unwrap();
+            let Ok(text) = message.to_text() else { continue };
+            let Ok(event) = serde_json::from_str::<Value>(text) else { continue };
+            assert!(!text.contains(secret), "{text}");
+            let kind = event["type"].as_str().unwrap_or_default().to_owned();
+            seen.push(kind.clone());
+            if kind == stop {
+                assert!(event.get("session").is_none(), "{event}");
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the socket gets the slim frame");
+    seen
+}
+
+#[tokio::test]
+async fn an_account_machine_peer_socket_gets_owner_panel_frames_with_agent_control_off() {
+    let _channel = PANEL_CHANNEL.lock().await;
+    // The fixture's device is a machine Control grant without the account mark: a phone.
+    let (fixture, phone_token) = fixture(DeviceAccessScope::Machine).await;
+    let state = fixture.owner.remote_state().clone();
+    let peer_token = account_peer_token(&state, "mach-standby");
+    assert!(!state.agent_control_policy.enabled());
+    let mut peer = fixture.events_socket(&peer_token).await;
+    let mut phone = fixture.events_socket(&phone_token).await;
+    wait_for_boundary(&mut peer).await;
+    wait_for_boundary(&mut phone).await;
+
+    let decision = escalation();
+    crate::hub_runtime::publish_panel_decision(&decision.session_ref, Some(&decision));
+    let frame = next_frame_of(&mut peer, "panel.decision").await;
+    assert_eq!(frame["decision"]["prompt"]["question"], "Run the migration?");
+    // An owner's transition reads the session to attach its body; with no pane behind it that
+    // read fails, so the owner path answers with a resync where a non-owner gets the slim frame.
+    state.agent_events.publish(draft("ghost-session", "p1"));
+    let frame = next_frame_of(&mut peer, "panel.resync").await;
+    assert_eq!(frame["reason"], "sessionUnavailable");
+    assert!(frame["sessionRef"].as_str().unwrap().ends_with(":ghost-session"));
+
+    let seen = kinds_until(&mut phone, "panel.session", "Run the migration?").await;
+    assert!(!seen.iter().any(|kind| kind == "panel.decision"), "{seen:?}");
+
+    drop((peer, phone));
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn an_excluded_account_machine_peer_socket_gets_no_owner_panel_frames() {
+    let _channel = PANEL_CHANNEL.lock().await;
+    let (fixture, _) = fixture(DeviceAccessScope::Machine).await;
+    let state = fixture.owner.remote_state().clone();
+    let excluded_token = account_peer_token(&state, "mach-excluded");
+    let excluded_id = state.auth_manager.validate_token(&excluded_token).unwrap().id;
+    state.agent_control_policy.exclude([excluded_id.clone()]);
+    let mut excluded = fixture.events_socket(&excluded_token).await;
+    wait_for_boundary(&mut excluded).await;
+    let mut handled = super::panel_frame_probe::watch(&excluded_id);
+
+    let decision = escalation();
+    crate::hub_runtime::publish_panel_decision(&decision.session_ref, Some(&decision));
+    // The socket has decided the decision frame (and written it, had it been an owner) before
+    // the transition below is published, so any leaked frame precedes the slim panel.session.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(frame) = handled.recv().await {
+            if frame["type"] == "panel.decision" {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the excluded socket handles the decision frame");
+    state.agent_events.publish(draft("ghost-session", "p1"));
+    let seen = kinds_until(&mut excluded, "panel.session", "Run the migration?").await;
+    assert!(!seen.iter().any(|kind| kind == "panel.decision" || kind == "panel.resync"), "{seen:?}");
+
+    drop(excluded);
+    fixture.stop().await;
+}
+
 fn history_event(session: &str, seq: &str) -> crate::remote::reference_chat::types::ReferenceHistoryEvent {
     use crate::remote::reference_chat::types::{ReferenceHistoryEvent, ReferenceTargetRef};
     use crate::scoped_contracts::{Epoch, TargetRef};

@@ -30,7 +30,8 @@ export function failure(error: unknown, fallback: string): PanelActionResult {
   if (isStructuredIpcError(error) && error.code === "REQUEST_CONFLICT") {
     return { ok: false, stale: true, message: STALE_DECISION_MESSAGE };
   }
-  return { ok: false, stale: false, message: extractIpcErrorMessage(error, fallback) };
+  const message = extractIpcErrorMessage(error, fallback);
+  return isStructuredIpcError(error) ? { ok: false, stale: false, message, code: error.code } : { ok: false, stale: false, message };
 }
 
 async function run(call: () => Promise<unknown>, fallback: string): Promise<PanelActionResult> {

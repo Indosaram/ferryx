@@ -1444,3 +1444,152 @@ async fn adopt_archived_answers_a_refused_send_with_its_typed_error() {
     assert!(ferryx_hub::adoption::adopted(dir.path()).expect("ledger").is_empty(), "nothing recorded");
     gateway.stop().await;
 }
+
+// The standby peer routes (`supervisor/peer/*`): the same-account machine rule, not the
+// agent-control switch, admits the caller; the holder serves and audits under its machine.
+
+const PEER_READ: &str = "/api/v1/supervisor/peer/read";
+const PEER_CONVERSE: &str = "/api/v1/supervisor/peer/converse";
+const PEER_CONTROL: &str = "/api/v1/supervisor/peer/control";
+const PEER_STOP: &str = r#"{"action":"stop","sessionId":"no-such-pane"}"#;
+
+#[tokio::test]
+async fn a_same_account_peer_reads_the_holder_panel_and_snapshot_with_agent_control_off() {
+    let gateway = Gateway::start().await;
+    gateway.state().agent_control_policy.set_enabled(false);
+    let token = gateway.machine_peer_token("mach-standby");
+
+    let (status, cache, panel) = gateway.post_to(PEER_READ, &token, r#"{"view":"panel"}"#).await;
+    assert_eq!(status, 200, "{panel}");
+    assert_eq!(cache.as_deref(), Some("no-store"));
+    for list in ["decisions", "handling", "sessions", "log", "rules"] {
+        assert!(panel[list].is_array(), "{list} in {panel}");
+    }
+    assert!(panel["paused"].is_boolean(), "{panel}");
+
+    let (status, _, snapshot) = gateway.post_to(PEER_READ, &token, r#"{"view":"snapshot"}"#).await;
+    assert_eq!(status, 200, "{snapshot}");
+    for list in ["lanes", "watched", "actions"] {
+        assert!(snapshot[list].is_array(), "{list} in {snapshot}");
+    }
+    assert_eq!(snapshot["hostMachines"], serde_json::json!({}), "{snapshot}");
+    assert!(snapshot["selfHostIdOnHolder"].is_null(), "an unpaired caller has no host id here: {snapshot}");
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn a_same_account_peer_converses_with_agent_control_off_and_the_message_is_stored() {
+    let gateway = Gateway::start().await;
+    let pool = converse_hub(&gateway).await;
+    gateway.state().agent_control_policy.set_enabled(false);
+    let token = gateway.machine_peer_token("mach-standby");
+
+    let body = r#"{"text":"status of the build","mentions":[],"requestId":"peer-r1"}"#;
+    let (status, _, answer) = gateway.post_to(PEER_CONVERSE, &token, body).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["reply"]["text"], "heard: status of the build");
+    let stored = ferryx_hub::supervisor::transcript::by_request(&pool, "peer-r1").await.expect("row");
+    assert_eq!(stored.expect("owner row").text, "status of the build");
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn an_unmarked_device_is_refused_every_peer_route_with_the_agent_control_marker() {
+    let gateway = Gateway::start().await;
+    gateway.state().agent_control_policy.set_enabled(false);
+    let token = gateway.phone_token("mach-standby");
+
+    for (path, body) in [
+        (PEER_READ, r#"{"view":"panel"}"#),
+        (PEER_CONVERSE, r#"{"text":"hi","mentions":[],"requestId":"r"}"#),
+        (PEER_CONTROL, PEER_STOP),
+    ] {
+        let (status, _, answer) = gateway.post_to(path, &token, body).await;
+        assert_eq!(status, 403, "{path}: {answer}");
+        assert_eq!(answer["error"]["code"], "FORBIDDEN", "{path}");
+        assert_eq!(answer["error"]["details"]["refusal"], "agentControl", "{path}: {answer}");
+    }
+    assert!(gateway.state().agent_control_audit.latest(1).is_empty(), "a refused stop reaches nothing");
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn an_excluded_or_view_only_peer_is_refused_the_peer_routes() {
+    let gateway = Gateway::start().await;
+    gateway.state().agent_control_policy.set_enabled(false);
+    let token = gateway.machine_peer_token("mach-standby");
+    let device = gateway.state().auth_manager.validate_token(&token).expect("peer device");
+
+    gateway.state().auth_manager.force_device_permission(&device.id, DevicePermission::View);
+    let (status, _, answer) = gateway.post_to(PEER_CONTROL, &token, PEER_STOP).await;
+    assert_eq!(status, 403, "a view-only peer cannot control: {answer}");
+    assert!(answer["error"]["details"]["refusal"].is_null(), "{answer}");
+
+    gateway.state().auth_manager.force_device_permission(&device.id, DevicePermission::Control);
+    gateway.state().agent_control_policy.exclude([device.id.clone()]);
+    for (path, body) in [
+        (PEER_READ, r#"{"view":"panel"}"#),
+        (PEER_CONVERSE, r#"{"text":"hi","mentions":[],"requestId":"r"}"#),
+        (PEER_CONTROL, PEER_STOP),
+    ] {
+        let (status, _, answer) = gateway.post_to(path, &token, body).await;
+        assert_eq!(status, 403, "an excluded peer is refused {path}: {answer}");
+        assert!(answer["error"]["details"]["refusal"].is_null(), "an exclusion is not marked: {answer}");
+    }
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn a_peer_read_on_a_standby_holder_answers_supervisor_standby() {
+    let gateway = Gateway::start().await;
+    let token = gateway.machine_peer_token("mach-standby");
+
+    crate::hub_runtime::stand_by_for_test(Some(("mach-b", "Laptop B")));
+    let (status, _, body) = gateway.post_to(PEER_READ, &token, r#"{"view":"snapshot"}"#).await;
+    crate::hub_runtime::stand_by_for_test(None);
+
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"]["code"], SUPERVISOR_STANDBY_CODE, "{body}");
+    assert_eq!(body["error"]["details"]["holderMachineId"], "mach-b", "{body}");
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn a_malformed_peer_body_is_400_and_an_unmapped_pane_host_is_409() {
+    let gateway = Gateway::start().await;
+    let token = gateway.machine_peer_token("mach-standby");
+
+    for (path, body) in [
+        (PEER_READ, r#"{"view":"nope"}"#),
+        (PEER_CONVERSE, r#"{"text":"hi"}"#),
+        (PEER_CONTROL, "not json"),
+        (PEER_CONTROL, r#"{"action":"explode"}"#),
+        (PEER_CONTROL, r#"{"action":"setPaused","laneKey":"l"}"#),
+    ] {
+        let (status, _, answer) = gateway.post_to(path, &token, body).await;
+        assert_eq!(status, 400, "{path} {body}: {answer}");
+        assert_eq!(answer["error"]["code"], "INVALID_REQUEST", "{path} {body}");
+    }
+
+    let stop = r#"{"action":"stop","hostId":"no-such-host","sessionId":"pane-1"}"#;
+    let (status, _, answer) = gateway.post_to(PEER_CONTROL, &token, stop).await;
+    assert_eq!(status, 409, "{answer}");
+    assert_eq!(answer["error"]["code"], peer::REMOTE_HOST_UNMAPPED_CODE);
+    assert_eq!(answer["error"]["details"]["hostId"], "no-such-host");
+    assert!(gateway.state().agent_control_audit.latest(1).is_empty(), "nothing was run");
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn a_peer_stop_on_the_holder_runs_locally_and_is_audited_under_the_caller_machine() {
+    let gateway = Gateway::start().await;
+    gateway.state().agent_control_policy.set_enabled(false);
+    let token = gateway.machine_peer_token("mach-standby");
+
+    let (status, _, answer) = gateway.post_to(PEER_CONTROL, &token, PEER_STOP).await;
+    assert_ne!(status, 403, "{answer}");
+    let audit = gateway.state().agent_control_audit.latest(1);
+    assert_eq!(audit.len(), 1, "the stop reached the holder's agent-control service");
+    assert_eq!((audit[0].op.as_str(), audit[0].device_id.as_str()), ("stop", "peer:mach-standby"));
+    gateway.stop().await;
+}

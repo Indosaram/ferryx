@@ -6,6 +6,13 @@
 use std::sync::Arc;
 
 pub(crate) mod holder_link;
+mod holder_forward;
+pub(crate) mod holder_refs;
+mod holder_events;
+
+pub(crate) use holder_events::relay_holder_events;
+
+pub(crate) use holder_forward::{holder_response, on_standby};
 
 use async_trait::async_trait;
 use ferryx_hub::agent_control::{AgentControl, AgentOp, TaskLauncher};
@@ -24,7 +31,7 @@ mod setup;
 mod seed;
 mod omo_memory;
 pub use setup::{
-    agent_memory_block, supervisor_adopt_all, supervisor_setup, supervisor_setup_run, supervisor_setup_status, SetupError, SetupProject,
+    agent_memory_block, supervisor_adopt_all, supervisor_setup, supervisor_setup_local, supervisor_setup_run, supervisor_setup_status, SetupError, SetupProject,
     SetupRunRequest, SLACK_TEAM_UNRESOLVED,
 };
 

@@ -27,6 +27,13 @@ pub(crate) const SUPERVISOR_OBSERVE_CAPABILITY: &str = "supervisorObserveV1";
 /// Capability of a holder that serves forwarded lane lifecycle operations (`POST supervisor/lane-lifecycle`).
 pub(crate) const SUPERVISOR_LANE_LIFECYCLE_CAPABILITY: &str = "supervisorLaneLifecycleV1";
 
+/// Capability of a holder that serves a standby desktop's reads, converse and panel controls
+/// (`POST supervisor/peer/{read,converse,control}`).
+pub(crate) const SUPERVISOR_PEER_CAPABILITY: &str = "supervisorPeerV1";
+
+#[path = "supervisor_peer_api.rs"]
+pub(crate) mod peer;
+
 /// `POST /api/v1/supervisor/observe`: a standby's observation of its own panes (keystrokes,
 /// relayed input, worker report), applied here as if local with `host_id` the paired host key
 /// this holder binds the sender machine's panes under.

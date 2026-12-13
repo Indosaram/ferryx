@@ -2424,17 +2424,17 @@ async fn ws_events_handler(
             "MACHINE_SERVICE_UNAVAILABLE".into(),
         ))?;
         let receiver = services.workspaces.machine_events.subscribe();
-        // The owner's own devices (agent control admits them) also get prompt bodies on the
-        // `panel.session` frames; every other machine device gets state only. The socket asks the
-        // policy again for every frame, so a later change takes effect at once.
-        let device_id = device.id.clone();
+        // The owner's own devices (agent control admits them, a same-account machine peer unless
+        // excluded) also get prompt bodies on the `panel.session` frames; every other machine
+        // device gets state only. The socket asks the policy again for every frame, so a later
+        // change takes effect at once.
         // A predecessor daemon only knows device bearers: for a browser session its rows are
         // not merged and the inventory is reported partial.
         let token = credential.into_bearer().unwrap_or_default();
         return Ok(ws.on_upgrade(move |socket| async move {
             let _ = while_device_authorized(
                 &mut revocation,
-                super::machine_events::serve(socket, state, receiver, device_id, token),
+                super::machine_events::serve(socket, state, receiver, device, token),
             )
             .await;
         }));
@@ -6248,6 +6248,7 @@ fn gateway_capability_names(
             capabilities.push(supervisor_api::SUPERVISOR_CAPABILITY);
             capabilities.push(supervisor_api::SUPERVISOR_OBSERVE_CAPABILITY);
             capabilities.push(supervisor_api::SUPERVISOR_LANE_LIFECYCLE_CAPABILITY);
+            capabilities.push(supervisor_api::SUPERVISOR_PEER_CAPABILITY);
         }
     } else if control && terminal_ready {
         capabilities.extend(reference_chat_control_capabilities());
@@ -7891,25 +7892,12 @@ async fn browser_command(
     };
     // Agent access is decided as agent control decides it: a same-account machine peer is
     // refused only by an explicit exclusion, any other device needs the switch.
-    let agent_permits = paired_agent_permits(&state.agent_control_policy, &device);
+    let agent_permits =
+        agent_control_service::machine_peer_permitted(&state.agent_control_policy, &device);
     admit_paired_browser_command(&device, agent_permits, &mut ctx)?;
     match state.browser_backend().execute_command(ctx).await {
         Ok(result) => Ok(Json(result).into_response()),
         Err(e) => Err(browser_http_error(e)),
-    }
-}
-
-/// Whether Agent access lets `device` make driver lease calls, decided exactly as agent
-/// control's `http_machine_peer` decides it: a same-account machine peer is refused only by an
-/// explicit exclusion, any other device needs the switch (and its allowlist).
-fn paired_agent_permits(
-    policy: &crate::agent_control::policy::AgentControlPolicy,
-    device: &DeviceInfo,
-) -> bool {
-    if device.account_machine_id.is_some() {
-        !policy.excludes(&device.id)
-    } else {
-        policy.permits(&device.id)
     }
 }
 
@@ -7988,10 +7976,11 @@ mod paired_browser_command_tests {
         let mut peer = device(DevicePermission::Control);
         peer.account_machine_id = Some("machine-1".into());
         // The switch is off: a plain grant is refused, a same-account peer is not.
-        assert!(!paired_agent_permits(&policy, &device(DevicePermission::Control)));
-        assert!(paired_agent_permits(&policy, &peer));
+        let permits = agent_control_service::machine_peer_permitted;
+        assert!(!permits(&policy, &device(DevicePermission::Control)));
+        assert!(permits(&policy, &peer));
         policy.exclude(["dev-real"]);
-        assert!(!paired_agent_permits(&policy, &peer));
+        assert!(!permits(&policy, &peer));
     }
 
     #[test]
@@ -13718,6 +13707,27 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         .route(
             "/api/v1/supervisor/lane-lifecycle",
             post(supervisor_api::http_lane_lifecycle).layer(axum::extract::DefaultBodyLimit::max(
+                crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+            )),
+        )
+        // A standby desktop of the same account. End-to-end transport is enforced by the
+        // standby's client (`e2e_only`) and the relay's plaintext allowlist
+        // (`relay_server::E2E_ONLY_ROUTES`); this gateway does not check the transport.
+        .route(
+            "/api/v1/supervisor/peer/read",
+            post(supervisor_api::peer::http_peer_read).layer(axum::extract::DefaultBodyLimit::max(
+                crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+            )),
+        )
+        .route(
+            "/api/v1/supervisor/peer/converse",
+            post(supervisor_api::peer::http_peer_converse).layer(axum::extract::DefaultBodyLimit::max(
+                crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+            )),
+        )
+        .route(
+            "/api/v1/supervisor/peer/control",
+            post(supervisor_api::peer::http_peer_control).layer(axum::extract::DefaultBodyLimit::max(
                 crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
             )),
         )

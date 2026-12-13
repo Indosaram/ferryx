@@ -332,8 +332,10 @@ pub struct DeviceInfo {
     /// Machine id of an enrolled machine of this account that this credential was issued to,
     /// as the account service vouched in the sealed grant offer (the requester signed the
     /// grant request with its enrolled machine key). `None` for every phone, web and
-    /// manually paired device. Read only by the same-account machine-to-machine supervisor
-    /// routes (`agent_control_service::http_machine_peer`).
+    /// manually paired device. Read only through the same-account peer rule
+    /// (`agent_control_service::machine_peer_permitted`): the machine-to-machine supervisor routes
+    /// (`agent_control_service::http_machine_peer`), the owner frames of the machine events socket
+    /// (`/api/v1/events`) and the driver lease calls of paired browser commands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_machine_id: Option<String>,
 }

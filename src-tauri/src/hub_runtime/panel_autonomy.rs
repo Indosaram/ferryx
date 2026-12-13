@@ -69,8 +69,21 @@ pub async fn hand_to_supervisor(
 ) -> Option<
     Result<Admission, ferryx_hub::supervisor::admission::AdmissionError>,
 > {
+    hand_to_supervisor_local(&super::SupervisorCaller::Desktop, host_id, session_id, instruction).await
+}
+
+/// [`hand_to_supervisor`] on this daemon's own hub only (never forwards), admitted from
+/// `caller`'s surface. `host_id` is taken as it is: `local` is this machine.
+pub async fn hand_to_supervisor_local(
+    caller: &super::SupervisorCaller,
+    host_id: &str,
+    session_id: &str,
+    instruction: &str,
+) -> Option<
+    Result<Admission, ferryx_hub::supervisor::admission::AdmissionError>,
+> {
     let installed = current()?;
-    Some(hand_over(&installed, host_id, session_id, instruction).await)
+    Some(hand_over(&installed, caller.adapter(), (host_id, session_id), instruction).await)
 }
 
 /// The contract of a handed-over goal: one requirement, the owner's instruction, built the way
@@ -101,14 +114,14 @@ pub(crate) fn handover_requirements(
 
 async fn hand_over(
     installed: &Installed,
-    host_id: &str,
-    session_id: &str,
+    source_adapter: ferryx_hub::supervisor::ChannelProvider,
+    (host_id, session_id): (&str, &str),
     instruction: &str,
 ) -> Result<Admission, ferryx_hub::supervisor::admission::AdmissionError> {
     use ferryx_hub::supervisor::admission::{installation_owner, AdmissionError, OperationClass};
     use ferryx_hub::supervisor::{
         app_work::resolve_project, handover, identity_of, AdmitRequest, BoundSession,
-        ChannelProvider, ExecutionKind, ExecutionTarget,
+        ExecutionKind, ExecutionTarget,
     };
 
     let requirements = handover_requirements(instruction)?;
@@ -166,7 +179,7 @@ async fn hand_over(
     let request = AdmitRequest {
         supervisor_id: identity.supervisor_id,
         owner_principal: owner,
-        source_adapter: ChannelProvider::Desktop,
+        source_adapter,
         source_message_id: handover::handover_source_id(host_id, session_id),
         body: instruction.to_owned(),
         project_id: resolved.project_id,
@@ -960,7 +973,7 @@ pub(crate) mod tests {
         let (pool, installed) = handover_fixture(HANDOVER_CWD).await;
         let instruction = "  finish the fetch cache and run the verifier  ";
 
-        let admission = hand_over(&installed, "local", "s1", instruction)
+        let admission = hand_over(&installed, ferryx_hub::supervisor::ChannelProvider::Desktop, ("local", "s1"), instruction)
             .await
             .expect("a handover with an instruction is admitted");
         let goal = ferryx_hub::supervisor::goal_of(&pool, &admission.receipt.goal_id)
@@ -1001,7 +1014,7 @@ pub(crate) mod tests {
     async fn a_handover_with_no_instruction_is_refused_rather_than_admitted_empty() {
         let (pool, installed) = handover_fixture(HANDOVER_CWD).await;
 
-        let error = hand_over(&installed, "local", "s1", "  \n\t ")
+        let error = hand_over(&installed, ferryx_hub::supervisor::ChannelProvider::Desktop, ("local", "s1"), "  \n\t ")
             .await
             .expect_err("an empty instruction is refused");
         assert_eq!(error.code(), "SUPERVISOR_INSTRUCTION_REQUIRED");

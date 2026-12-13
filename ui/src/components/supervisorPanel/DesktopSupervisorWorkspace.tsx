@@ -22,7 +22,7 @@ import { BlockerSummary } from "./BlockerSummary";
 import { Composer } from "./Composer";
 import { toComposerResult } from "./composerResult";
 import { SUPERVISOR_COPY, supervisorSummary, undoneNotice } from "./copy";
-import { FeedbackLine, OverflowMenu, StopControl, useSupervisorControls } from "./controls";
+import { FeedbackLine, OverflowMenu, StopControl, useSupervisorControls, type MenuItem } from "./controls";
 import { useDesktopSecretRequest } from "./DesktopSecretRequest";
 import { LiveDecision } from "./LiveDecision";
 import { logLine } from "./PanelSurface";
@@ -167,6 +167,12 @@ export interface DesktopSupervisorWorkspaceProps {
   readonly triage?: SessionTriageApi | null;
   /** Answers an `inboxSecret` decision with a sealed secret; omitted, it draws as an option card. */
   readonly secretPort?: SessionTriagePort | null;
+  /** Under the header in every state: whose supervisor this is (a standby showing the holder's). */
+  readonly holder?: ReactNode;
+  /** Extra overflow items, offered even before the panel is read (Move here, Adopt). */
+  readonly menuItems?: readonly MenuItem[];
+  /** The view is the last one read and cannot be acted on now; the holder banner says why. */
+  readonly readOnly?: boolean;
 }
 
 function useElementWidth<T extends HTMLElement>() {
@@ -210,6 +216,9 @@ export function DesktopSupervisorWorkspace({
   trafficLightClearancePx = 0,
   triage,
   secretPort,
+  holder,
+  menuItems = [],
+  readOnly = false,
 }: DesktopSupervisorWorkspaceProps) {
   const [filter, setFilter] = useState<SessionFilter>("all");
   const [selectedRef, setSelectedRef] = useState<string | null>(null);
@@ -461,31 +470,40 @@ export function DesktopSupervisorWorkspace({
               ) : null}
             </span>
           ) : null}
-          {ready && view ? (
+          {(ready && view) || menuItems.length > 0 ? (
             <div className="ml-auto flex items-center gap-1.5">
-              <SupervisorCallButton
-                variant="pill"
-                view={call?.view ?? null}
-                client={call?.client ?? null}
-                projectId={call?.projectId ?? null}
-                port={call?.port !== undefined ? call.port : call?.client ? undefined : null}
-                onConverse={callConverse}
-              />
+              {ready && view && !readOnly ? (
+                <SupervisorCallButton
+                  variant="pill"
+                  view={call?.view ?? null}
+                  client={call?.client ?? null}
+                  projectId={call?.projectId ?? null}
+                  port={call?.port !== undefined ? call.port : call?.client ? undefined : null}
+                  onConverse={callConverse}
+                />
+              ) : null}
               <OverflowMenu
                 label="More supervisor actions"
                 trigger={<Ellipsis aria-hidden className="size-4" />}
                 items={[
-                  {
-                    label: view.paused ? SUPERVISOR_COPY.resume : SUPERVISOR_COPY.pause,
-                    icon: view.paused ? <Play aria-hidden className="size-3.5" /> : <Pause aria-hidden className="size-3.5" />,
-                    disabled: controls.pausing,
-                    onSelect: () => void controls.togglePause(),
-                  },
+                  ...(ready && view
+                    ? [
+                        {
+                          label: view.paused ? SUPERVISOR_COPY.resume : SUPERVISOR_COPY.pause,
+                          icon: view.paused ? <Play aria-hidden className="size-3.5" /> : <Pause aria-hidden className="size-3.5" />,
+                          disabled: controls.pausing || readOnly,
+                          onSelect: () => void controls.togglePause(),
+                        },
+                      ]
+                    : []),
+                  ...menuItems,
                 ]}
               />
             </div>
           ) : null}
         </header>
+
+        {holder}
 
         {standby ? (
           <div className="flex-1 overflow-y-auto p-6 scrollbar-sleek">
@@ -525,7 +543,9 @@ export function DesktopSupervisorWorkspace({
             </div>
           </div>
         ) : (
-          <div className="flex min-h-0 flex-1">
+          // A read-only view disables every control of the panel body at once; the session list
+          // beside it still opens this computer's terminals.
+          <fieldset disabled={readOnly} data-testid="supervisor-panel-body" className="m-0 flex min-h-0 min-w-0 flex-1 border-0 p-0">
             <div className={cn("flex min-h-0 min-w-0 flex-1 flex-col", !foldRight && "border-r border-border")}>
               <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-5 py-4 scrollbar-sleek">
                 {lease}
@@ -779,7 +799,7 @@ export function DesktopSupervisorWorkspace({
                 {sideSections}
               </aside>
             )}
-          </div>
+          </fieldset>
         )}
       </section>
     </div>

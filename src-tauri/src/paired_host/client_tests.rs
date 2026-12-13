@@ -768,6 +768,40 @@ fn the_agent_control_refusal_marker_survives_the_projection() {
     assert!(not_forbidden.details.is_empty());
 }
 
+/// A holder's typed supervisor refusal reaches the standby as its code; a standby refusal keeps
+/// only the holder it names. A code outside the supervisor contract stays generic.
+#[test]
+fn supervisor_refusal_codes_survive_the_projection() {
+    let error = |code: &str, details: serde_json::Value| m::MachineError {
+        code: code.into(),
+        message: "Bearer fixture-secret".into(),
+        retryable: false,
+        request_id: "3941b9de-b16d-4d9a-ae0a-118f90fd91f4".into(),
+        details: details.as_object().cloned().unwrap_or_default(),
+    };
+    let standby = project_remote_error(error(
+        "SUPERVISOR_STANDBY",
+        json!({"holderMachineId": "mach-c", "holderLabel": "Laptop C", "secret": "fixture-secret"}),
+    ));
+    assert_eq!(standby.code, "SUPERVISOR_STANDBY");
+    assert_eq!(
+        serde_json::to_value(&standby.details).unwrap(),
+        json!({"holderMachineId": "mach-c", "holderLabel": "Laptop C"})
+    );
+    for code in ["REMOTE_HOST_UNMAPPED", "REVISION_CONFLICT", "SUPERVISOR_OWNED", "INVENTORY_INCOMPLETE"] {
+        let projected = project_remote_error(error(code, json!({"secret": "fixture-secret"})));
+        assert_eq!(projected.code, code);
+        assert!(projected.details.is_empty(), "{code}");
+    }
+    assert_eq!(project_remote_error(error("STORAGE", json!({}))).code, "PAIRED_HOST_REMOTE_ERROR");
+    // A prefix code passes only in the wire shape.
+    assert_eq!(project_remote_error(error("MHC_DOWN", json!({}))).code, "MHC_DOWN");
+    let long = format!("MEMORY_{}", "X".repeat(64));
+    for code in ["MHC_ bearer fixture-secret", "MEMORY_x", "MHC_\nX", long.as_str()] {
+        assert_eq!(project_remote_error(error(code, json!({}))).code, "PAIRED_HOST_REMOTE_ERROR", "{code:?}");
+    }
+}
+
 #[tokio::test]
 async fn gatefix_journal_error_uses_the_same_safe_projection() {
     let id = "3941b9de-b16d-4d9a-ae0a-118f90fd91f4";
@@ -2537,4 +2571,88 @@ fn agent_control_codes_survive_remote_error_projection_without_leaking_prose() {
         let err2 = map_operation_http_error(reqwest::StatusCode::UNPROCESSABLE_ENTITY, None, None, &bare);
         assert_eq!(err2.code, code, "expected bare {code} to survive");
     }
+}
+
+/// The three standby peer operations ride their own `supervisor/peer/*` POST routes behind
+/// `supervisorPeerV1`, end-to-end only; a read is idempotent, a converse or control is not.
+#[test]
+fn supervisor_peer_operations_ride_end_to_end_only_peer_routes() {
+    use crate::daemon::protocol::SupervisorReadAction;
+    let peer = crate::remote::server::supervisor_api::SUPERVISOR_PEER_CAPABILITY;
+    let read = Operation::SupervisorRead { request: SupervisorReadAction::Snapshot };
+    let converse = Operation::SupervisorConverse { input: json!({"text": "hi", "mentions": [], "requestId": "r1"}) };
+    let control = Operation::SupervisorControl { action: json!({"action": "setPaused", "laneKey": "l", "paused": true}) };
+    for (operation, path, body) in [
+        (&read, "read", json!({"view": "snapshot"})),
+        (&converse, "converse", json!({"text": "hi", "mentions": [], "requestId": "r1"})),
+        (&control, "control", json!({"action": "setPaused", "laneKey": "l", "paused": true})),
+    ] {
+        let route = operation.route().expect("peer route");
+        assert_eq!(route.segments, vec!["supervisor", "peer", path]);
+        assert_eq!(route.method, Method::POST);
+        assert_eq!(route.capability, Some(peer));
+        assert!(route.e2e_only, "{path} must never ride the plaintext relay");
+        let sent: serde_json::Value = serde_json::from_slice(route.body.as_ref().unwrap()).unwrap();
+        assert_eq!(sent, body, "{path}");
+    }
+    assert!(!read.is_mutation() && read.route().unwrap().idempotent);
+    assert!(converse.is_mutation() && !converse.route().unwrap().idempotent);
+    assert!(control.is_mutation() && !control.route().unwrap().idempotent);
+    let decoded: SupervisorReadAction = serde_json::from_slice(read.route().unwrap().body.as_ref().unwrap()).unwrap();
+    assert_eq!(decoded, SupervisorReadAction::Snapshot);
+}
+
+/// A pairing without the host's end-to-end attach key refuses a peer operation with
+/// `REPAIR_REQUIRED` before the capability probe: the holder receives no request at all.
+#[tokio::test]
+async fn a_peer_operation_without_an_attach_key_is_refused_before_anything_is_sent() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let hits = std::sync::Arc::new(AtomicUsize::new(0));
+    let counted = hits.clone();
+    let peer_route = Router::new().route(
+        "/host/a/api/v1/supervisor/peer/read",
+        post(move || {
+            let counted = counted.clone();
+            async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Json(json!({"lanes": []}))
+            }
+        }),
+    );
+    let (root, service, host, task) = fixture_identity_capabilities(
+        peer_route,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        vec![crate::remote::server::supervisor_api::SUPERVISOR_PEER_CAPABILITY],
+    )
+    .await;
+    let operation = Operation::SupervisorRead { request: crate::daemon::protocol::SupervisorReadAction::Snapshot };
+    let error = MachineClient::new().execute(&service, request(&host, operation)).await.unwrap_err();
+    cleanup(root, task).await;
+    assert_eq!(error.code, "REPAIR_REQUIRED");
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "a peer read must not reach the plaintext relay");
+}
+
+/// A holder events socket for the standby supervisor relay is refused with `REPAIR_REQUIRED`
+/// when the pairing has no end-to-end attach key: no ticket is minted and no socket opened, so
+/// the panel frames never ride the plaintext relay.
+#[tokio::test]
+async fn supervisor_events_without_an_attach_key_open_no_socket() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let hits = std::sync::Arc::new(AtomicUsize::new(0));
+    let counted = hits.clone();
+    let any_route = Router::new().fallback(move || {
+        let counted = counted.clone();
+        async move {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Json(json!({"ticket": "t"}))
+        }
+    });
+    let (root, service, host, task) =
+        fixture_identity_capabilities(any_route, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), vec![])
+            .await;
+    hits.store(0, Ordering::SeqCst);
+    let opened = MachineClient::new().open_supervisor_events(&service, host.host_id.clone(), host.generation).await;
+    cleanup(root, task).await;
+    assert_eq!(opened.err().map(|error| error.code), Some("REPAIR_REQUIRED".to_owned()));
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "the events socket must not reach the plaintext relay");
 }

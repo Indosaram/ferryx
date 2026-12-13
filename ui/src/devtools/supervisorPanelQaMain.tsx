@@ -6,6 +6,8 @@ import "../settings-runtime.css";
 import { DesktopActivityBar } from "../components/activity/DesktopActivityBar";
 import { DesktopSupervisorWorkspace } from "../components/supervisorPanel/DesktopSupervisorWorkspace";
 import { SupervisorPanelShowcase } from "../components/supervisorPanel/SupervisorPanelShowcase";
+import { SupervisorPanelHost } from "../components/supervisorPanel/SupervisorPanelHost";
+import { EMPTY_SNAPSHOT, setSupervisorSnapshotForTest } from "../lib/supervisor";
 import type { SidebarLiveSignals, SidebarModel } from "../components/sidebar/sidebarModel";
 import type { ActivitySummary } from "../lib/activity";
 import { laneLifecycleKey } from "../lib/sidebarPersistence";
@@ -281,6 +283,59 @@ function QaDesktopApp() {
   );
 }
 
+/**
+ * The real SupervisorPanelHost on a standby paired to the holder (`?mode=standby&layout=sidebar`,
+ * `&offline=1` for an unreachable holder), with the hub snapshot and every read stubbed.
+ */
+function QaStandbyApp({ layout, offline }: { readonly layout: "workspace" | "sidebar"; readonly offline: boolean }) {
+  useState(() => {
+    setSupervisorSnapshotForTest({
+      ...EMPTY_SNAPSHOT,
+      hub: {
+        available: true,
+        running: false,
+        role: "standby",
+        holderMachineId: "pro",
+        holderLabel: "MacBook Pro",
+        holderPaired: true,
+        holderPairing: "paired",
+        holderView: {
+          reachedAtMs: QA_NOW - 4 * 60_000,
+          error: offline ? { code: "SUPERVISOR_UNAVAILABLE", message: "the holder did not answer" } : null,
+        },
+        adoptable: [{ goalId: "goal-old", title: "Keep the release notes current", supervisorId: "sup-air", fromMachine: "MacBook Air" }],
+      },
+    });
+    return null;
+  });
+  const host = (
+    <SupervisorPanelHost
+      onFocusSession={() => undefined}
+      load={async () => panelSnapshotFixture}
+      subscribe={async () => () => undefined}
+      now={() => QA_NOW}
+      loadTranscript={async (cursor) => ({ messages: [], nextCursor: cursor, hasMore: false })}
+      loadPrs={async () => ({ prs: [], outage: null, refreshedAtMs: QA_NOW })}
+      refreshHub={async () => undefined}
+      moveHere={async () => ({ kind: "ok", moved: true })}
+      adoptArchived={async () => ({ kind: "ok", value: {} })}
+      projectMemory={{ list: async () => [], set: async () => [] }}
+      visible
+      layout={layout}
+      trafficLightClearancePx={layout === "workspace" ? 28 : 0}
+    />
+  );
+  return layout === "workspace" ? (
+    <div data-testid="qa-standby-workspace" className="flex h-screen w-screen overflow-hidden bg-background text-foreground">
+      {host}
+    </div>
+  ) : (
+    <div data-testid="qa-standby-sidebar" className="flex h-screen w-[320px] flex-col overflow-hidden border-r border-border bg-worktree-sidebar text-foreground">
+      {host}
+    </div>
+  );
+}
+
 const params = new URLSearchParams(window.location.search);
 const theme = params.get("theme") === "light" ? "light" : "dark";
 document.documentElement.classList.remove(theme === "light" ? "dark" : "light");
@@ -297,6 +352,8 @@ if (rootEl) {
         <QaMobileApp initialTab={params.get("tab") === "worktrees" ? "worktrees" : "supervisor"} />
       ) : mode === "v10-desktop" ? (
         <QaDesktopApp />
+      ) : mode === "standby" ? (
+        <QaStandbyApp layout={params.get("layout") === "sidebar" ? "sidebar" : "workspace"} offline={params.get("offline") === "1"} />
       ) : (
         <div className="min-h-screen w-full bg-background">
           <SupervisorPanelShowcase touch={touch} />

@@ -139,9 +139,12 @@ pub fn status_for_code(code: &str) -> u16 {
         | admission::LEGACY_TERMS_CHANGED
         | admission::LEGACY_GOAL_OFF
         | crate::holder::SUPERVISOR_STANDBY
+        | crate::holder::SUPERVISOR_HOLDER_OUTDATED
+        | crate::holder::SUPERVISOR_HOLDER_REPAIR_REQUIRED
+        | "REMOTE_HOST_UNMAPPED"
         | TURN_LIMIT => 409,
         "STORAGE" | "INTERNAL" => 500,
-        "SUPERVISOR_UNAVAILABLE" | "JUDGE_UNAVAILABLE" => 503,
+        "SUPERVISOR_UNAVAILABLE" | "JUDGE_UNAVAILABLE" | "INVENTORY_INCOMPLETE" => 503,
         code if code.starts_with("MHC_") || code.starts_with("MEMORY_") => 503,
         _ => 500,
     }

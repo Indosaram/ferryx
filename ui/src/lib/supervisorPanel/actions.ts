@@ -23,7 +23,8 @@ export function parseConverseReply(value: unknown): SupervisorReply | null {
 export type PanelActionResult =
   | { readonly ok: true; readonly reply?: SupervisorReply }
   /** `stale`: the thing acted on changed (409 / REQUEST_CONFLICT); nothing was done. */
-  | { readonly ok: false; readonly stale: boolean; readonly message: string };
+  /** `code`: the backend's refusal code when it sent one; the UI branches on it, never on `message`. */
+  | { readonly ok: false; readonly stale: boolean; readonly message: string; readonly code?: string };
 
 export interface PanelDecisionTarget {
   readonly sessionRef: SessionRef;

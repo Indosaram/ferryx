@@ -28,6 +28,31 @@ mod machine_event_snapshot_race_tests;
 #[path = "machine_event_prompt_push_tests.rs"]
 mod machine_event_prompt_push_tests;
 
+/// Test-only: every panel-channel frame a socket finished handling (sent or withheld), per
+/// device, so a test knows a frame was decided before it publishes the next event.
+#[cfg(test)]
+pub(crate) mod panel_frame_probe {
+    use serde_json::Value;
+    use std::collections::HashMap;
+    use tokio::sync::mpsc;
+
+    static HANDLED: parking_lot::Mutex<Option<HashMap<String, mpsc::UnboundedSender<Value>>>> =
+        parking_lot::const_mutex(None);
+
+    /// Starts recording the panel frames `device` handles from now on.
+    pub(crate) fn watch(device: &str) -> mpsc::UnboundedReceiver<Value> {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        HANDLED.lock().get_or_insert_with(HashMap::new).insert(device.to_owned(), sender);
+        receiver
+    }
+
+    pub(super) fn handled(device: &str, frame: &Value) {
+        if let Some(sender) = HANDLED.lock().as_ref().and_then(|map| map.get(device)) {
+            let _ = sender.send(frame.clone());
+        }
+    }
+}
+
 /// The event type of one session's state transition for the Supervisor panel.
 pub(crate) const PANEL_SESSION_EVENT: &str = "panel.session";
 
@@ -295,7 +320,7 @@ pub(crate) async fn serve(
     mut socket: axum::extract::ws::WebSocket,
     state: Arc<super::state::RemoteGatewayState>,
     mut receiver: broadcast::Receiver<Value>,
-    device_id: String,
+    device: super::auth::DeviceInfo,
     token: String,
 ) {
     use axum::extract::ws::Message;
@@ -332,13 +357,18 @@ pub(crate) async fn serve(
     let mut prompts = crate::agent_control::events::PromptChangeFilter::default();
     let mut panel = PanelTransitions::default();
     // Decision, action and rule frames go to owner subscribers only. Ownership is the device's
-    // current agent-control permission, asked again for every frame, so `set_enabled(false)`,
-    // `exclude` and `restrict_to` stop prompt bodies at once.
+    // current agent-control permission under the same-account machine peer rule, asked again
+    // for every frame, so `exclude` (and, for a device without the account mark,
+    // `set_enabled(false)` and `restrict_to`) stop prompt bodies at once.
     let mut panel_rx = crate::hub_runtime::subscribe_panel_events();
     let mut panel_open = true;
+    #[cfg(test)]
+    let probe_device = device.id.clone();
     let is_owner: Arc<dyn Fn() -> bool + Send + Sync> = {
         let policy = Arc::clone(&state.agent_control_policy);
-        Arc::new(move || policy.permits(&device_id))
+        Arc::new(move || {
+            super::server::agent_control_service::machine_peer_permitted(&policy, &device)
+        })
     };
     let host_id = super::reference_chat::files::reference_host_id();
     // The owner's fleet read can take a second; it runs on this worker so the socket loop keeps
@@ -599,8 +629,13 @@ pub(crate) async fn serve(
                 },
                 frame = panel_rx.recv(), if panel_open => match frame {
                     Ok(frame) => {
-                        let Some(text) = owner_panel_frame(is_owner(), &frame) else { continue };
-                        if !push_text(&mut socket, text).await { return; }
+                        let sent = match owner_panel_frame(is_owner(), &frame) {
+                            Some(text) => push_text(&mut socket, text).await,
+                            None => true,
+                        };
+                        #[cfg(test)]
+                        panel_frame_probe::handled(&probe_device, &frame);
+                        if !sent { return; }
                     },
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         if is_owner() && !push_text(&mut socket, panel_resync_frame("lagged", Some(skipped), None)).await { return; }

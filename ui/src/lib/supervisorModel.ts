@@ -157,6 +157,17 @@ export type SupervisorHubState = {
   holderLabel?: string | null;
   /** False when this standby holds no agent-control grant on the holder. */
   holderPaired?: boolean | null;
+  /** `"paired"`, `"not paired to holder"` or `"no holder"`. Absent from an older daemon. */
+  holderPairing?: string | null;
+  /** Why this machine is not paired to the holder, when the owner can fix it. */
+  holderPairingReason?: string | null;
+  /**
+   * On a standby that reads the holder's supervisor: when the holder was last reached and why
+   * it was not now. Absent from a daemon that cannot show the holder's supervisor.
+   */
+  holderView?: HolderView;
+  /** This machine's paired-host id on the holder. */
+  selfHostIdOnHolder?: string | null;
   /** Host ids an imported checkpoint names that this machine cannot map. */
   unmappedHosts?: string[];
   /** Open goals of this machine's archived supervisor, not adopted yet. */
@@ -181,6 +192,14 @@ export type SupervisorHubState = {
   machinesWithoutLease?: string[];
   /** The Telegram connector. Absent: no bot token is set, or an older daemon. */
   telegram?: TelegramConnectorState;
+};
+
+/** `hub.holderView` of a standby's snapshot. */
+export type HolderView = {
+  /** When the holder was last read; null before the first read. */
+  reachedAtMs: number | null;
+  /** Why the holder could not be read now; null when the last read succeeded. */
+  error: { code: string; message: string } | null;
 };
 
 /** `hub.telegram` of the snapshot: present only when a Telegram bot token is set. Never carries the token. */
@@ -344,6 +363,19 @@ function leaseStatus(raw: Record<string, unknown>): Partial<SupervisorHubState> 
   return status;
 }
 
+function holderViewField(value: unknown): Pick<SupervisorHubState, "holderView"> {
+  if (!value || typeof value !== "object") return {};
+  const raw = value as Record<string, unknown>;
+  const error = raw.error && typeof raw.error === "object" ? (raw.error as Record<string, unknown>) : null;
+  const code = optionalText(error?.code);
+  return {
+    holderView: {
+      reachedAtMs: typeof raw.reachedAtMs === "number" ? raw.reachedAtMs : null,
+      error: code ? { code, message: optionalText(error?.message) ?? "" } : null,
+    },
+  };
+}
+
 function telegramField(value: unknown): Pick<SupervisorHubState, "telegram"> {
   const telegram = normalizeTelegram(value);
   return telegram ? { telegram } : {};
@@ -368,6 +400,10 @@ function normalizeHub(value: unknown): SupervisorHubState {
     holderMachineId: optionalText(raw.holderMachineId),
     holderLabel: optionalText(raw.holderLabel),
     holderPaired: typeof raw.holderPaired === "boolean" ? raw.holderPaired : null,
+    holderPairing: optionalText(raw.holderPairing),
+    holderPairingReason: optionalText(raw.holderPairingReason),
+    selfHostIdOnHolder: optionalText(raw.selfHostIdOnHolder),
+    ...holderViewField(raw.holderView),
     unmappedHosts: Array.isArray(raw.unmappedHosts) ? raw.unmappedHosts.filter((host): host is string => typeof host === "string" && host !== "") : [],
     adoptable,
     ...leaseStatus(raw),

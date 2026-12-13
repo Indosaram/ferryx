@@ -3615,6 +3615,9 @@ pub const E2E_ONLY_ROUTES: &[(&str, &[&str])] = &[
     ("GET", &["web-login", "session"]),
     ("POST", &["web-login", "rotate"]),
     ("POST", &["web-login", "logout"]),
+    ("POST", &["supervisor", "peer", "read"]),
+    ("POST", &["supervisor", "peer", "converse"]),
+    ("POST", &["supervisor", "peer", "control"]),
 ];
 
 /// Mail routes exclusive to authenticated Noise IK transports (never plaintext relay).
@@ -6393,7 +6396,7 @@ mod tests {
 
     #[test]
     fn test_e2e_only_routes_denied_on_plaintext_relay() {
-        assert_eq!(E2E_ONLY_ROUTES.len(), 24);
+        assert_eq!(E2E_ONLY_ROUTES.len(), 27);
         test_agent_history_search_denied_on_plaintext_relay();
         for &(method, parts) in E2E_ONLY_ROUTES {
             let method = Method::from_bytes(method.as_bytes()).unwrap();
