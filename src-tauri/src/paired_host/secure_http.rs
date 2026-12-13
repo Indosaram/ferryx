@@ -83,13 +83,15 @@ fn record_rate_limit(origin: &str, retry_after: Option<&str>, now: std::time::In
 const MACHINE_OFFLINE_INITIAL_PAUSE: Duration = Duration::from_secs(5);
 const MACHINE_OFFLINE_MAX_PAUSE: Duration = Duration::from_secs(60);
 
+/// (relay origin, machine) -> (refused until, the pause that produced it).
+type MachineOfflineGate = HashMap<(String, String), (std::time::Instant, Duration)>;
+
 /// Per (relay origin, machine): allocations are refused locally until this instant, together
 /// with the pause that produced it. An offline machine (asleep, powered off, no control
 /// channel) keeps answering 409 however often it is asked, so each consecutive refusal doubles
 /// the pause and the machine is not dialled again until it expires.
-static MACHINE_OFFLINE_UNTIL: LazyLock<
-    Mutex<HashMap<(String, String), (std::time::Instant, Duration)>>,
-> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static MACHINE_OFFLINE_UNTIL: LazyLock<Mutex<MachineOfflineGate>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Next pause for a machine and whether this refusal starts a new streak.
 fn offline_gate_update(prev: Option<Duration>) -> (Duration, bool) {

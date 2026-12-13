@@ -37,6 +37,7 @@ vi.mock("../lib/tauri", () => ({
   getNotificationPermissionStatus: vi.fn(),
   getRemoteStatus: vi.fn(),
   installCliLauncher,
+  isTauriRuntime: vi.fn(() => false),
   listRemoteDevices: vi.fn(),
   openNotificationSystemSettings: vi.fn(),
   pickNotificationAudio: vi.fn(),
