@@ -43,8 +43,23 @@ describe("unified attention projection", () => {
     const decision = { ...panelSnapshotFixture.decisions[0]!, sessionRef: "studio:relay" };
     const stale = { ...emptyPanelSnapshot(), sessions: [{ ...waiting, stale: true }], decisions: [decision] };
     expect(selectUnifiedInboxItems({ snapshot: stale })).toEqual([]);
-    expect(selectUnifiedAttentionCounts([]).dockBadge).toBe(0);
-    expect(selectUnifiedInboxItems({ snapshot: { ...stale, sessions: [waiting] } })).toHaveLength(1);
+    expect(selectUnifiedAttentionCounts(selectUnifiedInboxItems({ snapshot: stale })).dockBadge).toBe(0);
+    const fresh = { ...stale, sessions: [waiting] };
+    expect(selectUnifiedInboxItems({ snapshot: fresh })).toHaveLength(1);
+    expect(selectUnifiedAttentionCounts(selectUnifiedInboxItems({ snapshot: fresh })).dockBadge).toBe(1);
+  });
+
+  it("keeps an unreachable paired host's demand out of a workspace pane's Inbox row", () => {
+    const waiting = { ...panelSnapshotFixture.sessions[0]!, hostId: "studio", sessionRef: "studio:relay",
+      attention: { axes: { demand: "approval" as const, activity: "stopped" as const, completion: "none" as const,
+        read: "unread" as const, ownership: "owner" as const }, group: "needsYou" as const } };
+    const workspaces = [{ workspaceId: "daemon:studio", hostId: "studio", locationLabel: "Studio / main",
+      sessions: [{ sessionId: "pane", backendSessionId: "relay", tabId: "tab" }], activityBySessionId: {} }];
+    const snapshot = { ...emptyPanelSnapshot(), sessions: [{ ...waiting, stale: true }] };
+    expect(selectUnifiedInboxItems({ snapshot, workspaces })).toEqual([]);
+    const items = selectUnifiedInboxItems({ snapshot: { ...snapshot, sessions: [waiting] }, workspaces });
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ key: "studio:relay", workspaceId: "daemon:studio", sessionId: "pane" });
   });
 
   it("includes local and parked attention with supervisor off, sorting urgency then return time then key", () => {
