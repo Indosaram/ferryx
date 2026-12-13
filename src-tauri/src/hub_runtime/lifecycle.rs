@@ -249,7 +249,7 @@ impl GenerationEffects for DaemonEffects {
     }
 
     async fn spawn(&self, launch: &HubLaunch) -> Generation {
-        spawn_generation(launch).await
+        spawn_generation(launch, ferryx_hub::supervisor::SupervisorRuntime::new()).await
     }
 }
 

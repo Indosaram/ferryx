@@ -210,19 +210,22 @@ pub(super) fn spawn_supervisor_dispatcher(
 /// The supervisor's wake scheduler for this hub generation: dependency, settle, deadline,
 /// owner and report wakes, decided by durable state checks before any judgment, so no model
 /// runs while a goal waits. It recovers pending wakes and the state-event cursor at start.
+/// `judge_pool` is the pool the completion judge records into, passed in because the judge's
+/// process-wide default pool (`ferryx_hub::judge::install_pool`) is installed later in the
+/// generation.
 pub(super) fn spawn_supervisor_wakes(
     launch: &HubLaunch,
     supervisor: &Arc<ferryx_hub::supervisor::SupervisorRuntime>,
+    judge_pool: ferryx_hub::goals::SqlitePool,
 ) -> tokio::task::JoinHandle<()> {
     let pool = launch.hub.pool.clone();
     // Settled runs are verified from their durable receipts: the deterministic state moves,
     // then the contract's assessment and blind convergence check on fresh evidence.
-    // The pool is given explicitly: alerts (and with them the judge's default pool) are
-    // installed later in this generation, and without a pool the configured supervisor
-    // budget is not enforced and no judge_calls rows are written.
+    // Without a pool the configured supervisor budget is not enforced and no judge_calls rows
+    // are written.
     let judge = std::sync::Arc::new(
         ferryx_hub::judge::Judge::from_config(ferryx_hub::judge::typesafe_from_env())
-            .with_pool(pool.clone()),
+            .with_pool(judge_pool),
     );
     let driver = ferryx_hub::supervisor::completion::CompletionDriver::new(
         pool.clone(),
@@ -343,10 +346,13 @@ pub(super) fn spawn_supervisor_change_forwarder(
     })
 }
 
-pub(super) async fn spawn_generation(launch: &HubLaunch) -> Generation {
-    // This generation's supervisor state: every task below acts in it, its bridge fences and
-    // re-checks sends with it, and it ends with them (`Generation::end`).
-    let supervisor = ferryx_hub::supervisor::SupervisorRuntime::new();
+/// `supervisor` is this generation's supervisor state, created by the caller right before the
+/// call: every task below acts in it, its bridge fences and re-checks sends with it, and it ends
+/// with them (`Generation::end`).
+pub(super) async fn spawn_generation(
+    launch: &HubLaunch,
+    supervisor: Arc<ferryx_hub::supervisor::SupervisorRuntime>,
+) -> Generation {
     let launch = &HubLaunch {
         bridge: Arc::new(launch.bridge.for_generation(&supervisor, launch.hub.pool.clone())),
         ..launch.clone()
@@ -446,7 +452,7 @@ pub(super) async fn spawn_generation(launch: &HubLaunch) -> Generation {
     };
     tasks.push(spawn_supervisor_change_forwarder(launch, &supervisor));
     tasks.push(launch.server.remote_state().spawn_goal_report_push(&supervisor));
-    tasks.push(spawn_supervisor_wakes(launch, &supervisor));
+    tasks.push(spawn_supervisor_wakes(launch, &supervisor, launch.hub.pool.clone()));
     tasks.push(spawn_claim_due_driver(launch, &supervisor));
     tasks.push(spawn_supervisor_recovery(launch));
     tasks.push(spawn_lane_oversight(launch, &supervisor));
