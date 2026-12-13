@@ -136,9 +136,14 @@ fn successor_of(predecessor: &Predecessor, routed: &[&str]) -> (Generation, Arc<
     (successor, peer)
 }
 
+/// Each session runs on its own remote target: one target has exactly one session controller.
+fn retained_record(id: &str) -> serde_json::Value {
+    handover_persistence_record(id, &format!("{id}-target"))
+}
+
 fn persist_records(daemon: &DaemonServer, ids: &[&str]) {
     let mut saved = crate::session::PersistedWorkspaceSession { version: 3, ..Default::default() };
-    let records: Vec<_> = ids.iter().map(|id| handover_persistence_record(id, "existing-target")).collect();
+    let records: Vec<_> = ids.iter().map(|id| retained_record(id)).collect();
     saved.extra.insert("remoteSessions".into(), serde_json::Value::Array(records));
     crate::session::save_session_to_path(&daemon.remote_sessions_path, &saved).unwrap();
 }
@@ -146,7 +151,7 @@ fn persist_records(daemon: &DaemonServer, ids: &[&str]) {
 /// The predecessor runs `id` as a live SSH session.
 fn hold_ssh(daemon: &DaemonServer, id: &str) {
     let descriptor: crate::terminal::remote::RemoteSessionDescriptor =
-        serde_json::from_value(handover_persistence_record(id, "existing-target")["descriptor"].clone()).unwrap();
+        serde_json::from_value(retained_record(id)["descriptor"].clone()).unwrap();
     daemon.terminal_service.remote().restore(descriptor).unwrap();
 }
 
@@ -369,7 +374,7 @@ async fn retire_signals_pre_drain_predecessor_once_and_restores_its_sessions_her
     match details {
         DaemonResponse::RemoteSessionDetailsOk { details: Some(details), .. } => {
             assert_eq!(details.descriptor.backend_session_id, "kept-ssh");
-            assert_eq!(details.descriptor.target.backend_session_id, "existing-target");
+            assert_eq!(details.descriptor.target.backend_session_id, "kept-ssh-target");
         }
         other => panic!("the successor must answer for the restored session: {other:?}"),
     }
