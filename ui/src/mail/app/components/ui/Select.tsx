@@ -3,6 +3,7 @@ import { useId } from "react";
 import { Check, ChevronDown } from "lucide-react";
 
 import { cn } from "../../lib/utils";
+import { useMailPortalContainer } from "../../pane_scope";
 
 export interface SelectOption {
   value: string;
@@ -30,6 +31,7 @@ export function Select({
 }: SelectProps) {
   const generatedId = useId();
   const effectiveId = id ?? generatedId;
+  const portalContainer = useMailPortalContainer();
   return (
     <div className={cn("flex flex-col gap-1.5", className)}>
       {label && (
@@ -49,7 +51,7 @@ export function Select({
           </SelectPrimitive.Icon>
         </SelectPrimitive.Trigger>
 
-        <SelectPrimitive.Portal>
+        <SelectPrimitive.Portal container={portalContainer}>
           <SelectPrimitive.Content className="mail-portal relative z-50 max-h-96 min-w-[8rem] overflow-hidden rounded-xl border bg-popover text-popover-foreground shadow-md data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95">
             <SelectPrimitive.Viewport className="p-1">
               {options.map((option) => (

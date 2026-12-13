@@ -16,6 +16,8 @@ import {
   Lock,
   Unlock,
   FileText,
+  Image as ImageIcon,
+  Maximize2,
   LogIn,
 } from "lucide-react";
 import { EmptyState } from "../common/EmptyState";
@@ -55,16 +57,34 @@ import { detectLanguage, isPotentialIdnHomograph } from "../../utils/languageDet
 import { sanitizeEmailHtml } from "../../utils/sanitizeHtml";
 import { blockExternalResources } from "../../utils/trackerBlocker";
 import { mailIntlLocale } from "../ui/utils";
+import { getMailTransport } from "../../../shellTransport";
 
 interface AttachmentPreviewProps {
   attachment: Attachment;
   email: Email;
 }
 
-export function AttachmentPreview({ attachment }: AttachmentPreviewProps) {
+export function AttachmentPreview({ attachment, email }: AttachmentPreviewProps) {
   const { t } = useI18nTranslation();
   const isImage = attachment.mime_type.startsWith("image/");
   const isPdf = attachment.mime_type === "application/pdf";
+  const [previewSrc, setPreviewSrc] = useState<string | null>(null);
+  const [loadingPreview, setLoadingPreview] = useState(false);
+  const [previewFailed, setPreviewFailed] = useState(false);
+
+  useEffect(() => {
+    setPreviewSrc(null);
+    setLoadingPreview(false);
+    setPreviewFailed(false);
+  }, [attachment.id, email.id]);
+
+  useEffect(() => {
+    return () => {
+      if (previewSrc && previewSrc.startsWith("blob:")) {
+        URL.revokeObjectURL(previewSrc);
+      }
+    };
+  }, [previewSrc]);
 
   if (isPdf) {
     return (
@@ -76,9 +96,80 @@ export function AttachmentPreview({ attachment }: AttachmentPreviewProps) {
 
   if (!isImage) return null;
 
+  const handleLoadPreview = async () => {
+    if (loadingPreview || previewSrc) return;
+    setLoadingPreview(true);
+    setPreviewFailed(false);
+    try {
+      const transport = getMailTransport();
+      if (transport.downloadAttachmentBlob) {
+        const token = await api.downloadAttachment(
+          email.account_id,
+          email.uid,
+          email.folder_id,
+          attachment.part_id,
+          attachment.filename ?? "image",
+        );
+        const blob = await transport.downloadAttachmentBlob(token);
+        setPreviewSrc(URL.createObjectURL(blob));
+        return;
+      }
+      const forwarded = await api.getForwardedAttachments(
+        email.account_id,
+        email.uid,
+        email.folder_id,
+      );
+      const match = forwarded.find(
+        (item) =>
+          (attachment.filename && item.filename === attachment.filename) ||
+          item.mime_type === attachment.mime_type,
+      );
+      if (match?.data) {
+        const safeMime = /^image\/(png|jpe?g|gif|webp|avif|bmp)$/i.test(attachment.mime_type)
+          ? attachment.mime_type
+          : "image/png";
+        setPreviewSrc(`data:${safeMime};base64,${match.data}`);
+      } else {
+        setPreviewFailed(true);
+      }
+    } catch {
+      setPreviewFailed(true);
+    } finally {
+      setLoadingPreview(false);
+    }
+  };
+
+  if (previewSrc) {
+    return (
+      <div className="mb-2 flex max-h-44 items-center justify-center overflow-hidden bg-muted/20 p-2">
+        <img
+          src={previewSrc}
+          alt={attachment.filename ?? "Attachment image"}
+          className="max-h-40 max-w-full rounded object-contain"
+        />
+      </div>
+    );
+  }
+
   return (
-    <div className="mb-2 flex h-[80px] items-center justify-center rounded-lg bg-muted/30 text-xs text-muted-foreground">
-      {t("email.inlinePreviewUnavailable")}
+    <div className="mb-2 flex h-[84px] items-center justify-center bg-muted/30 px-3">
+      {previewFailed ? (
+        <span className="text-xs text-muted-foreground">{t("email.inlinePreviewUnavailable")}</span>
+      ) : (
+        <button
+          type="button"
+          disabled={loadingPreview}
+          onClick={() => void handleLoadPreview()}
+          className="mail-pressable inline-flex items-center gap-1.5 rounded-md border border-border bg-background/80 px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-surface-hover disabled:opacity-50"
+        >
+          {loadingPreview ? (
+            <Loader2 size={13} className="animate-spin" />
+          ) : (
+            <ImageIcon size={13} className="text-primary" />
+          )}
+          <span>{t("email.loadImagePreview")}</span>
+        </button>
+      )}
     </div>
   );
 }
@@ -157,6 +248,7 @@ export function generatePrintHtml(email: Email, bodyHtml: string | null): string
 interface EmailContentProps {
   emailDetail: EmailDetail | null;
   loading?: boolean;
+  onArchive?: (emailId: string) => void;
   onReply: (emailId: string) => void;
   onForward: (emailId: string) => void;
   onDelete: (emailId: string) => void;
@@ -182,6 +274,7 @@ interface EmailContentProps {
 export function EmailContent({
   emailDetail,
   loading = false,
+  onArchive,
   onReply,
   onForward,
   onDelete,
@@ -201,10 +294,11 @@ export function EmailContent({
   const { toast } = useToast();
   const { t } = useI18nTranslation();
   const { copy } = useClipboard();
-  const { openReader } = usePopoutWindow();
+  const { openReader, openCompose } = usePopoutWindow();
   const [summary, setSummary] = useState<string | null>(null);
   const [summaryOpen, setSummaryOpen] = useState(false);
   const [summaryLoading, setSummaryLoading] = useState(false);
+  const [showAutoDraft, setShowAutoDraft] = useState(false);
   const [showOriginalBody, setShowOriginalBody] = useState(false);
   const [draftLoading, setDraftLoading] = useState(false);
   const [classifyLoading, setClassifyLoading] = useState(false);
@@ -300,6 +394,7 @@ export function EmailContent({
     clearTranslation();
     setSummary(null);
     setSummaryOpen(false);
+    setShowAutoDraft(false);
     setCategory(null);
     setAiError(null);
     setSummaryLoading(false);
@@ -637,6 +732,34 @@ export function EmailContent({
           <ArrowLeft size={18} /> {t("email.back")}
         </button>
       )}
+      <EmailActionsToolbar
+        placement="top"
+        onArchive={onArchive ? () => onArchive(email.id) : undefined}
+        onReply={() => onReply(email.id)}
+        onReplyWithAI={() => void handleDraftReply()}
+        onForward={() => onForward(email.id)}
+        onPrint={() => {
+          const html = generatePrintHtml(email, email.body_html);
+          const printWindow = window.open("", "_blank");
+          if (printWindow) {
+            printWindow.document.write(html);
+            printWindow.document.close();
+            printWindow.focus();
+            printWindow.print();
+          }
+        }}
+        onDelete={() => onDelete(email.id)}
+        onPin={onPin ? () => onPin(email.id) : undefined}
+        onSnooze={onSnooze ? () => onSnooze(email.id) : undefined}
+        onReminder={onReminder ? () => onReminder(email.id) : undefined}
+        onDelegate={() => setShowDelegateDialog(true)}
+        onToggleMute={() => void handleToggleMute()}
+        onPopOut={() => void openReader(email.id, email.subject)}
+        onToggleStar={() => onToggleStar(email.id)}
+        draftLoading={draftLoading}
+        isThreadMuted={isThreadMuted}
+        isStarred={email.is_starred}
+      />
       {/* Header */}
       <div className="border-b border-border/60 px-6 pb-5 pt-6">
         <div className="flex items-start gap-4">
@@ -1127,6 +1250,9 @@ export function EmailContent({
             showOriginalBody={showOriginalBody}
             onToggleShowOriginal={() => setShowOriginalBody((v) => !v)}
             onEmailAddressClick={onComposeToRecipient}
+            onReply={onReply}
+            onForward={onForward}
+            onToggleStar={onToggleStar}
           />
         ) : (
           <EmailBodyView
@@ -1142,15 +1268,18 @@ export function EmailContent({
         )}
       </div>
 
-      <AutoDraftBanner
-        emailId={email.id}
-        accountId={email.account_id}
-        onAccept={(draftContent) => {
-          setQuickReplyText(draftContent);
-          setQuickReplyExpanded(true);
-          requestAnimationFrame(() => quickReplyRef.current?.focus());
-        }}
-      />
+      {showAutoDraft && (
+        <AutoDraftBanner
+          emailId={email.id}
+          accountId={email.account_id}
+          onAccept={(draftContent) => {
+            setQuickReplyText(draftContent);
+            setQuickReplyExpanded(true);
+            setShowAutoDraft(false);
+            requestAnimationFrame(() => quickReplyRef.current?.focus());
+          }}
+        />
+      )}
 
       <div className="border-t border-border px-4 py-3">
         {!quickReplyExpanded ? (
@@ -1212,6 +1341,30 @@ export function EmailContent({
                 {quickReplySending ? <Loader2 size={14} className="animate-spin" /> : <ReplyAll size={14} />}
                 {t("email.replyAll")}
               </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const body = quickReplyText;
+                  if (onDraftReply && body.trim()) {
+                    onDraftReply(email.id, body);
+                    setQuickReplyText("");
+                    setQuickReplyExpanded(false);
+                    return;
+                  }
+                  void openCompose({
+                    accountId: email.account_id,
+                    to: email.from_address,
+                    subject: /^re:/i.test(email.subject) ? email.subject : `Re: ${email.subject}`,
+                    body,
+                  });
+                }}
+                className="mail-pressable pointer-coarse:min-h-11 flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-muted-foreground hover:bg-surface-hover hover:text-foreground"
+                title={t("email.openInCompose")}
+                aria-label={t("email.openInCompose")}
+              >
+                <Maximize2 size={13} />
+                <span className="hidden sm:inline">{t("email.openInCompose")}</span>
+              </button>
               <span className="ml-auto text-xs text-muted-foreground">
                 {t("email.quickReplySendHint")}
               </span>
@@ -1220,32 +1373,6 @@ export function EmailContent({
         )}
       </div>
 
-      <EmailActionsToolbar
-        onReply={() => onReply(email.id)}
-        onReplyWithAI={() => void handleDraftReply()}
-        onForward={() => onForward(email.id)}
-        onPrint={() => {
-          const html = generatePrintHtml(email, email.body_html);
-          const printWindow = window.open("", "_blank");
-          if (printWindow) {
-            printWindow.document.write(html);
-            printWindow.document.close();
-            printWindow.focus();
-            printWindow.print();
-          }
-        }}
-        onDelete={() => onDelete(email.id)}
-        onPin={onPin ? () => onPin(email.id) : undefined}
-        onSnooze={onSnooze ? () => onSnooze(email.id) : undefined}
-        onReminder={onReminder ? () => onReminder(email.id) : undefined}
-        onDelegate={() => setShowDelegateDialog(true)}
-        onToggleMute={() => void handleToggleMute()}
-        onPopOut={() => void openReader(email.id, email.subject)}
-        onToggleStar={() => onToggleStar(email.id)}
-        draftLoading={draftLoading}
-        isThreadMuted={isThreadMuted}
-        isStarred={email.is_starred}
-      />
       <DelegateEmailDialog
         isOpen={showDelegateDialog}
         onClose={() => setShowDelegateDialog(false)}

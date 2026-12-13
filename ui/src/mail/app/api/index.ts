@@ -738,3 +738,88 @@ export const updateCalendarCategory = (id: string, name: string, color: string):
 
 export const deleteCalendarCategory = (id: string): Promise<void> =>
   wrapMojoCall<void>(() => handler.deleteCalendarCategory(id), 'deleteCalendarCategory');
+
+// === Wave 3: Gatekeeper, Server-Side IMAP Search & Unified Multi-Provider Calendar ===
+
+export const listGatekeeperPending = (accountId?: string): Promise<Types.ScreenedSender[]> =>
+  wrapMojoCall<Types.ScreenedSender[]>(
+    () => callMail('ListGatekeeperPending', [accountId ?? '']),
+    'listGatekeeperPending',
+  );
+
+export const listScreenedSenders = (
+  accountId?: string,
+  status?: "pending" | "approved" | "blocked" | "",
+): Promise<Types.ScreenedSender[]> =>
+  wrapMojoCall<Types.ScreenedSender[]>(
+    () => callMail('ListScreenedSenders', [accountId ?? '', status ?? '']),
+    'listScreenedSenders',
+  );
+
+export const approveSender = (
+  accountId: string,
+  senderEmail: string,
+): Promise<Types.ScreenedSender> =>
+  wrapMojoCall<Types.ScreenedSender>(
+    () => callMail('ApproveSender', [accountId, senderEmail]),
+    'approveSender',
+  );
+
+export const blockSender = (
+  accountId: string,
+  senderEmail: string,
+  moveExisting = true,
+): Promise<{ moved: number }> =>
+  wrapMojoCall<{ moved: number }>(
+    () => callMail('BlockSender', [accountId, senderEmail, moveExisting]),
+    'blockSender',
+  );
+
+export const unblockSender = (accountId: string, senderEmail: string): Promise<void> =>
+  wrapMojoCall<void>(
+    () => callMail('UnblockSender', [accountId, senderEmail]),
+    'unblockSender',
+  );
+
+export const setGatekeeperEnabled = (enabled: boolean): Promise<{ enabled: boolean }> =>
+  wrapMojoCall<{ enabled: boolean }>(
+    () => callMail('SetGatekeeperEnabled', [enabled]),
+    'setGatekeeperEnabled',
+  );
+
+export const searchEmailsRemote = (query: Types.SearchQuery): Promise<Types.RemoteSearchResult> =>
+  wrapMojoCall<Types.RemoteSearchResult>(
+    () => callMail('SearchEmailsRemote', [JSON.stringify(query)]),
+    'searchEmailsRemote',
+  );
+
+export const syncAccountCalendar = (accountId: string): Promise<Types.GoogleCalendarSyncResult> =>
+  wrapMojoCall<Types.GoogleCalendarSyncResult>(
+    () => callMail('SyncAccountCalendar', [accountId]),
+    'syncAccountCalendar',
+  );
+
+export const configureCaldav = (
+  accountId: string,
+  url: string,
+  username: string,
+  password?: string,
+): Promise<Types.CaldavConfig> =>
+  wrapMojoCall<Types.CaldavConfig>(
+    () => callMail('ConfigureCaldav', [accountId, url, username, password ?? '']),
+    'configureCaldav',
+  );
+
+export const startCalendarOAuth = async (
+  provider: string,
+  accountId: string,
+): Promise<string> => {
+  const res = await callMail('OAuthLoopbackSignIn', [
+    provider,
+    '',
+    JSON.stringify({ reauthorize_account_id: accountId, scope_profile: 'calendar' }),
+  ]);
+  if (!res.ok) throw callError(res, 'startCalendarOAuth failed');
+  const parsed = JSON.parse(res.resultJson) as { state?: string; auth_url?: string };
+  return parsed.state || '';
+};

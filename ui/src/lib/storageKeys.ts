@@ -221,6 +221,8 @@ export const MAIL_LANGUAGE_OVERRIDE_STORAGE_KEY = "ferryx.mail.language";
 export const MAIL_CALENDAR_WEEK_START_STORAGE_KEY = "ferryx.mail.calendar.weekStart";
 /** Mail list density: "comfortable" | "compact". */
 export const MAIL_DENSITY_STORAGE_KEY = "ferryx.mail.density";
+/** Mail inbox grouping mode: "smart" | "classic". */
+export const MAIL_INBOX_MODE_STORAGE_KEY = "ferryx.mail.inboxMode";
 /** Expanded folder-tree node ids as a JSON array. */
 export const MAIL_FOLDER_TREE_EXPANDED_STORAGE_KEY = "ferryx.mail.folderTreeExpanded";
 /** Last behavior prefs the backend answered, painted before it answers again. */

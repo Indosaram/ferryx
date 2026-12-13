@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, Paperclip, Star } from "lucide-react";
+import { ChevronDown, Forward, Paperclip, Reply, Star } from "lucide-react";
 
 import type { EmailDetail, EmailSummary } from "../../types";
 import * as api from "../../api";
 import { useTranslation } from "react-i18next";
+import { Avatar } from "../ui/Avatar";
 import { useToast } from "../ui/Toast";
 import { mailIntlLocale } from "../ui/utils";
 import { EmailBodyView } from "./EmailBodyView";
@@ -19,12 +20,9 @@ interface ConversationThreadProps {
   showOriginalBody?: boolean;
   onToggleShowOriginal?: () => void;
   onEmailAddressClick?: (email: string) => void;
-}
-
-function initialFor(name: string | null, address: string): string {
-  const source = (name && name.trim()) || address || "?";
-  const ch = source.trim().charAt(0);
-  return ch ? ch.toUpperCase() : "?";
+  onReply?: (emailId: string) => void;
+  onForward?: (emailId: string) => void;
+  onToggleStar?: (emailId: string) => void;
 }
 
 /** Message time in the mail language; the year is shown for messages not from the current year. */
@@ -54,6 +52,9 @@ export function ConversationThread({
   showOriginalBody,
   onToggleShowOriginal,
   onEmailAddressClick,
+  onReply,
+  onForward,
+  onToggleStar,
 }: ConversationThreadProps) {
   const { toast } = useToast();
   const { t } = useTranslation();
@@ -143,12 +144,12 @@ export function ConversationThread({
               aria-label={`${m.from_name || m.from_address}, ${formatMessageTime(m.date)}`}
               className="flex min-h-14 w-full items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
             >
-              <span
-                aria-hidden="true"
-                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-primary/15 text-xs font-semibold text-foreground"
-              >
-                {initialFor(m.from_name, m.from_address)}
-              </span>
+              <Avatar
+                name={m.from_name || m.from_address}
+                email={m.from_address}
+                size="sm"
+                className="shrink-0"
+              />
               <span className="flex min-w-0 flex-1 flex-col">
                 <span
                   className={`truncate text-sm ${
@@ -179,20 +180,59 @@ export function ConversationThread({
             {isExpanded && (
               <div className="border-t border-border/60 animate-fade-in">
                 {detail ? (
-                  <EmailBodyView
-                    emailDetail={detail}
-                    onEmailAddressClick={onEmailAddressClick}
-                    {...(isSelected
-                      ? {
-                          pgpDecryptedText,
-                          smimeDecryptedText,
-                          translatedText,
-                          translatedHtml,
-                          showOriginalBody,
-                          onToggleShowOriginal,
-                        }
-                      : {})}
-                  />
+                  <>
+                    <EmailBodyView
+                      emailDetail={detail}
+                      onEmailAddressClick={onEmailAddressClick}
+                      {...(isSelected
+                        ? {
+                            pgpDecryptedText,
+                            smimeDecryptedText,
+                            translatedText,
+                            translatedHtml,
+                            showOriginalBody,
+                            onToggleShowOriginal,
+                          }
+                        : {})}
+                    />
+                    {(onReply || onForward || onToggleStar) && (
+                      <div className="flex items-center gap-1.5 border-t border-border/50 px-4 py-2">
+                        {onReply && (
+                          <button
+                            type="button"
+                            onClick={() => onReply(m.id)}
+                            className="mail-pressable inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground"
+                          >
+                            <Reply size={13} />
+                            <span>{t("email.reply")}</span>
+                          </button>
+                        )}
+                        {onForward && (
+                          <button
+                            type="button"
+                            onClick={() => onForward(m.id)}
+                            className="mail-pressable inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground"
+                          >
+                            <Forward size={13} />
+                            <span>{t("email.actions.forward")}</span>
+                          </button>
+                        )}
+                        {onToggleStar && (
+                          <button
+                            type="button"
+                            onClick={() => onToggleStar(m.id)}
+                            aria-label={m.is_starred ? t("email.row.unstar") : t("email.row.star")}
+                            className="mail-pressable ml-auto inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-xs text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground"
+                          >
+                            <Star
+                              size={13}
+                              className={m.is_starred ? "fill-amber-400 text-amber-400" : undefined}
+                            />
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </>
                 ) : (
                   <div className="px-6 py-8 text-sm text-muted-foreground">{t("email.thread.loadingMessage")}</div>
                 )}

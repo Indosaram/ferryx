@@ -1,5 +1,6 @@
 import type { ComponentType } from "react";
 import {
+  Archive,
   Reply,
   Forward,
   Sparkles,
@@ -15,6 +16,7 @@ import {
 } from "lucide-react";
 
 export type ActionId =
+  | "archive"
   | "reply"
   | "reply-ai"
   | "forward"
@@ -41,6 +43,7 @@ export interface ActionSpec {
 }
 
 export const ACTION_REGISTRY: readonly ActionSpec[] = [
+  { id: "archive",   labelKey: "email.actions.archive",   icon: Archive,   variant: "default",     defaultShortcut: "e",       hasLoading: false, hasToggle: false },
   { id: "reply",     labelKey: "email.actions.reply",     icon: Reply,     variant: "default",     defaultShortcut: "r",       hasLoading: false, hasToggle: false },
   { id: "reply-ai",  labelKey: "email.actions.replyAi",   icon: Sparkles,  variant: "primary",     defaultShortcut: null,      hasLoading: true,  hasToggle: false },
   { id: "forward",   labelKey: "email.actions.forward",   icon: Forward,   variant: "default",     defaultShortcut: "f",       hasLoading: false, hasToggle: false },
@@ -68,7 +71,7 @@ export interface ToolbarConfig {
 }
 
 export const DEFAULT_TOOLBAR_CONFIG: ToolbarConfig = {
-  primary: ["reply", "reply-ai", "forward", "star", "delete"],
+  primary: ["archive", "reply", "reply-ai", "forward", "star", "delete"],
   overflow: ["print", "pin", "snooze", "remind", "delegate", "mute", "pop-out"],
   shortcuts: Object.fromEntries(
     ACTION_REGISTRY.map((s) => [s.id, s.defaultShortcut]),

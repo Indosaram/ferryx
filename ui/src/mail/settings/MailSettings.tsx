@@ -123,7 +123,7 @@ export function MailSettings({ initialPane, onClose }: { initialPane: string; on
             onClick={() => setCurrent(candidate.key)}
             className={cn(
               "shrink-0 whitespace-nowrap rounded-md px-2 py-1.5 text-left text-sm pointer-coarse:min-h-11 pointer-coarse:min-w-11",
-              candidate.key === pane.key ? "bg-primary/12 text-foreground" : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+              candidate.key === pane.key ? "bg-accent text-foreground" : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
             )}
           >
             {candidate.navTitle}
