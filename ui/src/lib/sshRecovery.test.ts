@@ -396,7 +396,7 @@ describe("SSH recovery", () => {
     recovery.stop();
   });
 
-  it("supports indefinite recovery attempts over 20 failures with bounded backoff", async () => {
+  it("supports recovery attempts over 10 failures with bounded backoff", async () => {
     let emit: (status: TerminalRemoteStatus) => void = () => {};
     const identityKey = JSON.stringify(["ssh", "pane", "stable", null]);
     type SettledAttempt = Parameters<NonNullable<Parameters<typeof startSshRecovery>[0]["onAttemptSettled"]>>[0];
@@ -453,7 +453,7 @@ describe("SSH recovery", () => {
     let retryCount = 0;
     const retry = vi.fn(async (_id: string) => {
       retryEntries.publish(++retryCount);
-      if (retryCount === 23) return heldRetry;
+      if (retryCount === SSH_AUTO_RETRY_LIMIT) return heldRetry;
       throw { code: "IO_ERROR", message: "SSH transport unavailable", details: { kind: "transport" } };
     });
     const seams = createMockSeams({
@@ -489,7 +489,8 @@ describe("SSH recovery", () => {
     try {
       await recovery.subscribed;
       let backoff: TimerRecord | undefined;
-      for (let attempt = 1; attempt <= 22; attempt++) {
+      // The flight that reaches SSH_AUTO_RETRY_LIMIT is held, so automatic recovery never pauses here.
+      for (let attempt = 1; attempt < SSH_AUTO_RETRY_LIMIT; attempt++) {
         const settled = await failure.settled;
         const outcome = await failure.outcome;
         expect(outcome).toMatchObject({ phase: "retryable", reason: "transport", token: settled.token });
@@ -497,7 +498,7 @@ describe("SSH recovery", () => {
         expect(retry).toHaveBeenCalledTimes(attempt);
         expect(seams.status).toHaveBeenCalledTimes(attempt * 2);
         expect(timers.size).toBe(1);
-        if (attempt < 22) {
+        if (attempt < SSH_AUTO_RETRY_LIMIT - 1) {
           failure = nextFailure(attempt + 1);
           timers.delete(backoff.id);
           virtualTime = backoff.due;
@@ -505,18 +506,18 @@ describe("SSH recovery", () => {
         }
       }
       expect(backoff).toBeDefined();
-      if (!backoff) throw new Error("Missing recovery backoff after 22 failed attempts");
+      if (!backoff) throw new Error(`Missing recovery backoff after ${SSH_AUTO_RETRY_LIMIT - 1} failed attempts`);
 
       // When: hold the next flight, then deliver authoritative connected for the same owner.
-      const entered = retryEntries.next(count => count === 23);
+      const entered = retryEntries.next(count => count === SSH_AUTO_RETRY_LIMIT);
       const settled = settlements.next(value => value.backendSessionId === "stable" &&
-        value.identityKey === identityKey && value.attemptNumber === 23);
+        value.identityKey === identityKey && value.attemptNumber === SSH_AUTO_RETRY_LIMIT);
       timers.delete(backoff.id);
       virtualTime = backoff.due;
       backoff.cb();
       await entered;
-      expect(retry).toHaveBeenCalledTimes(23);
-      expect(seams.status).toHaveBeenCalledTimes(45);
+      expect(retry).toHaveBeenCalledTimes(SSH_AUTO_RETRY_LIMIT);
+      expect(seams.status).toHaveBeenCalledTimes(SSH_AUTO_RETRY_LIMIT * 2 - 1);
       const ready = outcomes.next(value => value.backendSessionId === "stable" &&
         value.identityKey === identityKey && value.phase === "ready");
       const connected = seams.waitForSettled(101);
@@ -530,12 +531,12 @@ describe("SSH recovery", () => {
       // Then: late completion cannot create another flight, probe, or backoff after ready.
       releaseRetry({ type: "retryRemoteSessionOk" });
       const lateAttempt = await settled;
-      expect(lateAttempt.token).toBe(23);
-      expect(readyOutcome.token).toBe(24);
+      expect(lateAttempt.token).toBe(SSH_AUTO_RETRY_LIMIT);
+      expect(readyOutcome.token).toBe(SSH_AUTO_RETRY_LIMIT + 1);
       expect(lateAttempt.token).toBeLessThan(readyOutcome.token);
-      expect(retry).toHaveBeenCalledTimes(23);
+      expect(retry).toHaveBeenCalledTimes(SSH_AUTO_RETRY_LIMIT);
       expect(retry.mock.calls.every(([id]) => id === "stable")).toBe(true);
-      expect(seams.status).toHaveBeenCalledTimes(45);
+      expect(seams.status).toHaveBeenCalledTimes(SSH_AUTO_RETRY_LIMIT * 2 - 1);
       expect(timers.size).toBe(0);
       expect(seams.onError).not.toHaveBeenCalled();
     } finally {
