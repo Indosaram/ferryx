@@ -4362,11 +4362,7 @@ async fn test_remote_gateway_legacy_peer_attach_write_output_exit_and_listing() 
                             write_half.write_all(resp.as_bytes()).await.unwrap();
                             write_half.flush().await.unwrap();
                         }
-                        DaemonRequest::Attach {
-                            session_id: _,
-                            after_sequence: _,
-                            ..
-                        } => {
+                        DaemonRequest::Attach { .. } => {
                             let resp = serde_json::to_string(&DaemonResponse::AttachOk {
                                 epoch: 1,
                                 session_id: legacy_session_for_stream.clone(),
@@ -4702,11 +4698,7 @@ async fn test_headless_handover_workspace_state_selects_live_session_without_des
                             write_half.write_all(resp.as_bytes()).await.unwrap();
                             write_half.flush().await.unwrap();
                         }
-                        DaemonRequest::Attach {
-                            session_id: _,
-                            after_sequence: _,
-                            ..
-                        } => {
+                        DaemonRequest::Attach { .. } => {
                             let resp = serde_json::to_string(&DaemonResponse::AttachOk {
                                 epoch: 1,
                                 session_id: legacy_session_for_stream.clone(),
