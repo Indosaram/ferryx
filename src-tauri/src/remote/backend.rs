@@ -1,5 +1,7 @@
 use crate::terminal::remote::RemoteConnectionState;
-use crate::terminal::{PtySessionState, SessionAttachment, TerminalService, TerminalSignal};
+use crate::terminal::{
+    AttachmentSnapshot, PtySessionState, SessionAttachment, TerminalService, TerminalSignal,
+};
 use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
 
@@ -178,6 +180,20 @@ pub trait RemoteSessionBackend: Send + Sync {
         session_id: &'a str,
         after_sequence: Option<u64>,
     ) -> BoxFuture<'a, Result<SessionAttachment, String>>;
+    /// The history `attach_with_sequence` would return, for a one-shot read: no output stream
+    /// outlives the call (a legacy-owned session answers on a connection that is closed after
+    /// `AttachOk`).
+    fn snapshot_with_sequence<'a>(
+        &'a self,
+        session_id: &'a str,
+        after_sequence: Option<u64>,
+    ) -> BoxFuture<'a, Result<AttachmentSnapshot, String>> {
+        Box::pin(async move {
+            self.attach_with_sequence(session_id, after_sequence)
+                .await
+                .map(|attachment| attachment.snapshot)
+        })
+    }
     fn write_input<'a>(
         &'a self,
         session_id: &'a str,
@@ -276,6 +292,13 @@ impl RemoteSessionBackend for crate::daemon::session_service::DaemonSessionServi
         after: Option<u64>,
     ) -> BoxFuture<'a, Result<SessionAttachment, String>> {
         self.router().attach_with_sequence(id, after)
+    }
+    fn snapshot_with_sequence<'a>(
+        &'a self,
+        id: &'a str,
+        after: Option<u64>,
+    ) -> BoxFuture<'a, Result<AttachmentSnapshot, String>> {
+        self.router().snapshot_with_sequence(id, after)
     }
     fn write_input<'a>(&'a self, id: &'a str, data: &'a [u8]) -> BoxFuture<'a, Result<(), String>> {
         self.router().write_input(id, data)
@@ -424,6 +447,18 @@ impl RemoteSessionBackend for TerminalService {
     ) -> BoxFuture<'_, Result<SessionAttachment, String>> {
         let res = self
             .attach_with_sequence(session_id, after_sequence)
+            .map_err(|e| e.to_string());
+        Box::pin(async move { res })
+    }
+
+    fn snapshot_with_sequence(
+        &self,
+        session_id: &str,
+        after_sequence: Option<u64>,
+    ) -> BoxFuture<'_, Result<AttachmentSnapshot, String>> {
+        let res = self
+            .attach_with_sequence(session_id, after_sequence)
+            .map(|attachment| attachment.snapshot)
             .map_err(|e| e.to_string());
         Box::pin(async move { res })
     }

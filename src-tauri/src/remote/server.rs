@@ -8283,7 +8283,8 @@ impl ReferenceChatPromptSession {
 ///
 /// It attaches read-only, rebuilds the pane's screen through the gateway's reconstruction memo
 /// and never resizes, scrolls or writes: the only backend methods it calls are describe_session
-/// and attach_with_sequence.
+/// and snapshot_with_sequence. Its reads are never throttled (`ReferenceScreenCache::read`): the
+/// answer flow reads before and after its own keystrokes.
 struct ReferenceGatewayScreenReader {
     backend: Arc<dyn RemoteSessionBackend>,
     screens: Arc<reference_screen_cache::ReferenceScreenCache>,
@@ -8921,26 +8922,45 @@ fn reference_chat_cursor(
 }
 
 /// The pane's screen, rebuilt from the authenticated backend's own segmented history.
+///
+/// Never throttled: every read that follows a keystroke this gateway typed, or decides whether
+/// to type, goes through here. Only the polling routes use [`reference_chat_poll_screen`].
 async fn reference_chat_snapshot_screen(
     state: &Arc<RemoteGatewayState>,
     target: &reference_types::ReferenceTargetRef,
 ) -> Result<reference_types::ReferenceScreenSnapshot, ScopeError> {
+    let backend = state.session_backend.as_ref();
+    let session_id = target.target.backend_session_id.as_str();
+    reference_chat_screen_result(state.reference_screens.read(backend, session_id).await)
+}
+
+/// [`reference_chat_snapshot_screen`] for a route that only polls the screen (GET screen, GET
+/// prompt, the agent-control List and Read ops). For a legacy-owned session it may return the
+/// memo for up to `WHOLE_HISTORY_THROTTLE`; nothing that writes input may read through it.
+async fn reference_chat_poll_screen(
+    state: &Arc<RemoteGatewayState>,
+    target: &reference_types::ReferenceTargetRef,
+) -> Result<reference_types::ReferenceScreenSnapshot, ScopeError> {
+    let backend = state.session_backend.as_ref();
+    let session_id = target.target.backend_session_id.as_str();
+    reference_chat_screen_result(state.reference_screens.read_passive(backend, session_id).await)
+}
+
+fn reference_chat_screen_result(
+    read: Result<reference_types::ReferenceScreenSnapshot, reference_screen_cache::ReferenceScreenReadError>,
+) -> Result<reference_types::ReferenceScreenSnapshot, ScopeError> {
     use reference_screen_cache::ReferenceScreenReadError;
-    state
-        .reference_screens
-        .read(state.session_backend.as_ref(), target.target.backend_session_id.as_str())
-        .await
-        .map_err(|error| match error {
-            ReferenceScreenReadError::Describe(message) => {
-                reference_chat_scope(ScopeErrorCode::NotFound, message)
-            }
-            ReferenceScreenReadError::Attach(message) => {
-                reference_chat_scope(ScopeErrorCode::Timeout, message)
-            }
-            ReferenceScreenReadError::Replay(message) => {
-                reference_chat_scope(ScopeErrorCode::Unsupported, message)
-            }
-        })
+    read.map_err(|error| match error {
+        ReferenceScreenReadError::Describe(message) => {
+            reference_chat_scope(ScopeErrorCode::NotFound, message)
+        }
+        ReferenceScreenReadError::Attach(message) => {
+            reference_chat_scope(ScopeErrorCode::Timeout, message)
+        }
+        ReferenceScreenReadError::Replay(message) => {
+            reference_chat_scope(ScopeErrorCode::Unsupported, message)
+        }
+    })
 }
 
 /// The original session's own record for the prompt detectors.
@@ -9727,7 +9747,7 @@ async fn reference_chat_screen(
         Ok(read) => read,
         Err(response) => return response.into(),
     };
-    match reference_chat_snapshot_screen(&state, &read.target).await {
+    match reference_chat_poll_screen(&state, &read.target).await {
         Ok(snapshot) => ([(header::CACHE_CONTROL, "no-store")], Json(snapshot)).into_response(),
         Err(error) => reference_chat_refusal(&error),
     }
@@ -9979,7 +9999,7 @@ async fn reference_chat_prompt(
         Ok(read) => read,
         Err(response) => return response.into(),
     };
-    let snapshot = match reference_chat_snapshot_screen(&state, &read.target).await {
+    let snapshot = match reference_chat_poll_screen(&state, &read.target).await {
         Ok(snapshot) => snapshot,
         Err(error) => return reference_chat_refusal(&error),
     };
