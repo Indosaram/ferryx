@@ -6112,13 +6112,14 @@ pub(super) async fn authenticate_machine_request_async(
     if let Ok(device) = DESKTOP_REFERENCE_TRUST.try_with(DeviceInfo::clone) {
         return Ok(device);
     }
-    let token = extract_token(headers)
+    // The same credential as [`authenticate_machine_request`]: the bearer, or without one the
+    // browser session cookie the middleware verified for this request.
+    let credential = RequestCredential::of(headers)
         .ok_or_else(|| Box::new(machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED")))?;
-    state
-        .auth_manager
-        .validate_token_async(&token)
+    credential
+        .device_async(&state.auth_manager)
         .await
-        .map_err(|_| Box::new(machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED")))
+        .ok_or_else(|| Box::new(machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED")))
 }
 
 /// The response an HTTP adapter refuses a request with, boxed so `Result<_, Refusal>` stays
