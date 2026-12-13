@@ -15,7 +15,10 @@ import { fetchWithDeadline, remoteApiUrl, remoteSocketUrl, SocketTicketError } f
 export const REPAIR_REQUIRED = "REPAIR_REQUIRED";
 /** The relay's refusal of a plaintext proxy request (HTTP 426). */
 export const E2E_REQUIRED = "E2E_REQUIRED";
-/** Client-side refusal when an E2E-only request has no registered encrypted relay tunnel. */
+/**
+ * Client-side refusal of a host route this client sends only inside a paired end-to-end channel,
+ * when no encrypted relay tunnel is registered for it.
+ */
 export const E2E_CHANNEL_REQUIRED = "E2E_CHANNEL_REQUIRED";
 
 export const RELAY_REPAIR_MESSAGE =
@@ -182,24 +185,11 @@ export async function remoteFetch(baseUrl: string, path: string, init: RequestIn
   return response;
 }
 
-/** Typed code for a host route this client sends only inside a paired end-to-end channel. */
-export const E2E_CHANNEL_REQUIRED = "E2E_CHANNEL_REQUIRED";
-
 /**
- * A host request that must never travel as plaintext relay HTTP (history search, device logs):
- * it is sent only through the encrypted transport registered for `baseUrl`, and refused with a
- * typed `E2E_CHANNEL_REQUIRED` error when none is registered.
- */
-export async function remoteFetchE2E(baseUrl: string, path: string, init: RequestInit = {}): Promise<Response> {
-  if (!relayE2EFor(baseUrl)) {
-    throw new RelayE2EError(E2E_CHANNEL_REQUIRED, "This request is only sent over an end-to-end encrypted channel.");
-  }
-  return remoteFetch(baseUrl, path, init);
-}
-
-/**
- * Like [`remoteFetch`], but refuses to fall back to plaintext HTTP when no Noise IK tunnel is
- * registered for `baseUrl` (used by E2E-only endpoints such as Mail).
+ * A host request that must never travel as plaintext relay HTTP (history search, device logs,
+ * git writes, Mail): like [`remoteFetch`], but sent only through the Noise IK transport
+ * registered for `baseUrl`, and refused with a typed `E2E_CHANNEL_REQUIRED` error when none is
+ * registered.
  */
 export async function remoteFetchE2E(baseUrl: string, path: string, init: RequestInit = {}): Promise<Response> {
   if (!relayE2EFor(baseUrl)) {

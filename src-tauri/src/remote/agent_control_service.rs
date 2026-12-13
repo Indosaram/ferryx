@@ -3851,7 +3851,7 @@ pub(crate) async fn http_team(
     let Some(token) = extract_token(&headers) else {
         return reference_chat_error(ScopeErrorCode::Unauthorized, "missing auth token");
     };
-    let Ok(device) = state.auth_manager.validate_token(&token) else {
+    let Ok(device) = state.auth_manager.validate_token_async(&token).await else {
         return reference_chat_error(ScopeErrorCode::Unauthorized, "invalid or revoked token");
     };
     if let Err(error) = policy::authorize_agent_control_op(&device, &op, state.agent_control_policy.permits(&device.id)) {
@@ -3860,12 +3860,18 @@ pub(crate) async fn http_team(
     let auth = Arc::clone(&state.auth_manager);
     let switch = Arc::clone(&state.agent_control_policy);
     let checked = op.clone();
-    let authorize: Arc<dyn Fn() -> Result<(), ScopeError> + Send + Sync> = Arc::new(move || {
-        let device = auth.validate_token(&token).map_err(|_| {
-            reference_chat_scope(ScopeErrorCode::Unauthorized, "the caller's device is no longer authorized")
-        })?;
-        policy::authorize_agent_control_op(&device, &checked, switch.permits(&device.id))
-    });
+    let authorize: AsyncAuthorizer = Arc::new(reference_input::AsyncReferenceAuthorizer(move || {
+        let token = token.clone();
+        let auth = Arc::clone(&auth);
+        let switch = Arc::clone(&switch);
+        let checked = checked.clone();
+        async move {
+            let device = auth.validate_token_async(&token).await.map_err(|_| {
+                reference_chat_scope(ScopeErrorCode::Unauthorized, "the caller's device is no longer authorized")
+            })?;
+            policy::authorize_agent_control_op(&device, &checked, switch.permits(&device.id))
+        }
+    }));
     control_fenced(&state, op, &device.id, authorize, fence, account).await
 }
 
