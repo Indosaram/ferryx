@@ -3598,6 +3598,16 @@ mod rd_dgram_header_tests {
 mod capabilities_cache_tests {
     use super::*;
 
+    #[test]
+    fn capabilities_carry_the_hosts_reference_host_id_when_it_names_one() {
+        let mut wire = serde_json::to_value(sample_caps("m-1")).unwrap();
+        assert!(wire.get("referenceHostId").is_none());
+        assert_eq!(serde_json::from_value::<m::Capabilities>(wire.clone()).unwrap().reference_host_id, None);
+        wire["referenceHostId"] = serde_json::json!("peer-own");
+        let decoded: m::Capabilities = serde_json::from_value(wire).unwrap();
+        assert_eq!(decoded.reference_host_id.as_deref(), Some("peer-own"));
+    }
+
     fn sample_caps(machine_id: &str) -> m::Capabilities {
         m::Capabilities {
             api_version: 1,

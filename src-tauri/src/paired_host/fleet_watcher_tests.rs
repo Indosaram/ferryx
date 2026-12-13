@@ -317,12 +317,22 @@ async fn a_new_prompt_id_reads_the_session_once() {
     heartbeat["leaseExpiresAtMs"] = json!(70_000);
     fake.send(heartbeat.clone());
     assert_eq!(upserted(&mut changes).await.lease_expires_at_ms, Some(70_000));
-    gate.add_permits(1);
-    let row = upserted(&mut changes).await;
+    let mut current = entry("s1", "blocked", Some("p1"));
+    current["leaseExpiresAtMs"] = json!(70_000);
+    fake.reads.lock().insert("s1".into(), current);
+    gate.add_permits(2);
+    let row = loop {
+        let row = upserted(&mut changes).await;
+        if fake.read_ids().len() == 2 && row.pending_prompt.is_some() {
+            break row;
+        }
+    };
     let prompt = row.pending_prompt.expect("the read brings the prompt");
     assert_eq!(prompt.prompt_id, "p1");
     assert_eq!(prompt.question, "Question p1?");
-    assert_eq!(fake.read_ids(), vec!["s1"]);
+    assert_eq!(row.lease_expires_at_ms, Some(70_000), "the newer heartbeat survives the read");
+    assert_eq!(fake.read_ids(), vec!["s1", "s1"], "frames during a read cost one more read");
+    *fake.read_gate.lock() = None;
 
     // A frame on the prompt the row already has is not read again; a new prompt is.
     fake.send(heartbeat);
@@ -334,7 +344,7 @@ async fn a_new_prompt_id_reads_the_session_once() {
             break;
         }
     }
-    assert_eq!(fake.read_ids(), vec!["s1", "s1"]);
+    assert_eq!(fake.read_ids(), vec!["s1", "s1", "s1"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -710,4 +720,128 @@ async fn a_corrupt_snapshot_starts_empty() {
         PairedFleetWatcher::spawn_with(Arc::clone(&fake) as Arc<dyn FleetTransport>, Some(path), || true);
     fake.attached(1).await;
     assert!(watcher.snapshot().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_frame_during_a_read_is_not_lost_to_the_older_answer() {
+    let fake = Fake::new(vec![entry("s1", "working", None)]);
+    fake.reads.lock().insert("s9".into(), entry("s9", "working", None));
+    let gate = Arc::new(Semaphore::new(0));
+    *fake.read_gate.lock() = Some(Arc::clone(&gate));
+    let watcher = start(&fake);
+    let mut changes = connect(&fake, &watcher, &["s1"]).await;
+
+    fake.send(slim("local", "s9", "working", None));
+    let mut idle = slim("local", "s9", "idle", None);
+    idle["completedAtMs"] = json!(60_000);
+    fake.send(idle);
+    let mut marker = slim("local", "s1", "working", None);
+    marker["leaseExpiresAtMs"] = json!(3);
+    fake.send(marker);
+    assert_eq!(upserted(&mut changes).await.lease_expires_at_ms, Some(3));
+    let mut now_idle = entry("s9", "idle", None);
+    now_idle["completedAtMs"] = json!(60_000);
+    fake.reads.lock().insert("s9".into(), now_idle);
+    gate.add_permits(2);
+    loop {
+        let row = upserted(&mut changes).await;
+        if row.session_ref == reference("s9") && row.state == "idle" {
+            assert_eq!(row.completed_at_ms, Some(60_000));
+            break;
+        }
+    }
+    assert_eq!(fake.read_ids(), vec!["s9", "s9"], "one read at a time, then one more");
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_watchers_in_one_process_are_independent() {
+    let first_host = Fake::new(vec![entry("s1", "working", None)]);
+    let second_host = Fake::new(vec![entry("s2", "idle", None)]);
+    let first = start(&first_host);
+    let second = start(&second_host);
+    let _first_changes = connect(&first_host, &first, &["s1"]).await;
+    let mut second_changes = connect(&second_host, &second, &["s2"]).await;
+    assert_eq!(ids(&first), vec!["s1"]);
+    assert_eq!(ids(&second), vec!["s2"]);
+
+    first.stop();
+    let mut heartbeat = slim("local", "s2", "idle", None);
+    heartbeat["leaseExpiresAtMs"] = json!(9);
+    second_host.send(heartbeat);
+    assert_eq!(upserted(&mut second_changes).await.lease_expires_at_ms, Some(9));
+    assert_eq!(ids(&first), vec!["s1"], "a stopped watcher keeps its rows readable");
+}
+
+#[test]
+fn a_host_without_panel_session_events_is_polled_and_others_back_off() {
+    assert_eq!(attach_error("PAIRED_HOST_CAPABILITY_UNAVAILABLE".into(), "https://a.example"), AttachError::Unsupported);
+    assert_eq!(
+        attach_error("HOST_UNAVAILABLE".into(), "https://a.example"),
+        AttachError::Failed("HOST_UNAVAILABLE".into())
+    );
+}
+
+#[test]
+fn a_rate_limited_attach_waits_for_the_relays_own_gate() {
+    let origin = "https://fleet-watcher-gate.example";
+    assert_eq!(
+        attach_error("RATE_LIMITED".into(), origin),
+        AttachError::RateLimited { retry_after: BACKOFF_MIN },
+        "an open gate falls back to the shortest backoff"
+    );
+    super::super::secure_http::record_rate_limit(origin, Some("30"), std::time::Instant::now());
+    let AttachError::RateLimited { retry_after } = attach_error("RATE_LIMITED".into(), origin) else {
+        panic!("a 429 stays rate limited");
+    };
+    assert!(retry_after > Duration::from_secs(25) && retry_after <= Duration::from_secs(30), "{retry_after:?}");
+}
+
+async fn socket_pair() -> (
+    tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>,
+    tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>,
+) {
+    use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    (
+        WebSocketStream::from_raw_socket(client, Role::Client, None).await,
+        WebSocketStream::from_raw_socket(server, Role::Server, None).await,
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_half_open_event_socket_ends_after_the_silence_limit() {
+    use futures_util::SinkExt;
+    let (client, mut server) = socket_pair().await;
+    let (_cancel, cancelled) = watch::channel(false);
+    let mut frames = live_text_frames(client, (), cancelled);
+    server.send(tungstenite::Message::Text("hello".into())).await.expect("send");
+    assert_eq!(frames.next().await.as_deref(), Some("hello"));
+    let heard = Instant::now();
+    // The peer never reads again, so no pong comes back.
+    let ended = tokio::time::timeout(WAIT, frames.next()).await.expect("the stream ends");
+    assert_eq!(ended, None);
+    assert_near(heard.elapsed(), SILENCE_LIMIT);
+    drop(server);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answering_event_socket_stays_open_past_the_silence_limit() {
+    let (client, mut server) = socket_pair().await;
+    let (_cancel, cancelled) = watch::channel(false);
+    let mut frames = live_text_frames(client, (), cancelled);
+    let pings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&pings);
+    let peer = tokio::spawn(async move {
+        while let Some(Ok(message)) = server.next().await {
+            if message.is_ping() {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    });
+    assert!(
+        tokio::time::timeout(SILENCE_LIMIT * 4, frames.next()).await.is_err(),
+        "pongs keep the socket open"
+    );
+    assert!(pings.load(std::sync::atomic::Ordering::SeqCst) >= 5);
+    peer.abort();
 }

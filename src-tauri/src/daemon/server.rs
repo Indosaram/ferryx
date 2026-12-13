@@ -2810,6 +2810,8 @@ pub fn load_hosts_strict(path: &Path) -> StrictHosts {
 
 pub struct DaemonServer {
     paired_hosts: crate::paired_host::service::PairedHostService,
+    /// This daemon's watcher over its paired hosts' agent sessions, set at boot.
+    paired_fleet: std::sync::OnceLock<Arc<crate::paired_host::fleet_watcher::PairedFleetWatcher>>,
     /// Connections subscribed to remote events, which carry paired-host inventory and
     /// reachability; the paired-host probe runs at its watched cadence while this is non-zero.
     paired_inventory_watchers: Arc<std::sync::atomic::AtomicUsize>,
@@ -5630,6 +5632,7 @@ impl DaemonServer {
         remote_state.set_paired_hosts(paired_hosts.clone());
         Self {
             paired_hosts,
+            paired_fleet: std::sync::OnceLock::new(),
             paired_inventory_watchers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             session_router,
             handover_manager,
@@ -7030,6 +7033,11 @@ impl DaemonServer {
     }
 
     /// True while the server is alive and has not handed its authority to a successor.
+    /// This daemon's paired-host fleet watcher, once the daemon has booted.
+    pub fn paired_fleet(&self) -> Option<&Arc<crate::paired_host::fleet_watcher::PairedFleetWatcher>> {
+        self.paired_fleet.get()
+    }
+
     fn owns_paired_host_inventory(server: &std::sync::Weak<Self>) -> bool {
         server.upgrade().is_some_and(|server| {
             !matches!(
@@ -8645,9 +8653,12 @@ impl DaemonServer {
         self.spawn_paired_host_route_forwarder();
         // Paired hosts' agent sessions, watched whatever the hub or the supervisor lease does.
         let fleet_owner = Arc::downgrade(&self);
-        crate::paired_host::fleet_watcher::start(self.paired_hosts.clone(), move || {
+let watcher = crate::paired_host::fleet_watcher::start(self.paired_hosts.clone(), move || {
             Self::owns_paired_host_inventory(&fleet_owner)
         });
+        if let Err(watcher) = self.paired_fleet.set(watcher) {
+            watcher.stop();
+        }
         // Reconcile an external remote desktop worker. The in-process host starts on the first
         // request that needs it, never here. This may block on the worker pipe, so it runs on a
         // blocking worker and never delays readiness.

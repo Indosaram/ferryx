@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -44,6 +44,7 @@ use serde_json::Value;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
+use tokio_tungstenite::tungstenite;
 
 use super::client::{MachineClient, Operation, OperationRequest, OperationResult};
 use super::service::PairedHostService;
@@ -66,6 +67,10 @@ pub const ATTACH_TIMEOUT: Duration = Duration::from_secs(45);
 /// A socket silent for this long is dropped and reconnected. The relay cuts every session at
 /// 3600 s, so a healthy relayed socket never reaches it.
 pub const SOCKET_IDLE_LIMIT: Duration = Duration::from_secs(3660);
+/// How often an idle event socket is pinged.
+pub const PING_INTERVAL: Duration = Duration::from_secs(30);
+/// An event socket nothing (frame or pong) was heard from for this long is dropped.
+pub const SILENCE_LIMIT: Duration = Duration::from_secs(45);
 /// How often the paired-host inventory (a local file) is re-read for hosts and their state.
 pub const HOST_REFRESH: Duration = Duration::from_secs(5);
 /// Least time between two writes of the persisted rows.
@@ -138,16 +143,8 @@ pub struct PairedFleetWatcher {
     task: parking_lot::Mutex<Option<tokio::task::AbortHandle>>,
 }
 
-static INSTALLED: LazyLock<parking_lot::Mutex<Option<Arc<PairedFleetWatcher>>>> =
-    LazyLock::new(|| parking_lot::Mutex::new(None));
-
-/// The daemon's running watcher, if one was started.
-pub fn installed() -> Option<Arc<PairedFleetWatcher>> {
-    INSTALLED.lock().clone()
-}
-
-/// Starts the daemon's watcher over `service` and installs it, stopping any earlier one. It runs
-/// until `alive` turns false (the daemon is gone or handed over).
+/// Starts a watcher over `service` for one daemon, which keeps it. It runs until `alive` turns
+/// false (the daemon is gone or handed over).
 pub fn start(
     service: PairedHostService,
     alive: impl Fn() -> bool + Send + Sync + 'static,
@@ -166,9 +163,6 @@ pub fn start(
         running.run(transport, persist, Box::new(alive)).await;
     });
     *watcher.task.lock() = Some(task.abort_handle());
-    if let Some(previous) = INSTALLED.lock().replace(Arc::clone(&watcher)) {
-        previous.stop();
-    }
     watcher
 }
 
@@ -248,10 +242,6 @@ impl PairedFleetWatcher {
         if changed {
             self.emit(vec![FleetChange::Upserted(session)]);
         }
-    }
-
-    fn row(&self, host_id: &str, id: &str) -> Option<FleetSession> {
-        self.rows.lock().get(host_id)?.get(id).cloned()
     }
 
     /// Changes one row in place; answers the row as it was, `None` when there is none.
@@ -606,11 +596,10 @@ enum Next {
     Wait(Duration),
 }
 
-/// One session read in flight: the prompt it was asked for, the prompt a later frame named
-/// while it ran, and whether the session went away meanwhile.
+/// One session read in flight: whether a frame for the session arrived while it ran (so its
+/// answer may be older than that frame) and whether the session went away meanwhile.
 struct InFlight {
-    prompt: Option<String>,
-    again: Option<Option<String>>,
+    again: bool,
     cancelled: bool,
 }
 
@@ -905,32 +894,30 @@ impl HostTask {
         match self.watcher.update(&host.host_id, &id, |row| apply_slim(row, frame, now)) {
             Some(before) => {
                 let before = before.pending_prompt.map(|pending| pending.prompt_id);
-                if prompt.is_some() && prompt != before {
-                    self.request_read(&id, prompt);
+                // A read in flight answers with the state it saw; a frame after it needs another.
+                if self.inflight.contains_key(&id) || (prompt.is_some() && prompt != before) {
+                    self.request_read(&id);
                 }
             }
-            None => self.request_read(&id, prompt),
+            None => self.request_read(&id),
         }
     }
 
-    fn request_read(&mut self, id: &str, prompt: Option<String>) {
+    fn request_read(&mut self, id: &str) {
         match self.inflight.get_mut(id) {
             Some(flight) => {
                 flight.cancelled = false;
-                if flight.prompt != prompt {
-                    flight.again = Some(prompt);
-                }
+                flight.again = true;
             }
-            None => self.start_read(id, prompt),
+            None => self.start_read(id),
         }
     }
 
-    fn start_read(&mut self, id: &str, prompt: Option<String>) {
+    fn start_read(&mut self, id: &str) {
         self.inflight.insert(
             id.to_owned(),
             InFlight {
-                prompt,
-                again: None,
+                again: false,
                 cancelled: false,
             },
         );
@@ -960,14 +947,8 @@ impl HostTask {
                 }
             }
         }
-        if let Some(prompt) = flight.again {
-            let current = self
-                .watcher
-                .row(&host.host_id, &id)
-                .and_then(|row| row.pending_prompt.map(|pending| pending.prompt_id));
-            if prompt.is_some() && prompt != current {
-                self.start_read(&id, prompt);
-            }
+        if flight.again {
+            self.start_read(&id);
         }
     }
 }
@@ -1056,38 +1037,87 @@ impl FleetTransport for DaemonTransport {
                 own_host_id: events.reference_host_id.clone(),
                 frames: text_frames(events),
             }),
-            Err(error) if error.code == "PAIRED_HOST_CAPABILITY_UNAVAILABLE" => {
-                Err(AttachError::Unsupported)
-            }
-            // The relay's own 429 gate decides how long to stay away; nothing is parsed here.
-            Err(error) if error.code == "RATE_LIMITED" => Err(AttachError::RateLimited {
-                retry_after: super::secure_http::rate_limit_remaining(
-                    &crate::remote::relay_client::live_relay_url(&host.relay_origin),
-                )
-                .unwrap_or(BACKOFF_MIN),
-            }),
-            Err(error) => Err(AttachError::Failed(error.code)),
+            Err(error) => Err(attach_error(error.code, &host.relay_origin)),
         }
+    }
+}
+
+/// What a failed event-socket open means for the watcher. A host without
+/// panel-session events is polled; a rate-limited relay is left alone for as long as its own 429
+/// gate stays closed, so nothing here parses `Retry-After`.
+fn attach_error(code: String, relay_origin: &str) -> AttachError {
+    match code.as_str() {
+        "PAIRED_HOST_CAPABILITY_UNAVAILABLE" => AttachError::Unsupported,
+        "RATE_LIMITED" => AttachError::RateLimited {
+            retry_after: super::secure_http::rate_limit_remaining(
+                &crate::remote::relay_client::live_relay_url(relay_origin),
+            )
+            .unwrap_or(BACKOFF_MIN),
+        },
+        _ => AttachError::Failed(code),
     }
 }
 
 /// The text frames of a machine event socket. The lease rides along, so a forget or re-pair of
 /// the host ends the stream.
 fn text_frames(events: super::client::PairedMachineEvents) -> FrameStream {
-    use tokio_tungstenite::tungstenite::Message;
     let super::client::PairedMachineEvents { socket, lease, .. } = events;
     let cancelled = lease.cancellation();
+    live_text_frames(socket, lease, cancelled)
+}
+
+/// Reads text frames off `socket`, pinging it every [`PING_INTERVAL`]. A socket nothing has
+/// been heard from for [`SILENCE_LIMIT`] (a half-open route) ends the stream, so the watcher
+/// reconnects and its rows go stale after [`CUT_GRACE`] if the host stays unreachable.
+fn live_text_frames<S, K>(
+    socket: S,
+    keep: K,
+    cancelled: watch::Receiver<bool>,
+) -> FrameStream
+where
+    S: Stream<Item = Result<tungstenite::Message, tungstenite::Error>>
+        + futures_util::Sink<tungstenite::Message>
+        + Unpin
+        + Send
+        + 'static,
+    K: Send + 'static,
+{
+    use futures_util::SinkExt;
+    use tungstenite::Message;
+    let heard = Instant::now();
     Box::pin(futures_util::stream::unfold(
-        (socket, lease, cancelled),
-        |(mut socket, lease, mut cancelled)| async move {
+        (socket, keep, cancelled, heard),
+        |(mut socket, keep, mut cancelled, mut heard)| async move {
             loop {
-                let message = tokio::select! { biased;
+                let ping_at = heard + PING_INTERVAL;
+                let woke = tokio::select! { biased;
                     _ = cancelled.wait_for(|cancelled| *cancelled) => None,
-                    message = socket.next() => message,
+                    message = socket.next() => Some(Some(message)),
+                    () = tokio::time::sleep_until(ping_at.max(Instant::now())) => Some(None),
                 };
+                let message = match woke {
+                    None => return None,
+                    Some(Some(message)) => message,
+                    Some(None) => {
+                        if heard.elapsed() >= SILENCE_LIMIT {
+                            return None;
+                        }
+                        let ping = socket.send(Message::Ping(Vec::new().into()));
+                        if !matches!(tokio::time::timeout(PING_INTERVAL, ping).await, Ok(Ok(()))) {
+                            return None;
+                        }
+                        // Next wake: the silence deadline, unless a frame arrives first.
+                        tokio::select! { biased;
+                            _ = cancelled.wait_for(|cancelled| *cancelled) => return None,
+                            message = socket.next() => message,
+                            () = tokio::time::sleep_until(heard + SILENCE_LIMIT) => return None,
+                        }
+                    }
+                };
+                heard = Instant::now();
                 match message {
                     Some(Ok(Message::Text(text))) => {
-                        return Some((text.to_string(), (socket, lease, cancelled)));
+                        return Some((text.to_string(), (socket, keep, cancelled, heard)));
                     }
                     Some(Ok(Message::Close(_)) | Err(_)) | None => return None,
                     Some(Ok(_)) => {}

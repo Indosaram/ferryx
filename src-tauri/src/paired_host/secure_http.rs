@@ -79,7 +79,7 @@ pub(crate) fn rate_limit_remaining(origin: &str) -> Option<Duration> {
         .filter(|remaining| !remaining.is_zero())
 }
 
-fn record_rate_limit(origin: &str, retry_after: Option<&str>, now: std::time::Instant) {
+pub(super) fn record_rate_limit(origin: &str, retry_after: Option<&str>, now: std::time::Instant) {
     let pause = retry_after
         .and_then(|value| value.trim().parse::<u64>().ok())
         .map_or(RATE_LIMIT_DEFAULT_COOLDOWN, Duration::from_secs)
