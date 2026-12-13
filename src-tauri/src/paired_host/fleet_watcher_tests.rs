@@ -861,14 +861,16 @@ async fn a_read_answer_older_than_an_applied_frame_is_dropped() {
     idle["completedAtMs"] = json!(60_000);
     fake.send(idle);
     assert_eq!(upserted(&mut changes).await.state, "idle");
-    // The follow-up read fails, so only the first, older answer could change the row.
-    fake.reads.lock().remove("s1");
-    gate.add_permits(2);
+    // The first read answers with the older blocked row; the follow-up read then fails, so only
+    // that older answer could change the row.
     let mut reads = fake.read_calls.subscribe();
+    gate.add_permits(1);
     tokio::time::timeout(WAIT, reads.wait_for(|calls| calls.len() >= 2))
         .await
         .expect("the follow-up read")
         .expect("open");
+    fake.reads.lock().remove("s1");
+    gate.add_permits(1);
     tokio::time::sleep(AGENT_CALL_TIMEOUT * 2).await;
     for change in drain(&mut changes) {
         assert!(!matches!(change, FleetChange::Upserted(ref row) if row.state != "idle"), "{change:?}");
