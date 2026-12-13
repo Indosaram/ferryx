@@ -367,7 +367,7 @@ describe("WorktreeDiskDialog", () => {
     // Dirty warning is displayed
     expect(view.getByText(/Uncommitted changes/i)).toBeTruthy();
     const confirmBtn = view.getByRole("button", {
-      name: /Delete worktree and discard changes permanently/i,
+      name: /Archive worktree and changes/i,
     });
     expect(confirmBtn).toBeTruthy();
 
@@ -427,7 +427,7 @@ describe("WorktreeDiskDialog", () => {
     view.getByRole("dialog", { name: /Delete worktree/i });
     await act(async () => fireEvent.click(
       view.getByRole("button", {
-        name: /Delete worktree and discard changes permanently/i,
+        name: /Archive worktree and changes/i,
       }),
     ));
 
@@ -547,7 +547,7 @@ describe("WorktreeDiskDialog", () => {
     await act(async () => fireEvent.click(view.getByTestId("delete-btn-stale-b")));
     const child = view.getByRole("dialog", { name: /Delete worktree/i });
     await act(async () => fireEvent.click(
-      view.getByRole("button", { name: /Delete worktree and discard changes permanently/i }),
+      view.getByRole("button", { name: /Archive worktree and changes/i }),
     ));
     await act(async () => fireEvent.mouseDown(child.parentElement as HTMLElement));
     expect(view.getByRole("dialog", { name: /Delete worktree/i })).toBeTruthy();
