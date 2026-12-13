@@ -11,12 +11,16 @@ use std::time::{Duration, Instant};
 const PRESENT_TTL: Duration = Duration::from_secs(3);
 
 impl LegacyPeer {
-    pub(crate) async fn confirmed_dead(&self) -> bool {
-        let pid = self.socket_path().file_name().and_then(|name| name.to_str())
+    /// The predecessor's pid, from its socket name `legacy-<pid>-<n>.sock`.
+    pub(crate) fn pid(&self) -> Option<u32> {
+        self.socket_path().file_name().and_then(|name| name.to_str())
             .and_then(|name| name.strip_prefix("legacy-"))
             .and_then(|name| name.split('-').next())
-            .and_then(|pid| pid.parse::<u32>().ok());
-        let Some(pid) = pid else {
+            .and_then(|pid| pid.parse::<u32>().ok())
+    }
+
+    pub(crate) async fn confirmed_dead(&self) -> bool {
+        let Some(pid) = self.pid() else {
             return false;
         };
         let liveness = global_cache()

@@ -2,6 +2,8 @@ use super::*;
 use std::sync::atomic::Ordering;
 #[path = "retained_recovery_tests.rs"]
 mod retained_recovery_tests;
+#[path = "predecessor_retire_tests.rs"]
+mod predecessor_retire_tests;
 
 async fn settlement_stage(
     stages: &mut tokio::sync::mpsc::UnboundedReceiver<&'static str>,

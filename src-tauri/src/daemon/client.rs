@@ -1105,10 +1105,12 @@ fn tunnel_response_error(response: DaemonResponse) -> IpcError {
 }
 
 fn request_is_retry_safe(req: &DaemonRequest) -> bool {
+    // `RetirePredecessor` is deliberately absent: it signals another process and is never resent.
     matches!(
         req,
         DaemonRequest::Handshake { .. }
             | DaemonRequest::Ping
+            | DaemonRequest::ListPredecessors
             | DaemonRequest::MachineSessionDetail { .. }
             | DaemonRequest::Spawn { .. }
             | DaemonRequest::Hibernate { .. }
@@ -1169,6 +1171,8 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::MachineGateway => "machineGateway",
         DaemonRequest::MachineMetadataSubscribe { .. } => "machineMetadataSubscribe",
         DaemonRequest::RetryRemoteSession { .. } => "retryRemoteSession",
+        DaemonRequest::ListPredecessors => "listPredecessors",
+        DaemonRequest::RetirePredecessor { .. } => "retirePredecessor",
         DaemonRequest::RemoteSessionDetails { .. } => "remoteSessionDetails",
         DaemonRequest::DetectManualSsh { .. } => "detectManualSsh",
         DaemonRequest::RemoteWrite { .. } => "remoteWrite",
@@ -1525,6 +1529,16 @@ struct ActiveConnection {
 const DEFAULT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 /// Budget for one mail method; see `request_timeout`.
 const MAIL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// Budget for `RetirePredecessor`: drains, up to 15 s for the predecessor to exit, a 5 s respawn
+/// check and the restores all run inside one exchange.
+const RETIRE_PREDECESSOR_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn predecessor_retire_unsupported() -> IpcError {
+    IpcError::new(
+        IpcErrorCode::Unsupported,
+        "The running Ferryx daemon cannot list or retire older daemon generations",
+    )
+}
 
 /// Budget for a mutating supervisor goal action. An approve waits in `send_confirmed` for the
 /// pane to start the turn (up to the 120s turn-start maximum), so the client must outlast it
@@ -1588,6 +1602,7 @@ fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
         // A mail method can be an SMTP send (lettre's own 10 s connect plus the DATA phase), an
         // IMAP round trip with an OAuth refresh, a full-folder sync or an AI call.
         DaemonRequest::Mail { .. } | DaemonRequest::MailImportLegacy { .. } => MAIL_REQUEST_TIMEOUT,
+        DaemonRequest::RetirePredecessor { .. } => RETIRE_PREDECESSOR_REQUEST_TIMEOUT,
         // Presence confirmation runs inside the broker, so this outlasts it.
         DaemonRequest::VaultOwnerV1 { .. } => VAULT_OWNER_REQUEST_TIMEOUT,
         DaemonRequest::LayoutGet {
@@ -5529,6 +5544,33 @@ impl DaemonClient {
             session_id: session_id.into(),
         })
         .await
+    }
+
+    /// Older daemon generations the running daemon still routes to. A daemon that does not
+    /// advertise `predecessorRetireV1` (Windows, older builds) answers `UNSUPPORTED`.
+    pub async fn list_predecessors(&self) -> Result<DaemonResponse, IpcError> {
+        self.negotiated_optional_request(
+            crate::daemon::protocol::PREDECESSOR_RETIRE_CAPABILITY,
+            DaemonRequest::ListPredecessors,
+        )
+        .await?
+        .ok_or_else(predecessor_retire_unsupported)
+    }
+
+    /// Retires one older generation the owner confirmed. Never retried: a lost answer leaves the
+    /// outcome unknown, and the caller lists predecessors again instead.
+    pub async fn retire_predecessor(
+        &self,
+        pid: u32,
+        start: u64,
+        confirm_sessions: Vec<String>,
+    ) -> Result<DaemonResponse, IpcError> {
+        self.negotiated_optional_request(
+            crate::daemon::protocol::PREDECESSOR_RETIRE_CAPABILITY,
+            DaemonRequest::RetirePredecessor { pid, start, confirm_sessions },
+        )
+        .await?
+        .ok_or_else(predecessor_retire_unsupported)
     }
 
     // Never infer a remote generation after an await. Generation-less platform

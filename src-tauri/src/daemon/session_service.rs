@@ -5,6 +5,8 @@ use crate::remote::machine_protocol::{
 };
 #[path = "retained_recovery.rs"]
 mod retained_recovery;
+#[path = "predecessor_retire.rs"]
+pub(crate) mod predecessor_retire;
 use crate::daemon::agent_state::AgentStateHub;
 use crate::daemon::protocol::{
     AgentProviderSessionKey, DaemonRemoteEvent, DaemonResponse, DaemonSessionDetails,

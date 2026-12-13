@@ -830,6 +830,11 @@ impl SessionRouter {
         self.legacy_peers.read().clone()
     }
 
+    /// Stops routing to a predecessor that no longer holds any session (a retired generation).
+    pub(crate) fn remove_legacy_peer(&self, peer: &Arc<LegacyPeer>) {
+        self.legacy_peers.write().retain(|known| !Arc::ptr_eq(known, peer));
+    }
+
     pub async fn adopt_routes_from_manifest(&self) -> Result<(), String> {
         self.adopt_routes_from_manifest_at(get_manifest_path()).await
     }

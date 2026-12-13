@@ -1,0 +1,669 @@
+//! Owner-confirmed retirement of an older daemon generation (IS-5, GAP-5).
+//!
+//! A predecessor that predates cooperative drain (1207.1, 1212.1) never releases its retained SSH
+//! and paired sessions, and one with no sessions at all (1208.2) idles forever: nothing in the
+//! handover path ends either. `RetirePredecessor` lets the owner end one generation explicitly,
+//! under `SessionRouter::recovery_lock` and a `retain_request` guard, the same guards as
+//! `drain_retained_session`:
+//!
+//! 1. the pid must be a predecessor this daemon routes to (`SessionRouter::legacy_peers`), never
+//!    this daemon, and its start time must equal the one the owner saw, so a reused pid is never
+//!    touched (`PREDECESSOR_NOT_FOUND`, `PREDECESSOR_IDENTITY`);
+//! 2. the predecessor's own `ListSessions` must equal the sessions the owner confirmed
+//!    (`SESSIONS_CHANGED`), none of them may be a local PTY (`PREDECESSOR_HAS_LOCAL_SESSIONS`), and
+//!    every one must be routed here and have a retained record this daemon can restore
+//!    (`RETAINED_RECORD_MISSING`);
+//! 3. sessions a draining predecessor releases are adopted first (`drain_retained_session`);
+//! 4. only then, with the predecessor pinned by a connected socket whose peer pid is `pid`, it gets
+//!    SIGTERM, never SIGKILL. It must be confirmed dead within 15 s (`PREDECESSOR_STILL_ALIVE`) and
+//!    stay dead for 5 s (`PREDECESSOR_RESPAWNED`) before the remaining sessions are restored here
+//!    from their retained records, and the route is pruned once it holds nothing.
+//!
+//! Why SIGTERM is safe for the generations this exists for (checked against their source):
+//! - 1207.1 (`3b23dc608`), 1208.2 (`dff47b9c2`) and v2026.1212.1 own SIGTERM and call
+//!   `shutdown_gracefully` then `exit(0)`: `3b23dc608:src-tauri/src/cli.rs:5476-5483`,
+//!   `dff47b9c2:src-tauri/src/cli.rs:5476-5483`, `v2026.1212.1:src-tauri/src/cli.rs:5929-5944`.
+//! - The remote session table is persisted additively under a flock sidecar
+//!   (`v2026.1212.1:src-tauri/src/daemon/session_service.rs:2714-2790`), so the records this daemon
+//!   restores from survive the predecessor's shutdown.
+//! - Shutdown kills no remote helper, and the helper keeps each PTY with a 512 KiB ring
+//!   (`v2026.1212.1:src-tauri/src/ferryx_scope/ssh/helper.rs:34`), so the remote programs live on.
+//! - The crash supervisor treats exit 0 as intentional (`crash_supervisor.rs` module doc), and
+//!   launchd `KeepAlive { SuccessfulExit = false }` does not relaunch exit 0; a relaunch is still
+//!   checked for.
+//!
+//! Windows has no such path: both requests answer `UNSUPPORTED` and the capability is not
+//! advertised.
+
+use super::DaemonSessionService;
+use crate::daemon::protocol::DaemonResponse;
+#[cfg(unix)]
+use crate::daemon::protocol::{
+    DaemonRequest, PredecessorInfo, RetireSessionOutcome, RetireSessionResult,
+};
+#[cfg(unix)]
+use crate::daemon::proxy::LegacyPeer;
+#[cfg(unix)]
+use crate::daemon::supervisor_peer::ProcError;
+#[cfg(unix)]
+use std::collections::{BTreeSet, HashSet};
+#[cfg(unix)]
+use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::sync::Arc;
+#[cfg(unix)]
+use std::time::Duration;
+
+#[cfg(unix)]
+pub(crate) const PREDECESSOR_NOT_FOUND: &str = "PREDECESSOR_NOT_FOUND";
+#[cfg(unix)]
+pub(crate) const PREDECESSOR_IDENTITY: &str = "PREDECESSOR_IDENTITY";
+#[cfg(unix)]
+pub(crate) const PREDECESSOR_UNREACHABLE: &str = "PREDECESSOR_UNREACHABLE";
+#[cfg(unix)]
+pub(crate) const SESSIONS_CHANGED: &str = "SESSIONS_CHANGED";
+#[cfg(unix)]
+pub(crate) const PREDECESSOR_HAS_LOCAL_SESSIONS: &str = "PREDECESSOR_HAS_LOCAL_SESSIONS";
+#[cfg(unix)]
+pub(crate) const RETAINED_RECORD_MISSING: &str = "RETAINED_RECORD_MISSING";
+#[cfg(unix)]
+pub(crate) const PREDECESSOR_SIGNAL_FAILED: &str = "PREDECESSOR_SIGNAL_FAILED";
+#[cfg(unix)]
+pub(crate) const PREDECESSOR_STILL_ALIVE: &str = "PREDECESSOR_STILL_ALIVE";
+#[cfg(unix)]
+pub(crate) const PREDECESSOR_RESPAWNED: &str = "PREDECESSOR_RESPAWNED";
+#[cfg(unix)]
+pub(crate) const RESTORE_FAILED: &str = "RESTORE_FAILED";
+#[cfg(unix)]
+const HOST_UNAVAILABLE: &str = "HOST_UNAVAILABLE";
+
+fn refusal(code: &str, message: impl Into<String>, details: Option<serde_json::Value>) -> DaemonResponse {
+    DaemonResponse::Error {
+        message: message.into(),
+        code: Some(code.to_owned()),
+        details,
+    }
+}
+
+/// The capability a connection is offered: unix only, and only over the local owner socket.
+pub(crate) fn capability(is_local: bool) -> Option<&'static str> {
+    (cfg!(unix) && is_local).then_some(crate::daemon::protocol::PREDECESSOR_RETIRE_CAPABILITY)
+}
+
+#[cfg(not(unix))]
+fn unsupported() -> DaemonResponse {
+    refusal(
+        "UNSUPPORTED",
+        "Retiring an older daemon generation is not supported on this platform",
+        None,
+    )
+}
+
+#[cfg(not(unix))]
+impl DaemonSessionService {
+    pub(crate) async fn list_predecessors(&self) -> DaemonResponse {
+        unsupported()
+    }
+
+    pub(crate) async fn retire_predecessor(
+        &self,
+        _pid: u32,
+        _start: u64,
+        _confirm_sessions: Vec<String>,
+        _paired_hosts: &crate::paired_host::service::PairedHostService,
+    ) -> DaemonResponse {
+        unsupported()
+    }
+}
+
+/// The only process-level actions retirement takes. Production uses [`Sigterm`]; tests substitute
+/// an implementation that stops an in-process predecessor instead.
+#[cfg(unix)]
+pub(crate) trait PredecessorSignal: Send + Sync {
+    /// Asks `pid` to shut down gracefully. [`Sigterm`] sends SIGTERM; nothing in this module ever
+    /// sends a stronger signal.
+    fn terminate(&self, pid: u32) -> std::io::Result<()>;
+
+    /// The pid serving the far end of a connected predecessor socket.
+    fn peer_pid(&self, stream: &tokio::net::UnixStream) -> Option<u32> {
+        use std::os::unix::io::AsRawFd;
+        crate::daemon::supervisor_peer::peer_pid(stream.as_raw_fd())
+    }
+
+    /// Pids currently running `executable`.
+    fn pids_running(&self, executable: &Path) -> Vec<u32> {
+        pids_running(executable)
+    }
+}
+
+/// SIGTERM, which every retirable generation handles with a graceful `exit(0)`.
+#[cfg(unix)]
+pub(crate) struct Sigterm;
+
+#[cfg(unix)]
+impl PredecessorSignal for Sigterm {
+    fn terminate(&self, pid: u32) -> std::io::Result<()> {
+        // pid 0 and negative values address process groups, never one predecessor.
+        let pid = libc::pid_t::try_from(pid)
+            .ok()
+            .filter(|pid| *pid > 0)
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        // SAFETY: kill delivers SIGTERM to one positive pid; no memory is passed.
+        if unsafe { libc::kill(pid, libc::SIGTERM) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+}
+
+/// How long retirement waits for the predecessor to exit and to stay gone.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RetireTimings {
+    pub(crate) exit_timeout: Duration,
+    pub(crate) poll_interval: Duration,
+    pub(crate) respawn_window: Duration,
+}
+
+#[cfg(unix)]
+impl RetireTimings {
+    pub(crate) const PRODUCTION: Self = Self {
+        exit_timeout: Duration::from_secs(15),
+        poll_interval: Duration::from_millis(250),
+        respawn_window: Duration::from_secs(5),
+    };
+}
+
+#[cfg(unix)]
+struct ProcessView {
+    start: u64,
+    executable: Option<PathBuf>,
+    rss_bytes: Option<u64>,
+}
+
+#[cfg(unix)]
+fn inspect(pid: u32) -> Result<ProcessView, ProcError> {
+    let info = crate::daemon::supervisor_peer::proc_info(pid)?;
+    Ok(ProcessView {
+        start: info.start,
+        executable: executable_path(pid),
+        rss_bytes: resident_bytes(pid),
+    })
+}
+
+#[cfg(unix)]
+async fn inspect_blocking(pid: u32) -> Result<ProcessView, ProcError> {
+    crate::ipc::run_blocking(move || Ok(inspect(pid)))
+        .await
+        .unwrap_or(Err(ProcError::Unreadable))
+}
+
+#[cfg(unix)]
+async fn pids_running_blocking(signal: &Arc<dyn PredecessorSignal>, executable: &Path) -> HashSet<u32> {
+    let signal = Arc::clone(signal);
+    let executable = executable.to_path_buf();
+    crate::ipc::run_blocking(move || Ok(signal.pids_running(&executable)))
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect()
+}
+
+/// The generation version from an executable under `daemon-runtime/<version>-<hash>/`.
+#[cfg(unix)]
+pub(crate) fn runtime_version(executable: &Path) -> Option<String> {
+    let mut components = executable.components();
+    while let Some(component) = components.next() {
+        if component.as_os_str() == "daemon-runtime" {
+            let generation = components.next()?.as_os_str().to_str()?;
+            let (version, _hash) = generation.rsplit_once('-')?;
+            return (!version.is_empty()).then(|| version.to_owned());
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn executable_path(pid: u32) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn executable_path(pid: u32) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let pid = libc::c_int::try_from(pid).ok()?;
+    let mut buffer = vec![0u8; usize::try_from(libc::PROC_PIDPATHINFO_MAXSIZE).ok()?];
+    let capacity = u32::try_from(buffer.len()).ok()?;
+    // SAFETY: proc_pidpath writes at most `capacity` bytes into `buffer`.
+    let written = unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), capacity) };
+    let written = usize::try_from(written).ok().filter(|written| *written > 0)?;
+    buffer.truncate(written);
+    Some(PathBuf::from(std::ffi::OsString::from_vec(buffer)))
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn executable_path(_pid: u32) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn resident_bytes(pid: u32) -> Option<u64> {
+    let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
+    let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+    // SAFETY: sysconf has no preconditions.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    pages.checked_mul(u64::try_from(page).ok()?)
+}
+
+#[cfg(target_os = "macos")]
+fn resident_bytes(pid: u32) -> Option<u64> {
+    let pid = libc::c_int::try_from(pid).ok()?;
+    let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_taskinfo>()).ok()?;
+    let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::zeroed();
+    // SAFETY: the buffer is exactly one proc_taskinfo, which is what PROC_PIDTASKINFO writes.
+    let written = unsafe {
+        libc::proc_pidinfo(pid, libc::PROC_PIDTASKINFO, 0, info.as_mut_ptr().cast(), size)
+    };
+    // SAFETY: the struct was zero-initialised, and a full-size answer overwrote all of it.
+    (written == size).then(|| unsafe { info.assume_init() }.pti_resident_size)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn resident_bytes(_pid: u32) -> Option<u64> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn pids_running(executable: &Path) -> Vec<u32> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|pid| executable_path(*pid).as_deref() == Some(executable))
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn pids_running(executable: &Path) -> Vec<u32> {
+    // SAFETY: a null buffer asks only for the number of pids.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    let Ok(count) = usize::try_from(count) else {
+        return Vec::new();
+    };
+    let mut pids: Vec<libc::c_int> = vec![0; count + 64];
+    let Ok(bytes) = libc::c_int::try_from(pids.len() * std::mem::size_of::<libc::c_int>()) else {
+        return Vec::new();
+    };
+    // SAFETY: `pids` holds `bytes` bytes.
+    let filled = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+    pids.truncate(usize::try_from(filled).unwrap_or(0).min(pids.len()));
+    pids.into_iter()
+        .filter_map(|pid| u32::try_from(pid).ok())
+        .filter(|pid| *pid > 0 && executable_path(*pid).as_deref() == Some(executable))
+        .collect()
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn pids_running(_executable: &Path) -> Vec<u32> {
+    Vec::new()
+}
+
+#[cfg(unix)]
+fn session_result(
+    session_id: &str,
+    outcome: RetireSessionOutcome,
+    code: Option<&str>,
+    details: Option<serde_json::Value>,
+) -> RetireSessionResult {
+    RetireSessionResult {
+        session_id: session_id.to_owned(),
+        outcome,
+        code: code.map(str::to_owned),
+        details,
+    }
+}
+
+#[cfg(unix)]
+impl DaemonSessionService {
+    /// Every older generation this daemon routes to that is still running and answers for its
+    /// sessions. One that does not answer cannot be retired and is left out (and logged).
+    pub(crate) async fn list_predecessors(&self) -> DaemonResponse {
+        let mut predecessors = Vec::new();
+        for peer in self.session_router.legacy_peers() {
+            let Some(pid) = peer.pid().filter(|pid| *pid != std::process::id()) else {
+                continue;
+            };
+            let Ok(process) = inspect_blocking(pid).await else {
+                continue;
+            };
+            let session_ids = match peer.send_request(&DaemonRequest::ListSessions).await {
+                Ok(DaemonResponse::ListSessionsOk { sessions, .. }) => sessions,
+                Ok(other) => {
+                    tracing::warn!(pid, ?other, "An older daemon generation did not list its sessions");
+                    continue;
+                }
+                Err(error) => {
+                    tracing::warn!(pid, %error, "An older daemon generation did not list its sessions");
+                    continue;
+                }
+            };
+            predecessors.push(PredecessorInfo {
+                pid,
+                start: process.start,
+                version: process.executable.as_deref().and_then(runtime_version),
+                session_ids,
+                rss_bytes: process.rss_bytes,
+            });
+        }
+        DaemonResponse::ListPredecessorsOk { predecessors }
+    }
+
+    pub(crate) async fn retire_predecessor(
+        &self,
+        pid: u32,
+        start: u64,
+        confirm_sessions: Vec<String>,
+        paired_hosts: &crate::paired_host::service::PairedHostService,
+    ) -> DaemonResponse {
+        self.retire_predecessor_with(
+            pid,
+            start,
+            confirm_sessions,
+            paired_hosts,
+            Arc::new(Sigterm),
+            RetireTimings::PRODUCTION,
+        )
+        .await
+    }
+
+    pub(crate) async fn retire_predecessor_with(
+        &self,
+        pid: u32,
+        start: u64,
+        confirm_sessions: Vec<String>,
+        paired_hosts: &crate::paired_host::service::PairedHostService,
+        signal: Arc<dyn PredecessorSignal>,
+        timings: RetireTimings,
+    ) -> DaemonResponse {
+        let _recovery = self.session_router.recovery_lock.lock().await;
+        let Some(handover) = self.handover_manager.upgrade() else {
+            return refusal(HOST_UNAVAILABLE, "This daemon is shutting down", None);
+        };
+        let _retirement = match handover.retain_request(self.terminal_service.clone()) {
+            Ok(guard) => guard,
+            Err(error) => return refusal(HOST_UNAVAILABLE, error, None),
+        };
+        match self
+            .retire_locked(pid, start, &confirm_sessions, paired_hosts, &signal, timings)
+            .await
+        {
+            Ok(results) => DaemonResponse::RetirePredecessorOk { results },
+            Err(refused) => refused,
+        }
+    }
+
+    async fn retire_locked(
+        &self,
+        pid: u32,
+        start: u64,
+        confirm_sessions: &[String],
+        paired_hosts: &crate::paired_host::service::PairedHostService,
+        signal: &Arc<dyn PredecessorSignal>,
+        timings: RetireTimings,
+    ) -> Result<Vec<RetireSessionResult>, DaemonResponse> {
+        let peer = self
+            .session_router
+            .legacy_peers()
+            .into_iter()
+            .find(|peer| peer.pid() == Some(pid))
+            .filter(|_| pid != std::process::id())
+            .ok_or_else(|| {
+                refusal(
+                    PREDECESSOR_NOT_FOUND,
+                    format!("No older daemon generation with pid {pid} is routed here"),
+                    Some(serde_json::json!({ "pid": pid })),
+                )
+            })?;
+        check_identity(pid, start).await?;
+
+        // The predecessor's own answer; `list_sessions` also makes the route agree with it.
+        let listed = peer.list_sessions().await.map_err(|error| {
+            refusal(PREDECESSOR_UNREACHABLE, error, Some(serde_json::json!({ "pid": pid })))
+        })?;
+        let listed: BTreeSet<String> = listed.into_iter().collect();
+        let confirmed: BTreeSet<&String> = confirm_sessions.iter().collect();
+        if listed.iter().collect::<BTreeSet<_>>() != confirmed {
+            return Err(refusal(
+                SESSIONS_CHANGED,
+                "The older daemon generation's sessions changed since they were confirmed",
+                Some(serde_json::json!({ "pid": pid, "sessionIds": listed })),
+            ));
+        }
+        let mut local = Vec::new();
+        let mut missing = Vec::new();
+        for id in &listed {
+            if !self.predecessor_retains(&peer, id).await? {
+                local.push(id.clone());
+                continue;
+            }
+            let routed_here = self
+                .session_router
+                .find_legacy_peer_for_session(id)
+                .is_some_and(|routed| Arc::ptr_eq(&routed, &peer));
+            if !routed_here || self.load_retained_source(id).await.is_err() {
+                missing.push(id.clone());
+            }
+        }
+        if !local.is_empty() {
+            return Err(refusal(
+                PREDECESSOR_HAS_LOCAL_SESSIONS,
+                "The older daemon generation still runs local terminals that would end with it",
+                Some(serde_json::json!({ "pid": pid, "sessionIds": local })),
+            ));
+        }
+        if !missing.is_empty() {
+            return Err(refusal(
+                RETAINED_RECORD_MISSING,
+                "Some sessions of the older daemon generation have no record this daemon can restore",
+                Some(serde_json::json!({ "pid": pid, "sessionIds": missing })),
+            ));
+        }
+
+        let mut results = Vec::new();
+        let mut remaining = Vec::new();
+        for id in &listed {
+            match self.drain_retained_session_locked(id, paired_hosts).await {
+                Ok(true) => results.push(session_result(id, RetireSessionOutcome::Drained, None, None)),
+                Ok(false) => remaining.push(id.clone()),
+                Err(error) => {
+                    tracing::warn!(session_id = %id, %error, "Drain before retirement failed; restoring after the predecessor exits");
+                    remaining.push(id.clone());
+                }
+            }
+        }
+
+        if !remaining.is_empty() || listed.is_empty() {
+            let pin = self
+                .stop_predecessor(&peer, pid, start, signal, timings, &results)
+                .await?;
+            for id in &remaining {
+                let restored = match self.recover_retained_session_locked(id, paired_hosts).await {
+                    Ok(()) if self.session_router.find_legacy_peer_for_session(id).is_none() => {
+                        session_result(id, RetireSessionOutcome::Restored, None, None)
+                    }
+                    Ok(()) => session_result(
+                        id,
+                        RetireSessionOutcome::Failed,
+                        Some(RESTORE_FAILED),
+                        Some(serde_json::json!({
+                            "message": "The session is still routed to the retired generation"
+                        })),
+                    ),
+                    Err(message) => session_result(
+                        id,
+                        RetireSessionOutcome::Failed,
+                        Some(RESTORE_FAILED),
+                        Some(serde_json::json!({ "message": message })),
+                    ),
+                };
+                results.push(restored);
+            }
+            drop(pin);
+        }
+
+        if peer.session_ids().is_empty() {
+            if let Err(error) = peer.persist_sessions().await {
+                tracing::warn!(pid, %error, "Retired an older daemon generation but could not prune its handover route");
+            }
+            self.session_router.remove_legacy_peer(&peer);
+        }
+        Ok(results)
+    }
+
+    /// Whether `id` on the predecessor is a retained SSH or paired session rather than a local PTY.
+    async fn predecessor_retains(&self, peer: &LegacyPeer, id: &str) -> Result<bool, DaemonResponse> {
+        if crate::terminal::paired_runtime::Runtime::owns(id) {
+            return Ok(true);
+        }
+        match peer
+            .send_request(&DaemonRequest::RemoteSessionDetails {
+                session_id: id.to_owned(),
+            })
+            .await
+        {
+            Ok(DaemonResponse::RemoteSessionDetailsOk { details, .. }) => Ok(details.is_some()),
+            Ok(DaemonResponse::Error { code, .. }) if code.as_deref() == Some("SESSION_NOT_FOUND") => {
+                Err(refusal(
+                    SESSIONS_CHANGED,
+                    "A session of the older daemon generation ended while it was being checked",
+                    Some(serde_json::json!({ "sessionIds": [id] })),
+                ))
+            }
+            Ok(other) => Err(refusal(
+                PREDECESSOR_UNREACHABLE,
+                format!("Unexpected answer describing session {id}: {other:?}"),
+                None,
+            )),
+            Err(error) => Err(refusal(PREDECESSOR_UNREACHABLE, error, None)),
+        }
+    }
+
+    /// Sends SIGTERM once the predecessor is pinned and proven to still be `pid` at `start`, then
+    /// waits for it to be confirmed dead and to stay gone. The returned stream is the pin; the
+    /// caller keeps it until the remaining sessions are restored.
+    async fn stop_predecessor(
+        &self,
+        peer: &Arc<LegacyPeer>,
+        pid: u32,
+        start: u64,
+        signal: &Arc<dyn PredecessorSignal>,
+        timings: RetireTimings,
+        drained: &[RetireSessionResult],
+    ) -> Result<tokio::net::UnixStream, DaemonResponse> {
+        let path = peer.socket_path().to_path_buf();
+        crate::ipc::run_blocking(move || {
+            crate::daemon::server::validate_runtime_socket_path(&path)
+                .map_err(crate::ipc::IpcError::internal)
+        })
+        .await
+        .map_err(|error| refusal(PREDECESSOR_IDENTITY, error.to_string(), Some(serde_json::json!({ "pid": pid }))))?;
+        let pin = tokio::net::UnixStream::connect(peer.socket_path())
+            .await
+            .map_err(|error| {
+                refusal(PREDECESSOR_UNREACHABLE, error.to_string(), Some(serde_json::json!({ "pid": pid })))
+            })?;
+        let served_by = signal.peer_pid(&pin);
+        if served_by != Some(pid) {
+            return Err(refusal(
+                PREDECESSOR_IDENTITY,
+                "The older daemon generation's socket is served by another process",
+                Some(serde_json::json!({ "pid": pid, "peerPid": served_by })),
+            ));
+        }
+        // Re-read right before the signal: the pin proves the socket's server, this proves the pid
+        // still names the process the owner confirmed.
+        let process = check_identity(pid, start).await?;
+        let existing = match process.executable.as_deref() {
+            Some(executable) => pids_running_blocking(signal, executable).await,
+            None => HashSet::new(),
+        };
+
+        signal.terminate(pid).map_err(|error| {
+            refusal(PREDECESSOR_SIGNAL_FAILED, error.to_string(), Some(serde_json::json!({ "pid": pid })))
+        })?;
+        tracing::info!(pid, start, "Sent SIGTERM to an older daemon generation on the owner's request");
+
+        let deadline = tokio::time::Instant::now() + timings.exit_timeout;
+        while !peer.confirmed_dead().await {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(refusal(
+                    PREDECESSOR_STILL_ALIVE,
+                    "The older daemon generation did not exit after SIGTERM",
+                    Some(serde_json::json!({ "pid": pid, "results": drained })),
+                ));
+            }
+            tokio::time::sleep(timings.poll_interval).await;
+        }
+        if let Some(executable) = process.executable.as_deref() {
+            tokio::time::sleep(timings.respawn_window).await;
+            let respawned: Vec<u32> = pids_running_blocking(signal, executable)
+                .await
+                .into_iter()
+                .filter(|other| !existing.contains(other) && *other != std::process::id())
+                .collect();
+            if !respawned.is_empty() {
+                return Err(refusal(
+                    PREDECESSOR_RESPAWNED,
+                    "The older daemon generation was started again after it exited",
+                    Some(serde_json::json!({ "pid": pid, "pids": respawned, "results": drained })),
+                ));
+            }
+        }
+        Ok(pin)
+    }
+}
+
+#[cfg(unix)]
+async fn check_identity(pid: u32, start: u64) -> Result<ProcessView, DaemonResponse> {
+    match inspect_blocking(pid).await {
+        Ok(process) if process.start == start => Ok(process),
+        Ok(process) => Err(refusal(
+            PREDECESSOR_IDENTITY,
+            "The pid now names a different process than the one confirmed",
+            Some(serde_json::json!({ "pid": pid, "expectedStart": start, "actualStart": process.start })),
+        )),
+        Err(ProcError::Vanished) => Err(refusal(
+            PREDECESSOR_NOT_FOUND,
+            "The older daemon generation has already exited",
+            Some(serde_json::json!({ "pid": pid })),
+        )),
+        Err(ProcError::Unreadable) => Err(refusal(
+            PREDECESSOR_IDENTITY,
+            "The older daemon generation's process cannot be read",
+            Some(serde_json::json!({ "pid": pid })),
+        )),
+    }
+}
+
+#[cfg(all(test, not(unix)))]
+mod tests {
+    use crate::daemon::protocol::DaemonResponse;
+
+    #[tokio::test]
+    async fn predecessor_retirement_is_unsupported_and_not_advertised_off_unix() {
+        assert_eq!(super::capability(true), None);
+        assert_eq!(super::capability(false), None);
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = crate::daemon::server::DaemonServer::new_with_paths(
+            Some(dir.path().join("config")),
+            Some(dir.path().join("auth")),
+        );
+        match daemon.session_service.list_predecessors().await {
+            DaemonResponse::Error { code, .. } => assert_eq!(code.as_deref(), Some("UNSUPPORTED")),
+            other => panic!("expected UNSUPPORTED, got {other:?}"),
+        }
+    }
+}
