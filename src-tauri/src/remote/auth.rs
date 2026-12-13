@@ -1351,26 +1351,31 @@ impl AuthManager {
         }
         drop(loaded);
         drop(validation);
-        let _transaction = self.begin_transaction()?;
-        let device_id = {
-            let tokens = self.tokens.read();
-            tokens.get(token).cloned()
-        }
-        .ok_or(AuthError::Unauthorized)?;
+        let transaction = self.begin_transaction()?;
+        let Some(device_id) = self.tokens.read().get(token).cloned() else {
+            *self.loaded_fingerprint.write() = transaction.reloaded_fingerprint;
+            return Err(AuthError::Unauthorized);
+        };
 
         let now = self.now();
         let issued_at = self.token_meta.read().get(token).map(|meta| meta.issued_at);
         if issued_at.is_some_and(|issued_at| token_expired(issued_at, now)) {
+            *self.loaded_fingerprint.write() = transaction.reloaded_fingerprint;
             return Err(AuthError::TokenExpired);
         }
         let result = {
             let mut devices = self.devices.write();
-            let device = devices.get_mut(&device_id).ok_or(AuthError::Unauthorized)?;
-            if now.saturating_sub(device.last_seen_at) > DEVICE_IDLE_EXPIRY_SECS {
-                return Err(AuthError::Unauthorized);
-            }
-            device.last_seen_at = now;
-            device.clone()
+            devices.get_mut(&device_id).and_then(|device| {
+                if now.saturating_sub(device.last_seen_at) > DEVICE_IDLE_EXPIRY_SECS {
+                    return None;
+                }
+                device.last_seen_at = now;
+                Some(device.clone())
+            })
+        };
+        let Some(result) = result else {
+            *self.loaded_fingerprint.write() = transaction.reloaded_fingerprint;
+            return Err(AuthError::Unauthorized);
         };
 
         // A token from a store that predates issue times starts its lifetime now, durably.
@@ -1384,6 +1389,8 @@ impl AuthManager {
             stamped || self.last_persisted_at.read().elapsed() >= LAST_SEEN_PERSIST_INTERVAL;
         if should_persist {
             self.persist_best_effort();
+        } else {
+            *self.loaded_fingerprint.write() = transaction.reloaded_fingerprint;
         }
 
         Ok(result)
@@ -1651,25 +1658,31 @@ impl AuthManager {
         device_id: &str,
         permission: DevicePermission,
     ) -> Result<DeviceInfo, PermissionChangeError> {
-        let _transaction = self.begin_transaction()?;
-        let (device, changed) = {
+        let transaction = self.begin_transaction()?;
+        let (device, previous_permission, changed) = {
             let mut devices = self.devices.write();
             let device = devices
                 .get_mut(device_id)
                 .ok_or(PermissionChangeError::NotFound)?;
             validate_machine_grant(permission, device.access_scope)
                 .map_err(|_| PermissionChangeError::MachineRequiresControl)?;
-            let changed = device.permission != permission;
+            let previous_permission = device.permission;
+            let changed = previous_permission != permission;
             device.permission = permission;
-            if changed {
-                if let Some(signal) = self.revocations.write().remove(device_id) {
-                    signal.send_replace(true);
-                }
-            }
-            (device.clone(), changed)
+            (device.clone(), previous_permission, changed)
         };
         if changed {
-            self.persist_durable()?;
+            if let Err(err) = self.persist_durable() {
+                if let Some(device) = self.devices.write().get_mut(device_id) {
+                    device.permission = previous_permission;
+                }
+                return Err(err.into());
+            }
+            if let Some(signal) = self.revocations.write().remove(device_id) {
+                signal.send_replace(true);
+            }
+        } else {
+            *self.loaded_fingerprint.write() = transaction.reloaded_fingerprint;
         }
         Ok(device)
     }
@@ -1742,20 +1755,11 @@ impl AuthManager {
     // and serializes reload/mutation/save across both clones and independent processes.
     // It uses a distinct sidecar extension ("tx.lock") so holding a transaction does not
     // deadlock with the low-level store lock ("lock") acquired during write_private_json.
-    fn begin_transaction(
-        &self,
-    ) -> Result<
-        (
-            MutexGuard<'_, ()>,
-            parking_lot::RwLockWriteGuard<'_, ()>,
-            Option<std::fs::File>,
-        ),
-        AuthError,
-    > {
+    fn begin_transaction(&self) -> Result<AuthTransaction<'_>, AuthError> {
         let guard = self.transaction.lock();
         let validation = self.validation.write();
         *self.loaded_fingerprint.write() = None;
-        let file = if let Some(path) = self.persistence_path.as_deref() {
+        let (file, reloaded_fingerprint) = if let Some(path) = self.persistence_path.as_deref() {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| {
                     AuthError::Storage(format!("create remote auth directory: {e}"))
@@ -1795,14 +1799,17 @@ impl AuthManager {
                 *self.token_meta.write() = state.token_meta;
             }
             let after = FileFingerprint::read(path).ok();
-            if before == after {
-                *self.loaded_fingerprint.write() = after;
-            }
-            Some(file)
+            let reloaded_fingerprint = if before == after { after } else { None };
+            (Some(file), reloaded_fingerprint)
         } else {
-            None
+            (None, None)
         };
-        Ok((guard, validation, file))
+        Ok(AuthTransaction {
+            _guard: guard,
+            _validation: validation,
+            _file: file,
+            reloaded_fingerprint,
+        })
     }
 
     fn persist_durable(&self) -> Result<(), AuthError> {
@@ -1846,6 +1853,13 @@ impl AuthManager {
             tracing::warn!("failed to persist remote auth state: {error}");
         }
     }
+}
+
+struct AuthTransaction<'a> {
+    _guard: MutexGuard<'a, ()>,
+    _validation: parking_lot::RwLockWriteGuard<'a, ()>,
+    _file: Option<std::fs::File>,
+    reloaded_fingerprint: Option<FileFingerprint>,
 }
 
 fn unix_now() -> u64 {
@@ -3854,5 +3868,51 @@ mod persistence_tests {
             total += usize::from(accepted(&guess(Duration::from_secs(second))));
         }
         assert_eq!(total, PAIRING_GLOBAL_FAILURE_CEILING as usize);
+    }
+
+    #[test]
+    fn set_device_permission_persist_failure_does_not_authorize_unpersisted_elevation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remote-auth.json");
+        let manager = AuthManager::with_persistence(Some(path.clone()));
+        let code = manager.create_pairing_code(DevicePermission::View);
+        let (token, device) = manager.exchange_pairing_code(&code, "Viewer").unwrap();
+        assert_eq!(
+            manager.validate_token(&token).unwrap().permission,
+            DevicePermission::View
+        );
+
+        manager.set_injected_snapshot_failure(true);
+        let err = manager
+            .set_device_permission(&device.id, DevicePermission::Control)
+            .expect_err("elevation must fail when durable persistence fails");
+        assert!(
+            matches!(err, PermissionChangeError::Auth(AuthError::Storage(_))),
+            "expected storage error, got {err:?}"
+        );
+        assert!(
+            manager.loaded_fingerprint.read().is_none(),
+            "failed persist_durable must leave loaded_fingerprint cleared"
+        );
+
+        let validated = manager
+            .validate_token(&token)
+            .expect("device token remains valid with original permission");
+        assert_eq!(
+            validated.permission,
+            DevicePermission::View,
+            "validate_token must not authorize unpersisted elevated permission"
+        );
+        assert_eq!(
+            manager.list_devices()[0].permission,
+            DevicePermission::View
+        );
+
+        manager.set_injected_snapshot_failure(false);
+        let reopened = AuthManager::with_persistence(Some(path));
+        assert_eq!(
+            reopened.validate_token(&token).unwrap().permission,
+            DevicePermission::View
+        );
     }
 }

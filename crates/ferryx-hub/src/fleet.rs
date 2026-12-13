@@ -326,6 +326,26 @@ pub fn overlay_attention(session: &mut FleetSession, handling: &[ActionEntry], d
     attention.group = attention_group(&attention.axes);
 }
 
+async fn load_attention_sources(
+    sources: &PanelSources,
+    since_ms: i64,
+) -> (Vec<ActionEntry>, Vec<Escalation>) {
+    tokio::join!(
+        async {
+            match &sources.log {
+                Some(store) => store.list_today(since_ms).await.unwrap_or_default(),
+                None => Vec::new(),
+            }
+        },
+        async {
+            match &sources.escalations {
+                Some(source) => source.pending().await.unwrap_or_default(),
+                None => Vec::new(),
+            }
+        },
+    )
+}
+
 /// [`overlay_attention`] for one live session frame, over the stores in `sources`: the action
 /// log since `since_ms` and the pending decisions. A store that fails counts as empty.
 pub async fn overlay_attention_from_sources(
@@ -333,16 +353,27 @@ pub async fn overlay_attention_from_sources(
     sources: &PanelSources,
     since_ms: i64,
 ) -> FleetSession {
-    let log = match &sources.log {
-        Some(store) => store.list_today(since_ms).await.unwrap_or_default(),
-        None => Vec::new(),
-    };
-    let decisions = match &sources.escalations {
-        Some(source) => source.pending().await.unwrap_or_default(),
-        None => Vec::new(),
-    };
+    let (log, decisions) = load_attention_sources(sources, since_ms).await;
     overlay_attention(&mut session, &log, &decisions);
     session
+}
+
+/// [`overlay_attention`] for a batch of session frames, reading the action log since `since_ms`
+/// and the pending decisions once in parallel instead of once per session. A store that fails
+/// counts as empty.
+pub async fn overlay_attention_all(
+    mut sessions: Vec<FleetSession>,
+    sources: &PanelSources,
+    since_ms: i64,
+) -> Vec<FleetSession> {
+    if sessions.is_empty() {
+        return sessions;
+    }
+    let (log, decisions) = load_attention_sources(sources, since_ms).await;
+    for session in &mut sessions {
+        overlay_attention(session, &log, &decisions);
+    }
+    sessions
 }
 
 /// The daemon's `pending` card (a reference prompt) as the panel's prompt.
@@ -1028,5 +1059,107 @@ mod tests {
 
         crate::storage::close_fully(&pool).await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn overlay_attention_all_matches_per_session_and_queries_sources_once() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingLog {
+            entries: Vec<ActionEntry>,
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl ActionLog for CountingLog {
+            async fn upsert_incident(&self, entry: ActionEntry) -> Result<ActionEntry> {
+                Ok(entry)
+            }
+            async fn list_today(&self, _since_ms: i64) -> Result<Vec<ActionEntry>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(self.entries.clone())
+            }
+            async fn mark_undone(&self, _id: i64, _now_ms: i64) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        struct CountingEscalations {
+            items: Vec<Escalation>,
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl EscalationSource for CountingEscalations {
+            async fn pending(&self) -> Result<Vec<Escalation>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(self.items.clone())
+            }
+        }
+
+        let input = merge_sessions(
+            &HashMap::new(),
+            &[host_entry(
+                "mac",
+                vec![
+                    attended("s1", "error"),
+                    attended("s2", "error"),
+                    attended("s3", "error"),
+                    json!({"sessionId": "s4"}),
+                ],
+                None,
+                false,
+            )],
+            1,
+        );
+        let handling = vec![handled("s1", true), handled("s2", true), handled("s3", false)];
+        let escalations = vec![Escalation {
+            session_ref: SessionRef::new("mac", "s2"),
+            prompt: PendingPrompt {
+                prompt_id: "p2".into(),
+                kind: "question".into(),
+                question: "Continue?".into(),
+                command: None,
+                options: Vec::new(),
+                screen_revision: None,
+            },
+            recommended_index: 0,
+            reason: "needs owner".into(),
+            created_at_ms: 1,
+        }];
+
+        let log_calls = Arc::new(AtomicUsize::new(0));
+        let esc_calls = Arc::new(AtomicUsize::new(0));
+        let sources = PanelSources {
+            log: Some(Arc::new(CountingLog {
+                entries: handling.clone(),
+                calls: Arc::clone(&log_calls),
+            })),
+            escalations: Some(Arc::new(CountingEscalations {
+                items: escalations.clone(),
+                calls: Arc::clone(&esc_calls),
+            })),
+            ..PanelSources::default()
+        };
+
+        let empty = overlay_attention_all(Vec::new(), &sources, 0).await;
+        assert!(empty.is_empty());
+        assert_eq!(log_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(esc_calls.load(Ordering::SeqCst), 0);
+
+        let batched = overlay_attention_all(input.clone(), &sources, 0).await;
+        assert_eq!(log_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(esc_calls.load(Ordering::SeqCst), 1);
+
+        let ref_sources = PanelSources {
+            log: Some(Arc::new(FakeLog(handling))),
+            escalations: Some(Arc::new(FakeEscalations(escalations))),
+            ..PanelSources::default()
+        };
+        let mut expected = Vec::with_capacity(input.len());
+        for session in input {
+            expected.push(overlay_attention_from_sources(session, &ref_sources, 0).await);
+        }
+        assert_eq!(batched, expected);
     }
 }

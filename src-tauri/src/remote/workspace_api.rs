@@ -304,6 +304,30 @@ pub(super) fn authorize(state: &RemoteGatewayState, headers: &HeaderMap) -> Resu
     }
     Ok(device.id)
 }
+pub(super) async fn authorize_async(
+    state: &RemoteGatewayState,
+    headers: &HeaderMap,
+) -> Result<String, String> {
+    let token = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .ok_or("UNAUTHORIZED")?;
+    let device = state
+        .auth_manager
+        .validate_token_async(token)
+        .await
+        .map_err(|_| "UNAUTHORIZED")?;
+    if device.access_scope != DeviceAccessScope::Machine
+        || device.permission != DevicePermission::Control
+    {
+        return Err("MACHINE_ACCESS_REQUIRED".into());
+    }
+    if state.machine_services.is_none() {
+        return Err("MACHINE_SERVICE_UNAVAILABLE".into());
+    }
+    Ok(device.id)
+}
 fn replay(r: Record) -> Response {
     match r.operation {
         Operation::Completed { request_id, outcome } => match *outcome {
@@ -651,6 +675,179 @@ mod child_tests {
     }
 }
 
+fn parse_rev_parse_paths(output: &str) -> Option<(String, PathBuf, String)> {
+    let mut lines = output.lines();
+    let top = lines.next()?;
+    let git_dir = lines.next()?;
+    let common_dir = lines.next()?;
+    if lines.next().is_some()
+        || top.is_empty()
+        || git_dir.is_empty()
+        || common_dir.is_empty()
+    {
+        return None;
+    }
+    Some((top.to_owned(), PathBuf::from(git_dir), common_dir.to_owned()))
+}
+
+fn is_git_oid(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn read_small_text(path: &std::path::Path, max_bytes: u64) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+/// Resolves `(git_branch, git_head)` directly from `<git_dir>/HEAD` and `<common_dir>`
+/// ref files for the standard files backend. Returns `None` for reftable repos, non-branch
+/// symbolic refs, chained symrefs, or unreadable metadata so the caller falls back to git.
+fn read_git_head_files(
+    git_dir: &std::path::Path,
+    common_dir: &std::path::Path,
+) -> Option<(Option<String>, Option<String>)> {
+    if common_dir.join("reftable").exists() {
+        return None;
+    }
+    let head_raw = read_small_text(&git_dir.join("HEAD"), 4096)?;
+    let head_line = head_raw.trim();
+    if head_line.is_empty() {
+        return None;
+    }
+    if let Some(target) = head_line.strip_prefix("ref:") {
+        let ref_name = target.trim();
+        let branch = ref_name.strip_prefix("refs/heads/")?;
+        if branch.is_empty()
+            || branch == ".invalid"
+            || branch.chars().any(char::is_control)
+            || ref_name.contains('\\')
+            || ref_name
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == "..")
+        {
+            return None;
+        }
+        let loose_path = common_dir.join(ref_name);
+        if loose_path.exists() {
+            let loose = read_small_text(&loose_path, 4096)?;
+            let oid = loose.trim();
+            return is_git_oid(oid).then(|| (Some(branch.to_owned()), Some(oid.to_owned())));
+        }
+        let packed_path = common_dir.join("packed-refs");
+        if packed_path.exists() {
+            let packed = read_small_text(&packed_path, 16 * 1024 * 1024)?;
+            for line in packed.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
+                    continue;
+                }
+                if let Some((oid, name)) = line.split_once(' ') {
+                    if name == ref_name && is_git_oid(oid) {
+                        return Some((Some(branch.to_owned()), Some(oid.to_owned())));
+                    }
+                }
+            }
+        }
+        // Unborn branch: symbolic ref points to a branch with no commits yet.
+        return Some((Some(branch.to_owned()), None));
+    }
+    if is_git_oid(head_line) {
+        return Some((None, Some(head_line.to_owned())));
+    }
+    None
+}
+
+/// Fast-path parser for `remote.origin.url` from `<common_dir>/config`.
+/// Returns `Some(url_opt)` when unambiguous, or `None` to fall back to `git config`.
+fn parse_remote_origin_url(config: &str) -> Option<Option<String>> {
+    let mut in_remote_origin = false;
+    let mut found: Option<String> = None;
+    for raw_line in config.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') {
+            let end = line.find(']')?;
+            let trailing = line[end + 1..].trim();
+            if !trailing.is_empty() && !trailing.starts_with('#') && !trailing.starts_with(';') {
+                return None;
+            }
+            let header = line[1..end].trim();
+            let lower = header.to_ascii_lowercase();
+            if lower == "include"
+                || lower.starts_with("include ")
+                || lower.starts_with("include\t")
+                || lower.starts_with("includeif")
+                || lower == "remote.origin"
+            {
+                return None;
+            }
+            in_remote_origin =
+                if let Some((sec, rest)) = header.split_once(|c: char| c.is_ascii_whitespace()) {
+                    sec.eq_ignore_ascii_case("remote") && rest.trim() == "\"origin\""
+                } else {
+                    false
+                };
+            continue;
+        }
+        if line.ends_with('\\') {
+            return None;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if key.eq_ignore_ascii_case("worktreeconfig") {
+            return None;
+        }
+        if !in_remote_origin || !key.eq_ignore_ascii_case("url") {
+            continue;
+        }
+        let value = value.trim();
+        if value.is_empty()
+            || value.contains('"')
+            || value.contains('\\')
+            || value.contains('#')
+            || value.contains(';')
+        {
+            return None;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some(value.to_owned());
+    }
+    Some(found)
+}
+
+fn read_remote_origin_url(common_dir: &std::path::Path) -> Option<Option<String>> {
+    if std::env::var_os("GIT_CONFIG_PARAMETERS").is_some()
+        || std::env::var_os("GIT_CONFIG_COUNT").is_some()
+    {
+        return None;
+    }
+    let config = read_small_text(&common_dir.join("config"), 256 * 1024)?;
+    parse_remote_origin_url(&config)
+}
+
+fn sanitize_git_remote(s: String) -> Option<String> {
+    if let Ok(mut url) = reqwest::Url::parse(&s) {
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+        url.set_query(None);
+        url.set_fragment(None);
+        Some(url.to_string())
+    } else if s.contains('@') {
+        s.split_once('@').map(|(_, host)| host.to_owned())
+    } else {
+        Some(s)
+    }
+}
+
 fn project(
     id: &str,
     root: &std::path::Path,
@@ -692,40 +889,67 @@ fn project(
     };
     if p.availability == Availability::Ready {
         let probe = (|| {
-            if let Some(top) = git(root, &["rev-parse", "--show-toplevel"], context)? {
-                if std::fs::canonicalize(top).ok().as_deref() != Some(root) {
+            let Some(rev_out) = git(
+                root,
+                &[
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--show-toplevel",
+                    "--git-dir",
+                    "--git-common-dir",
+                ],
+                context,
+            )?
+            else {
+                if root.join(".git").exists() {
                     p.availability = Availability::Invalid;
-                    return Ok(());
                 }
-                p.git_root = Some(p.repo_root.clone());
-                p.git_common_dir = git(
-                    root,
-                    &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-                    context,
-                )?;
+                return Ok(());
+            };
+            let (top, git_dir, common_dir) = match parse_rev_parse_paths(&rev_out) {
+                Some(values) => values,
+                None => {
+                    let Some(top) = git(root, &["rev-parse", "--show-toplevel"], context)? else {
+                        if root.join(".git").exists() {
+                            p.availability = Availability::Invalid;
+                        }
+                        return Ok(());
+                    };
+                    let common = git(
+                        root,
+                        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                        context,
+                    )?;
+                    (top, PathBuf::new(), common.unwrap_or_default())
+                }
+            };
+            if std::fs::canonicalize(&top).ok().as_deref() != Some(root) {
+                p.availability = Availability::Invalid;
+                return Ok(());
+            }
+            p.git_root = Some(p.repo_root.clone());
+            p.git_common_dir = (!common_dir.is_empty()).then_some(common_dir);
+            let common_path = p.git_common_dir.as_deref().map(std::path::Path::new);
+            let head_resolved = (!git_dir.as_os_str().is_empty())
+                .then_some(git_dir.as_path())
+                .zip(common_path)
+                .and_then(|(gd, cd)| read_git_head_files(gd, cd));
+            if let Some((branch, head)) = head_resolved {
+                p.git_branch = branch;
+                p.git_head = head;
+            } else {
                 p.git_branch = git(
                     root,
                     &["symbolic-ref", "--quiet", "--short", "HEAD"],
                     context,
                 )?;
                 p.git_head = git(root, &["rev-parse", "--verify", "HEAD"], context)?;
-                p.git_remote = git(root, &["config", "--get", "remote.origin.url"], context)?
-                    .and_then(|s| {
-                        if let Ok(mut url) = reqwest::Url::parse(&s) {
-                            let _ = url.set_username("");
-                            let _ = url.set_password(None);
-                            url.set_query(None);
-                            url.set_fragment(None);
-                            Some(url.to_string())
-                        } else if s.contains('@') {
-                            s.split_once('@').map(|(_, host)| host.to_owned())
-                        } else {
-                            Some(s)
-                        }
-                    });
-            } else if root.join(".git").exists() {
-                p.availability = Availability::Invalid;
             }
+            let raw_remote = match common_path.and_then(read_remote_origin_url) {
+                Some(remote) => remote,
+                None => git(root, &["config", "--get", "remote.origin.url"], context)?,
+            };
+            p.git_remote = raw_remote.and_then(sanitize_git_remote);
             Ok::<_, String>(())
         })();
         probe?;
@@ -744,6 +968,13 @@ pub(crate) fn registration_project(id: &str, root: &std::path::Path) -> Result<P
         revoked,
     };
     project(id, root, crate::scoped_contracts::Epoch(0), &context)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProjectListScope {
+    All,
+    DesktopLocal,
+    Auto,
 }
 
 pub(crate) async fn event_projects(
@@ -767,7 +998,7 @@ pub(crate) async fn event_projects(
     };
     crate::ipc::run_blocking(move || {
         let (_permit, _grant) = (permit, grant);
-        Ok(project_inventory(&service, &context, false))
+        Ok(project_inventory(&service, &context, ProjectListScope::All))
     })
     .await
     .map_err(|_| "MACHINE_SERVICE_UNAVAILABLE".to_owned())?
@@ -776,9 +1007,14 @@ pub(crate) async fn event_projects(
 fn project_inventory(
     service: &crate::daemon::workspace_service::DaemonWorkspaceService,
     context: &RequestContext,
-    desktop_local: bool,
+    scope: ProjectListScope,
 ) -> Result<Projects, String> {
     let c = service.catalog()?;
+    let desktop_local = match scope {
+        ProjectListScope::All => false,
+        ProjectListScope::DesktopLocal => true,
+        ProjectListScope::Auto => c.desktop_local_projects.is_some(),
+    };
     let mut projects = Vec::new();
     let mut completeness = if desktop_local && c.desktop_local_projects.is_none() {
         Completeness::Partial
@@ -791,27 +1027,33 @@ fn project_inventory(
             availability: Availability::Invalid,
         })).collect();
     let rows = if desktop_local { &scoped_rows } else { &c.workspaces };
-    // Distinct roots are probed by at most four worker threads; each probe still
-    // runs its Git commands serially under the same cancellation and deadline.
+    // Distinct roots are probed in parallel (up to 6 workers); deterministic output order
+    // is preserved by iterating `rows` (a `BTreeMap`) after probing completes.
     let mut roots: Vec<(&String, &std::path::PathBuf)> = Vec::new();
     for (id, row) in rows {
         if !roots.iter().any(|(_, root)| *root == &row.repo_root) {
             roots.push((id, &row.repo_root));
         }
     }
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let results = std::sync::Mutex::new(Vec::with_capacity(roots.len()));
-    std::thread::scope(|scope| {
-        for _ in 0..roots.len().min(4) {
-            scope.spawn(|| loop {
-                let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some((id, root)) = roots.get(index) else { break };
-                let res = project(id, root, c.revision, context);
-                results.lock().unwrap_or_else(|e| e.into_inner()).push(((*root).clone(), res));
-            });
+    if roots.len() <= 1 {
+        if let Some((id, root)) = roots.first() {
+            probed.insert((*root).clone(), project(id, root, c.revision, context));
         }
-    });
-    probed.extend(results.into_inner().unwrap_or_else(|e| e.into_inner()));
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let results = std::sync::Mutex::new(Vec::with_capacity(roots.len()));
+        std::thread::scope(|scope| {
+            for _ in 0..roots.len().min(6) {
+                scope.spawn(|| loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((id, root)) = roots.get(index) else { break };
+                    let res = project(id, root, c.revision, context);
+                    results.lock().unwrap_or_else(|e| e.into_inner()).push(((*root).clone(), res));
+                });
+            }
+        });
+        probed.extend(results.into_inner().unwrap_or_else(|e| e.into_inner()));
+    }
     for (id, row) in rows {
         let probe = match probed.get(&row.repo_root) {
             Some(cached) => cached.clone(),
@@ -930,14 +1172,17 @@ pub async fn list_scoped(
     axum::extract::Query(query): axum::extract::Query<ProjectQuery>,
     headers: HeaderMap,
 ) -> Response {
-    if query.scope.as_deref().is_some_and(|scope| scope != "desktopLocal") {
-        return failure("INVALID_REQUEST", &uuid::Uuid::new_v4().to_string());
-    }
-    list_inventory(state, headers, query.scope.is_some()).await
+    let scope = match query.scope.as_deref() {
+        None => ProjectListScope::All,
+        Some("desktopLocal") => ProjectListScope::DesktopLocal,
+        Some("auto") => ProjectListScope::Auto,
+        Some(_) => return failure("INVALID_REQUEST", &uuid::Uuid::new_v4().to_string()),
+    };
+    list_inventory(state, headers, scope).await
 }
 
 pub async fn list(state: State<Arc<RemoteGatewayState>>, headers: HeaderMap) -> Response {
-    list_inventory(state, headers, false).await
+    list_inventory(state, headers, ProjectListScope::All).await
 }
 
 /// GET /api/v1/workspace/sidebar: the desktop model plus the owner's durable lifecycle read.
@@ -984,7 +1229,11 @@ pub async fn sidebar(State(state): State<Arc<RemoteGatewayState>>, headers: Head
     .await
 }
 
-async fn list_inventory(State(state): State<Arc<RemoteGatewayState>>, headers: HeaderMap, desktop_local: bool) -> Response {
+async fn list_inventory(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    scope: ProjectListScope,
+) -> Response {
     let id = uuid::Uuid::new_v4().to_string();
     execute(
         state,
@@ -1000,7 +1249,7 @@ async fn list_inventory(State(state): State<Arc<RemoteGatewayState>>, headers: H
                 authorize(state, headers)?;
                 #[cfg(test)]
                 probe(state, "listProbe");
-                project_inventory(&services.workspaces, context, desktop_local)
+                project_inventory(&services.workspaces, context, scope)
             })();
             match result {
                 Ok(p) => response(200, p),
@@ -1318,4 +1567,238 @@ pub async fn operation(
         },
     )
     .await
+}
+
+#[cfg(test)]
+mod project_probe_tests {
+    use super::*;
+
+    fn run_git_test(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    #[test]
+    fn parse_remote_origin_url_handles_common_and_fallback_configs() {
+        assert_eq!(
+            parse_remote_origin_url(
+                "[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = https://github.com/org/repo.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n"
+            ),
+            Some(Some("https://github.com/org/repo.git".to_owned()))
+        );
+        assert_eq!(
+            parse_remote_origin_url("[core]\n\tbare = false\n[remote \"upstream\"]\n\turl = https://example.com/u.git\n"),
+            Some(None)
+        );
+        assert_eq!(
+            parse_remote_origin_url("[include]\n\tpath = extra.gitconfig\n[remote \"origin\"]\n\turl = https://example.com/r.git\n"),
+            None
+        );
+        assert_eq!(
+            parse_remote_origin_url("[extensions]\n\tworktreeConfig = true\n[remote \"origin\"]\n\turl = https://example.com/r.git\n"),
+            None
+        );
+        assert_eq!(
+            parse_remote_origin_url("[remote \"origin\"]\n\turl = \"https://example.com/r.git\"\n"),
+            None
+        );
+        assert_eq!(
+            parse_remote_origin_url("[remote \"origin\"]\n\turl = https://a.test/1.git\n\turl = https://a.test/2.git\n"),
+            None
+        );
+        assert_eq!(
+            parse_remote_origin_url("[remote.origin]\n\turl = https://example.com/r.git\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn registration_project_handles_unborn_committed_detached_worktree_and_plain() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plain = tmp.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let plain_canon = std::fs::canonicalize(&plain).unwrap();
+        let plain_proj = registration_project("plain", &plain_canon).unwrap();
+        assert_eq!(plain_proj.availability, Availability::Ready);
+        assert!(plain_proj.git_root.is_none());
+        assert!(plain_proj.git_common_dir.is_none());
+
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo_canon = std::fs::canonicalize(&repo).unwrap();
+        run_git_test(&repo_canon, &["init", "-b", "main"]);
+
+        // Unborn repo: branch is known, head is None.
+        let unborn = registration_project("repo", &repo_canon).unwrap();
+        assert_eq!(unborn.availability, Availability::Ready);
+        assert_eq!(unborn.git_branch.as_deref(), Some("main"));
+        assert!(unborn.git_head.is_none());
+        assert!(unborn.git_common_dir.is_some());
+        assert!(unborn.git_remote.is_none());
+
+        // Commit + origin remote with credentials to strip.
+        std::fs::write(repo_canon.join("README.md"), "hello\n").unwrap();
+        run_git_test(&repo_canon, &["add", "README.md"]);
+        run_git_test(
+            &repo_canon,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+        let head_sha = run_git_test(&repo_canon, &["rev-parse", "HEAD"]);
+        run_git_test(
+            &repo_canon,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://user:secret@example.com/org/repo.git?token=1#frag",
+            ],
+        );
+
+        let committed = registration_project("repo", &repo_canon).unwrap();
+        assert_eq!(committed.availability, Availability::Ready);
+        assert_eq!(committed.git_branch.as_deref(), Some("main"));
+        assert_eq!(committed.git_head.as_deref(), Some(head_sha.as_str()));
+        assert_eq!(
+            committed.git_remote.as_deref(),
+            Some("https://example.com/org/repo.git")
+        );
+
+        // Subdirectory of git repo is Invalid.
+        let subdir = repo_canon.join("nested");
+        std::fs::create_dir_all(&subdir).unwrap();
+        let subdir_canon = std::fs::canonicalize(&subdir).unwrap();
+        let nested = registration_project("nested", &subdir_canon).unwrap();
+        assert_eq!(nested.availability, Availability::Invalid);
+
+        // Linked worktree shares git_common_dir and remote, tracks its own branch.
+        let wt = tmp.path().join("wt-feature");
+        run_git_test(
+            &repo_canon,
+            &["worktree", "add", "-b", "feat/probe", wt.to_str().unwrap()],
+        );
+        let wt_canon = std::fs::canonicalize(&wt).unwrap();
+        let wt_proj = registration_project("wt", &wt_canon).unwrap();
+        assert_eq!(wt_proj.availability, Availability::Ready);
+        assert_eq!(wt_proj.git_common_dir, committed.git_common_dir);
+        assert_eq!(wt_proj.git_branch.as_deref(), Some("feat/probe"));
+        assert_eq!(wt_proj.git_head.as_deref(), Some(head_sha.as_str()));
+        assert_eq!(
+            wt_proj.git_remote.as_deref(),
+            Some("https://example.com/org/repo.git")
+        );
+
+        // Detached HEAD: branch is None, head is still the commit OID.
+        run_git_test(&wt_canon, &["checkout", "--detach", "HEAD"]);
+        let detached = registration_project("wt", &wt_canon).unwrap();
+        assert_eq!(detached.availability, Availability::Ready);
+        assert!(detached.git_branch.is_none());
+        assert_eq!(detached.git_head.as_deref(), Some(head_sha.as_str()));
+    }
+
+    #[tokio::test]
+    async fn list_scoped_auto_prefers_desktop_local_snapshot_when_present() {
+        let root = tempfile::tempdir().unwrap();
+        let all_dir = root.path().join("all-project");
+        let desktop_dir = root.path().join("desktop-project");
+        std::fs::create_dir_all(&all_dir).unwrap();
+        std::fs::create_dir_all(&desktop_dir).unwrap();
+        let desktop_canon = std::fs::canonicalize(&desktop_dir).unwrap();
+
+        let server = crate::daemon::server::DaemonServer::new_with_paths(
+            Some(root.path().join("data/config")),
+            Some(root.path().join("data/auth")),
+        );
+        let state = server.remote_state().clone();
+        let pin = state
+            .auth_manager
+            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .unwrap();
+        let (token, _) = state
+            .auth_manager
+            .exchange_pairing_code(&pin, "auto scope")
+            .unwrap();
+        let service = state.machine_services.as_ref().unwrap().workspaces.clone();
+        service
+            .register("all-ws", all_dir.to_str().unwrap())
+            .unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        let auto_query = || {
+            axum::extract::Query(
+                serde_json::from_value::<ProjectQuery>(serde_json::json!({"scope": "auto"}))
+                    .unwrap(),
+            )
+        };
+
+        // Without a desktop-local snapshot, scope=auto returns all projects with snapshot flag false.
+        let resp = list_scoped(State(state.clone()), auto_query(), headers.clone()).await;
+        assert_eq!(resp.status().as_u16(), 200);
+        let without_snapshot: Projects = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 65536).await.unwrap(),
+        )
+        .unwrap();
+        assert!(!without_snapshot.desktop_local_snapshot_exists);
+        assert_eq!(without_snapshot.completeness, Completeness::Complete);
+        assert_eq!(
+            without_snapshot
+                .projects
+                .iter()
+                .map(|p| p.workspace_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["all-ws"]
+        );
+
+        // Once a desktop-local snapshot exists, scope=auto returns desktopLocal directly.
+        service
+            .sync_desktop_local_projects(vec![super::super::workspace_catalog::DesktopLocalProject {
+                workspace_id: "desk-ws".into(),
+                repo_root: desktop_canon,
+            }])
+            .unwrap();
+        let resp = list_scoped(State(state.clone()), auto_query(), headers.clone()).await;
+        assert_eq!(resp.status().as_u16(), 200);
+        let with_snapshot: Projects = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 65536).await.unwrap(),
+        )
+        .unwrap();
+        assert!(with_snapshot.desktop_local_snapshot_exists);
+        assert_eq!(with_snapshot.completeness, Completeness::Complete);
+        assert_eq!(
+            with_snapshot
+                .projects
+                .iter()
+                .map(|p| p.workspace_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["desk-ws"]
+        );
+
+        // Unknown scope values remain rejected with 400.
+        let bad_query = axum::extract::Query(
+            serde_json::from_value::<ProjectQuery>(serde_json::json!({"scope": "bogus"})).unwrap(),
+        );
+        let resp = list_scoped(State(state.clone()), bad_query, headers).await;
+        assert_eq!(resp.status().as_u16(), 400);
+    }
 }

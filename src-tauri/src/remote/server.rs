@@ -811,19 +811,30 @@ pub(crate) async fn get_active_running_sessions(
     let active = state.active_selection.read().clone();
     let mut sessions = Vec::new();
 
-    for session_id in state.session_backend.list_sessions().await {
-        if let Some(services) = &state.machine_services {
-            match services.sessions.machine_only_async(&session_id).await {
-                Ok(false) => {}
-                Ok(true) | Err(_) => continue,
+    let backend_ids = state.session_backend.list_sessions().await;
+    let backend_probes: Vec<_> = futures_util::stream::iter(backend_ids)
+        .map(|session_id| async move {
+            if let Some(services) = &state.machine_services {
+                match services.sessions.machine_only_async(&session_id).await {
+                    Ok(false) => {}
+                    Ok(true) | Err(_) => return None,
+                }
             }
-        }
-        let Ok(details) = state.session_backend.describe_session(&session_id).await else {
-            continue;
-        };
-        if !details.running {
-            continue;
-        }
+            let details = state
+                .session_backend
+                .describe_session(&session_id)
+                .await
+                .ok()?;
+            if !details.running {
+                return None;
+            }
+            Some((session_id, details))
+        })
+        .buffered(8)
+        .collect()
+        .await;
+
+    for (session_id, details) in backend_probes.into_iter().flatten() {
         if let Some(id) = details
             .workspace_id
             .as_deref()
@@ -890,15 +901,32 @@ pub(crate) async fn get_active_running_sessions(
         });
     }
 
-    for session_id in state.terminal_service.list_sessions() {
+    let existing_ids: std::collections::HashSet<&str> =
+        sessions.iter().map(|s| s.session_id.as_str()).collect();
+    let terminal_ids: Vec<String> = state
+        .terminal_service
+        .list_sessions()
+        .into_iter()
+        .filter(|session_id| !existing_ids.contains(session_id.as_str()))
+        .collect();
+    drop(existing_ids);
+    let visible_terminal_ids: Vec<_> = futures_util::stream::iter(terminal_ids)
+        .map(|session_id| async move {
+            if let Some(services) = &state.machine_services {
+                match services.sessions.machine_only_async(&session_id).await {
+                    Ok(false) => {}
+                    Ok(true) | Err(_) => return None,
+                }
+            }
+            Some(session_id)
+        })
+        .buffered(8)
+        .collect()
+        .await;
+
+    for session_id in visible_terminal_ids.into_iter().flatten() {
         if sessions.iter().any(|s| s.session_id == session_id) {
             continue;
-        }
-        if let Some(services) = &state.machine_services {
-            match services.sessions.machine_only_async(&session_id).await {
-                Ok(false) => {}
-                Ok(true) | Err(_) => continue,
-            }
         }
         // Security: a live SSH runtime stays listed for every desktop selection; the
         // selection supplies labels, never visibility. Local PTYs keep the historical
@@ -1208,43 +1236,78 @@ async fn get_workspace_state(
         let raw_backend_empty = raw_backend_sessions.is_empty();
         let raw_terminal_empty = raw_terminal_sessions.is_empty();
 
-        let mut backend_sessions = Vec::new();
-        for sid in raw_backend_sessions {
-            if device.access_scope != DeviceAccessScope::Machine {
-                if !mirror_lists_session(&state, &sid, declared) {
-                    continue;
-                }
-                if let Some(services) = &state.machine_services {
-                    if !matches!(services.sessions.machine_only_async(&sid).await, Ok(false)) {
-                        continue;
+        let state_ref = &state;
+        let backend_sessions: Vec<String> = if device.access_scope == DeviceAccessScope::Machine {
+            raw_backend_sessions
+        } else {
+            let candidates: Vec<String> = raw_backend_sessions
+                .into_iter()
+                .filter(|sid| mirror_lists_session(state_ref, sid, declared))
+                .collect();
+            futures_util::stream::iter(candidates)
+                .map(|sid| async move {
+                    if let Some(services) = &state_ref.machine_services {
+                        if !matches!(services.sessions.machine_only_async(&sid).await, Ok(false)) {
+                            return None;
+                        }
                     }
-                }
-            }
-            backend_sessions.push(sid);
-        }
-        let mut terminal_sessions = Vec::new();
-        for sid in raw_terminal_sessions {
-            if device.access_scope != DeviceAccessScope::Machine {
-                if !mirror_lists_session(&state, &sid, declared) {
-                    continue;
-                }
-                if let Some(services) = &state.machine_services {
-                    if !matches!(services.sessions.machine_only_async(&sid).await, Ok(false)) {
-                        continue;
+                    Some(sid)
+                })
+                .buffered(8)
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .flatten()
+                .collect()
+        };
+        let terminal_sessions: Vec<String> = if device.access_scope == DeviceAccessScope::Machine {
+            raw_terminal_sessions
+        } else {
+            let candidates: Vec<String> = raw_terminal_sessions
+                .into_iter()
+                .filter(|sid| mirror_lists_session(state_ref, sid, declared))
+                .collect();
+            futures_util::stream::iter(candidates)
+                .map(|sid| async move {
+                    if let Some(services) = &state_ref.machine_services {
+                        if !matches!(services.sessions.machine_only_async(&sid).await, Ok(false)) {
+                            return None;
+                        }
                     }
-                }
-            }
-            terminal_sessions.push(sid);
-        }
-        let mut live_session_id = None;
-        for sid in &backend_sessions {
-            if let Ok(details) = state.session_backend.describe_session(sid).await {
-                if details.running {
-                    live_session_id = Some(sid.clone());
+                    Some(sid)
+                })
+                .buffered(8)
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .flatten()
+                .collect()
+        };
+        let mut live_session_id = {
+            let probes = futures_util::stream::iter(backend_sessions.iter().cloned())
+                .map(|sid| async move {
+                    let running = state_ref
+                        .session_backend
+                        .describe_session(&sid)
+                        .await
+                        .is_ok_and(|details| details.running);
+                    if running {
+                        Some(sid)
+                    } else {
+                        None
+                    }
+                })
+                .buffered(8);
+            tokio::pin!(probes);
+            let mut found = None;
+            while let Some(probe) = probes.next().await {
+                if let Some(sid) = probe {
+                    found = Some(sid);
                     break;
                 }
             }
-        }
+            found
+        };
         if live_session_id.is_none() {
             for sid in &terminal_sessions {
                 if let Some(session) = state.terminal_service.get_session(sid) {
@@ -1690,18 +1753,28 @@ async fn get_agent_history(
     let cwd_is_unique = match cwd.as_deref() {
         None => false,
         Some(own_cwd) => {
+            let state_ref = &state;
+            let others: Vec<String> = state_ref
+                .session_backend
+                .list_sessions()
+                .await
+                .into_iter()
+                .filter(|other| other != &target_session_id)
+                .collect();
+            let probes = futures_util::stream::iter(others)
+                .map(|other| async move {
+                    state_ref
+                        .session_backend
+                        .describe_session(&other)
+                        .await
+                        .ok()
+                        .and_then(|details| details.worktree_path)
+                        .is_some_and(|path| path.to_string_lossy() == own_cwd)
+                })
+                .buffered(8);
+            tokio::pin!(probes);
             let mut unique = true;
-            for other in state.session_backend.list_sessions().await {
-                if other == target_session_id {
-                    continue;
-                }
-                let shares_cwd = state
-                    .session_backend
-                    .describe_session(&other)
-                    .await
-                    .ok()
-                    .and_then(|details| details.worktree_path)
-                    .is_some_and(|path| path.to_string_lossy() == own_cwd);
+            while let Some(shares_cwd) = probes.next().await {
                 if shares_cwd {
                     unique = false;
                     break;
@@ -8733,24 +8806,30 @@ async fn reference_chat_siblings(
     state: &Arc<RemoteGatewayState>,
     session_id: &str,
 ) -> Vec<reference_history::ReferenceHistorySibling> {
-    let mut siblings = Vec::new();
-    for other in state.session_backend.list_sessions().await {
-        if other == session_id {
-            continue;
-        }
-        let cwd = state
-            .session_backend
-            .describe_session(&other)
-            .await
-            .ok()
-            .and_then(|details| details.worktree_path)
-            .map(|path| path.to_string_lossy().into_owned());
-        siblings.push(reference_history::ReferenceHistorySibling {
-            session_id: other,
-            cwd,
-        });
-    }
-    siblings
+    let others: Vec<String> = state
+        .session_backend
+        .list_sessions()
+        .await
+        .into_iter()
+        .filter(|other| other != session_id)
+        .collect();
+    futures_util::stream::iter(others)
+        .map(|other| async move {
+            let cwd = state
+                .session_backend
+                .describe_session(&other)
+                .await
+                .ok()
+                .and_then(|details| details.worktree_path)
+                .map(|path| path.to_string_lossy().into_owned());
+            reference_history::ReferenceHistorySibling {
+                session_id: other,
+                cwd,
+            }
+        })
+        .buffered(8)
+        .collect()
+        .await
 }
 
 /// Does this session run on another host?

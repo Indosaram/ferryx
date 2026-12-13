@@ -543,15 +543,10 @@ fn start_remote_fleet_sync(
                     };
                     let sources = panel_sources();
                     let since_ms = super::unix_ms() - super::PANEL_LOG_WINDOW_MS;
-                    let mut overlaid = Vec::with_capacity(raw_remote.len());
-                    for session in raw_remote {
-                        overlaid.push(
-                            ferryx_hub::fleet::overlay_attention_from_sources(
-                                session, &sources, since_ms,
-                            )
-                            .await,
-                        );
-                    }
+                    let overlaid = ferryx_hub::fleet::overlay_attention_all(
+                        raw_remote, &sources, since_ms,
+                    )
+                    .await;
                     let (changed, removed) = diff_remote_fleet_sessions(&mut seen, &overlaid, &succeeded);
                     for session in changed {
                         super::publish_panel_session(&session);
@@ -580,11 +575,7 @@ pub async fn fleet_sessions(state: &Arc<RemoteGatewayState>) -> Vec<FleetSession
     // The hub's handling entries and decisions decide who acts next on every session.
     let sources = panel_sources();
     let since_ms = super::unix_ms() - super::PANEL_LOG_WINDOW_MS;
-    let mut overlaid = Vec::with_capacity(sessions.len());
-    for session in sessions {
-        overlaid.push(ferryx_hub::fleet::overlay_attention_from_sources(session, &sources, since_ms).await);
-    }
-    overlaid
+    ferryx_hub::fleet::overlay_attention_all(sessions, &sources, since_ms).await
 }
 
 /// The engine's `FleetSource`: this computer plus the paired hosts.

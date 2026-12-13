@@ -30,7 +30,7 @@ pub async fn get(
     headers: HeaderMap,
 ) -> Response {
     let id = uuid::Uuid::new_v4().to_string();
-    let device = match authorize(&state, &headers) {
+    let device = match authorize_async(&state, &headers).await {
         Ok(device) => device,
         Err(e) => return failure(&e, &id),
     };
@@ -77,7 +77,7 @@ pub async fn put(
     body: Bytes,
 ) -> Response {
     let id = uuid::Uuid::new_v4().to_string();
-    if let Err(e) = authorize(&state, &headers) {
+    if let Err(e) = authorize_async(&state, &headers).await {
         return failure(&e, &id);
     }
     let request: LayoutPutRequest = match decode_json(&body, MACHINE_JSON_MAX_BYTES) {
