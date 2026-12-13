@@ -33,6 +33,14 @@ import {
 
 const autoScopeUnsupportedFetch = new WeakSet<object>();
 
+export function isAutoScopeUnsupported(transport: Pick<TunnelTransport, "fetchLike">): boolean {
+  return autoScopeUnsupportedFetch.has(transport.fetchLike);
+}
+
+export function markAutoScopeUnsupported(transport: Pick<TunnelTransport, "fetchLike">): void {
+  autoScopeUnsupportedFetch.add(transport.fetchLike);
+}
+
 /**
  * Requests `/api/v1/workspace/projects?scope=auto` so newer daemons return the desktop-local
  * catalog in one round trip. Older daemons reject unknown `scope` values with 400 (and legacy
@@ -44,13 +52,13 @@ export async function fetchWorkspaceProjects(
   transport: Pick<TunnelTransport, "fetchLike">,
   headers: Record<string, string>,
 ): Promise<{ response: TunnelResponse; autoScoped: boolean }> {
-  if (autoScopeUnsupportedFetch.has(transport.fetchLike)) {
+  if (isAutoScopeUnsupported(transport)) {
     const fallbackRes = await transport.fetchLike("/api/v1/workspace/projects", { headers });
     return { response: fallbackRes, autoScoped: false };
   }
   const autoRes = await transport.fetchLike("/api/v1/workspace/projects?scope=auto", { headers });
   if (autoRes.status === 400 || autoRes.status === 404) {
-    autoScopeUnsupportedFetch.add(transport.fetchLike);
+    markAutoScopeUnsupported(transport);
     const fallbackRes = await transport.fetchLike("/api/v1/workspace/projects", { headers });
     return { response: fallbackRes, autoScoped: false };
   }

@@ -161,7 +161,8 @@ import {
   servesAccountApi,
 } from "./PairingPage";
 import {
-  fetchWorkspaceProjects,
+  isAutoScopeUnsupported,
+  markAutoScopeUnsupported,
   useAccountWorktrees,
   type AccountWorktreeOption,
   type AcquireConnectionOutcome,
@@ -2725,13 +2726,26 @@ export const RemoteHostConnection: React.FC<{
         // In machine account mode, load state strictly from machine projects, worktrees and sessions.
         // Never query or overwrite with legacy desktop mirror /api/v1/workspace/state.
         const authHeaders = { Authorization: `Bearer ${token}` };
-        const [projOutcome, sessRes] = await Promise.all([
-          fetchWorkspaceProjects(activeTunnelConnection.transport, authHeaders),
+        const triedAutoScope = !isAutoScopeUnsupported(activeTunnelConnection.transport);
+        const projectsPath = triedAutoScope
+          ? "/api/v1/workspace/projects?scope=auto"
+          : "/api/v1/workspace/projects";
+        let [projRes, sessRes] = await Promise.all([
+          activeTunnelConnection.transport.fetchLike(projectsPath, {
+            headers: authHeaders,
+          }),
           activeTunnelConnection.transport.fetchLike("/api/v1/sessions", {
             headers: authHeaders,
           }),
         ]);
-        const { response: projRes, autoScoped } = projOutcome;
+        let autoScoped = triedAutoScope && projRes.status >= 200 && projRes.status < 300;
+        if (triedAutoScope && (projRes.status === 400 || projRes.status === 404)) {
+          markAutoScopeUnsupported(activeTunnelConnection.transport);
+          projRes = await activeTunnelConnection.transport.fetchLike("/api/v1/workspace/projects", {
+            headers: authHeaders,
+          });
+          autoScoped = false;
+        }
 
         if (projRes.status < 200 || projRes.status >= 300 || sessRes.status < 200 || sessRes.status >= 300) {
           return null;
